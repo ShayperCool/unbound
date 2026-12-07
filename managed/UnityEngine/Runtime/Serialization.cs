@@ -453,7 +453,10 @@ namespace Unbound.Runtime
 
         internal void ReadFields(object target, Type type, YNode map, int depth, bool guiStatePayload = false)
         {
-            if (map == null || map.Kind != YKind.Map) return;
+            // Accept YKind.Null alongside YKind.Map so unoverridden composite elements created by
+            // PrefabInstance Array.size growth still run FillMissing (empty strings/arrays/lists
+            // rather than null reference fields).
+            if (map == null || (map.Kind != YKind.Map && map.Kind != YKind.Null)) return;
             bool wasNested = m_Nested, wasEngineOwned = m_EngineOwned;
             m_Nested = depth > 0;
             m_EngineOwned |= type.Assembly == typeof(Object).Assembly;

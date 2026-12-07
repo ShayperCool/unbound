@@ -244,7 +244,8 @@ namespace Unbound.Runtime
                     var element = parts[i + 1];
                     if (element == "size")
                     {
-                        if (node.Kind == YKind.Seq
+                        if (i + 1 == parts.Length - 1
+                            && node.Kind == YKind.Seq
                             && int.TryParse(value.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var size)
                             && size >= 0)
                             Resize(node, size);
@@ -280,7 +281,7 @@ namespace Unbound.Runtime
                     if (!insideArrayElement) return;
                     if (i + 1 < parts.Length && parts[i + 1] == "Array")
                     {
-                        if (i + 2 < parts.Length && parts[i + 2] == "size") child = YText.Seq();
+                        if (i + 2 == parts.Length - 1 && parts[i + 2] == "size") child = YText.Seq();
                         else return;
                     }
                     else

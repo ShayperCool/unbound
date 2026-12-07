@@ -232,5 +232,71 @@ namespace UnityEngine.Tests
             }
             finally { Object.DestroyImmediate(go); }
         }
+
+        [Serializable]
+        struct CompositeStructSlot
+        {
+            public int id;
+            public string label;
+            public Vector3[] points;
+            public List<int> tags;
+        }
+
+        [Serializable]
+        class CompositeClassSlot
+        {
+            public string name;
+            public int[] ids;
+        }
+
+        class CompositeArrayHolder : MonoBehaviour
+        {
+            public CompositeStructSlot[] structs;
+            public CompositeClassSlot[] classes;
+        }
+
+        [Fact]
+        public void NullCompositeArrayElementsRunFillMissingForStringsAndNestedCollections()
+        {
+            var go = new GameObject("null-composite-slot-test");
+            try
+            {
+                var h = go.AddComponent<CompositeArrayHolder>();
+                var body = Map(
+                    ("structs", Seq(
+                        Map(("id", Scalar("10")), ("label", Scalar("a")), ("points", Seq(Map(("x", Scalar("1"))))), ("tags", Seq(Scalar("5")))),
+                        Map(("id", Scalar("20"))),
+                        YNode.Null
+                    )),
+                    ("classes", Seq(
+                        Map(("name", Scalar("first")), ("ids", Seq(Scalar("7")))),
+                        YNode.Null
+                    ))
+                );
+                new YamlReader(new NullResolver()).ReadScriptObject(h, body);
+                Assert.Equal(3, h.structs.Length);
+                Assert.Equal(20, h.structs[1].id);
+                Assert.Equal("", h.structs[1].label);
+                Assert.NotNull(h.structs[1].points);
+                Assert.Empty(h.structs[1].points);
+                Assert.NotNull(h.structs[1].tags);
+                Assert.Empty(h.structs[1].tags);
+
+                // Unoverridden YNode.Null slot from Array.size growth gets empty string & non-null empty collections.
+                Assert.Equal(0, h.structs[2].id);
+                Assert.Equal("", h.structs[2].label);
+                Assert.NotNull(h.structs[2].points);
+                Assert.Empty(h.structs[2].points);
+                Assert.NotNull(h.structs[2].tags);
+                Assert.Empty(h.structs[2].tags);
+
+                Assert.Equal(2, h.classes.Length);
+                Assert.NotNull(h.classes[1]);
+                Assert.Equal("", h.classes[1].name);
+                Assert.NotNull(h.classes[1].ids);
+                Assert.Empty(h.classes[1].ids);
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
     }
 }

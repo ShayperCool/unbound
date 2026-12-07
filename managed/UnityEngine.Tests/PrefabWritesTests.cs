@@ -248,6 +248,46 @@ namespace UnityEngine.Tests
                 ("layers.Array.size", YText.Scalar("4")),
             }, refs);
             Assert.Equal(new[] { -77406459, 456875869, 30, 0 }, holder.layers);
+
+            // Trailing segments after Array.size are ignored and do not resize the array.
+            PrefabValues.Write(holder, new[]
+            {
+                ("layers.Array.size.extra", YText.Scalar("1")),
+            }, refs);
+            Assert.Equal(new[] { -77406459, 456875869, 30, 0 }, holder.layers);
+        }
+
+        [Serializable]
+        struct PrefabCompositeSlot
+        {
+            public string title;
+            public Vector3[] points;
+        }
+
+        sealed class PrefabCompositeArrayHolder : MonoBehaviour
+        {
+            public PrefabCompositeSlot[] groups = new[]
+            {
+                new PrefabCompositeSlot { title = "g0", points = new[] { new Vector3(1f, 2f, 3f) } },
+            };
+        }
+
+        [Fact]
+        public void PrefabValuesWriteInitializesUnoverriddenGrownCompositeSlotsWithNonNullDefaults()
+        {
+            var go = new GameObject("composite-growth");
+            m_Made.Add(go);
+            var holder = go.AddComponent<PrefabCompositeArrayHolder>();
+            var refs = new ValueReferences();
+            PrefabValues.Write(holder, new[]
+            {
+                ("groups.Array.size", YText.Scalar("2")),
+            }, refs);
+            Assert.Equal(2, holder.groups.Length);
+            Assert.Equal("g0", holder.groups[0].title);
+            Assert.Equal("", holder.groups[1].title);
+            Assert.NotNull(holder.groups[1].points);
+            Assert.Empty(holder.groups[1].points);
         }
 
         [Fact]

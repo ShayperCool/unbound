@@ -16,7 +16,12 @@ fn parse(path: &str) -> Option<Vec<Step>> {
     while let Some(part) = parts.next() {
         if part == "Array" {
             match parts.next() {
-                Some("size") => steps.push(Step::Size),
+                Some("size") => {
+                    if parts.next().is_some() {
+                        return None;
+                    }
+                    steps.push(Step::Size);
+                }
                 Some(data) => {
                     let index = data
                         .strip_prefix("data[")
@@ -320,7 +325,8 @@ mod tests {
         assert!(matches!(v.get("blank"), Some(Value::Null)));
         assert!(v.get("missing").is_none());
 
-        // Malformed Array.data[...] does not overwrite element 0.
+        // Malformed Array.data[...] does not overwrite element 0, and trailing segments after
+        // Array.size are rejected upfront without mutating existing or missing keys.
         set(&mut v, "pts.Array.data[bad].x", Value::Scalar("777".into()));
         assert_eq!(
             v.path("pts").unwrap().as_seq().unwrap()[0]
@@ -329,6 +335,14 @@ mod tests {
                 .as_i64(),
             Some(1)
         );
+        set(&mut v, "pts.Array.size.extra", Value::Scalar("1".into()));
+        set(
+            &mut v,
+            "missing.Array.size.extra",
+            Value::Scalar("2".into()),
+        );
+        assert_eq!(v.get("pts").unwrap().as_seq().unwrap().len(), 2);
+        assert!(v.get("missing").is_none());
 
         // Negative or non-integer Array.size leaves existing length unchanged.
         set(&mut v, "pts.Array.size", Value::Scalar("-1".into()));
