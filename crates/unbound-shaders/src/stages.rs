@@ -21,7 +21,9 @@ const MAIN_TEXTURE: &str = "_MainTex";
 // SPIR-V opcodes
 const OP_NAME: u32 = 5;
 const OP_MEMBER_NAME: u32 = 6;
+const OP_LINE: u32 = 8;
 const OP_EXTENSION: u32 = 10;
+const OP_EXT_INST: u32 = 12;
 const OP_ENTRY_POINT: u32 = 15;
 const OP_EXECUTION_MODE: u32 = 16;
 const OP_CAPABILITY: u32 = 17;
@@ -39,13 +41,23 @@ const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
 const OP_TYPE_STRUCT: u32 = 30;
 const OP_TYPE_POINTER: u32 = 32;
 const OP_CONSTANT: u32 = 43;
+const OP_FUNCTION: u32 = 54;
+const OP_FUNCTION_PARAMETER: u32 = 55;
+const OP_FUNCTION_END: u32 = 56;
+const OP_FUNCTION_CALL: u32 = 57;
 const OP_VARIABLE: u32 = 59;
 const OP_IMAGE_TEXEL_POINTER: u32 = 60;
 const OP_LOAD: u32 = 61;
+const OP_STORE: u32 = 62;
+const OP_COPY_MEMORY: u32 = 63;
+const OP_COPY_MEMORY_SIZED: u32 = 64;
 const OP_DECORATE: u32 = 71;
 const OP_MEMBER_DECORATE: u32 = 72;
 const OP_VECTOR_SHUFFLE: u32 = 79;
 const OP_COMPOSITE_CONSTRUCT: u32 = 80;
+const OP_COMPOSITE_EXTRACT: u32 = 81;
+const OP_COMPOSITE_INSERT: u32 = 82;
+const OP_COPY_OBJECT: u32 = 83;
 const OP_SAMPLED_IMAGE: u32 = 86;
 const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 89;
 const OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 90;
@@ -54,9 +66,25 @@ const OP_IMAGE_SAMPLE_PROJ_DREF_EXPLICIT_LOD: u32 = 94;
 const OP_IMAGE_DREF_GATHER: u32 = 97;
 const OP_IMAGE_READ: u32 = 98;
 const OP_IMAGE_WRITE: u32 = 99;
+const OP_SELECT: u32 = 169;
+const OP_ATOMIC_STORE: u32 = 228;
+const OP_PHI: u32 = 245;
+const OP_LOOP_MERGE: u32 = 246;
+const OP_SELECTION_MERGE: u32 = 247;
+const OP_LABEL: u32 = 248;
+const OP_BRANCH: u32 = 249;
+const OP_BRANCH_CONDITIONAL: u32 = 250;
+const OP_SWITCH: u32 = 251;
+const OP_KILL: u32 = 252;
+const OP_RETURN: u32 = 253;
+const OP_RETURN_VALUE: u32 = 254;
+const OP_UNREACHABLE: u32 = 255;
+const OP_LIFETIME_START: u32 = 256;
+const OP_LIFETIME_STOP: u32 = 257;
 const OP_IMAGE_SPARSE_SAMPLE_DREF_IMPLICIT_LOD: u32 = 307;
 const OP_IMAGE_SPARSE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 308;
 const OP_IMAGE_SPARSE_DREF_GATHER: u32 = 315;
+const OP_NO_LINE: u32 = 317;
 const OP_IMAGE_SPARSE_READ: u32 = 320;
 const OP_DECORATE_STRING: u32 = 5632;
 const OP_MEMBER_DECORATE_STRING: u32 = 5633;
@@ -193,9 +221,12 @@ enum SpvType {
     Void,
     Bool,
     Int {
+        width: u32,
         signed: bool,
     },
-    Float,
+    Float {
+        width: u32,
+    },
     Vector {
         elem: u32,
         count: u32,
@@ -397,12 +428,13 @@ impl ParsedStage {
                     s.types.insert(
                         inst[1],
                         SpvType::Int {
+                            width: inst[2],
                             signed: inst[3] != 0,
                         },
                     );
                 }
                 OP_TYPE_FLOAT if count >= 3 => {
-                    s.types.insert(inst[1], SpvType::Float);
+                    s.types.insert(inst[1], SpvType::Float { width: inst[2] });
                 }
                 OP_TYPE_VECTOR if count >= 4 => {
                     s.types.insert(
@@ -519,6 +551,15 @@ impl ParsedStage {
         }
     }
 
+    fn is_storage_image_type(&self, ty: u32) -> bool {
+        match self.types.get(&ty) {
+            Some(SpvType::Image { sampled: 2, .. }) => true,
+            Some(SpvType::Pointer { pointee }) => self.is_storage_image_type(*pointee),
+            Some(SpvType::Array { elem, .. }) => self.is_storage_image_type(*elem),
+            _ => false,
+        }
+    }
+
     /// True if `var_id` is a BuiltIn variable or a BuiltIn block struct (or array thereof, such
     /// as `gl_in[]` / `gl_out[]`).
     fn is_builtin_var(&self, var_id: u32, ptr_ty: u32) -> bool {
@@ -601,8 +642,8 @@ impl ParsedStage {
     ) -> Option<(Scalar, u32, u32, u32, u32, u32)> {
         // Returns (scalar, rows, columns, count, stride, total_byte_size)
         match self.types.get(&ty)? {
-            SpvType::Float => Some((Scalar::Float, 1, 1, 1, 0, 4)),
-            SpvType::Int { signed } => Some((
+            SpvType::Float { .. } => Some((Scalar::Float, 1, 1, 1, 0, 4)),
+            SpvType::Int { signed, .. } => Some((
                 if *signed { Scalar::Int } else { Scalar::Uint },
                 1,
                 1,
@@ -613,9 +654,9 @@ impl ParsedStage {
             SpvType::Bool => Some((Scalar::Uint, 1, 1, 1, 0, 4)),
             SpvType::Vector { elem, count } => {
                 let scalar = match self.types.get(elem)? {
-                    SpvType::Float => Scalar::Float,
-                    SpvType::Int { signed: true } => Scalar::Int,
-                    SpvType::Int { signed: false } | SpvType::Bool => Scalar::Uint,
+                    SpvType::Float { .. } => Scalar::Float,
+                    SpvType::Int { signed: true, .. } => Scalar::Int,
+                    SpvType::Int { signed: false, .. } | SpvType::Bool => Scalar::Uint,
                     _ => return None,
                 };
                 Some((scalar, *count, 1, 1, 0, *count * 4))
@@ -624,8 +665,8 @@ impl ParsedStage {
                 let (scalar, rows) = match self.types.get(col)? {
                     SpvType::Vector { elem, count } => {
                         let s = match self.types.get(elem)? {
-                            SpvType::Float => Scalar::Float,
-                            SpvType::Int { signed: true } => Scalar::Int,
+                            SpvType::Float { .. } => Scalar::Float,
+                            SpvType::Int { signed: true, .. } => Scalar::Int,
                             _ => Scalar::Uint,
                         };
                         (s, *count)
@@ -656,7 +697,7 @@ impl ParsedStage {
 
     fn type_byte_size(&self, ty: u32) -> u32 {
         match self.types.get(&ty) {
-            Some(SpvType::Float | SpvType::Int { .. } | SpvType::Bool) => 4,
+            Some(SpvType::Float { .. } | SpvType::Int { .. } | SpvType::Bool) => 4,
             Some(SpvType::Vector { count, .. }) => count * 4,
             Some(SpvType::Matrix { cols, .. }) => cols * 16,
             Some(SpvType::Array { elem, len_id }) => {
@@ -771,6 +812,94 @@ impl ParsedStage {
             }
         }
 
+        // Reject storage image function parameters (matches `compute.rs`) and indirect uses of
+        // storage image variables whose OpTypeImage had to be cloned for a distinct format.
+        let mut in_function = false;
+        let mut loaded_cloned_img: HashMap<u32, u32> = HashMap::new();
+        for &(at, count) in &list {
+            let inst = &self.words[at..at + count];
+            let op = inst[0] & 0xffff;
+            if op == OP_FUNCTION {
+                in_function = true;
+                loaded_cloned_img.clear();
+                continue;
+            }
+            if op == OP_FUNCTION_END {
+                in_function = false;
+                loaded_cloned_img.clear();
+                continue;
+            }
+            if op == OP_FUNCTION_PARAMETER && count >= 3 && self.is_storage_image_type(inst[1]) {
+                bail!("RW textures passed to functions are not supported");
+            }
+            if !in_function || var_new_ptr_ty.is_empty() {
+                continue;
+            }
+            if op == OP_LOAD && count >= 4 && var_new_img_ty.contains_key(&inst[3]) {
+                loaded_cloned_img.insert(inst[2], inst[3]);
+                continue;
+            }
+            if matches!(
+                op,
+                OP_VARIABLE
+                    | OP_LOAD
+                    | OP_IMAGE_TEXEL_POINTER
+                    | OP_LINE
+                    | OP_NO_LINE
+                    | OP_LOOP_MERGE
+                    | OP_SELECTION_MERGE
+                    | OP_LABEL
+                    | OP_BRANCH
+                    | OP_BRANCH_CONDITIONAL
+                    | OP_SWITCH
+                    | OP_KILL
+                    | OP_RETURN
+                    | OP_UNREACHABLE
+            ) {
+                continue;
+            }
+            let id_operands: &[u32] = match op {
+                OP_STORE | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED | OP_ATOMIC_STORE
+                | OP_RETURN_VALUE => inst.get(1..).unwrap_or(&[]),
+                OP_FUNCTION_CALL => inst.get(4..).unwrap_or(&[]),
+                OP_EXT_INST => inst.get(5..).unwrap_or(&[]),
+                OP_VECTOR_SHUFFLE => inst.get(3..5.min(count)).unwrap_or(&[]),
+                OP_COMPOSITE_EXTRACT => inst.get(3..4.min(count)).unwrap_or(&[]),
+                OP_COMPOSITE_INSERT => inst.get(3..5.min(count)).unwrap_or(&[]),
+                OP_IMAGE_WRITE => inst.get(1..4.min(count)).unwrap_or(&[]),
+                87..=98 | 305..=320 => inst.get(3..5.min(count)).unwrap_or(&[]),
+                OP_LIFETIME_START | OP_LIFETIME_STOP => inst.get(1..2.min(count)).unwrap_or(&[]),
+                _ => inst.get(3..).unwrap_or(&[]),
+            };
+            if let Some(&bad_var) = id_operands
+                .iter()
+                .find(|id| var_new_ptr_ty.contains_key(id))
+            {
+                let name = self
+                    .names
+                    .get(&bad_var)
+                    .map(String::as_str)
+                    .unwrap_or("<unnamed>");
+                bail!(
+                    "storage texture `{name}` cannot be specialized to a distinct format through indirect use"
+                );
+            }
+            if matches!(
+                op,
+                OP_COPY_OBJECT | OP_PHI | OP_SELECT | OP_RETURN_VALUE | OP_FUNCTION_CALL
+            ) && let Some(&bad_var) = id_operands.iter().find_map(|id| loaded_cloned_img.get(id))
+            {
+                let name = self
+                    .names
+                    .get(&bad_var)
+                    .map(String::as_str)
+                    .unwrap_or("<unnamed>");
+                bail!(
+                    "storage texture `{name}` cannot be specialized to a distinct format through indirect use"
+                );
+            }
+        }
+
         // 2) Plan scalar/vec2/vec3 OpImageWrite texel widening to vec4 (v.xxxx, v.xyxx, v.xyzx),
         // matching `fit.rs::widen_image_writes` and Unity 6000.0.71f1 (`tests/projects/uavtextures`).
         let mut has_ext_storage_cap = false;
@@ -779,7 +908,7 @@ impl ParsedStage {
         let mut vec4_for: HashMap<u32, u32> = HashMap::new();
         for (&id, ty) in &self.types {
             match *ty {
-                SpvType::Float | SpvType::Int { .. } => {
+                SpvType::Float { .. } | SpvType::Int { .. } => {
                     scalar_tys.insert(id);
                 }
                 SpvType::Vector { elem, count } if count == 2 || count == 3 => {
@@ -810,19 +939,24 @@ impl ParsedStage {
                 }
                 continue;
             }
+            // Exclude non-value instructions so OpUndef (1), OpExtInst (12), OpAtomicLoad (227),
+            // OpAtomicExchange (229), etc. still record their scalar/vec2/vec3 result types.
             if !matches!(
                 op,
-                0..=40
+                0 | 2..=11
+                    | 14..=17
+                    | 19..=40
                     | 54
                     | 56
                     | 59
                     | 62..=64
-                    | 71..=76
+                    | 71..=75
                     | 99
-                    | 218..=229
+                    | 218..=226
+                    | 228
                     | 246..=255
                     | 317
-                    | 332
+                    | 330..=332
                     | 5632
                     | 5633
             ) && count >= 3
@@ -2017,7 +2151,8 @@ pub(crate) fn fit_stages(
     let mut storage_textures: Vec<StorageTextureSlot> = Vec::new();
     let mut var_slot_keys: Vec<HashMap<u32, (SlotKey, bool)>> = vec![HashMap::new(); stages.len()];
     let mut var_buf_idx: Vec<HashMap<u32, u32>> = vec![HashMap::new(); stages.len()];
-    let mut var_stex_idx: Vec<HashMap<u32, u32>> = vec![HashMap::new(); stages.len()];
+    let mut var_stex_idx: Vec<HashMap<u32, (u32, Option<Scalar>)>> =
+        vec![HashMap::new(); stages.len()];
 
     // Pre-pass: collect sampled texture property names (with comparison vs non-comparison) and
     // explicit RWTexture* UAV registers so samplers can distinguish inline samplers / comparison
@@ -2086,6 +2221,7 @@ pub(crate) fn fit_stages(
         name: String,
         dim: TextureDim,
         spv_format: u32,
+        sampled_scalar_32: Option<Scalar>,
         write_only: bool,
     }
     let mut pending_stex: Vec<PendingStorageTex> = Vec::new();
@@ -2151,12 +2287,25 @@ pub(crate) fn fit_stages(
                         let dimension = spv_texture_dim(&var_name, dim, arrayed)?;
                         let write_only = stage.non_readable.contains(&var_id)
                             || !stage.image_read_vars.contains(&var_id);
+                        let sampled_scalar_32 = match stage.types.get(&sampled_ty) {
+                            Some(SpvType::Float { width: 32 }) => Some(Scalar::Float),
+                            Some(SpvType::Int {
+                                width: 32,
+                                signed: true,
+                            }) => Some(Scalar::Int),
+                            Some(SpvType::Int {
+                                width: 32,
+                                signed: false,
+                            }) => Some(Scalar::Uint),
+                            _ => None,
+                        };
                         pending_stex.push(PendingStorageTex {
                             stage_idx: s_idx,
                             var_id,
                             name: var_name,
                             dim: dimension,
                             spv_format: format,
+                            sampled_scalar_32,
                             write_only,
                         });
                         continue;
@@ -2295,6 +2444,7 @@ pub(crate) fn fit_stages(
         buffers[k].register = Some(next_uav_register);
         next_uav_register += 1;
     }
+    let mut stex_specialized: Vec<Option<(u32, Scalar)>> = Vec::new();
     for st in pending_stex {
         let idx = match storage_textures.iter().position(|x| x.name == st.name) {
             Some(i) => {
@@ -2320,11 +2470,15 @@ pub(crate) fn fit_stages(
                         r
                     }
                 };
-                let fmt = uav_texture_formats
+                let (fmt, specialized) = uav_texture_formats
                     .iter()
                     .find(|(r, _)| *r == register)
-                    .map(|(_, f)| f.clone())
-                    .unwrap_or_else(|| storage_format_name(st.spv_format).to_string());
+                    .and_then(|(_, f)| {
+                        let (spv_fmt, expected_scalar) = spv_storage_format(f)?;
+                        (st.sampled_scalar_32 == Some(expected_scalar))
+                            .then(|| (f.clone(), Some((spv_fmt, expected_scalar))))
+                    })
+                    .unwrap_or_else(|| (storage_format_name(st.spv_format).to_string(), None));
                 let i = storage_textures.len() as u32;
                 storage_textures.push(StorageTextureSlot {
                     name: st.name,
@@ -2333,10 +2487,11 @@ pub(crate) fn fit_stages(
                     write_only: st.write_only,
                     register,
                 });
+                stex_specialized.push(specialized);
                 i
             }
         };
-        var_stex_idx[st.stage_idx].insert(st.var_id, idx);
+        var_stex_idx[st.stage_idx].insert(st.var_id, (idx, st.sampled_scalar_32));
     }
 
     let main_key = (MAIN_TEXTURE.to_string(), false);
@@ -2377,29 +2532,12 @@ pub(crate) fn fit_stages(
         for (&var_id, &idx) in &var_buf_idx[s_idx] {
             stage.resource_bindings.insert(var_id, (3, idx));
         }
-        for (&var_id, &idx) in &var_stex_idx[s_idx] {
+        for (&var_id, &(idx, sampled_scalar_32)) in &var_stex_idx[s_idx] {
             stage.resource_bindings.insert(var_id, (3, buf_count + idx));
-            let st_slot = &storage_textures[idx as usize];
-            if let Some((spv_fmt, expected_scalar)) = spv_storage_format(&st_slot.format) {
-                let var_scalar = stage
-                    .variables
-                    .iter()
-                    .find(|&&(id, _, _)| id == var_id)
-                    .and_then(|&(_, ptr_ty, _)| stage.pointee(ptr_ty))
-                    .and_then(|img_ty| match stage.types.get(&img_ty) {
-                        Some(SpvType::Image { sampled_ty, .. }) => {
-                            match stage.types.get(sampled_ty) {
-                                Some(SpvType::Float) => Some(Scalar::Float),
-                                Some(SpvType::Int { signed: true }) => Some(Scalar::Int),
-                                Some(SpvType::Int { signed: false }) => Some(Scalar::Uint),
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    });
-                if var_scalar == Some(expected_scalar) {
-                    stage.storage_image_formats.insert(var_id, spv_fmt);
-                }
+            if let Some((spv_fmt, expected_scalar)) = stex_specialized[idx as usize]
+                && sampled_scalar_32 == Some(expected_scalar)
+            {
+                stage.storage_image_formats.insert(var_id, spv_fmt);
             }
         }
     }
@@ -3422,41 +3560,245 @@ float4 frag(v2g i) : SV_Target {
             shuffles.contains(&[0, 1, 2, 0]),
             "expected .xyzx shuffle for float3 store, got {shuffles:?}"
         );
-        // Control: mismatched scalar kind (Uint format on RWTexture3D<float>) leaves OpTypeImage untouched.
-        let vs_c = compile(vox_src, shaderc::ShaderKind::Vertex, "vert", false);
-        let gs_c = compile(vox_src, shaderc::ShaderKind::Geometry, "geom", false);
-        let fs_c = compile(vox_src, shaderc::ShaderKind::Fragment, "frag", false);
-        let mismatch = fit_stages(
-            (&vs_c, "vert"),
+        // 3) OpExtInst results (saturate/abs -> GLSL.std.450 FClamp/FAbs) written directly to
+        // narrow RWTexture2D<float> / RWTexture2D<float2> must also widen to vec4.
+        let ext_src = r#"
+RWTexture2D<float> _OutExt1 : register(u1);
+RWTexture2D<float2> _OutExt2 : register(u2);
+float4 _Val;
+struct v2g { float4 vertex : SV_POSITION; };
+v2g vert(float4 v : POSITION) { v2g o; o.vertex = v; return o; }
+[maxvertexcount(3)]
+void geom(triangle v2g inp[3], inout TriangleStream<v2g> stream) {
+    for (int i = 0; i < 3; i++) stream.Append(inp[i]);
+}
+float4 frag(v2g i) : SV_Target {
+    _OutExt1[uint2(0, 0)] = saturate(_Val.x);
+    _OutExt2[uint2(0, 0)] = abs(_Val.xy);
+    return _Val;
+}
+"#;
+        let mut ext_regs = HashMap::new();
+        ext_regs.insert("_OutExt1".to_string(), 1);
+        ext_regs.insert("_OutExt2".to_string(), 2);
+        let vs_e = compile(ext_src, shaderc::ShaderKind::Vertex, "vert", false);
+        let gs_e = compile(ext_src, shaderc::ShaderKind::Geometry, "geom", false);
+        let fs_e = compile(ext_src, shaderc::ShaderKind::Fragment, "frag", false);
+        let ext_compiled = fit_stages(
+            (&vs_e, "vert"),
             None,
             None,
-            Some((&gs_c, "geom")),
-            (&fs_c, "frag"),
-            &regs,
-            &[(4, "Rgba32Uint".to_string())],
+            Some((&gs_e, "geom")),
+            (&fs_e, "frag"),
+            &ext_regs,
+            &[
+                (1, "Rgba16Float".to_string()),
+                (2, "Rgba16Float".to_string()),
+            ],
             None,
             false,
         )
         .unwrap();
-        let parsed_m = ParsedStage::parse(
-            StageKind::Fragment,
-            "frag".into(),
-            mismatch.native_stages.unwrap().fragment.words,
-        )
-        .unwrap();
-        let kept_fmt = parsed_m
-            .types
-            .values()
-            .find_map(|t| match *t {
-                SpvType::Image {
-                    sampled: 2, format, ..
-                } => Some(format),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            kept_fmt, 3,
-            "scalar-kind mismatch must not overwrite float OpTypeImage with uint format"
+        let ext_words = &ext_compiled.native_stages.as_ref().unwrap().fragment.words;
+        let ext_list = crate::fit::instructions(ext_words).unwrap();
+        let mut ext_inst_ids: HashSet<u32> = HashSet::new();
+        let mut ext_construct_from_ext = false;
+        let mut ext_shuffle_from_ext = false;
+        let mut ext_write_texels: Vec<u32> = Vec::new();
+        let mut construct_res: HashSet<u32> = HashSet::new();
+        let mut shuffle_res: HashSet<u32> = HashSet::new();
+        for &(at, count) in &ext_list {
+            let inst = &ext_words[at..at + count];
+            let op = inst[0] & 0xffff;
+            if op == OP_EXT_INST && count >= 5 {
+                ext_inst_ids.insert(inst[2]);
+            } else if op == OP_COMPOSITE_CONSTRUCT && count == 7 {
+                construct_res.insert(inst[2]);
+                if ext_inst_ids.contains(&inst[3]) {
+                    ext_construct_from_ext = true;
+                }
+            } else if op == OP_VECTOR_SHUFFLE
+                && count == 9
+                && [inst[5], inst[6], inst[7], inst[8]] == [0, 1, 0, 0]
+            {
+                shuffle_res.insert(inst[2]);
+                if ext_inst_ids.contains(&inst[3]) {
+                    ext_shuffle_from_ext = true;
+                }
+            } else if op == OP_IMAGE_WRITE && count >= 4 {
+                ext_write_texels.push(inst[3]);
+            }
+        }
+        assert!(
+            !ext_inst_ids.is_empty(),
+            "test control: saturate/abs must emit OpExtInst in SPIR-V"
         );
+        assert!(
+            ext_construct_from_ext,
+            "scalar OpExtInst result must widen via OpCompositeConstruct"
+        );
+        assert!(
+            ext_shuffle_from_ext,
+            "float2 OpExtInst result must widen via OpVectorShuffle [0, 1, 0, 0]"
+        );
+        assert_eq!(ext_write_texels.len(), 2);
+        assert!(
+            ext_write_texels
+                .iter()
+                .all(|t| construct_res.contains(t) || shuffle_res.contains(t)),
+            "both OpImageWrite texels from OpExtInst must be widened: {ext_write_texels:?}"
+        );
+
+        // 4) Passing an RWTexture to a helper function fails loudly (matching `compute.rs`), and
+        // indirect use of a cloned storage image variable fails loudly rather than emitting
+        // type-mismatched SPIR-V. (shaderc's HLSL legalizer inlines simple HLSL helpers, so test
+        // both guards directly on SPIR-V emitted with an uninlined OpFunctionParameter /
+        // OpCopyObject.)
+        {
+            let mut fn_stage =
+                ParsedStage::parse(StageKind::Fragment, "frag".into(), fs_e.clone()).unwrap();
+            let &(var_id, ptr_ty, _) = fn_stage
+                .variables
+                .iter()
+                .find(|&&(id, _, _)| {
+                    fn_stage.names.get(&id).map(String::as_str) == Some("_OutExt1")
+                })
+                .unwrap();
+            let _ = var_id;
+            let void_ty = fn_stage
+                .types
+                .iter()
+                .find_map(|(&id, ty)| matches!(ty, SpvType::Void).then_some(id))
+                .unwrap();
+            let b = fn_stage.words[3];
+            let helper_fn_ty = b;
+            let helper_fn_id = b + 1;
+            let helper_param_id = b + 2;
+            let helper_label = b + 3;
+            fn_stage.words[3] = b + 4;
+            // Insert OpTypeFunction before the first OpFunction, and append a helper function with
+            // OpFunctionParameter taking a pointer to the storage OpTypeImage.
+            let first_fn_at = crate::fit::instructions(&fn_stage.words)
+                .unwrap()
+                .into_iter()
+                .find(|&(at, _)| (fn_stage.words[at] & 0xffff) == OP_FUNCTION)
+                .unwrap()
+                .0;
+            let mut patched = Vec::with_capacity(fn_stage.words.len() + 20);
+            patched.extend_from_slice(&fn_stage.words[..first_fn_at]);
+            patched.extend_from_slice(&[(4 << 16) | 33, helper_fn_ty, void_ty, ptr_ty]); // OpTypeFunction
+            patched.extend_from_slice(&fn_stage.words[first_fn_at..]);
+            patched.extend_from_slice(&[
+                (5 << 16) | OP_FUNCTION,
+                void_ty,
+                helper_fn_id,
+                0,
+                helper_fn_ty,
+                (3 << 16) | OP_FUNCTION_PARAMETER,
+                ptr_ty,
+                helper_param_id,
+                (2 << 16) | OP_LABEL,
+                helper_label,
+                (1 << 16) | OP_RETURN,
+                (1 << 16) | OP_FUNCTION_END,
+            ]);
+            let parsed_fn =
+                ParsedStage::parse(StageKind::Fragment, "frag".into(), patched).unwrap();
+            let fn_err = parsed_fn
+                .emit(false)
+                .expect_err("OpFunctionParameter with storage image type must fail loudly");
+            assert!(
+                format!("{fn_err:#}").contains("RW textures passed to functions are not supported"),
+                "unexpected error: {fn_err:#}"
+            );
+
+            // Indirect use (OpCopyObject) of a storage image variable whose shared OpTypeImage
+            // must be cloned to a distinct format fails loudly.
+            let mut ind_stage =
+                ParsedStage::parse(StageKind::Fragment, "frag".into(), fs.clone()).unwrap();
+            let &(out_a_id, out_a_ptr_ty, _) = ind_stage
+                .variables
+                .iter()
+                .find(|&&(id, _, _)| ind_stage.names.get(&id).map(String::as_str) == Some("_OutA"))
+                .unwrap();
+            let &(out_b_id, _, _) = ind_stage
+                .variables
+                .iter()
+                .find(|&&(id, _, _)| ind_stage.names.get(&id).map(String::as_str) == Some("_OutB"))
+                .unwrap();
+            let copy_id = ind_stage.words[3];
+            ind_stage.words[3] = copy_id + 1;
+            let first_label_end = crate::fit::instructions(&ind_stage.words)
+                .unwrap()
+                .into_iter()
+                .find(|&(at, _)| (ind_stage.words[at] & 0xffff) == OP_LABEL)
+                .map(|(at, count)| at + count)
+                .unwrap();
+            let mut ind_words = Vec::with_capacity(ind_stage.words.len() + 4);
+            ind_words.extend_from_slice(&ind_stage.words[..first_label_end]);
+            ind_words.extend_from_slice(&[
+                (4 << 16) | OP_COPY_OBJECT,
+                out_a_ptr_ty,
+                copy_id,
+                out_a_id,
+            ]);
+            ind_words.extend_from_slice(&ind_stage.words[first_label_end..]);
+            let mut parsed_ind =
+                ParsedStage::parse(StageKind::Fragment, "frag".into(), ind_words).unwrap();
+            parsed_ind.storage_image_formats.insert(out_a_id, 2); // Rgba16f
+            parsed_ind.storage_image_formats.insert(out_b_id, 9); // R16f
+            let ind_err = parsed_ind
+                .emit(false)
+                .expect_err("indirect use of cloned storage image variable must fail loudly");
+            assert!(
+                format!("{ind_err:#}").contains("cannot be specialized to a distinct format"),
+                "unexpected error: {ind_err:#}"
+            );
+        }
+
+        // 5) Controls: mismatched scalar kind (Uint format on RWTexture3D<float>) and unrecognized
+        // format name both keep BOTH StorageTextureSlot.format ("R32Float") and OpTypeImage (3)
+        // in sync rather than letting bind-group layout and SPIR-V diverge.
+        for bad_fmt in ["Rgba32Uint", "BogusFormat"] {
+            let vs_c = compile(vox_src, shaderc::ShaderKind::Vertex, "vert", false);
+            let gs_c = compile(vox_src, shaderc::ShaderKind::Geometry, "geom", false);
+            let fs_c = compile(vox_src, shaderc::ShaderKind::Fragment, "frag", false);
+            let fallback = fit_stages(
+                (&vs_c, "vert"),
+                None,
+                None,
+                Some((&gs_c, "geom")),
+                (&fs_c, "frag"),
+                &regs,
+                &[(4, bad_fmt.to_string())],
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                fallback.storage_textures[0].format, "R32Float",
+                "{bad_fmt}: StorageTextureSlot.format must fall back to R32Float"
+            );
+            let parsed_m = ParsedStage::parse(
+                StageKind::Fragment,
+                "frag".into(),
+                fallback.native_stages.unwrap().fragment.words,
+            )
+            .unwrap();
+            let kept_fmt = parsed_m
+                .types
+                .values()
+                .find_map(|t| match *t {
+                    SpvType::Image {
+                        sampled: 2, format, ..
+                    } => Some(format),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                kept_fmt, 3,
+                "{bad_fmt}: OpTypeImage must stay R32f (3) to match StorageTextureSlot.format"
+            );
+        }
     }
 }
