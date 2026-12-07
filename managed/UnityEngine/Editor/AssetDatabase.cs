@@ -42,6 +42,8 @@ namespace UnityEditor
                 System.Text.RegularExpressions.RegexOptions.Multiline | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
+        internal static bool HasListing => s_Entries != null;
+
         static List<Entry> Entries
         {
             get

@@ -31,6 +31,7 @@ namespace UnityEngine
         internal void ReadStreaming()
         {
             if (m_StreamingRead) return;
+            if (!Native.IsReady && !UnityEditor.AssetDatabase.HasListing) return;
             string path = UnityEditor.AssetDatabase.GetAssetPath(this);
             if (string.IsNullOrEmpty(path) && !string.IsNullOrEmpty(m_AssetGuid))
                 path = UnityEditor.AssetDatabase.GUIDToAssetPath(m_AssetGuid);

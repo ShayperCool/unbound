@@ -826,5 +826,64 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(dxt);
             }
         }
+
+        [Fact]
+        public void DisconnectedAssetBackedTextureDoesNotBreakStreamingInitialization()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var scope = new StreamingScope();
+            var assetGuidTex = new Texture2D(4, 4) { m_AssetGuid = "0123456789abcdef0123456789abcdef" };
+            const string loadedGuid = "fedcba9876543210fedcba9876543210";
+            var loadedTex = new Texture2D(4, 4) { IsPersistentAsset = true };
+            var loadedFile = new Unbound.Runtime.LoadedFile { Guid = loadedGuid, Path = "Assets/StreamingControl.png", MainObject = loadedTex };
+            loadedFile.Objects[2800000] = loadedTex;
+            Unbound.Runtime.AssetDatabaseRuntime.AddLoaded(loadedFile);
+            var streaming = Streaming(64);
+            try
+            {
+                Assert.False(Unbound.Runtime.Native.IsReady);
+                Assert.False(UnityEditor.AssetDatabase.HasListing);
+                QualitySettings.streamingMipmapsActive = true;
+                StepStreamingFrame();
+                Assert.False(assetGuidTex.streamingMipmaps);
+                Assert.Equal(-1, assetGuidTex.calculatedMipmapLevel);
+                Assert.False(loadedTex.streamingMipmaps);
+                Assert.Equal(-1, loadedTex.calculatedMipmapLevel);
+                Assert.Equal(2, streaming.calculatedMipmapLevel);
+                Assert.Equal(2, streaming.desiredMipmapLevel);
+                Assert.True(Texture.streamingTextureCount >= 1UL);
+                Assert.True(Texture.nonStreamingTextureCount >= 2UL);
+
+                // With a test asset listing present (still disconnected), ReadStreaming uses it without calling native.
+                using (UnityEditor.AssetDatabase.ListForTests(
+                    "[{\"guid\":\"0123456789abcdef0123456789abcdef\",\"path\":\"Assets/CookieUnreadable.png\",\"kind\":\"texture\"}]"))
+                {
+                    Assert.True(UnityEditor.AssetDatabase.HasListing);
+                    Assert.False(assetGuidTex.streamingMipmaps);
+                }
+
+                // Control: unmeasured release also reads streamingMipmaps without throwing when disconnected.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var unmeasuredTex = new Texture2D(4, 4) { m_AssetGuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
+                    try
+                    {
+                        Assert.False(unmeasuredTex.streamingMipmaps);
+                        Assert.Equal(-1, unmeasuredTex.calculatedMipmapLevel);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(unmeasuredTex);
+                    }
+                }
+            }
+            finally
+            {
+                Unbound.Runtime.AssetDatabaseRuntime.Invalidate(loadedGuid);
+                Object.DestroyImmediate(streaming);
+                Object.DestroyImmediate(loadedTex, true);
+                Object.DestroyImmediate(assetGuidTex);
+            }
+        }
     }
 }

@@ -243,6 +243,7 @@ namespace UnityEngine
         {
             if (s_TexturesAdded || s_AddingAllTextures) return;
             s_AddingAllTextures = true;
+            bool completed = false;
             try
             {
                 var all = ObjectRegistry.All(typeof(Texture2D));
@@ -254,11 +255,12 @@ namespace UnityEngine
                         AddTextureInternal(tex);
                     }
                 }
+                completed = true;
             }
             finally
             {
                 s_AddingAllTextures = false;
-                s_TexturesAdded = true;
+                if (completed) s_TexturesAdded = true;
             }
         }
 

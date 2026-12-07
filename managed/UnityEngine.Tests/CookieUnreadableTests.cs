@@ -30,33 +30,48 @@ namespace UnityEngine.Tests
         public void AnImportedTextureWithoutReadableTexelsGivesNoEngineTexels()
         {
             var texture = Unreadable();
-            Assert.Null(texture.EnginePixels32OrNull());
-            // The engine's other users keep reading zeros.
-            Assert.Equal(16, Unreadable().EnginePixels32().Length);
-            Assert.NotNull(new Texture2D(4, 4).EnginePixels32OrNull());
+            var other = Unreadable();
+            var readable = new Texture2D(4, 4);
+            try
+            {
+                Assert.Null(texture.EnginePixels32OrNull());
+                // The engine's other users keep reading zeros.
+                Assert.Equal(16, other.EnginePixels32().Length);
+                Assert.NotNull(readable.EnginePixels32OrNull());
+            }
+            finally
+            {
+                Object.DestroyImmediate(readable);
+                Object.DestroyImmediate(other);
+                Object.DestroyImmediate(texture);
+            }
         }
 
         [Fact]
         public void TheBakeSaysAndDropsSuchACookie()
         {
             var go = new GameObject("Sun");
+            var unreadableCookie = Unreadable();
+            var readableCookie = new Texture2D(4, 4);
             try
             {
                 var light = go.AddComponent<Light>();
                 light.type = LightType.Directional;
-                light.cookie = Unreadable();
+                light.cookie = unreadableCookie;
                 var said = new List<string>();
                 var cookie = Cookie.Invoke(null, new object[] { light, 0, "Assets/Lit.unity", 1L, (Action<string, string>)((key, text) => said.Add(text)) });
                 Assert.Null(cookie);
                 Assert.Contains(said, s => s.Contains("cannot read"));
                 // A readable cookie is still applied.
-                light.cookie = new Texture2D(4, 4);
+                light.cookie = readableCookie;
                 said.Clear();
                 Assert.NotNull(Cookie.Invoke(null, new object[] { light, 0, "Assets/Lit.unity", 1L, (Action<string, string>)((key, text) => said.Add(text)) }));
             }
             finally
             {
                 Object.DestroyImmediate(go);
+                Object.DestroyImmediate(readableCookie);
+                Object.DestroyImmediate(unreadableCookie);
             }
         }
     }
