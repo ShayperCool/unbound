@@ -229,9 +229,38 @@ impl<'a> SerializedFile<'a> {
         if nodes.is_empty() {
             bail!("the file has no type tree for object {path_id}");
         }
-        let mut r = Reader::new(self.object_data(path_id)?);
-        let (value, _) = read_node(nodes, 0, &mut r, &self.ref_types)?;
-        Ok(value)
+        let type_children = children_table(nodes);
+        let ref_children: Vec<Vec<Vec<usize>>> = self
+            .ref_types
+            .iter()
+            .map(|r| children_table(&r.nodes))
+            .collect();
+        self.read_with_tables(o, &type_children, &ref_children)
+    }
+
+    fn read_with_tables(
+        &self,
+        o: ObjectInfo,
+        type_children: &[Vec<usize>],
+        ref_children: &[Vec<Vec<usize>>],
+    ) -> Result<Value> {
+        let nodes = &self.types[o.type_index].1;
+        if nodes.is_empty() {
+            bail!("the file has no type tree for object {}", o.path_id);
+        }
+        let slice = self
+            .data
+            .get(o.offset..o.offset + o.size)
+            .context("the object lies outside the file")?;
+        let mut r = Reader::new(slice);
+        read_node(
+            nodes,
+            type_children,
+            0,
+            &mut r,
+            &self.ref_types,
+            ref_children,
+        )
     }
 }
 
@@ -354,47 +383,59 @@ fn parse_type(
     Ok((class_id, nodes, names))
 }
 
-/// The node after `i`'s subtree.
-fn subtree_end(nodes: &[TypeNode], i: usize) -> usize {
-    let level = nodes[i].level;
-    let mut j = i + 1;
-    while j < nodes.len() && nodes[j].level > level {
-        j += 1;
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
     }
-    j
+    String::from_utf8(out).expect("hex digits are valid UTF-8")
 }
 
-fn children(nodes: &[TypeNode], i: usize) -> Vec<usize> {
-    let level = nodes[i].level;
-    let end = subtree_end(nodes, i);
-    (i + 1..end)
-        .filter(|&j| nodes[j].level == level + 1)
-        .collect()
+/// Precomputes direct child indices for every node in a type tree in O(n) time.
+fn children_table(nodes: &[TypeNode]) -> Vec<Vec<usize>> {
+    let mut table = vec![Vec::new(); nodes.len()];
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        while stack.last().is_some_and(|&(lvl, _)| lvl >= node.level) {
+            stack.pop();
+        }
+        if let Some(&(parent_lvl, parent)) = stack.last()
+            && parent_lvl + 1 == node.level
+        {
+            table[parent].push(i);
+        }
+        stack.push((node.level, i));
+    }
+    table
 }
 
 fn read_node(
     nodes: &[TypeNode],
+    kids_table: &[Vec<usize>],
     i: usize,
     r: &mut Reader,
     refs: &[RefType],
-) -> Result<(Value, usize)> {
+    ref_children: &[Vec<Vec<usize>>],
+) -> Result<Value> {
     let node = &nodes[i];
-    let kids = children(nodes, i);
+    let kids = &kids_table[i];
     let value = if node.type_name == "TypelessData" {
         // Raw bytes (texture image data): a count, then the bytes.
         let count = r.i32()?.max(0) as usize;
-        Value::Scalar(r.bytes(count)?.iter().map(|b| format!("{b:02x}")).collect())
+        Value::Scalar(encode_hex(r.bytes(count)?))
     } else if kids.is_empty() {
         read_leaf(&node.type_name, r)?
     } else if nodes[kids[0]].type_name == "Array" {
         let array = kids[0];
-        let array_kids = children(nodes, array);
+        let array_kids = &kids_table[array];
         let element = *array_kids
             .get(1)
             .context("an array without an element type")?;
         let count = r.i32()?.max(0) as usize;
         let element_type = nodes[element].type_name.as_str();
-        let value = if children(nodes, element).is_empty()
+        let value = if kids_table[element].is_empty()
             && matches!(element_type, "char" | "UInt8" | "SInt8")
         {
             let bytes = r.bytes(count)?;
@@ -404,20 +445,25 @@ fn read_node(
                     Ok(text) => Value::Scalar(text.to_string()),
                     Err(_) => {
                         let mut raw = Map::default();
-                        raw.0.push((
-                            "_bytes".into(),
-                            Value::Scalar(bytes.iter().map(|b| format!("{b:02x}")).collect()),
-                        ));
+                        raw.0
+                            .push(("_bytes".into(), Value::Scalar(encode_hex(bytes))));
                         Value::Map(raw)
                     }
                 }
             } else {
-                Value::Scalar(bytes.iter().map(|b| format!("{b:02x}")).collect())
+                Value::Scalar(encode_hex(bytes))
             }
         } else {
             let mut items = Vec::with_capacity(count.min(1 << 16));
             for _ in 0..count {
-                items.push(read_node(nodes, element, r, refs)?.0);
+                items.push(read_node(
+                    nodes,
+                    kids_table,
+                    element,
+                    r,
+                    refs,
+                    ref_children,
+                )?);
             }
             Value::Seq(items)
         };
@@ -427,11 +473,12 @@ fn read_node(
         value
     } else {
         let mut map = Map::default();
-        for k in kids {
-            let (v, _) = if nodes[k].type_name == REFERENCED_DATA {
-                read_referenced(&map, &nodes[k], r, refs)
+        map.0.reserve(kids.len());
+        for &k in kids {
+            let v = if nodes[k].type_name == REFERENCED_DATA {
+                read_referenced(&map, &nodes[k], r, refs, ref_children)
             } else {
-                read_node(nodes, k, r, refs)
+                read_node(nodes, kids_table, k, r, refs, ref_children)
             }
             .with_context(|| format!("field `{}` ({})", nodes[k].name, nodes[k].type_name))?;
             map.0.push((nodes[k].name.clone(), v));
@@ -441,7 +488,7 @@ fn read_node(
     if node.meta_flag & ALIGN != 0 {
         r.align();
     }
-    Ok((value, subtree_end(nodes, i)))
+    Ok(value)
 }
 
 /// The node type of a managed reference's data: its layout is its type's, which the entry's
@@ -457,7 +504,8 @@ fn read_referenced(
     node: &TypeNode,
     r: &mut Reader,
     refs: &[RefType],
-) -> Result<(Value, usize)> {
+    ref_children: &[Vec<Vec<usize>>],
+) -> Result<Value> {
     let name = |key: &str| {
         entry
             .get("type")
@@ -470,9 +518,10 @@ fn read_referenced(
     let value = if class.is_empty() {
         Value::Null
     } else {
-        let ty = refs
+        let (ref_idx, ty) = refs
             .iter()
-            .find(|t| t.class == class && t.namespace == namespace && t.assembly == assembly)
+            .enumerate()
+            .find(|(_, t)| t.class == class && t.namespace == namespace && t.assembly == assembly)
             .with_context(|| {
                 format!("no type tree for the referenced type {namespace}.{class} ({assembly})")
             })?;
@@ -481,14 +530,16 @@ fn read_referenced(
         }
         // A referenced type's tree ends with the registry of the object holding it, which its
         // data does not repeat.
+        let kids_table = &ref_children[ref_idx];
         let mut map = Map::default();
-        for k in children(&ty.nodes, 0) {
+        for &k in &kids_table[0] {
             if ty.nodes[k].type_name == REGISTRY {
                 continue;
             }
-            let (v, _) = read_node(&ty.nodes, k, r, refs).with_context(|| {
-                format!("field `{}` ({})", ty.nodes[k].name, ty.nodes[k].type_name)
-            })?;
+            let v =
+                read_node(&ty.nodes, kids_table, k, r, refs, ref_children).with_context(|| {
+                    format!("field `{}` ({})", ty.nodes[k].name, ty.nodes[k].type_name)
+                })?;
             map.0.push((ty.nodes[k].name.clone(), v));
         }
         if ty.nodes[0].meta_flag & ALIGN != 0 {
@@ -499,7 +550,7 @@ fn read_referenced(
     if node.meta_flag & ALIGN != 0 {
         r.align();
     }
-    Ok((value, 0))
+    Ok(value)
 }
 
 fn read_leaf(type_name: &str, r: &mut Reader) -> Result<Value> {
@@ -545,14 +596,24 @@ pub fn documents_with(
     guid_of: impl Fn(&External) -> String,
 ) -> Result<Vec<unbound_yaml::Document>> {
     let file = SerializedFile::parse(data)?;
+    let type_children: Vec<Vec<Vec<usize>>> = file
+        .types
+        .iter()
+        .map(|(_, nodes)| children_table(nodes))
+        .collect();
+    let ref_children: Vec<Vec<Vec<usize>>> = file
+        .ref_types
+        .iter()
+        .map(|r| children_table(&r.nodes))
+        .collect();
     let mut docs = Vec::with_capacity(file.objects.len());
-    for o in &file.objects {
+    for &o in &file.objects {
         let type_name = file.types[o.type_index]
             .1
             .first()
             .map(|n| n.type_name.clone())
             .with_context(|| format!("object {} has no type tree", o.path_id))?;
-        let mut body = file.read(o.path_id)?;
+        let mut body = file.read_with_tables(o, &type_children[o.type_index], &ref_children)?;
         yaml_references(&mut body, &file.externals, &guid_of);
         docs.push(unbound_yaml::Document {
             class_id: o.class_id,
@@ -655,5 +716,54 @@ impl<'a> Reader<'a> {
 
     pub fn align(&mut self) {
         self.at = (self.at + 3) & !3;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_hex_matches_lowercase_byte_formatting() {
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let expected: String = all_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(encode_hex(&all_bytes), expected);
+        assert_eq!(encode_hex(&[]), "");
+        let large = vec![0xab; 65_536];
+        let hex = encode_hex(&large);
+        assert_eq!(hex.len(), large.len() * 2);
+        assert!(hex.starts_with("abababab"));
+        assert!(hex.ends_with("abababab"));
+    }
+
+    #[test]
+    fn children_table_matches_nested_levels_and_level_gaps() {
+        let node = |level: u8| TypeNode {
+            level,
+            type_name: String::new(),
+            name: String::new(),
+            byte_size: 0,
+            meta_flag: 0,
+        };
+        let nodes = vec![
+            node(0), // 0: root -> children [1, 4, 6]
+            node(1), // 1 -> children [2, 3]
+            node(2), // 2
+            node(2), // 3
+            node(1), // 4 -> level jump to 3 (skipped), child [5] is not direct
+            node(3), // 5
+            node(1), // 6 -> child [7]
+            node(2), // 7
+        ];
+        let table = children_table(&nodes);
+        assert_eq!(table[0], vec![1, 4, 6]);
+        assert_eq!(table[1], vec![2, 3]);
+        assert!(table[2].is_empty());
+        assert!(table[3].is_empty());
+        assert!(table[4].is_empty());
+        assert!(table[5].is_empty());
+        assert_eq!(table[6], vec![7]);
+        assert!(table[7].is_empty());
+        assert!(children_table(&[]).is_empty());
     }
 }
