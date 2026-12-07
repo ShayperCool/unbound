@@ -1,0 +1,13 @@
+[package]
+name = "unbound-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The engine links the rlib; managed unit tests may load the cdylib (`unbound_world_api`).
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+rayon.workspace = true
+unbound-jobs.workspace = true

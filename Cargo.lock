@@ -5034,6 +5034,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbound-world"
+version = "0.2.0"
+dependencies = [
+ "rayon",
+ "unbound-jobs",
+]
+
+[[package]]
 name = "unbound-yaml"
 version = "0.2.0"
 dependencies = [

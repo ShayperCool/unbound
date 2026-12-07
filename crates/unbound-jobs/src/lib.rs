@@ -19,6 +19,19 @@ mod tests;
 
 pub use workers::{max_workers, processor_count, thread_index, worker_count};
 
+/// Runs `f` inside the job workers' Rayon pool, or inline on the calling thread when no workers
+/// are active or the caller is already on a current worker.
+pub fn run_on_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    if workers::on_current_worker() {
+        return f();
+    }
+    if let Some(pool) = workers::pool() {
+        pool.install(f)
+    } else {
+        f()
+    }
+}
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
