@@ -1,0 +1,28 @@
+{
+  "commands": [
+    "python3 tests/projects/geomtess/run.py check",
+    "python3 tests/projects/geomtess/run.py check --device vulkan"
+  ],
+  "summary": "\\d+/\\d+ records match.*",
+  "engine_paths": [
+    "vendor/wgpu-sampler/",
+    "crates/unbound-shaders/src/stages.rs",
+    "crates/unbound-shaders/src/targets.rs",
+    "crates/unbound-shaders/src/lib.rs",
+    "crates/unbound-runtime/src/render_commands.rs",
+    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-app/src/shaderlab.rs",
+    "crates/unbound-app/src/materials.rs",
+    "crates/unbound-app/src/render/mod.rs",
+    "crates/unbound-app/src/render/resources.rs",
+    "crates/unbound-app/src/render/pipelines.rs",
+    "crates/unbound-app/src/render/compiled.rs",
+    "crates/unbound-app/src/render/executor.rs",
+    "managed/UnityEngine/Graphics/CommandStream.cs",
+    "managed/UnityEngine/Platform/SystemInfo.cs",
+    "managed/UnityEngine/Runtime/GraphicsDeviceProfile.cs",
+    "tests/projects/geomtess/",
+    "tests/projects/nativegfx/",
+    "tests/projects/uitk/"
+  ]
+}
