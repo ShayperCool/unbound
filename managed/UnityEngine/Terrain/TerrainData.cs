@@ -400,6 +400,25 @@ namespace UnityEngine
             return sum.normalized;
         }
 
+        /// <summary>Weight sum across one axis of the 3x3 Sobel gradient kernel (2 × (1 + 2 + 1)).</summary>
+        internal const float SobelNormalUpWeight = 8f;
+
+        /// <summary>Unit surface normal from the eight 3×3 Sobel neighbour heights in world units
+        /// and the cell spacing along X and Z.</summary>
+        internal static Vector3 SobelNormal(
+            float h00, float h01, float h02,
+            float h10, float h12,
+            float h20, float h21, float h22,
+            float cellX, float cellZ)
+        {
+            float dx = -2f * h01 - h00 - h02 + h20 + 2f * h21 + h22;
+            float dz = -2f * h10 - h00 - h20 + h02 + 2f * h12 + h22;
+            float nx = cellX != 0f ? -(dx / cellX) : 0f;
+            float nz = cellZ != 0f ? -(dz / cellZ) : 0f;
+            float len = (float)Math.Sqrt(nx * nx + SobelNormalUpWeight * SobelNormalUpWeight + nz * nz);
+            return new Vector3(nx / len, SobelNormalUpWeight / len, nz / len);
+        }
+
         public Vector3 GetInterpolatedNormal(float x, float y)
         {
             float fx = Mathf.Clamp01(x) * (m_Resolution - 1), fy = Mathf.Clamp01(y) * (m_Resolution - 1);

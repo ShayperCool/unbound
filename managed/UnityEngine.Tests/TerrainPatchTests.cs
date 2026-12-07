@@ -620,5 +620,164 @@ namespace UnityEngine.Tests
             Assert.NotSame(afterMoveY, afterDisconnect);
             Assert.Same(afterDisconnect, CollectOnce());
         }
+
+        /// <summary>Mixed-resolution and mismatched-size neighbours do not cross-sample raw indices,
+        /// avoiding false slopes along a seam whose grid spacing differs.</summary>
+        [Fact]
+        public void MixedResolutionNeighborsDoNotIntroduceFalseSlope()
+        {
+            Terrain MakeZRamp(string name, int resolution, Vector3 size, Vector3 pos)
+            {
+                var data = new TerrainData { heightmapResolution = resolution };
+                m_Objects.Add(data);
+                data.size = size;
+                var heights = new float[resolution, resolution];
+                for (int z = 0; z < resolution; z++)
+                {
+                    float h = 0.1f + 0.3f * z / (resolution - 1);
+                    for (int x = 0; x < resolution; x++) heights[z, x] = h;
+                }
+                data.SetHeights(0, 0, heights);
+                var go = new GameObject(name);
+                m_Objects.Add(go);
+                go.transform.position = pos;
+                go.SetActive(false);
+                var t = go.AddComponent<Terrain>();
+                t.allowAutoConnect = false;
+                t.terrainData = data;
+                go.SetActive(true);
+                return t;
+            }
+
+            var west = MakeZRamp("west-33", 33, new Vector3(32f, 10f, 32f), Vector3.zero);
+            var east65 = MakeZRamp("east-65", 65, new Vector3(32f, 10f, 32f), new Vector3(32f, 0f, 0f));
+            var eastWide = MakeZRamp("east-wide", 33, new Vector3(64f, 10f, 32f), new Vector3(32f, 0f, 0f));
+
+            // Pure Z ramp has zero X slope everywhere; mismatched resolution must not invent one.
+            var unconnected = TerrainRenderer.PatchVertexNormal(west, west.terrainData, 32, 16);
+            Assert.True(Math.Abs(unconnected.x) < 1e-5f);
+
+            west.SetNeighbors(null, null, east65, null);
+            east65.SetNeighbors(west, null, null, null);
+            var mixedRes = TerrainRenderer.PatchVertexNormal(west, west.terrainData, 32, 16);
+            Assert.True(Math.Abs(mixedRes.x) < 1e-5f, $"mixed resolution introduced false X slope: {mixedRes}");
+            Assert.True((mixedRes - unconnected).magnitude < 1e-5f);
+
+            west.SetNeighbors(null, null, eastWide, null);
+            eastWide.SetNeighbors(west, null, null, null);
+            var mixedSize = TerrainRenderer.PatchVertexNormal(west, west.terrainData, 32, 16);
+            Assert.True(Math.Abs(mixedSize.x) < 1e-5f, $"mismatched size introduced false X slope: {mixedSize}");
+        }
+
+        /// <summary>Large world Y elevation preserves local height precision for both freshly built
+        /// and previously cached terrain patches.</summary>
+        [Fact]
+        public void HighElevationPreservesLocalNormalsFreshAndCached()
+        {
+            Terrain MakeRamp(string name, float y)
+            {
+                var data = new TerrainData { heightmapResolution = 33 };
+                m_Objects.Add(data);
+                data.size = new Vector3(32f, 1f, 32f);
+                var heights = new float[33, 33];
+                for (int z = 0; z < 33; z++)
+                    for (int x = 0; x < 33; x++)
+                        heights[z, x] = x / 32f;
+                data.SetHeights(0, 0, heights);
+                var go = new GameObject(name);
+                m_Objects.Add(go);
+                go.transform.position = new Vector3(0f, y, 0f);
+                go.SetActive(false);
+                var t = go.AddComponent<Terrain>();
+                t.allowAutoConnect = false;
+                t.terrainData = data;
+                go.SetActive(true);
+                return t;
+            }
+
+            const float HighY = 16777216f;
+            var atZero = MakeRamp("elev-zero", 0f);
+            var freshHigh = MakeRamp("elev-fresh-high", HighY);
+
+            var expected = TerrainRenderer.PatchVertexNormal(atZero, atZero.terrainData, 16, 16);
+            var freshNormal = TerrainRenderer.PatchVertexNormal(freshHigh, freshHigh.terrainData, 16, 16);
+            Assert.True(Math.Abs(expected.x) > 0.02f);
+            Assert.True((freshNormal - expected).magnitude < 1e-5f, $"fresh high-Y normal lost slope: {freshNormal} vs {expected}");
+
+            // Build cached mesh at Y=0, then translate to HighY; cached mesh and freshly built mesh agree.
+            var shader = Shader.Create("Unbound Tests/Terrain HighY", 2000);
+            var material = new Material(shader);
+            m_Objects.Add(material);
+            atZero.materialTemplate = material;
+            freshHigh.materialTemplate = material;
+            var draws = new List<FrameBuilder.DrawItem>();
+            atZero.Renderer.CollectDraws(Looking(new Vector3(16f, 20f, -20f), new Vector3(16f, 0f, 16f)), draws);
+            atZero.transform.position = new Vector3(0f, HighY, 0f);
+            draws.Clear();
+            atZero.Renderer.CollectDraws(Looking(new Vector3(16f, HighY + 20f, -20f), new Vector3(16f, HighY, 16f)), draws);
+            draws.Clear();
+            freshHigh.Renderer.CollectDraws(Looking(new Vector3(16f, HighY + 20f, -20f), new Vector3(16f, HighY, 16f)), draws);
+
+            var cachedMesh = atZero.Renderer.PatchesOf(atZero.terrainData).Meshes.Values.First();
+            var freshMesh = freshHigh.Renderer.PatchesOf(freshHigh.terrainData).Meshes.Values.First();
+            Assert.Equal(cachedMesh.normals.Length, freshMesh.normals.Length);
+            for (int i = 0; i < cachedMesh.normals.Length; i++)
+                Assert.True((cachedMesh.normals[i] - freshMesh.normals[i]).magnitude < 1e-5f, $"vertex {i}: {cachedMesh.normals[i]} vs {freshMesh.normals[i]}");
+        }
+
+        /// <summary>Moving connected tiles together reuses all cached patch meshes; editing one
+        /// neighbour invalidates only border patches touching that neighbour and keeps interior
+        /// patch meshes cached.</summary>
+        [Fact]
+        public void CommonMotionReusesCacheAndNeighborEditsKeepInteriorPatches()
+        {
+            var (west, westData) = Bumpy(65, 0.3f, 0f);
+            var (east, eastData) = Bumpy(65, 0.3f, 256f);
+            var shader = Shader.Create("Unbound Tests/Terrain Selective Cache", 2000);
+            var material = new Material(shader);
+            m_Objects.Add(material);
+            west.materialTemplate = material;
+            west.heightmapPixelError = 1f;
+            east.heightmapPixelError = 1f;
+            west.SetNeighbors(null, null, east, null);
+            east.SetNeighbors(west, null, null, null);
+
+            var draws = new List<FrameBuilder.DrawItem>();
+            void CollectAtY(float y)
+            {
+                draws.Clear();
+                west.Renderer.CollectDraws(Looking(new Vector3(128f, y + 60f, -20f), new Vector3(128f, y, 128f)), draws);
+                Assert.NotEmpty(draws);
+            }
+
+            CollectAtY(0f);
+            var tree = west.Renderer.PatchesOf(westData);
+            // At pixelError=1 with bumpy 65x65 (4x4 finest patches), find both an interior (1,1) and east-border (3,*) level-0 patch.
+            KeyValuePair<long, Mesh> FindPatch(Func<int, int, int, bool> pred) =>
+                tree.Meshes.First(kv =>
+                {
+                    long packed = kv.Key >> 4;
+                    int x = (int)(packed & 0xFFFFFL);
+                    int z = (int)((packed >> 20) & 0xFFFFFL);
+                    int level = (int)(packed >> 40);
+                    return pred(level, x, z);
+                });
+
+            var interiorBefore = FindPatch((lvl, x, z) => lvl == 0 && x > 0 && x < 3 && z > 0 && z < 3);
+            var eastBorderBefore = FindPatch((lvl, x, z) => lvl == 0 && x == 3);
+
+            // Moving both connected tiles together vertically reuses every cached patch mesh.
+            west.transform.position = new Vector3(0f, 15f, 0f);
+            east.transform.position = new Vector3(256f, 15f, 0f);
+            CollectAtY(15f);
+            Assert.Same(interiorBefore.Value, tree.Meshes[interiorBefore.Key]);
+            Assert.Same(eastBorderBefore.Value, tree.Meshes[eastBorderBefore.Key]);
+
+            // Editing the east neighbour invalidates the east-border patch while keeping the interior patch cached.
+            eastData.SetHeights(1, 16, new float[,] { { 0.95f } });
+            CollectAtY(15f);
+            Assert.Same(interiorBefore.Value, tree.Meshes[interiorBefore.Key]);
+            Assert.NotSame(eastBorderBefore.Value, tree.Meshes[eastBorderBefore.Key]);
+        }
     }
 }

@@ -143,15 +143,18 @@ namespace UnityEngine
         {
             var size = data.size;
             float cells = Mathf.Max(1, resolution - 1);
-            float scaleX = size.y / (size.x / cells), scaleZ = size.y / (size.z / cells);
-            float H(int x, int y) => data.RawHeight(x, y) / (float)TerrainData.MaxHeight;
+            float cellX = size.x / cells, cellZ = size.z / cells;
+            float heightUnit = size.y / TerrainData.MaxHeight;
+            float H(int x, int y) => data.RawHeight(x, y) * heightUnit;
             for (int y = 0; y < resolution; y++)
             {
                 for (int x = 0; x < resolution; x++)
                 {
-                    float dx = (H(x + 1, y - 1) + 2 * H(x + 1, y) + H(x + 1, y + 1) - H(x - 1, y - 1) - 2 * H(x - 1, y) - H(x - 1, y + 1)) / 8;
-                    float dz = (H(x - 1, y + 1) + 2 * H(x, y + 1) + H(x + 1, y + 1) - H(x - 1, y - 1) - 2 * H(x, y - 1) - H(x + 1, y - 1)) / 8;
-                    var n = new Vector3(-dx * scaleX, 1, -dz * scaleZ).normalized;
+                    var n = TerrainData.SobelNormal(
+                        H(x - 1, y - 1), H(x - 1, y), H(x - 1, y + 1),
+                        H(x, y - 1), H(x, y + 1),
+                        H(x + 1, y - 1), H(x + 1, y), H(x + 1, y + 1),
+                        cellX, cellZ);
                     texels[y * resolution + x] = new Color32(Channel(n.x), Channel(n.y), Channel(n.z), 255);
                 }
             }
