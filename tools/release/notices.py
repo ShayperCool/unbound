@@ -26,7 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 LICENSE_NAME = re.compile(
     r'(?:^|[-_.])(licen[cs]e|copying|notice|unlicense|copyright|third-?party-?notices)', re.I)
-NOT_TEXT = {'.html', '.htm', '.rs', '.py', '.c', '.h', '.cpp', '.cs', '.json', '.toml', '.yml', '.sh', '.cmake'}
+NOT_TEXT = {'.html', '.htm', '.rs', '.py', '.c', '.h', '.cpp', '.cs', '.cfg', '.json', '.toml', '.yml', '.sh', '.cmake'}
 SKIP_DIRS = {'test', 'tests', 'testdata', 'examples', 'docs', 'doc', 'benches', '.git'}
 
 
@@ -151,9 +151,10 @@ def fetched_native_dir(directory):
 
 
 def native_section():
-    section = Section('Vendored native libraries',
-                      'Compiled from `native/`: PhysX, NvCloth, libtess2 and Mbed TLS into the '
-                      '`unbound_physx` library in `managed/`, the others into `bin/unbound`.')
+    section = Section('Native libraries',
+                      'Compiled from `native/` (vendored or fetched at build time): PhysX, '
+                      'NvCloth, libtess2 and Mbed TLS into the `unbound_physx` library in '
+                      '`managed/`, the others into `bin/unbound`.')
     for directory in sorted((ROOT / 'native').iterdir()):
         if not directory.is_dir() or directory.name == '__pycache__' or directory.name.startswith('.'):
             continue
