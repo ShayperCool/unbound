@@ -336,11 +336,11 @@ namespace Unbound.Runtime
         /// on its culling mask that can shade what the camera sees, into <see cref="s_Casters"/>.
         /// They count as rendered (visible), after the camera's own renderers (measured:
         /// tests/projects/messages, a caster above the view and a ShadowsOnly one are visible).</summary>
-        static void CollectCasters(Light light, CameraContext context)
+        internal static void CollectCasters(Light light, CameraContext context)
         {
             s_Casters.Clear();
             using var stripShadows = new StripShadowScope(context, true, light);
-            var culling = Culler.ForCamera(context.Camera, context.Position, context.Forward);
+            var culling = Culler.ForContext(context);
             foreach (var renderer in RenderRegistry.Renderers)
             {
                 if (!renderer || !(IsMeshLike(renderer) || renderer is LineRenderer || renderer is TrailRenderer) || renderer.forceRenderingOff) continue;
@@ -349,9 +349,9 @@ namespace Unbound.Runtime
                 // Only what the camera's layers show casts shadows (measured:
                 // tests/projects/messages, a caster outside the culling mask is not visible).
                 int layer = 1 << renderer.m_GameObject.m_Layer;
-                if ((light.cullingMask & layer) == 0 || (context.Camera.cullingMask & layer) == 0) continue;
+                if ((light.cullingMask & layer) == 0 || (context.CullingMask & layer) == 0) continue;
                 // A LOD group casts the shadows of the level the camera draws.
-                if (!LODGroup.Drawn(renderer, context.Camera, context.Position)) continue;
+                if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
                 bool seen = culling.SeesCaster(renderer, light);
                 if (seen) renderer.MarkRendered();
                 else if (Culler.TrustsBounds(renderer)) continue;
@@ -359,8 +359,8 @@ namespace Unbound.Runtime
                 catch (Exception e) { Debug.LogException(e, renderer); }
             }
             // Graphics.DrawMesh draws that cast shadows.
-            var camDistances = Compat.RenderingMeasured ? context.Camera.layerCullDistances : null;
-            bool spherical = Compat.RenderingMeasured && context.Camera.layerCullSpherical;
+            var camDistances = Compat.RenderingMeasured ? context.LayerCullDistances : null;
+            bool spherical = Compat.RenderingMeasured && context.LayerCullSpherical;
             foreach (var item in s_Queued)
             {
                 if (item.Lighting.Cast == ShadowCastingMode.Off || (light.cullingMask & (1 << item.Layer)) == 0) continue;
@@ -370,6 +370,8 @@ namespace Unbound.Runtime
             }
             for (int i = 0; i < s_Casters.Count; i++) s_Casters[i].Material.Sync(profileDraw: false);
         }
+
+        internal static List<DrawItem> CollectedCastersForTests => s_Casters;
 
         internal static bool BuiltinSeesShadowSplit(in DrawItem source, in ShadowSplitData split)
         {

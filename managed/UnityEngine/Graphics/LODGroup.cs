@@ -376,6 +376,14 @@ namespace UnityEngine
             return group.Draws(renderer, camera, cameraPosition);
         }
 
+        /// <summary>Whether a camera with snapshotted LOD parameters draws a renderer.</summary>
+        internal static bool Drawn(Renderer renderer, in CameraLodParams camera)
+        {
+            var group = renderer.m_LODGroup;
+            if (group == null || !group) return true;
+            return group.Draws(renderer, in camera, 0);
+        }
+
         /// <summary>Fast culling path using precomputed camera LOD parameters and per-cull level caching.</summary>
         internal bool Draws(Renderer renderer, in CameraLodParams camera, int cullPass)
         {

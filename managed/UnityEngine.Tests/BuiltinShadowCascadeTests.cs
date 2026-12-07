@@ -457,6 +457,20 @@ namespace UnityEngine.Tests
                 Assert.DoesNotContain("unity_LightColor", draws[1].Props);
                 Assert.Equal(2, draws[2].Pass);
                 Assert.Contains("_LightColor0", draws[2].Props);
+
+                // Sequential draws reuse static Vector4[] buffers in ForwardLights, yet each draw
+                // must serialize its own light colors directly into GfxStream without aliasing.
+                dir.color = Color.blue;
+                ForwardLights.BeginCamera(cam);
+                int startSecond = GfxStream.RecordedLength;
+                FrameBuilder.EmitItemsForTests(item, Matrix4x4.identity);
+                byte[] streamSecond = GfxStream.CopyForTests(startSecond);
+                var secondDraws = ParseDraws(streamSecond);
+                Assert.Equal(3, secondDraws.Count);
+                Assert.Equal(1f, draws[0].FirstVector4["unity_LightColor"].x, 3);
+                Assert.Equal(1f, draws[0].FirstVector4["unity_LightColor"].y, 3);
+                Assert.Equal(0f, secondDraws[0].FirstVector4["unity_LightColor"].x, 3);
+                Assert.Equal(1f, secondDraws[0].FirstVector4["unity_LightColor"].z, 3);
             }
             finally
             {
@@ -474,9 +488,109 @@ namespace UnityEngine.Tests
             }
         }
 
-        static List<(int Pass, HashSet<string> Props)> ParseDraws(byte[] stream)
+        [Fact]
+        public void CollectCastersUsesSnapshottedFrustumAndLodAfterOnPreRenderMutation()
         {
-            var result = new List<(int, HashSet<string>)>();
+            var camGo = new GameObject("caster cam");
+            var dirGo = new GameObject("caster sun");
+            var frustumGo = new GameObject("frustum caster");
+            var lodGo = new GameObject("lod caster");
+            var lodChild0 = new GameObject("lod0");
+            var lodChild1 = new GameObject("lod1");
+            Mesh mesh = null;
+            Shader shader = null;
+            Material mat = null;
+            var savedStream = GfxStream.Current;
+            try
+            {
+                mesh = new Mesh();
+                mesh.vertices = new[] { new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.5f, -0.5f, 0f), new Vector3(0f, 0.5f, 0f) };
+                mesh.triangles = new[] { 0, 1, 2 };
+                mesh.RecalculateBounds();
+                shader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"Tests/CasterSnap\" { SubShader { Pass {} } }");
+                mat = new Material(shader);
+
+                MeshRenderer AddCaster(GameObject target, Vector3 pos)
+                {
+                    target.transform.position = pos;
+                    target.AddComponent<MeshFilter>().sharedMesh = mesh;
+                    var r = target.AddComponent<MeshRenderer>();
+                    r.sharedMaterial = mat;
+                    r.shadowCastingMode = ShadowCastingMode.On;
+                    return r;
+                }
+
+                // At (4, 0, 5), angle from +Z is ~38.7°: inside 90° FOV (half-angle 45°), outside 30° FOV (half-angle 15°).
+                var frustumCaster = AddCaster(frustumGo, new Vector3(4f, 0f, 5f));
+
+                // LOD group at z = 5, size = 1: at 90° FOV screen height is 1/(5*2*tan(45°)) = 0.10 (LOD1),
+                // while at 30° FOV screen height is 1/(5*2*tan(15°)) = 0.373 (LOD0).
+                lodGo.transform.position = new Vector3(0f, 0f, 5f);
+                lodChild0.transform.SetParent(lodGo.transform, false);
+                lodChild1.transform.SetParent(lodGo.transform, false);
+                var lod0Renderer = AddCaster(lodChild0, new Vector3(0f, 0f, 5f));
+                var lod1Renderer = AddCaster(lodChild1, new Vector3(0f, 0f, 5f));
+                var lodGroup = lodGo.AddComponent<LODGroup>();
+                lodGroup.size = 1f;
+                lodGroup.SetLODs(new[]
+                {
+                    new LOD(0.25f, new Renderer[] { lod0Renderer }),
+                    new LOD(0.05f, new Renderer[] { lod1Renderer }),
+                });
+
+                var dir = dirGo.AddComponent<Light>();
+                dir.type = LightType.Directional;
+                dir.shadows = LightShadows.Hard;
+                // Point the light slightly toward -Z so the right frustum plane faces away from
+                // the light and actively culls casters outside the camera frustum.
+                dirGo.transform.rotation = Quaternion.Euler(45f, 180f, 0f);
+
+                var cam = camGo.AddComponent<Camera>();
+                cam.aspect = 1f;
+                cam.fieldOfView = 90f;
+                cam.nearClipPlane = 0.3f;
+                cam.farClipPlane = 100f;
+                camGo.transform.position = Vector3.zero;
+                camGo.transform.rotation = Quaternion.identity;
+
+                var ctx90 = FrameBuilder.ContextOf(cam);
+
+                // Mutate live FOV as OnPreRender might do: caster collection using ctx90 must keep
+                // both the 90° frustum caster and the 90° LOD1 renderer.
+                cam.fieldOfView = 30f;
+
+                FrameBuilder.CollectCasters(dir, ctx90);
+                Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
+                Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
+                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
+
+                // Control: a context snapshotted at 30° FOV rejects the edge caster and picks LOD0.
+                var ctx30 = FrameBuilder.ContextOf(cam);
+                FrameBuilder.CollectCasters(dir, ctx30);
+                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
+                Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
+                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
+            }
+            finally
+            {
+                FrameBuilder.CollectedCastersForTests.Clear();
+                GfxStream.Restore(savedStream);
+                GfxStream.Flush();
+                if (mat != null) Object.DestroyImmediate(mat);
+                if (shader != null) Object.DestroyImmediate(shader);
+                if (mesh != null) Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(lodChild1);
+                Object.DestroyImmediate(lodChild0);
+                Object.DestroyImmediate(lodGo);
+                Object.DestroyImmediate(frustumGo);
+                Object.DestroyImmediate(dirGo);
+                Object.DestroyImmediate(camGo);
+            }
+        }
+
+        static List<(int Pass, HashSet<string> Props, Dictionary<string, Vector4> FirstVector4)> ParseDraws(byte[] stream)
+        {
+            var result = new List<(int, HashSet<string>, Dictionary<string, Vector4>)>();
             int pos = 0;
             while (pos < stream.Length)
             {
@@ -496,6 +610,7 @@ namespace UnityEngine.Tests
                     uint count = BitConverter.ToUInt32(stream, pos);
                     pos += 4;
                     var props = new HashSet<string>();
+                    var firstVec4 = new Dictionary<string, Vector4>();
                     for (uint p = 0; p < count; p++)
                     {
                         int nlen = BitConverter.ToInt32(stream, pos);
@@ -513,9 +628,17 @@ namespace UnityEngine.Tests
                             case GfxStream.MatrixKind: pos += 64; break;
                             case GfxStream.BufferKind: pos += 8; break;
                             case GfxStream.ArrayKind:
-                                pos += 4; // components
+                                int comps = BitConverter.ToInt32(stream, pos);
+                                pos += 4;
                                 int floats = BitConverter.ToInt32(stream, pos);
-                                pos += 4 + floats * 4;
+                                pos += 4;
+                                if (comps == 4 && floats >= 4)
+                                    firstVec4[name] = new Vector4(
+                                        BitConverter.ToSingle(stream, pos),
+                                        BitConverter.ToSingle(stream, pos + 4),
+                                        BitConverter.ToSingle(stream, pos + 8),
+                                        BitConverter.ToSingle(stream, pos + 12));
+                                pos += floats * 4;
                                 break;
                             case GfxStream.SharedArrayKind:
                                 pos += 8; // id + components
@@ -527,7 +650,7 @@ namespace UnityEngine.Tests
                                 throw new InvalidOperationException($"Unexpected property kind {kind}");
                         }
                     }
-                    result.Add((pass, props));
+                    result.Add((pass, props, firstVec4));
                     continue;
                 }
                 throw new InvalidOperationException($"Unexpected GfxStream op {op} at {pos - 1}");

@@ -830,6 +830,7 @@ namespace Unbound.Runtime
             internal ulong Texture;
             internal uint Components;
             internal float[] Array;
+            internal Vector4[] VectorArray;
             /// <summary>A shared array (<see cref="SharedArrayKind"/>): defined in the stream, or
             /// referenced when it is already (decided when written: resolving can hand over).</summary>
             internal SharedArray Shared;
@@ -914,6 +915,7 @@ namespace Unbound.Runtime
                         case ComputeBuffer or GraphicsBuffer: value.Kind = BufferKind; value.Texture = Material.BufferHandle(p.Value); break;
                         case GraphicsBufferHandle h: value.Kind = BufferKind; value.Texture = h.value; break;
                         case SharedArray shared: value.Kind = SharedArrayKind; value.Shared = shared; break;
+                        case Vector4[] vs: value.Kind = ArrayKind; value.Components = 4; value.VectorArray = vs; break;
                         default:
                             if (!ArrayData(p.Value, out value.Components, out value.Array)) continue;
                             value.Kind = ArrayKind;
@@ -970,7 +972,8 @@ namespace Unbound.Runtime
                     case TextureKind: U64(p.Texture); Vec4(new Vector4(1, 1, 0, 0)); break;
                     case BufferKind: U64(p.Texture); break;
                     case ArrayKind:
-                        Floats(p.Components, p.Array);
+                        if (p.VectorArray != null) Vector4s(p.VectorArray);
+                        else Floats(p.Components, p.Array);
                         break;
                     case SharedArrayKind:
                         uint next = (uint)s_SharedArrays.Count;
@@ -980,6 +983,30 @@ namespace Unbound.Runtime
                         break;
                 }
             }
+        }
+
+        /// <summary>A <see cref="Vector4"/> array written directly into the command stream without
+        /// allocating an intermediate <see cref="float"/> array.</summary>
+        static void Vector4s(Vector4[] data)
+        {
+            int count = data.Length * 4;
+            U32(4);
+            U32((uint)count);
+            int bytes = count * 4;
+            Reserve(bytes);
+            fixed (byte* dst = &s_Buffer[s_Length])
+            {
+                float* f = (float*)dst;
+                for (int i = 0; i < data.Length; i++)
+                {
+                    f[0] = data[i].x;
+                    f[1] = data[i].y;
+                    f[2] = data[i].z;
+                    f[3] = data[i].w;
+                    f += 4;
+                }
+            }
+            s_Length += bytes;
         }
 
         /// <summary>An array's components per element, its length and its floats.</summary>

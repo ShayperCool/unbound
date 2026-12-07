@@ -39,6 +39,10 @@ namespace Unbound.Runtime
             internal float NearClip, FarClip;
             internal float FieldOfView;
             internal Matrix4x4 CameraToWorld;
+            internal int CullingMask;
+            internal float[] LayerCullDistances;
+            internal bool LayerCullSpherical;
+            internal LODGroup.CameraLodParams LodParams;
             internal Vector3 FarRay0, FarRay1, FarRay2, FarRay3;
             /// <summary>How draws sort by distance: from the camera, along its view, or along
             /// <see cref="Axis"/> (the camera's transparency sort mode, else the project's).</summary>
@@ -428,6 +432,9 @@ namespace Unbound.Runtime
             /// culling_matrix).</summary>
             internal static Culler ForCamera(Camera camera, Vector3 position, Vector3 forward) =>
                 new Culler(camera.projectionMatrix * camera.worldToCameraMatrix, position, forward, camera.layerCullDistances, camera.layerCullSpherical);
+
+            internal static Culler ForContext(CameraContext context) =>
+                new Culler(context.Projection * context.View, context.Position, context.Forward, context.LayerCullDistances, context.LayerCullSpherical);
 
             /// <summary>Renderers whose bounds are those Unity culls with (mesh, sprite and line
             /// renderers, tests/projects/animatorapi bounds.line.*, and an effect's renderer: its
@@ -999,6 +1006,10 @@ namespace Unbound.Runtime
                 FarClip = camera.farClipPlane,
                 FieldOfView = camera.fieldOfView,
                 CameraToWorld = camera.cameraToWorldMatrix,
+                CullingMask = camera.cullingMask,
+                LayerCullDistances = camera.layerCullDistances,
+                LayerCullSpherical = camera.layerCullSpherical,
+                LodParams = LODGroup.CameraLodParams.For(camera, t.position),
                 HasClipPlanes = !camera.HasCustomProjection,
                 HasExactCullingClips = !camera.HasCustomProjection && !camera.HasCustomWorldToCamera,
             };
