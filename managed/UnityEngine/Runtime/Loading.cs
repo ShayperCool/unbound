@@ -1258,8 +1258,7 @@ namespace Unbound.Runtime
                 if (scriptBaked) references.Data = default;
                 var resolvedData = RenderSettings.ReadLightingData(references.Data, resolver as LoadedFile, first, scene?.Handle.Value ?? 0);
                 // Unresolved m_LightingDataAsset references (missing GUID or stale sub-asset fileID)
-                // behave as null lighting data in Unity 6000.0.71f1 (and may upgrade to the built-in
-                // default lighting data for earlier-release default scenes).
+                // behave as null lighting data in Unity 6000.0.71f1.
                 if (!scriptBaked) references.Data = resolvedData;
                 bool bake = scene != null && (scriptBaked || (AsksForBake(doc.Body, references.Data)
                     && (scene.OpenedInEditor || RealtimeGI.BakedThisSession(scene.Path))));

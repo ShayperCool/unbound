@@ -282,6 +282,8 @@ namespace Unbound.Runtime
 
         static readonly ConditionalWeakTable<GameObject, AnimationBindings> s_SampleBindings = new ConditionalWeakTable<GameObject, AnimationBindings>();
 
+        internal static void ClearDomainCaches() => s_SampleBindings.Clear();
+
         /// <summary>AnimationClip.SampleAnimation: the clip alone, at full weight.</summary>
         internal static void SampleOnce(AnimationClip clip, GameObject go, float time)
         {

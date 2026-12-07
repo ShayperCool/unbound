@@ -856,10 +856,9 @@ namespace UnityEngine
         /// (<see cref="BakedLighting"/>) of the objects of <paramref name="file"/>. The probe and
         /// the reflection are the ones in effect when the scene's RenderSettings are (the active
         /// scene's: a scene loaded beside it keeps its own until it is the active one, as in the
-        /// Unity 6000.0.71f1 Editor, tests/projects/realtimegi *-plus-*). Returns the effective
-        /// lighting data reference (<c>default</c> when the reference could not be resolved to an
-        /// asset object, or <see cref="s_BuiltinLightingData"/> when an earlier-release default
-        /// scene upgraded to it).</summary>
+        /// Unity 6000.0.71f1 Editor, tests/projects/realtimegi *-plus-*). Returns the resolved
+        /// scene lighting data reference (<c>default</c> when <paramref name="reference"/> was
+        /// null or could not be resolved to an asset object, unchanged otherwise).</summary>
         internal static ObjectRef ReadLightingData(ObjectRef reference, LoadedFile file = null, bool firstScene = true, int scene = 0)
         {
             var owner = SettingsOf(file);
@@ -878,6 +877,7 @@ namespace UnityEngine
                 else if (missing)
                     reference = default;
             }
+            var resolvedSceneRef = reference;
             if (reference.IsNull && owner != null)
             {
                 if (!Compat.SceneWithoutLightingDataMeasured)
@@ -892,7 +892,7 @@ namespace UnityEngine
             if (!loaded && !attempted && !reference.IsNull && reference.Guid != null && canRead)
                 TryReadLightingData(reference, file, scene, out ambient, out sky, out _);
             SetBakedEnvironment(owner, ambient, sky);
-            return reference;
+            return resolvedSceneRef;
         }
 
         internal static Func<ObjectRef, string> s_ReadLightingDataForTests;

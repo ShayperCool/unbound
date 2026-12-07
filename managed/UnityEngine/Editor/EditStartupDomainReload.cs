@@ -414,6 +414,7 @@ namespace UnityEditor
             UnityEditorInternal.InternalEditorUtility.ClearExpandedDomainTypes(oldContext);
             UnityEditor.Presets.Preset.ResetDefaultsCache();
             Progress.ClearDomainState(oldContext);
+            ClipSampling.ClearDomainCaches();
             PoseWriter.ClearDomainCaches();
             AnimationEvents.ClearDomainCaches();
             AnimatorPlayer.ClearDomainCaches();

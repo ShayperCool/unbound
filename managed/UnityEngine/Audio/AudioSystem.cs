@@ -749,6 +749,8 @@ namespace Unbound.Runtime
                     }
                 }
             }
+            if (s_InstalledListenerPlan != 0 && !s_ListenerPlans.ContainsKey(s_InstalledListenerPlan))
+                s_InstalledListenerPlan = 0;
             if (s_ListenerPlanScripts != null)
             {
                 foreach (var cb in s_ListenerPlanScripts)

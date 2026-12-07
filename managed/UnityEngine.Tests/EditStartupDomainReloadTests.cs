@@ -1993,6 +1993,12 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             }
         }
 
+        sealed class ControlGizmoAndAudioBehaviour : MonoBehaviour
+        {
+            void OnDrawGizmos() { }
+            void OnAudioFilterRead(float[] data, int channels) { }
+        }
+
         [Fact]
         public void DomainReloadEvictsAnimationClipWithDomainCurveBindingAndCollectsContext()
         {
@@ -2000,6 +2006,8 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             const string scriptClipGuid = "f1a50000000000000000000000009941";
             const string controllerGuid = "f1a50000000000000000000000009942";
             const string engineClipGuid = "f1a50000000000000000000000009943";
+            const string pptrClipGuid = "f1a50000000000000000000000009944";
+            const string eventClipGuid = "f1a50000000000000000000000009945";
 
             var tempDir = Path.Combine(Path.GetTempPath(), "unbound-anim-domain-reload-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
@@ -2007,6 +2015,11 @@ public sealed class FakeShaderGraphMetadata : ScriptableObject
             var prevUnbound = ProjectInfo.UnboundDirectoryPath;
             var prevFilter = GameDomain.ImageFilter;
             AnimationClip engineClip = null;
+            GameObject domainGo = null;
+            GameObject controlGo = null;
+            MaterialEditor materialEditor = null;
+            Material material = null;
+            Shader shader = null;
             int progressId = -1;
             try
             {
@@ -2022,6 +2035,8 @@ using System;
 using UnityEditor;
 using UnityEngine;
 public enum DomainAnimatedEnum { Alpha, Beta }
+public class DomainClipPayload : ScriptableObject { }
+public class DomainCustomShaderGUI : ShaderGUI { }
 public class DomainAnimatedBehaviour : MonoBehaviour
 {
     public float Weight;
@@ -2049,28 +2064,76 @@ public class DomainAnimatedBehaviour : MonoBehaviour
 
                 GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
 
-                // Populate a clip with a CurveBinding resolved to a collectible domain MonoBehaviour,
-                // an AnimatorController referencing that clip, a pure-engine control clip, and
-                // engine static caches touched by domain types. Keep no strong stack reference to
-                // the evicted clips/controllers across Reload().
-                (engineClip, progressId) = SeedAnimationClipAndCachesInDomain1(
-                    asmName, scriptClipGuid, controllerGuid, engineClipGuid);
+                // Populate clips referencing collectible domain types/objects (float curve binding,
+                // PPtr curve value, and AnimationEvent object reference), an AnimatorController
+                // referencing a domain clip, a pure-engine control clip, and stateful domain caches
+                // (Gizmos, AudioFilters, PoseWriter, MaterialEditor, Progress, EditorGUI, PrefabContents).
+                // Keep no strong stack reference to evicted domain objects across Reload().
+                shader = Shader.Create("Unbound/TestDomainCustomGui", 2000);
+                shader.m_CustomEditor = "DomainCustomShaderGUI";
+                material = new Material(shader) { name = "TestDomainMat" };
+                controlGo = new GameObject("ControlAudioGizmoHost");
+                var controlScript = controlGo.AddComponent<ControlGizmoAndAudioBehaviour>();
+                Gizmos.Track(controlScript);
+
+                (engineClip, domainGo, materialEditor, progressId) = SeedAnimationClipAndCachesInDomain1(
+                    asmName, scriptClipGuid, controllerGuid, engineClipGuid, pptrClipGuid, eventClipGuid, material);
+
+                Assert.NotEqual(0u, AudioFilters.ListenerPlan);
+                Assert.NotNull(materialEditor.customShaderGUI);
 
                 bool collected = EditStartupDomainReload.Reload();
 
                 Assert.True(collected);
                 Assert.Null(AssetDatabaseRuntime.LoadedOrNull(scriptClipGuid));
                 Assert.Null(AssetDatabaseRuntime.LoadedOrNull(controllerGuid));
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(pptrClipGuid));
+                Assert.Null(AssetDatabaseRuntime.LoadedOrNull(eventClipGuid));
 
                 // Control: a clip animating only pure-engine Transform curves stays cached.
                 Assert.NotNull(AssetDatabaseRuntime.LoadedOrNull(engineClipGuid));
                 Assert.True((bool)engineClip);
+
+                // AudioFilters clears domain listener plans (including ListenerPlan) while a non-domain
+                // control filter still works after reload.
+                Assert.Equal(0u, AudioFilters.ListenerPlan);
+                var controlListener = controlGo.AddComponent<AudioListener>();
+                Assert.True(AudioFilters.UpdateListeners(new[] { controlListener }));
+                Assert.NotEqual(0u, AudioFilters.ListenerPlan);
+
+                // Gizmos evicts domain scripts while keeping non-domain tracked scripts intact.
+                var gizmoScripts = (List<MonoBehaviour>)typeof(Gizmos).GetField("s_Scripts", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+                Assert.Contains(controlScript, gizmoScripts);
+                Assert.DoesNotContain(gizmoScripts, s => s != null && s.GetType().Name == "DomainAnimatedBehaviour");
+
+                // MaterialEditor keeps surviving built-in editors, clears their domain ShaderGUI,
+                // and resets m_CustomEditorClassName so DetectShaderEditorNeedsUpdate can recreate
+                // the ShaderGUI from the newly loaded domain.
+                Assert.True((bool)materialEditor);
+                Assert.Null(materialEditor.customShaderGUI);
+                var editorClassName = (string)typeof(MaterialEditor).GetField("m_CustomEditorClassName", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(materialEditor);
+                Assert.Equal("", editorClassName);
+                typeof(MaterialEditor).GetMethod("DetectShaderEditorNeedsUpdate", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(materialEditor, null);
+                Assert.NotNull(materialEditor.customShaderGUI);
+                Assert.Equal("DomainCustomShaderGUI", materialEditor.customShaderGUI.GetType().Name);
             }
             finally
             {
                 if (progressId >= 0) Progress.Remove(progressId);
+                AudioFilters.ResetListenerPlansForTests();
+                if (materialEditor)
+                {
+                    materialEditor.OnDisable();
+                    Object.DestroyImmediate(materialEditor);
+                }
+                if (material) Object.DestroyImmediate(material);
+                if (shader) Object.DestroyImmediate(shader);
+                if (domainGo) Object.DestroyImmediate(domainGo);
+                if (controlGo) Object.DestroyImmediate(controlGo);
                 AssetDatabaseRuntime.EvictForDomainReload(controllerGuid);
                 AssetDatabaseRuntime.EvictForDomainReload(scriptClipGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(pptrClipGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(eventClipGuid);
                 AssetDatabaseRuntime.EvictForDomainReload(engineClipGuid);
                 if (engineClip) Object.DestroyImmediate(engineClip);
                 GameDomain.ImageFilter = prevFilter;
@@ -2081,11 +2144,13 @@ public class DomainAnimatedBehaviour : MonoBehaviour
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static (AnimationClip EngineClip, int ProgressId) SeedAnimationClipAndCachesInDomain1(string asmName, string scriptClipGuid, string controllerGuid, string engineClipGuid)
+        static (AnimationClip EngineClip, GameObject DomainGo, MaterialEditor MaterialEditor, int ProgressId) SeedAnimationClipAndCachesInDomain1(
+            string asmName, string scriptClipGuid, string controllerGuid, string engineClipGuid, string pptrClipGuid, string eventClipGuid, Material material)
         {
             var asm = GameDomain.Find(asmName);
             Assert.NotNull(asm);
             var behaviourType = asm.GetType("DomainAnimatedBehaviour", throwOnError: true);
+            var payloadType = asm.GetType("DomainClipPayload", throwOnError: true);
             var enumType = asm.GetType("DomainAnimatedEnum", throwOnError: true);
 
             var scriptClip = new AnimationClip { name = "ScriptAnimated", IsPersistentAsset = true };
@@ -2102,19 +2167,49 @@ public class DomainAnimatedBehaviour : MonoBehaviour
             ctrlFile.Objects[9100000] = controller;
             AssetDatabaseRuntime.AddLoaded(ctrlFile);
 
+            var payload = ScriptableObject.CreateInstance(payloadType);
+            var pptrClip = new AnimationClip { name = "PptrAnimated", IsPersistentAsset = true };
+            pptrClip.m_ObjectCurves.Add(new ClipObjectCurve
+            {
+                Binding = CurveBinding.ForType("", "m_Payload", typeof(Transform)),
+                Times = new[] { 0f },
+                Values = new Object[] { payload },
+            });
+            var pptrClipFile = new LoadedFile { Guid = pptrClipGuid, Path = "Assets/PptrAnimated.anim", MainObject = pptrClip };
+            pptrClipFile.Objects[7400000] = pptrClip;
+            AssetDatabaseRuntime.AddLoaded(pptrClipFile);
+
+            var eventClip = new AnimationClip { name = "EventAnimated", IsPersistentAsset = true };
+            eventClip.AddEvent(new AnimationEvent { time = 0.5f, functionName = "OnPing", objectReferenceParameter = payload });
+            var eventClipFile = new LoadedFile { Guid = eventClipGuid, Path = "Assets/EventAnimated.anim", MainObject = eventClip };
+            eventClipFile.Objects[7400000] = eventClip;
+            AssetDatabaseRuntime.AddLoaded(eventClipFile);
+
             var engineClip = new AnimationClip { name = "EngineAnimated", IsPersistentAsset = true };
             engineClip.SetCurve("", typeof(Transform), "localPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 1f));
             var engineClipFile = new LoadedFile { Guid = engineClipGuid, Path = "Assets/EngineAnimated.anim", MainObject = engineClip };
             engineClipFile.Objects[7400000] = engineClip;
             AssetDatabaseRuntime.AddLoaded(engineClipFile);
 
-            // Populate auxiliary static caches with domain types/delegates so reload must clear them too.
+            // Exercise stateful domain caches: Gizmos, AudioFilters, PoseWriter, MaterialEditor,
+            // Progress, EditorGUI, and PrefabContents.
+            var domainGo = new GameObject("DomainAudioGizmoHost");
+            var domainBehaviour = (MonoBehaviour)domainGo.AddComponent(behaviourType);
+            var listener = domainGo.AddComponent<AudioListener>();
+            Gizmos.Track(domainBehaviour);
+            Assert.True(AudioFilters.UpdateListeners(new[] { listener }));
+            AudioFilters.InstalledListenerPlan(AudioFilters.ListenerPlan);
+            scriptClip.SampleAnimation(domainGo, 0.5f);
+
+            var materialEditor = (MaterialEditor)Editor.CreateEditor(material, typeof(MaterialEditor));
+            materialEditor.OnEnable();
+
             var enumData = EnumDataUtility.GetCachedEnumData(enumType, EnumDataUtility.CachedType.IncludeObsoleteExceptErrors);
             EditorGUI.EnumOptions(enumType, false, enumData);
             PrefabContents.ComponentCopySupport(behaviourType);
             int progressId = (int)behaviourType.GetMethod("RegisterProgress", BindingFlags.Public | BindingFlags.Static).Invoke(null, null);
 
-            return (engineClip, progressId);
+            return (engineClip, domainGo, materialEditor, progressId);
         }
 
         sealed class DomainStageCallbackHolder<T>

@@ -27,7 +27,10 @@ namespace UnityEditor
                     continue;
                 }
                 if (ed.m_CustomShaderGUI != null && GameDomain.BelongsTo(ed.m_CustomShaderGUI.GetType(), oldContext))
+                {
                     ed.m_CustomShaderGUI = null;
+                    ed.m_CustomEditorClassName = "";
+                }
             }
         }
         Shader m_Shader;

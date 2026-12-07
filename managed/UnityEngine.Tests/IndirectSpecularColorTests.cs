@@ -489,15 +489,18 @@ namespace Unbound.Tests
                 Assert.Empty(logs);
                 Assert.Null(RenderSettings.BakedEnvironment(state.ResolverOf(current)).Probe);
 
-                // Earlier-release default scene with missing/stale LightingDataAsset: falls through
-                // to EarlierDefaultEnvironment and upgrades to the built-in LightingDataAsset.
+                // Earlier-release default scene with missing/stale LightingDataAsset: clears the
+                // scene reference to null while internally loading the built-in LightingDataAsset
+                // environment through EarlierDefaultEnvironment.
                 called.Clear();
                 var legacy = state.Scene(EarlierDefault, default, null);
                 FileWithSun(new Vector3(50f, -30f, 0f), 0f, made, file: state.ResolverOf(legacy));
                 var resolvedLegacy = RenderSettings.ReadLightingData(staleRef, state.ResolverOf(legacy), firstScene: false);
-                Assert.Equal(20201, resolvedLegacy.FileId);
-                Assert.Equal("0000000000000000f000000000000000", resolvedLegacy.Guid);
+                Assert.True(resolvedLegacy.IsNull);
                 Assert.Equal(2, called.Count);
+                Assert.Equal(staleRef, called[0]);
+                Assert.Equal(20201, called[1].FileId);
+                Assert.Equal("0000000000000000f000000000000000", called[1].Guid);
                 Assert.Empty(logs);
                 var probe = RenderSettings.BakedEnvironment(state.ResolverOf(legacy)).Probe;
                 Assert.True(probe.HasValue);
