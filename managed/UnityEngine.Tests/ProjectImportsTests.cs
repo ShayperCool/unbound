@@ -689,6 +689,90 @@ namespace UnityEngine.Tests
             finally { AssetDatabase.Invalidate(); }
         }
 
+        [Fact]
+        public void UnloadedTexturesAndYamlAssetsAnswerMainTypeWithoutLoading()
+        {
+            const string gCube = "a0000000000000000000000000000001";
+            const string gArr = "a0000000000000000000000000000002";
+            const string gVol = "a0000000000000000000000000000003";
+            const string gCorrupt = "a0000000000000000000000000000004";
+            const string gCrt = "a0000000000000000000000000000005";
+            const string gSkin = "a0000000000000000000000000000006";
+            const string gGi = "a0000000000000000000000000000007";
+            const string gLightData = "a0000000000000000000000000000008";
+            const string gNav = "a0000000000000000000000000000009";
+            const string gMissing = "a000000000000000000000000000000a";
+            const string gEmpty = "a000000000000000000000000000000b";
+            const string gBadYaml = "a000000000000000000000000000000c";
+            const string gAtlasV2 = "a000000000000000000000000000000d";
+
+            AssetDatabase.List("["
+                + "{\"guid\":\"" + gCube + "\",\"path\":\"Assets/Sky.exr\",\"kind\":\"texture\",\"importer\":\"TextureImporter\"},"
+                + "{\"guid\":\"" + gArr + "\",\"path\":\"Assets/Slices.png\",\"kind\":\"texture\",\"importer\":\"TextureImporter\"},"
+                + "{\"guid\":\"" + gVol + "\",\"path\":\"Assets/Volume.png\",\"kind\":\"texture\",\"importer\":\"TextureImporter\"},"
+                + "{\"guid\":\"" + gCorrupt + "\",\"path\":\"Assets/Corrupt.dds\",\"kind\":\"texture\",\"importer\":\"IHVImageFormatImporter\"},"
+                + "{\"guid\":\"" + gCrt + "\",\"path\":\"Assets/Custom.renderTexture\",\"kind\":\"yaml\",\"importer\":\"NativeFormatImporter\"},"
+                + "{\"guid\":\"" + gSkin + "\",\"path\":\"Assets/Ui.guiskin\",\"kind\":\"yaml\",\"importer\":\"NativeFormatImporter\"},"
+                + "{\"guid\":\"" + gGi + "\",\"path\":\"Assets/Params.giparams\",\"kind\":\"yaml\",\"importer\":\"NativeFormatImporter\"},"
+                + "{\"guid\":\"" + gLightData + "\",\"path\":\"Assets/LightingData.asset\",\"kind\":\"yaml\",\"importer\":\"NativeFormatImporter\"},"
+                + "{\"guid\":\"" + gNav + "\",\"path\":\"Assets/NavMesh.asset\",\"kind\":\"yaml\",\"importer\":\"NativeFormatImporter\"},"
+                + "{\"guid\":\"" + gMissing + "\",\"path\":\"Assets/Missing.asset\",\"kind\":\"yaml\",\"importer\":\"NativeFormatImporter\"},"
+                + "{\"guid\":\"" + gEmpty + "\",\"path\":\"Assets/EmptyScript.asset\",\"kind\":\"yaml\",\"importer\":\"NativeFormatImporter\"},"
+                + "{\"guid\":\"" + gBadYaml + "\",\"path\":\"Assets/Malformed.asset\",\"kind\":\"yaml\",\"importer\":\"NativeFormatImporter\"},"
+                + "{\"guid\":\"" + gAtlasV2 + "\",\"path\":\"Assets/Atlas.spriteatlasv2\",\"kind\":\"yaml\",\"importer\":\"SpriteAtlasImporter\"}"
+                + "]");
+
+            var responses = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                [gCube] = "{\"status\":\"texture\",\"shape\":\"cube\"}",
+                [gArr] = "{\"status\":\"texture\",\"shape\":\"2darray\"}",
+                [gVol] = "{\"status\":\"texture\",\"shape\":\"3d\"}",
+                [gCorrupt] = "{\"status\":\"default\"}",
+                [gCrt] = "{\"status\":\"object\",\"classId\":86,\"fileId\":8600000,\"scriptGuid\":null,\"scriptFileId\":0}",
+                [gSkin] = "{\"status\":\"object\",\"classId\":114,\"fileId\":11400000,\"scriptGuid\":\"0000000000000000e000000000000000\",\"scriptFileId\":12001}",
+                [gGi] = "{\"status\":\"object\",\"classId\":1113,\"fileId\":111300000,\"scriptGuid\":null,\"scriptFileId\":0}",
+                [gLightData] = "{\"status\":\"object\",\"classId\":1120,\"fileId\":112000000,\"scriptGuid\":null,\"scriptFileId\":0}",
+                [gNav] = "{\"status\":\"object\",\"classId\":238,\"fileId\":23800000,\"scriptGuid\":null,\"scriptFileId\":0}",
+                [gMissing] = "{\"status\":\"object\",\"classId\":114,\"fileId\":11400000,\"scriptGuid\":\"deadbeefdeadbeefdeadbeefdeadbeef\",\"scriptFileId\":11500000}",
+                [gEmpty] = "{\"status\":\"object\",\"classId\":114,\"fileId\":11400000,\"scriptGuid\":null,\"scriptFileId\":0}",
+                [gBadYaml] = "{\"status\":\"default\"}",
+                [gAtlasV2] = "{\"status\":\"object\",\"classId\":612988286,\"fileId\":687078895,\"scriptGuid\":null,\"scriptFileId\":0}",
+            };
+
+            AssetDatabase.PeekMainTypeForTests = g => responses.TryGetValue(g, out var v) ? v : null;
+            try
+            {
+                Assert.Equal(typeof(Cubemap), AssetDatabase.GetMainAssetTypeAtPath("Assets/Sky.exr"));
+                Assert.Equal(typeof(Cubemap), AssetDatabase.GetMainAssetTypeAtPath("Assets\\Sky.exr"));
+                Assert.Equal(typeof(Texture2DArray), AssetDatabase.GetMainAssetTypeAtPath("Assets/Slices.png"));
+                Assert.Equal(typeof(Texture3D), AssetDatabase.GetMainAssetTypeAtPath("Assets/Volume.png"));
+                Assert.Equal(typeof(DefaultAsset), AssetDatabase.GetMainAssetTypeAtPath("Assets/Corrupt.dds"));
+                Assert.Equal(typeof(CustomRenderTexture), AssetDatabase.GetMainAssetTypeAtPath("Assets/Custom.renderTexture"));
+                Assert.Equal(typeof(GUISkin), AssetDatabase.GetMainAssetTypeAtPath("Assets/Ui.guiskin"));
+                Assert.Equal(typeof(LightmapParameters), AssetDatabase.GetMainAssetTypeAtPath("Assets/Params.giparams"));
+                Assert.Equal(typeof(LightingDataAsset), AssetDatabase.GetMainAssetTypeAtPath("Assets/LightingData.asset"));
+                Assert.Equal(typeof(UnityEngine.AI.NavMeshData), AssetDatabase.GetMainAssetTypeAtPath("Assets/NavMesh.asset"));
+                Assert.Null(AssetDatabase.GetMainAssetTypeAtPath("Assets/Missing.asset"));
+                Assert.Null(AssetDatabase.GetMainAssetTypeAtPath("Assets/EmptyScript.asset"));
+                Assert.Equal(typeof(DefaultAsset), AssetDatabase.GetMainAssetTypeAtPath("Assets/Malformed.asset"));
+                Assert.Equal(typeof(UnityEngine.U2D.SpriteAtlas), AssetDatabase.GetMainAssetTypeAtPath("Assets/Atlas.spriteatlasv2"));
+
+                foreach (var p in new[]
+                {
+                    "Assets/Sky.exr", "Assets/Slices.png", "Assets/Volume.png", "Assets/Corrupt.dds",
+                    "Assets/Custom.renderTexture", "Assets/Ui.guiskin", "Assets/Params.giparams",
+                    "Assets/LightingData.asset", "Assets/NavMesh.asset", "Assets/Missing.asset",
+                    "Assets/EmptyScript.asset", "Assets/Malformed.asset", "Assets/Atlas.spriteatlasv2",
+                })
+                    Assert.False(AssetDatabase.IsMainAssetAtPathLoaded(p), $"Expected {p} to stay unloaded");
+            }
+            finally
+            {
+                AssetDatabase.PeekMainTypeForTests = null;
+                AssetDatabase.Invalidate();
+            }
+        }
+
         static readonly ImportedTextureInfo Square4 = new ImportedTextureInfo
         {
             Width = 4, Height = 4, MipCount = 1, Srgb = 1, FilterMode = (int)FilterMode.Bilinear, AnisoLevel = 1, Readable = 1, Format = 0, Dimension = 2,

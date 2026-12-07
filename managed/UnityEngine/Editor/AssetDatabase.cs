@@ -301,54 +301,199 @@ namespace UnityEditor
 
         /// <summary>The type of the asset's main object. The Editor answers from the asset's import
         /// and leaves the asset unloaded (matches the Unity 6000.0.71f1 Editor,
-        /// tests/projects/firstimport types.*); so does Unbound for an asset not loaded whose import
-        /// decides the type alone: a folder, a model, an audio clip and a 2D texture of the Editor's
-        /// own importers, a prefab, a scene, a script, a shader file, a text or font file of the
-        /// Editor's importers, a style sheet, a UXML file, a material, an animation clip, an
-        /// animator controller and a V1 sprite atlas. Any other asset is loaded to answer.</summary>
-        public static Type GetMainAssetTypeAtPath(string assetPath) => MainTypeUnloaded(assetPath) ?? LoadMainAssetAtPath(assetPath)?.GetType();
+        /// tests/projects/firstimport types.*, tests/projects/maintypeunloaded); so does Unbound
+        /// for an asset not loaded whose importer or file header decides the type alone (folders,
+        /// models, audio clips, TextureImporter textures of every shape, IHV textures, prefabs,
+        /// scenes, scripts, shaders, text/font files, USS/UXML, and YAML/binary native-format
+        /// assets) without decoding pixels or loading referenced PPtr graphs. Any other asset is
+        /// loaded to answer.</summary>
+        public static Type GetMainAssetTypeAtPath(string assetPath) =>
+            TryGetMainTypeUnloaded(assetPath, out var type) ? type : LoadMainAssetAtPath(assetPath)?.GetType();
 
-        static Type MainTypeUnloaded(string path)
+        /// <summary>Optional test hook returning the JSON payload of <c>asset-main-type</c> by GUID
+        /// when running managed unit tests without the native runtime.</summary>
+        internal static Func<string, string> PeekMainTypeForTests;
+
+        static bool TryPeekMainType(string guid, out string json)
         {
-            if (path == null) return null;
+            if (PeekMainTypeForTests != null)
+            {
+                json = PeekMainTypeForTests(guid);
+                return !string.IsNullOrEmpty(json);
+            }
+            if (!Native.IsReady)
+            {
+                json = null;
+                return false;
+            }
+            try
+            {
+                json = Native.Call("asset-main-type", JsonSerializer.Serialize(new { guid }));
+                return !string.IsNullOrEmpty(json);
+            }
+            catch (Exception)
+            {
+                json = null;
+                return false;
+            }
+        }
+
+        static bool TryGetMainTypeUnloaded(string path, out Type type)
+        {
+            type = null;
+            if (string.IsNullOrEmpty(path)) return false;
+            path = path.Replace('\\', '/').TrimEnd('/');
             _ = Entries;
-            if (!s_ByPath.TryGetValue(path, out var e) || string.IsNullOrEmpty(e.Guid) || AssetDatabaseRuntime.IsMainLoaded(e.Guid)) return null;
+            if (!s_ByPath.TryGetValue(path, out var e) || string.IsNullOrEmpty(e.Guid)) return false;
+            if (MainTakenOut(path)) return true;
+            if (AssetDatabaseRuntime.IsMainLoaded(e.Guid)) return false;
             switch (e.Kind)
             {
-                case "folder": return typeof(DefaultAsset);
-                case "model": return AssetImporter.GetAtPath(path)?.GetType() == typeof(ModelImporter) ? typeof(GameObject) : null;
-                case "audio": return AssetImporter.GetAtPath(path)?.GetType() == typeof(AudioImporter) ? typeof(AudioClip) : null;
+                case "folder": type = typeof(DefaultAsset); return true;
+                case "model":
+                    if (AssetImporter.GetAtPath(path)?.GetType() == typeof(ModelImporter)) { type = typeof(GameObject); return true; }
+                    return false;
+                case "audio":
+                    if (AssetImporter.GetAtPath(path)?.GetType() == typeof(AudioImporter)) { type = typeof(AudioClip); return true; }
+                    return false;
                 case "texture":
-                    return AssetImporter.GetAtPath(path) is TextureImporter t && t.GetType() == typeof(TextureImporter)
-                        && t.textureShape == TextureImporterShape.Texture2D ? typeof(Texture2D) : null;
-                case "prefab": return typeof(GameObject);
+                    return TryMainTextureTypeUnloaded(path, e, out type);
+                case "prefab": type = typeof(GameObject); return true;
                 case Unbound.SpeedTree.SpeedTree8Imports.Kind:
                     if (Compat.SpeedTreeImporterEditsMeasured
                         && path.EndsWith(".spm", StringComparison.OrdinalIgnoreCase)
                         && AssetImporter.GetAtPath(path) is SpeedTreeImporter stImp
                         && stImp.LODHeights.Length == 0)
-                        return null;
-                    return typeof(GameObject);
-                case "scene": return typeof(SceneAsset);
-                case "script": return AssetImporter.GetAtPath(path)?.GetType() == typeof(MonoImporter) ? typeof(MonoScript) : null;
+                        return false;
+                    type = typeof(GameObject);
+                    return true;
+                case "scene": type = typeof(SceneAsset); return true;
+                case "script":
+                    if (AssetImporter.GetAtPath(path)?.GetType() == typeof(MonoImporter)) { type = typeof(MonoScript); return true; }
+                    return false;
                 case "shader":
-                    return path.EndsWith(".shader", StringComparison.OrdinalIgnoreCase) && AssetImporter.GetAtPath(path)?.GetType() == typeof(ShaderImporter) ? typeof(Shader) : null;
+                    if (path.EndsWith(".shader", StringComparison.OrdinalIgnoreCase) && AssetImporter.GetAtPath(path)?.GetType() == typeof(ShaderImporter))
+                    {
+                        type = typeof(Shader);
+                        return true;
+                    }
+                    return false;
                 // By the importer the path and the .meta both name (a package manifest is a
                 // PackageManifest, a ScriptedImporter's asset its importer's main object).
-                case "text": return e.Importer == "TextScriptImporter" && MetaImporter(path) == "TextScriptImporter" ? typeof(TextAsset) : null;
-                case "font": return e.Importer == "TrueTypeFontImporter" && MetaImporter(path) == "TrueTypeFontImporter" ? typeof(Font) : null;
-                case "uss": return typeof(UnityEngine.UIElements.StyleSheet);
-                case "uxml": return typeof(UnityEngine.UIElements.VisualTreeAsset);
+                case "text":
+                    if (e.Importer == "TextScriptImporter" && MetaImporter(path) == "TextScriptImporter") { type = typeof(TextAsset); return true; }
+                    return false;
+                case "font":
+                    if (e.Importer == "TrueTypeFontImporter" && MetaImporter(path) == "TrueTypeFontImporter") { type = typeof(Font); return true; }
+                    return false;
+                case "uss": type = typeof(UnityEngine.UIElements.StyleSheet); return true;
+                case "uxml": type = typeof(UnityEngine.UIElements.VisualTreeAsset); return true;
                 case "yaml":
-                    // Native-format files whose extension names their main object's class.
-                    if (path.EndsWith(".mat", StringComparison.OrdinalIgnoreCase)) return typeof(Material);
-                    if (path.EndsWith(".spriteatlas", StringComparison.OrdinalIgnoreCase)) return typeof(UnityEngine.U2D.SpriteAtlas);
-                    if (path.EndsWith(".anim", StringComparison.OrdinalIgnoreCase)) return typeof(AnimationClip);
-                    if (path.EndsWith(".controller", StringComparison.OrdinalIgnoreCase)) return typeof(UnityEditor.Animations.AnimatorController);
-                    return null;
+                    return TryMainYamlTypeUnloaded(path, e, out type);
             }
-            return null;
+            return false;
         }
+
+        static bool TryMainTextureTypeUnloaded(string path, Entry e, out Type type)
+        {
+            type = null;
+            var cached = AssetImporter.TryGetCached(path);
+            if (cached != null && cached.GetType() != typeof(TextureImporter) && cached.GetType() != typeof(IHVImageFormatImporter))
+                return false;
+
+            if (TryPeekMainType(e.Guid, out var json))
+            {
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                var status = root.TryGetProperty("status", out var st) ? st.GetString() : null;
+                if (status == "default")
+                {
+                    type = typeof(DefaultAsset);
+                    return true;
+                }
+                if (status == "texture")
+                {
+                    var shape = root.TryGetProperty("shape", out var sh) ? sh.GetString() : null;
+                    type = shape switch
+                    {
+                        "2d" => typeof(Texture2D),
+                        "cube" => typeof(Cubemap),
+                        "2darray" => typeof(Texture2DArray),
+                        "3d" => typeof(Texture3D),
+                        _ => null,
+                    };
+                    return type != null;
+                }
+                return false;
+            }
+
+            if (AssetImporter.GetAtPath(path) is TextureImporter t && t.GetType() == typeof(TextureImporter))
+            {
+                if (t.textureType == TextureImporterType.Cookie)
+                {
+                    type = MetaSettings.Int(t.m_Settings, "cookieLightType") == 2 ? typeof(Cubemap) : typeof(Texture2D);
+                    return true;
+                }
+                type = t.textureShape switch
+                {
+                    TextureImporterShape.Texture2D => typeof(Texture2D),
+                    TextureImporterShape.TextureCube => typeof(Cubemap),
+                    TextureImporterShape.Texture2DArray => typeof(Texture2DArray),
+                    TextureImporterShape.Texture3D => typeof(Texture3D),
+                    _ => null,
+                };
+                return type != null;
+            }
+            return false;
+        }
+
+        static bool TryMainYamlTypeUnloaded(string path, Entry e, out Type type)
+        {
+            type = null;
+            if (TryPeekMainType(e.Guid, out var json))
+            {
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                var status = root.TryGetProperty("status", out var st) ? st.GetString() : null;
+                if (status == "default")
+                {
+                    type = typeof(DefaultAsset);
+                    return true;
+                }
+                if (status == "object")
+                {
+                    int classId = root.GetProperty("classId").GetInt32();
+                    if (classId == EngineTypes.MonoBehaviourId)
+                    {
+                        string scriptGuid = root.TryGetProperty("scriptGuid", out var sg) && sg.ValueKind == JsonValueKind.String ? sg.GetString() : null;
+                        long scriptFileId = root.TryGetProperty("scriptFileId", out var sf) ? sf.GetInt64() : 0;
+                        type = !string.IsNullOrEmpty(scriptGuid) && scriptFileId != 0
+                            ? GameDomain.ResolveScript(scriptGuid, scriptFileId)
+                            : null;
+                        return true;
+                    }
+                    type = EngineTypeForUnloadedClassId(classId);
+                    return type != null;
+                }
+                return false;
+            }
+
+            // Offline fallback (no native runtime): extensions whose main object's class is fixed.
+            if (path.EndsWith(".mat", StringComparison.OrdinalIgnoreCase)) { type = typeof(Material); return true; }
+            if (path.EndsWith(".spriteatlas", StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".spriteatlasv2", StringComparison.OrdinalIgnoreCase)) { type = typeof(UnityEngine.U2D.SpriteAtlas); return true; }
+            if (path.EndsWith(".anim", StringComparison.OrdinalIgnoreCase)) { type = typeof(AnimationClip); return true; }
+            if (path.EndsWith(".controller", StringComparison.OrdinalIgnoreCase)) { type = typeof(UnityEditor.Animations.AnimatorController); return true; }
+            return false;
+        }
+
+        static Type EngineTypeForUnloadedClassId(int classId) => classId switch
+        {
+            1029 => typeof(DefaultAsset),
+            1113 => typeof(LightmapParameters),
+            1120 => typeof(LightingDataAsset),
+            _ => EngineTypes.ForClassId(classId, "", warn: false),
+        };
 
         /// <summary>The importer an asset's .meta names, or null.</summary>
         static string MetaImporter(string path) => AssetImporter.GetAtPath(path)?.m_SettingsType;
