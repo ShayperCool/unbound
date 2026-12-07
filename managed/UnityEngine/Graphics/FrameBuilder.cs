@@ -1786,19 +1786,53 @@ namespace Unbound.Runtime
             CullingGroup.EvaluateForCamera(camera);
             var context = ContextOf(camera);
             SpriteMasking.Begin(camera, context);
-            int mask = camera.cullingMask;
-            var culling = Culler.ForCamera(camera, context.Position, context.Forward);
+            int mask = context.CullingMask;
+            var culling = Culler.ForContext(context);
             foreach (var renderer in RenderRegistry.Renderers)
             {
                 if (!renderer || renderer.forceRenderingOff) continue;
                 if ((mask & (1 << renderer.m_GameObject.m_Layer)) == 0) continue;
-                if (!LODGroup.Drawn(renderer, camera, context.Position)) continue;
+                if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
                 if (renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
                 if (culling.Sees(renderer)) renderer.MarkRendered();
             }
             Renderer.SendWillRenderObject(context.Projection * context.View, mask);
             return context;
         }
+
+        internal static void CollectCameraItems(CameraContext context)
+        {
+            s_Items.Clear();
+            int mask = context.CullingMask;
+            var culling = Culler.ForContext(context);
+            s_Visible.Clear();
+            foreach (var renderer in RenderRegistry.Renderers)
+            {
+                if (!renderer || renderer.forceRenderingOff) continue;
+                var go = renderer.m_GameObject;
+                if ((mask & (1 << go.m_Layer)) == 0) continue;
+                if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
+                // Culled renderers are not visible (isVisible, OnBecameVisible during the
+                // camera's culling: measured, tests/projects/messages); ShadowsOnly ones are
+                // only shadow casters. Renderers whose bounds Unbound only approximates are
+                // drawn anyway (the draw of an off-screen one shows nothing).
+                bool inView = culling.Sees(renderer);
+                if (renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
+                if (!inView && Culler.TrustsBounds(renderer)) continue;
+                try
+                {
+                    if (inView) Sprite.RetainVisibleGeometry(renderer);
+                    renderer.CollectDraws(context, s_Items);
+                    s_Visible.Add(renderer);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogException(e, renderer);
+                }
+            }
+        }
+
+        internal static List<DrawItem> CollectedItemsForTests => s_Items;
 
         /// <summary>
         /// Renders a camera with the built-in forward pipeline, as Unity orders it: OnPreCull, culling,
@@ -1846,38 +1880,7 @@ namespace Unbound.Runtime
                     if (Compat.CameraSetupCurrentMeasured) Camera.Internal_SetCurrent(camera);
                 }
                 var context = CullCamera(camera);
-                // Refresh culling inputs after OnWillRenderObject so the regular draw list and
-                // later shadow-caster collection share the exact same mask, layer distances, and LODs
-                // while staying immune to OnPreRender mutations.
-                context.SnapshotCulling(camera);
-                s_Items.Clear();
-                int mask = context.CullingMask;
-                var culling = Culler.ForContext(context);
-                s_Visible.Clear();
-                foreach (var renderer in RenderRegistry.Renderers)
-                {
-                    if (!renderer || renderer.forceRenderingOff) continue;
-                    var go = renderer.m_GameObject;
-                    if ((mask & (1 << go.m_Layer)) == 0) continue;
-                    if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
-                    // Culled renderers are not visible (isVisible, OnBecameVisible during the
-                    // camera's culling: measured, tests/projects/messages); ShadowsOnly ones are
-                    // only shadow casters. Renderers whose bounds Unbound only approximates are
-                    // drawn anyway (the draw of an off-screen one shows nothing).
-                    bool inView = culling.Sees(renderer);
-                    if (renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
-                    if (!inView && Culler.TrustsBounds(renderer)) continue;
-                    try
-                    {
-                        if (inView) Sprite.RetainVisibleGeometry(renderer);
-                        renderer.CollectDraws(context, s_Items);
-                        s_Visible.Add(renderer);
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogException(e, renderer);
-                    }
-                }
+                CollectCameraItems(context);
                 CollectProjectorDraws(context, s_Visible, s_Items);
                 foreach (var source in Sources)
                 {

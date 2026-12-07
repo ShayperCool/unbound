@@ -488,12 +488,29 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class OnWillRenderCameraMutator : MonoBehaviour
+        {
+            internal Camera TargetCamera;
+            internal bool Active;
+            internal int Calls;
+
+            void OnWillRenderObject()
+            {
+                if (!Active || TargetCamera == null) return;
+                Calls++;
+                TargetCamera.fieldOfView = 30f;
+                TargetCamera.layerCullDistances[0] = 1f;
+                TargetCamera.cullingMask &= ~(1 << 8);
+            }
+        }
+
         [Fact]
-        public void CollectCastersUsesSnapshottedFrustumAndLodAfterOnPreRenderMutation()
+        public void CollectCastersAndDrawsUseConsistentPreCallbackSnapshotAcrossOnWillRenderObjectAndOnPreRender()
         {
             var camGo = new GameObject("caster cam");
             var dirGo = new GameObject("caster sun");
             var frustumGo = new GameObject("frustum caster");
+            var layerGo = new GameObject("layer8 caster");
             var lodGo = new GameObject("lod caster");
             var lodChild0 = new GameObject("lod0");
             var lodChild1 = new GameObject("lod1");
@@ -522,6 +539,11 @@ namespace UnityEngine.Tests
 
                 // At (4, 0, 5), angle from +Z is ~38.7°: inside 90° FOV (half-angle 45°), outside 30° FOV (half-angle 15°).
                 var frustumCaster = AddCaster(frustumGo, new Vector3(4f, 0f, 5f));
+
+                // Layer 8 mesh centered at (0, 0, 5), carrying an OnWillRenderObject mutator.
+                layerGo.layer = 8;
+                var layerCaster = AddCaster(layerGo, new Vector3(0f, 0f, 5f));
+                var mutator = layerGo.AddComponent<OnWillRenderCameraMutator>();
 
                 // LOD group at z = 5, size = 1: at 90° FOV screen height is 1/(5*2*tan(45°)) = 0.10 (LOD1),
                 // while at 30° FOV screen height is 1/(5*2*tan(15°)) = 0.373 (LOD0).
@@ -552,45 +574,59 @@ namespace UnityEngine.Tests
                 cam.farClipPlane = 100f;
                 camGo.transform.position = Vector3.zero;
                 camGo.transform.rotation = Quaternion.identity;
+                mutator.TargetCamera = cam;
+                mutator.Active = true;
 
-                var ctx90 = FrameBuilder.ContextOf(cam);
+                // CullCamera snapshots the camera before OnWillRenderObject, then invokes the real
+                // OnWillRenderObject callback which narrows FOV to 30°, edits layerCullDistances[0]
+                // in-place to 1f, and removes layer 8 from cullingMask.
+                var ctx90 = FrameBuilder.CullCamera(cam);
+                Assert.True(mutator.Calls > 0);
+                Assert.Equal(30f, cam.fieldOfView);
+                Assert.Equal(1f, cam.layerCullDistances[0]);
+                Assert.Equal(0, cam.cullingMask & (1 << 8));
 
-                // Mutate live FOV and in-place layerCullDistances as OnPreRender might do: caster
-                // collection using ctx90 must keep the 90° frustum caster (unaffected by in-place
-                // distance edits) and the 90° LOD1 renderer.
-                cam.fieldOfView = 30f;
-                cam.layerCullDistances[0] = 1f;
-
+                // Both the regular draw list and shadow casters must agree on the pre-callback 90°
+                // snapshot (unaffected by OnWillRenderObject or later OnPreRender mutations).
+                FrameBuilder.CollectCameraItems(ctx90);
                 FrameBuilder.CollectCasters(dir, ctx90);
+                Assert.Contains(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
+                Assert.Contains(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, layerCaster));
+                Assert.Contains(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
+                Assert.DoesNotContain(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
+
                 Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
+                Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, layerCaster));
                 Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
                 Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
 
-                // Control 1: a fresh snapshot with layerCullDistances[0] = 1f rejects all casters at z = 5.
-                var ctxShortDist = FrameBuilder.ContextOf(cam);
+                // Control 1 (next frame / OnPreCull with mutated layerCullDistances[0] = 1f & layer 8 off):
+                // both draw list and casters drop layer 8 and layer-0 renderers beyond 1f.
+                mutator.Active = false;
+                var ctxShortDist = FrameBuilder.CullCamera(cam);
+                FrameBuilder.CollectCameraItems(ctxShortDist);
                 FrameBuilder.CollectCasters(dir, ctxShortDist);
+                Assert.DoesNotContain(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
+                Assert.DoesNotContain(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, layerCaster));
                 Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
-                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
-                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
+                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, layerCaster));
 
-                // Control 2: restoring layerCullDistances[0] = 0f at 30° FOV rejects the edge caster and picks LOD0.
+                // Control 2 (restoring layerCullDistances[0] = 0f at 30° FOV): both draw list and
+                // shadow casters drop the edge mesh and pick LOD0 instead of LOD1.
                 cam.layerCullDistances[0] = 0f;
-                var ctx30 = FrameBuilder.ContextOf(cam);
+                var ctx30 = FrameBuilder.CullCamera(cam);
+                FrameBuilder.CollectCameraItems(ctx30);
                 FrameBuilder.CollectCasters(dir, ctx30);
+                Assert.DoesNotContain(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
+                Assert.Contains(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
+                Assert.DoesNotContain(FrameBuilder.CollectedItemsForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
                 Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
                 Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod0Renderer));
                 Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, lod1Renderer));
-
-                // Control 3: refreshing culling state after OnWillRenderObject removes a layer from
-                // cullingMask drops casters on that layer so draw list and shadow casters stay aligned.
-                frustumGo.layer = 8;
-                cam.cullingMask &= ~(1 << 8);
-                ctx90.SnapshotCulling(cam);
-                FrameBuilder.CollectCasters(dir, ctx90);
-                Assert.DoesNotContain(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, frustumCaster));
             }
             finally
             {
+                FrameBuilder.CollectedItemsForTests.Clear();
                 FrameBuilder.CollectedCastersForTests.Clear();
                 GfxStream.Restore(savedStream);
                 GfxStream.Flush();
@@ -600,6 +636,7 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(lodChild1);
                 Object.DestroyImmediate(lodChild0);
                 Object.DestroyImmediate(lodGo);
+                Object.DestroyImmediate(layerGo);
                 Object.DestroyImmediate(frustumGo);
                 Object.DestroyImmediate(dirGo);
                 Object.DestroyImmediate(camGo);
@@ -612,19 +649,39 @@ namespace UnityEngine.Tests
             var savedStream = GfxStream.Current;
             try
             {
-                GfxStream.Flush();
                 int propId = Shader.PropertyToID("_EmptyVec4Control");
                 var props = new Dictionary<int, object> { [propId] = Array.Empty<Vector4>() };
-                // Emit enough draws to cross power-of-two buffer boundaries, including an empty
-                // Vector4[] landing right at the end of GfxStream's backing buffer.
-                int start = GfxStream.RecordedLength;
-                for (int i = 0; i < 64; i++)
-                    GfxStream.Draw(1, 0, 2, 0, Matrix4x4.identity, Color.white, properties: props);
-                byte[] stream = GfxStream.CopyForTests(start);
+
+                // Measure the exact wire size of a single Draw carrying one empty Vector4[] property.
+                GfxStream.Flush();
+                GfxStream.Draw(1, 0, 2, 0, Matrix4x4.identity, Color.white, properties: props);
+                int drawBytes = GfxStream.RecordedLength;
+
+                // Pad the stream so the empty Vector4[] header ends at exact BufferCapacityForTests.
+                GfxStream.Flush();
+                int capacity = GfxStream.BufferCapacityForTests;
+                int targetPad = capacity - drawBytes;
+                Assert.True(targetPad >= 16);
+                while (GfxStream.RecordedLength < targetPad)
+                {
+                    int remaining = targetPad - GfxStream.RecordedLength;
+                    // KeywordOp writes 1 + 4 + name.Length + 1 = name.Length + 6 bytes.
+                    int kwLen = remaining > 64 ? 50 : remaining - 6;
+                    if (kwLen < 0) throw new InvalidOperationException($"Unexpected pad remainder {remaining}");
+                    if (remaining > 64 && remaining - (kwLen + 6) < 6) kwLen = remaining - 12;
+                    GfxStream.Keyword(new string('k', kwLen), true);
+                }
+                Assert.Equal(targetPad, GfxStream.RecordedLength);
+
+                int drawStart = GfxStream.RecordedLength;
+                GfxStream.Draw(1, 0, 2, 0, Matrix4x4.identity, Color.white, properties: props);
+                Assert.Equal(capacity, GfxStream.RecordedLength);
+                Assert.Equal(capacity, GfxStream.BufferCapacityForTests);
+
+                byte[] stream = GfxStream.CopyForTests(drawStart);
                 var draws = ParseDraws(stream);
-                Assert.Equal(64, draws.Count);
+                Assert.Single(draws);
                 Assert.Contains("_EmptyVec4Control", draws[0].Props);
-                Assert.Contains("_EmptyVec4Control", draws[63].Props);
             }
             finally
             {

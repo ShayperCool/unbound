@@ -137,6 +137,7 @@ namespace Unbound.Runtime
         static byte[] s_Buffer = new byte[64 * 1024];
         static int s_Length;
         internal static int RecordedLength => s_Length;
+        internal static int BufferCapacityForTests => s_Buffer.Length;
         internal static byte[] CopyForTests(int start)
         {
             int count = Math.Max(0, s_Length - start);
