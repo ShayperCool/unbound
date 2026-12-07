@@ -307,13 +307,17 @@ unsafe fn launch(
                 b"this process cannot name its own executable to run the player",
             );
         };
-        // The environment without this process's project data folder.
+        // The environment without this process's project data folder or reload handoff state.
         let mut environment: [*const c_char; ENV_LIMIT] = [std::ptr::null(); ENV_LIMIT];
         let mut kept = 0usize;
         if !envp.is_null() {
             let mut at = envp;
             while !(*at).is_null() {
-                if !bytes(*at).starts_with(b"UNBOUND_PROJECT_DATA=") {
+                let entry = bytes(*at);
+                if !entry.starts_with(b"UNBOUND_PROJECT_DATA=")
+                    && !entry.starts_with(b"UNBOUND_SCRIPT_RELOAD=")
+                    && !entry.starts_with(b"UNBOUND_SESSION_STATE_FILE=")
+                {
                     if kept + 2 == ENV_LIMIT {
                         return refuse(guard, b"too many environment variables");
                     }

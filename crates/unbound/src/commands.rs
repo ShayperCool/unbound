@@ -1601,14 +1601,50 @@ const TEST_RELAUNCHES_VARIABLE: &str = "UNBOUND_TEST_RELAUNCHES";
 /// More reloads in a row than any test setup needs: scripts that ask for one on every load.
 const MAX_TEST_RELAUNCHES: u32 = 8;
 
-/// Set for a session that relaunched for a script edit (read once by the managed editor domain load).
-const SCRIPT_RELOAD_VARIABLE: &str = "UNBOUND_SCRIPT_RELOAD";
-
 /// Starts this command again in place of the process: an edit stopped the game because it could
 /// not be patched in, and the new session compiles and plays the edited code (the compile cache
 /// keeps the restart short).
 fn relaunch() -> Result<()> {
     relaunch_with(&[])
+}
+
+/// Writes the serialized `UnityEditor.SessionState` snapshot to a private temporary file for the
+/// relaunched process (which reads and unlinks it once at startup).
+fn write_session_state_file(snapshot: &str) -> Result<PathBuf> {
+    use std::io::Write;
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0u32..64 {
+        let path = dir.join(format!(
+            "unbound-session-state-{pid}-{nanos}-{attempt}.json"
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                if let Err(error) = file
+                    .write_all(snapshot.as_bytes())
+                    .and_then(|()| file.flush())
+                {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error.into());
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("could not allocate temporary SessionState handoff file")
 }
 
 /// [`relaunch`] with more environment variables for the new session.
@@ -1621,13 +1657,22 @@ fn relaunch_with(env: &[(&str, String)]) -> Result<()> {
     // Relative paths among the arguments name what they named for the first session.
     command.current_dir(start_directory()?);
     // The new session continues the edited scripts' reload: the old one raised beforeAssemblyReload.
-    command.env(SCRIPT_RELOAD_VARIABLE, "1");
+    command.env(unbound_runtime::SCRIPT_RELOAD_VARIABLE, "1");
     if unbound_runtime::restart_in_debug() {
         command.env("UNBOUND_CODE_OPTIMIZATION", "debug");
     }
     // Scripting defines scripts set stay set (the project's files are not written).
     if let Some(defines) = unbound_runtime::scripting_define_overrides() {
         command.env(unbound_runtime::DEFINES_VARIABLE, defines);
+    }
+    let session_state_file = match unbound_runtime::take_session_state_snapshot() {
+        Some(snapshot) => Some(write_session_state_file(&snapshot)?),
+        None => None,
+    };
+    if let Some(ref path) = session_state_file {
+        command.env(unbound_runtime::SESSION_STATE_FILE_VARIABLE, path);
+    } else {
+        command.env_remove(unbound_runtime::SESSION_STATE_FILE_VARIABLE);
     }
     for (name, value) in env {
         command.env(name, value);
@@ -1636,11 +1681,18 @@ fn relaunch_with(env: &[(&str, String)]) -> Result<()> {
     {
         use std::os::unix::process::CommandExt;
         let error = command.exec();
+        if let Some(path) = session_state_file {
+            let _ = std::fs::remove_file(path);
+        }
         Err(error.into())
     }
     #[cfg(not(unix))]
     {
-        let status = command.status()?;
+        let status = command.status();
+        if let Some(path) = session_state_file {
+            let _ = std::fs::remove_file(path);
+        }
+        let status = status?;
         std::process::exit(status.code().unwrap_or(1));
     }
 }
@@ -1931,6 +1983,23 @@ mod stub_generation_tests {
             );
         }
         assert!(report(&[]).ensure_complete().is_ok());
+    }
+
+    #[test]
+    fn session_state_handoff_file_writes_unique_private_snapshot() {
+        let payload = r#"{"version":1,"typed":true,"ints":{"guard":1}}"#;
+        let path_a = super::write_session_state_file(payload).unwrap();
+        let path_b = super::write_session_state_file(payload).unwrap();
+        assert_ne!(path_a, path_b);
+        assert_eq!(std::fs::read_to_string(&path_a).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path_a).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_file(path_a);
+        let _ = std::fs::remove_file(path_b);
     }
 }
 

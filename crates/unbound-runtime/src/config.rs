@@ -409,6 +409,9 @@ pub fn prepare(
     if project.open_options.read_only {
         config["readOnly"] = json!(true);
     }
+    if let Some(session_state) = crate::game::take_inherited_session_state() {
+        config["sessionState"] = json!(session_state);
+    }
     // Retain the metadata in Edit mode too: a session may enter Play mode later.
     config["disabledModules"] = json!(
         graph

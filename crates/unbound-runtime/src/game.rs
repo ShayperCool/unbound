@@ -56,6 +56,21 @@ static DEFINE_OVERRIDES: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTree
 /// group key).
 pub const DEFINES_VARIABLE: &str = "UNBOUND_SCRIPTING_DEFINES";
 
+/// Set for a session that relaunched for a script edit or `EditorUtility.RequestScriptReload`
+/// (read once by the managed editor domain load and startup SessionState handoff).
+pub const SCRIPT_RELOAD_VARIABLE: &str = "UNBOUND_SCRIPT_RELOAD";
+
+/// The environment variable a relaunched session reads the path of its inherited
+/// `UnityEditor.SessionState` snapshot file from (read and unlinked once at startup).
+pub const SESSION_STATE_FILE_VARIABLE: &str = "UNBOUND_SESSION_STATE_FILE";
+
+/// Serialized `UnityEditor.SessionState` captured before a reload restart for the relaunched
+/// session ([`SESSION_STATE_FILE_VARIABLE`]).
+static SESSION_STATE_SNAPSHOT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Whether the inherited `SessionState` handoff file has already been consumed by this process.
+static SESSION_STATE_CONSUMED: AtomicBool = AtomicBool::new(false);
+
 /// A reload a locked session deferred (`EditorApplication.UnlockReloadAssemblies`): the session
 /// stops for its restart (in Debug when the deferred edit was refused for optimized code).
 pub(crate) fn request_restart(optimized: bool) {
@@ -84,6 +99,47 @@ pub(crate) fn set_scripting_defines(group: &str, defines: &str) {
 pub fn scripting_define_overrides() -> Option<String> {
     let overrides = DEFINE_OVERRIDES.lock().unwrap();
     (!overrides.is_empty()).then(|| serde_json::to_string(&*overrides).unwrap_or_default())
+}
+
+/// Takes the `UnityEditor.SessionState` snapshot captured before a reload restart, if non-empty.
+pub fn take_session_state_snapshot() -> Option<String> {
+    SESSION_STATE_SNAPSHOT.lock().unwrap().take()
+}
+
+/// Reads and unlinks the inherited `UnityEditor.SessionState` handoff file once on startup of a
+/// relaunched session (`UNBOUND_SCRIPT_RELOAD=1`). Fresh independent invocations ignore any
+/// stray variable so `SessionState` always starts empty.
+pub(crate) fn take_inherited_session_state() -> Option<String> {
+    if SESSION_STATE_CONSUMED.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    take_inherited_session_state_from(
+        std::env::var(SCRIPT_RELOAD_VARIABLE).ok().as_deref(),
+        std::env::var_os(SESSION_STATE_FILE_VARIABLE).map(std::path::PathBuf::from),
+    )
+}
+
+fn take_inherited_session_state_from(
+    script_reload: Option<&str>,
+    file: Option<std::path::PathBuf>,
+) -> Option<String> {
+    if script_reload != Some("1") {
+        return None;
+    }
+    let path = file?;
+    let result = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    match result {
+        Ok(text) if !text.is_empty() => Some(text),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(
+                "{SESSION_STATE_FILE_VARIABLE} ({}): {error}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 /// Applies the run's scripting defines (those of the session this one relaunched included) to the
@@ -718,6 +774,23 @@ impl Game {
     pub fn shutdown(&mut self) {
         if !self.stopped {
             self.stopped = true;
+            if restart_requested() {
+                match self
+                    .runtime
+                    .call::<_, Json>("export-session-state", &serde_json::json!({}))
+                {
+                    Ok(response) => {
+                        let snapshot = response["snapshot"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        *SESSION_STATE_SNAPSHOT.lock().unwrap() = snapshot;
+                    }
+                    Err(error) => {
+                        tracing::error!("exporting SessionState for reload: {error:#}");
+                    }
+                }
+            }
             unsafe { (self.shutdown)() };
             crate::clipboard::release();
         }
@@ -791,7 +864,7 @@ impl Drop for Game {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameInput, PenEvent};
+    use super::{FrameInput, PenEvent, take_inherited_session_state_from};
     #[test]
     fn frame_layout_matches_managed_cached_input_versions() {
         assert_eq!(std::mem::size_of::<FrameInput>(), 152);
@@ -805,5 +878,40 @@ mod tests {
         assert_eq!(std::mem::offset_of!(FrameInput, pen_events), 136);
         assert_eq!(std::mem::offset_of!(FrameInput, pen_event_count), 144);
         assert_eq!(std::mem::size_of::<PenEvent>(), 44);
+    }
+
+    #[test]
+    fn inherited_session_state_requires_script_reload_and_unlinks_file() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "unbound-session-state-unit-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, r#"{"version":1,"typed":true,"ints":{"k":1}}"#).unwrap();
+
+        // Fresh process (UNBOUND_SCRIPT_RELOAD unset or != "1") ignores and preserves the file.
+        assert_eq!(
+            take_inherited_session_state_from(None, Some(path.clone())),
+            None
+        );
+        assert_eq!(
+            take_inherited_session_state_from(Some("0"), Some(path.clone())),
+            None
+        );
+        assert!(path.exists());
+
+        // Relaunched process reads the snapshot and immediately unlinks the temp file.
+        let loaded = take_inherited_session_state_from(Some("1"), Some(path.clone()));
+        assert_eq!(
+            loaded.as_deref(),
+            Some(r#"{"version":1,"typed":true,"ints":{"k":1}}"#)
+        );
+        assert!(!path.exists());
+
+        // Missing file returns None without panicking.
+        assert_eq!(
+            take_inherited_session_state_from(Some("1"), Some(path)),
+            None
+        );
     }
 }

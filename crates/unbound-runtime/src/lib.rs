@@ -36,8 +36,9 @@ pub mod watch;
 
 pub use config::GameOptions;
 pub use game::{
-    DEFINES_VARIABLE, FrameInput, Game, KeyEvent, PenEvent, restart_in_debug, restart_requested,
-    scripting_define_overrides,
+    DEFINES_VARIABLE, FrameInput, Game, KeyEvent, PenEvent, SCRIPT_RELOAD_VARIABLE,
+    SESSION_STATE_FILE_VARIABLE, restart_in_debug, restart_requested, scripting_define_overrides,
+    take_session_state_snapshot,
 };
 pub use plugin_import::prepare_plugins;
 pub use scripted::ScriptedInput;

@@ -105,6 +105,8 @@ public sealed class GameConfig
     public Dictionary<string, AssetRefConfig> ConfigObjects { get; set; } = new();
     /// <summary>PlayerSettings' preloaded assets.</summary>
     public List<AssetRefConfig> PreloadedAssets { get; set; } = new();
+    /// <summary>Serialized <c>UnityEditor.SessionState</c> inherited across a script-reload relaunch.</summary>
+    public string? SessionState { get; set; }
 }
 
 public sealed class EditorSceneConfig
@@ -527,6 +529,12 @@ public static unsafe class Game
             QualitySettings.Internal_SetAllLevels(rp.AllQualityLevels.ConvertAll(l =>
                 (l.Name, Ref(l.Pipeline), l.ExcludedTargetPlatforms.ToArray())));
         }
+        // Clear the handoff variable from the managed environment so spawned child processes never
+        // inherit it, then restore SessionState (after UnityVersion sets Compat.Family, before
+        // GameDomain loads and [InitializeOnLoad] runs).
+        Environment.SetEnvironmentVariable("UNBOUND_SESSION_STATE_FILE", null);
+        if (!string.IsNullOrEmpty(c.SessionState))
+            UnityEditor.SessionState.RestoreSnapshot(c.SessionState);
     }
 
     /// <summary>Runs one frame. Returns 0 to go on, 1 when the game asked to quit.</summary>
