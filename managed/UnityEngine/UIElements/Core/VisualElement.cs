@@ -74,6 +74,9 @@ namespace UnityEngine.UIElements
         /// <summary>The geometry the renderer generated for the element when it last repainted,
         /// kept (and moved with the element) until a change repaints it, as UIR keeps meshes.</summary>
         internal Unbound.UIElements.UaRetainedGeometry uaGeometry;
+        /// <summary>Whether the element has allocated TextCore shader settings while attached to
+        /// its current panel (retained until panel detachment, matching Unity 6000.0.71f1).</summary>
+        internal bool uaHasTextCoreSettings;
         internal bool uaStyleDirtyDescendants;
         internal bool styleInitialized { get; set; }
         // Whether a style pass has ever reached the element (it stays set when the element leaves its panel).
@@ -462,6 +465,7 @@ namespace UnityEngine.UIElements
             styleInitialized = false;
             uaStyleDirty = true;
             uaGeometry = null;
+            uaHasTextCoreSettings = false;
             IncrementVersion(VersionChangeType.Layout | VersionChangeType.StyleSheet | VersionChangeType.Transform);
         }
 

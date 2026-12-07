@@ -760,6 +760,13 @@ namespace Unbound.Runtime
         /// Other releases retain per-paint mask generation, unmeasured.</summary>
         internal static bool RetainedStencilShapesMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>UI Toolkit distance field TextCore settings lifecycle (retaining an element's
+        /// allocated settings slot while attached to its panel, and reading unquantized face colour
+        /// from shader info on single-colour SDF draws with settings). Measured in
+        /// tests/projects/uitktextshadowclip on Unity 6000.0.71f1. Other releases keep per-draw
+        /// settings selection and vertex face colour, unmeasured.</summary>
+        internal static bool UitkTextCoreSettingsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Legacy generator pivot translation uses updated bounds, and primes the base
         /// space separately. Measured in tests/projects/textcolor on Unity 6000.0.71f1.
         /// Other releases retain generation-extents translation and batched glyph requests, unmeasured.</summary>

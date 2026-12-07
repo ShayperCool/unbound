@@ -421,9 +421,9 @@ namespace Unbound.UIElements
         /// <summary>Adds a vertex given in the element's local space; returns its index.
         /// <paramref name="setting"/> is an SVG gradient vertex's setting index in its image (the
         /// image's first row in the panel's gradient settings is added).</summary>
-        int Vertex(Vector2 local, Color32 color, Vector2 uv, byte type, float textureId, Vector4 circle, bool arc, byte dilate = 0, int textSettings = 0, int setting = 0)
+        int Vertex(Vector2 local, Color32 color, Vector2 uv, byte type, float textureId, Vector4 circle, bool arc, byte dilate = 0, int textSettings = 0, int setting = 0, byte dynamicColor = 0)
         {
-            if (m_Recording != null) return RecordVertex(local, color, uv, type, circle, arc, dilate, setting);
+            if (m_Recording != null) return RecordVertex(local, color, uv, type, circle, arc, dilate, setting, dynamicColor);
             var p = m_Identity ? new Vector3(local.x, local.y, 0f) : m_Matrix.MultiplyPoint3x4(new Vector3(local.x, local.y, 0f));
             p.z = UnityEngine.UIElements.Vertex.nearZ;
             Positions.Add(p);
@@ -436,7 +436,7 @@ namespace Unbound.UIElements
             // ids: transform, clip rect, opacity, text settings.
             Uvs[2].Add(new Vector4(0f, 0f, opacityId * Byte, textId * Byte));
             // flags: render type, text dilation, arc, dynamic color.
-            Uvs[3].Add(new Vector4(type * Byte, dilate * Byte, arc ? Byte : 0f, 0f));
+            Uvs[3].Add(new Vector4(type * Byte, dilate * Byte, arc ? Byte : 0f, dynamicColor * Byte));
             // opacityColorPages: the opacity page, the text settings page.
             Uvs[4].Add(new Vector4(opacityPage * Byte, 0f, textPage * Byte, 0f));
             if (type == VertSvgGradient)
@@ -592,7 +592,7 @@ namespace Unbound.UIElements
                 {
                     var v = vertices[q + k];
                     if (textured) Vertex(new Vector2(v.position.x, v.position.y), v.tint, v.uv, VertTexture, id, unused, false);
-                    else Vertex(new Vector2(v.position.x, v.position.y), v.tint, v.uv, VertText, id, unused, false, v.flags.g, textSettings);
+                    else Vertex(new Vector2(v.position.x, v.position.y), v.tint, v.uv, VertText, id, unused, false, v.flags.g, textSettings, 0, v.flags.a);
                 }
                 Triangle(first, first + 1, first + 2);
                 Triangle(first + 2, first + 3, first);

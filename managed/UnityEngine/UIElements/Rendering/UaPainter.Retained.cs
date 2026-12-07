@@ -40,7 +40,7 @@ namespace Unbound.UIElements
             public Color32 color;
             public Vector2 uv;
             public Vector4 circle;
-            public byte type, dilate;
+            public byte type, dilate, dynamicColor;
             public bool arc;
             /// <summary>An SVG gradient vertex's setting index in its image.</summary>
             public int setting;
@@ -200,11 +200,11 @@ namespace Unbound.UIElements
             r.Segments[n - 1] = s;
         }
 
-        int RecordVertex(Vector2 local, Color32 color, Vector2 uv, byte type, Vector4 circle, bool arc, byte dilate, int setting)
+        int RecordVertex(Vector2 local, Color32 color, Vector2 uv, byte type, Vector4 circle, bool arc, byte dilate, int setting, byte dynamicColor = 0)
         {
             var r = m_Recording;
             if (r.Segments.Count == 0) BeginRecorded(null, 0f, 0f);
-            r.Vertices.Add(new UaRetainedMesh.V { position = local, color = color, uv = uv, circle = circle, type = type, dilate = dilate, arc = arc, setting = setting });
+            r.Vertices.Add(new UaRetainedMesh.V { position = local, color = color, uv = uv, circle = circle, type = type, dilate = dilate, dynamicColor = dynamicColor, arc = arc, setting = setting });
             return r.Vertices.Count - 1;
         }
 
@@ -306,7 +306,7 @@ namespace Unbound.UIElements
                         uv = new Vector2(binding.Rect.x + uv.x * binding.Rect.width, binding.Rect.y + uv.y * binding.Rect.height);
                         type = VertDynamicTexture;
                     }
-                    Vertex(v.position, v.color, uv, type, id, v.circle, v.arc, v.dilate, textSettings, v.setting);
+                    Vertex(v.position, v.color, uv, type, id, v.circle, v.arc, v.dilate, textSettings, v.setting, v.dynamicColor);
                 }
                 m_SettingOffset = 0;
                 for (int i = s.indexStart; i < s.indexEnd; i++) Indices.Add(first + mesh.Indices[i]);

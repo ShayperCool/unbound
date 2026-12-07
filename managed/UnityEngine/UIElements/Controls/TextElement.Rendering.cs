@@ -34,7 +34,11 @@ namespace UnityEngine.UIElements
             {
                 var offset = contentRect.min;
                 var settings = TextCoreSettings(this);
-                for (int i = 0; i < textInfo.meshInfo.Length; i++) DrawMeshInfo(mgc, textInfo.meshInfo[i], offset, settings);
+                if (Unbound.Runtime.Compat.UitkTextCoreSettingsMeasured && panel != null && !settings.IsDefault)
+                    uaHasTextCoreSettings = true;
+                bool hasMultipleColors = textInfo.hasMultipleColors;
+                for (int i = 0; i < textInfo.meshInfo.Length; i++)
+                    DrawMeshInfo(mgc, textInfo.meshInfo[i], offset, settings, hasMultipleColors);
             }
             OnGenerateTextOver(mgc);
         }
@@ -43,10 +47,10 @@ namespace UnityEngine.UIElements
         /// (UIR's TextCoreSettings): the outline width and the shadow's offset and blur in pixels of
         /// the element's font size, as fractions of the font asset's atlas padding at its point size,
         /// each within one padding. Text with none of the three keeps the default settings, whatever
-        /// its shadow colour, unless the element is hinted DynamicColor (it then keeps them, so a
-        /// shadow colour alone is drawn). An outline of no width has no colour; on an Alpha8 atlas the outline
-        /// colour is premultiplied by its alpha (the shader adds it to a premultiplied face), the
-        /// shadow colour is not.</summary>
+        /// its shadow colour, unless the element is hinted DynamicColor or already allocated settings
+        /// on its current panel (matches Unity 6000.0.71f1, tests/projects/uitktextshadowclip). An
+        /// outline of no width has no colour; on an Alpha8 atlas the outline colour is premultiplied
+        /// by its alpha (the shader adds it to a premultiplied face), the shadow colour is not.</summary>
         internal static Unbound.UIElements.UaTextCoreSettings TextCoreSettings(VisualElement ve)
         {
             var fontAsset = UITKTextHandle.GetFontAsset(ve);
@@ -57,7 +61,11 @@ namespace UnityEngine.UIElements
             float outlineWidth = Mathf.Clamp(style.unityTextOutlineWidth * factor, 0f, 1f);
             float softness = Mathf.Clamp(shadow.blurRadius * factor, 0f, 1f);
             var offset = new Vector2(Mathf.Clamp(shadow.offset.x * factor, -1f, 1f), Mathf.Clamp(shadow.offset.y * factor, -1f, 1f));
-            if (outlineWidth == 0f && offset == Vector2.zero && softness == 0f && (ve.usageHints & UsageHints.DynamicColor) == 0) return default;
+            bool needsTextSettings = outlineWidth != 0f || offset != Vector2.zero || softness != 0f;
+            bool needsColor = (ve.usageHints & UsageHints.DynamicColor) != 0;
+            bool measured = Unbound.Runtime.Compat.UitkTextCoreSettingsMeasured;
+            bool retained = measured && ve.uaHasTextCoreSettings;
+            if (!needsTextSettings && !needsColor && !retained) return default;
             var faceColor = style.color;
             var outlineColor = style.unityTextOutlineColor;
             if (outlineWidth < 1e-30f) outlineColor.a = 0f;
@@ -77,10 +85,12 @@ namespace UnityEngine.UIElements
                 underlayColor = shadow.color,
                 underlayOffset = offset,
                 underlaySoftness = softness,
+                hasSettings = measured,
+                dynamicFaceColor = measured && (needsColor || needsTextSettings),
             };
         }
 
-        static void DrawMeshInfo(MeshGenerationContext mgc, MeshInfo meshInfo, Vector2 offset, Unbound.UIElements.UaTextCoreSettings settings)
+        static void DrawMeshInfo(MeshGenerationContext mgc, MeshInfo meshInfo, Vector2 offset, Unbound.UIElements.UaTextCoreSettings settings, bool hasMultipleColors)
         {
             int count = meshInfo.vertexCount & ~3;
             if (count == 0 || meshInfo.vertexData == null) return;
@@ -90,10 +100,11 @@ namespace UnityEngine.UIElements
             float sdfScale = 0f;
             if (!TextGeneratorUtilities.IsBitmapRendering(meshInfo.glyphRenderMode) && atlas.format == TextureFormat.Alpha8)
                 sdfScale = material.GetFloat(TextShaderUtilities.ID_GradientScale);
+            bool isDynamicColor = sdfScale > 0f && meshInfo.applySDF && !hasMultipleColors && settings.dynamicFaceColor;
             var vertices = new NativeArray<Vertex>(count, Allocator.Temp);
             try
             {
-                for (int v = 0; v < count; v++) vertices[v] = ToUIRVertex(meshInfo.vertexData[v], offset);
+                for (int v = 0; v < count; v++) vertices[v] = ToUIRVertex(meshInfo.vertexData[v], offset, isDynamicColor);
                 // Outline and shadow belong to distance field text only.
                 mgc.UaDrawText(new NativeSlice<Vertex>(vertices), atlas, sdfScale, settings: sdfScale > 0f ? settings : default);
             }
@@ -103,13 +114,13 @@ namespace UnityEngine.UIElements
             }
         }
 
-        /// <summary>A TextCore vertex as a UI vertex: moved into the content rect; a negative uv2.y marks bold glyphs (extra dilation).</summary>
-        static Vertex ToUIRVertex(TextCoreVertex vertex, Vector2 offset) => new Vertex
+        /// <summary>A TextCore vertex as a UI vertex: moved into the content rect; a negative uv2.y marks bold glyphs (extra dilation), and <paramref name="isDynamicColor"/> marks single-colour SDF vertices whose face colour lives in shader info.</summary>
+        internal static Vertex ToUIRVertex(TextCoreVertex vertex, Vector2 offset, bool isDynamicColor = false) => new Vertex
         {
             position = new Vector3(vertex.position.x + offset.x, vertex.position.y + offset.y, 0f),
             uv = new Vector2(vertex.uv0.x, vertex.uv0.y),
             tint = vertex.color,
-            flags = new Color32(0, (byte)(vertex.uv2.y < 0f ? 255 : 0), 0, 0),
+            flags = new Color32(0, (byte)(vertex.uv2.y < 0f ? 255 : 0), 0, (byte)(isDynamicColor ? 2 : 0)),
         };
 
         /// <summary>After the text: the selection highlight of a focused element, else the caret of an

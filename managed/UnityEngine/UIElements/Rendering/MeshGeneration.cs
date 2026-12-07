@@ -165,7 +165,8 @@ namespace UnityEngine.UIElements
 
         /// <summary>Glyph quads of TextCore text: four vertices per glyph (bottom-left, top-left,
         /// top-right, bottom-right) in the element's local space, uv in the atlas, tint the glyph's
-        /// color, <c>flags.g</c> the bold dilation (255: extra dilate, as Unity's
+        /// color, <c>flags.g</c> the bold dilation (255: extra dilate) and <c>flags.a</c> the
+        /// dynamic text color flag (2: read face colour from shader info, as Unity's
         /// ConvertTextVertexToUIRVertex sets it). <paramref name="sdfScale"/> is the atlas's gradient
         /// scale (padding + 1) for SDF atlases (Alpha8), 0 for bitmap and color atlases;
         /// <paramref name="settings"/> the outline and underlay (default: none).</summary>
@@ -188,7 +189,11 @@ namespace Unbound.UIElements
         public Color underlayColor;
         public Vector2 underlayOffset;
         public float underlaySoftness;
+        /// <summary>Whether the element has allocated a TextCore settings slot in shader info.</summary>
+        public bool hasSettings;
+        /// <summary>Whether single-colour SDF vertices read <see cref="faceColor"/> from shader info.</summary>
+        public bool dynamicFaceColor;
 
-        internal bool IsDefault => outlineWidth == 0f && underlayColor.a == 0f && underlayOffset == Vector2.zero && underlaySoftness == 0f;
+        internal bool IsDefault => !hasSettings && outlineWidth == 0f && underlayColor.a == 0f && underlayOffset == Vector2.zero && underlaySoftness == 0f;
     }
 }

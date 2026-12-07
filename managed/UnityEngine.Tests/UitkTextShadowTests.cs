@@ -120,10 +120,117 @@ namespace UnityEngine.Tests
                 Assert.False(dynamic.IsDefault);
                 Assert.Equal(Color.black, dynamic.underlayColor);
                 Assert.Equal(Vector2.zero, dynamic.underlayOffset);
+                Assert.Equal(TestRelease.RunMeasured, dynamic.dynamicFaceColor);
+
+                // DynamicColor with a transparent shadow still allocates settings on 6000.0 so faceColor is read from shader info.
+                label.style.textShadow = default;
+                panel.ApplyStyles();
+                var dynamicClear = TextElement.TextCoreSettings(label);
+                Assert.Equal(!TestRelease.RunMeasured, dynamicClear.IsDefault);
+                Assert.Equal(TestRelease.RunMeasured, dynamicClear.dynamicFaceColor);
             }
             finally
             {
                 TearDown(panel, font, settings);
+            }
+        }
+
+        [Fact]
+        public void VertexPaddingExpandsForBlurOffsetAndOutlineAndClampsAtAtlasPadding()
+        {
+            var (panel, label, font, settings) = Setup();
+            try
+            {
+                panel.ApplyStyles();
+                Assert.Equal(UITKTextHandle.k_MinPadding, label.uitkTextHandle.GetVertexPadding(font), 5);
+
+                // At fontSize 90 (pointSize 90, atlasPadding 9): unitsPerPixel = 1/9, atlasPadding+1 = 10.
+                // blur=2 -> (2 + 6) * (1/9) * 10 = 8.88889 < 10.
+                label.style.fontSize = 90;
+                label.style.textShadow = new TextShadow { offset = Vector2.zero, blurRadius = 2f, color = Color.black };
+                panel.ApplyStyles();
+                Assert.Equal(8f * (1f / 9f) * 10f, label.uitkTextHandle.GetVertexPadding(font), 4);
+
+                // Negative blur/offset uses absolute value and clamps at atlasPadding + 1 (10).
+                label.style.textShadow = new TextShadow { offset = new Vector2(-12f, -12f), blurRadius = -24f, color = Color.black };
+                panel.ApplyStyles();
+                Assert.Equal(10f, label.uitkTextHandle.GetVertexPadding(font), 5);
+
+                // Larger atlas padding expands the clamp proportionally.
+                font.atlasPadding = 18;
+                label.style.textShadow = new TextShadow { offset = new Vector2(8f, 8f), blurRadius = 24f, color = Color.black };
+                panel.ApplyStyles();
+                Assert.Equal(19f, label.uitkTextHandle.GetVertexPadding(font), 5);
+            }
+            finally
+            {
+                TearDown(panel, font, settings);
+            }
+        }
+
+        [Fact]
+        public void RetainedSettingsPersistUntilPanelDetachAndDynamicFaceColorMatchesRelease()
+        {
+            var (panel, label, font, settings) = Setup();
+            try
+            {
+                label.style.textShadow = new TextShadow { offset = new Vector2(3f, 3f), blurRadius = 4f, color = Color.red };
+                panel.ApplyStyles();
+                var active = TextElement.TextCoreSettings(label);
+                Assert.False(active.IsDefault);
+                Assert.Equal(TestRelease.RunMeasured, active.dynamicFaceColor);
+
+                // Simulate drawing on the attached panel allocating settings, then clearing offset & blur.
+                label.uaHasTextCoreSettings = true;
+                label.style.textShadow = new TextShadow { offset = Vector2.zero, blurRadius = 0f, color = Color.red };
+                panel.ApplyStyles();
+                var retained = TextElement.TextCoreSettings(label);
+                Assert.Equal(!TestRelease.RunMeasured, retained.IsDefault);
+                Assert.False(retained.dynamicFaceColor);
+                if (TestRelease.RunMeasured) Assert.Equal(Color.red, retained.underlayColor);
+
+                // Detaching from the panel clears the retained settings allocation.
+                label.RemoveFromHierarchy();
+                Assert.False(label.uaHasTextCoreSettings);
+                panel.visualTree.Add(label);
+                panel.ApplyStyles();
+                Assert.True(TextElement.TextCoreSettings(label).IsDefault);
+
+                // Single-colour SDF vertices set flags.a = 2 when dynamicFaceColor is active; rich-text multi-colour stays 0.
+                var vDynamic = TextElement.ToUIRVertex(default, Vector2.zero, isDynamicColor: true);
+                var vVertex = TextElement.ToUIRVertex(default, Vector2.zero, isDynamicColor: false);
+                Assert.Equal((byte)2, vDynamic.flags.a);
+                Assert.Equal((byte)0, vVertex.flags.a);
+            }
+            finally
+            {
+                TearDown(panel, font, settings);
+            }
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseRetainsPerDrawSettingsAndVertexFaceColor()
+        {
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var (panel, label, font, settings) = Setup();
+                try
+                {
+                    label.uaHasTextCoreSettings = true;
+                    label.style.textShadow = new TextShadow { color = Color.red };
+                    panel.ApplyStyles();
+                    Assert.True(TextElement.TextCoreSettings(label).IsDefault);
+
+                    label.style.textShadow = new TextShadow { offset = new Vector2(2f, 2f), color = Color.red };
+                    panel.ApplyStyles();
+                    var active = TextElement.TextCoreSettings(label);
+                    Assert.False(active.IsDefault);
+                    Assert.False(active.dynamicFaceColor);
+                }
+                finally
+                {
+                    TearDown(panel, font, settings);
+                }
             }
         }
     }
