@@ -13,7 +13,7 @@ fn gl_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         backends: wgpu::Backends::GL,
         ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
     });
-    let adapter = bevy::tasks::block_on(instance.enumerate_adapters(wgpu::Backends::GL))
+    let adapter = crate::render::device::block_on(instance.enumerate_adapters(wgpu::Backends::GL))
         .into_iter()
         .find(|a| a.get_info().backend == wgpu::Backend::Gl)?;
     let info = adapter.get_info();
@@ -32,7 +32,7 @@ fn gl_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         "a desktop OpenGL context below 4.5: {info:?}"
     );
     // The adapter's features and limits, as the renderer's device has them.
-    bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("gl backend test"),
         required_features: adapter.features(),
         required_limits: adapter.limits(),
@@ -725,7 +725,7 @@ fn a_signed_normalized_target_keeps_negative_values() {
         usage,
         view_formats: &[],
     });
-    if let Some(error) = bevy::tasks::block_on(scope.pop()) {
+    if let Some(error) = crate::render::device::block_on(scope.pop()) {
         assert_ne!(features.vendor, 0x10de, "{error}");
         eprintln!("skipped: {features:?} does not draw into {format:?}");
         return;
@@ -1170,7 +1170,7 @@ fn native_mirror_clamp_follows_opengl_support() {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let sampler = device.create_sampler_with_native_options(&Default::default(), 0.0, axes);
         assert!(sampler.is_some());
-        let error = bevy::tasks::block_on(scope.pop());
+        let error = crate::render::device::block_on(scope.pop());
         if supported {
             assert!(
                 error.is_none(),
@@ -1187,7 +1187,7 @@ fn native_mirror_clamp_follows_opengl_support() {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let _ordinary = device.create_sampler(&Default::default());
     let _native = device.create_sampler_with_native_options(&Default::default(), 0.0, [false; 3]);
-    assert!(bevy::tasks::block_on(scope.pop()).is_none());
+    assert!(crate::render::device::block_on(scope.pop()).is_none());
 }
 
 /// Scoped EGL context pinning keeps the GL context current across nested bursts and submissions,
@@ -1444,7 +1444,7 @@ fn alpha8_r8unorm_swizzle_samples_zero_rgb_and_preserves_mip_base() {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let Some(adapter) = bevy::tasks::block_on(instance.enumerate_adapters(backends))
+        let Some(adapter) = crate::render::device::block_on(instance.enumerate_adapters(backends))
             .into_iter()
             .find(|a| {
                 let info = a.get_info();
@@ -1454,7 +1454,7 @@ fn alpha8_r8unorm_swizzle_samples_zero_rgb_and_preserves_mip_base() {
             return;
         };
         let Ok((device, queue)) =
-            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some(label),
                 required_features: adapter.features(),
                 required_limits: adapter.limits(),
@@ -1597,7 +1597,7 @@ fn alpha8_r8unorm_swizzle_samples_zero_rgb_and_preserves_mip_base() {
             wgpu::TextureViewSwizzle::AlphaFromRed,
         );
         assert!(
-            bevy::tasks::block_on(scope.pop()).is_some(),
+            crate::render::device::block_on(scope.pop()).is_some(),
             "{label}: swizzled view on RENDER_ATTACHMENT R8Unorm texture must fail validation"
         );
     }

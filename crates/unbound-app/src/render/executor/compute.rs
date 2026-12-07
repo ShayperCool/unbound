@@ -305,7 +305,7 @@ impl std::hash::Hash for KernelLookup<'_> {
     }
 }
 
-impl bevy::platform::collections::Equivalent<KernelKey> for KernelLookup<'_> {
+impl hashbrown::Equivalent<KernelKey> for KernelLookup<'_> {
     fn equivalent(&self, key: &KernelKey) -> bool {
         key.file == self.file
             && key.kernel == self.kernel
@@ -322,8 +322,7 @@ impl bevy::platform::collections::Equivalent<KernelKey> for KernelLookup<'_> {
 }
 
 /// Compiled kernels by source, selected keywords and actual writable texture formats.
-pub(super) type KernelCache =
-    bevy::platform::collections::HashMap<KernelKey, Result<Arc<KernelGpu>, String>>;
+pub(super) type KernelCache = hashbrown::HashMap<KernelKey, Result<Arc<KernelGpu>, String>>;
 
 /// naga's name of a texture format a kernel writes (its RW textures are compiled in it).
 pub(crate) fn storage_format_name(format: wgpu::TextureFormat) -> Option<&'static str> {
@@ -1564,7 +1563,7 @@ mod tests {
 
     #[test]
     fn kernel_lookup_uses_names_and_formats_independently_of_property_order() {
-        let mut cache = bevy::platform::collections::HashMap::new();
+        let mut cache = hashbrown::HashMap::new();
         cache.insert(
             KernelKey {
                 file: "volume.compute".into(),

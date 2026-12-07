@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "equivalent"] }
 rustc-hash = "2"
 serde_json.workspace = true
 anyhow.workspace = true

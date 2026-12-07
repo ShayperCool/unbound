@@ -3132,14 +3132,14 @@ mod tests {
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let Some(adapter) =
-            bevy::tasks::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            crate::render::device::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
                 .into_iter()
                 .next()
         else {
             return;
         };
         let (device, queue) =
-            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 required_features: adapter.features()
                     & (wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
                         | wgpu::Features::DEPTH32FLOAT_STENCIL8),
@@ -3274,20 +3274,21 @@ mod tests {
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let Some(adapter) =
-            bevy::tasks::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            crate::render::device::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
                 .into_iter()
                 .next()
         else {
             eprintln!("skipped: no Vulkan adapter");
             return;
         };
-        let (device, _) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: adapter.features()
-                & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let (device, _) =
+            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: adapter.features()
+                    & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+            .unwrap();
         let size = wgpu::Extent3d {
             width: 7,
             height: 3,

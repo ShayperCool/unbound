@@ -16,14 +16,14 @@ fn devices() -> Vec<(&'static str, wgpu::Device, wgpu::Queue)> {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let Some(adapter) = bevy::tasks::block_on(instance.enumerate_adapters(backends))
+        let Some(adapter) = crate::render::device::block_on(instance.enumerate_adapters(backends))
             .into_iter()
             .next()
         else {
             continue;
         };
         if let Ok((device, queue)) =
-            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("layout test"),
                 required_features: wgpu::Features::empty(),
                 required_limits: adapter.limits(),
@@ -323,7 +323,7 @@ fn draw_beside(device: &wgpu::Device, queue: &wgpu::Queue) -> [u8; 4] {
         .slice(..)
         .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    if let Some(error) = bevy::tasks::block_on(scope.pop()) {
+    if let Some(error) = crate::render::device::block_on(scope.pop()) {
         panic!("{error}");
     }
     let data = readback.slice(..).get_mapped_range().unwrap();
@@ -509,7 +509,7 @@ float4 frag(d2f i) : SV_Target { return i.col; }
             .slice(..)
             .map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        if let Some(error) = bevy::tasks::block_on(scope.pop()) {
+        if let Some(error) = crate::render::device::block_on(scope.pop()) {
             panic!("{name}: {error}");
         }
         let data = readback.slice(..).get_mapped_range().unwrap();
@@ -583,7 +583,7 @@ float4 frag(g2f i) : SV_Target {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let Some(adapter) = bevy::tasks::block_on(instance.enumerate_adapters(backends))
+        let Some(adapter) = crate::render::device::block_on(instance.enumerate_adapters(backends))
             .into_iter()
             .next()
         else {
@@ -592,7 +592,7 @@ float4 frag(g2f i) : SV_Target {
         let optional =
             wgpu::Features::CONSERVATIVE_RASTERIZATION | wgpu::Features::DEPTH_CLIP_CONTROL;
         let Ok((device, queue)) =
-            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("geom uav test"),
                 required_features: adapter.features() & optional,
                 required_limits: adapter.limits(),
@@ -864,7 +864,7 @@ float4 frag(g2f i) : SV_Target {
 
         queue.submit([encoder.finish()]);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        if let Some(error) = bevy::tasks::block_on(scope.pop()) {
+        if let Some(error) = crate::render::device::block_on(scope.pop()) {
             panic!("{name}: {error}");
         }
 

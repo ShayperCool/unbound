@@ -11,7 +11,6 @@
 //! with UI quads (textured, vertex-colored, alpha-blended), a stencil mask (UI/Default stencil
 //! properties, as uGUI's Mask sets them), a RectMask2D-style clipped quad, and SDF text quads
 //! (TextMeshPro mobile with outline, TextMeshPro with underlay).
-use bevy::math::{Mat4, Quat, Vec3, Vec4};
 use std::sync::Arc;
 use unbound_app::{AppOptions, FrameDriver, FrameInput, backend::GpuBackend};
 use unbound_runtime::render_protocol::{
@@ -19,6 +18,185 @@ use unbound_runtime::render_protocol::{
     commands::{self, Command},
     owned::{self, PropertyValue},
 };
+
+#[derive(Clone, Copy)]
+struct Vec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+impl Vec3 {
+    const X: Self = Self::new(1.0, 0.0, 0.0);
+    const Y: Self = Self::new(0.0, 1.0, 0.0);
+    const Z: Self = Self::new(0.0, 0.0, 1.0);
+
+    const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    const fn splat(v: f32) -> Self {
+        Self::new(v, v, v)
+    }
+
+    fn cross(self, rhs: Self) -> Self {
+        Self::new(
+            self.y * rhs.z - self.z * rhs.y,
+            self.z * rhs.x - self.x * rhs.z,
+            self.x * rhs.y - self.y * rhs.x,
+        )
+    }
+}
+
+impl std::ops::Neg for Vec3 {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self::new(-self.x, -self.y, -self.z)
+    }
+}
+
+impl std::ops::Add for Vec3 {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
+    }
+}
+
+impl std::ops::Mul<f32> for Vec3 {
+    type Output = Self;
+    fn mul(self, rhs: f32) -> Self {
+        Self::new(self.x * rhs, self.y * rhs, self.z * rhs)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Vec4([f32; 4]);
+
+impl Vec4 {
+    const fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self([x, y, z, w])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Quat {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+impl Quat {
+    fn from_rotation_x(angle: f32) -> Self {
+        let (s, c) = (angle * 0.5).sin_cos();
+        Self {
+            x: s,
+            y: 0.0,
+            z: 0.0,
+            w: c,
+        }
+    }
+
+    fn from_rotation_y(angle: f32) -> Self {
+        let (s, c) = (angle * 0.5).sin_cos();
+        Self {
+            x: 0.0,
+            y: s,
+            z: 0.0,
+            w: c,
+        }
+    }
+}
+
+impl std::ops::Mul for Quat {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            x: self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
+            y: self.w * rhs.y - self.x * rhs.z + self.y * rhs.w + self.z * rhs.x,
+            z: self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w,
+            w: self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mat4([[f32; 4]; 4]);
+
+impl Mat4 {
+    fn from_cols(c0: Vec4, c1: Vec4, c2: Vec4, c3: Vec4) -> Self {
+        Self([c0.0, c1.0, c2.0, c3.0])
+    }
+
+    fn to_cols_array(self) -> [f32; 16] {
+        let [c0, c1, c2, c3] = self.0;
+        [
+            c0[0], c0[1], c0[2], c0[3], c1[0], c1[1], c1[2], c1[3], c2[0], c2[1], c2[2], c2[3],
+            c3[0], c3[1], c3[2], c3[3],
+        ]
+    }
+
+    fn from_scale(s: Vec3) -> Self {
+        Self([
+            [s.x, 0.0, 0.0, 0.0],
+            [0.0, s.y, 0.0, 0.0],
+            [0.0, 0.0, s.z, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+
+    fn from_translation(t: Vec3) -> Self {
+        Self([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [t.x, t.y, t.z, 1.0],
+        ])
+    }
+
+    fn from_rotation_translation(q: Quat, t: Vec3) -> Self {
+        let (x2, y2, z2) = (q.x + q.x, q.y + q.y, q.z + q.z);
+        let (xx, xy, xz) = (q.x * x2, q.x * y2, q.x * z2);
+        let (yy, yz, zz) = (q.y * y2, q.y * z2, q.z * z2);
+        let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2);
+        Self([
+            [1.0 - (yy + zz), xy + wz, xz - wy, 0.0],
+            [xy - wz, 1.0 - (xx + zz), yz + wx, 0.0],
+            [xz + wy, yz - wx, 1.0 - (xx + yy), 0.0],
+            [t.x, t.y, t.z, 1.0],
+        ])
+    }
+
+    /// Rigid transform inverse (orthonormal rotation + translation).
+    fn inverse(self) -> Self {
+        let [c0, c1, c2, t] = self.0;
+        let tx = -(c0[0] * t[0] + c0[1] * t[1] + c0[2] * t[2]);
+        let ty = -(c1[0] * t[0] + c1[1] * t[1] + c1[2] * t[2]);
+        let tz = -(c2[0] * t[0] + c2[1] * t[1] + c2[2] * t[2]);
+        Self([
+            [c0[0], c1[0], c2[0], 0.0],
+            [c0[1], c1[1], c2[1], 0.0],
+            [c0[2], c1[2], c2[2], 0.0],
+            [tx, ty, tz, 1.0],
+        ])
+    }
+}
+
+impl std::ops::Mul for Mat4 {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self {
+        let mut out = [[0.0f32; 4]; 4];
+        for c in 0..4 {
+            for r in 0..4 {
+                out[c][r] = self.0[0][r] * rhs.0[c][0]
+                    + self.0[1][r] * rhs.0[c][1]
+                    + self.0[2][r] * rhs.0[c][2]
+                    + self.0[3][r] * rhs.0[c][3];
+            }
+        }
+        Self(out)
+    }
+}
 
 /// A camera of the demo's frame: its draws are `draws[first_draw..][..draw_count]`.
 struct CameraPacket {

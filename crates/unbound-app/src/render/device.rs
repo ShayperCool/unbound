@@ -2,6 +2,34 @@
 //! device's conventions as the renderer applies them. Resolved once at startup.
 use unbound_compat::GraphicsDevice;
 
+/// Runs a `wgpu` future to completion on the current thread without a runtime dependency.
+pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::{self, Thread};
+
+    struct ThreadWaker(Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
 /// The wgpu backend that draws the device: OpenGL Core by wgpu's OpenGL backend (EGL; its
 /// vendored changes are in vendor/wgpu-sampler/PATCHES.md), Vulkan by its Vulkan backend. macOS
 /// has neither and draws with Metal.
@@ -72,14 +100,14 @@ pub fn start(device: GraphicsDevice) -> bool {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        bevy::tasks::block_on(instance.enumerate_adapters(backends))
+        block_on(instance.enumerate_adapters(backends))
             .iter()
             .any(usable)
     };
     if !any_usable {
         return false;
     }
-    let resources = bevy::tasks::block_on(bevy::render::renderer::initialize_renderer(
+    let resources = block_on(bevy::render::renderer::initialize_renderer(
         backends,
         None,
         &settings(device),

@@ -530,17 +530,18 @@ mod tests {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let Ok(adapter) =
-            bevy::tasks::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let Ok(adapter) = crate::render::device::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 ..Default::default()
-            }))
-        else {
+            },
+        )) else {
             return;
         };
-        let (device, queue) =
-            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("Metal device");
+        let (device, queue) = crate::render::device::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .expect("Metal device");
         let mut timing = MetalFrameTiming::new(&device, &queue).expect("MetalFrameTiming");
         let ring = timing.ring();
 
@@ -574,17 +575,18 @@ mod tests {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
-        let Ok(adapter) =
-            bevy::tasks::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let Ok(adapter) = crate::render::device::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 ..Default::default()
-            }))
-        else {
+            },
+        )) else {
             return;
         };
-        let (device, queue) =
-            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("Metal device");
+        let (device, queue) = crate::render::device::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .expect("Metal device");
         let signaler = MetalFenceSignaler::new(&queue).expect("MetalFenceSignaler");
         let completed = Arc::new(AtomicU64::new(0));
 

@@ -184,7 +184,7 @@ impl std::hash::Hash for TextureGroupLookup<'_> {
     }
 }
 
-impl bevy::platform::collections::Equivalent<TextureGroupKey> for TextureGroupLookup<'_> {
+impl hashbrown::Equivalent<TextureGroupKey> for TextureGroupLookup<'_> {
     fn equivalent(&self, key: &TextureGroupKey) -> bool {
         key.program == self.program && key.space == self.space && key.slots.as_slice() == self.slots
     }
@@ -218,7 +218,7 @@ impl std::hash::Hash for BufferGroupLookup<'_> {
     }
 }
 
-impl bevy::platform::collections::Equivalent<BufferGroupKey> for BufferGroupLookup<'_> {
+impl hashbrown::Equivalent<BufferGroupKey> for BufferGroupLookup<'_> {
     fn equivalent(&self, key: &BufferGroupKey) -> bool {
         key.program == self.program && key.slots.as_slice() == self.slots
     }
@@ -1483,12 +1483,10 @@ pub struct UnityRenderer {
     /// Cached program texture bind groups (group 1), keyed by program, color space, and resolved
     /// slot handles/generations/defaults; evicted on texture/sampler/anisotropy changes and
     /// retired after idle frames.
-    program_texture_groups:
-        bevy::platform::collections::HashMap<TextureGroupKey, (u64, wgpu::BindGroup)>,
+    program_texture_groups: hashbrown::HashMap<TextureGroupKey, (u64, wgpu::BindGroup)>,
     /// Cached program storage-buffer bind groups (group 3), keyed by program and resolved buffer
     /// handles; evicted on buffer release/recreation and retired after idle frames.
-    program_buffer_groups:
-        bevy::platform::collections::HashMap<BufferGroupKey, (u64, wgpu::BindGroup)>,
+    program_buffer_groups: hashbrown::HashMap<BufferGroupKey, (u64, wgpu::BindGroup)>,
     /// Reusable scratch buffers for zero-allocation bind group cache lookups and draw planning.
     texture_slot_scratch: Vec<TextureSlotKey>,
     texture_override_scratch: Vec<usize>,
@@ -9638,8 +9636,7 @@ mod tests {
 
     #[test]
     fn texture_and_buffer_group_lookups_match_owned_keys_and_disambiguate_defaults() {
-        let mut tex_map: bevy::platform::collections::HashMap<TextureGroupKey, u32> =
-            Default::default();
+        let mut tex_map: hashbrown::HashMap<TextureGroupKey, u32> = Default::default();
         let slots_white = vec![
             TextureSlotKey {
                 raw: 42,
@@ -9716,8 +9713,7 @@ mod tests {
             None
         );
 
-        let mut buf_map: bevy::platform::collections::HashMap<BufferGroupKey, u32> =
-            Default::default();
+        let mut buf_map: hashbrown::HashMap<BufferGroupKey, u32> = Default::default();
         let buf_slots = vec![
             BufferSlotKey {
                 handle: 11,

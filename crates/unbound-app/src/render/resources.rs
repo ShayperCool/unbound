@@ -2617,20 +2617,21 @@ mod tests {
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let Some(adapter) =
-            bevy::tasks::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            crate::render::device::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
                 .into_iter()
                 .next()
         else {
             eprintln!("skipped: no Vulkan adapter");
             return;
         };
-        let (device, _) = bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: adapter.features()
-                & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
+        let (device, _) =
+            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: adapter.features()
+                    & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+            .unwrap();
         for bound in [false, true] {
             for format in [
                 wgpu::TextureFormat::Rgba8Unorm,
@@ -3442,14 +3443,14 @@ mod tests {
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let Some(adapter) =
-            bevy::tasks::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
+            crate::render::device::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
                 .into_iter()
                 .next()
         else {
             return;
         };
         let (device, _queue) =
-            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("metal sampler nearest-mip test"),
                 required_features: wgpu::Features::empty(),
                 required_limits: adapter.limits(),
@@ -3474,7 +3475,7 @@ mod tests {
         };
         let _sampler = create_sampler(&device, key, true, false);
         assert!(
-            bevy::tasks::block_on(guard.pop()).is_none(),
+            crate::render::device::block_on(guard.pop()).is_none(),
             "Metal should allow Nearest mipmap filter with anisotropy_clamp > 1 at zero LOD bias"
         );
 
@@ -3489,7 +3490,7 @@ mod tests {
         };
         let _biased = device.create_sampler_with_texture_comparison(&desc, 1.0, [false; 3], false);
         assert!(
-            bevy::tasks::block_on(guard.pop()).is_some(),
+            crate::render::device::block_on(guard.pop()).is_some(),
             "Metal must still reject nonzero sampler LOD bias"
         );
     }
@@ -4020,7 +4021,7 @@ mod tests {
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let Some(adapter) =
-            bevy::tasks::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
+            crate::render::device::block_on(instance.enumerate_adapters(wgpu::Backends::METAL))
                 .into_iter()
                 .next()
         else {
@@ -4028,7 +4029,7 @@ mod tests {
             return;
         };
         let (device, queue) =
-            bevy::tasks::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 required_limits: adapter.limits(),
                 ..Default::default()
             }))
@@ -4122,7 +4123,7 @@ mod tests {
             enc.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), src.size());
             let _ = enc.finish();
             assert!(
-                bevy::tasks::block_on(scope.pop()).is_some(),
+                crate::render::device::block_on(scope.pop()).is_some(),
                 "expected validation error for mismatched packed copy"
             );
         }
@@ -4153,7 +4154,7 @@ mod tests {
             }
             let _ = enc.finish();
             assert!(
-                bevy::tasks::block_on(scope.pop()).is_some(),
+                crate::render::device::block_on(scope.pop()).is_some(),
                 "expected validation error for mismatched packed MSAA resolve"
             );
         }
@@ -4185,7 +4186,7 @@ mod tests {
             }
             let _ = enc.finish();
             assert!(
-                bevy::tasks::block_on(scope.pop()).is_some(),
+                crate::render::device::block_on(scope.pop()).is_some(),
                 "expected validation error for mismatched packed pipeline"
             );
         }
@@ -4244,7 +4245,7 @@ mod tests {
             queue.submit([enc.finish()]);
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             assert!(
-                bevy::tasks::block_on(scope.pop()).is_none(),
+                crate::render::device::block_on(scope.pop()).is_none(),
                 "expected valid matching packed draw, MSAA resolve, and copy to succeed"
             );
         }
