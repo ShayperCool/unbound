@@ -332,3 +332,191 @@ fn draw_beside(device: &wgpu::Device, queue: &wgpu::Queue) -> [u8; 4] {
     assert_eq!(data[0..4], [255, 0, 255, 255]);
     data[4..8].try_into().unwrap()
 }
+
+#[test]
+fn native_tessellation_runs_on_vulkan_and_opengl() {
+    let hlsl = r#"
+#pragma target 4.6
+#pragma vertex vert
+#pragma hull hull
+#pragma domain domain
+#pragma fragment frag
+struct CP { float4 vertex : INTERNALTESSPOS; };
+struct Factors { float edge[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+struct d2f { float4 pos : SV_POSITION; float4 col : COLOR0; };
+CP vert(uint vid : SV_VertexID) {
+    float2 pts[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };
+    CP o; o.vertex = float4(pts[vid], 0, 1); return o;
+}
+Factors pc(InputPatch<CP, 3> p) {
+    Factors f; f.edge[0] = 2; f.edge[1] = 2; f.edge[2] = 2; f.inside = 2; return f;
+}
+[domain("tri")]
+[partitioning("integer")]
+[outputtopology("triangle_cw")]
+[patchconstantfunc("pc")]
+[outputcontrolpoints(3)]
+CP hull(InputPatch<CP, 3> p, uint id : SV_OutputControlPointID) { return p[id]; }
+[domain("tri")]
+d2f domain(Factors f, OutputPatch<CP, 3> p, float3 b : SV_DomainLocation) {
+    d2f o;
+    o.pos = p[0].vertex * b.x + p[1].vertex * b.y + p[2].vertex * b.z;
+    o.col = float4(0.25, 0.75, 1.0, 1.0);
+    return o;
+}
+float4 frag(d2f i) : SV_Target { return i.col; }
+"#;
+    let program = unbound_shaders::Program {
+        source: hlsl.into(),
+        file: std::path::PathBuf::from("tess_gpu_test.shader"),
+        cg: false,
+        light_mode: None,
+    };
+    for (name, device, queue) in devices() {
+        if !device.supports_native_tessellation_shaders() {
+            continue;
+        }
+        let opengl = name == "OpenGL";
+        let gfx_dev = if opengl {
+            unbound_compat::GraphicsDevice::OpenGLCore
+        } else {
+            unbound_compat::GraphicsDevice::Vulkan
+        };
+        let settings = unbound_shaders::Settings {
+            unity_version: 600000,
+            device: gfx_dev,
+            opengl_shading_language: opengl,
+            ..Default::default()
+        };
+        let mut compiler = unbound_shaders::ShaderCompiler::new(settings).unwrap();
+        let compiled = compiler.compile(&program, &[], true).unwrap();
+        let ns = compiled.native_stages.as_ref().expect("native stages");
+        let placeholder = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("placeholder"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+                 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }\n"
+                    .into(),
+            ),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let to_hal = |s: &unbound_shaders::stages::NativeSpirv| wgpu::NativeSpirvStage {
+            words: s.words.clone(),
+            entry_point: s.entry_point.clone(),
+            gl_binding_remaps: s.gl_binding_remaps.clone(),
+        };
+        let native = wgpu::NativeGraphicsStages {
+            vertex: to_hal(&ns.vertex),
+            hull: ns.hull.as_ref().map(to_hal),
+            domain: ns.domain.as_ref().map(to_hal),
+            geometry: ns.geometry.as_ref().map(to_hal),
+            fragment: Some(to_hal(&ns.fragment)),
+            patch_control_points: ns.patch_control_points,
+            gl_sampler_pairs: ns.gl_sampler_pairs.clone(),
+        };
+        let desc = wgpu::RenderPipelineDescriptor {
+            label: Some("native tess test"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &placeholder,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &placeholder,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipeline = device
+            .create_render_pipeline_native_stages(&desc, &native)
+            .expect("native tessellation pipeline");
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 1024,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        if let Some(error) = bevy::tasks::block_on(scope.pop()) {
+            panic!("{name}: {error}");
+        }
+        let data = readback.slice(..).get_mapped_range().unwrap();
+        assert_eq!(
+            &data[0..4],
+            &[64, 191, 255, 255],
+            "{name}: wrong tessellated pixel"
+        );
+    }
+}

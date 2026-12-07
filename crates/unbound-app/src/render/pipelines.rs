@@ -355,7 +355,58 @@ pub fn create_pipeline(
     vertex_buffers: usize,
     outputs: u8,
 ) -> wgpu::RenderPipeline {
+    create_pipeline_inner(
+        device,
+        layout,
+        vertex,
+        fragment,
+        key,
+        vertex_buffers,
+        outputs,
+        None,
+    )
+    .expect("ordinary pipeline creation always produces a pipeline")
+}
+
+/// Like [`create_pipeline`], but builds a multi-stage native SPIR-V pipeline (geometry and/or
+/// hull+domain tessellation stages) on OpenGL Core and Vulkan. Returns `None` if the active
+/// backend does not support native multi-stage pipelines.
+pub fn create_pipeline_native_stages(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    vertex: (&wgpu::ShaderModule, &str),
+    fragment: (&wgpu::ShaderModule, &str),
+    key: PipelineKey,
+    vertex_buffers: usize,
+    outputs: u8,
+    native: &wgpu::NativeGraphicsStages,
+) -> Option<wgpu::RenderPipeline> {
+    create_pipeline_inner(
+        device,
+        layout,
+        vertex,
+        fragment,
+        key,
+        vertex_buffers,
+        outputs,
+        Some(native),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_pipeline_inner(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    vertex: (&wgpu::ShaderModule, &str),
+    fragment: (&wgpu::ShaderModule, &str),
+    key: PipelineKey,
+    vertex_buffers: usize,
+    outputs: u8,
+    native: Option<&wgpu::NativeGraphicsStages>,
+) -> Option<wgpu::RenderPipeline> {
     let s = key.state;
+    let is_patch = native.is_some_and(|n| n.patch_control_points > 0);
+    let has_geometry = native.is_some_and(|n| n.geometry.is_some());
     let blend_of = |blend: Option<[u8; 4]>| -> Option<wgpu::BlendState> {
         let blend = blend.map(|[src, dst, src_a, dst_a]| wgpu::BlendState {
             color: wgpu::BlendComponent {
@@ -416,9 +467,10 @@ pub fn create_pipeline(
             depth_write_enabled: Some(s.zwrite),
             depth_compare: Some(compare(s.ztest)),
             stencil,
-            // Polygon offset applies to triangle primitives. Lines and points do not
-            // support depth bias in wgpu (renderapi Game-view wire controls).
-            bias: if key.topology == Topology::Triangles {
+            // Polygon offset applies to triangle primitives (and tessellated patches, which
+            // emit triangles). Lines and points do not support depth bias in wgpu (renderapi
+            // Game-view wire controls).
+            bias: if is_patch || key.topology == Topology::Triangles {
                 wgpu::DepthBiasState {
                     constant: s.offset[1] + f32::from_bits(key.depth_bias[0]).round() as i32,
                     slope_scale: s.offset[0] as f32 + f32::from_bits(key.depth_bias[1]),
@@ -429,7 +481,8 @@ pub fn create_pipeline(
             },
         }
     });
-    let triangles = key.topology == Topology::Triangles;
+    let triangles = is_patch || key.topology == Topology::Triangles;
+    let cull_triangles = triangles || has_geometry;
     let buffers = [Some(vertex_layout()), Some(extra_vertex_layout())];
     let targets: Vec<_> = key
         .format
@@ -461,6 +514,12 @@ pub fn create_pipeline(
             })
         }))
         .collect();
+    let poly_mode = polygon_mode(&s, triangles, device.features());
+    let conservative = s.conservative
+        && poly_mode == wgpu::PolygonMode::Fill
+        && device
+            .features()
+            .contains(wgpu::Features::CONSERVATIVE_RASTERIZATION);
     let desc = wgpu::RenderPipelineDescriptor {
         label: Some("unbound draw"),
         layout: Some(layout),
@@ -471,9 +530,13 @@ pub fn create_pipeline(
             buffers: &buffers[..vertex_buffers],
         },
         primitive: wgpu::PrimitiveState {
-            topology: key.topology.wgpu(),
+            topology: if is_patch {
+                wgpu::PrimitiveTopology::TriangleList
+            } else {
+                key.topology.wgpu()
+            },
             // An indexed strip draw needs its index format here.
-            strip_index_format: key.strip_index,
+            strip_index_format: if is_patch { None } else { key.strip_index },
             // Targets are stored bottom-up (clip y negated), which turns Unity's clockwise
             // front faces counter-clockwise; a draw whose faces are turned round winds them the
             // other way.
@@ -482,7 +545,7 @@ pub fn create_pipeline(
             } else {
                 wgpu::FrontFace::Ccw
             },
-            cull_mode: match (triangles, s.cull) {
+            cull_mode: match (cull_triangles, s.cull) {
                 (true, 1) => Some(wgpu::Face::Front),
                 (true, 2) => Some(wgpu::Face::Back),
                 _ => None,
@@ -492,8 +555,8 @@ pub fn create_pipeline(
                 && device
                     .features()
                     .contains(wgpu::Features::DEPTH_CLIP_CONTROL),
-            polygon_mode: polygon_mode(&s, triangles, device.features()),
-            conservative: false,
+            polygon_mode: poly_mode,
+            conservative,
         },
         depth_stencil,
         multisample: wgpu::MultisampleState {
@@ -517,16 +580,20 @@ pub fn create_pipeline(
         multiview_mask: None,
         cache: None,
     };
-    if key
+    if let Some(native) = native {
+        device.create_render_pipeline_native_stages(&desc, native)
+    } else if key
         .packed
         .iter()
         .any(|&p| p != wgpu::MetalPackedFormat::None)
     {
-        device
-            .create_render_pipeline_metal_packed(&desc, &key.packed)
-            .unwrap_or_else(|| device.create_render_pipeline(&desc))
+        Some(
+            device
+                .create_render_pipeline_metal_packed(&desc, &key.packed)
+                .unwrap_or_else(|| device.create_render_pipeline(&desc)),
+        )
     } else {
-        device.create_render_pipeline(&desc)
+        Some(device.create_render_pipeline(&desc))
     }
 }
 

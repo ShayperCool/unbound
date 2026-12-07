@@ -66,6 +66,8 @@ pub struct RenderState {
     pub alpha_to_mask: bool,
     /// `ZClip` (on by default); off clamps depth instead of clipping at the near and far planes.
     pub zclip: bool,
+    /// `Conservative True|False` (off by default); overestimates rasterization coverage.
+    pub conservative: bool,
     /// Triangles drawn as their edges (`GL.wireframe`, set per draw by the camera's state).
     pub wireframe: bool,
     /// Triangles drawn as points at their vertices (`commands::camera::POINT_MODE`).
@@ -93,6 +95,7 @@ impl Default for RenderState {
             offset: [0, 0],
             alpha_to_mask: false,
             zclip: true,
+            conservative: false,
             wireframe: false,
             point_mode: false,
             faces_turned: false,
@@ -708,6 +711,9 @@ fn render_state(props: &Props, pass: &PassInfo) -> (RenderState, u32) {
     if let Some(v) = &s.zclip {
         state.zclip = switch(v, true);
     }
+    if let Some(v) = &s.conservative {
+        state.conservative = switch(v, false);
+    }
     let mut stencil_ref = 0;
     if let Some(st) = &s.stencil {
         let mask = |v: &Option<Value>| {
@@ -1213,5 +1219,29 @@ Fallback "Mobile/Particles/Additive"
             ["PrepassBase", "PrepassFinal", "SRPDefaultUnlit"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conservative_state_resolves_literal_and_property() {
+        let shader = r#"Shader "Tests/Conservative" {
+            Properties { _Cons ("Cons", Float) = 0 }
+            SubShader {
+                Pass { Name "Default" }
+                Pass { Name "On" Conservative True }
+                Pass { Name "Off" Conservative False }
+                Pass { Name "Prop" Conservative [_Cons] }
+            }
+        }"#;
+        let mut r = Resolver::new(index(&[shader]));
+        let off = r.resolve(&material("Tests/Conservative", vec![]));
+        assert!(!off.all[0].as_ref().unwrap().state.conservative);
+        assert!(off.all[1].as_ref().unwrap().state.conservative);
+        assert!(!off.all[2].as_ref().unwrap().state.conservative);
+        assert!(!off.all[3].as_ref().unwrap().state.conservative);
+        let on = r.resolve(&material(
+            "Tests/Conservative",
+            vec![("_Cons".into(), PropertyValue::Float(1.0))],
+        ));
+        assert!(on.all[3].as_ref().unwrap().state.conservative);
     }
 }

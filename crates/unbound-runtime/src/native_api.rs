@@ -129,7 +129,8 @@ use std::ffi::c_void;
 /// 110: macOS Cocoa tablet event buffer (`pen_events`, `pen_event_count`) at the end of `FrameInput`.
 /// 111: camera command flag `CLIP_PLANES` (bit 9) carries explicit `[near, far]` clip planes for `_ProjectionParams` and `_ZBufferParams`.
 /// 112: alpha-channel texture copy (`CopyTextureAlpha` opcode 43) for Metal `Alpha8` `Graphics.ConvertTexture`.
-pub const NATIVE_API_VERSION: u32 = 112;
+/// 113: `StateOverride` carries `RasterState.conservative`, and `gpu_shader_caps` exposes live geometry/tessellation/conservative-raster support.
+pub const NATIVE_API_VERSION: u32 = 113;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -480,6 +481,10 @@ pub struct NativeApi {
     /// Returns the highest 1-based `Command::SignalFence` sequence confirmed completed by the GPU
     /// (0 when none has completed yet or no GPU backend is active).
     pub graphics_fence_completed: extern "C" fn() -> u64,
+    // Version 113: live GPU shader-stage and conservative rasterization capability bitmask.
+    /// Bitmask of live GPU capabilities: bit 0 geometry shaders, bit 1 tessellation shaders,
+    /// bit 2 conservative rasterization, bit 31 set once a GPU backend has initialized.
+    pub gpu_shader_caps: extern "C" fn() -> u32,
 }
 
 pub fn api() -> NativeApi {
@@ -562,6 +567,7 @@ pub fn api() -> NativeApi {
         gpu_submitted_frame_id,
         gpu_frame_time_ns,
         graphics_fence_completed,
+        gpu_shader_caps,
     }
 }
 
@@ -1676,6 +1682,10 @@ extern "C" fn gpu_frame_time_ns(gpu_frame_id: u64) -> u64 {
 
 extern "C" fn graphics_fence_completed() -> u64 {
     state::backend().graphics_fence_completed()
+}
+
+extern "C" fn gpu_shader_caps() -> u32 {
+    state::gpu_shader_caps()
 }
 
 extern "C" fn audio_advance(delta_time: f64) {

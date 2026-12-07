@@ -347,6 +347,8 @@ pub struct States {
     pub alpha_to_mask: Option<Value>,
     /// `ZClip True|False` (or a property).
     pub zclip: Option<Value>,
+    /// `Conservative True|False` (or a property).
+    pub conservative: Option<Value>,
     /// `Fog { Mode ... }`, retained for declaration metadata; rendering is unchanged.
     pub fog_mode: Option<Value>,
     pub tags: HashMap<String, String>,
@@ -399,6 +401,10 @@ impl States {
                 .clone()
                 .or_else(|| self.alpha_to_mask.clone()),
             zclip: other.zclip.clone().or_else(|| self.zclip.clone()),
+            conservative: other
+                .conservative
+                .clone()
+                .or_else(|| self.conservative.clone()),
             fog_mode: other.fog_mode.clone().or_else(|| self.fog_mode.clone()),
             tags,
             fixed: FixedStates {
@@ -563,8 +569,18 @@ impl PassInfo {
     }
 
     /// The geometry and tessellation stages the pass's program declares (`#pragma geometry`,
-    /// `#pragma hull`, `#pragma domain`), in order of their first pragma: stages Unbound's
-    /// renderer does not run.
+    /// `#pragma hull`, `#pragma domain`) that Unbound's renderer for `renderer` does not run, in
+    /// order of their first pragma. OpenGL Core (`glcore`) and Vulkan (`vulkan`) run all three;
+    /// Metal (`metal`) does not.
+    pub fn unsupported_stages_for(&self, renderer: &str) -> Vec<ProgramStage> {
+        if matches!(renderer, "glcore" | "vulkan") {
+            return Vec::new();
+        }
+        self.unsupported_stages()
+    }
+
+    /// The geometry and tessellation stages the pass's program declares (`#pragma geometry`,
+    /// `#pragma hull`, `#pragma domain`), in order of their first pragma.
     pub fn unsupported_stages(&self) -> Vec<ProgramStage> {
         let mut stages = Vec::new();
         let Some(program) = &self.program else {
@@ -2412,7 +2428,11 @@ impl Parser<'_> {
             sub.passes.clear();
             sub.unsupported = true;
         }
-        for stage in sub.passes.iter().flat_map(PassInfo::unsupported_stages) {
+        for stage in sub
+            .passes
+            .iter()
+            .flat_map(|pass| pass.unsupported_stages_for(self.renderer))
+        {
             if !sub.unsupported_stages.contains(&stage) {
                 sub.unsupported_stages.push(stage);
             }
@@ -2531,6 +2551,7 @@ impl Parser<'_> {
             "ZWrite" => states.zwrite = self.value(),
             "AlphaToMask" => states.alpha_to_mask = self.value(),
             "ZClip" => states.zclip = self.value(),
+            "Conservative" => states.conservative = self.value(),
             "ZTest" => states.ztest = self.value(),
             "Cull" => states.cull = self.value(),
             "Offset" => {
@@ -2974,7 +2995,7 @@ impl ShaderIndex {
             lab.name = base.to_string();
         }
         if self.measured_selection() && depth <= 4 {
-            self.filter_use_pass_siblings(&mut lab, depth);
+            self.filter_use_pass_siblings(&mut lab, renderer, depth);
         }
         lab.select_with(&self.pipeline, &selection);
         let device = unbound_runtime::graphics_device::get();
@@ -2987,7 +3008,7 @@ impl ShaderIndex {
     /// Drops runnable `UsePass` entries whose resolved target shares a dropped built-in
     /// `LightMode` or render path with a device-excluded pass in the same SubShader (matches the
     /// Unity 6000.0.71f1 Editor, tests/projects/shadersubselection `excluded.MixedPrepassUsePass`).
-    fn filter_use_pass_siblings(&self, lab: &mut ShaderLab, depth: u32) {
+    fn filter_use_pass_siblings(&self, lab: &mut ShaderLab, renderer: &str, depth: u32) {
         let mut drop_indices: Vec<(usize, Vec<usize>)> = Vec::new();
         for (sub_idx, sub) in lab.subshaders.iter().enumerate() {
             if sub.dropped.is_empty() || sub.passes.iter().all(|p| p.use_pass.is_none()) {
@@ -3029,7 +3050,11 @@ impl ShaderIndex {
             sub.passes = kept;
             sub.unsupported = !sub.declared.is_empty() && sub.passes.is_empty();
             sub.unsupported_stages.clear();
-            for stage in sub.passes.iter().flat_map(PassInfo::unsupported_stages) {
+            for stage in sub
+                .passes
+                .iter()
+                .flat_map(|pass| pass.unsupported_stages_for(renderer))
+            {
                 if !sub.unsupported_stages.contains(&stage) {
                     sub.unsupported_stages.push(stage);
                 }
@@ -3395,7 +3420,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        // A SubShader with a geometry-shader pass is skipped for a fallback SubShader.
+        // On OpenGL Core and Vulkan a SubShader with a geometry-shader pass runs directly;
+        // on Metal it is skipped for a fallback SubShader.
         let geom = "Shader \"G\" { SubShader { \
             Pass { Name \"Terrain\" HLSLPROGRAM\n#pragma vertex v\n#pragma fragment f\nENDHLSL } \
             Pass { Name \"Mesh\" HLSLPROGRAM\n#pragma vertex v\n#pragma geometry g\n#pragma fragment f\nENDHLSL } } \
@@ -3404,9 +3430,13 @@ mod tests {
             Pass { Name \"MeshFallback\" HLSLPROGRAM\n#pragma vertex v\n#pragma fragment f\nENDHLSL } } }";
         let lab = ShaderLab::parse(geom).unwrap();
         assert!(!lab.subshaders[0].unsupported);
-        assert!(lab.subshaders[0].uses_unsupported_stage());
-        assert!(!lab.subshaders[1].uses_unsupported_stage());
-        assert_eq!(names(&lab), vec!["Terrain", "MeshFallback"]);
+        assert!(!lab.subshaders[0].uses_unsupported_stage());
+        assert_eq!(names(&lab), vec!["Terrain", "Mesh"]);
+        let lab_metal = ShaderLab::parse_file_for(geom, Path::new(""), "metal").unwrap();
+        assert!(!lab_metal.subshaders[0].unsupported);
+        assert!(lab_metal.subshaders[0].uses_unsupported_stage());
+        assert!(!lab_metal.subshaders[1].uses_unsupported_stage());
+        assert_eq!(names(&lab_metal), vec!["Terrain", "MeshFallback"]);
 
         let names = |lab: &ShaderLab| {
             lab.passes
@@ -4301,10 +4331,8 @@ Pass { Name "TAIL" }
     }
 
     #[test]
-    fn subshader_with_geometry_stage_prefers_fallback_subshader_but_keeps_single_subshader() {
-        // Multi-SubShader: prefers the vertex/fragment fallback SubShader.
-        let multi = ShaderLab::parse(
-            r#"Shader "Tests/GeomMulti" {
+    fn subshader_with_geometry_stage_runs_on_glcore_vulkan_and_falls_back_on_metal() {
+        let multi_src = r#"Shader "Tests/GeomMulti" {
                 SubShader {
                     Tags { "RenderType"="Geom" }
                     Pass {
@@ -4326,19 +4354,27 @@ Pass { Name "TAIL" }
                         ENDHLSL
                     }
                 }
-            }"#,
-        )
-        .unwrap();
-        assert!(multi.has_subshader);
-        assert_eq!(multi.passes.len(), 1);
-        assert_eq!(multi.passes[0].name, "FallbackPass");
-        assert!(multi.subshaders[0].uses_unsupported_stage());
-        assert!(!multi.subshaders[1].uses_unsupported_stage());
+            }"#;
+        // OpenGL Core and Vulkan run geometry stages directly and select SubShader 0.
+        for renderer in ["glcore", "vulkan"] {
+            let multi = ShaderLab::parse_file_for(multi_src, Path::new(""), renderer).unwrap();
+            assert!(multi.has_subshader);
+            assert_eq!(multi.passes.len(), 1);
+            assert_eq!(multi.passes[0].name, "GeomPass");
+            assert!(!multi.subshaders[0].uses_unsupported_stage());
+        }
+        // Metal does not run geometry stages: prefers the vertex/fragment fallback SubShader.
+        let multi_metal = ShaderLab::parse_file_for(multi_src, Path::new(""), "metal").unwrap();
+        assert!(multi_metal.has_subshader);
+        assert_eq!(multi_metal.passes.len(), 1);
+        assert_eq!(multi_metal.passes[0].name, "FallbackPass");
+        assert!(multi_metal.subshaders[0].uses_unsupported_stage());
+        assert!(!multi_metal.subshaders[1].uses_unsupported_stage());
 
-        // Single-SubShader with a working sibling pass + a geometry pass (and Fallback "Diffuse"):
+        // Single-SubShader on Metal with a working sibling pass + a geometry pass (and Fallback "Diffuse"):
         // must keep the SubShader selected so Pass 0 still renders and Pass 1 fails loudly at
         // compile time instead of silently following Fallback "Diffuse".
-        let single = ShaderLab::parse(
+        let single = ShaderLab::parse_file_for(
             r#"Shader "Tests/GeomSingle" {
                 SubShader {
                     Pass {
@@ -4359,6 +4395,8 @@ Pass { Name "TAIL" }
                 }
                 Fallback "Diffuse"
             }"#,
+            Path::new(""),
+            "metal",
         )
         .unwrap();
         assert!(single.has_subshader);
@@ -4368,8 +4406,8 @@ Pass { Name "TAIL" }
     }
 
     /// A SubShader passed over for its stage where the Editor's device would draw it is named:
-    /// the measured devices of Linux run geometry and tessellation, the macOS one no geometry and
-    /// tessellation unmeasured.
+    /// Linux OpenGL Core and Vulkan run geometry and tessellation directly (no substitution),
+    /// while Metal still substitutes and reports unmeasured picks.
     #[test]
     fn a_subshader_passed_over_for_its_stage_is_a_substitution() {
         use unbound_compat::GraphicsDevice::{Metal, OpenGLCore, Vulkan};
@@ -4384,32 +4422,26 @@ Pass { Name "TAIL" }
                  Fallback \"Diffuse\" }}"
             )
         };
-        let geometry = ShaderLab::parse(&source("geometry")).unwrap();
-        let hull = ShaderLab::parse(&source("hull")).unwrap();
         let urp = "UniversalPipeline";
         let none = Selection::default();
-        // OpenGL Core and Vulkan run SubShader 0; the renderer draws 1.
+        // OpenGL Core and Vulkan run SubShader 0 directly: no substitution.
         for device in [OpenGLCore, Vulkan] {
-            for (lab, stage) in [
-                (&geometry, ProgramStage::Geometry),
-                (&hull, ProgramStage::Hull),
-            ] {
-                let s = lab.substitution(urp, &none, device).unwrap();
-                assert_eq!(
-                    s,
-                    Substitution {
-                        drawn: Some(1),
-                        editor: Some(0),
-                        passed_over: None,
-                        subshader: 0,
-                        stage,
-                    }
-                );
-                assert!(!s.unmeasured());
+            for stage in ["geometry", "hull"] {
+                let lab = ShaderLab::parse_file_for(
+                    &source(stage),
+                    Path::new(""),
+                    device.pragma_renderer(),
+                )
+                .unwrap();
+                assert_eq!(lab.substitution(urp, &none, device), None);
+                assert_eq!(lab.substitution("", &none, device), None);
             }
         }
-        // Whether Metal draws a geometry or hull/domain SubShader or passes over it is not
-        // measured: both picks are named.
+        // On Metal, geometry and hull/domain stages are not run by Unbound's renderer:
+        // whether the macOS Editor draws them or passes over them is unmeasured.
+        let geometry =
+            ShaderLab::parse_file_for(&source("geometry"), Path::new(""), "metal").unwrap();
+        let hull = ShaderLab::parse_file_for(&source("hull"), Path::new(""), "metal").unwrap();
         for (lab, stage) in [
             (&geometry, ProgramStage::Geometry),
             (&hull, ProgramStage::Hull),
@@ -4427,10 +4459,8 @@ Pass { Name "TAIL" }
             );
             assert!(s.unmeasured());
         }
-        // Under the built-in pipeline only SubShader 2 matches: the renderer draws it (its stage
-        // fails when compiled) as the Linux Editor does; on Metal the Editor may pass over it and
-        // take the Fallback, not measured.
-        assert_eq!(geometry.substitution("", &none, Vulkan), None);
+        // Under the built-in pipeline only SubShader 2 matches: on Metal the Editor may pass over it
+        // and take the Fallback (not measured).
         assert_eq!(
             geometry.substitution("", &none, Metal),
             Some(Substitution {
@@ -4474,27 +4504,16 @@ Pass { Name "TAIL" }
         );
         // A replacement tag no SubShader has: neither draws any.
         let tagged = Selection::parse("X|tag=RenderType=Nope").1;
-        assert_eq!(geometry.substitution(urp, &tagged, Vulkan), None);
+        assert_eq!(geometry.substitution(urp, &tagged, Metal), None);
 
-        let message = geometry.substitution(urp, &none, Vulkan).unwrap().message(
-            &geometry.name,
-            Some(urp),
-            Vulkan,
-        );
-        assert_eq!(
-            message,
-            "shader `Tests/Stage` under render pipeline `UniversalPipeline`: SubShader 0 has a \
-             geometry stage (`#pragma geometry`), which Unbound's renderer does not run; Unbound \
-             draws SubShader 1 where the Unity Editor on Vulkan draws SubShader 0"
-        );
         // Warned once per process.
-        let unique = format!("{message} (test {:?})", std::thread::current().id());
+        let unique = format!("{metal} (test {:?})", std::thread::current().id());
         assert!(first_substitution_warning(&unique));
         assert!(!first_substitution_warning(&unique));
     }
 
-    /// Loading a substituted shader warns once, whatever its selection and however often it is
-    /// loaded.
+    /// Loading a substituted shader warns once on Metal (and selects SubShader 0 without warning
+    /// on OpenGL Core / Vulkan).
     #[test]
     fn loading_a_substituted_shader_warns_once() {
         #[derive(Clone, Default)]
@@ -4518,8 +4537,8 @@ Pass { Name "TAIL" }
             dir.join("Warned.shader"),
             "Shader \"Tests/WarnedOnce\" { \
              SubShader { Tags { \"RenderPipeline\"=\"UniversalPipeline\" } \
-               Pass { HLSLPROGRAM\n#pragma vertex v\n#pragma geometry g\n#pragma fragment f\nENDHLSL } } \
-             SubShader { Pass { HLSLPROGRAM\n#pragma vertex v\n#pragma fragment f\nENDHLSL } } }",
+               Pass { Name \"Geom\" HLSLPROGRAM\n#pragma vertex v\n#pragma geometry g\n#pragma fragment f\nENDHLSL } } \
+             SubShader { Pass { Name \"Fallback\" HLSLPROGRAM\n#pragma vertex v\n#pragma fragment f\nENDHLSL } } }",
         )
         .unwrap();
         let captured = Captured::default();
@@ -4529,6 +4548,7 @@ Pass { Name "TAIL" }
             .with_ansi(false)
             .finish();
         let device = unbound_runtime::graphics_device::get();
+        let mut selected_pass = String::new();
         tracing::subscriber::with_default(subscriber, || {
             let mut index = ShaderIndex::scan(std::slice::from_ref(&dir));
             // The built-in pipeline: SubShader 1 is the only match, nothing to warn.
@@ -4536,6 +4556,7 @@ Pass { Name "TAIL" }
             index.set_pipeline("UniversalPipeline");
             let lab = index.get("Tests/WarnedOnce").unwrap();
             assert_eq!(lab.passes.len(), 1);
+            selected_pass = lab.passes[0].name.clone();
             assert!(index.get("Tests/WarnedOnce|lod=900").is_some());
             index.set_pipeline("");
             index.set_pipeline("UniversalPipeline");
@@ -4547,27 +4568,27 @@ Pass { Name "TAIL" }
             .lines()
             .filter(|l| l.contains("Tests/WarnedOnce"))
             .collect();
-        // Every device warns once (on Metal as not measured).
-        assert_eq!(warned.len(), 1, "{text}");
-        assert!(warned[0].contains("WARN"), "{text}");
-        let editor = match device.editor_runs_geometry_stages() {
-            Some(true) => format!("the Unity Editor on {device} draws SubShader 0"),
-            _ => format!(
-                "it is not measured whether the Unity Editor on {device} draws SubShader 0 or \
-                 passes over it and draws SubShader 1"
-            ),
-        };
-        assert!(
-            warned[0].contains(&format!(
-                "shader `Tests/WarnedOnce` under render pipeline `UniversalPipeline`: SubShader 0 \
-                 has a geometry stage (`#pragma geometry`), which Unbound's renderer does not run; \
-                 Unbound draws SubShader 1 where {editor}"
-            )),
-            "{text}"
-        );
+        if device == unbound_compat::GraphicsDevice::Metal {
+            assert_eq!(selected_pass, "Fallback");
+            assert_eq!(warned.len(), 1, "{text}");
+            assert!(warned[0].contains("WARN"), "{text}");
+            assert!(
+                warned[0].contains(
+                    "shader `Tests/WarnedOnce` under render pipeline `UniversalPipeline`: SubShader 0 \
+                     has a geometry stage (`#pragma geometry`), which Unbound's renderer does not run; \
+                     Unbound draws SubShader 1 where it is not measured whether the Unity Editor on Metal \
+                     draws SubShader 0 or passes over it and draws SubShader 1"
+                ),
+                "{text}"
+            );
+        } else {
+            assert_eq!(selected_pass, "Geom");
+            assert!(warned.is_empty(), "{text}");
+        }
     }
 
-    /// The doctor's list: each substituted shader of an index once per pipeline.
+    /// The doctor's list: each substituted shader of an index once per pipeline (empty on
+    /// OpenGL Core and Vulkan where geometry/tessellation run; listed on Metal).
     #[test]
     fn the_index_lists_substitutions() {
         let dir = std::env::temp_dir().join(format!(
@@ -4597,27 +4618,36 @@ Pass { Name "TAIL" }
         )
         .unwrap();
         let index = ShaderIndex::scan(std::slice::from_ref(&dir));
+        assert!(
+            index
+                .substitutions(unbound_compat::GraphicsDevice::OpenGLCore)
+                .is_empty()
+        );
+        assert!(
+            index
+                .substitutions(unbound_compat::GraphicsDevice::Vulkan)
+                .is_empty()
+        );
         let listed: Vec<String> = index
-            .substitutions(unbound_compat::GraphicsDevice::Vulkan)
+            .substitutions(unbound_compat::GraphicsDevice::Metal)
             .into_iter()
             .map(|(message, unmeasured)| {
-                assert!(!unmeasured);
+                assert!(unmeasured);
                 message
             })
             .collect();
         std::fs::remove_dir_all(&dir).ok();
-        // Under URP SubShader 0 runs on the Editor's device; under the built-in pipeline only
-        // SubShader 1 (untagged) matches, a SubShader the Editor runs too.
         assert_eq!(
             listed,
             [
                 "shader `Tests/Listed` under render pipeline `UniversalPipeline`: SubShader 0 has \
                  a domain stage (`#pragma domain`), which Unbound's renderer does not run; \
-                 Unbound draws SubShader 1 where the Unity Editor on Vulkan draws SubShader 0",
-                // An untagged shader substitutes alike under every pipeline.
+                 Unbound draws SubShader 1 where it is not measured whether the Unity Editor on Metal \
+                 draws SubShader 0 or passes over it and draws SubShader 1",
                 "shader `Tests/Untagged` under every render pipeline: SubShader 0 has a geometry \
                  stage (`#pragma geometry`), which Unbound's renderer does not run; Unbound draws \
-                 SubShader 1 where the Unity Editor on Vulkan draws SubShader 0",
+                 SubShader 1 where it is not measured whether the Unity Editor on Metal draws \
+                 SubShader 0 or passes over it and draws SubShader 1",
             ]
         );
     }

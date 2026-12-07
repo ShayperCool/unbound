@@ -1605,3 +1605,120 @@ fn alpha8_r8unorm_swizzle_samples_zero_rgb_and_preserves_mip_base() {
     run_on_backend(wgpu::Backends::GL, "gl alpha8 swizzle");
     run_on_backend(wgpu::Backends::VULKAN, "vulkan alpha8 swizzle");
 }
+
+#[test]
+fn conservative_raster_lights_subpixel_triangle_and_resets_state() {
+    let Some((device, queue)) = gl_device() else {
+        return;
+    };
+    assert!(
+        device.supports_native_geometry_shaders(),
+        "desktop OpenGL 4.5 context should support GL_ARB_gl_spirv geometry shaders"
+    );
+    assert!(
+        device.supports_native_tessellation_shaders(),
+        "desktop OpenGL 4.5 context should support GL_ARB_gl_spirv tessellation shaders"
+    );
+    if !device
+        .features()
+        .contains(wgpu::Features::CONSERVATIVE_RASTERIZATION)
+    {
+        return;
+    }
+    // Triangle inside the lower-left corner of pixel (2, 2) on a 4x4 target:
+    // NDC [0.02..0.12] x [0.02..0.12] covers subpixel [2.04..2.24] x [2.04..2.24],
+    // missing pixel center (2.5, 2.5) under normal rasterization and lighting it under
+    // conservative rasterization.
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("conservative subpixel"),
+        source: wgpu::ShaderSource::Wgsl(
+            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {\n\
+               var p = array<vec2<f32>, 3>(vec2<f32>(0.02, 0.02), vec2<f32>(0.12, 0.02), vec2<f32>(0.02, 0.12));\n\
+               return vec4<f32>(p[i], 0.0, 1.0);\n\
+             }\n\
+             @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }\n"
+                .into(),
+        ),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let make_pipeline = |conservative: bool| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(TARGET.into())],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                conservative,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let pipe_off = make_pipeline(false);
+    let pipe_on = make_pipeline(true);
+    let draw_with = |pipeline: &wgpu::RenderPipeline| {
+        let target = texture(
+            &device,
+            (4, 4, 1),
+            1,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            &[],
+        );
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+        read(&device, &queue, &target)
+            .into_iter()
+            .filter(|px| px[0] > 128)
+            .count()
+    };
+    assert_eq!(
+        draw_with(&pipe_off),
+        0,
+        "subpixel triangle must miss without conservative raster"
+    );
+    assert!(
+        draw_with(&pipe_on) >= 1,
+        "subpixel triangle must light at least one pixel with conservative raster"
+    );
+    assert_eq!(
+        draw_with(&pipe_off),
+        0,
+        "conservative raster state must reset to off for subsequent pipelines"
+    );
+}

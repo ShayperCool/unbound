@@ -156,22 +156,18 @@ namespace Unbound.Tests
         static readonly string[] s_NotDrawn =
         {
             "supportsRenderTargetArrayIndexFromVertexShader: True -> False",
-            "supportsTessellationShaders: True -> False",
             "supportsMultisampled2DArrayTextures: True -> False",
         };
 
-        /// <summary>The Linux Editor's devices also have geometry shaders and conservative
-        /// rasterization, which Unbound's renderer does not.</summary>
-        static readonly string[] s_LinuxNotDrawn =
+        /// <summary>What Unbound's Metal renderer does not do while the macOS Editor answers true.</summary>
+        static readonly string[] s_MetalNotDrawn =
         {
-            "supportsGeometryShaders: True -> False",
-            "supportsConservativeRaster: True -> False",
+            "supportsTessellationShaders: True -> False",
         };
 
         static List<string> LinuxSystemInfoResiduals(string device)
         {
             var expected = new List<string>(s_NotDrawn);
-            expected.AddRange(s_LinuxNotDrawn);
             if (device == "Vulkan")
                 expected.AddRange(new[]
                 {
@@ -186,7 +182,6 @@ namespace Unbound.Tests
         public void LinuxDevicesAnswerAsTheLinuxEditor()
         {
             var expected = new List<string>(s_NotDrawn);
-            expected.AddRange(s_LinuxNotDrawn);
             Assert.Equal(Sorted(expected), Differences("OpenGLCore", "caps-6000.0.71f1.jsonl", ColorSpace.Gamma));
             // BGRA8 storage is a device feature the renderer does not request.
             expected.Add("SupportsRandomWriteOnRenderTextureFormat.BGRA32: True -> False");
@@ -237,6 +232,7 @@ namespace Unbound.Tests
                 "hdrDisplaySupportFlags: Supported, RuntimeSwitchable, AutomaticTonemapping -> None",
             };
             expected.AddRange(s_NotDrawn);
+            expected.AddRange(s_MetalNotDrawn);
             Assert.Equal(Sorted(expected), SystemInfoDifferences("Metal", "unity-6000.0.71f1/device-metal.jsonl", OperatingSystem.IsMacOS()));
         }
 
@@ -366,6 +362,7 @@ namespace Unbound.Tests
             // presents no HDR output.
             var expected = new List<string> { "hdrDisplaySupportFlags: Supported, RuntimeSwitchable, AutomaticTonemapping -> None" };
             expected.AddRange(s_NotDrawn);
+            expected.AddRange(s_MetalNotDrawn);
             Assert.Equal(Sorted(expected), Differences("Metal", "unity-6000.0.71f1/caps-metal.jsonl", ColorSpace.Gamma));
             Assert.Equal(Sorted(expected), Differences("Metal", "unity-6000.0.71f1/caps-metal-linear.jsonl", ColorSpace.Linear));
         }

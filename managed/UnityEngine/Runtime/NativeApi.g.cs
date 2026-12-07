@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 112;
+        internal const uint CurrentVersion = 113;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -286,5 +286,10 @@ namespace Unbound.Runtime
         /// (0 when none has completed yet or no GPU backend is active).
         /// </summary>
         internal delegate* unmanaged<ulong> GraphicsFenceCompleted;
+        /// <summary>
+        /// Bitmask of live GPU capabilities: bit 0 geometry shaders, bit 1 tessellation shaders,
+        /// bit 2 conservative rasterization, bit 31 set once a GPU backend has initialized.
+        /// </summary>
+        internal delegate* unmanaged<uint> GpuShaderCaps;
     }
 }

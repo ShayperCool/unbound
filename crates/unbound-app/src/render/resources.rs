@@ -98,6 +98,10 @@ impl Topology {
 pub struct SubMesh {
     pub start: u32,
     pub count: u32,
+    /// Raw 4-vertex quad indices appended after the triangulated index stream for `MeshTopology.Quads`
+    /// submeshes, used when a 4-control-point tessellation shader draws the submesh as patches.
+    pub quad_start: u32,
+    pub quad_count: u32,
     pub base_vertex: i32,
     pub topology: Topology,
 }
@@ -165,7 +169,8 @@ pub fn build_mesh(mesh: &owned::Mesh) -> (Vec<Vertex>, Vec<u32>, Vec<SubMesh>) {
     } else {
         &mesh.submeshes
     };
-    for sm in packets {
+    let mut pending_quads: Vec<(usize, usize, usize)> = Vec::new();
+    for (sub_index, sm) in packets.iter().enumerate() {
         let start = sm.index_start.max(0) as usize;
         let end = (start + sm.index_count.max(0) as usize).min(mesh.indices.len());
         let source = &mesh.indices[start.min(end)..end];
@@ -178,8 +183,12 @@ pub fn build_mesh(mesh: &owned::Mesh) -> (Vec<Vertex>, Vec<u32>, Vec<SubMesh>) {
             _ => Topology::Triangles,
         };
         if sm.topology == MESH_TOPOLOGY_QUADS {
-            for quad in source.as_chunks::<4>().0 {
+            let quads = source.as_chunks::<4>().0;
+            for quad in quads {
                 indices.extend_from_slice(&[quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]]);
+            }
+            if !quads.is_empty() {
+                pending_quads.push((sub_index, start.min(end), quads.len() * 4));
             }
         } else {
             indices.extend_from_slice(source);
@@ -187,9 +196,17 @@ pub fn build_mesh(mesh: &owned::Mesh) -> (Vec<Vertex>, Vec<u32>, Vec<SubMesh>) {
         submeshes.push(SubMesh {
             start: first,
             count: indices.len() as u32 - first,
+            quad_start: 0,
+            quad_count: 0,
             base_vertex: sm.base_vertex,
             topology,
         });
+    }
+    for (sub_index, src_start, len) in pending_quads {
+        let q_start = indices.len() as u32;
+        indices.extend_from_slice(&mesh.indices[src_start..src_start + len]);
+        submeshes[sub_index].quad_start = q_start;
+        submeshes[sub_index].quad_count = len as u32;
     }
     (vertices, indices, submeshes)
 }
@@ -2725,8 +2742,12 @@ mod tests {
         let (vertices, indices, submeshes) = build_mesh(&mesh);
         assert_eq!(vertices.len(), 4);
         assert_eq!(vertices[0].color, [1.0; 4]);
-        assert_eq!(indices, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(indices[..6], [0, 1, 2, 0, 2, 3]);
+        assert_eq!(submeshes[0].start, 0);
         assert_eq!(submeshes[0].count, 6);
+        assert_eq!(submeshes[0].quad_start, 6);
+        assert_eq!(submeshes[0].quad_count, 4);
+        assert_eq!(indices[6..10], [0, 1, 2, 3]);
         assert_eq!(submeshes[0].topology, Topology::Triangles);
         assert_eq!(size_of::<Vertex>(), 120);
     }

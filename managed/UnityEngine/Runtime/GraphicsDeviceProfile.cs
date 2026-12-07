@@ -107,11 +107,13 @@ namespace Unbound.Runtime
         /// samples it: <c>skinned/*/target</c>); not measured on Vulkan and Metal, which answer the
         /// same.</summary>
         internal GraphicsBuffer.Target VfxMeshBufferTarget { get; init; } = GraphicsBuffer.Target.Structured;
-        /// <summary>What the Editor's device answers for geometry shaders and conservative
-        /// rasterization; Unbound's renderer has neither and answers false (warned where the
-        /// Editor answers true).</summary>
-        internal bool EditorGeometryShaders { get; init; } = true;
-        internal bool EditorConservativeRaster { get; init; } = true;
+        /// <summary>Whether the device supports geometry shaders, tessellation shaders, and
+        /// conservative rasterization in Unbound's renderer (true on Linux OpenGL Core and Vulkan,
+        /// false on Metal where the macOS Editor also answers false for geometry and conservative
+        /// raster, while Unbound's Metal renderer does not run HLSL tessellation).</summary>
+        internal bool SupportsGeometryShaders { get; init; } = true;
+        internal bool SupportsTessellationShaders { get; init; } = true;
+        internal bool SupportsConservativeRaster { get; init; } = true;
         internal bool EditorGpuRecorder { get; init; }
         internal bool HiddenSurfaceRemovalOnGPU { get; init; }
         /// <summary>The Editor's device scales buffers dynamically (Metal and Vulkan: SystemInfo
@@ -428,8 +430,9 @@ namespace Unbound.Runtime
             MaxTexture3DSize = 2048,
             MaxTextureSize = 16384,
             MaxComputeWorkGroupSizeZ = 1024,
-            EditorGeometryShaders = false,
-            EditorConservativeRaster = false,
+            SupportsGeometryShaders = false,
+            SupportsTessellationShaders = false,
+            SupportsConservativeRaster = false,
             HiddenSurfaceRemovalOnGPU = true,
             PartialScreenSeedUndecoded = true,
             PackedTargetsKeepChannelBits = true,

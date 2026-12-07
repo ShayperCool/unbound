@@ -149,6 +149,14 @@ impl Plugin for UnityRenderPlugin {
                 .features()
                 .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
         );
+        unbound_runtime::state::set_gpu_shader_caps(
+            device.wgpu_device().supports_native_geometry_shaders(),
+            device.wgpu_device().supports_native_tessellation_shaders(),
+            device
+                .wgpu_device()
+                .features()
+                .contains(wgpu::Features::CONSERVATIVE_RASTERIZATION),
+        );
         // What the device does with the normalized 16-bit and 10-10-10-2 formats (its features
         // are the adapter's: WgpuSettings' default priority asks for all of them).
         resources::set_norm_format_caps(resources::NormFormatCaps::query_with_swizzle(

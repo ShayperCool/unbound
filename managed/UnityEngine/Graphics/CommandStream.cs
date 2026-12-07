@@ -795,6 +795,7 @@ namespace Unbound.Runtime
             U8((byte)r.cullingMode);
             I32(r.offsetUnits);
             F32(r.offsetFactor);
+            U8(r.conservative ? (byte)1 : (byte)0);
             var d = b.depthState;
             U8(d.writeEnabled ? (byte)1 : (byte)0);
             U8((byte)d.compareFunction);

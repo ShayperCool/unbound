@@ -6757,13 +6757,23 @@ impl UnityRenderer {
                         size,
                     });
             }
+            let range = if self.compiled.patch_control_points(id) == 4 && sub.quad_count > 0 {
+                let count = if shape.count > 0 {
+                    sub.quad_count.min(shape.count)
+                } else {
+                    sub.quad_count
+                };
+                sub.quad_start..sub.quad_start + count
+            } else {
+                sub.start..sub.start + sub.count
+            };
             planned.push(Planned::Draw(PlannedDraw {
                 pipeline,
                 vertex: vertex.clone(),
                 extra,
                 index: index.clone(),
                 index_format: wgpu::IndexFormat::Uint32,
-                range: sub.start..sub.start + sub.count,
+                range,
                 base_vertex: sub.base_vertex,
                 material: material_bg,
                 texture: texture_bg,
@@ -8840,6 +8850,7 @@ fn apply_override(
     if o.mask & state_mask::RASTER != 0 {
         state.cull = o.cull;
         state.offset = [o.offset_factor.round() as i32, o.offset_units];
+        state.conservative = o.conservative;
     }
     if o.mask & state_mask::CULL != 0 {
         state.cull = o.cull;
@@ -9027,6 +9038,7 @@ mod tests {
             cull: 0,
             offset_units: 0,
             offset_factor: 0.0,
+            conservative: false,
             zwrite: false,
             ztest: 0,
             stencil_enabled: false,

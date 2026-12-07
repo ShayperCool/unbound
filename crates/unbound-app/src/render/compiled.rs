@@ -1,7 +1,9 @@
 //! Compiled programs (by `unbound-shaders`): their modules and pipelines, and each draw's uniform
 //! block, filled by name with Unity's built-in variables, the material's properties and global
 //! shader properties.
-use super::pipelines::{DRAW_SLOT, PipelineKey, create_pipeline};
+use super::pipelines::{
+    DRAW_SLOT, OutputKind, PipelineKey, create_pipeline, create_pipeline_native_stages,
+};
 use crate::shaderlab::{PropertyDefault, ShaderLab};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
@@ -236,6 +238,8 @@ struct ProgramGpu {
     bindings: ProgramBindings,
     vertex: wgpu::ShaderModule,
     fragment: wgpu::ShaderModule,
+    /// Native SPIR-V graphics stages for geometry/tessellation shaders (`None` for WGSL passes).
+    native_stages: Option<wgpu::NativeGraphicsStages>,
     /// The fragment program without its depth output ([`Depthless`]), made the first time a
     /// target without a depth buffer is drawn with a program that writes the depth.
     depthless: Option<Result<Depthless, String>>,
@@ -562,6 +566,9 @@ pub struct CompiledPrograms {
     /// Shared zeroed `DRAW_SLOT` in `data` for programs without uniform bindings, allocated once
     /// per frame.
     empty_slot: Option<u32>,
+    /// Tiny placeholder WGSL shader module reused by native SPIR-V geometry/tessellation passes
+    /// when calling `create_render_pipeline_native_stages`.
+    native_placeholder: Option<wgpu::ShaderModule>,
 }
 
 /// What a draw's uniform block is filled from.
@@ -693,6 +700,23 @@ fn layout_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEnt
     }
 }
 
+fn program_output_kinds(program: &Compiled, wgsl: &str) -> [Option<OutputKind>; 8] {
+    if program.native_stages.is_some() {
+        let mut kinds = [None; 8];
+        for &(loc, scalar) in &program.native_fragment_output_kinds {
+            if (loc as usize) < kinds.len() {
+                kinds[loc as usize] = Some(match scalar {
+                    Scalar::Int => OutputKind::Sint,
+                    Scalar::Uint => OutputKind::Uint,
+                    Scalar::Float => OutputKind::Float,
+                });
+            }
+        }
+        return kinds;
+    }
+    super::pipelines::fragment_output_kinds(wgsl)
+}
+
 fn dynamic_uniform() -> wgpu::BindingType {
     wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Uniform,
@@ -727,6 +751,7 @@ impl CompiledPrograms {
             camera_cache: None,
             next_camera_id: 1,
             empty_slot: None,
+            native_placeholder: None,
         }
     }
 
@@ -988,6 +1013,42 @@ impl CompiledPrograms {
             .map(|u| Source::of(&u.name))
             .collect();
         let bindings = ProgramBindings::of(&program, &plan);
+        let (vertex, fragment, native_stages) = if let Some(ns) = &program.native_stages {
+            let placeholder = self
+                .native_placeholder
+                .get_or_insert_with(|| {
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("unbound native stages placeholder"),
+                        source: wgpu::ShaderSource::Wgsl(
+                            "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+                             @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }\n"
+                                .into(),
+                        ),
+                    })
+                })
+                .clone();
+            let to_stage = |s: &unbound_shaders::stages::NativeSpirv| wgpu::NativeSpirvStage {
+                words: s.words.clone(),
+                entry_point: s.entry_point.clone(),
+                gl_binding_remaps: s.gl_binding_remaps.clone(),
+            };
+            let native = wgpu::NativeGraphicsStages {
+                vertex: to_stage(&ns.vertex),
+                hull: ns.hull.as_ref().map(to_stage),
+                domain: ns.domain.as_ref().map(to_stage),
+                geometry: ns.geometry.as_ref().map(to_stage),
+                fragment: Some(to_stage(&ns.fragment)),
+                patch_control_points: ns.patch_control_points,
+                gl_sampler_pairs: ns.gl_sampler_pairs.clone(),
+            };
+            (placeholder.clone(), placeholder, Some(native))
+        } else {
+            (
+                module(&format!("{shader} (vertex)"), &program.vertex),
+                module(&format!("{shader} (fragment)"), &program.fragment),
+                None,
+            )
+        };
         let gpu = ProgramGpu {
             shader: shader.into(),
             plan,
@@ -1001,8 +1062,9 @@ impl CompiledPrograms {
             vertex_inputs: program.vertex_inputs,
             sprite_color: program.uniforms.iter().any(|u| u.name == SPRITE_COLOR),
             dots: super::dots::DotsLayout::of(&program),
-            vertex: module(&format!("{shader} (vertex)"), &program.vertex),
-            fragment: module(&format!("{shader} (fragment)"), &program.fragment),
+            vertex,
+            fragment,
+            native_stages,
             depthless: None,
             program,
             uniform_layout,
@@ -1048,6 +1110,14 @@ impl CompiledPrograms {
         self.programs[id as usize].buffer_layout.as_ref()
     }
 
+    /// Patch control point count for a tessellation program (`0` for non-tessellated programs).
+    pub fn patch_control_points(&self, id: u32) -> u32 {
+        self.programs[id as usize]
+            .native_stages
+            .as_ref()
+            .map_or(0, |s| s.patch_control_points)
+    }
+
     /// Programs can prepare before their typed render targets are bound. Target-specific
     /// pipelines wait until a compatible attachment configuration is available.
     pub fn accepts_target(
@@ -1056,10 +1126,11 @@ impl CompiledPrograms {
         first: Option<wgpu::TextureFormat>,
         extra: &[Option<wgpu::TextureFormat>; 7],
     ) -> bool {
+        let program = &self.programs[id as usize].program;
         super::pipelines::output_mismatch(
             first,
             extra,
-            super::pipelines::fragment_output_kinds(&self.programs[id as usize].program.fragment),
+            program_output_kinds(program, &program.fragment),
         )
         .is_none()
     }
@@ -1073,6 +1144,37 @@ impl CompiledPrograms {
         let gpu = &mut self.programs[id as usize];
         if let Some(p) = gpu.pipelines.get(&key) {
             return Ok(p.clone());
+        }
+        let vertex_buffers = match (gpu.vertex_inputs, gpu.program.extra_vertex_inputs) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        };
+        if let Some(native) = &gpu.native_stages {
+            let kinds = program_output_kinds(&gpu.program, &gpu.program.fragment);
+            if let Some((location, kind, format)) =
+                super::pipelines::output_mismatch(key.format, &key.extra, kinds)
+            {
+                return Err(format!(
+                    "its output {location} ({kind:?}) cannot be written into a {format:?} target"
+                ));
+            }
+            let pipeline = create_pipeline_native_stages(
+                device,
+                &gpu.layout,
+                (&gpu.vertex, "vs"),
+                (&gpu.fragment, "fs"),
+                key,
+                vertex_buffers,
+                gpu.program.native_fragment_outputs,
+                native,
+            )
+            .ok_or_else(|| {
+                "the active graphics backend does not support native geometry/tessellation pipelines"
+                    .to_string()
+            })?;
+            gpu.pipelines.insert(key, pipeline.clone());
+            return Ok(pipeline);
         }
         // A target without a depth buffer has nowhere to write a program's depth output: it is
         // drawn with the program's colors alone, or not at all on a device that refuses it.
@@ -1125,11 +1227,7 @@ impl CompiledPrograms {
             (&gpu.vertex, &gpu.program.vertex_entry),
             (fragment, entry),
             key,
-            match (gpu.vertex_inputs, gpu.program.extra_vertex_inputs) {
-                (false, _) => 0,
-                (true, false) => 1,
-                (true, true) => 2,
-            },
+            vertex_buffers,
             super::pipelines::fragment_outputs(wgsl),
         );
         gpu.pipelines.insert(key, pipeline.clone());
@@ -2818,6 +2916,10 @@ mod tests {
             extra_vertex_inputs: false,
             vertex_inputs: true,
             framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+            native_writes_depth: false,
         };
         let desktop = wgpu::Limits {
             max_uniform_buffer_binding_size: 65536,
@@ -3071,6 +3173,10 @@ mod tests {
             extra_vertex_inputs: false,
             vertex_inputs: true,
             framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+            native_writes_depth: false,
         };
         fill_over_block_matches(&program, "Bound", &BOUND);
     }
@@ -3129,6 +3235,10 @@ mod tests {
             extra_vertex_inputs: false,
             vertex_inputs: true,
             framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+            native_writes_depth: false,
         };
         let tiles: Vec<u8> = (0..24)
             .flat_map(|i| (i as f32 + 0.5).to_le_bytes())
@@ -3503,6 +3613,10 @@ mod tests {
             extra_vertex_inputs: false,
             vertex_inputs: true,
             framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+            native_writes_depth: false,
         };
         let size = |name: &str| (name == "_MainTex").then_some((64, 32));
         let globals_index = Default::default();
@@ -3802,6 +3916,10 @@ mod tests {
             extra_vertex_inputs: false,
             vertex_inputs: true,
             framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+            native_writes_depth: false,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -4152,6 +4270,10 @@ mod tests {
             extra_vertex_inputs: false,
             vertex_inputs: true,
             framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+            native_writes_depth: false,
         };
         let plan: Vec<Source> = program
             .uniforms
@@ -4444,6 +4566,10 @@ mod tests {
             extra_vertex_inputs: false,
             vertex_inputs: true,
             framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+            native_writes_depth: false,
         };
 
         let plan: Vec<Source> = program
@@ -4851,6 +4977,10 @@ mod tests {
             extra_vertex_inputs: false,
             vertex_inputs: true,
             framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+            native_writes_depth: false,
         };
         let plan: Vec<Source> = program
             .uniforms

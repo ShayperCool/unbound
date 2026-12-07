@@ -3875,6 +3875,36 @@ pub fn set_gpu_bc7(supported: bool) {
     GPU_BC.store(compress, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Bitmask flags for optional GPU shader-stage and rasterizer capabilities reported by the active
+/// renderer (`NativeApi::gpu_shader_caps`).
+pub const GPU_CAP_GEOMETRY: u32 = 1 << 0;
+pub const GPU_CAP_TESSELLATION: u32 = 1 << 1;
+pub const GPU_CAP_CONSERVATIVE_RASTER: u32 = 1 << 2;
+/// Set once the renderer has published the live device's capabilities (unset in headless tests).
+pub const GPU_CAP_READY: u32 = 1 << 31;
+
+static GPU_SHADER_CAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Publishes the live GPU's geometry shader, tessellation shader, and conservative raster support.
+pub fn set_gpu_shader_caps(geometry: bool, tessellation: bool, conservative_raster: bool) {
+    let mut bits = GPU_CAP_READY;
+    if geometry {
+        bits |= GPU_CAP_GEOMETRY;
+    }
+    if tessellation {
+        bits |= GPU_CAP_TESSELLATION;
+    }
+    if conservative_raster {
+        bits |= GPU_CAP_CONSERVATIVE_RASTER;
+    }
+    GPU_SHADER_CAPS.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Live GPU shader/rasterizer capability flags (`0` before a renderer initializes).
+pub fn gpu_shader_caps() -> u32 {
+    GPU_SHADER_CAPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The texture importer for the active build target; BC7 for the GPU when it samples BC.
 fn texture_importer(s: &RuntimeState) -> TextureImporter {
     TextureImporter {

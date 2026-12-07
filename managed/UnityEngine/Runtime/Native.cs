@@ -531,5 +531,13 @@ namespace Unbound.Runtime
             var fn = s_Api.GraphicsFenceCompleted;
             return s_Ready && fn != null ? fn() : 0;
         }
+
+        /// <summary>Live GPU shader-stage and conservative rasterization capability bitmask
+        /// (bit 0: geometry, bit 1: tessellation, bit 2: conservative raster, bit 31: ready).</summary>
+        internal static uint GpuShaderCaps()
+        {
+            var fn = s_Api.GpuShaderCaps;
+            return s_Ready && fn != null ? fn() : 0;
+        }
     }
 }

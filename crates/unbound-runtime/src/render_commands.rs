@@ -151,6 +151,7 @@ pub struct StateOverride {
     pub cull: u8,
     pub offset_units: i32,
     pub offset_factor: f32,
+    pub conservative: bool,
     pub zwrite: bool,
     pub ztest: u8,
     pub stencil_enabled: bool,
@@ -922,6 +923,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 let cull = r.u8()?;
                 let offset_units = r.i32()?;
                 let offset_factor = r.f32()?;
+                let conservative = r.u8()? != 0;
                 let zwrite = r.u8()? != 0;
                 let ztest = r.u8()?;
                 let stencil_enabled = r.u8()? != 0;
@@ -938,6 +940,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                     cull,
                     offset_units,
                     offset_factor,
+                    conservative,
                     zwrite,
                     ztest,
                     stencil_enabled,
@@ -1437,6 +1440,7 @@ impl Writer {
                 self.u32(s.offset_units as u32);
                 self.floats(&[s.offset_factor]);
                 self.bytes.extend_from_slice(&[
+                    s.conservative as u8,
                     s.zwrite as u8,
                     s.ztest,
                     s.stencil_enabled as u8,
@@ -1838,6 +1842,7 @@ mod tests {
                 cull: 2,
                 offset_units: -1,
                 offset_factor: 0.5,
+                conservative: true,
                 zwrite: false,
                 ztest: 4,
                 stencil_enabled: true,
@@ -2270,7 +2275,7 @@ mod tests {
     /// 41 the native plugin calls, 42 glyph bearings, 43 zone startup and 44 Pitch Shifter Max channels, 45 precomputed realtime GI, 46 driver capabilities, 48 the realtime GI update threshold, 49 realtime GI light probes, 50 the screen's stand-in, 51 the realtime GI environment, 52 directional realtime lightmaps, 53 the realtime GI lights' falloff, 60 BatchRendererGroup draws, 63 TextCore glyph loads, 65 mesh instances' call counts, 73 BatchRendererGroup indirect draws, 81 a texture's size before dynamic scaling, 82 screen-ordered textures, 83 the virtual audio clock's frame-start advance, 84 the scripted frame step, 85 a draw's topology and base vertex (`DrawShape`), 86 a target binding nothing, 87 packed targets' channel bits, 88 a draw's renderer color flags, 89 generated textures, 90 the engine's stencil bits in a state override, 91 B8G8R8A8 textures' flag, 92 the job system, 93 automatic realtime UV ways, 94 the frame input's known pointer and 95 resolving the framebuffer.
     #[test]
     fn draw_indices_need_native_api_18() {
-        assert_eq!(crate::native_api::NATIVE_API_VERSION, 112);
+        assert_eq!(crate::native_api::NATIVE_API_VERSION, 113);
         assert!(parse(&draw_indices_bytes(7, 2, 0, 3)).is_ok());
         let wide = draw_indices_bytes(7, 4, 2, 3);
         let commands = parse(&wide).unwrap();

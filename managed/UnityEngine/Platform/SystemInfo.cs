@@ -543,9 +543,28 @@ namespace UnityEngine
         public static int maxTexture3DSize => Device.MaxTexture3DSize;
         [Unbound.EditorFaithful("measured: tests/projects/renderapi volumeCompute.limits; the GPU backend requests adapter limits")]
         public static int maxTextureArraySlices => 2048;
-        public static bool supportsGeometryShaders { get { if (Device.EditorGeometryShaders) Unbound.Runtime.Stubs.Ignored("SystemInfo.supportsGeometryShaders", "answers false, what Unbound's renderer does (the Editor answers true): games take their fallback path"); return false; } }
-        public static bool supportsTessellationShaders { get { Unbound.Runtime.Stubs.Ignored("SystemInfo.supportsTessellationShaders", "answers false, what Unbound's renderer does (the Editor answers true): games take their fallback path"); return false; } }
-        public static bool supportsConservativeRaster { get { if (Device.EditorConservativeRaster) Unbound.Runtime.Stubs.Ignored("SystemInfo.supportsConservativeRaster", "answers false, what Unbound's renderer does (the Editor answers true): games take their fallback path"); return false; } }
+        static bool QueryGpuShaderCap(uint bit, bool fallback)
+        {
+            uint caps = Unbound.Runtime.Native.GpuShaderCaps();
+            return (caps & 0x80000000u) != 0 ? (caps & bit) != 0 : fallback;
+        }
+
+        [Unbound.EditorFaithful("measured on OpenGL Core, Vulkan and Metal: tests/projects/geomtess, tests/projects/urp device-*.jsonl")]
+        public static bool supportsGeometryShaders => Device.SupportsGeometryShaders && QueryGpuShaderCap(1u << 0, true);
+        public static bool supportsTessellationShaders
+        {
+            get
+            {
+                if (!Device.SupportsTessellationShaders)
+                {
+                    Unbound.Runtime.Stubs.Ignored("SystemInfo.supportsTessellationShaders", "answers false on Metal, what Unbound's renderer does (the macOS Editor answers true): games take their fallback path");
+                    return false;
+                }
+                return QueryGpuShaderCap(1u << 1, true);
+            }
+        }
+        [Unbound.EditorFaithful("measured on OpenGL Core, Vulkan and Metal: tests/projects/geomtess, tests/projects/urp device-*.jsonl")]
+        public static bool supportsConservativeRaster => Device.SupportsConservativeRaster && QueryGpuShaderCap(1u << 2, true);
         /// <summary>False on OpenGL Core and Metal (matches tests/projects/urp device-opengl.jsonl,
         /// device-metal.jsonl, and tests/projects/graphicscore si.gpuRecorder); on Vulkan the Editor
         /// answers true while Unbound's renderer has no GPU recorder, so it warns and answers false.</summary>

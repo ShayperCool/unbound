@@ -410,7 +410,7 @@ namespace UnityEngine.Tests
                     case 18: // StateOverride
                         if (input.ReadByte() == 0) { stencil = default; break; }
                         var mask = (RenderStateMask)input.ReadInt32();
-                        Skip(7 + 1 + 4 + 4 + 1);
+                        Skip(7 + 1 + 4 + 4 + 1 + 1);
                         var depth = (CompareFunction)input.ReadByte();
                         bool enabled = input.ReadByte() != 0;
                         int reference = input.ReadByte();
