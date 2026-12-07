@@ -1117,7 +1117,15 @@ pub fn write_transport(transport: &Transport) -> Result<Vec<u8>> {
         } else {
             for t in 0..texels {
                 for &k in &perm {
-                    main.push(seg.weights[t * refs + k]);
+                    let w = seg.weights[t * refs + k];
+                    // If a packed (0..=225) segment falls back to uncompressed 8-bit storage
+                    // (odd ref count), rescale from 225 to 255 so the reloaded scale matches.
+                    let byte = if seg.packed_weights {
+                        ((w as u32 * 255 + 112) / 225).min(255) as u8
+                    } else {
+                        w
+                    };
+                    main.push(byte);
                 }
             }
         }

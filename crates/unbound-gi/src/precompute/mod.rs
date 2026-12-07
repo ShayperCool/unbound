@@ -14,7 +14,10 @@
 /// 3: `Segment::packed_weights` distinguishes squared 4-bit weights from 8-bit weights.
 /// 4: coplanar edge-sharing cluster merging, adaptive ray-origin pushoff, validity and
 ///    connected-component filtering, and iterative same-chart texel extrapolation.
-pub const FORMAT_VERSION: u32 = 4;
+/// 5: pushoff distance includes the start offset and clamps to `floor_push`; origin validity
+///    bounds the grazing backup strictly below the applied pushoff and checks grazing surfaces
+///    consistently across sky-escaping rays.
+pub const FORMAT_VERSION: u32 = 5;
 pub mod bake;
 pub mod clusters;
 pub mod geometry;

@@ -801,5 +801,85 @@ namespace UnityEngine.Tests
             }
             Assert.Same(defaultDelegate, Lightmapping.GetAdditionalBakeDelegate());
         }
+
+        [Fact]
+        public void ExcludedRealtimeContributorsAndProbeSetsAreHandledCleanly()
+        {
+            var made = new List<Object>();
+            try
+            {
+                var settings = new LightingSettings { bakedGI = false, realtimeGI = true };
+                var mesh = new Mesh();
+                mesh.SetVertices(new[] { Vector3.zero, Vector3.right, Vector3.up, new Vector3(1f, 1f, 0f) });
+                mesh.SetNormals(new[] { Vector3.back, Vector3.back, Vector3.back, Vector3.back });
+                mesh.SetUVs(0, new[] { Vector2.zero, Vector2.right, Vector2.up, Vector2.one });
+                mesh.SetTriangles(new[] { 0, 1, 2, 1, 3, 2 }, 0);
+                made.Add(mesh);
+
+                // Scale In Lightmap 0 -> legitimately excluded (null request, null refusal).
+                var zeroScale = new GameObject("ZeroScale");
+                made.Add(zeroScale);
+                zeroScale.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var mrZero = zeroScale.AddComponent<MeshRenderer>();
+                mrZero.scaleInLightmap = 0f;
+                Assert.Null(RealtimeGI.BakeRequestOf(1, mrZero, 2f, settings, out string why));
+                Assert.Null(why);
+
+                // All-zero transform scale -> legitimately excluded (null request, null refusal).
+                var collapsed = new GameObject("Collapsed");
+                made.Add(collapsed);
+                collapsed.transform.localScale = Vector3.zero;
+                collapsed.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var mrCollapsed = collapsed.AddComponent<MeshRenderer>();
+                Assert.Null(RealtimeGI.BakeRequestOf(2, mrCollapsed, 2f, settings, out why));
+                Assert.Null(why);
+
+                // Control: valid non-zero contributor produces a bake request.
+                var valid = new GameObject("Valid");
+                made.Add(valid);
+                valid.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var mrValid = valid.AddComponent<MeshRenderer>();
+                Assert.NotNull(RealtimeGI.BakeRequestOf(3, mrValid, 2f, settings, out why));
+                Assert.Null(why);
+
+                // LightProbesOf: multiple realtime probe sets accumulate offsets (0, then 2).
+                var positions = new[]
+                {
+                    new Vector3(0, 0, 0), new Vector3(2, 0, 0),
+                    new Vector3(0, 2, 0), new Vector3(0, 0, 2),
+                    new Vector3(2, 2, 2),
+                };
+                var sets = new[] { (new byte[16], 2), (new byte[16], 3) };
+                sets[1].Item1[0] = 7;
+                var lp = RealtimeGI.LightProbesOf(null, null, out why, sets, positions);
+                Assert.Null(why);
+                Assert.NotNull(lp);
+                using (var doc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(lp)))
+                {
+                    var s = doc.RootElement.GetProperty("sets");
+                    Assert.Equal(2, s.GetArrayLength());
+                    Assert.Equal(0, s[0].GetProperty("offset").GetInt32());
+                    Assert.Equal(2, s[0].GetProperty("size").GetInt32());
+                    Assert.Equal(2, s[1].GetProperty("offset").GetInt32());
+                    Assert.Equal(3, s[1].GetProperty("size").GetInt32());
+                }
+
+                // LightProbesOf: a scene with a LightProbeGroup but no baked or realtime probes
+                // reports why instead of silently omitting LightProbes from LightingData.asset.
+                var file = new LoadedFile { Path = "Assets/ProbeOnly.unity" };
+                var probeGo = new GameObject("Probes");
+                made.Add(probeGo);
+                var group = probeGo.AddComponent<LightProbeGroup>();
+                group.probePositions = positions;
+                file.Objects[10] = group;
+                Assert.Null(RealtimeGI.LightProbesOf(file, null, out why));
+                Assert.NotNull(why);
+                Assert.Contains("no light probes", why);
+            }
+            finally
+            {
+                foreach (var o in made) Object.DestroyImmediate(o);
+            }
+        }
     }
 }

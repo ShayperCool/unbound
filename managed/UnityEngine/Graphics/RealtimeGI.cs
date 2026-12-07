@@ -254,6 +254,7 @@ namespace UnityEngine
                 {
                     Warn("uvs:" + failure, $"{file.Path}: a system of its precomputed realtime GI is not drawn: {failure}");
                     system.Failed = true;
+                    if (baked) s_RealtimeBakeIncomplete.Add(scene);
                     foreach (var renderer in system.Renderers)
                         if (renderer is MeshRenderer mesh) mesh.enlightenVertexStream = null;
                     DestroyStreams(system);
@@ -304,12 +305,14 @@ namespace UnityEngine
         internal static void SceneUnloaded(int scene)
         {
             s_SceneFiles.Remove(scene);
+            s_RealtimeBakeIncomplete.Remove(scene);
             for (int i = s_Scenes.Count - 1; i >= 0; i--)
                 if (s_Scenes[i].Scene == scene) Release(i);
         }
 
         internal static void Reset()
         {
+            s_RealtimeBakeIncomplete.Clear();
             for (int i = s_Scenes.Count - 1; i >= 0; i--) Release(i);
             // A scene loaded alone takes nothing of a cube a script gave before it: its
             // environment is made from its ambient source, whatever that was before the load.

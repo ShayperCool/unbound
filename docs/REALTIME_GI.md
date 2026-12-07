@@ -898,8 +898,10 @@ is how the Editor's products are made in the measured release, as follows.
   Small parts first attach to an edge-sharing coplanar large part (same renderer preferred) before
   chaining small parts, bringing matched Editor clusters to 226 of 312 on `Room` (218 reading
   bounce from a texel of the Editor's cluster) and 256 of 355 on `RoomAuto` (up from 194 and 225).
-  On each large face plane the number of points is within a tenth of the Editor's and the mean
-  direct light of an unshadowed point light over them within 1.4% (`Room`) and 3.7% (`RoomAuto`).
+  On each large face plane the number of points is within a tenth of the Editor's on `Room` and
+  within 13% on `RoomAuto` (where the omitted built-in `Quad` and `Grid` sit in front of `Back`),
+  and the mean direct light of an unshadowed point light over them is within 1.4% (`Room`) and
+  3.7% (`RoomAuto`).
   Open, recorded in the tests: the Editor's walls in `RoomAuto` have 5 to 7%
   more points than in `Room` (where they match Unbound's), the floor among the shapes 6% more
   than Unbound's, and where the Editor leaves out a surface that other geometry covers, it cuts

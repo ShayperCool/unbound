@@ -5301,4 +5301,31 @@ fn written_realtime_lighting_data_reloads_and_lights_identically() {
     let lp = parsed_ld.probes.unwrap();
     assert_eq!(lp.positions.len(), ROOM_PROBES.len());
     assert!(lp.coefficients.is_empty());
+
+    // Control: write_transport with packed_weights = true and an odd reference count falls back
+    // to uncompressed 8-bit weights rescaled from 0..=225 to 0..=255 so luminance is preserved.
+    let odd_packed = crate::data::Transport {
+        width: 4,
+        height: 4,
+        dependencies: vec![crate::data::ENVIRONMENT_ID],
+        segments: vec![crate::data::Segment {
+            references: vec![(0, 0), (0, 1), (0, 2)],
+            reference_weights: vec![65535, 32768, 16384],
+            weights: vec![225, 100, 0],
+            packed_weights: true,
+            texels: vec![(0, 0)],
+            copies: Vec::new(),
+            block_normals: vec![[0.0, 1.0, 0.0]],
+            block_directions: vec![0, 0, 0],
+            block_copies: 0,
+        }],
+        block_neighbours: vec![0; 4],
+        block_error: None,
+        bounce_samples: vec![0],
+        bounce: Vec::new(),
+    };
+    let odd_bytes = crate::data::write_transport(&odd_packed).unwrap();
+    let odd_read = crate::data::read_transport(&odd_bytes).unwrap();
+    assert!(!odd_read.segments[0].packed_weights);
+    assert_eq!(odd_read.segments[0].weights, vec![255, 113, 0]);
 }

@@ -1235,23 +1235,45 @@ fn adaptive_pushoff_clamps_front_faces_and_pushes_through_thin_backfaces() {
     let empty = Bvh::new(empty_t, empty_n);
     // Open space keeps the desired pushoff.
     assert!(
-        (calculate_pushoff(&empty, [0.0; 3], [0.0, 1.0, 0.0], 0.05, 1e-4, 0.25) - 0.05).abs()
+        (calculate_pushoff(&empty, [0.0; 3], [0.0, 1.0, 0.0], 0.05, 1e-4, 1e-4, 0.25) - 0.05).abs()
             < 1e-6
     );
-    // A nearby front face at y = 0.06 clamps pushoff to half the clearance.
+    // A nearby front face at y = 0.06 clamps pushoff to half the total distance (0.03).
     let (ft, fn_) = quad(0.06, false);
     let front_bvh = Bvh::new(ft, fn_);
-    let p_front = calculate_pushoff(&front_bvh, [0.0; 3], [0.0, 1.0, 0.0], 0.05, 1e-4, 0.25);
-    assert!(p_front > 0.025 && p_front < 0.031, "{p_front}");
-    // A nearby back face within backface_dist (0.12 < 0.25) pushes past it.
+    let p_front = calculate_pushoff(
+        &front_bvh,
+        [0.0; 3],
+        [0.0, 1.0, 0.0],
+        0.05,
+        1e-4,
+        1e-4,
+        0.25,
+    );
+    assert!((p_front - 0.03).abs() < 1e-5, "{p_front}");
+    // A very close front face still clamps at `floor_push` so the origin never falls back onto p.
+    let (ft_tiny, fn_tiny) = quad(0.00015, false);
+    let tiny_bvh = Bvh::new(ft_tiny, fn_tiny);
+    let p_floor = calculate_pushoff(&tiny_bvh, [0.0; 3], [0.0, 1.0, 0.0], 0.05, 1e-4, 1e-3, 0.25);
+    assert!((p_floor - 1e-3).abs() < 1e-6, "{p_floor}");
+    // A nearby back face at y = 0.12 within backface_dist (0.12 < 0.25) pushes past it by
+    // `dist + desired_push` = 0.12 + 0.05 = 0.17 even when `0.5 * min_push` is large (0.04).
     let (bt, bn) = quad(0.12, true);
     let back_bvh = Bvh::new(bt, bn);
-    let p_thin = calculate_pushoff(&back_bvh, [0.0; 3], [0.0, 1.0, 0.0], 0.05, 1e-4, 0.25);
-    assert!(p_thin > 0.16 && p_thin < 0.18, "{p_thin}");
+    let p_thin = calculate_pushoff(&back_bvh, [0.0; 3], [0.0, 1.0, 0.0], 0.05, 0.08, 1e-4, 0.25);
+    assert!((p_thin - 0.17).abs() < 1e-5, "{p_thin}");
     // Control: a back face beyond backface_dist (0.30 >= 0.25) is not pushed through.
     let (ft2, fn2) = quad(0.30, true);
     let thick_bvh = Bvh::new(ft2, fn2);
-    let p_thick = calculate_pushoff(&thick_bvh, [0.0; 3], [0.0, 1.0, 0.0], 0.05, 1e-4, 0.25);
+    let p_thick = calculate_pushoff(
+        &thick_bvh,
+        [0.0; 3],
+        [0.0, 1.0, 0.0],
+        0.05,
+        1e-4,
+        1e-4,
+        0.25,
+    );
     assert!((p_thick - 0.05).abs() < 1e-6, "{p_thick}");
 }
 
@@ -1289,6 +1311,7 @@ fn origin_validity_and_connected_components_filter_hidden_and_split_origins() {
         [1.0, 1.0, 1.0],
         [0.0, 1.0, 0.0],
         0.01,
+        0.005,
         0.01
     ));
     // Outside in open air -> valid.
@@ -1298,6 +1321,7 @@ fn origin_validity_and_connected_components_filter_hidden_and_split_origins() {
         [1.0, 2.1, 1.0],
         [0.0, 1.0, 0.0],
         0.01,
+        0.005,
         0.01
     ));
     // Facing into a wall closer than min_dist (0.005 < 0.02) -> invalid.
@@ -1307,6 +1331,34 @@ fn origin_validity_and_connected_components_filter_hidden_and_split_origins() {
         [2.005, 1.0, 1.0],
         [-1.0, 0.0, 0.0],
         0.02,
+        0.0025,
+        0.01
+    ));
+    // Control: grazing wall behind `start` (within `backup`) rejects the origin even when the
+    // forward ray escapes to the open sky (no distant surface along `dir`).
+    let grazing_wall = Bvh::new(
+        vec![
+            [[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, 1.0]],
+            [[-1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]],
+        ],
+        vec![[0.0, 1.0, 0.0]; 2],
+    );
+    assert!(!origin_valid(
+        &grazing_wall,
+        &dirs,
+        [0.0, 0.003, 0.0],
+        [0.0, 1.0, 0.0],
+        0.01,
+        0.005,
+        0.01
+    ));
+    assert!(origin_valid(
+        &grazing_wall,
+        &dirs,
+        [0.0, 0.05, 0.0],
+        [0.0, 1.0, 0.0],
+        0.01,
+        0.005,
         0.01
     ));
 
@@ -1412,4 +1464,59 @@ fn same_chart_extrapolation_fills_hidden_texels_without_crossing_charts() {
         sum_33 < 0.01,
         "isolated hidden chart texel should not borrow across charts: {sum_33}"
     );
+}
+
+#[test]
+fn large_modelling_tolerance_keeps_open_interior_texels_valid() {
+    use super::clusters::cluster;
+    use super::scene::Scene;
+    use super::transport::{DEFAULT_SETTINGS, transport};
+    // An enclosed 4x4x4 room with `modelling_tolerance = 0.25` (> 0.2): open interior floor
+    // texels must remain valid (not self-intersect via grazing backup), while a floor covered by
+    // a ceiling 0.1 m above it (inside the 0.25 gap) is still rejected as hidden.
+    let mut ground = floor(4.0, 4.0);
+    let mut ceiling = Mesh::default();
+    ceiling.quad(
+        [0.0, 4.0, 0.0],
+        [0.0, 0.0, 4.0],
+        [4.0, 0.0, 0.0],
+        [16.0, 0.0],
+    );
+    let mut inst_floor = ground.instance(1.0);
+    inst_floor.modelling_tolerance = 0.25;
+    let mut inst_ceil = ceiling.instance(1.0);
+    inst_ceil.modelling_tolerance = 0.25;
+    let instances = [inst_floor, inst_ceil];
+    let clustering = cluster(&instances, 64, 64).unwrap();
+    let scene = Scene::new(vec![&clustering], vec![[9; 16]]).unwrap();
+    let mut mask = vec![crate::data::NO_CHART; 64 * 64];
+    for y in 0..8 {
+        for x in 0..8 {
+            mask[y * 64 + x] = 0;
+        }
+    }
+    let t = transport(&instances, &scene, 0, 64, 64, &mask, DEFAULT_SETTINGS).unwrap();
+    let mut lit = 0usize;
+    for seg in &t.segments {
+        let n = seg.references.len();
+        for (k, &(x, y)) in seg.texels.iter().enumerate() {
+            if x < 8 && y < 8 {
+                let sum: f32 = (0..n)
+                    .map(|r| {
+                        seg.reference_weights[r] as f32
+                            * seg.weights[k * n + r] as f32
+                            * seg.weight_scale()
+                    })
+                    .sum();
+                if sum > 0.8 {
+                    lit += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        lit, 64,
+        "open interior texels with modelling_tolerance=0.25 must stay valid"
+    );
+    let _ = &mut ground;
 }

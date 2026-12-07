@@ -339,42 +339,48 @@ pub(super) fn validity_sphere(count: usize) -> Vec<V3> {
 }
 
 /// Adaptive pushoff along `n` from surface point `p`: traces along `n` starting at
-/// `0.5 * min_push` above the surface; misses keep `desired_push`, front-face hits clamp to
-/// `min(desired_push, 0.5 * hit.distance)`, and nearby back-face hits (`< backface_dist`) push
-/// through thin overlapping geometry by `desired_push + hit.distance`.
+/// `offset = 0.5 * min_push` above the surface; misses keep `desired_push`, nearby back-face hits
+/// (`dist < backface_dist`) push through thin overlapping geometry by `dist + desired_push`, and
+/// front-face or farther hits clamp to `(0.5 * dist).min(desired_push).max(floor_push)`.
 pub(super) fn calculate_pushoff(
     bvh: &Bvh,
     p: V3,
     n: V3,
     desired_push: f32,
     min_push: f32,
+    floor_push: f32,
     backface_dist: f32,
 ) -> f32 {
-    let start = add(p, scale(n, 0.5 * min_push));
+    let offset = 0.5 * min_push;
+    let start = add(p, scale(n, offset));
     let Some(hit) = bvh.intersect(start, n, f32::INFINITY) else {
         return desired_push;
     };
-    if !hit.front && hit.distance < backface_dist {
-        desired_push + hit.distance
+    let dist = offset + hit.distance;
+    if !hit.front && dist < backface_dist {
+        dist + desired_push
     } else {
-        desired_push.min(0.5 * hit.distance)
+        (0.5 * dist).min(desired_push).max(floor_push)
     }
 }
 
 /// Whether the pushed ray origin `start` (with surface normal `n`) lies in open space: traces a
 /// spherical set folded to the upper hemisphere, rejecting origins that hit any surface closer
-/// than `min_dist` (including a half-`min_dist` backed-up check to catch grazing walls) or whose
-/// front-face / miss share falls below [`VALIDITY_MIN_SHARE`].
+/// than `min_dist` (including a `backup`-offset check to catch grazing walls without crossing back
+/// through the origin's own surface) or whose front-face / miss share falls below
+/// [`VALIDITY_MIN_SHARE`].
 pub(super) fn origin_valid(
     bvh: &Bvh,
     sphere_dirs: &[V3],
     start: V3,
     n: V3,
     min_dist: f32,
+    backup: f32,
     gap: f32,
 ) -> bool {
     let mut valid = 0usize;
     let mut closed = 0usize;
+    let grazing_limit = backup + min_dist;
     for &raw in sphere_dirs {
         let dir = if dot(raw, n) < 0.0 {
             scale(raw, -1.0)
@@ -388,20 +394,22 @@ pub(super) fn origin_valid(
             if hit.distance < min_dist {
                 return false;
             }
-            // Back up slightly along the ray direction to catch surfaces grazing the origin.
-            if min_dist > 0.0 {
-                let backed = sub(start, scale(dir, 0.5 * min_dist));
-                if let Some(bh) = bvh.intersect(backed, dir, min_dist)
-                    && bh.distance < min_dist
-                {
-                    return false;
-                }
-            }
             if hit.distance * dot(dir, n) <= gap {
                 closed += 1;
             }
         } else {
             valid += 1;
+        }
+        // Back up along the ray direction (strictly below the applied pushoff so the ray never
+        // crosses the origin's own triangle) to catch surfaces grazing the origin consistently,
+        // whether or not a distant surface sits further along `dir`.
+        if backup > 0.0 {
+            let backed = sub(start, scale(dir, backup));
+            if let Some(bh) = bvh.intersect(backed, dir, grazing_limit)
+                && bh.distance < grazing_limit
+            {
+                return false;
+            }
         }
     }
     if closed == sphere_dirs.len() {
@@ -684,12 +692,24 @@ pub fn transport(
                             o.n,
                             desired,
                             min_push,
+                            floor_push,
                             backface_dist,
                         );
                         let start = add(o.p, scale(o.n, push));
                         let min_dist = gap * system_scale;
-                        origin_valid(&scene.bvh, &validity_dirs, start, o.n, min_dist, gap)
-                            .then_some(PushedOrigin { start, n: o.n })
+                        // Keep the grazing-wall backup strictly below `push` so the backed-up
+                        // start never crosses behind `o.p` even for large `modelling_tolerance`.
+                        let backup = (0.5 * min_dist).min(0.5 * push);
+                        origin_valid(
+                            &scene.bvh,
+                            &validity_dirs,
+                            start,
+                            o.n,
+                            min_dist,
+                            backup,
+                            gap,
+                        )
+                        .then_some(PushedOrigin { start, n: o.n })
                     })
                     .collect();
                 largest_connected_origins(&scene.bvh, valid_origins)

@@ -1522,9 +1522,8 @@ fn lone_planes(geometry: &Geometry, group: usize) -> Vec<Plane> {
     planes
 }
 
-/// The automatic charts of a mesh, as the arithmetic here makes them. Fails for what is not
-/// made as the Editor makes it: limits of zero or over 180 degrees, and parts without normals
-/// projected.
+/// The automatic charts of a mesh, as the arithmetic here makes them. Fails for non-positive or
+/// non-finite limits, out-of-range indices, or non-finite vertex attributes.
 pub fn auto_charts(mesh: &Mesh, params: &Params) -> Result<Charts> {
     check_mesh(mesh, params)?;
     charts_with(

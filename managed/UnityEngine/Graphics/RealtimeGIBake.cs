@@ -45,6 +45,13 @@ namespace UnityEngine
 
         internal static void ClearWrittenLightingData() => s_WrittenLightingData.Clear();
 
+        /// <summary>The scenes (handles) whose realtime GI bake had refused renderers, failed
+        /// natively, or failed to lay out a system; legitimately excluded renderers (Scale In
+        /// Lightmap 0, zero-area scale, no normals) do not mark a bake incomplete.</summary>
+        static readonly HashSet<int> s_RealtimeBakeIncomplete = new HashSet<int>();
+
+        internal static bool RealtimeBakeComplete(int scene) => !s_RealtimeBakeIncomplete.Contains(scene);
+
         /// <summary>The files the loaded scenes were made from, by scene handle: an Edit-mode bake
         /// bakes the renderers they made.</summary>
         static readonly Dictionary<int, LoadedFile> s_SceneFiles = new Dictionary<int, LoadedFile>();
@@ -119,11 +126,11 @@ namespace UnityEngine
                             }
                     if (!string.IsNullOrEmpty(scene.Path)) s_ScriptBakedScenes.Add(scene.Path);
                     scene.BakedOnOpen = true;
+                    s_RealtimeBakeIncomplete.Remove(scene.Handle.Value);
                     SceneLoaded(scene.Handle.Value, default, file, settings, first, bake: true, scriptBake: true);
                     var environment = BakeEnvironment(file);
                     bool realtimeMade = settings == null || !settings.realtimeGI
-                        || ActiveRealtime(scene.Handle.Value).HasValue
-                        || !HasRealtimeContributors(file);
+                        || RealtimeBakeComplete(scene.Handle.Value);
                     // The lightmaps are made where their lighting data would be written (all else
                     // given: the decision WriteLightingData makes with what the bake made).
                     // (A renderer the bake does not take, said above, changes their light: none.)
@@ -333,24 +340,6 @@ namespace UnityEngine
             : settings.realtimeGI && !realtimeMade ? "this bake did not make its realtime global illumination (said)"
             : null;
 
-        /// <summary>Whether the scene has any active enabled MeshRenderer or Terrain with
-        /// Contribute Global Illumination that a realtime GI bake would include.</summary>
-        static bool HasRealtimeContributors(LoadedFile file)
-        {
-            if (file == null) return false;
-            var lowerLods = LowerLods(file);
-            foreach (var obj in file.Objects.Values)
-            {
-                if (obj is MeshRenderer mr && mr != null && mr.enabled && mr.gameObject.activeInHierarchy
-                    && (mr.gameObject.m_StaticEditorFlags & ContributeGI) != 0 && !lowerLods.Contains(mr))
-                    return true;
-                if (obj is Terrain t && t != null && t.enabled && t.gameObject.activeInHierarchy
-                    && (t.gameObject.m_StaticEditorFlags & ContributeGI) != 0)
-                    return true;
-            }
-            return false;
-        }
-
         /// <summary>What a bake does to its lightmaps' direct light and indirect and sky's light,
         /// each part as <c>{"denoise": bool, "filter": filter}</c>: with the Auto filtering both
         /// denoised by Open Image Denoise and filtered by a Gaussian filter of radius 1, whatever
@@ -472,9 +461,40 @@ namespace UnityEngine
             return false;
         }
 
-        /// <summary>The light probes of a bake with baked global illumination as its lighting data
-        /// keeps them (the bake's points, sets, coefficients and occlusion, with the cells made of
-        /// the points, <see cref="ProbeTetrahedralization.Written"/>), or null where it has none;
+        static bool BuildProbeCells(Vector3[] positions, out object[] tetrahedra, out float[][] rays, out string why)
+        {
+            tetrahedra = null;
+            rays = null;
+            why = null;
+            var cells = ProbeTetrahedralization.Written(positions);
+            if (cells == null || cells.Degenerate)
+            {
+                why = cells == null ? "light probes all in one plane are not measured"
+                    : "a light probe hull cell without a matrix of its own is not measured";
+                return false;
+            }
+            tetrahedra = new object[cells.Indices.Length];
+            for (int c = 0; c < tetrahedra.Length; c++)
+                tetrahedra[c] = new { indices = cells.Indices[c], neighbors = cells.Neighbors[c], matrix = cells.Matrices[c], isValid = cells.Valid[c] };
+            rays = new float[cells.HullRays.Length][];
+            for (int i = 0; i < rays.Length; i++) rays[i] = new[] { cells.HullRays[i].x, cells.HullRays[i].y, cells.HullRays[i].z };
+            return true;
+        }
+
+        static List<object> AppendRealtimeProbeSets(List<object> target, (byte[] Hash, int Size)[] realtimeSets)
+        {
+            int offset = 0;
+            foreach (var (hash, size) in realtimeSets)
+            {
+                target.Add(new { offset, size, hash = Array.ConvertAll(hash, b => (int)b) });
+                offset += size;
+            }
+            return target;
+        }
+
+        /// <summary>The light probes of a bake as its lighting data keeps them (the bake's points,
+        /// sets, coefficients and occlusion, with the cells made of the points,
+        /// <see cref="ProbeTetrahedralization.Written"/>), or null where it has none;
         /// <paramref name="why"/> is null, or why they are not written (what of them is not
         /// measured).</summary>
         internal static object LightProbesOf(LoadedFile file, BakeResult baked, out string why,
@@ -497,26 +517,13 @@ namespace UnityEngine
                 var positions = new Vector3[points.GetArrayLength()];
                 for (int i = 0; i < positions.Length; i++)
                     positions[i] = new Vector3(points[i][0].GetSingle(), points[i][1].GetSingle(), points[i][2].GetSingle());
-                var cells = ProbeTetrahedralization.Written(positions);
-                if (cells == null || cells.Degenerate)
-                {
-                    why = cells == null ? "light probes all in one plane are not measured"
-                        : "a light probe hull cell without a matrix of its own is not measured";
-                    return null;
-                }
-                var tetrahedra = new object[cells.Indices.Length];
-                for (int c = 0; c < tetrahedra.Length; c++)
-                    tetrahedra[c] = new { indices = cells.Indices[c], neighbors = cells.Neighbors[c], matrix = cells.Matrices[c], isValid = cells.Valid[c] };
-                var rays = new float[cells.HullRays.Length][];
-                for (int i = 0; i < rays.Length; i++) rays[i] = new[] { cells.HullRays[i].x, cells.HullRays[i].y, cells.HullRays[i].z };
+                if (!BuildProbeCells(positions, out var tetrahedra, out var rays, out why)) return null;
                 object setsObj = made.GetProperty("sets");
                 if (realtimeSets is { Length: > 0 })
                 {
                     var combined = new List<object>();
                     foreach (var s in made.GetProperty("sets").EnumerateArray()) combined.Add(s);
-                    foreach (var (hash, size) in realtimeSets)
-                        combined.Add(new { offset = 0, size, hash = Array.ConvertAll(hash, b => (int)b) });
-                    setsObj = combined;
+                    setsObj = AppendRealtimeProbeSets(combined, realtimeSets);
                 }
                 return new
                 {
@@ -530,34 +537,21 @@ namespace UnityEngine
             }
             if (realtimePositions is { Length: > 0 } && realtimeSets is { Length: > 0 })
             {
-                var cells = ProbeTetrahedralization.Written(realtimePositions);
-                if (cells == null || cells.Degenerate)
-                {
-                    why = cells == null ? "light probes all in one plane are not measured"
-                        : "a light probe hull cell without a matrix of its own is not measured";
-                    return null;
-                }
+                if (!BuildProbeCells(realtimePositions, out var tetrahedra, out var rays, out why)) return null;
                 var posArr = new float[realtimePositions.Length][];
                 for (int i = 0; i < realtimePositions.Length; i++)
                     posArr[i] = new[] { realtimePositions[i].x, realtimePositions[i].y, realtimePositions[i].z };
-                var rtSets = new object[realtimeSets.Length];
-                for (int i = 0; i < realtimeSets.Length; i++)
-                    rtSets[i] = new { offset = 0, size = realtimeSets[i].Size, hash = Array.ConvertAll(realtimeSets[i].Hash, b => (int)b) };
-                var tetrahedra = new object[cells.Indices.Length];
-                for (int c = 0; c < tetrahedra.Length; c++)
-                    tetrahedra[c] = new { indices = cells.Indices[c], neighbors = cells.Neighbors[c], matrix = cells.Matrices[c], isValid = cells.Valid[c] };
-                var rays = new float[cells.HullRays.Length][];
-                for (int i = 0; i < rays.Length; i++) rays[i] = new[] { cells.HullRays[i].x, cells.HullRays[i].y, cells.HullRays[i].z };
                 return new
                 {
                     positions = posArr,
-                    sets = rtSets,
+                    sets = AppendRealtimeProbeSets(new List<object>(realtimeSets.Length), realtimeSets),
                     coefficients = Array.Empty<float>(),
                     occlusion = Array.Empty<object>(),
                     tetrahedra,
                     hullRays = rays,
                 };
             }
+            if (file != null && HasProbeGroups(file)) why = "the bake made no light probes of its own";
             return null;
         }
 
@@ -1019,6 +1013,7 @@ namespace UnityEngine
         /// Its light probes, those of its LightProbeGroups, become the scene's.</summary>
         static JsonElement? Bake(int scene, LoadedFile file, LightingSettings settings)
         {
+            s_RealtimeBakeIncomplete.Remove(scene);
             float resolution = settings.indirectResolution;
             var renderers = new List<object>();
             var refused = new List<string>();
@@ -1042,6 +1037,7 @@ namespace UnityEngine
                 if (BakeRequestOf(pair.Key, renderer, resolution, settings, out var why) is object request) renderers.Add(request);
                 else if (why != null) refused.Add($"'{renderer.name}': {why}");
             }
+            if (refused.Count > 0) s_RealtimeBakeIncomplete.Add(scene);
             foreach (var why in refused)
                 Warn("bake:" + file.Path + why, $"{file.Path}: a renderer is left out of Unbound's realtime GI bake: {why}");
             if (renderers.Count == 0)
@@ -1058,12 +1054,14 @@ namespace UnityEngine
             }
             catch (Exception e)
             {
+                s_RealtimeBakeIncomplete.Add(scene);
                 Warn("bake-failed:" + file.Path, $"{file.Path}: Unbound's realtime GI bake of it failed, so it has no realtime GI: {e.Message}");
                 return null;
             }
             if (root.TryGetProperty("refused", out var left))
                 foreach (var r in left.EnumerateArray())
                 {
+                    s_RealtimeBakeIncomplete.Add(scene);
                     var name = BakedLighting.Find(file, r)?.name ?? "?";
                     Warn("bake-refused:" + file.Path + name, $"{file.Path}: '{name}' is left out of Unbound's realtime GI bake: {r.GetProperty("error").GetString()}");
                 }
@@ -1099,7 +1097,7 @@ namespace UnityEngine
         /// <summary>A renderer of the bake as the native side takes it (its mesh, its matrix and
         /// the settings that make its realtime lightmap UVs and clusters), or null with why it
         /// cannot be baked.</summary>
-        static object BakeRequestOf(long id, MeshRenderer renderer, float resolution, LightingSettings settings, out string why)
+        internal static object BakeRequestOf(long id, MeshRenderer renderer, float resolution, LightingSettings settings, out string why)
         {
             using var engineReads = Mesh.EngineReads();
             why = null;
