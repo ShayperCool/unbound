@@ -276,15 +276,19 @@ tag.
 Unbound is licensed under the [MIT License](LICENSE). Third-party code in the repository keeps its
 own license:
 
-- vendored native libraries in `native/`: PhysX (BSD-3-Clause), NvCloth (NVIDIA Source Code
-  License), libvorbis/libogg (BSD-3-Clause), libtess2 and the GLU tessellator (SGI Free Software
-  License B);
-- the patched wgpu in `vendor/` (MIT/Apache-2.0);
-- ports in `managed/`: Box2D and Box2DSharp (MIT), DotRecast (zlib), Yoga (MIT), Clipper
-  (Boost Software License).
+- native libraries in `native/` (vendored or fetched at build time): PhysX (BSD-3-Clause), NvCloth
+  (NVIDIA Source Code License), libvorbis/libogg (BSD-3-Clause), libtess2 and the GLU tessellator
+  (SGI Free Software License B), astcenc (Apache-2.0), bc7e (Apache-2.0), crunch (zlib), AMD
+  Compressonator BC4 encoder (MIT), `stb_dxt` (public domain), Mbed TLS (Apache-2.0), libxmp-lite
+  (MIT), and FreeType/libpng (FreeType License / libpng);
+- patched crates in `vendor/`: wgpu (MIT/Apache-2.0) and freetype-sys (MIT);
+- ports, headers and data in `managed/` and `crates/`: Box2D and Box2DSharp (MIT), DotRecast
+  (zlib), Yoga (MIT), Clipper (Boost Software License), Ooura FFT (permissive), Sobol matrices
+  (MIT), and the NVIDIA Video Codec SDK header (MIT).
 
-The license files sit next to that code. Release archives include `THIRD_PARTY_NOTICES.md` with
-the licenses of everything they ship.
+Their license notices sit beside the sources, inside the file headers, or in the pinned upstream
+archives fetched at build time. Release archives include `THIRD_PARTY_NOTICES.md` with the licenses
+of everything they ship.
 
 Unbound is not affiliated with or endorsed by Unity Technologies. Unity is a trademark of Unity
 Technologies.

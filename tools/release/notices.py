@@ -24,8 +24,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-LICENSE_NAME = re.compile(r'^(licen[cs]e|copying|notice|unlicense|copyright|third-?party-?notices)', re.I)
-NOT_TEXT = {'.html', '.htm', '.rs', '.py', '.c', '.h', '.cpp', '.json', '.toml', '.yml', '.sh', '.cmake'}
+LICENSE_NAME = re.compile(
+    r'(?:^|[-_.])(licen[cs]e|copying|notice|unlicense|copyright|third-?party-?notices)', re.I)
+NOT_TEXT = {'.html', '.htm', '.rs', '.py', '.c', '.h', '.cpp', '.cs', '.json', '.toml', '.yml', '.sh', '.cmake'}
 SKIP_DIRS = {'test', 'tests', 'testdata', 'examples', 'docs', 'doc', 'benches', '.git'}
 
 
@@ -37,7 +38,7 @@ def license_files(directory, depth):
     except OSError:
         return found
     for entry in entries:
-        if entry.is_file() and LICENSE_NAME.match(entry.name) \
+        if entry.is_file() and LICENSE_NAME.search(entry.name) \
                 and Path(entry.name).suffix.lower() not in NOT_TEXT:
             found.append(Path(entry.path))
         elif entry.is_dir() and depth > 0 and entry.name.lower() not in SKIP_DIRS:
@@ -144,13 +145,15 @@ def fetched_native_dir(directory):
         return None
     out = subprocess.run([sys.executable, '-B', source_script], check=True,
                          capture_output=True, text=True, cwd=ROOT).stdout.strip()
+    if not out or not Path(out).is_dir():
+        sys.exit(f'notices: {source_script} did not print a directory: {out!r}')
     return Path(out)
 
 
 def native_section():
     section = Section('Vendored native libraries',
-                      'Compiled from `native/`: PhysX and NvCloth into the `unbound_physx` library '
-                      'in `managed/`, the others into `bin/unbound`.')
+                      'Compiled from `native/`: PhysX, NvCloth, libtess2 and Mbed TLS into the '
+                      '`unbound_physx` library in `managed/`, the others into `bin/unbound`.')
     for directory in sorted((ROOT / 'native').iterdir()):
         if not directory.is_dir() or directory.name == '__pycache__' or directory.name.startswith('.'):
             continue
@@ -162,13 +165,19 @@ def native_section():
                 files = license_files(fetched, 2)
                 for extra in EXTRA_NATIVE_LICENSES.get(directory.name, ()):
                     extra_path = fetched / extra
-                    if extra_path.is_file() and extra_path not in files:
+                    if not extra_path.is_file():
+                        sys.exit(f'notices: native/{directory.name} expected license file '
+                                 f'{extra_path} is missing')
+                    if extra_path not in files:
                         files.append(extra_path)
         texts = [read_text(f) for f in files]
         if not texts and directory.name in NATIVE_IN_FILE_NOTICES:
             rel_path, first, last = NATIVE_IN_FILE_NOTICES[directory.name]
-            base = fetched if fetched is not None and (fetched / rel_path).is_file() else directory
-            texts = [quoted_notice(f'native/{directory.name}', base / rel_path, first, last)]
+            base = fetched if fetched is not None else directory
+            notice_path = base / rel_path
+            if not notice_path.is_file():
+                sys.exit(f'notices: native/{directory.name} notice file {notice_path} is missing')
+            texts = [quoted_notice(f'native/{directory.name}', notice_path, first, last)]
         if not texts:
             sys.exit(f'notices: native/{directory.name} has no license file')
         section.add(directory.name, None, texts)
@@ -192,7 +201,7 @@ IN_FILE_NOTICES = [
 
 
 def quoted_notice(name, path, first, last):
-    lines = (ROOT / path).read_text().splitlines()
+    lines = (ROOT / path).read_text(encoding='utf-8', errors='replace').splitlines()
     start = next((i for i, line in enumerate(lines) if first in line), None)
     end = next((i for i in range(start or 0, len(lines)) if last in lines[i]), None)
     if start is None or end is None:
@@ -208,7 +217,7 @@ def ported_section():
                              capture_output=True, text=True, cwd=ROOT).stdout.splitlines()
     by_directory = {}
     for path in tracked:
-        if LICENSE_NAME.match(Path(path).name) and Path(path).suffix.lower() not in NOT_TEXT:
+        if LICENSE_NAME.search(Path(path).name) and Path(path).suffix.lower() not in NOT_TEXT:
             by_directory.setdefault(str(Path(path).parent), []).append(ROOT / path)
     for directory, files in sorted(by_directory.items()):
         section.add(directory, None, [read_text(f) for f in sorted(files)])
