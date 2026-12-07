@@ -853,5 +853,214 @@ namespace UnityEngine.Tests
             }
             finally { Object.DestroyImmediate(go); }
         }
+
+        [Fact]
+        public void PostStepRatioDropFirstEvaluatesRatioPerStepOn6000AndPreservesLegacyOnUnmeasured()
+        {
+            static int[] Run(string release)
+            {
+                using var _ = TestRelease.Pin(release);
+                using var scene = new Scene();
+                var ps = scene.NewSystem("trails-ratio-dropfirst-poststep");
+                var tr = ps.trails;
+                tr.ratio = 0.5f;
+                tr.lifetime = 0.6f;
+                tr.minVertexDistance = 0.05f;
+                var m = ps.main; m.startLifetime = 1.5f;
+                var e = ps.emission; e.enabled = false;
+                ps.Clear();
+                for (int i = 0; i < 6; i++)
+                    ps.Emit(new ParticleSystem.EmitParams
+                    {
+                        position = new Vector3(0f, i * 0.4f, 0f),
+                        velocity = new Vector3(1.5f + i * 0.2f, 0.1f, 0f),
+                        startLifetime = 1.5f,
+                        startSize = 0.5f,
+                        randomSeed = (uint)(901 + i),
+                    }, 1);
+                for (int s = 0; s < 6; s++) ps.Simulate(0.05f, true, false, false);
+
+                var saved = Particles(ps);
+                var state = ps.GetPlaybackState();
+                var trails = ps.GetTrails();
+                var fewer = saved.Skip(1).ToArray();
+                ps.SetParticles(fewer, fewer.Length);
+                ps.SetPlaybackState(state);
+                ps.SetTrails(trails);
+
+                var counts = new int[3];
+                for (int s = 0; s < 3; s++)
+                {
+                    ps.Simulate(0.05f, true, false, false);
+                    counts[s] = Bake(ps, scene.Camera).Vertices.Length;
+                }
+                return counts;
+            }
+
+            // On 6000.0, per-step ratio evaluation stops recording on shifted slots failing ratio
+            // and starts recording on slots passing ratio (tests/projects/particletrailsbake
+            // trails.ratio.dropfirst.poststep.0..2).
+            var measured = Run(TestRelease.Measured);
+            var unmeasured = Run(TestRelease.Unmeasured);
+            Assert.NotEqual(measured, unmeasured);
+            Assert.True(measured[1] >= measured[0] && measured[2] >= measured[1], $"Expected non-decreasing measured vertex counts across post-step updates, got [{string.Join(", ", measured)}]");
+        }
+
+        [Fact]
+        public void DynamicTrailRatioAndAnimatedLifetimeCurveTakeEffectPerStepOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var scene = new Scene();
+            var ps = scene.NewSystem("trails-dynamic-ratio");
+            var e = ps.emission; e.enabled = false;
+            var tr = ps.trails;
+            tr.ratio = 0f;
+            tr.lifetime = 0.4f;
+            tr.minVertexDistance = 0.02f;
+            ps.Clear();
+            for (int i = 0; i < 4; i++)
+                ps.Emit(new ParticleSystem.EmitParams
+                {
+                    position = new Vector3(0f, i * 0.5f, 0f),
+                    velocity = new Vector3(2f, 0f, 0f),
+                    startLifetime = 2f,
+                    startSize = 0.5f,
+                    randomSeed = (uint)(920 + i),
+                }, 1);
+
+            for (int s = 0; s < 2; s++) ps.Simulate(0.05f, true, false, false);
+            Assert.Empty(Bake(ps, scene.Camera).Vertices);
+
+            tr.ratio = 1f;
+            for (int s = 0; s < 3; s++) ps.Simulate(0.05f, true, false, false);
+            int raisedVerts = Bake(ps, scene.Camera).Vertices.Length;
+            Assert.True(raisedVerts > 0);
+
+            // Lowering ratio to 0 stops adding new trail points (vertex count stays bounded as
+            // points expire instead of growing).
+            tr.ratio = 0f;
+            for (int s = 0; s < 3; s++) ps.Simulate(0.05f, true, false, false);
+            int loweredVerts = Bake(ps, scene.Camera).Vertices.Length;
+            Assert.Equal(raisedVerts, loweredVerts);
+
+            // Animated trail lifetime curve shrinks lifetime as the particle ages:
+            // matches Unity 6000.0.71f1 trails.lifetime.curve.8 (34 verts) -> .12 (24 verts).
+            var curvePs = scene.NewSystem("trails-lifetime-curve");
+            var ce = curvePs.emission; ce.enabled = false;
+            var ct = curvePs.trails;
+            ct.ratio = 1f;
+            ct.minVertexDistance = 0.02f;
+            ct.lifetime = new ParticleSystem.MinMaxCurve(1f, new AnimationCurve(new Keyframe(0f, 0.8f), new Keyframe(1f, 0.15f)));
+            ct.sizeAffectsLifetime = true;
+            var sol = curvePs.sizeOverLifetime;
+            sol.enabled = true;
+            sol.size = new ParticleSystem.MinMaxCurve(1f, new AnimationCurve(new Keyframe(0f, 1f), new Keyframe(1f, 0.4f)));
+            curvePs.Clear();
+            curvePs.Emit(new ParticleSystem.EmitParams
+            {
+                position = Vector3.zero,
+                velocity = new Vector3(2f, 0.3f, 0f),
+                startLifetime = 1f,
+                startSize = 1f,
+                randomSeed = 940u,
+            }, 1);
+            int midVerts = 0;
+            for (int s = 1; s <= 12; s++)
+            {
+                curvePs.Simulate(0.05f, true, false, false);
+                if (s == 8) midVerts = Bake(curvePs, scene.Camera).Vertices.Length;
+            }
+            int agedVerts = Bake(curvePs, scene.Camera).Vertices.Length;
+            Assert.Equal(34, midVerts);
+            Assert.Equal(24, agedVerts);
+        }
+
+        [Fact]
+        public void TwoPointNewbornSubMicroDeltaUsesSegmentDirectionOn6000()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var scene = new Scene();
+            var ps = scene.NewSystem("trails-2pt-cutoff");
+            var e = ps.emission; e.enabled = false;
+            var tr = ps.trails;
+            tr.ratio = 1f;
+            tr.lifetime = 1f;
+            tr.minVertexDistance = 1f;
+            ps.Clear();
+            ps.Emit(new ParticleSystem.EmitParams
+            {
+                position = Vector3.zero,
+                velocity = new Vector3(0f, 1e-6f, 0f),
+                startLifetime = 2f,
+                startSize = 0.5f,
+                randomSeed = 123u,
+            }, 1);
+            ps.Simulate(0.05f, true, false, false);
+
+            var mesh = Bake(ps, scene.Camera);
+            Assert.Equal(4, mesh.Vertices.Length);
+            // Movement along +Y by 5e-8 (sqrMagnitude 2.5e-15 >= 1e-30f, below Vector3 != 1e-10f)
+            // offsets the quad width horizontally (+X/-X), not vertically (+Y/-Y).
+            float dx = Mathf.Abs(mesh.Vertices[0].x - mesh.Vertices[1].x);
+            float dy = Mathf.Abs(mesh.Vertices[0].y - mesh.Vertices[1].y);
+            Assert.True(dx > dy * 10f, $"Expected horizontal quad side for +Y micro-delta, got dx={dx}, dy={dy}");
+
+            // Exact zero delta falls back to camera +X direction, producing a vertically oriented quad.
+            ps.Clear();
+            ps.Emit(new ParticleSystem.EmitParams
+            {
+                position = Vector3.zero,
+                velocity = Vector3.zero,
+                startLifetime = 2f,
+                startSize = 0.5f,
+                randomSeed = 124u,
+            }, 1);
+            ps.Simulate(0.05f, true, false, false);
+            var zeroMesh = Bake(ps, scene.Camera);
+            Assert.Equal(4, zeroMesh.Vertices.Length);
+            float zdx = Mathf.Abs(zeroMesh.Vertices[0].x - zeroMesh.Vertices[1].x);
+            float zdy = Mathf.Abs(zeroMesh.Vertices[0].y - zeroMesh.Vertices[1].y);
+            Assert.True(zdy > zdx * 10f, $"Expected vertical fallback quad for zero delta, got dx={zdx}, dy={zdy}");
+        }
+
+        [Fact]
+        public void RibbonSmoothingWidthIgnoresStartSizeWhenSizeAffectsWidthIsFalseOn6000()
+        {
+            static Vector3[] BakeCurvedRibbon(string release, float startSize)
+            {
+                using var _ = TestRelease.Pin(release);
+                using var scene = new Scene();
+                var ps = scene.NewSystem("ribbon-smoothing-width");
+                var m = ps.main; m.maxParticles = 64; m.startLifetime = 10f; m.startSpeed = 0f; m.startSize = startSize;
+                var e = ps.emission; e.enabled = false;
+                var tr = ps.trails; tr.enabled = true; tr.mode = ParticleSystemTrailMode.Ribbon; tr.widthOverTrail = 0.25f; tr.sizeAffectsWidth = false;
+                ps.Clear();
+                var arr = new ParticleSystem.Particle[24];
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    arr[i] = new ParticleSystem.Particle
+                    {
+                        position = new Vector3(i * 0.15f, Mathf.Sin(i * 0.2f) * 0.5f, 0f),
+                        startLifetime = 10f,
+                        remainingLifetime = 10f - i * 0.05f,
+                        startSize = startSize,
+                        startColor = new Color32(255, 255, 255, 255),
+                        randomSeed = (uint)(960 + i),
+                    };
+                }
+                ps.SetParticles(arr, arr.Length);
+                return Bake(ps, scene.Camera).Vertices;
+            }
+
+            var small = BakeCurvedRibbon(TestRelease.Measured, 0.2f);
+            var large = BakeCurvedRibbon(TestRelease.Measured, 2.0f);
+            Assert.Equal(small.Length, large.Length);
+            for (int i = 0; i < small.Length; i++)
+                Assert.True((small[i] - large[i]).magnitude <= 1e-5f, $"Vertex {i} differed: {small[i]} vs {large[i]}");
+
+            var unmeasuredSmall = BakeCurvedRibbon(TestRelease.Unmeasured, 0.2f);
+            var unmeasuredLarge = BakeCurvedRibbon(TestRelease.Unmeasured, 2.0f);
+            Assert.Contains(Enumerable.Range(0, unmeasuredSmall.Length), i => (unmeasuredSmall[i] - unmeasuredLarge[i]).magnitude > 1e-3f);
+        }
     }
 }
