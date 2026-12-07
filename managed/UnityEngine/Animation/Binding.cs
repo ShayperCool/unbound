@@ -1253,6 +1253,13 @@ namespace Unbound.Runtime
             }
             if (component is Renderer r2 && attribute == "m_SortingOrder")
                 return Make(r2, "sortingOrder", 0, () => new AccessorGroup(r2, 1, () => new Vector4(r2.sortingOrder, 0), v => r2.sortingOrder = (int)Math.Floor(v.x + 0.5f)));
+            if (component is UnityEngine.Animations.IConstraint constraint)
+            {
+                if (attribute == "m_Weight")
+                    return Make(component, "weight", 0, () => new AccessorGroup(component, 1, () => new Vector4(constraint.weight, 0), v => constraint.weight = v.x));
+                if (attribute == "m_Active")
+                    return Make(component, "active", 0, () => new AccessorGroup(component, 1, () => new Vector4(constraint.constraintActive ? 1f : 0f, 0), v => constraint.constraintActive = AnimationBindings.AnimatedBool(v.x)));
+            }
 
             // On the Animator and playables, an engine component's scalar field the Editor does not
             // offer as a float binding animates nothing (measured on 6000.0.71f1: tests/projects/

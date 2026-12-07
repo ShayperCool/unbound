@@ -303,6 +303,7 @@ namespace Unbound.Runtime
         {
             "m_Enabled", "m_IsActive", "m_SortingOrder", "m_Color.r", "m_Color.g", "m_Color.b", "m_Color.a", "m_Size.x", "m_Size.y",
             "m_FlipX", "m_FlipY", "m_Alpha", "m_Interactable", "m_BlocksRaycasts", "m_Sprite",
+            "m_Weight", "m_Active",
             "m_Materials.Array.data[0]", "m_Materials.Array.data[1]", "m_Materials.Array.data[2]", "m_Materials.Array.data[3]",
         };
 
