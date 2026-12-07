@@ -18,19 +18,23 @@ from Unity's own shader sources, so they are not hand-ported. Behaviour is check
 Unity Editor with probe projects (`tests/projects/`) that record the Editor's results as
 references. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
 
-> **Status: early.** Unbound targets **Unity 6 (6000.0.x)** projects. Core objects and the player
-> loop, scenes and prefabs, serialization, uGUI, TextMeshPro, IMGUI, 2D and 3D physics, animation,
-> particles, audio, the built-in render pipeline and much of URP already run real games. Many APIs
-> are still missing or stubbed, and some content isn't supported yet. `unbound doctor` and
+> **Status: active development.** Unbound targets **Unity 6 (6000.0.x)** projects on Linux (OpenGL
+> Core and Vulkan) and macOS (Apple Silicon Metal). Core objects and the player loop, scenes and
+> prefabs, serialization, uGUI, TextMeshPro, IMGUI, UI Toolkit, 2D and 3D physics, animation,
+> particles, navigation, terrain, audio and video, the built-in render pipeline, URP 17 (including
+> 2D, Shader Graph, Adaptive Probe Volumes and VFX Graph), and Play-mode Editor APIs already run
+> real games. Some APIs are still missing or stubbed (mostly Editor tooling), and some content
+> (such as HDRP and legacy `.dae`/`.3ds`/`.max` models) isn't supported yet. `unbound doctor` and
 > `unbound api-gaps` show what your project uses that Unbound lacks.
 > [docs/COMPATIBILITY_GAPS.md](docs/COMPATIBILITY_GAPS.md) lists the known gaps.
 
 ## Feature parity
 
-Each feature is checked against the Unity 6000.0.71f1 Editor by probe projects in
-`tests/projects/`. **[x]** means parity: the probe matches the Editor's reference, apart from small
-residuals the gap map lists. **[ ] 🚧** means it works in part, and some measured or listed cases
-are still open. **[ ]** means it has not started or is only a stub. The open details are in
+Each feature is checked against the Unity 6000.0.71f1 Editor by 750 probe projects in
+`tests/projects/` (2,201 suite checks across Linux OpenGL Core/Vulkan and macOS Apple Silicon
+Metal). **[x]** means parity: the probe matches the Editor's reference, apart from small residuals
+the gap map lists. **[ ] 🚧** means it works in part, and some measured or listed cases are still
+open. **[ ]** means it has not started or is only a stub. The open details are in
 [docs/COMPATIBILITY_GAPS.md](docs/COMPATIBILITY_GAPS.md) and the work order in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -40,112 +44,148 @@ are still open. **[ ]** means it has not started or is only a stub. The open det
   - [x] Registry packages without `Library/PackageCache`
   - [x] No Unity installation needed (release files from Unity's downloads)
   - [x] Hot reload, source generators, ScriptedImporters
-  - [ ] 🚧 Unity API coverage: in 11 Unity 6 test projects, 96-99% of API uses reach implemented
-    members; 2647 distinct referenced members are still stubs, mostly Editor tooling (scan of
-    2026-11-26). `unbound api-check`: 0 errors in 3567 hand-written types; default state: 17312
-    values match the Editor, 320 still open
-- [ ] 🚧 **Core runtime**
+  - [ ] 🚧 Unity API coverage: in 11 Unity 6 test projects, 98.2–99.7% of API uses reach implemented
+    members; 1,521 distinct referenced members are still stubs or absent (1,519 stubs, 2 absent —
+    1,422 of them `UnityEditor` API; scan of 2026-12-07). `unbound api-check`: 0 errors in 4,167
+    hand-written types (101 exact release exceptions); default state: 18,519 exact rows match the
+    Editor, 171 queued/different
+- [x] **Core runtime**
   - [x] Objects, components, player loop and messages
   - [x] Scenes, prefabs and Unity serialization
   - [x] Jobs, Collections, Burst (runs managed)
-  - [x] Profiling API
-  - [x] Unity.Properties
-  - [x] Android, iOS and platform APIs, answered as the Linux Editor answers them
-  - [ ] 🚧 Playables and Timeline (generic animation done; experimental playables: graph API done, drawing left)
-  - [ ] 🚧 `LazyLoadReference` (destroy timing and activation order done; order among a scene's prefab instances left)
+  - [x] Profiling API and `Unity.Properties`
+  - [x] Playables and Timeline (generic and humanoid animation, playable root motion, experimental
+    texture playables and drawing)
+  - [x] `LazyLoadReference`, batch `SetGameObjectsActive`/`InstantiateGameObjects`,
+    `YieldInstruction` marshalling, `SessionState` across `RequestScriptReload`
+  - [x] Platform and `SystemInfo` parity (Linux desktop, macOS Apple Silicon, and Android/iOS Editor
+    answers)
 - [ ] 🚧 **Input**
   - [x] Legacy Input Manager
-  - [x] Input System: keyboard, mouse, PlayerInput, uGUI module
-  - [x] Gamepads through SDL
-  - [ ] 🚧 Joysticks SDL does not map, rumble, IME, pen
+  - [x] Input System: keyboard, mouse, `Mouse.WarpCursorPosition` (Linux X11 and macOS),
+    PlayerInput, uGUI module
+  - [x] Gamepads through SDL, unmapped Linux SDL joysticks, and dual-motor rumble
+  - [x] IME (Linux X11 and macOS) and Pen (legacy Linux/macOS, macOS Input System)
+  - [ ] 🚧 Wayland IME/warp/clipboard and Linux Input System Pen
 - [ ] 🚧 **Rendering: built-in pipeline**
-  - [x] Forward lighting: pixel, vertex and SH lights, cookies, shadows
-  - [x] CommandBuffer, Graphics.Draw*, GL, RenderTexture, compute
-  - [x] Camera depth, normal and motion-vector textures
+  - [x] Forward lighting: pixel, vertex and SH lights, cookies, shadows (OpenGL Core, Vulkan, Metal)
+  - [x] CommandBuffer, `Graphics.Draw*`, `RenderMeshPrimitives`, `RenderPrimitivesIndirect`,
+    `SetInstanceMultiplier`, `GraphicsFence`, `GL`, RenderTexture (incl. depth-only ops), compute,
+    `wrapModeW`
+  - [x] Geometry and tessellation shaders and conservative rasterization (Linux OpenGL Core and
+    Vulkan)
+  - [x] Camera depth, normal and motion-vector textures; `FrameTimingManager` (incl. Metal GPU time)
   - [x] LODGroup (no cross-fades)
   - [x] Projectors, replacement shaders, reflection probes, Deferred and Vertex Lit, halos, flares
-  - [x] Baked lighting: lightmaps, light probes, skybox ambient
-  - [ ] 🚧 Baking in Unbound (Progressive Lightmapper): filters, denoising, ambient occlusion, soft and
-    area lights, cookies, directional maps; some settings are still refused with a notice
-  - [ ] 🚧 Shadowmask mixing, mipmap limit, skinned motion vectors, a few shadow edges
-  - [ ] 🚧 Precomputed realtime GI (Enlighten), see [docs/REALTIME_GI.md](docs/REALTIME_GI.md)
-  - [ ] Mipmap streaming
+  - [x] Baked lighting: lightmaps, light probes (incl. per-scene and `LightProbesQuery`), skybox
+    ambient, Shadowmask mixing
+  - [x] Texture mipmap limit, `TextureMipmapLimitGroups`, and mipmap streaming
+  - [ ] 🚧 Baking in Unbound (Progressive Lightmapper): atlas layout, filters, denoising, ambient
+    occlusion, soft and area lights, cookies, directional maps; some settings are still refused with
+    a notice
+  - [ ] 🚧 Precomputed realtime GI (Enlighten): runtime update, directionality, light probes,
+    environment, automatic charts, URP and gamma support; some cases remain open (see
+    [docs/REALTIME_GI.md](docs/REALTIME_GI.md))
 - [ ] 🚧 **Rendering: scriptable pipelines**
   - [x] SRP core: contexts, culling, renderer lists, render passes
   - [x] URP 17 forward and Forward+, shadows, post-processing, camera stacking
   - [x] URP 2D renderer: 2D lights and shadows
   - [x] Shader Graph
-  - [ ] 🚧 BatchRendererGroup / GPU Resident Drawer
-  - [x] Adaptive Probe Volumes: bake and lighting compared with the Editor
-  - [ ] 🚧 VFX Graph: simulation, all output kinds (quad, mesh, strip, point, line, cube, decal), motion
-    vectors, graph files saved as the Editor saves them; a few unmeasured cases left
+  - [x] Adaptive Probe Volumes: bake and lighting (L1/L2 SH, sky occlusion, rendering layers,
+    lighting scenarios, streaming; Linux OpenGL Core and macOS Metal)
+  - [ ] 🚧 BatchRendererGroup / GPU Resident Drawer (Linux OpenGL Core/Vulkan and macOS Metal; a few
+    unmeasured cases such as material filters and LOD cross-fades remain)
+  - [ ] 🚧 VFX Graph: simulation, all output kinds (quad, mesh, strip, point, line, cube, decal),
+    motion vectors, lit outputs with Light Probes and APV (Linux OpenGL Core and macOS Metal), graph
+    files saved as the Editor saves them; a few unmeasured cases left
   - [ ] HDRP
 - [ ] 🚧 **Textures and shaders**
-  - [x] Shaders compiled from Unity's own sources
-  - [x] Texture2D, RenderTexture and bundle mip chains
-  - [ ] 🚧 Block-compressed imports (BC, ETC, ASTC, Crunch) with residuals
-  - [ ] DDS, KTX and ASTC source files
-- [ ] 🚧 **Physics**
-  - [x] 3D physics on PhysX 4.1.2: bodies, shapes, queries, events, joints
-  - [x] CharacterController
-  - [x] WheelCollider
-  - [x] Cloth on NvCloth
-  - [x] 2D physics (Box2D)
-  - [ ] 🚧 Joint projection, 2D contact features, 2D force layers
-  - [ ] ArticulationBody, `Physics.BakeMesh`
-- [ ] 🚧 **Animation**
-  - [x] Legacy Animation and Animator (generic)
-  - [x] Blend shapes
-  - [x] Animation Rigging, Cinemachine track
-  - [ ] 🚧 Humanoid and root motion (measured, residuals open)
+  - [x] Shaders compiled from Unity's own sources (SubShader tag/SRP/device selection,
+    `Shader.renderQueue`, geometry and tessellation stages)
+  - [x] Texture2D, RenderTexture and bundle mip chains; `Alpha8` single-channel GPU storage;
+    `R8`/`RG16` sRGB views; 16-bit packed Metal targets and signed format readback
+  - [x] DDS, KTX and ASTC source files (`IHVImageFormatImporter`)
+  - [x] Lightmap UV generation (`generateSecondaryUV`)
+  - [ ] 🚧 Block-compressed imports (BC, ETC, ASTC, Crunch) with per-profile residuals
+- [x] **Physics**
+  - [x] 3D physics on PhysX 4.1.2: bodies, shapes, queries, events, joints, joint projection,
+    `Physics.BakeMesh`
+  - [x] `ArticulationBody` (tree, joints, drives, dynamics, mass properties, batch and inverse
+    dynamics, layers/CCD, nonconvex shapes, live topology edits; >64-link hierarchies open)
+  - [x] CharacterController, WheelCollider, Cloth on NvCloth
+  - [x] 2D physics (Box2D): contacts, contact features, collider skin, and 2D force send/receive
+    layers
+- [x] **Animation**
+  - [x] Legacy Animation and Animator (generic and humanoid, root motion, `SyncLayer`, playable
+    parameter binding)
+  - [x] Playable root motion (generic and humanoid, `AnimationStream` velocity and motion)
+  - [x] Blend shapes (incl. GPU buffers)
+  - [x] Animation Rigging, Constraints (incl. animated `m_Weight`/`m_Active`), Cinemachine track
 - [ ] 🚧 **Particles and effects**
-  - [x] Particle System modules, collisions, triggers, trails, lights
+  - [x] Particle System modules: main, shapes, velocity/force/limit/drag, color/size/rotation,
+    custom data, Noise, Trails (incl. ribbons, `GetTrails`/`SetTrails`, `BakeMesh`/`BakeTrailsMesh`),
+    Lights, Sub-emitters, Triggers, and 2D/3D World collisions (incl. `TilemapCollider2D` and 3D
+    voxel-cache scheduling)
+  - [x] Particle System jobs (`IJobParticleSystem*`, `OnParticleUpdateJobScheduled`)
   - [x] Wind zones on particles
-  - [ ] 🚧 Noise module, ribbon trails, sub-emitter timing, Particle System jobs
+  - [ ] 🚧 `ParticleSystemForceField` (scene/prefab deserialization and basic Box fields done;
+    imported vector fields and other shapes/curves still open)
 - [ ] 🚧 **Navigation**
   - [x] NavMesh data, queries and runtime builds
-  - [x] NavMeshAgent and local avoidance
-  - [ ] 🚧 Off-mesh link edge cases, obstacle shapes, crowded scenes
-- [ ] 🚧 **Terrain and trees**
-  - [x] TerrainData, TerrainCollider, terrain shaders, heightmap LOD
-  - [x] Details and grass, tree billboards, URP terrains
-  - [x] SpeedTree 8 and 9 import and wind
-  - [ ] SpeedTree 7 (`.spm`), TerrainCallbacks
-- [ ] 🚧 **UI and text**
-  - [x] uGUI
-  - [x] TextMeshPro
+  - [x] NavMeshAgent, local avoidance, NavMeshObstacle shapes/carving, and off-mesh links
+  - [ ] 🚧 Runtime NavMesh height-mesh generation and stacked multi-layer wide links
+- [x] **Terrain and trees**
+  - [x] TerrainData (incl. `heightmapTexture`/`holesTexture`/`normalmapTexture`), TerrainCollider,
+    terrain shaders, heightmap LOD, auto-connect, `TerrainCallbacks`
+  - [x] Instanced and URP terrains, details and grass quads (incl. neighbor-respecting normals),
+    tree billboards
+  - [x] SpeedTree 7 (`.spm`), 8 (`.st`) and 9 (`.st9`) import and wind (incl. Nature tree wind)
+- [x] **UI and text**
+  - [x] uGUI (incl. `GraphicRaycaster` canvas ordering)
+  - [x] TextMeshPro, TextCore (incl. colour bitmap glyphs), legacy TextMesh
   - [x] IMGUI
-  - [x] UI Toolkit runtime: UXML, USS, layout, events, controls
-  - [ ] 🚧 UI Toolkit controls still stubbed (EnumField, MinMaxSlider, context menus)
-- [ ] 🚧 **Audio and video**
-  - [x] AudioSource, mixers, effects, 3D sound, surround output
-  - [x] VideoPlayer (through the system's ffmpeg)
-  - [ ] 🚧 Video audio output, URL sources, transparency
+  - [x] UI Toolkit runtime: UXML, USS (incl. property validation, transitions and `text-shadow`),
+    layout, events, `Painter2D`, `VectorImage`/SVG, controls (incl. `EnumField`, `MinMaxSlider`,
+    `ContextualMenuManipulator`, `<Columns>`, `TreeView`, `MultiColumn*`, `TabView`, data binding)
+- [x] **Audio and video**
+  - [x] AudioSource, mixers, effects, 3D sound, surround output, `AudioRandomContainer`, streamed
+    `AudioClip` completion
   - [x] Tracker modules (`.mod`, `.xm`, `.s3m`, `.it`)
-  - [x] `Microphone` recording on Linux PulseAudio (`tests/projects/audiomic`)
-  - [ ] Spatializer plugins, non-Linux `Microphone` capture
+  - [x] `Microphone` recording on Linux PulseAudio and macOS CoreAudio
+  - [x] Spatializer, ambisonic and native AudioMixer DSP plugins (Linux and macOS)
+  - [x] VideoPlayer (through the system's ffmpeg): built-in RP and URP camera planes, audio output
+    (`AudioSource`, `Direct`, `APIOnly`), HTTP URL sources, and VP8 alpha
 - [ ] 🚧 **Assets**
-  - [x] Model, texture, audio and font import
+  - [x] Model (`.fbx`, `.obj`, `.blend` via Blender), texture, audio and font import
   - [x] AssetBundles (UnityFS), Addressables in Play mode
-  - [x] Sprite atlases, Tilemap, SpriteShape, 2D Animation
-  - [x] First-run import pass, session re-imports, importer overrides, forced re-imports, GUID-only
-    `.meta` files
-  - [ ] 🚧 `Refresh` of some asset kinds, prefab saves after their source changed in the same session
-  - [ ] 🚧 `.dae`, `.3ds`, `.max` models (`.blend` imported through Blender, as the Editor does)
+  - [x] Sprite atlases (V1 and V2, lazy page loading, secondary pages, Editor extensions), YAML
+    Sprite v2, Tilemap, SpriteShape, 2D Animation
+  - [x] First-run import pass, session re-imports, importer overrides, `Refresh` and
+    `ImportAsset(ForceUpdate)` in-place updates, `AssetPostprocessor` callbacks, and `.meta` parity
+  - [ ] 🚧 Scene and prefab saves (prefab overrides, scene/material/ScriptableObject saves done;
+    some prefab-instance structural edits and component writers remain open)
+  - [ ] `.dae`, `.3ds`, `.dxf`, `.max`, `.ma`, `.mb` models (fail loudly and listed by
+    `unbound doctor`)
 - [ ] 🚧 **Networking and services**
-  - [x] UnityWebRequest, Localization, XR without a device
-  - [ ] 🚧 Netcode for GameObjects: host and client on one machine; Multiplayer Play Mode virtual
-    players in progress
-  - [ ] 🚧 Unity Transport TLS: the TLS binding on Mbed TLS (measured); Transport over it unmeasured
+  - [x] UnityWebRequest (incl. progressive download handlers and AssetBundle caching), Localization,
+    XR without a device
+  - [x] Unity Transport TLS and DTLS end-to-end (`Unity.TLS.LowLevel.Binding` on Mbed TLS and
+    `com.unity.transport` TLS/DTLS)
+  - [ ] 🚧 Netcode for GameObjects and Multiplayer Play Mode virtual players (host/client and
+    virtual project clone launches on Linux and macOS; no Editor reference for MPPM)
 - [ ] 🚧 **Editor API in Play mode**
-  - [x] Undo, Selection, EditorSceneManager, compilation queries, ShaderUtil
-  - [x] Editor UI API: IMGUI editors and fields, property drawers, TreeView, ReorderableList
+  - [x] Undo, Selection, EditorSceneManager, compilation queries, `ShaderUtil`, `SerializedProperty`
+    `.Array`, `PackageManager.Client.SearchAll`, offline `EditorServices` (consent, crash metadata,
+    analytics)
+  - [x] Editor UI API: IMGUI editors and fields, property drawers, TreeView, ReorderableList, and UI
+    Toolkit `InspectorElement` / `BindingExtensions`
   - [x] ProjectSettings assets as the Editor's objects, saved as it saves them
   - [x] Test Framework (`unbound test`)
   - [x] Project files (`.meta`, package lock, scenes, build settings, prefabs, VFX graphs) written as
     the Editor writes them
-  - [x] Enter Play Mode options (no domain or scene reload)
-  - [ ] 🚧 `ExecuteMenuItem` for built-in menus, `RequestScriptReload`, UI Toolkit inspectors
+  - [x] Enter Play Mode options (no domain or scene reload), `RequestScriptReload` (with
+    `SessionState` persistence), and measured built-in `ExecuteMenuItem` commands
+  - [ ] 🚧 Interactive Editor windows and unmeasured built-in menus
 
 ## Install
 
@@ -165,7 +205,7 @@ binary in its `bin/` works from any location.
 - **.NET 10** runtime or SDK. Unbound looks in `DOTNET_ROOT`, `~/.dotnet` and the system
   locations. If you don't have it:
   `curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 --runtime dotnet`
-- **A GPU with Vulkan** (Linux) or **Metal** (macOS).
+- **A GPU with OpenGL Core or Vulkan** (Linux) or **Metal** (macOS).
 - Linux: Wayland or X11 for a window (`--headless` needs neither). SDL2 is optional (needed for
   gamepads), and libopus is optional (needed for `--remote` sound).
 - **Unity's own files** (reference assemblies, built-in resources, built-in packages and shader
