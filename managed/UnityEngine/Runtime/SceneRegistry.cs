@@ -148,6 +148,15 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Loaded preview scenes currently open (including LoadPrefabContents scenes).</summary>
+        internal static List<SceneData> PreviewScenes()
+        {
+            var list = new List<SceneData>();
+            foreach (var scene in s_Scenes.Values)
+                if (scene.IsPreview && scene.IsLoaded) list.Add(scene);
+            return list;
+        }
+
         /// <summary>The scene file and file id an object was loaded from.</summary>
         internal static bool TryGetFileId(Object obj, out string scenePath, out long fileId)
         {

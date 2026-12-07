@@ -69,9 +69,10 @@ namespace Unbound.Runtime
         /// <summary>The engine made the instance's objects as placeholders: its prefab is missing or
         /// could not load (a variant whose parent is missing).</summary>
         internal bool SourceMissing;
-        /// <summary>How many of its prefab's GameObjects its file lists as removed (the instance was
-        /// expanded without them; Unbound keeps no other record of them).</summary>
-        internal int RemovedGameObjects;
+        /// <summary>The source GameObjects its file lists as removed (m_RemovedGameObjects).</summary>
+        internal readonly List<ObjectRef> RemovedGameObjectRefs = new List<ObjectRef>();
+        /// <summary>How many of its prefab's GameObjects its file lists as removed.</summary>
+        internal int RemovedGameObjects => RemovedGameObjectRefs.Count;
         /// <summary>The PrefabInstance's modifications as its file has them, in order: the source
         /// object they target, the property path, the value as text, an object reference as read.</summary>
         internal readonly List<(ObjectRef Target, string Path, string Value, ObjectRef Reference)> Stored = new List<(ObjectRef, string, string, ObjectRef)>();
@@ -192,8 +193,13 @@ namespace Unbound.Runtime
                 SourceGuid = body.Ref("m_SourcePrefab").Guid,
                 InAsset = inAsset,
                 SourceMissing = body.TryGet(MissingPrefabName, out _),
-                RemovedGameObjects = System.Linq.Enumerable.Count(body.Get("m_Modification")?.Get("m_RemovedGameObjects")?.Seq() ?? Array.Empty<YNode>()),
             };
+            foreach (var r in body.Get("m_Modification")?.Get("m_RemovedGameObjects")?.Seq() ?? Array.Empty<YNode>())
+            {
+                var rRef = r.AsRef();
+                if (!rRef.IsNull)
+                    data.RemovedGameObjectRefs.Add(new ObjectRef(rRef.FileId, rRef.Guid ?? data.SourceGuid, rRef.Type == 0 ? 3 : rRef.Type));
+            }
             foreach (var m in body.Get("m_Modification")?.Get("m_Modifications")?.Seq() ?? Array.Empty<YNode>())
             {
                 // Every entry, one whose target is gone included (it is listed with none).

@@ -640,6 +640,7 @@ namespace Unbound.Runtime
         }
 
         internal static int ImmediateForbiddenDepth;
+        internal static int SuppressPrefabRemovedTracking;
 
         internal static void DestroyImmediate(Object obj)
         {
@@ -749,6 +750,20 @@ namespace Unbound.Runtime
 
         static void DestroyGameObject(GameObject root)
         {
+            if (SuppressPrefabRemovedTracking == 0 && !root.m_Destroyed
+                && PrefabLinks.Of(root) is PrefabLink link && link.Instance != null && !link.Instance.InAsset
+                && root.m_Transform?.m_Parent != null
+                && PrefabLinks.Of(root.m_Transform.m_Parent.m_GameObject)?.Instance == link.Instance
+                && link.SourceFileId != 0)
+            {
+                var guid = link.SourceGuid ?? link.Instance.SourceGuid;
+                var removed = new ObjectRef(link.SourceFileId, guid, 3);
+                bool exists = false;
+                foreach (var r in link.Instance.RemovedGameObjectRefs)
+                    if (r.FileId == removed.FileId && string.Equals(r.Guid, removed.Guid, StringComparison.OrdinalIgnoreCase))
+                    { exists = true; break; }
+                if (!exists) link.Instance.RemovedGameObjectRefs.Add(removed);
+            }
             var all = new List<GameObject>();
             if (root.m_Transform != null) Collect(root.m_Transform, all);
             else all.Add(root);

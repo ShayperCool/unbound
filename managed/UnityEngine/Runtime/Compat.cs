@@ -378,6 +378,15 @@ namespace Unbound.Runtime
         /// previous in-place refresh with loud stale refusal.</summary>
         internal static bool DependentPrefabReloadMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Structural prefab saves measured on Unity 6000.0.71f1
+        /// (tests/projects/prefabstructuralsaves): variants of instances holding nested prefab
+        /// instances or removed GameObjects, missing-prefab validation and in-session fallback,
+        /// SaveAsPrefabAsset overwriting existing prefabs with instances or other contents,
+        /// SaveAsPrefabAssetAndConnect over existing prefabs and of instances or contents, and
+        /// dependent prefab reload while LoadPrefabContents is open. Other release families retain
+        /// the earlier refusals.</summary>
+        internal static bool PrefabStructuralSavesMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Service-owned preference retention measured by editorservices and analyticssession on 6000.0.71f1.
         /// Other releases keep their previous complete DeleteAll behavior, unmeasured.</summary>
         internal static bool ServicePreferencesPreserved => Family == ReleaseFamily.Unity6000_0;

@@ -936,6 +936,7 @@ namespace UnityEditor
                 s_DeletedGuidByPath[p] = guid;
                 s_DeletedPathByGuid[guid] = p;
                 InvalidateDependencyHash(guid, p);
+                PrefabUtility.InvalidateAssetKind(guid);
                 AssetDatabaseRuntime.Invalidate(guid);
                 AssetDatabaseRuntime.ForgetPersistentIds(guid);
             }

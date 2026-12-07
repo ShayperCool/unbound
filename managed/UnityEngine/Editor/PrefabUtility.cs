@@ -86,6 +86,11 @@ namespace UnityEditor
 
         static readonly Dictionary<string, PrefabAssetType> s_Kinds = new Dictionary<string, PrefabAssetType>(StringComparer.OrdinalIgnoreCase);
 
+        internal static void InvalidateAssetKind(string guid)
+        {
+            if (!string.IsNullOrEmpty(guid)) s_Kinds.Remove(guid);
+        }
+
         /// <summary>A prefab asset's kind: a model's, a variant (its root is an instance of another
         /// prefab), or a regular prefab.</summary>
         static PrefabAssetType AssetKind(Object assetObject)
@@ -111,6 +116,7 @@ namespace UnityEditor
         {
             if (guid == null) return false;
             if (s_Kinds.ContainsKey(guid)) return true;
+            if (AssetDatabaseRuntime.LoadedOrNull(guid) is LoadedFile loaded && loaded.MainObject != null && !loaded.MainObject.m_Destroyed) return true;
             try { return AssetDatabaseRuntime.Info(guid)?.Path is string path && path.Length > 0; }
             catch (Exception) { return false; }
         }

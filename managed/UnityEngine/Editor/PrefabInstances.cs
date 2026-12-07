@@ -42,7 +42,8 @@ namespace Unbound.Runtime
 
         static PrefabInstanceData Of(Object o) => PrefabLinks.Of(o)?.Instance;
 
-        /// <summary>The topmost GameObject of the instance in the loaded scenes (null: none loaded).</summary>
+        /// <summary>The topmost GameObject of the instance in the loaded scenes (including preview
+        /// scenes holding loaded prefab contents; null: none loaded).</summary>
         internal static GameObject RootOf(PrefabInstanceData data)
         {
             foreach (var scene in SceneRegistry.Loaded)
@@ -51,6 +52,9 @@ namespace Unbound.Runtime
                 foreach (var root in scene.Roots)
                     if (root != null && Find(root.transform, data) is GameObject found) return found;
             }
+            foreach (var scene in SceneRegistry.PreviewScenes())
+                foreach (var root in scene.Roots)
+                    if (root != null && Find(root.transform, data) is GameObject found) return found;
             return null;
         }
 
@@ -62,7 +66,8 @@ namespace Unbound.Runtime
             return null;
         }
 
-        /// <summary>The instances of a prefab in the loaded scenes (their roots, in hierarchy order).</summary>
+        /// <summary>The instances of a prefab in the loaded scenes (and open preview scenes, such as
+        /// LoadPrefabContents, on measured releases), in hierarchy order.</summary>
         internal static List<(PrefabInstanceData Data, GameObject Root)> InstancesOf(string guid)
         {
             var found = new List<(PrefabInstanceData, GameObject)>();
@@ -70,7 +75,7 @@ namespace Unbound.Runtime
             void Walk(Transform t)
             {
                 var data = Of(t.m_GameObject);
-                if (data != null && string.Equals(data.SourceGuid, guid, StringComparison.OrdinalIgnoreCase) && seen.Add(data))
+                if (data != null && !data.InAsset && string.Equals(data.SourceGuid, guid, StringComparison.OrdinalIgnoreCase) && seen.Add(data))
                     found.Add((data, t.m_GameObject));
                 foreach (var child in t.m_Children) Walk(child);
             }
@@ -78,6 +83,11 @@ namespace Unbound.Runtime
             {
                 if (!scene.IsLoaded) continue;
                 foreach (var root in scene.Roots) if (root != null) Walk(root.transform);
+            }
+            if (Compat.PrefabStructuralSavesMeasured)
+            {
+                foreach (var scene in SceneRegistry.PreviewScenes())
+                    foreach (var root in scene.Roots) if (root != null) Walk(root.transform);
             }
             return found;
         }
@@ -185,6 +195,7 @@ namespace Unbound.Runtime
             internal readonly Dictionary<Object, List<(string Path, YText Value)>> Values = new Dictionary<Object, List<(string, YText)>>(ReferenceEqualityComparer.Instance);
             internal readonly Dictionary<Object, List<(string Path, string Value, Object Reference)>> Unmatched = new Dictionary<Object, List<(string, string, Object)>>(ReferenceEqualityComparer.Instance);
             internal readonly HashSet<Object> Removed = new HashSet<Object>(ReferenceEqualityComparer.Instance);
+            internal readonly HashSet<GameObject> RemovedGameObjects = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
 
             /// <summary>Drops the overrides of a property (and its parts) of an object.</summary>
             internal void Forget(Object o, string property)
@@ -207,6 +218,7 @@ namespace Unbound.Runtime
                 foreach (var pair in Values) copy.Values[pair.Key] = new List<(string, YText)>(pair.Value);
                 foreach (var pair in Unmatched) copy.Unmatched[pair.Key] = new List<(string, string, Object)>(pair.Value);
                 foreach (var o in Removed) copy.Removed.Add(o);
+                foreach (var go in RemovedGameObjects) copy.RemovedGameObjects.Add(go);
                 return copy;
             }
         }
@@ -252,8 +264,13 @@ namespace Unbound.Runtime
                 if (values.Count > 0) snapshot.Values[o] = values;
                 if (o is GameObject go && source is GameObject sourceGo)
                     foreach (var sc in sourceGo.m_Components)
-                        if (sc != null && !sc.m_Destroyed && Counterpart(go, sc, data) == null) snapshot.Removed.Add(sc);
+                        if (sc != null && !sc.m_Destroyed && AssetDatabaseRuntime.TryGetLocation(sc, out _, out _)
+                            && Counterpart(go, sc, data) == null)
+                            snapshot.Removed.Add(sc);
             }
+            foreach (var rRef in data.RemovedGameObjectRefs)
+                if (!rRef.IsNull && AssetDatabaseRuntime.Load(rRef.Guid ?? data.SourceGuid, rRef.FileId, typeof(GameObject)) is GameObject rgo && rgo != null)
+                    snapshot.RemovedGameObjects.Add(rgo);
             return snapshot;
         }
 
@@ -348,6 +365,7 @@ namespace Unbound.Runtime
                 for (int i = 0; i < sourceChildren.Count; i++)
                 {
                     var sourceChild = sourceChildren[i].m_GameObject;
+                    if (snapshot.RemovedGameObjects.Contains(sourceChild)) continue;
                     if (existingBySource.TryGetValue(sourceChild, out var existing) && existing != null && !existing.m_Destroyed)
                     {
                         var childTr = existing.transform;
@@ -401,12 +419,17 @@ namespace Unbound.Runtime
                 if (o is GameObject go && go != null && !go.m_Destroyed && !keptGos.Contains(go)
                     && PrefabLinks.Source(go) is GameObject sgo)
                     SyncInstance(go, sgo);
-            foreach (var dup in duplicateClones)
-                if (dup != null && !dup.m_Destroyed) Object.DestroyImmediate(dup);
-            foreach (var o in initialObjects)
-                if (o is GameObject go && go != null && !go.m_Destroyed && !keptGos.Contains(go)
-                    && PrefabLinks.Source(go) is not GameObject)
-                    Object.DestroyImmediate(go);
+            Destruction.SuppressPrefabRemovedTracking++;
+            try
+            {
+                foreach (var dup in duplicateClones)
+                    if (dup != null && !dup.m_Destroyed) Object.DestroyImmediate(dup);
+                foreach (var o in initialObjects)
+                    if (o is GameObject go && go != null && !go.m_Destroyed && !keptGos.Contains(go)
+                        && PrefabLinks.Source(go) is not GameObject)
+                        Object.DestroyImmediate(go);
+            }
+            finally { Destruction.SuppressPrefabRemovedTracking--; }
             // Reconcile linked-child sibling order on parents that gained reparented/cloned children
             // now that duplicate clones and removed GameObjects are gone (preserving unlinked user children).
             foreach (var (go, sourceGo) in reorderedParents)

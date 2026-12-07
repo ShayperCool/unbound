@@ -101,6 +101,9 @@ namespace Unbound.Runtime
             /// <summary>The scene written; null for a prefab.</summary>
             internal SceneData Scene;
             internal bool Prefab => Scene == null;
+            /// <summary>Instances whose live objects are written as plain objects (an in-session
+            /// deleted prefab's live scene objects saved as a new regular prefab).</summary>
+            internal HashSet<PrefabInstanceData> FlattenInstances;
 
             internal static WriteTarget Of(SceneData scene) => new WriteTarget
             {
@@ -448,9 +451,11 @@ namespace Unbound.Runtime
             }
 
             /// <summary>A prefab's documents in the Editor's order: its GameObjects by file id, each
-            /// followed by its components in its component order, then its PrefabInstance documents
-            /// by file id, then the rest by file id, a stripped GameObject followed by the documents
-            /// on it (tests/projects/scenesave, prefab-nested Outer.prefab, RichVariant.prefab).</summary>
+            /// followed by its components in its component order, then each PrefabInstance by file id
+            /// immediately followed by its own stripped documents by file id (a stripped GameObject
+            /// followed by the non-stripped components on it), then the rest by file id
+            /// (tests/projects/scenesave prefab-nested Outer.prefab, RichVariant.prefab;
+            /// tests/projects/prefabstructuralsaves).</summary>
             static List<YTextDocument> PrefabOrder(IEnumerable<YTextDocument> written)
             {
                 var byId = new SortedDictionary<long, YTextDocument>();
@@ -468,18 +473,41 @@ namespace Unbound.Runtime
                         if (byId.TryGetValue(id, out var c) && placed.Add(id)) ordered.Add(c);
                     }
                 }
-                foreach (var d in byId.Values)
-                    if (d.ClassId == EngineTypes.PrefabInstanceId && placed.Add(d.FileId)) ordered.Add(d);
                 var onStripped = new Dictionary<long, List<YTextDocument>>();
                 foreach (var d in byId.Values)
                 {
-                    if (placed.Contains(d.FileId)) continue;
+                    if (placed.Contains(d.FileId) || d.Stripped() || d.ClassId == EngineTypes.PrefabInstanceId) continue;
                     long owner = ParseFileId(d.Body.Get("m_GameObject"));
                     if (owner != 0 && byId.TryGetValue(owner, out var go) && go.ClassId == EngineTypes.GameObjectId && go.Stripped())
                     {
                         if (!onStripped.TryGetValue(owner, out var list)) onStripped[owner] = list = new List<YTextDocument>();
                         list.Add(d);
                         placed.Add(d.FileId);
+                    }
+                }
+                var strippedByInstance = new Dictionary<long, List<YTextDocument>>();
+                foreach (var d in byId.Values)
+                {
+                    if (placed.Contains(d.FileId) || !d.Stripped()) continue;
+                    long pi = ParseFileId(d.Body.Get("m_PrefabInstance"));
+                    if (pi != 0 && byId.TryGetValue(pi, out var piDoc) && piDoc.ClassId == EngineTypes.PrefabInstanceId)
+                    {
+                        if (!strippedByInstance.TryGetValue(pi, out var list)) strippedByInstance[pi] = list = new List<YTextDocument>();
+                        list.Add(d);
+                    }
+                }
+                foreach (var d in byId.Values)
+                {
+                    if (d.ClassId != EngineTypes.PrefabInstanceId || !placed.Add(d.FileId)) continue;
+                    ordered.Add(d);
+                    if (strippedByInstance.TryGetValue(d.FileId, out var strippedDocs))
+                    {
+                        foreach (var sd in strippedDocs)
+                        {
+                            if (!placed.Add(sd.FileId)) continue;
+                            ordered.Add(sd);
+                            if (onStripped.TryGetValue(sd.FileId, out var on)) ordered.AddRange(on);
+                        }
                     }
                 }
                 foreach (var d in byId.Values)
@@ -628,7 +656,10 @@ namespace Unbound.Runtime
                 return 0;
             }
 
-            static PrefabLink Link(Object o) => PrefabLinks.Of(o) is PrefabLink link && link.Instance != null ? link : null;
+            PrefabLink Link(Object o) =>
+                PrefabLinks.Of(o) is PrefabLink link && link.Instance != null
+                && (m_Target.FlattenInstances == null || !m_Target.FlattenInstances.Contains(link.Instance))
+                    ? link : null;
 
             /// <summary>The instances that get their first PrefabInstance document this save, with its id.</summary>
             readonly Dictionary<PrefabInstanceData, long> m_NewInstances = new Dictionary<PrefabInstanceData, long>();
@@ -703,13 +734,20 @@ namespace Unbound.Runtime
                         }
                         else if (m_Referenced.Contains(c)) Stand(c, componentLink);
                     }
-                    // A GameObject added under the object hangs from the stand-in of its Transform.
+                    // A GameObject (or nested PrefabInstance) added under the object hangs from the
+                    // stand-in of its Transform; a nested PrefabInstance root Transform also needs its
+                    // own stand-in so the outer instance's m_AddedGameObjects can reference it.
                     for (int i = 0; i < t.childCount; i++)
-                        if (Saved(t.GetChild(i).gameObject) && Link(t.GetChild(i).gameObject) == null && Link(t) is PrefabLink transformLink)
+                    {
+                        var child = t.GetChild(i);
+                        if (!Saved(child.gameObject)) continue;
+                        var childLink = Link(child.gameObject);
+                        if (childLink == null || childLink.Instance != link.Instance)
                         {
-                            Stand(t, transformLink);
-                            break;
+                            if (Link(t) is PrefabLink transformLink) Stand(t, transformLink);
+                            if (childLink != null && Link(child) is PrefabLink childTransformLink) Stand(child, childTransformLink);
                         }
+                    }
                 }
                 for (int i = 0; i < t.childCount; i++)
                     if (Saved(t.GetChild(i).gameObject)) InstanceIds(t.GetChild(i));
@@ -718,7 +756,11 @@ namespace Unbound.Runtime
             /// <summary>The id of the stripped document standing for an instance's object.</summary>
             void Stand(Object o, PrefabLink link)
             {
-                long id = FileStripped(link);
+                long id = 0;
+                if (m_Ids.TryGetValue(o, out var existing) && existing > 0
+                    && m_Source.TryGetValue(existing, out var existingDoc) && existingDoc.Stripped())
+                    id = existing;
+                if (id == 0) id = FileStripped(link);
                 if (id == 0 && !m_Target.StrippedIds.TryGetValue(o, out id)) id = InstanceObjectId(link);
                 m_Target.StrippedIds[o] = id;
                 m_Used.Add(id);
@@ -806,15 +848,18 @@ namespace Unbound.Runtime
                 {
                     var child = t.GetChild(i);
                     if (!Saved(child.gameObject)) continue;
-                    // A GameObject added under an instance's object: listed by the instance under its
-                    // parent's source Transform (matches the Unity 6000.0.71f1 Editor,
-                    // tests/projects/scenesave prefab-nested Outer.prefab, RichVariant.prefab).
-                    if (link != null && Link(child.gameObject) == null && Link(t) is PrefabLink transformLink && Instance(link.Instance, go) is InstanceState owner)
+                    // A GameObject or nested PrefabInstance added under an instance's object: listed by
+                    // the instance under its parent's source Transform (matches the Unity 6000.0.71f1
+                    // Editor, tests/projects/scenesave prefab-nested Outer.prefab, RichVariant.prefab;
+                    // tests/projects/prefabstructuralsaves).
+                    var childLink = Link(child.gameObject);
+                    if (link != null && (childLink == null || childLink.Instance != link.Instance) && Link(t) is PrefabLink transformLink && Instance(link.Instance, go) is InstanceState owner)
                     {
                         bool last = true;
                         for (int j = i + 1; j < t.childCount; j++)
                             if (Link(t.GetChild(j).gameObject)?.Instance == link.Instance) last = false;
-                        owner.AddedGameObjects.Add((transformLink.SourceFileId, m_Ids[child], last));
+                        long addedId = m_Ids.TryGetValue(child, out var cid) ? cid : 0;
+                        owner.AddedGameObjects.Add((transformLink.SourceFileId, addedId, last));
                     }
                     WriteHierarchy(child);
                 }
@@ -1065,6 +1110,7 @@ namespace Unbound.Runtime
                     modification.Set("m_AddedComponents", AddedList(state, modification.Get("m_AddedComponents"), state.AddedComponents, "components", false));
                     modification.Set("m_AddedGameObjects", AddedList(state, modification.Get("m_AddedGameObjects"), state.AddedGameObjects, "GameObjects", true));
                     RemovedComponents(state, modification);
+                    RemovedGameObjects(state, modification);
                     m_Out[state.Document.FileId] = state.Document;
                 }
             }
@@ -1111,6 +1157,37 @@ namespace Unbound.Runtime
                     if (listed.Add(fileId)) list.Items.Add(FlowValue($"{{fileID: {fileId}, guid: {guid}, type: 3}}"));
                 list.Flow = list.Items.Count == 0;
                 modification.Set("m_RemovedComponents", list);
+            }
+
+            /// <summary>The source GameObjects removed from the instance (loaded from disk or
+            /// destroyed in-session, non-recursive under a removed parent) that are still absent
+            /// (matches the Unity 6000.0.71f1 Editor, tests/projects/prefabstructuralsaves).</summary>
+            void RemovedGameObjects(InstanceState state, YText modification)
+            {
+                if (!Compat.PrefabStructuralSavesMeasured) return;
+                var data = state.Data;
+                var presentSources = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+                foreach (var o in PrefabInstances.ObjectsOf(data, state.Root))
+                    if (o is GameObject go && PrefabLinks.Source(go) is GameObject sgo) presentSources.Add(sgo);
+                var list = YText.Seq();
+                var listed = new HashSet<long>();
+                foreach (var item in modification.Get("m_RemovedGameObjects")?.Items ?? new List<YText>())
+                {
+                    long id = ParseFileId(item);
+                    var loaded = AssetDatabaseRuntime.Load(item.Get("guid")?.Text ?? data.SourceGuid, id, typeof(GameObject)) as GameObject;
+                    if (loaded != null && presentSources.Contains(loaded)) continue;
+                    if (listed.Add(id)) list.Items.Add(item.Clone());
+                }
+                foreach (var rRef in data.RemovedGameObjectRefs)
+                {
+                    if (rRef.IsNull) continue;
+                    var loaded = AssetDatabaseRuntime.Load(rRef.Guid ?? data.SourceGuid, rRef.FileId, typeof(GameObject)) as GameObject;
+                    if (loaded != null && presentSources.Contains(loaded)) continue;
+                    if (listed.Add(rRef.FileId))
+                        list.Items.Add(FlowValue($"{{fileID: {rRef.FileId}, guid: {rRef.Guid ?? data.SourceGuid}, type: 3}}"));
+                }
+                list.Flow = list.Items.Count == 0;
+                modification.Set("m_RemovedGameObjects", list);
             }
 
             /// <summary>

@@ -447,7 +447,9 @@ namespace UnityEditor
             {
                 foreach (var o in objects) s.Forget(o, path => !IsDefaultOverrideProperty(o, path));
                 s.Removed.Clear();
+                s.RemovedGameObjects.Clear();
             }, instanceRoot, action);
+            data.RemovedGameObjectRefs.Clear();
             data.ConflictDroppedSources?.Clear();
             var root = PrefabInstances.RootOf(data);
             if (root != null)
@@ -683,10 +685,10 @@ namespace UnityEditor
                         {
                             SourceGuid = inner.Instance.SourceGuid,
                             SourceMissing = inner.Instance.SourceMissing,
-                            RemovedGameObjects = inner.Instance.RemovedGameObjects,
                             Edited = inner.Instance.Edited || outer.Edited,
                             InstantiatedStamp = PrefabRecordTiming.Stamp,
                         };
+                        newInst.RemovedGameObjectRefs.AddRange(inner.Instance.RemovedGameObjectRefs);
                         entry = (newInst, go);
                         promoted[inner.Instance] = entry;
                         newRoots.Add(go);
@@ -859,27 +861,38 @@ namespace UnityEditor
 
         public static GameObject SaveAsPrefabAsset(GameObject instanceRoot, string assetPath) => SaveAsPrefabAsset(instanceRoot, assetPath, out _);
 
-        /// <summary>A prefab's contents saved to its own file, or a plain hierarchy over a prefab
-        /// that exists (its root and the root's Transform keep their ids, measured for ReplacePrefab:
-        /// tests/projects/scenesave replace.prefab); to a new path, a plain hierarchy (holding
-        /// instances or not) or a prefab's contents make a new prefab and an instance's root makes a
-        /// variant of its prefab (<see cref="PrefabAssets.Create"/>).</summary>
+        /// <summary>A prefab's contents saved to its own or another file, a plain hierarchy or
+        /// instance saved over an existing prefab, or a new prefab / variant saved to a new path
+        /// (<see cref="PrefabAssets.Create"/>; matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/scenesave, tests/projects/prefabstructuralsaves).</summary>
         public static GameObject SaveAsPrefabAsset(GameObject instanceRoot, string assetPath, out bool success)
         {
             using var write = SessionImports.Write();
             success = false;
             var path = PrefabPath(instanceRoot, assetPath, connect: false);
+            CheckMissingPrefabSource(instanceRoot, path);
             var file = PrefabAssets.FileAt(path);
             var contents = PrefabContents.Of(instanceRoot);
             if (file == null)
             {
                 bool variant = contents == null && IsPartOfAnyPrefab(instanceRoot);
-                if (variant && (!IsOutermostPrefabInstanceRoot(instanceRoot) || IsPartOfPrefabAsset(instanceRoot)))
-                    throw new NotSupportedException($"Unbound makes new prefabs of plain GameObjects, prefab contents and prefab instance roots in scenes only (not {instanceRoot.name} to {path})");
-                if (variant) RequireVariantSource(instanceRoot, path);
-                RequireNewPrefabPath(path);
-                file = PrefabAssets.Create(path, instanceRoot);
-                success = file != null;
+                if (variant && IsPartOfPrefabAsset(instanceRoot))
+                {
+                    if (!Compat.PrefabStructuralSavesMeasured || instanceRoot.transform.parent != null)
+                        throw new NotSupportedException($"Unbound makes new prefabs of plain GameObjects, prefab contents and prefab instance roots in scenes only (not {instanceRoot.name} to {path})");
+                    RequireNewPrefabPath(path);
+                    file = PrefabAssets.Create(path, instanceRoot);
+                    success = file != null;
+                }
+                else
+                {
+                    if (variant && !IsOutermostPrefabInstanceRoot(instanceRoot))
+                        throw new NotSupportedException($"Unbound makes new prefabs of plain GameObjects, prefab contents and prefab instance roots in scenes only (not {instanceRoot.name} to {path})");
+                    if (variant) RequireVariantSource(instanceRoot, path);
+                    RequireNewPrefabPath(path);
+                    file = PrefabAssets.Create(path, instanceRoot);
+                    success = file != null;
+                }
             }
             else if (contents != null && contents.File == file)
             {
@@ -887,7 +900,23 @@ namespace UnityEditor
             }
             else if (contents == null && !IsPartOfAnyPrefab(instanceRoot))
             {
-                success = PrefabContents.Replace(instanceRoot, file);
+                if (Compat.PrefabStructuralSavesMeasured) CheckCyclicNestingForSave(instanceRoot, file, ownInstance: null);
+                success = PrefabContents.Replace(instanceRoot, file, matchHierarchy: Compat.PrefabStructuralSavesMeasured);
+            }
+            else if (Compat.PrefabStructuralSavesMeasured)
+            {
+                if (ReferenceEquals(instanceRoot, file.MainObject))
+                {
+                    success = new PrefabAssets.Change(file, PrefabAssets.FileValues(file)).Commit();
+                }
+                else
+                {
+                    var ownInst = PrefabLinks.Of(instanceRoot)?.Instance;
+                    bool isOwnPrefab = contents == null && ownInst != null && !IsPartOfPrefabAsset(instanceRoot)
+                        && string.Equals(ownInst.SourceGuid, file.Guid, StringComparison.OrdinalIgnoreCase);
+                    CheckCyclicNestingForSave(instanceRoot, file, isOwnPrefab ? ownInst : null);
+                    success = PrefabContents.Replace(instanceRoot, file, matchHierarchy: true, ownInstance: isOwnPrefab ? ownInst : null);
+                }
             }
             else throw new NotSupportedException($"Unbound saves a prefab's contents to its own file, or a plain GameObject over a prefab, only (not {instanceRoot.name} to {path})");
             return success ? file.MainObject as GameObject : null;
@@ -915,29 +944,67 @@ namespace UnityEditor
             SaveAsPrefabAssetAndConnect(instanceRoot, assetPath, action, out _);
 
         /// <summary>
-        /// A plain hierarchy saved as a new prefab (<see cref="PrefabAssets.Create"/>), then made an
-        /// instance of it keeping every value it has: its root records the default overrides (its
-        /// name too, when the file's differs), a reference to a scene object outside the hierarchy
-        /// (none in the prefab) is an override; prefabInstanceUpdated is called for it and the next
-        /// update publishes its structure change, the instances updated and the instance's handle as
-        /// a created object (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave
-        /// prefab-writes connect.*, create-assets named.*, outside.*). Unmeasured and refused: a
-        /// path that holds a prefab, an instance or prefab contents to connect.
+        /// Saves a hierarchy (plain GameObject, scene prefab instance, or loaded prefab contents)
+        /// to a new or existing prefab asset and connects <paramref name="instanceRoot"/> to the
+        /// saved prefab keeping its name, pose, and unapplicable scene references as overrides
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave prefab-writes connect.*,
+        /// create-assets named.*, outside.*, tests/projects/prefabstructuralsaves). On unmeasured
+        /// release families, overwriting an existing prefab or connecting an instance or contents
+        /// remains refused.
         /// </summary>
         public static GameObject SaveAsPrefabAssetAndConnect(GameObject instanceRoot, string assetPath, InteractionMode action, out bool success)
         {
             using var write = SessionImports.Write();
             success = false;
             var path = PrefabPath(instanceRoot, assetPath, connect: true);
-            if (PrefabAssets.FileAt(path) != null || PrefabContents.Of(instanceRoot) != null || IsPartOfAnyPrefab(instanceRoot))
+            CheckMissingPrefabSource(instanceRoot, path);
+            var file = PrefabAssets.FileAt(path);
+            var contents = PrefabContents.Of(instanceRoot);
+            if (!Compat.PrefabStructuralSavesMeasured && (file != null || contents != null || IsPartOfAnyPrefab(instanceRoot)))
                 throw new NotSupportedException($"Unbound saves and connects a plain GameObject to a new prefab only (not {instanceRoot.name} to {path})");
-            RequireNewPrefabPath(path);
-            var file = PrefabAssets.Create(path, instanceRoot);
-            if (file == null) return null;
-            var assetRoot = (GameObject)file.MainObject;
-            Connect(instanceRoot, assetRoot, action);
-            success = true;
-            return assetRoot;
+
+            if (file == null)
+            {
+                RequireNewPrefabPath(path);
+                file = PrefabAssets.Create(path, instanceRoot);
+                if (file == null) return null;
+                var assetRoot = (GameObject)file.MainObject;
+                UnlinkHierarchyCompletely(instanceRoot.transform);
+                Connect(instanceRoot, assetRoot, action);
+                success = true;
+                return assetRoot;
+            }
+
+            var ownInst = PrefabLinks.Of(instanceRoot)?.Instance;
+            bool isOwnPrefab = contents == null && ownInst != null
+                && string.Equals(ownInst.SourceGuid, file.Guid, StringComparison.OrdinalIgnoreCase);
+            CheckCyclicNestingForSave(instanceRoot, file, isOwnPrefab ? ownInst : null);
+
+            GameObject connectedAsset = (GameObject)file.MainObject;
+            void ConnectInCommit(List<GameObject> updated)
+            {
+                UnlinkHierarchyCompletely(instanceRoot.transform);
+                Convert(instanceRoot, connectedAsset,
+                    new ConvertToPrefabInstanceSettings { changeRootNameToAssetName = false, recordPropertyOverridesOfMatches = true },
+                    action, storeScripts: true);
+                if (action == InteractionMode.UserAction)
+                    ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructureHierarchy,
+                        new ChangeGameObjectStructureHierarchyEventArgs(instanceRoot.GetInstanceID(), instanceRoot.scene));
+                if (!updated.Contains(instanceRoot)) updated.Add(instanceRoot);
+            }
+
+            if (contents != null && contents.File == file)
+                success = PrefabContents.Save(contents, ConnectInCommit);
+            else
+                success = PrefabContents.Replace(instanceRoot, file, matchHierarchy: true,
+                    ownInstance: isOwnPrefab ? ownInst : null, beforeUpdated: ConnectInCommit,
+                    skipMergeRoot: instanceRoot);
+
+            if (!success) return null;
+            if (action == InteractionMode.UserAction && PrefabLinks.Of(instanceRoot)?.Instance is PrefabInstanceData connected)
+                ObjectChangeEvents.Note(ObjectChangeKind.CreateAssetObject,
+                    new CreateAssetObjectEventArgs(default, connected.Handle.GetInstanceID(), default));
+            return connectedAsset;
         }
 
         /// <summary>A plain hierarchy made an instance of the prefab saved from it (<see
@@ -948,7 +1015,8 @@ namespace UnityEditor
         {
             Convert(instanceRoot, assetRoot, new ConvertToPrefabInstanceSettings { changeRootNameToAssetName = false, recordPropertyOverridesOfMatches = true },
                 action, storeScripts: true);
-            ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructureHierarchy, new ChangeGameObjectStructureHierarchyEventArgs(instanceRoot.GetInstanceID(), instanceRoot.scene));
+            if (!Compat.PrefabStructuralSavesMeasured || action == InteractionMode.UserAction)
+                ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructureHierarchy, new ChangeGameObjectStructureHierarchyEventArgs(instanceRoot.GetInstanceID(), instanceRoot.scene));
             PrefabAssets.Updated(new List<GameObject> { instanceRoot });
             // A user action records the instance's handle as a created object for its undo, which
             // publishes it (Unity's PrefabUtility C#; the undo itself is not recorded by Unbound).
@@ -956,6 +1024,34 @@ namespace UnityEditor
             {
                 var handle = PrefabLinks.Of(instanceRoot).Instance.Handle;
                 ObjectChangeEvents.Note(ObjectChangeKind.CreateAssetObject, new CreateAssetObjectEventArgs(default, handle.GetInstanceID(), default));
+            }
+        }
+
+        /// <summary>Rejects saving a missing-prefab placeholder instance loaded from disk with
+        /// Unity's exact ArgumentException (matches Unity 6000.0.71f1,
+        /// tests/projects/prefabstructuralsaves).</summary>
+        static void CheckMissingPrefabSource(GameObject instanceRoot, string path)
+        {
+            if (PrefabLinks.Of(instanceRoot)?.Instance is not PrefabInstanceData own || !own.SourceMissing) return;
+            if (Compat.PrefabStructuralSavesMeasured)
+                throw new ArgumentException("Can't save Prefab instance with missing asset and scene backup as a Prefab. You may unpack the instance and save the unpacked GameObjects as a Prefab.");
+        }
+
+        /// <summary>Rejects saving a hierarchy over <paramref name="targetFile"/> when any nested
+        /// prefab instance inside it (or a variant root deriving from <paramref name="targetFile"/>)
+        /// would introduce cyclic nesting (matches Unity 6000.0.71f1,
+        /// tests/projects/prefabstructuralsaves).</summary>
+        static void CheckCyclicNestingForSave(GameObject instanceRoot, LoadedFile targetFile, PrefabInstanceData ownInstance)
+        {
+            if (targetFile == null || string.IsNullOrEmpty(targetFile.Guid)) return;
+            var seen = new HashSet<PrefabInstanceData>(ReferenceEqualityComparer.Instance);
+            foreach (var t in instanceRoot.GetComponentsInChildren<Transform>(true))
+            {
+                if (PrefabLinks.Of(t.m_GameObject)?.Instance is not PrefabInstanceData inst || inst == ownInstance || !seen.Add(inst)) continue;
+                if (string.IsNullOrEmpty(inst.SourceGuid)) continue;
+                if (string.Equals(inst.SourceGuid, targetFile.Guid, StringComparison.OrdinalIgnoreCase)
+                    || PrefabAssets.Chain(inst.SourceGuid).Contains(targetFile.Guid))
+                    throw new ArgumentException("Cyclic nesting detected");
             }
         }
 
@@ -1005,10 +1101,12 @@ namespace UnityEditor
                 throw new NotSupportedException($"Unbound does not overwrite {path}: the file there is no prefab it can load");
         }
 
-        /// <summary>A new variant's instance has its prefab and holds no other instance (a variant of a
-        /// missing prefab, and other instances inside a new variant, are not measured).</summary>
+        /// <summary>On unmeasured release families, refuses variants of missing prefabs or of
+        /// instances holding other instances; on 6000.0, both are supported (missing-prefab
+        /// placeholders throw Unity's ArgumentException in <see cref="CheckMissingPrefabSource"/>).</summary>
         static void RequireVariantSource(GameObject instanceRoot, string path)
         {
+            if (Compat.PrefabStructuralSavesMeasured) return;
             var own = PrefabLinks.Of(instanceRoot).Instance;
             if (own.SourceMissing)
                 throw new NotSupportedException($"Unbound does not make new prefab variants of instances whose prefab is missing ({instanceRoot.name} to {path})");
