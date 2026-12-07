@@ -328,6 +328,94 @@ namespace UnityEngine.Tests
             Object.DestroyImmediate(go);
         }
 
+        [Fact]
+        public void SpriteAndRenderDataSerializedVersion2LoadAndPassDoctorCheck()
+        {
+            // Top-level Sprite serializedVersion: 2 and m_RD serializedVersion: 2 with omitted
+            // newer fields (m_Bindpose, secondaryTextures, downscaleMultiplier, alphaTexture,
+            // m_PhysicsShape, m_Bones, m_ScriptableObjects) load identically to Unity 6000.0.71f1
+            // and pass doctor ClassCoverage validation.
+            var docs = Documents("Rectangle");
+            var body = docs[0].Body;
+            body.Keys = new[] { "serializedVersion" }.Concat(body.Keys).ToArray();
+            body.Values = new[] { YNode.MakeScalar("2") }.Concat(body.Values).ToArray();
+            Remove(body, "m_ScriptableObjects");
+            Remove(body, "m_Bones");
+            Remove(body, "m_PhysicsShape");
+            var rd = body.Get("m_RD");
+            Set(rd, "serializedVersion", YNode.MakeScalar("2"));
+            Set(rd.Get("m_VertexData"), "serializedVersion", YNode.MakeScalar("2"));
+            Remove(rd, "secondaryTextures");
+            Remove(rd, "m_Bindpose");
+            Remove(rd, "downscaleMultiplier");
+            Remove(rd, "alphaTexture");
+
+            var sprite = Assert.IsType<Sprite>(Load(docs).MainObject);
+            Assert.Same(m_Texture, sprite.texture);
+            Assert.Equal(new Rect(8, 12, 40, 32), sprite.rect);
+            Assert.Equal(new Vector2(8, 24), sprite.pivot);
+            Assert.Equal(24, sprite.pixelsPerUnit);
+            Assert.Equal(new Vector4(3, 5, 7, 9), sprite.border);
+            Assert.Equal(new Vector2(.125f, .6875f), sprite.uv[0]);
+            Assert.Equal(0, sprite.GetPhysicsShapeCount());
+            Assert.Empty(sprite.GetBones());
+            Assert.Empty(sprite.GetBindPoses());
+            Assert.Equal(0, sprite.GetSecondaryTextureCount());
+
+            // Doctor validation accepts both top-level Sprite serializedVersion: 2 and m_RD serializedVersion: 2.
+            string text = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "SpriteFixtures", "Rectangle.asset"))
+                .Replace("Sprite:\n  m_ObjectHideFlags: 0", "Sprite:\n  serializedVersion: 2\n  m_ObjectHideFlags: 0")
+                .Replace("m_RD:\n    serializedVersion: 3", "m_RD:\n    serializedVersion: 2")
+                .Replace("m_VertexData:\n      serializedVersion: 3", "m_VertexData:\n      serializedVersion: 2");
+            var found = new ClassCoverage.Found
+            {
+                ClassId = 213,
+                TypeName = "Sprite",
+                Documents = new Dictionary<string, string> { ["Assets/v2.asset"] = text },
+            };
+            Assert.Equal("Read", Assert.Single(ClassCoverage.Report("6000.0.71f1", new[] { found }).Classes).Reading);
+        }
+
+        [Fact]
+        public void RenderDataVersion2SourceSkinPopulatesBoneWeights()
+        {
+            var docs = Documents("Rectangle");
+            var rd = docs[0].Body.Get("m_RD");
+            Set(rd, "serializedVersion", YNode.MakeScalar("2"));
+
+            // Empty m_SourceSkin leaves BlendWeight absent.
+            var emptySkin = Seq();
+            rd.Keys = rd.Keys.Append("m_SourceSkin").ToArray();
+            rd.Values = rd.Values.Append(emptySkin).ToArray();
+            var unskinned = Assert.IsType<Sprite>(Load(docs).MainObject);
+            Assert.False(unskinned.HasVertexAttribute(Rendering.VertexAttribute.BlendWeight));
+
+            // Populated m_SourceSkin maps weights/boneIndices into BlendWeight/BlendIndices.
+            YNode Weight(float w0, float w1, int b0, int b1) => YNode.MakeMap(
+                ("weight[0]", YNode.MakeScalar(w0.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+                ("weight[1]", YNode.MakeScalar(w1.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+                ("weight[2]", YNode.MakeScalar("0")),
+                ("weight[3]", YNode.MakeScalar("0")),
+                ("boneIndex[0]", YNode.MakeScalar(b0.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+                ("boneIndex[1]", YNode.MakeScalar(b1.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+                ("boneIndex[2]", YNode.MakeScalar("0")),
+                ("boneIndex[3]", YNode.MakeScalar("0")));
+            Set(rd, "m_SourceSkin", Seq(
+                Weight(1f, 0f, 0, 0),
+                Weight(0.5f, 0.5f, 0, 1),
+                Weight(1f, 0f, 0, 0),
+                Weight(0.25f, 0.75f, 1, 0)));
+            var skinned = Assert.IsType<Sprite>(Load(docs).MainObject);
+            Assert.True(skinned.HasVertexAttribute(Rendering.VertexAttribute.BlendWeight));
+            Assert.True(skinned.HasVertexAttribute(Rendering.VertexAttribute.BlendIndices));
+            var weights = skinned.GetVertexAttribute<BoneWeight>(Rendering.VertexAttribute.BlendWeight).ToArray();
+            Assert.Equal(4, weights.Length);
+            Assert.Equal((0.5f, 0.5f, 0, 1), (weights[1].weight0, weights[1].weight1, weights[1].boneIndex0, weights[1].boneIndex1));
+            Assert.Equal((0.25f, 0.75f, 1, 0), (weights[3].weight0, weights[3].weight1, weights[3].boneIndex0, weights[3].boneIndex1));
+        }
+
+        static YNode Seq(params YNode[] items) => new YNode { Kind = YKind.Seq, Items = items };
+
         static void Remove(YNode node, string key)
         {
             int at = Array.IndexOf(node.Keys, key);
@@ -350,6 +438,9 @@ namespace UnityEngine.Tests
         [InlineData("alpha", "alpha")]
         [InlineData("downscale", "downscaled")]
         [InlineData("version", "serializedVersion")]
+        [InlineData("version-v1", "serializedVersion 1")]
+        [InlineData("sprite-version-v3", "serializedVersion 3")]
+        [InlineData("source-skin-v3", "unfamiliar")]
         [InlineData("vertex-version", "vertex data serializedVersion 4")]
         [InlineData("channel", "TexCoord1")]
         [InlineData("unknown-field", "unfamiliar")]
@@ -369,6 +460,15 @@ namespace UnityEngine.Tests
                 case "alpha": Set(rd, "alphaTexture", rd.Get("texture")); break;
                 case "downscale": Set(rd, "downscaleMultiplier", YNode.MakeScalar(".5")); break;
                 case "version": Set(rd, "serializedVersion", YNode.MakeScalar("99")); break;
+                case "version-v1": Set(rd, "serializedVersion", YNode.MakeScalar("1")); break;
+                case "sprite-version-v3":
+                    body.Keys = new[] { "serializedVersion" }.Concat(body.Keys).ToArray();
+                    body.Values = new[] { YNode.MakeScalar("3") }.Concat(body.Values).ToArray();
+                    break;
+                case "source-skin-v3":
+                    rd.Keys = rd.Keys.Append("m_SourceSkin").ToArray();
+                    rd.Values = rd.Values.Append(Seq()).ToArray();
+                    break;
                 case "vertex-version": Set(rd.Get("m_VertexData"), "serializedVersion", YNode.MakeScalar("4")); break;
                 // Texture coordinates 1 to 7 are saved as two floats; three are not a saved layout.
                 case "channel": Set(rd.Get("m_VertexData").Get("m_Channels").Items[5], "dimension", YNode.MakeScalar("3")); break;

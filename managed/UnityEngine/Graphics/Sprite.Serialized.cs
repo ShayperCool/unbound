@@ -44,15 +44,24 @@ namespace UnityEngine
             // Sprite, including references already made to its placeholder; it never draws a quad.
             // A Sprite saved from a SpriteAtlas member keeps the atlas and its packed render data
             // (m_AtlasRD) beside its own; the Editor draws and reports it from m_RD, unpacked.
+            if (body.Get("serializedVersion") != null)
+            {
+                int spriteVersion = Integer(body, "serializedVersion");
+                if (spriteVersion != 1 && spriteVersion != 2)
+                    throw new NotSupportedException($"Sprite serializedVersion {spriteVersion}, expected 1 or 2");
+            }
             if (!string.IsNullOrEmpty(body.Str("m_AtlasName")))
                 throw new NotSupportedException("legacy Sprite Packer atlas representations are not supported (the Unity 6000 Editor's Sprite Packer modes no longer pack sprites by tag)");
             // Earlier Editors saved no scriptable objects field.
             var scriptableObjects = body.Get("m_ScriptableObjects") != null
                 ? Array.ConvertAll(Sequence(body, "m_ScriptableObjects"), o => o.AsRef()) : Array.Empty<ObjectRef>();
             var rd = Need(body, "m_RD");
-            Version(rd, 3);
+            int rdVersion = Integer(rd, "serializedVersion");
+            if (rdVersion != 2 && rdVersion != 3)
+                throw new NotSupportedException($"Sprite serializedVersion {rdVersion}, expected 2 or 3");
             foreach (var key in rd.Keys)
-                if (!RenderKeys.Contains(key)) throw new NotSupportedException($"unfamiliar Sprite render-data field `{key}`");
+                if (!RenderKeys.Contains(key) || (key == "m_SourceSkin" && rdVersion != 2))
+                    throw new NotSupportedException($"unfamiliar Sprite render-data field `{key}`");
             // settingsRaw: bit 0 packed, bit 1 tight packing, bits 2-5 the packing rotation, bit 6
             // the mesh type, bit 7 the stored texture coordinates are the sprite's own (set through
             // SetVertexAttribute). m_RD of a saved Sprite is never packed: only its m_AtlasRD is, also
@@ -60,9 +69,9 @@ namespace UnityEngine
             int settings = Integer(rd, "settingsRaw");
             if ((settings & ~(MeshTypeSetting | OwnTexCoordsSetting)) != 0)
                 throw new NotSupportedException($"packed, rotated or unfamiliar Sprite settingsRaw {settings}: the Editor saves a Sprite's own render data unpacked");
-            if (!Ref(rd, "alphaTexture").IsNull)
+            if (rd.Get("alphaTexture") != null && !Ref(rd, "alphaTexture").IsNull)
                 throw new NotSupportedException("split alpha textures in a Sprite's own render data are not supported (the Editor keeps them in m_AtlasRD)");
-            if (Number(rd, "downscaleMultiplier") != 1f)
+            if (rd.Get("downscaleMultiplier") != null && Number(rd, "downscaleMultiplier") != 1f)
                 throw new NotSupportedException("downscaled Sprite render data is not supported (the Editor keeps a variant atlas's scale in m_AtlasRD)");
             var rect = Rectangle(Need(body, "m_Rect"));
             var pivot = V2(Need(body, "m_Pivot"));
@@ -90,6 +99,18 @@ namespace UnityEngine
             var data = Bytes(vd, "_typelessdata");
             if (data.Length != Integer(vd, "m_DataSize")) throw new FormatException("Sprite vertex byte count does not match m_DataSize");
             var attributes = SpriteRenderGeometry.SavedAttributes(count, data, channels);
+            if (rdVersion == 2 && rd.Get("m_SourceSkin") != null)
+            {
+                var sourceSkin = Sequence(rd, "m_SourceSkin");
+                if (sourceSkin.Length != 0)
+                {
+                    if (sourceSkin.Length != count)
+                        throw new FormatException($"Sprite m_SourceSkin has {sourceSkin.Length} entries for {count} vertices");
+                    if (attributes.Weights != null)
+                        throw new NotSupportedException("Sprite v2 render data defines both vertex blend channels and m_SourceSkin");
+                    attributes.Weights = SourceSkin(sourceSkin);
+                }
+            }
             var vertices = SpriteRenderGeometry.Positions(count, data, channels);
             var submeshes = Sequence(rd, "m_SubMeshes");
             if (submeshes.Length != 1) throw new NotSupportedException($"Sprite has {submeshes.Length} submeshes");
@@ -101,16 +122,19 @@ namespace UnityEngine
                 throw new NotSupportedException("Sprite submesh uses an unfamiliar vertex range");
             var triangles = SpriteRenderGeometry.Indices(Bytes(rd, "m_IndexBuffer"), Integer(sub, "firstByte"), Integer(sub, "indexCount"), count);
             var shapes = new List<Vector2[]>();
-            foreach (var shape in Sequence(body, "m_PhysicsShape"))
+            if (body.Get("m_PhysicsShape") != null)
             {
-                if (shape.Kind != YKind.Seq) throw new FormatException("Sprite physics shape is not a sequence");
-                var points = new Vector2[shape.Count];
-                for (int i = 0; i < points.Length; i++) points[i] = V2(shape.Items[i]);
-                shapes.Add(points);
+                foreach (var shape in Sequence(body, "m_PhysicsShape"))
+                {
+                    if (shape.Kind != YKind.Seq) throw new FormatException("Sprite physics shape is not a sequence");
+                    var points = new Vector2[shape.Count];
+                    for (int i = 0; i < points.Length; i++) points[i] = V2(shape.Items[i]);
+                    shapes.Add(points);
+                }
             }
-            // Earlier Editors saved no bones, scriptable objects or secondary textures fields.
+            // Earlier Editors saved no bones, bind poses, scriptable objects or secondary textures fields.
             var bones = body.Get("m_Bones") != null ? Bones(Sequence(body, "m_Bones")) : Array.Empty<SpriteBone>();
-            var bindPoses = Array.ConvertAll(Sequence(rd, "m_Bindpose"), Matrix);
+            var bindPoses = rd.Get("m_Bindpose") != null ? Array.ConvertAll(Sequence(rd, "m_Bindpose"), Matrix) : Array.Empty<Matrix4x4>();
             var secondary = rd.Get("secondaryTextures") != null
                 ? Array.ConvertAll(Sequence(rd, "secondaryTextures"), t => (t.Str("name"), Ref(t, "texture")))
                 : Array.Empty<(string, ObjectRef)>();
@@ -119,7 +143,8 @@ namespace UnityEngine
                 Rect = rect, Pivot = pivot, Border = border, Ppu = ppu, TextureRect = textureRect, Offset = offset,
                 Transform = transform, Vertices = vertices, Triangles = triangles, Attributes = attributes,
                 Shapes = shapes.ToArray(), Bones = bones, BindPoses = bindPoses, Texture = Ref(rd, "texture"),
-                Secondary = secondary, Settings = settings, Extrude = checked((uint)Integer(body, "m_Extrude")),
+                Secondary = secondary, Settings = settings,
+                Extrude = body.Get("m_Extrude") != null ? checked((uint)Integer(body, "m_Extrude")) : 0u,
                 IsPolygon = body.Get("m_IsPolygon") != null && Integer(body, "m_IsPolygon") != 0,
                 ScriptableObjects = scriptableObjects,
             };
@@ -243,11 +268,32 @@ namespace UnityEngine
             "e00", "e01", "e02", "e03", "e10", "e11", "e12", "e13", "e20", "e21", "e22", "e23", "e30", "e31", "e32", "e33",
         };
 
+        static BoneWeight[] SourceSkin(YNode[] items)
+        {
+            var weights = new BoneWeight[items.Length];
+            for (int i = 0; i < items.Length; i++)
+            {
+                var w = items[i];
+                weights[i] = new BoneWeight
+                {
+                    weight0 = Number(w, "weight[0]"),
+                    weight1 = Number(w, "weight[1]"),
+                    weight2 = Number(w, "weight[2]"),
+                    weight3 = Number(w, "weight[3]"),
+                    boneIndex0 = Integer(w, "boneIndex[0]"),
+                    boneIndex1 = Integer(w, "boneIndex[1]"),
+                    boneIndex2 = Integer(w, "boneIndex[2]"),
+                    boneIndex3 = Integer(w, "boneIndex[3]"),
+                };
+            }
+            return weights;
+        }
+
         static readonly HashSet<string> RenderKeys = new HashSet<string>(StringComparer.Ordinal)
         {
             "serializedVersion", "texture", "alphaTexture", "secondaryTextures", "m_SubMeshes", "m_IndexBuffer",
-            "m_VertexData", "m_Bindpose", "textureRect", "textureRectOffset", "atlasRectOffset", "settingsRaw",
-            "uvTransform", "downscaleMultiplier",
+            "m_VertexData", "m_Bindpose", "m_SourceSkin", "textureRect", "textureRectOffset", "atlasRectOffset",
+            "settingsRaw", "uvTransform", "downscaleMultiplier",
         };
 
         static YNode Need(YNode node, string key) => node?.Get(key) ?? throw new FormatException($"Sprite has no `{key}`");
