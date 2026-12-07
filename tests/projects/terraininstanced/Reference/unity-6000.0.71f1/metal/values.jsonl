@@ -1,0 +1,17 @@
+{"k":"instanced_perpixel.drawInstanced","v":true}
+{"k":"instanced_perpixel.hasNormalmap","v":true}
+{"k":"instanced_vertex.drawInstanced","v":true}
+{"k":"instanced_vertex.hasNormalmap","v":true}
+{"k":"noninstanced.drawInstanced","v":false}
+{"k":"noninstanced.hasNormalmap","v":false}
+{"k":"instanced_toggle_back.drawInstanced","v":true}
+{"k":"instanced_toggle_back.hasNormalmap","v":true}
+{"k":"instanced_basemap.drawInstanced","v":true}
+{"k":"instanced_basemap.hasNormalmap","v":true}
+{"k":"instanced_setheights.drawInstanced","v":true}
+{"k":"instanced_setheights.hasNormalmap","v":true}
+{"k":"instanced_holes.drawInstanced","v":true}
+{"k":"instanced_holes.hasNormalmap","v":true}
+{"k":"instanced_addpass.drawInstanced","v":true}
+{"k":"instanced_addpass.hasNormalmap","v":true}
+{"k":"complete","v":true}

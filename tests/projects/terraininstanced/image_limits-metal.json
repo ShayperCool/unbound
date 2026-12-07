@@ -1,0 +1,50 @@
+{
+  "instanced_perpixel.png": {
+    "mean": 0.01,
+    "worst": 105,
+    "over8": 4,
+    "reason": "Matches the Unity 6000.0.71f1 macOS arm64 Metal Editor across the cliff (mean 0.004, y>=50 max 4/255) except 3 grazing-horizon pixels (y=27..33) crossing a nearest-mip step under forced anisotropy."
+  },
+  "instanced_vertex.png": {
+    "mean": 0.01,
+    "worst": 38,
+    "over8": 4,
+    "reason": "Matches the Unity 6000.0.71f1 macOS arm64 Metal Editor (mean 0.003) except 3 grazing-horizon pixels (y=27..33) crossing a nearest-mip step under forced anisotropy."
+  },
+  "noninstanced.png": {
+    "mean": 0.01,
+    "worst": 3,
+    "over8": 0,
+    "reason": "Non-instanced mesh-patch control matches the Unity 6000.0.71f1 macOS arm64 Metal Editor to 2/255 (mean 0.0004, 0 px > 8) after enabling native Metal anisotropic nearest-mip filtering."
+  },
+  "instanced_toggle_back.png": {
+    "mean": 0.01,
+    "worst": 105,
+    "over8": 4,
+    "reason": "Runtime drawInstanced false -> true toggle restores instanced rendering identically to instanced_perpixel (mean 0.004, 3 grazing-horizon nearest-mip step pixels)."
+  },
+  "instanced_basemap.png": {
+    "mean": 0.01,
+    "worst": 22,
+    "over8": 2,
+    "reason": "Instanced BaseMapShader path matches the Unity 6000.0.71f1 macOS arm64 Metal Editor (mean 0.0006) except 1 grazing-horizon pixel at (221, 33)."
+  },
+  "instanced_setheights.png": {
+    "mean": 0.01,
+    "worst": 105,
+    "over8": 6,
+    "reason": "Dynamic SetHeights while instanced refreshes _TerrainHeightmapTexture and _TerrainNormalmapTexture (mean 0.006, 5 grazing-horizon nearest-mip step pixels)."
+  },
+  "instanced_holes.png": {
+    "mean": 0.02,
+    "worst": 56,
+    "over8": 21,
+    "reason": "Instanced _ALPHATEST_ON terrain hole clipping matches across the cliff and hole (mean 0.012, y>=50 max 3/255) except 19 grazing-horizon pixels (y=23..33) sensitive to nearest-mip derivative tie-breaking in the discard shader variant."
+  },
+  "instanced_addpass.png": {
+    "mean": 0.01,
+    "worst": 58,
+    "over8": 6,
+    "reason": "5-layer instanced AddPassShader path matches the Unity 6000.0.71f1 macOS arm64 Metal Editor (mean 0.005, down from 0.072 / 94 px > 8 before native Metal anisotropic nearest-mip filtering) except 5 grazing-horizon nearest-mip step pixels."
+  }
+}

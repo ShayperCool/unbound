@@ -1,6 +1,12 @@
 # Instanced Terrain Rendering under the Universal Render Pipeline
 
-Unity 6000.0.71f1, Linux Editor (OpenGL Core, NVIDIA driver), windowed; two identical captures.
+Unity 6000.0.71f1, Linux Editor (OpenGL Core, NVIDIA driver), windowed; two identical captures
+(`Reference/unity-6000.0.71f1/`, limits in `image_limits.json`). On macOS arm64 Metal, two
+byte-identical windowed captures of the Unity 6000.0.71f1 macOS Editor live under
+`Reference/unity-6000.0.71f1/metal/` with `image_limits-metal.json` (the macOS Metal Editor
+itself differs from Linux OpenGL Core by mean 0.18–0.59 across the 8 PNGs; Unbound Metal matches
+all 16 values and all 8 Metal PNGs within mean 0.0004–0.012 after preserving native Metal
+anisotropic nearest-mip filtering).
 `TerrainInstancedProbe` builds a 65×65 heightmap (`size = (32, 16, 32)`) featuring a steep
 `-Z`-facing cliff with diagonal ridges and tangent-space normal maps (`Universal Render Pipeline/Terrain/Lit`)
 and renders each scenario into a 320×180 `ARGB32` render texture:
