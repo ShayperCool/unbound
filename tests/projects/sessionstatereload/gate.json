@@ -1,0 +1,20 @@
+{
+  "commands": [
+    "python3 tests/projects/sessionstatereload/run.py gate"
+  ],
+  "summary": "sessionstatereload: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/SessionState.cs",
+    "managed/UnityEngine/Editor/EditorApplication.cs",
+    "managed/UnityEngine/Editor/EditorInitialization.cs",
+    "managed/Unbound.Host/Entry.cs",
+    "managed/Unbound.Host/Game.cs",
+    "crates/unbound-runtime/src/game.rs",
+    "crates/unbound-runtime/src/config.rs",
+    "crates/unbound/src/commands.rs",
+    "crates/unbound/src/editor_launch.rs",
+    "tests/projects/scriptreload/Assets/Scenes/",
+    "tests/projects/scriptreload/Packages/",
+    "tests/projects/scriptreload/ProjectSettings/"
+  ]
+}
