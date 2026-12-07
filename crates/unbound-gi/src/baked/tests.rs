@@ -116,7 +116,69 @@ fn lightmap_parameters_and_scenes_keep_atlases_apart() {
     assert_eq!(layout.placements[2].lightmap, 0);
     let mut limited = instance([10.0, 10.0], 0);
     limited.parameters.max_lightmap_count = 1;
-    assert!(super::atlas::layout(&settings(64, 0), &[limited]).is_err());
+    let limited_layout = super::atlas::layout(&settings(64, 0), &[limited]).unwrap();
+    assert_eq!(limited_layout.lightmaps.len(), 1);
+    let mut negative = instance([10.0, 10.0], 0);
+    negative.parameters.max_lightmap_count = -1;
+    assert!(super::atlas::layout(&settings(64, 0), &[negative]).is_err());
+}
+
+#[test]
+fn limit_lightmap_count_scales_rectangles_and_falls_back_on_overflow() {
+    // 10 rectangles of 40x40 in 64x64 with padding 2 naturally need 10 atlases (one per atlas).
+    let make = |limit: i32| -> Vec<Instance> {
+        (0..10)
+            .map(|k| {
+                let mut i = instance([40.0, 40.0], k);
+                i.parameters.max_lightmap_count = limit;
+                i
+            })
+            .collect()
+    };
+    let unlimited = layout(&settings(64, 2), &make(0)).unwrap();
+    assert_eq!(unlimited.lightmaps.len(), 10);
+
+    // Limit >= natural count leaves placements bit-identical to unlimited.
+    let plenty = layout(&settings(64, 2), &make(10)).unwrap();
+    assert_eq!(plenty, unlimited);
+
+    // Limit = 1 scales rectangles down so all 10 fit into 1 atlas.
+    let one = layout(&settings(64, 2), &make(1)).unwrap();
+    assert_eq!(one.lightmaps.len(), 1);
+    assert!(one.placements.iter().all(|p| p.lightmap == 0));
+    assert!(one.placements[0].scale_offset[0] < unlimited.placements[0].scale_offset[0]);
+
+    // Limit = 2 scales less aggressively than limit = 1 and fits into <= 2 atlases.
+    let two = layout(&settings(64, 2), &make(2)).unwrap();
+    assert!(two.lightmaps.len() <= 2);
+    assert!(two.placements[0].scale_offset[0] > one.placements[0].scale_offset[0]);
+
+    // Overflow: 400 rectangles in 32x32 with padding 4 cannot fit in 1 atlas even after 10
+    // binary-search steps; layout falls back to unscaled (1.0) without failing.
+    let crowded: Vec<Instance> = (0..400)
+        .map(|k| {
+            let mut i = instance([10.0, 10.0], k);
+            i.parameters.max_lightmap_count = 1;
+            i
+        })
+        .collect();
+    let overflow = layout(&settings(32, 4), &crowded).unwrap();
+    let crowded_unlim: Vec<Instance> = (0..400).map(|k| instance([10.0, 10.0], k)).collect();
+    assert_eq!(overflow, layout(&settings(32, 4), &crowded_unlim).unwrap());
+
+    // Probe-lit groups produce no lightmaps and are not downscaled by max_lightmap_count.
+    let mut probe_limited = make(1);
+    let mut probe_unlimited = make(0);
+    for i in &mut probe_limited {
+        i.probe_lit = true;
+    }
+    for i in &mut probe_unlimited {
+        i.probe_lit = true;
+    }
+    let probe_lim_layout = layout(&settings(64, 2), &probe_limited).unwrap();
+    let probe_unlim_layout = layout(&settings(64, 2), &probe_unlimited).unwrap();
+    assert!(probe_lim_layout.lightmaps.is_empty());
+    assert_eq!(probe_lim_layout, probe_unlim_layout);
 }
 
 #[test]
@@ -445,15 +507,13 @@ mod texels {
             assert!(coverage.iter().all(|&c| c == 0.0));
         }
         // Not numbers: nothing, and no panic.
-        assert!(
-            drawn(
-                [[f32::NAN, 0.0], [1.0, 0.0], [0.0, 1.0]],
-                4,
-                4,
-                &mut vec![0f32; 16]
-            )
-            .is_empty()
-        );
+        assert!(drawn(
+            [[f32::NAN, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            4,
+            4,
+            &mut vec![0f32; 16]
+        )
+        .is_empty());
     }
 
     #[test]
@@ -685,7 +745,7 @@ mod texels {
 mod lighting {
     use crate::baked::direct::{self, MixedMode, Receiver};
     use crate::baked::gbuffer::{self, Instance, Mesh};
-    use crate::baked::light::{FAR, Kind, Light, Mode, Tables};
+    use crate::baked::light::{Kind, Light, Mode, Tables, FAR};
     use crate::baked::trace::{Ray, Scene};
 
     const IDENTITY: [f32; 16] = [
@@ -850,24 +910,20 @@ mod lighting {
             .unwrap();
         assert!(near(tilted.color[0], 1.6) && near(tilted.color[2], 0.4));
         // Facing away, edge on, or with a normal that is not a number: nothing.
-        assert!(
-            sun.arriving(&tables, sun.color, [0.0; 3], [0.0, 0.0, -1.0])
-                .is_none()
-        );
-        assert!(
-            sun.arriving(&tables, sun.color, [0.0; 3], [1.0, 0.0, 0.0])
-                .is_none()
-        );
-        assert!(
-            sun.arriving(&tables, sun.color, [0.0; 3], [f32::NAN, 0.0, 0.0])
-                .is_none()
-        );
+        assert!(sun
+            .arriving(&tables, sun.color, [0.0; 3], [0.0, 0.0, -1.0])
+            .is_none());
+        assert!(sun
+            .arriving(&tables, sun.color, [0.0; 3], [1.0, 0.0, 0.0])
+            .is_none());
+        assert!(sun
+            .arriving(&tables, sun.color, [0.0; 3], [f32::NAN, 0.0, 0.0])
+            .is_none());
         // A surface's normal without length (normals that cancel out) takes nothing; a point
         // that faces every way (a light probe's) takes all of it, from point lights too.
-        assert!(
-            sun.arriving(&tables, sun.color, [0.0; 3], [0.0; 3])
-                .is_none()
-        );
+        assert!(sun
+            .arriving(&tables, sun.color, [0.0; 3], [0.0; 3])
+            .is_none());
         let around = sun.arriving_around(&tables, sun.color, [0.0; 3]).unwrap();
         assert_eq!(
             (around.color, around.direction),
@@ -919,10 +975,9 @@ mod lighting {
                 && near(beside.direction[0], -0.6)
                 && near(beside.direction[2], 0.8)
         );
-        assert!(
-            bulb.arriving(&tables, [1.0; 3], [0.0, 0.0, 5.0], up)
-                .is_none()
-        );
+        assert!(bulb
+            .arriving(&tables, [1.0; 3], [0.0, 0.0, 5.0], up)
+            .is_none());
     }
 
     #[test]
@@ -955,10 +1010,9 @@ mod lighting {
         );
         assert!(at(2.32).is_none() && at(8.0).is_none());
         // Behind the spot: nothing.
-        assert!(
-            spot.arriving(&tables, [1.0; 3], [0.0, 0.0, 5.0], [0.0, 0.0, -1.0])
-                .is_none()
-        );
+        assert!(spot
+            .arriving(&tables, [1.0; 3], [0.0, 0.0, 5.0], [0.0, 0.0, -1.0])
+            .is_none());
     }
 
     #[test]
@@ -1044,16 +1098,12 @@ mod lighting {
         }
         // No shadowmask outside the Shadowmask Lighting Mode, nor for a light without a
         // channel; its direct light is not baked either way.
-        assert!(
-            masks(MixedMode::IndirectOnly, Some(2))
-                .iter()
-                .all(|v| *v == [0.0; 4])
-        );
-        assert!(
-            masks(MixedMode::Shadowmask, None)
-                .iter()
-                .all(|v| *v == [0.0; 4])
-        );
+        assert!(masks(MixedMode::IndirectOnly, Some(2))
+            .iter()
+            .all(|v| *v == [0.0; 4]));
+        assert!(masks(MixedMode::Shadowmask, None)
+            .iter()
+            .all(|v| *v == [0.0; 4]));
         // A spot light whose cone reaches half of a texel's samples, seen by all: the whole
         // channel, as the part of the reached samples that see it.
         let mut spot = light(Kind::Spot);
@@ -1122,10 +1172,9 @@ mod lighting {
             MixedMode::IndirectOnly,
             &Scene::new([]),
         );
-        assert!(
-            open.iter()
-                .all(|t| near(t[0], 1.6) && near(t[1], 0.8) && near(t[2], 0.4) && t[3] == 1.0)
-        );
+        assert!(open
+            .iter()
+            .all(|t| near(t[0], 1.6) && near(t[1], 0.8) && near(t[2], 0.4) && t[3] == 1.0));
         let roofed = lit(true, true, Mode::Baked, MixedMode::IndirectOnly, &roof);
         for (texel, value) in roofed.iter().enumerate() {
             let shadowed = texel % 4 < 2;
@@ -1149,11 +1198,9 @@ mod lighting {
             open
         );
         // A mixed light's direct light is baked in Subtractive mode alone.
-        assert!(
-            lit(true, true, Mode::Mixed, MixedMode::IndirectOnly, &roof)
-                .iter()
-                .all(|t| t[..3] == [0.0; 3] && t[3] == 1.0)
-        );
+        assert!(lit(true, true, Mode::Mixed, MixedMode::IndirectOnly, &roof)
+            .iter()
+            .all(|t| t[..3] == [0.0; 3] && t[3] == 1.0));
         assert_eq!(
             lit(true, true, Mode::Mixed, MixedMode::Subtractive, &roof),
             roofed
@@ -1301,7 +1348,7 @@ mod bounced {
     use crate::baked::grid::{Bounds, Grid};
     use crate::baked::indirect::{self, Material, Settings, Surface, Texture, World};
     use crate::baked::light::{Kind, Light, Mode};
-    use crate::baked::sampling::{self, BLUE_NOISE_BYTES, BlueNoiseSize, Samples, Twister};
+    use crate::baked::sampling::{self, BlueNoiseSize, Samples, Twister, BLUE_NOISE_BYTES};
     use crate::baked::sky::{Importance, Sky};
     use crate::baked::trace::{Ray, Scene};
 
@@ -2118,11 +2165,9 @@ mod bounced {
         };
         // Exclusive tracing (used by lightmap texels and depth > 0 bounces) misses t == 0.
         assert!(!scene.occluded(&ray_up, f32::INFINITY));
-        assert!(
-            scene
-                .closest_from(&ray_up, ray_up.origin, f32::INFINITY, Viewer::Lod0)
-                .is_none()
-        );
+        assert!(scene
+            .closest_from(&ray_up, ray_up.origin, f32::INFINITY, Viewer::Lod0)
+            .is_none());
         // Inclusive tracing (used by probe origin rays) hits at t == 0 with front/back orientation.
         assert!(scene.occluded_inclusive(&ray_up, f32::INFINITY));
         let (hit_up, _, _) = scene
@@ -2238,36 +2283,26 @@ mod bounced {
             up: [0.0, 1.0, 0.0],
             size: [0.0; 2],
         };
-        assert!(
-            base_spot
-                .arriving_around(&tables, base_spot.color, [0.0, 0.0, 0.0])
-                .is_some()
-        );
+        assert!(base_spot
+            .arriving_around(&tables, base_spot.color, [0.0, 0.0, 0.0])
+            .is_some());
         let mut nan_range = base_spot.clone();
         nan_range.range = f32::NAN;
-        assert!(
-            nan_range
-                .arriving_around(&tables, nan_range.color, [0.0, 0.0, 0.0])
-                .is_none()
-        );
+        assert!(nan_range
+            .arriving_around(&tables, nan_range.color, [0.0, 0.0, 0.0])
+            .is_none());
         let mut nan_cone = base_spot.clone();
         nan_cone.cone_angle = f32::NAN;
-        assert!(
-            nan_cone
-                .arriving_around(&tables, nan_cone.color, [0.0, 0.0, 0.0])
-                .is_none()
-        );
+        assert!(nan_cone
+            .arriving_around(&tables, nan_cone.color, [0.0, 0.0, 0.0])
+            .is_none());
         let mut nan_forward = base_spot.clone();
         nan_forward.forward = [f32::NAN, -1.0, 0.0];
-        assert!(
-            nan_forward
-                .arriving_around(&tables, nan_forward.color, [0.0, 0.0, 0.0])
-                .is_none()
-        );
-        assert!(
-            base_spot
-                .arriving_around(&tables, base_spot.color, [f32::NAN, 0.0, 0.0])
-                .is_none()
-        );
+        assert!(nan_forward
+            .arriving_around(&tables, nan_forward.color, [0.0, 0.0, 0.0])
+            .is_none());
+        assert!(base_spot
+            .arriving_around(&tables, base_spot.color, [f32::NAN, 0.0, 0.0])
+            .is_none());
     }
 }

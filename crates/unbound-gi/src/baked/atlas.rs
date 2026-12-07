@@ -8,7 +8,7 @@
 //! small as it can be. The operations are in `f32` in the order that gives the reference's
 //! layouts exactly.
 use super::spooky;
-use anyhow::{Result, bail, ensure};
+use anyhow::{bail, ensure, Result};
 
 /// The scene's settings that lay out its atlases (Lighting Settings).
 #[derive(Clone, Copy, Debug)]
@@ -200,10 +200,18 @@ pub fn rectangle(
     let side = if side.is_finite() { side } else { 1.0 };
     let aspect = if w > h {
         let a = h / w;
-        if a.is_finite() { [1.0, a] } else { [1.0, 1.0] }
+        if a.is_finite() {
+            [1.0, a]
+        } else {
+            [1.0, 1.0]
+        }
     } else {
         let a = w / h;
-        if a.is_finite() { [a, 1.0] } else { [1.0, 1.0] }
+        if a.is_finite() {
+            [a, 1.0]
+        } else {
+            [1.0, 1.0]
+        }
     };
     [aspect[0] * side, aspect[1] * side]
 }
@@ -414,6 +422,52 @@ fn pack(
     Some((placed, roots.len() as u32))
 }
 
+/// Packs `rects` into at most `max_lightmap_count` atlases when `max_lightmap_count > 0`.
+/// If the unscaled packing exceeds the limit, binary-searches a uniform scale in `(0, 1]` for up
+/// to 10 iterations (starting at `min(1, limit * 1.25 / sqrt(count))`), then repacks at the largest
+/// scale that fits, or falls back to unscaled (`1.0`) when no tested scale fits
+/// (matches the Unity 6000.0.71f1 Editor, tests/projects/bakelimit).
+fn pack_with_limit(
+    padding: f32,
+    rects: &mut [[f32; 2]],
+    size: [i32; 2],
+    max_lightmap_count: i32,
+) -> Option<(Vec<(u32, [f32; 2])>, u32)> {
+    if max_lightmap_count <= 0 {
+        return pack(padding, rects, size, true);
+    }
+    let orig = rects.to_vec();
+    let (placed, count) = pack(padding, rects, size, true)?;
+    let limit = max_lightmap_count as u32;
+    if count <= limit {
+        return Some((placed, count));
+    }
+    let mut low = 0.0_f32;
+    let mut high = 1.0_f32;
+    let mut scale = ((limit as f32 * 1.25_f32) / (count as f32).sqrt()).min(1.0_f32);
+    for _ in 0..10 {
+        for (r, &o) in rects.iter_mut().zip(&orig) {
+            *r = [o[0] * scale, o[1] * scale];
+        }
+        let (_, trial_count) = pack(padding, rects, size, true)?;
+        if trial_count <= limit {
+            low = scale;
+        } else {
+            high = scale;
+        }
+        let next = (low + high) * 0.5_f32;
+        if next == scale || low > next || next > high {
+            break;
+        }
+        scale = next;
+    }
+    let final_scale = if low == 0.0 { 1.0 } else { low };
+    for (r, &o) in rects.iter_mut().zip(&orig) {
+        *r = [o[0] * final_scale, o[1] * final_scale];
+    }
+    pack(padding, rects, size, true)
+}
+
 /// The atlas a group's last atlas shrinks to: halved (both sides) while its rectangles still fit
 /// one atlas, from at least 32 texels; its size and their new positions, or none when it keeps
 /// its size.
@@ -481,10 +535,10 @@ pub fn layout(settings: &Settings, instances: &[Instance]) -> Result<Layout> {
     );
     if let Some(i) = instances
         .iter()
-        .find(|i| i.parameters.max_lightmap_count != 0)
+        .find(|i| i.parameters.max_lightmap_count < 0)
     {
         bail!(
-            "Lightmap Parameters with Limit Lightmap Count (a Max Lightmap Count of {}) are not supported",
+            "Lightmap Parameters with a negative Max Lightmap Count ({})",
             i.parameters.max_lightmap_count
         );
     }
@@ -515,8 +569,17 @@ pub fn layout(settings: &Settings, instances: &[Instance]) -> Result<Layout> {
                 })
                 .count();
         let group = &order[start..end];
+        let probe_lit = instances[first].probe_lit;
         let mut rects: Vec<[f32; 2]> = group.iter().map(|&i| instances[i].rect).collect();
-        let Some((mut placed, count)) = pack(padding, &mut rects, size, true) else {
+        // Probe-lit renderers produce no lightmaps, so Limit Lightmap Count does not downscale them
+        // (matches the Unity 6000.0.71f1 Editor, tests/projects/bakelimit LimitProbeLit).
+        let max_count = if probe_lit {
+            0
+        } else {
+            instances[first].parameters.max_lightmap_count
+        };
+        let Some((mut placed, count)) = pack_with_limit(padding, &mut rects, size, max_count)
+        else {
             bail!("a renderer does not fit a lightmap");
         };
         let mut sizes = vec![size; count as usize];
@@ -533,7 +596,6 @@ pub fn layout(settings: &Settings, instances: &[Instance]) -> Result<Layout> {
         }
         let base = lightmaps.len() as u32;
         // (Probe-lit groups sort last: leaving their atlases out keeps the others' numbers.)
-        let probe_lit = instances[first].probe_lit;
         for (k, &i) in group.iter().enumerate() {
             let (atlas, [px, py]) = placed[k];
             let [aw, ah] = sizes[atlas as usize];

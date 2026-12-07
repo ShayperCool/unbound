@@ -1,0 +1,161 @@
+{"key":"LimitExact.bake","value":"True"}
+{"key":"LimitExact.lightmaps","value":"128x128 128x128 128x128 128x128 128x128 128x128 128x128 128x128"}
+{"key":"LimitExact.Cube000","value":"0 3ef1c9e6 3ef1c9e6 bafb0b1d bafb0b1d"}
+{"key":"LimitExact.Cube001","value":"0 3f171e30 3f171e30 bb1ce6f3 3ea6c632"}
+{"key":"LimitExact.Cube002","value":"1 3f35576d 3f35576d bb3c4857 3ece876f"}
+{"key":"LimitExact.Cube003","value":"3 3f55947a 3f55947a bb5dc149 bb5dc149"}
+{"key":"LimitExact.Cube004","value":"2 3ef1c9e6 3ef1c9e6 bafb0b1d 3ef304f5"}
+{"key":"LimitExact.Cube005","value":"3 3f171e30 3f171e30 bb1ce6f3 3f0f6319"}
+{"key":"LimitExact.Cube006","value":"5 3f35576d 3f35576d bb3c4857 bb3c4857"}
+{"key":"LimitExact.Cube007","value":"6 3f55947a 3f55947a bb5dc149 bb5dc149"}
+{"key":"LimitExact.Cube008","value":"0 3ef1c9e6 3ef1c9e6 3ef704f5 bafb0b1d"}
+{"key":"LimitExact.Cube009","value":"1 3f171e30 3f171e30 bb1ce6f3 bb1ce6f3"}
+{"key":"LimitExact.Cube010","value":"2 3f35576d 3f35576d bb3c4857 bb3c4857"}
+{"key":"LimitExact.Cube011","value":"4 3f55947a 3f55947a bb5dc149 bb5dc149"}
+{"key":"LimitExact.Cube012","value":"2 3ef1c9e6 3ef1c9e6 3ef704f5 3ef304f5"}
+{"key":"LimitExact.Cube013","value":"4 3f171e30 3f171e30 bb1ce6f3 3f0f6319"}
+{"key":"LimitExact.Cube014","value":"5 3f35576d 3f35576d bb3c4857 3ef2876f"}
+{"key":"LimitExact.Cube015","value":"7 3f55947a 3f55947a bb5dc149 bb5dc149"}
+{"key":"LimitFixed.bake","value":"True"}
+{"key":"LimitFixed.lightmaps","value":"128x128 128x128"}
+{"key":"LimitFixed.Cube000","value":"0 3e8faf7c 3e8faf7c ba952f6b ba952f6b"}
+{"key":"LimitFixed.Cube001","value":"0 3eb39b5a 3eb39b5a baba7b44 3e4e8b09"}
+{"key":"LimitFixed.Cube002","value":"0 3ed78739 3ed78739 3ebb2039 3e4e4072"}
+{"key":"LimitFixed.Cube003","value":"1 3efdd826 3efdd826 bb03c7bf bb03c7bf"}
+{"key":"LimitFixed.Cube004","value":"0 3e8faf7c 3e8faf7c 3f17b568 ba952f6b"}
+{"key":"LimitFixed.Cube005","value":"0 3eb39b5a 3eb39b5a baba7b44 3f33a2c2"}
+{"key":"LimitFixed.Cube006","value":"1 3ed78739 3ed78739 badfc71f 3eaf2039"}
+{"key":"LimitFixed.Cube007","value":"1 3efdd826 3efdd826 3edef871 3eaef871"}
+{"key":"LimitFixed.Cube008","value":"0 3e8faf7c 3e8faf7c 3e976ad1 ba952f6b"}
+{"key":"LimitFixed.Cube009","value":"0 3eb39b5a 3eb39b5a baba7b44 3ee74585"}
+{"key":"LimitFixed.Cube010","value":"0 3ed78739 3ed78739 3ebb2039 3efb2039"}
+{"key":"LimitFixed.Cube011","value":"1 3efdd826 3efdd826 3f017c38 bb03c7bf"}
+{"key":"LimitMixed.bake","value":"True"}
+{"key":"LimitMixed.lightmaps","value":"128x128 128x128 128x128 128x128 128x128 128x128 128x128 128x128"}
+{"key":"LimitMixed.One000","value":"5 3e67c8fd 3e67c8fd ba70a82f ba70a82f"}
+{"key":"LimitMixed.One001","value":"5 3e90dd9f 3e90dd9f ba96691e 3e26d32e"}
+{"key":"LimitMixed.One002","value":"5 3eadd6be 3eadd6be 3e974b82 3e269704"}
+{"key":"LimitMixed.One003","value":"5 3eccbe57 3eccbe57 3e972b6b 3ecf2b6b"}
+{"key":"LimitMixed.One004","value":"5 3e67c8fd 3e67c8fd 3ef787ac ba70a82f"}
+{"key":"LimitMixed.One005","value":"5 3e90dd9f 3e90dd9f ba96691e 3f11b4cb"}
+{"key":"LimitMixed.One006","value":"5 3eadd6be 3eadd6be 3f27a5c1 3e269704"}
+{"key":"LimitMixed.One007","value":"5 3eccbe57 3eccbe57 3e972b6b 3f2f95b6"}
+{"key":"LimitMixed.One008","value":"5 3e67c8fd 3e67c8fd 3e770f58 ba70a82f"}
+{"key":"LimitMixed.One009","value":"5 3e90dd9f 3e90dd9f ba96691e 3ebb6997"}
+{"key":"LimitMixed.Two000","value":"6 3e9dbab5 3e9dbab5 baa3c440 baa3c440"}
+{"key":"LimitMixed.Two001","value":"6 3ec52962 3ec52962 baccb550 3e5e6695"}
+{"key":"LimitMixed.Two002","value":"6 3eec9810 3eec9810 3ecb0a5a 3e5e14b3"}
+{"key":"LimitMixed.Two003","value":"6 3f0b53dc 3f0b53dc 3ecadeae 3f096f57"}
+{"key":"LimitMixed.Two004","value":"6 3e9dbab5 3e9dbab5 3f27ae1e baa3c440"}
+{"key":"LimitMixed.Two005","value":"6 3ec52962 3ec52962 baccb550 3f3f99a5"}
+{"key":"LimitMixed.Two006","value":"7 3eec9810 3eec9810 baf5a661 baf5a661"}
+{"key":"LimitMixed.Two007","value":"7 3f0b53dc 3f0b53dc bb10a917 3ea2deae"}
+{"key":"LimitMixed.Two008","value":"6 3e9dbab5 3e9dbab5 3ea75c3c baa3c440"}
+{"key":"LimitMixed.Two009","value":"6 3ec52962 3ec52962 baccb550 3ef7334b"}
+{"key":"LimitMixed.Unlim000","value":"0 3ef1c9e6 3ef1c9e6 bafb0b1d bafb0b1d"}
+{"key":"LimitMixed.Unlim001","value":"0 3f171e30 3f171e30 bb1ce6f3 3ea6c632"}
+{"key":"LimitMixed.Unlim002","value":"1 3f35576d 3f35576d bb3c4857 bb3c4857"}
+{"key":"LimitMixed.Unlim003","value":"2 3f55947a 3f55947a bb5dc149 bb5dc149"}
+{"key":"LimitMixed.Unlim004","value":"0 3ef1c9e6 3ef1c9e6 3ef704f5 bafb0b1d"}
+{"key":"LimitMixed.Unlim005","value":"1 3f171e30 3f171e30 bb1ce6f3 3ef2c632"}
+{"key":"LimitMixed.Unlim006","value":"3 3f35576d 3f35576d bb3c4857 bb3c4857"}
+{"key":"LimitMixed.Unlim007","value":"4 3f55947a 3f55947a bb5dc149 bb5dc149"}
+{"key":"LimitOne.bake","value":"True"}
+{"key":"LimitOne.lightmaps","value":"128x128"}
+{"key":"LimitOne.Cube000","value":"0 3e3c4048 3e3c4048 ba4374e6 ba4374e6"}
+{"key":"LimitOne.Cube001","value":"0 3e6b505a 3e6b505a ba74521f 3e0f0bae"}
+{"key":"LimitOne.Cube002","value":"0 3e8d3036 3e8d3036 3e7edad1 3e0edad1"}
+{"key":"LimitOne.Cube003","value":"0 3ea649da 3ea649da 3e7ea6b1 3eab5359"}
+{"key":"LimitOne.Cube004","value":"0 3e3c4048 3e3c4048 3ecf9e46 ba4374e6"}
+{"key":"LimitOne.Cube005","value":"0 3e6b505a 3e6b505a ba74521f 3ef785d7"}
+{"key":"LimitOne.Cube006","value":"0 3e8d3036 3e8d3036 3e7edad1 3f0fb6b4"}
+{"key":"LimitOne.Cube007","value":"0 3ea649da 3ea649da 3f0ba9ac 3f0fa9ac"}
+{"key":"LimitOne.Cube008","value":"0 3e3c4048 3e3c4048 3e4f3c8b ba4374e6"}
+{"key":"LimitOne.Cube009","value":"0 3e6b505a 3e6b505a ba74521f 3e9f85d7"}
+{"key":"LimitOne.Cube010","value":"0 3e8d3036 3e8d3036 3f0bb6b4 3e0edad1"}
+{"key":"LimitOne.Cube011","value":"0 3ea649da 3ea649da 3f17a9ac 3eab5359"}
+{"key":"LimitOne.Cube012","value":"0 3e3c4048 3e3c4048 3f1bcf23 ba4374e6"}
+{"key":"LimitOne.Cube013","value":"0 3e6b505a 3e6b505a ba74521f 3f27c2eb"}
+{"key":"LimitOne.Cube014","value":"0 3e8d3036 3e8d3036 3e7edad1 3f41b6b4"}
+{"key":"LimitOne.Cube015","value":"0 3ea649da 3ea649da 3f0ba9ac 3f49a9ac"}
+{"key":"LimitOverflow.bake","value":"True"}
+{"key":"LimitOverflow.lightmaps","value":"32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32 32x32"}
+{"key":"LimitOverflow.Over000","value":"0 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over001","value":"1 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over002","value":"4 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over003","value":"5 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over004","value":"16 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over005","value":"18 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over006","value":"19 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over007","value":"28 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over008","value":"30 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over009","value":"31 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over010","value":"2 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over011","value":"3 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over012","value":"6 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over013","value":"7 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over014","value":"17 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over015","value":"20 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over016","value":"21 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over017","value":"29 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over018","value":"32 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over019","value":"33 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over020","value":"8 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over021","value":"9 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over022","value":"12 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over023","value":"13 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over024","value":"22 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over025","value":"24 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over026","value":"25 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over027","value":"34 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over028","value":"36 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over029","value":"37 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over030","value":"10 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over031","value":"11 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over032","value":"14 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over033","value":"15 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over034","value":"23 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over035","value":"26 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over036","value":"27 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over037","value":"35 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over038","value":"38 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitOverflow.Over039","value":"39 3f71c9e6 3f71c9e6 bb7b0b1d bb7b0b1d"}
+{"key":"LimitProbeLit.bake","value":"True"}
+{"key":"LimitProbeLit.lightmaps","value":"128x128"}
+{"key":"LimitProbeLit.Lit000","value":"0 3ea756c0 3ea756c0 baadbe74 baadbe74"}
+{"key":"LimitProbeLit.Lit001","value":"0 3ed12c70 3ed12c70 bad92e11 3e6e4da4"}
+{"key":"LimitProbeLit.Lit002","value":"0 3efb0220 3efb0220 3ed6fb62 3e6df6c5"}
+{"key":"LimitProbeLit.Lit003","value":"0 3f13d0e5 3f13d0e5 3ed6cd0d 3f116687"}
+{"key":"LimitProbeLit.Lit004","value":"0 3ea756c0 3ea756c0 3eaf5242 baadbe74"}
+{"key":"LimitProbeLit.Lit005","value":"0 3ed12c70 3ed12c70 bad92e11 3f039369"}
+{"key":"LimitProbeLit.Probe000","value":"65534 3ef1c9e6 3ef1c9e6 bafb0b1d bafb0b1d"}
+{"key":"LimitProbeLit.Probe001","value":"65534 3f171e30 3f171e30 bb1ce6f3 3ea6c632"}
+{"key":"LimitProbeLit.Probe002","value":"65534 3f35576d 3f35576d bb3c4857 3ece876f"}
+{"key":"LimitProbeLit.Probe003","value":"65534 3f55947a 3f55947a bb5dc149 bb5dc149"}
+{"key":"LimitProbeLit.Probe004","value":"65534 3ef1c9e6 3ef1c9e6 bafb0b1d 3ef304f5"}
+{"key":"LimitProbeLit.Probe005","value":"65534 3f171e30 3f171e30 bb1ce6f3 3f0f6319"}
+{"key":"LimitProbeLit.Probe006","value":"65534 3f35576d 3f35576d bb3c4857 bb3c4857"}
+{"key":"LimitProbeLit.Probe007","value":"65534 3f55947a 3f55947a bb5dc149 bb5dc149"}
+{"key":"LimitProbeLit.Probe008","value":"65534 3ef1c9e6 3ef1c9e6 3ef704f5 bafb0b1d"}
+{"key":"LimitProbeLit.Probe009","value":"65534 3f171e30 3f171e30 bb1ce6f3 bb1ce6f3"}
+{"key":"LimitProbeLit.Probe010","value":"65534 3f35576d 3f35576d bb3c4857 bb3c4857"}
+{"key":"LimitProbeLit.Probe011","value":"65534 3f55947a 3f55947a bb5dc149 bb5dc149"}
+{"key":"LimitTwo.bake","value":"True"}
+{"key":"LimitTwo.lightmaps","value":"128x128 128x128"}
+{"key":"LimitTwo.Cube000","value":"0 3e83e6a8 3e83e6a8 ba88f31e ba88f31e"}
+{"key":"LimitTwo.Cube001","value":"0 3ea4e052 3ea4e052 baab2fe5 3e3ea9a0"}
+{"key":"LimitTwo.Cube002","value":"0 3ec5d9fc 3ec5d9fc 3eab3293 3e3e6527"}
+{"key":"LimitTwo.Cube003","value":"1 3ee9066d 3ee9066d baf1f1c5 baf1f1c5"}
+{"key":"LimitTwo.Cube004","value":"0 3e83e6a8 3e83e6a8 3f0bbb86 ba88f31e"}
+{"key":"LimitTwo.Cube005","value":"0 3ea4e052 3ea4e052 3eab54d0 3f3baa68"}
+{"key":"LimitTwo.Cube006","value":"1 3ec5d9fc 3ec5d9fc bacd6cac 3e9f3293"}
+{"key":"LimitTwo.Cube007","value":"1 3ee9066d 3ee9066d 3ecf0e0e 3e9f0e0e"}
+{"key":"LimitTwo.Cube008","value":"0 3e83e6a8 3e83e6a8 3e8b770d ba88f31e"}
+{"key":"LimitTwo.Cube009","value":"0 3ea4e052 3ea4e052 baab2fe5 3ed354d0"}
+{"key":"LimitTwo.Cube010","value":"0 3ec5d9fc 3ec5d9fc 3eab3293 3eeb3293"}
+{"key":"LimitTwo.Cube011","value":"1 3ee9066d 3ee9066d 3eef0e0e baf1f1c5"}
+{"key":"LimitTwo.Cube012","value":"0 3e83e6a8 3e83e6a8 ba88f31e 3f23bb86"}
+{"key":"LimitTwo.Cube013","value":"0 3ea4e052 3ea4e052 3f2baa68 3f3baa68"}
+{"key":"LimitTwo.Cube014","value":"1 3ec5d9fc 3ec5d9fc bacd6cac 3f15994a"}
+{"key":"LimitTwo.Cube015","value":"1 3ee9066d 3ee9066d 3ecf0e0e 3f1f8707"}
+{"key":"complete","value":"1"}

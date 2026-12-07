@@ -25,7 +25,7 @@ namespace UnityEngine
     /// by light probes (Receive Global Illumination) go after the others into atlases of their own
     /// that are no lightmaps. A renderer that cannot be laid out (no mesh, a
     /// submesh that is not triangles) is left out and named; Lightmap Parameters that cannot be
-    /// read, a built-in one other than Default-Medium or one with Limit Lightmap Count, and a
+    /// read, a built-in one other than Default-Medium, and a
     /// lightmapped Terrain, and lightmap UVs that span no area (a mesh without UVs) or are not
     /// numbers leave the scene without a layout (said once). A renderer with Scale In Lightmap 0
     /// takes its place in the layout without a lightmap (index 0xFFFE). A layout an earlier bake
@@ -86,7 +86,7 @@ namespace UnityEngine
                             AntiAliasingSamples = b.Int("antiAliasingSamples", 2),
                             Pushoff = b.Float("pushoff", 0.0001f),
                             BakedLightmapTag = b.Int("bakedLightmapTag", -1),
-                            MaxLightmapCount = b.Int("limitLightmapCount", 0) != 0 ? b.Int("maxLightmapCount", 1) : 0,
+                            MaxLightmapCount = b.Int("limitLightmapCount", 0) != 0 ? Math.Max(1, b.Int("maxLightmapCount", 1)) : 0,
                         };
                     }
                 }
@@ -94,7 +94,11 @@ namespace UnityEngine
                 s_Parameters[key] = read;
             }
             if (read == null) why = "Lightmap Parameters that cannot be read";
-            else if (read.Value.MaxLightmapCount != 0) { why = "Lightmap Parameters with Limit Lightmap Count (not supported)"; return null; }
+            else if (read.Value.MaxLightmapCount != 0 && !Compat.BakeFilesMeasured)
+            {
+                why = "Lightmap Parameters with Limit Lightmap Count (measured only for Unity 6000.0)";
+                return null;
+            }
             return read;
         }
 
