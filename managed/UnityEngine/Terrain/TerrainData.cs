@@ -460,10 +460,19 @@ namespace UnityEngine
             }
         }
 
+        /// <summary>Unity's <c>UnpackHeightmap</c> in URP (<c>Common.hlsl</c>) and built-in
+        /// (<c>UnityCG.cginc</c>) decodes <c>(r + g * 256) / 257</c> under <c>SHADER_API_VULKAN</c>,
+        /// matching little-endian 16-bit samples stored as <c>R8G8_UNorm</c> (<c>RG16</c>); OpenGL
+        /// Core and Metal read <c>R16_UNorm</c> (<c>height.r</c>) directly.</summary>
+        internal static bool HeightmapUsesSplitR8G8 => SystemInfo.graphicsDeviceType == Rendering.GraphicsDeviceType.Vulkan;
+
         RenderTexture MakeHeightmapTexture()
         {
             int n = m_Resolution;
-            var rt = new RenderTexture(n, n, 0, GraphicsFormat.R16_UNorm)
+            bool splitR8G8 = HeightmapUsesSplitR8G8;
+            var rtFormat = splitR8G8 ? GraphicsFormat.R8G8_UNorm : GraphicsFormat.R16_UNorm;
+            var uploadFormat = splitR8G8 ? TextureFormat.RG16 : TextureFormat.R16;
+            var rt = new RenderTexture(n, n, 0, rtFormat)
             {
                 name = "TerrainHeightMap",
                 useMipMap = false,
@@ -474,10 +483,11 @@ namespace UnityEngine
                 hideFlags = (HideFlags)125,
             };
             rt.Create();
-            if (m_HeightmapUpload == null || m_HeightmapUpload.width != n || m_HeightmapUpload.height != n)
+            if (m_HeightmapUpload == null || m_HeightmapUpload.width != n || m_HeightmapUpload.height != n
+                || m_HeightmapUpload.format != uploadFormat)
             {
                 if (m_HeightmapUpload != null) DestroyImmediate(m_HeightmapUpload);
-                m_HeightmapUpload = new Texture2D(n, n, TextureFormat.R16, false, true)
+                m_HeightmapUpload = new Texture2D(n, n, uploadFormat, false, true)
                 {
                     filterMode = FilterMode.Point,
                     wrapMode = TextureWrapMode.Clamp,

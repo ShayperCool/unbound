@@ -214,9 +214,9 @@ namespace UnityEngine
             }
         }
 
-        public static GraphicsFormat heightmapFormat => GraphicsFormat.R16_UNorm;
-        public static TextureFormat heightmapTextureFormat => TextureFormat.R16;
-        public static RenderTextureFormat heightmapRenderTextureFormat => RenderTextureFormat.R16;
+        public static GraphicsFormat heightmapFormat => TerrainData.HeightmapUsesSplitR8G8 ? GraphicsFormat.R8G8_UNorm : GraphicsFormat.R16_UNorm;
+        public static TextureFormat heightmapTextureFormat => TerrainData.HeightmapUsesSplitR8G8 ? TextureFormat.RG16 : TextureFormat.R16;
+        public static RenderTextureFormat heightmapRenderTextureFormat => TerrainData.HeightmapUsesSplitR8G8 ? RenderTextureFormat.RG16 : RenderTextureFormat.R16;
         /// <summary>The normal map's formats (Unity 6000.0.71f1: tests/projects/terrainnormalmap
         /// format.*): 10-bit channels, and no TextureFormat (value 0).</summary>
         public static GraphicsFormat normalmapFormat => GraphicsFormat.A2B10G10R10_UNormPack32;

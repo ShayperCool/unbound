@@ -33,6 +33,8 @@ namespace UnityEngine
             internal byte[][] State;
             /// <summary>A node's mesh per edge mask, made when first drawn so.</summary>
             internal readonly Dictionary<long, Mesh> Meshes = new Dictionary<long, Mesh>();
+            /// <summary>Cached per-patch instancing property dictionary keyed by (level, z, x).</summary>
+            internal readonly Dictionary<long, Dictionary<int, object>> InstanceProperties = new Dictionary<long, Dictionary<int, object>>();
             /// <summary>The connected tiles: x - 1, x + 1, z + 1, z - 1.</summary>
             internal readonly PatchTree[] Neighbours = new PatchTree[4];
 
@@ -55,6 +57,8 @@ namespace UnityEngine
         /// <summary>The index lists of a patch per edge mask (bit 1: the x = 0 edge is whole, 2: x =
         /// 16, 4: z = 16, 8: z = 0; a cleared bit folds that edge's odd vertices onto even ones).</summary>
         static readonly int[][] s_PatchIndices = new int[16][];
+        static readonly Mesh[] s_InstancedPatchMeshes = new Mesh[16];
+        static readonly DrawSetup s_InstancedPatchSetup = new DrawSetup { Instances = 1, MeshInstance = 0, MeshInstanceCount = 1 };
         static readonly List<Terrain> s_Group = new List<Terrain>();
         /// <summary>The group update a tile last joined, so joining is a compare, not a search.</summary>
         static int s_GroupStamp;
@@ -177,6 +181,8 @@ namespace UnityEngine
             {
                 Tree = tree, Terrain = terrain, Data = data, Origin = origin, Model = Matrix4x4.Translate(origin),
                 BaseDistance = SqrBaseMapDistance(camera.Orthographic, m_BaseMaterial != null, terrain.basemapDistance),
+                PassesInstanced = m_PassesInstanced,
+                BaseInstanced = m_BaseInstanced,
             };
             CollectNode(ref patches, tree.Levels, 0, 0, camera, into);
         }
@@ -199,6 +205,8 @@ namespace UnityEngine
             internal Vector3 Origin;
             internal Matrix4x4 Model;
             internal float BaseDistance;
+            internal bool PassesInstanced;
+            internal bool BaseInstanced;
         }
 
         /// <summary>Adds the drawn nodes under a node, walking down only through split ones.</summary>
@@ -212,9 +220,23 @@ namespace UnityEngine
                 var bounds = tree.Bounds[level][index];
                 bounds.center += patches.Origin;
                 bool near = DrawsSplats(bounds, camera.Position, patches.BaseDistance);
-                var mesh = PatchMesh(tree, patches.Terrain, patches.Data, level, x, z, EdgeMask(tree, level, x, z));
-                FrameBuilder.AddMeshDraws(this, mesh, patches.Model, Color.white, camera, into,
-                    firstMaterial: near ? 0 : m_Passes.Length, materialCount: near ? m_Passes.Length : 1);
+                int mask = EdgeMask(tree, level, x, z);
+                bool instanced = near ? patches.PassesInstanced : patches.BaseInstanced;
+                if (instanced)
+                {
+                    var mesh = InstancedPatchMesh(mask);
+                    var props = PatchInstanceProperties(tree, level, x, z);
+                    FrameBuilder.AddMeshDraws(this, mesh, patches.Model, Color.white, camera, into,
+                        properties: props,
+                        firstMaterial: near ? 0 : m_Passes.Length, materialCount: near ? m_Passes.Length : 1,
+                        setup: s_InstancedPatchSetup);
+                }
+                else
+                {
+                    var mesh = PatchMesh(tree, patches.Terrain, patches.Data, level, x, z, mask);
+                    FrameBuilder.AddMeshDraws(this, mesh, patches.Model, Color.white, camera, into,
+                        firstMaterial: near ? 0 : m_Passes.Length, materialCount: near ? m_Passes.Length : 1);
+                }
             }
             else if (state == Split)
                 for (int c = 0; c < 4; c++) CollectNode(ref patches, level - 1, x * 2 + (c & 1), z * 2 + (c >> 1), camera, into);
@@ -583,6 +605,49 @@ namespace UnityEngine
             mesh.UpdateBounds();
             tree.Meshes[key] = mesh;
             return mesh;
+        }
+
+        /// <summary>Shared 17 × 17 grid mesh for instanced terrain patches (<c>positionOS.xy</c>
+        /// holds the 0..16 cell vertex coordinates read by <c>TerrainInstancing</c>) with edge-fold
+        /// mask <paramref name="mask"/>.</summary>
+        static Mesh InstancedPatchMesh(int mask)
+        {
+            var mesh = s_InstancedPatchMeshes[mask];
+            if (mesh != null) return mesh;
+            var vertices = new Vector3[PatchVertices * PatchVertices];
+            var normals = new Vector3[vertices.Length];
+            var uvs = new Vector2[vertices.Length];
+            float inv = 1f / PatchCells;
+            for (int j = 0; j < PatchVertices; j++)
+                for (int i = 0; i < PatchVertices; i++)
+                {
+                    int v = j * PatchVertices + i;
+                    vertices[v] = new Vector3(i, j, 0f);
+                    normals[v] = Vector3.up;
+                    uvs[v] = new Vector2(i * inv, j * inv);
+                }
+            using (ObjectRegistry.AsAssets())
+                mesh = new Mesh { name = "Terrain instanced patch", hideFlags = HideFlags.HideAndDontSave };
+            mesh.vertices = vertices;
+            mesh.normals = normals;
+            mesh.uv = uvs;
+            mesh.SetTriangles(PatchIndices(mask), 0, true);
+            mesh.UpdateBounds();
+            return s_InstancedPatchMeshes[mask] = mesh;
+        }
+
+        /// <summary>Cached per-patch <c>_TerrainPatchInstanceData</c> (<c>(xBase, yBase, skipScale, 0)</c>)
+        /// for node (<paramref name="level"/>, <paramref name="x"/>, <paramref name="z"/>).</summary>
+        static Dictionary<int, object> PatchInstanceProperties(PatchTree tree, int level, int x, int z)
+        {
+            long key = ((long)level << 40) | ((long)z << 20) | (uint)x;
+            if (tree.InstanceProperties.TryGetValue(key, out var props)) return props;
+            props = new Dictionary<int, object>(1)
+            {
+                [InstancedIds.PatchInstanceData] = new Vector4(x * PatchCells, z * PatchCells, 1 << level, 0f),
+            };
+            tree.InstanceProperties[key] = props;
+            return props;
         }
 
         /// <summary>Two triangles a cell across its (x, z)-(x + 1, z + 1) diagonal, an edge next to

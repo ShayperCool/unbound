@@ -45,6 +45,18 @@ namespace UnityEngine
         /// from: it is made again only when they change.</summary>
         TerrainData m_HolesData;
         int m_HolesVersion = -1;
+        /// <summary>Cached instanced-terrain state for the current materials and height/normal textures.</summary>
+        int m_InstancedMaterialStamp;
+        int m_CheckedInstancedStamp = -1;
+        bool m_PassesOfferInstancing;
+        bool m_BaseOffersInstancing;
+        bool m_PassesInstanced;
+        bool m_BaseInstanced;
+        int m_BoundInstancedStamp = -1;
+        RenderTexture m_BoundHeightmap;
+        RenderTexture m_BoundNormalmap;
+        int m_BoundHeightmapResolution;
+        Vector3 m_BoundTerrainSize;
         internal static readonly HashSet<string> s_Warned = new HashSet<string>();
 
         internal static TerrainRenderer For(Terrain terrain)
@@ -83,6 +95,7 @@ namespace UnityEngine
                 if (m_Passes.Length > 0)
                 {
                     UpdateBaseMaps(data);
+                    UpdateInstancedTerrain(terrain, data);
                     // Each patch draws its single submesh with every splat pass, or with the base
                     // map material (TerrainBaseMap.cs).
                     m_Materials = m_DrawMaterials;
@@ -505,6 +518,7 @@ namespace UnityEngine
             foreach (var old in m_Passes) if (old != null) DestroyImmediate(old);
             m_Passes = materials;
             UpdateBaseMaterials(template, data);
+            m_InstancedMaterialStamp++;
             m_TemplateVersion = template.m_Version;
         }
 
@@ -523,7 +537,106 @@ namespace UnityEngine
                 SetHoles(material, data);
             }
             RefreshBaseMaterials(template, data);
+            m_InstancedMaterialStamp++;
             m_TemplateVersion = template.m_Version;
+        }
+
+        /// <summary>Binds instanced terrain heightmap, normalmap, and scale parameters onto the
+        /// splat and base-map materials when <see cref="Terrain.drawInstanced"/> is enabled and
+        /// their shaders offer an <c>INSTANCING_ON</c> variant.</summary>
+        void UpdateInstancedTerrain(Terrain terrain, TerrainData data)
+        {
+            if (!terrain.drawInstanced || !Compat.TerrainInstancedRenderingMeasured || !SystemInfo.supportsInstancing)
+            {
+                m_PassesInstanced = false;
+                m_BaseInstanced = false;
+                return;
+            }
+            if (m_CheckedInstancedStamp != m_InstancedMaterialStamp)
+            {
+                bool passesOk = m_Passes.Length > 0;
+                bool transient = false;
+                for (int p = 0; p < m_Passes.Length; p++)
+                {
+                    var shader = m_Passes[p]?.shader;
+                    if (shader == null)
+                    {
+                        passesOk = false;
+                        break;
+                    }
+                    var decl = ShaderDeclarations.Of(shader);
+                    transient |= decl.Transient;
+                    if (!ShaderDeclarations.AnyPassOffers(shader, ShaderDeclarations.InstancingKeyword))
+                    {
+                        passesOk = false;
+                        break;
+                    }
+                }
+                m_PassesOfferInstancing = passesOk;
+                var baseShader = m_BaseMaterial?.shader;
+                if (baseShader != null) transient |= ShaderDeclarations.Of(baseShader).Transient;
+                m_BaseOffersInstancing = baseShader != null && ShaderDeclarations.AnyPassOffers(baseShader, ShaderDeclarations.InstancingKeyword);
+                if (!transient) m_CheckedInstancedStamp = m_InstancedMaterialStamp;
+            }
+            if (!m_PassesOfferInstancing && !m_BaseOffersInstancing)
+            {
+                m_PassesInstanced = false;
+                m_BaseInstanced = false;
+                return;
+            }
+            var heightmap = data.heightmapTexture;
+            var normalmap = terrain.normalmapTexture;
+            if (heightmap == null || normalmap == null)
+            {
+                m_PassesInstanced = false;
+                m_BaseInstanced = false;
+                return;
+            }
+            m_PassesInstanced = m_PassesOfferInstancing;
+            m_BaseInstanced = m_BaseOffersInstancing;
+            int res = data.heightmapResolution;
+            var size = data.size;
+            if (m_BoundInstancedStamp == m_InstancedMaterialStamp
+                && ReferenceEquals(m_BoundHeightmap, heightmap)
+                && ReferenceEquals(m_BoundNormalmap, normalmap)
+                && m_BoundHeightmapResolution == res
+                && m_BoundTerrainSize == size)
+                return;
+            float invRes = 1f / res;
+            float invCells = 1f / Math.Max(1, res - 1);
+            var recipSize = new Vector4(invRes, invRes, invCells, invCells);
+            var scale = data.heightmapScale;
+            // TerrainData.heightmapTexture stores raw 0..32766 in R16_UNorm (max normalized value 32766/65535);
+            // scaling heightmapScale.y by 65535/32766 reconstructs full [0, size.y] after UnpackHeightmap.
+            const float MaxNormalizedHeight = TerrainData.MaxHeight / 65535f;
+            var hmScale = new Vector4(scale.x, scale.y / MaxNormalizedHeight, scale.z, 0f);
+            if (m_PassesInstanced)
+                for (int p = 0; p < m_Passes.Length; p++)
+                    BindInstancedMaterial(m_Passes[p], heightmap, normalmap, recipSize, hmScale);
+            if (m_BaseInstanced && m_BaseMaterial != null)
+                BindInstancedMaterial(m_BaseMaterial, heightmap, normalmap, recipSize, hmScale);
+            m_BoundInstancedStamp = m_InstancedMaterialStamp;
+            m_BoundHeightmap = heightmap;
+            m_BoundNormalmap = normalmap;
+            m_BoundHeightmapResolution = res;
+            m_BoundTerrainSize = size;
+        }
+
+        static void BindInstancedMaterial(Material material, RenderTexture heightmap, RenderTexture normalmap, Vector4 recipSize, Vector4 hmScale)
+        {
+            material.SetTexture(InstancedIds.HeightmapTexture, heightmap);
+            material.SetTexture(InstancedIds.NormalmapTexture, normalmap);
+            material.SetVector(InstancedIds.HeightmapRecipSize, recipSize);
+            material.SetVector(InstancedIds.HeightmapScale, hmScale);
+        }
+
+        static class InstancedIds
+        {
+            internal static readonly int HeightmapTexture = Shader.PropertyToID("_TerrainHeightmapTexture");
+            internal static readonly int NormalmapTexture = Shader.PropertyToID("_TerrainNormalmapTexture");
+            internal static readonly int HeightmapRecipSize = Shader.PropertyToID("_TerrainHeightmapRecipSize");
+            internal static readonly int HeightmapScale = Shader.PropertyToID("_TerrainHeightmapScale");
+            internal static readonly int PatchInstanceData = Shader.PropertyToID("_TerrainPatchInstanceData");
         }
 
         /// <summary>A terrain with holes cuts them out of every material it draws with.</summary>
@@ -688,6 +801,12 @@ namespace UnityEngine
             m_Passes = Array.Empty<Material>();
             DestroyBaseMaterials();
             ReleaseBaseMaps();
+            m_BoundHeightmap = null;
+            m_BoundNormalmap = null;
+            m_BoundInstancedStamp = -1;
+            m_CheckedInstancedStamp = -1;
+            m_PassesInstanced = false;
+            m_BaseInstanced = false;
             if (m_Holes != null) DestroyImmediate(m_Holes);
             DestroyDetails();
             DestroyPatches();

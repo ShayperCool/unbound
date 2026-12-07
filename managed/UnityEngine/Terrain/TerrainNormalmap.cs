@@ -11,10 +11,12 @@ namespace UnityEngine
     /// from the first, bilinear, clamped, hidden and not saved (HideFlags 125). Each texel holds the
     /// heightmap's normal at that sample: the Sobel gradient of the heights (weights 1, 2, 1 across,
     /// edges clamped) in world units (the terrain's height over its cell size on each axis), the
-    /// normal (-dx, 1, -dz) normalized, stored as n * 0.5 + 0.5 in 8 bits (R x, G up, B z, alpha
-    /// one). Height changes reach it at the next camera render (measured with one that did not
-    /// show the terrain; Unbound refreshes it as cameras collect the terrain's draws, which they
-    /// do whether it is on screen or not), not when they are made.
+    /// normal (-dx, 1, -dz) normalized and uploaded as floats n * 0.5 + 0.5 (R x, G up, B z, alpha
+    /// one) into the 10-bit A2B10G10R10_UNormPack32 render texture (within the terrainnormalmap
+    /// readback step, and matching instanced terrain grazing shading to 1/255 in scenecolor and
+    /// terraininstanced). Height changes reach it at the next camera render (measured with one that
+    /// did not show the terrain; Unbound refreshes it as cameras collect the terrain's draws, which
+    /// they do whether it is on screen or not), not when they are made.
     /// The Editor draws it on its GPU: one value in about seven is one 8-bit step from this rule
     /// (the probe compares within that step). The other devices and releases are unmeasured.
     /// A map first read after its heights changed holds the heights from before (as of instancing
@@ -27,7 +29,7 @@ namespace UnityEngine
     {
         RenderTexture m_Normalmap;
         Texture2D m_NormalmapSource;
-        Color32[] m_NormalmapTexels;
+        Color[] m_NormalmapColors;
         TerrainData m_NormalmapData;
         internal int m_NormalmapVersion;
         /// <summary>An enabled terrain loaded with instancing on has its map from then on.</summary>
@@ -38,7 +40,20 @@ namespace UnityEngine
 
         /// <summary>The normal map and its texels, when made (tests).</summary>
         internal RenderTexture NormalmapIfMade => m_Normalmap;
-        internal Color32[] NormalmapTexelsIfMade => m_NormalmapTexels;
+        internal Color32[] NormalmapTexelsIfMade
+        {
+            get
+            {
+                if (m_NormalmapColors == null) return null;
+                var texels = new Color32[m_NormalmapColors.Length];
+                for (int i = 0; i < texels.Length; i++)
+                {
+                    var c = m_NormalmapColors[i];
+                    texels[i] = new Color32((byte)(c.r * 255 + 0.5f), (byte)(c.g * 255 + 0.5f), (byte)(c.b * 255 + 0.5f), 255);
+                }
+                return texels;
+            }
+        }
 
         /// <summary>The normal map of an instanced terrain (null otherwise; see the class).</summary>
         public RenderTexture normalmapTexture
@@ -91,8 +106,8 @@ namespace UnityEngine
                     hideFlags = (HideFlags)125,
                 };
                 m_Normalmap.Create();
-                // The 8-bit normals, widened to the render texture's 10 bits by the copy.
-                m_NormalmapSource = new Texture2D(resolution, resolution, TextureFormat.RGBA32, false, true)
+                // Full-precision floats quantized to 10-bit UNORM by the blit into A2B10G10R10_UNormPack32.
+                m_NormalmapSource = new Texture2D(resolution, resolution, TextureFormat.RGBAFloat, false, true)
                 {
                     filterMode = FilterMode.Point,
                     wrapMode = TextureWrapMode.Clamp,
@@ -107,10 +122,10 @@ namespace UnityEngine
         {
             var data = m_TerrainData;
             int resolution = m_Normalmap.width;
-            if (m_NormalmapTexels == null || m_NormalmapTexels.Length != resolution * resolution)
-                m_NormalmapTexels = new Color32[resolution * resolution];
-            NormalmapTexels(data, resolution, m_NormalmapTexels);
-            m_NormalmapSource.SetPixelData(m_NormalmapTexels, 0);
+            if (m_NormalmapColors == null || m_NormalmapColors.Length != resolution * resolution)
+                m_NormalmapColors = new Color[resolution * resolution];
+            NormalmapColors(data, resolution, m_NormalmapColors, null);
+            m_NormalmapSource.SetPixelData(m_NormalmapColors, 0);
             m_NormalmapSource.Apply(false);
             // Blit makes its destination the active render texture: the script's stays active.
             var active = RenderTexture.SaveActive();
@@ -126,7 +141,7 @@ namespace UnityEngine
             if (m_NormalmapSource != null) Object.DestroyImmediate(m_NormalmapSource);
             m_Normalmap = null;
             m_NormalmapSource = null;
-            m_NormalmapTexels = null;
+            m_NormalmapColors = null;
             m_NormalmapData = null;
         }
 
@@ -135,11 +150,11 @@ namespace UnityEngine
         internal static Color32[] NormalmapTexels(TerrainData data, int resolution)
         {
             var texels = new Color32[resolution * resolution];
-            NormalmapTexels(data, resolution, texels);
+            NormalmapColors(data, resolution, null, texels);
             return texels;
         }
 
-        static void NormalmapTexels(TerrainData data, int resolution, Color32[] texels)
+        static void NormalmapColors(TerrainData data, int resolution, Color[] colors, Color32[] texels)
         {
             var size = data.size;
             float cells = Mathf.Max(1, resolution - 1);
@@ -155,7 +170,11 @@ namespace UnityEngine
                         H(x, y - 1), H(x, y + 1),
                         H(x + 1, y - 1), H(x + 1, y), H(x + 1, y + 1),
                         cellX, cellZ);
-                    texels[y * resolution + x] = new Color32(Channel(n.x), Channel(n.y), Channel(n.z), 255);
+                    int idx = y * resolution + x;
+                    if (colors != null)
+                        colors[idx] = new Color(Mathf.Clamp01(n.x * 0.5f + 0.5f), Mathf.Clamp01(n.y * 0.5f + 0.5f), Mathf.Clamp01(n.z * 0.5f + 0.5f), 1f);
+                    if (texels != null)
+                        texels[idx] = new Color32(Channel(n.x), Channel(n.y), Channel(n.z), 255);
                 }
             }
         }

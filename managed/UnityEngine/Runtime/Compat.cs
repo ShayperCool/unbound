@@ -2059,6 +2059,14 @@ namespace Unbound.Runtime
         internal const string TerrainTexturesFamily = "6000.0";
         internal static bool TerrainTexturesMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Instanced terrain heightmap rendering (<see cref="UnityEngine.Terrain.drawInstanced"/>
+        /// drawing shared patch grids with <c>INSTANCING_ON</c>, <c>_TerrainHeightmapTexture</c>,
+        /// <c>_TerrainNormalmapTexture</c>, <c>_TerrainHeightmapRecipSize</c>,
+        /// <c>_TerrainHeightmapScale</c>, and per-patch <c>_TerrainPatchInstanceData</c>) measured
+        /// on Unity 6000.0.71f1. Other release families retain the mesh-patch fallback.</summary>
+        internal const string TerrainInstancedRenderingFamily = "6000.0";
+        internal static bool TerrainInstancedRenderingMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Terrain paint context, brush utilities, detail brush helpers, and sprite
         /// metadata (<c>UnityEngine.TerrainTools.BrushTransform</c>, <c>PaintContext</c>,
         /// <c>TerrainPaintUtility</c>, <c>UnityEditor.TerrainTools.TerrainPaintUtilityEditor</c>,

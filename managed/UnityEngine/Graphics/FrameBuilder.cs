@@ -312,7 +312,8 @@ namespace Unbound.Runtime
 
         /// <summary>Adds one draw per submesh/material pair of a mesh renderer.</summary>
         internal static void AddMeshDraws(Renderer renderer, Mesh mesh, Matrix4x4 model, Color color, CameraContext camera, List<DrawItem> into, Texture mainTexture = null,
-            Dictionary<int, object> properties = null, int firstMaterial = 0, int materialCount = -1, DrawTint tint = DrawTint.None, bool fallbackSingleMaterial = false)
+            Dictionary<int, object> properties = null, int firstMaterial = 0, int materialCount = -1, DrawTint tint = DrawTint.None, bool fallbackSingleMaterial = false,
+            DrawSetup? setup = null)
         {
             var materials = renderer.m_Materials;
             int end = materialCount < 0 ? materials.Length : Math.Min(materials.Length, firstMaterial + materialCount);
@@ -354,6 +355,7 @@ namespace Unbound.Runtime
                     Groups = groups,
                     Renderer = renderer,
                     Properties = properties,
+                    Setup = setup,
                 });
             }
         }
@@ -1525,6 +1527,8 @@ namespace Unbound.Runtime
         static readonly int[] s_PerObjectLightIds = { s_LightDataId, s_LightIndicesId };
         const int MaxPerObjectLights = 8;
 
+        static readonly Dictionary<(Renderer Renderer, MaterialPropertyBlock Block), Dictionary<int, object>> s_RendererBaseLights =
+            new Dictionary<(Renderer, MaterialPropertyBlock), Dictionary<int, object>>();
         static readonly Dictionary<(Renderer Renderer, Dictionary<int, object> Own, MaterialPropertyBlock Block), Dictionary<int, object>> s_RendererLights =
             new Dictionary<(Renderer, Dictionary<int, object>, MaterialPropertyBlock), Dictionary<int, object>>();
         static readonly Dictionary<(Dictionary<int, object> Own, Bounds Bounds, int Layer, int Offset, int Count), Dictionary<int, object>> s_QueuedLights =
@@ -1550,6 +1554,7 @@ namespace Unbound.Runtime
         /// <summary>The same for the draws at <paramref name="order"/>'s places, in that order.</summary>
         internal static void ApplyPerObjectLights(CullingData data, List<DrawItem> items, ReadOnlySpan<int> order, int mainLight, bool lightmaps)
         {
+            s_RendererBaseLights.Clear();
             s_RendererLights.Clear();
             s_QueuedLights.Clear();
             try
@@ -1566,17 +1571,31 @@ namespace Unbound.Runtime
                         var key = (r, item.Properties, block);
                         if (!s_RendererLights.TryGetValue(key, out var merged))
                         {
-                            bool lightmapped = lightmaps && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE;
-                            Dictionary<int, object> perObject;
-                            if (measuredIndices && Culling.TryGetRendererLights(data, r, out int offset, out int count) && (!lightmapped || !data.HasSubtractiveLight))
-                                perObject = PerObjectLightsFromSlice(data, r.m_GameObject.m_Layer, lightmapped, mainLight, offset, count);
+                            var baseKey = (r, block);
+                            if (!s_RendererBaseLights.TryGetValue(baseKey, out var baseLights))
+                            {
+                                bool lightmapped = lightmaps && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE;
+                                if (measuredIndices && Culling.TryGetRendererLights(data, r, out int offset, out int count) && (!lightmapped || !data.HasSubtractiveLight))
+                                    baseLights = PerObjectLightsFromSlice(data, r.m_GameObject.m_Layer, lightmapped, mainLight, offset, count);
+                                else
+                                    baseLights = PerObjectLights(data, r.bounds, r.m_GameObject.m_Layer, lightmapped, mainLight,
+                                        measuredIndices ? Culling.RendererLightOffset(data, r) : 0);
+                                if (block != null)
+                                    foreach (int id in s_PerObjectLightIds)
+                                        if (block.m_Values.TryGetValue(id, out var value)) baseLights[id] = value;
+                                s_RendererBaseLights[baseKey] = baseLights;
+                            }
+                            if (item.Properties == null || item.Properties.Count == 0)
+                                merged = baseLights;
                             else
-                                perObject = PerObjectLights(data, r.bounds, r.m_GameObject.m_Layer, lightmapped, mainLight,
-                                    measuredIndices ? Culling.RendererLightOffset(data, r) : 0);
-                            merged = OverOwnValues(perObject, item.Properties);
-                            if (block != null)
-                                foreach (int id in s_PerObjectLightIds)
-                                    if (block.m_Values.TryGetValue(id, out var value)) merged[id] = value;
+                            {
+                                merged = new Dictionary<int, object>(baseLights.Count + item.Properties.Count);
+                                foreach (var p in baseLights) merged[p.Key] = p.Value;
+                                foreach (var p in item.Properties) merged[p.Key] = p.Value;
+                                if (block != null)
+                                    foreach (int id in s_PerObjectLightIds)
+                                        if (block.m_Values.TryGetValue(id, out var value)) merged[id] = value;
+                            }
                             s_RendererLights[key] = merged;
                         }
                         item.Properties = merged;
@@ -1601,6 +1620,7 @@ namespace Unbound.Runtime
             }
             finally
             {
+                s_RendererBaseLights.Clear();
                 s_RendererLights.Clear();
                 s_QueuedLights.Clear();
             }
