@@ -2907,13 +2907,17 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
                 naga::Statement::RayPipelineFunction(_) => {
                     *hit_ray_pipeline = true;
                 }
+                naga::Statement::CooperativeStore { target, data } => {
+                    roots.push(*target);
+                    roots.push(data.pointer);
+                    roots.push(data.stride);
+                }
                 naga::Statement::Emit(_)
                 | naga::Statement::Break
                 | naga::Statement::Continue
                 | naga::Statement::Kill
                 | naga::Statement::ControlBarrier(_)
-                | naga::Statement::MemoryBarrier(_)
-                | naga::Statement::CooperativeStore { .. } => {}
+                | naga::Statement::MemoryBarrier(_) => {}
             }
         }
     }
@@ -3023,6 +3027,15 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
             Expression::ArrayLength(e) => f(*e),
             Expression::RayQueryGetIntersection { query, .. }
             | Expression::RayQueryVertexPositions { query, .. } => f(*query),
+            Expression::CooperativeLoad { data, .. } => {
+                f(data.pointer);
+                f(data.stride);
+            }
+            Expression::CooperativeMultiplyAdd { a, b, c } => {
+                f(*a);
+                f(*b);
+                f(*c);
+            }
             Expression::RayQueryProceedResult
             | Expression::Literal(_)
             | Expression::Constant(_)
@@ -3035,9 +3048,7 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
             | Expression::AtomicResult { .. }
             | Expression::WorkGroupUniformLoadResult { .. }
             | Expression::SubgroupOperationResult { .. }
-            | Expression::SubgroupBallotResult
-            | Expression::CooperativeLoad { .. }
-            | Expression::CooperativeMultiplyAdd { .. } => {}
+            | Expression::SubgroupBallotResult => {}
         }
     }
 
@@ -3050,6 +3061,11 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
 
         let mut scan_func = |func: &naga::Function, out_calls: &mut Vec<Handle<naga::Function>>| {
             worklist.clear();
+            for (_, local) in func.local_variables.iter() {
+                if let Some(init) = local.init {
+                    worklist.push(init);
+                }
+            }
             let mut hit_ray = false;
             collect_block_roots(&func.body, &mut worklist, out_calls, &mut hit_ray);
             if hit_ray {
@@ -5134,6 +5150,55 @@ mod tests {
         let reads = read_uniform_names(&[&module]);
         assert!(reads.contains("used_a"));
         assert!(reads.contains("via_helper"));
+        assert!(!reads.contains("dead_b"));
+    }
+
+    #[test]
+    fn read_uniform_names_traces_local_variable_init() {
+        let wgsl = "
+            struct Globals {
+                used_a: vec4<f32>,
+                via_init: vec4<f32>,
+                dead_b: vec4<f32>,
+            }
+            @group(0) @binding(0) var<uniform> g: Globals;
+            @fragment fn main() -> @location(0) vec4<f32> {
+                return g.used_a;
+            }
+        ";
+        let mut module = naga::front::wgsl::parse_str(wgsl).unwrap();
+        let global_handle = module.global_variables.iter().next().unwrap().0;
+        let vec4_ty = module
+            .types
+            .iter()
+            .find_map(|(h, ty)| matches!(ty.inner, TypeInner::Vector { .. }).then_some(h))
+            .unwrap();
+        let func = &mut module.entry_points[0].function;
+        let g_expr = func
+            .expressions
+            .append(Expression::GlobalVariable(global_handle), Span::UNDEFINED);
+        let field_ptr = func.expressions.append(
+            Expression::AccessIndex {
+                base: g_expr,
+                index: 1,
+            },
+            Span::UNDEFINED,
+        );
+        let load_expr = func
+            .expressions
+            .append(Expression::Load { pointer: field_ptr }, Span::UNDEFINED);
+        func.local_variables.append(
+            naga::LocalVariable {
+                name: Some("initialized_from_uniform".into()),
+                ty: vec4_ty,
+                init: Some(load_expr),
+            },
+            Span::UNDEFINED,
+        );
+
+        let reads = read_uniform_names(&[&module]);
+        assert!(reads.contains("used_a"));
+        assert!(reads.contains("via_init"));
         assert!(!reads.contains("dead_b"));
     }
 }

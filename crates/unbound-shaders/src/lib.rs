@@ -1935,13 +1935,11 @@ impl ShaderCompiler {
                     ))
                 })
             };
-        let crashes = exponents::calls_frexp(&expanded) || inout_parameters::splits(&expanded);
         let fixed_bools = fxc_compatible_detail(&expanded, inout_parameters::Scope::Bools);
         let fixed_is_same_as_source =
             !did_shaderc_preprocess && matches!(fixed_bools.text, std::borrow::Cow::Borrowed(_));
-        let prefer_fixed =
-            fixed_bools.must_rewrite || buffer_members::has_rw_texture_member(&expanded);
-        let artifact = if crashes {
+        let prefer_fixed = fixed_bools.must_rewrite || fixed_bools.has_rw_texture_member;
+        let artifact = if fixed_bools.crashes {
             self.compiler
                 .compile_into_spirv(&fixed_bools.text, kind, &name, entry, Some(&o))
                 .or_else(|e| handle_fixed_error(&fixed_bools.text, e))?
@@ -2457,7 +2455,11 @@ const FRAMEBUFFER_INPUT_MACROS: &[&str] = &[
 /// other than `#pragma` (such as raw HLSL passed directly in tests) and therefore needs
 /// shaderc's C++ preprocessor before FXC-compatibility rewrites.
 fn needs_shaderc_preprocess(source: &str) -> bool {
-    if source.contains("__LINE__") || source.contains("__FILE__") || source.contains("GL_") {
+    if source.contains("__LINE__")
+        || source.contains("__FILE__")
+        || source.contains("__VERSION__")
+        || source.contains("GL_")
+    {
         return true;
     }
     let bytes = source.as_bytes();
@@ -2502,6 +2504,11 @@ struct FxcRewrite<'a> {
     /// True when a pass modified a construct that glslang rejects or miscompiles without the
     /// rewrite, so compiling the rewritten source first avoids a wasted failing compile.
     must_rewrite: bool,
+    /// True when the program calls `frexp` or splits a scalar `inout bool` parameter (glslang can
+    /// crash the process on either, so raw compilation must never be attempted).
+    crashes: bool,
+    /// True when any top-level struct declares a storage-texture (`RWTexture*`) member.
+    has_rw_texture_member: bool,
 }
 
 fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) -> FxcRewrite<'a> {
@@ -2509,6 +2516,7 @@ fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) ->
     let mut text = Cow::Borrowed(source);
     let mut toks: Option<Vec<scopes::Token>> = None;
     let mut must_rewrite = false;
+    let mut crashes = false;
 
     if text.contains("inout") && (inout == inout_parameters::Scope::All || text.contains("bool")) {
         let t = toks.get_or_insert_with(|| scopes::tokens(&text));
@@ -2516,6 +2524,9 @@ fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) ->
             text = Cow::Owned(next);
             toks = None;
             must_rewrite = true;
+            if inout == inout_parameters::Scope::Bools {
+                crashes = true;
+            }
         }
     }
     must_rewrite |= scopes::flatten_scopes_with_tokens(&mut text, &mut toks);
@@ -2555,7 +2566,14 @@ fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) ->
         };
     }
 
-    apply_cow!(exponents::exponent_calls_cow, true);
+    let (exp_out, calls_frexp) = exponents::exponent_calls_detail(&text);
+    if calls_frexp {
+        crashes = true;
+    }
+    if let Cow::Owned(next) = exp_out {
+        text = Cow::Owned(next);
+        must_rewrite = true;
+    }
     apply_cow!(matrix_swizzles::matrix_swizzles_cow, true);
     apply_cow!(half_literals_cow, false);
     apply_cow!(drop_duplicate_overloads_cow, true);
@@ -2564,9 +2582,18 @@ fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) ->
     apply_cow!(flat_bool_varyings_cow, true);
     apply_cow!(constructor_statements_cow, true);
     apply_cow!(writable_globals_cow, true);
-    apply_cow!(buffer_members::buffer_members_cow, true);
+    let (bm_out, has_rw_texture_member) = buffer_members::buffer_members_detail(&text);
+    if let Cow::Owned(next) = bm_out {
+        text = Cow::Owned(next);
+        must_rewrite = true;
+    }
     apply_cow!(empty_structs::empty_structs_cow, false);
-    FxcRewrite { text, must_rewrite }
+    FxcRewrite {
+        text,
+        must_rewrite,
+        crashes,
+        has_rw_texture_member,
+    }
 }
 
 #[cfg(test)]
@@ -2788,7 +2815,7 @@ fn scan_ident_uses<'a>(text: &'a str, mut f: impl FnMut(&'a str, usize, usize)) 
 /// Parses `[uniform] type name [: ... | = ...]` from a raw declaration slice, skipping `#` lines
 /// without heap allocation on non-matching statements.
 fn parse_global_decl(raw: &str) -> Option<(&str, &str)> {
-    let mut words = [""; 3];
+    let mut words = [""; 2];
     let mut count = 0usize;
     'lines: for line in raw.lines() {
         let trimmed = line.trim_start();
@@ -3375,9 +3402,7 @@ fn drop_duplicate_overloads_cow(source: &str) -> std::borrow::Cow<'_, str> {
             return false;
         }
         out.clear();
-        let mut pos = 0usize;
         for line in header[..=close].split_inclusive('\n') {
-            pos += line.len();
             let trimmed = line.trim_start();
             if trimmed.starts_with('#') {
                 continue;
@@ -3419,7 +3444,6 @@ fn drop_duplicate_overloads_cow(source: &str) -> std::borrow::Cow<'_, str> {
                     k += ch.len_utf8();
                 }
             }
-            let _ = pos;
         }
         true
     }
@@ -8236,6 +8260,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         assert!(needs_shaderc_preprocess("/* block */\nfloat x;\n"));
         assert!(needs_shaderc_preprocess("#define X 1\nfloat x = X;\n"));
         assert!(needs_shaderc_preprocess("#line 5\nfloat x;\n"));
+        assert!(needs_shaderc_preprocess("int v = __VERSION__;\n"));
         assert!(needs_shaderc_preprocess("float x = 1 + \\\n2;\n"));
     }
 }

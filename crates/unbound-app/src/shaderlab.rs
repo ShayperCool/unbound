@@ -280,29 +280,8 @@ fn tokenize_text(text: &str) -> Vec<Token> {
                     i = j;
                 }
                 _ => {
-                    let start = i;
-                    let mut j = i + 1;
-                    while j < bytes.len() {
-                        let c = bytes[j];
-                        if c < 0x80 {
-                            if c.is_ascii_whitespace()
-                                || matches!(
-                                    c,
-                                    b'{' | b'}' | b'(' | b')' | b',' | b'=' | b'"' | b'[' | b']'
-                                )
-                            {
-                                break;
-                            }
-                            j += 1;
-                        } else {
-                            let ch = text[j..].chars().next().unwrap();
-                            if ch.is_whitespace() {
-                                break;
-                            }
-                            j += ch.len_utf8();
-                        }
-                    }
-                    tokens.push(Token::Word(text[start..j].to_string()));
+                    let j = scan_word_end(text, i + 1);
+                    tokens.push(Token::Word(text[i..j].to_string()));
                     i = j;
                 }
             }
@@ -312,33 +291,38 @@ fn tokenize_text(text: &str) -> Vec<Token> {
                 i += ch.len_utf8();
                 continue;
             }
-            let start = i;
-            let mut j = i + ch.len_utf8();
-            while j < bytes.len() {
-                let c = bytes[j];
-                if c < 0x80 {
-                    if c.is_ascii_whitespace()
-                        || matches!(
-                            c,
-                            b'{' | b'}' | b'(' | b')' | b',' | b'=' | b'"' | b'[' | b']'
-                        )
-                    {
-                        break;
-                    }
-                    j += 1;
-                } else {
-                    let ch2 = text[j..].chars().next().unwrap();
-                    if ch2.is_whitespace() {
-                        break;
-                    }
-                    j += ch2.len_utf8();
-                }
-            }
-            tokens.push(Token::Word(text[start..j].to_string()));
+            let j = scan_word_end(text, i + ch.len_utf8());
+            tokens.push(Token::Word(text[i..j].to_string()));
             i = j;
         }
     }
     tokens
+}
+
+#[inline]
+fn scan_word_end(text: &str, mut j: usize) -> usize {
+    let bytes = text.as_bytes();
+    while j < bytes.len() {
+        let c = bytes[j];
+        if c < 0x80 {
+            if c.is_ascii_whitespace()
+                || matches!(
+                    c,
+                    b'{' | b'}' | b'(' | b')' | b',' | b'=' | b'"' | b'[' | b']'
+                )
+            {
+                break;
+            }
+            j += 1;
+        } else {
+            let ch = text[j..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                break;
+            }
+            j += ch.len_utf8();
+        }
+    }
+    j
 }
 
 /// A literal or a material property reference.

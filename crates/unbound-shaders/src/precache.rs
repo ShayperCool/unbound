@@ -355,12 +355,18 @@ impl IncludeCache {
             return Some(hit);
         }
         let text = std::fs::read_to_string(path).ok()?;
+        let actual_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
         let wrapped = wrap(&text);
-        let parsed = Arc::new(ParsedInclude::parse(&wrapped, content_hash.to_string()));
-        self.replay_entries
+        let parsed = Arc::new(ParsedInclude::parse(&wrapped, actual_hash.clone()));
+        // Only cache under the verified hash of the bytes we actually wrapped, and prune
+        // superseded hashes for the same `(path, srp)`.
+        let insert_key = (path.to_path_buf(), actual_hash, srp);
+        let mut entries = self
+            .replay_entries
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, parsed.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.retain(|(p, _, s), _| !(p == path && *s == srp));
+        entries.insert(insert_key, parsed.clone());
         Some(parsed)
     }
 }

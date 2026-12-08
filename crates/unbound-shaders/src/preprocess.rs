@@ -570,6 +570,152 @@ impl<'a> Preprocessor<'a> {
         })
     }
 
+    /// Evaluates one parsed preprocessor directive, updating `conds`, macros, pragmas, and
+    /// `#include` recursion. When `out` is `Some`, emits `#pragma pack_matrix(...)` and full
+    /// included bodies; when `None`, runs in directives-only pragma discovery mode.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_directive(
+        &mut self,
+        dir_kind: &Directive,
+        parsed: &ParsedInclude,
+        number: usize,
+        file: Option<&Path>,
+        top: bool,
+        conds: &mut Vec<(bool, bool, bool)>,
+        out: Option<&mut String>,
+    ) -> Result<()> {
+        let on = conds.last().is_none_or(|t| t.0);
+        let context = || {
+            let where_ = file.map_or("<program>".to_string(), |f| f.display().to_string());
+            format!("{where_}:{}", number + 1)
+        };
+        match dir_kind {
+            Directive::If {
+                cond_start,
+                cond_end,
+                raw,
+            } => {
+                let value = on
+                    && self
+                        .condition_tokens(
+                            &parsed.tokens[*cond_start as usize..*cond_end as usize],
+                            raw,
+                        )
+                        .map_err(|e| anyhow!("{}: {e}", context()))?;
+                conds.push((value, value, on));
+            }
+            Directive::Ifdef(name) => {
+                let defined = self.macros.contains_key(name.as_ref());
+                let value = on && defined;
+                conds.push((value, value, on));
+            }
+            Directive::Ifndef(name) => {
+                let defined = self.macros.contains_key(name.as_ref());
+                let value = on && !defined;
+                conds.push((value, value, on));
+            }
+            Directive::Elif {
+                cond_start,
+                cond_end,
+                raw,
+            } => {
+                let Some(top_cond) = conds.last().copied() else {
+                    bail!("{}: #elif without #if", context());
+                };
+                let value = top_cond.2
+                    && !top_cond.1
+                    && self
+                        .condition_tokens(
+                            &parsed.tokens[*cond_start as usize..*cond_end as usize],
+                            raw,
+                        )
+                        .map_err(|e| anyhow!("{}: {e}", context()))?;
+                *conds.last_mut().unwrap() = (value, top_cond.1 || value, top_cond.2);
+            }
+            Directive::Else => {
+                let Some(top_cond) = conds.last().copied() else {
+                    bail!("{}: #else without #if", context());
+                };
+                let value = top_cond.2 && !top_cond.1;
+                *conds.last_mut().unwrap() = (value, true, top_cond.2);
+            }
+            Directive::Endif => {
+                if conds.pop().is_none() {
+                    bail!("{}: #endif without #if", context());
+                }
+            }
+            _ if !on => {}
+            Directive::Define(res) => match res {
+                Ok((name, mac)) => {
+                    if !self.provided.contains(name.as_ref()) {
+                        self.macros.insert(name.clone(), mac.clone());
+                    }
+                }
+                Err(e) => bail!("{}: {e}", context()),
+            },
+            Directive::Undef(name) => {
+                if !self.provided.contains(name.as_ref()) {
+                    self.macros.remove(name.as_ref());
+                }
+            }
+            Directive::Include {
+                with_pragmas,
+                target,
+            } => {
+                let include = self
+                    .resolve_include_target(target, &parsed.tokens)
+                    .map_err(|e| anyhow!("{}: {e}", context()))?;
+                let dir = file.and_then(Path::parent);
+                let Some((path, inc_parsed)) = self.resolve.resolve(dir, &include) else {
+                    bail!("{}: cannot find include file \"{include}\"", context());
+                };
+                if !self.once.contains(&path) {
+                    if self.depth >= MAX_INCLUDE_DEPTH {
+                        bail!("{}: includes nested too deep", context());
+                    }
+                    self.depth += 1;
+                    // `#include_with_pragmas` makes the file's pragmas the program's.
+                    let pragmas = *with_pragmas && top;
+                    match out {
+                        Some(out_buf) => {
+                            self.file_parsed(&inc_parsed, Some(&path), pragmas, out_buf)?
+                        }
+                        None => self.file_directives_only(&inc_parsed, Some(&path), pragmas)?,
+                    }
+                    self.depth -= 1;
+                }
+            }
+            Directive::Pragma(kind) => match kind {
+                PragmaDirective::Once => {
+                    if let Some(f) = file {
+                        self.once.insert(f.to_path_buf());
+                    }
+                }
+                // Matrix packing changes code generation: glslang applies it.
+                PragmaDirective::PackMatrix(directive) => {
+                    if let Some(out_buf) = out {
+                        out_buf.push('#');
+                        out_buf.push_str(directive);
+                    }
+                }
+                PragmaDirective::Other(words) => {
+                    if top {
+                        if self.depth == 0 {
+                            self.top_pragmas.push(((number + 1) as u32, words.clone()));
+                        }
+                        self.pragmas.push(Pragma {
+                            words: words.clone(),
+                        });
+                    }
+                }
+            },
+            Directive::Error(_) if self.defer_errors => {}
+            Directive::Error(rest) => bail!("{}: #error {rest}", context()),
+            Directive::Other => {}
+        }
+        Ok(())
+    }
+
     fn file_directives_only(
         &mut self,
         parsed: &ParsedInclude,
@@ -579,125 +725,11 @@ impl<'a> Preprocessor<'a> {
         let where_ = || file.map_or("<program>".to_string(), |f| f.display().to_string());
         // (active, a branch was taken, the enclosing region is active)
         let mut conds: Vec<(bool, bool, bool)> = Vec::new();
-        let active = |c: &Vec<(bool, bool, bool)>| c.last().is_none_or(|t| t.0);
         for &number in &parsed.directive_lines {
             let ParsedLine::Directive(dir_kind) = &parsed.lines[number] else {
                 continue;
             };
-            let on = active(&conds);
-            let context = || format!("{}:{}", where_(), number + 1);
-            match dir_kind {
-                Directive::If {
-                    cond_start,
-                    cond_end,
-                    raw,
-                } => {
-                    let value = on
-                        && self
-                            .condition_tokens(
-                                &parsed.tokens[*cond_start as usize..*cond_end as usize],
-                                raw,
-                            )
-                            .map_err(|e| anyhow!("{}: {e}", context()))?;
-                    conds.push((value, value, on));
-                }
-                Directive::Ifdef(name) => {
-                    let defined = self.macros.contains_key(name.as_ref());
-                    let value = on && defined;
-                    conds.push((value, value, on));
-                }
-                Directive::Ifndef(name) => {
-                    let defined = self.macros.contains_key(name.as_ref());
-                    let value = on && !defined;
-                    conds.push((value, value, on));
-                }
-                Directive::Elif {
-                    cond_start,
-                    cond_end,
-                    raw,
-                } => {
-                    let Some(top_cond) = conds.last().copied() else {
-                        bail!("{}: #elif without #if", context());
-                    };
-                    let value = top_cond.2
-                        && !top_cond.1
-                        && self
-                            .condition_tokens(
-                                &parsed.tokens[*cond_start as usize..*cond_end as usize],
-                                raw,
-                            )
-                            .map_err(|e| anyhow!("{}: {e}", context()))?;
-                    *conds.last_mut().unwrap() = (value, top_cond.1 || value, top_cond.2);
-                }
-                Directive::Else => {
-                    let Some(top_cond) = conds.last().copied() else {
-                        bail!("{}: #else without #if", context());
-                    };
-                    let value = top_cond.2 && !top_cond.1;
-                    *conds.last_mut().unwrap() = (value, true, top_cond.2);
-                }
-                Directive::Endif => {
-                    if conds.pop().is_none() {
-                        bail!("{}: #endif without #if", context());
-                    }
-                }
-                _ if !on => {}
-                Directive::Define(res) => match res {
-                    Ok((name, mac)) => {
-                        if !self.provided.contains(name.as_ref()) {
-                            self.macros.insert(name.clone(), mac.clone());
-                        }
-                    }
-                    Err(e) => bail!("{}: {e}", context()),
-                },
-                Directive::Undef(name) => {
-                    if !self.provided.contains(name.as_ref()) {
-                        self.macros.remove(name.as_ref());
-                    }
-                }
-                Directive::Include {
-                    with_pragmas,
-                    target,
-                } => {
-                    let include = self
-                        .resolve_include_target(target, &parsed.tokens)
-                        .map_err(|e| anyhow!("{}: {e}", context()))?;
-                    let dir = file.and_then(Path::parent);
-                    let Some((path, inc_parsed)) = self.resolve.resolve(dir, &include) else {
-                        bail!("{}: cannot find include file \"{include}\"", context());
-                    };
-                    if !self.once.contains(&path) {
-                        if self.depth >= MAX_INCLUDE_DEPTH {
-                            bail!("{}: includes nested too deep", context());
-                        }
-                        self.depth += 1;
-                        let pragmas = *with_pragmas && top;
-                        self.file_directives_only(&inc_parsed, Some(&path), pragmas)?;
-                        self.depth -= 1;
-                    }
-                }
-                Directive::Pragma(kind) => match kind {
-                    PragmaDirective::Once => {
-                        if let Some(f) = file {
-                            self.once.insert(f.to_path_buf());
-                        }
-                    }
-                    PragmaDirective::PackMatrix(_) => {}
-                    PragmaDirective::Other(words) => {
-                        if top {
-                            if self.depth == 0 {
-                                self.top_pragmas.push(((number + 1) as u32, words.clone()));
-                            }
-                            self.pragmas.push(Pragma {
-                                words: words.clone(),
-                            });
-                        }
-                    }
-                },
-                Directive::Error(_) if self.defer_errors => {}
-                Directive::Error(rest) => bail!("{}: #error {rest}", context()),
-                Directive::Other => {}
-            }
+            self.eval_directive(dir_kind, parsed, number, file, top, &mut conds, None)?;
         }
         if !conds.is_empty() {
             bail!("{}: unterminated #if", where_());
@@ -724,126 +756,15 @@ impl<'a> Preprocessor<'a> {
                     if !pending.is_empty() {
                         self.emit(std::mem::take(&mut pending), out)?;
                     }
-                    let on = active(&conds);
-                    let context = || format!("{}:{}", where_(), number + 1);
-                    match dir_kind {
-                        Directive::If {
-                            cond_start,
-                            cond_end,
-                            raw,
-                        } => {
-                            let value = on
-                                && self
-                                    .condition_tokens(
-                                        &parsed.tokens[*cond_start as usize..*cond_end as usize],
-                                        raw,
-                                    )
-                                    .map_err(|e| anyhow!("{}: {e}", context()))?;
-                            conds.push((value, value, on));
-                        }
-                        Directive::Ifdef(name) => {
-                            let defined = self.macros.contains_key(name.as_ref());
-                            let value = on && defined;
-                            conds.push((value, value, on));
-                        }
-                        Directive::Ifndef(name) => {
-                            let defined = self.macros.contains_key(name.as_ref());
-                            let value = on && !defined;
-                            conds.push((value, value, on));
-                        }
-                        Directive::Elif {
-                            cond_start,
-                            cond_end,
-                            raw,
-                        } => {
-                            let Some(top_cond) = conds.last().copied() else {
-                                bail!("{}: #elif without #if", context());
-                            };
-                            let value = top_cond.2
-                                && !top_cond.1
-                                && self
-                                    .condition_tokens(
-                                        &parsed.tokens[*cond_start as usize..*cond_end as usize],
-                                        raw,
-                                    )
-                                    .map_err(|e| anyhow!("{}: {e}", context()))?;
-                            *conds.last_mut().unwrap() = (value, top_cond.1 || value, top_cond.2);
-                        }
-                        Directive::Else => {
-                            let Some(top_cond) = conds.last().copied() else {
-                                bail!("{}: #else without #if", context());
-                            };
-                            let value = top_cond.2 && !top_cond.1;
-                            *conds.last_mut().unwrap() = (value, true, top_cond.2);
-                        }
-                        Directive::Endif => {
-                            if conds.pop().is_none() {
-                                bail!("{}: #endif without #if", context());
-                            }
-                        }
-                        _ if !on => {}
-                        Directive::Define(res) => match res {
-                            Ok((name, mac)) => {
-                                if !self.provided.contains(name.as_ref()) {
-                                    self.macros.insert(name.clone(), mac.clone());
-                                }
-                            }
-                            Err(e) => bail!("{}: {e}", context()),
-                        },
-                        Directive::Undef(name) => {
-                            if !self.provided.contains(name.as_ref()) {
-                                self.macros.remove(name.as_ref());
-                            }
-                        }
-                        Directive::Include {
-                            with_pragmas,
-                            target,
-                        } => {
-                            let include = self
-                                .resolve_include_target(target, &parsed.tokens)
-                                .map_err(|e| anyhow!("{}: {e}", context()))?;
-                            let dir = file.and_then(Path::parent);
-                            let Some((path, inc_parsed)) = self.resolve.resolve(dir, &include)
-                            else {
-                                bail!("{}: cannot find include file \"{include}\"", context());
-                            };
-                            if !self.once.contains(&path) {
-                                if self.depth >= MAX_INCLUDE_DEPTH {
-                                    bail!("{}: includes nested too deep", context());
-                                }
-                                self.depth += 1;
-                                // `#include_with_pragmas` makes the file's pragmas the program's.
-                                let pragmas = *with_pragmas && top;
-                                self.file_parsed(&inc_parsed, Some(&path), pragmas, out)?;
-                                self.depth -= 1;
-                            }
-                        }
-                        Directive::Pragma(kind) => match kind {
-                            PragmaDirective::Once => {
-                                if let Some(f) = file {
-                                    self.once.insert(f.to_path_buf());
-                                }
-                            }
-                            // Matrix packing changes code generation: glslang applies it.
-                            PragmaDirective::PackMatrix(directive) => {
-                                out.push('#');
-                                out.push_str(directive);
-                            }
-                            PragmaDirective::Other(words) => {
-                                if top {
-                                    if self.depth == 0 {
-                                        self.top_pragmas.push(((number + 1) as u32, words.clone()));
-                                    }
-                                    self.pragmas.push(Pragma {
-                                        words: words.clone(),
-                                    });
-                                }
-                            }
-                        },
-                        Directive::Error(_) if self.defer_errors => {}
-                        Directive::Error(rest) => bail!("{}: #error {rest}", context()),
-                        Directive::Other => {}
-                    }
+                    self.eval_directive(
+                        dir_kind,
+                        parsed,
+                        number,
+                        file,
+                        top,
+                        &mut conds,
+                        Some(out),
+                    )?;
                     out.push('\n');
                 }
                 ParsedLine::Empty => {

@@ -7,17 +7,19 @@
 
 /// Whether a program calls `frexp`: compiling it as it is could crash glslang (the process with
 /// it), so it is compiled rewritten.
+#[cfg(test)]
 pub(crate) fn calls_frexp(source: &str) -> bool {
     calls(source, "frexp").next().is_some()
 }
 
 /// The source with each `frexp` call made a call of a helper that takes an integer or a float
-/// exponent variable, and each `ldexp(x, e)` written as `((x) * exp2(e))`.
-pub(crate) fn exponent_calls_cow(source: &str) -> std::borrow::Cow<'_, str> {
+/// exponent variable, and each `ldexp(x, e)` written as `((x) * exp2(e))`, together with whether
+/// any `frexp` call was present (glslang can crash on raw `frexp`).
+pub(crate) fn exponent_calls_detail(source: &str) -> (std::borrow::Cow<'_, str>, bool) {
     let has_frexp = source.contains("frexp");
     let has_ldexp = source.contains("ldexp");
     if !has_frexp && !has_ldexp {
-        return std::borrow::Cow::Borrowed(source);
+        return (std::borrow::Cow::Borrowed(source), false);
     }
     let frexps: Vec<usize> = if has_frexp {
         calls(source, "frexp").collect()
@@ -29,8 +31,9 @@ pub(crate) fn exponent_calls_cow(source: &str) -> std::borrow::Cow<'_, str> {
     } else {
         Vec::new()
     };
+    let calls_frexp = !frexps.is_empty();
     if frexps.is_empty() && ldexps.is_empty() {
-        return std::borrow::Cow::Borrowed(source);
+        return (std::borrow::Cow::Borrowed(source), false);
     }
     let bytes = source.as_bytes();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
@@ -52,7 +55,7 @@ pub(crate) fn exponent_calls_cow(source: &str) -> std::borrow::Cow<'_, str> {
     }
     edits.sort_by_key(|e| e.0);
     let mut out = String::with_capacity(source.len() + 2048);
-    if has_frexp {
+    if calls_frexp {
         out.push_str(&helpers());
     }
     let mut copied = 0;
@@ -66,12 +69,12 @@ pub(crate) fn exponent_calls_cow(source: &str) -> std::borrow::Cow<'_, str> {
         copied = end;
     }
     out.push_str(&source[copied..]);
-    std::borrow::Cow::Owned(out)
+    (std::borrow::Cow::Owned(out), calls_frexp)
 }
 
 #[cfg(test)]
 pub(crate) fn exponent_calls(source: &str) -> String {
-    exponent_calls_cow(source).into_owned()
+    exponent_calls_detail(source).0.into_owned()
 }
 
 /// Where `name(` is called: the name as an identifier (not a member), followed by `(`.

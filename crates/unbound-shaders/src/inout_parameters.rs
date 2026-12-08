@@ -37,7 +37,9 @@
 //! object types. An `inout bool1` given a number crashes glslang before any rewrite (the first
 //! scope splits scalar bools only).
 
-use crate::scopes::{Kind, Token, edit, matching, text, tokens};
+#[cfg(test)]
+use crate::scopes::tokens;
+use crate::scopes::{Kind, Token, edit, matching, text};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Words before a name that make its parenthesis a call, not a declaration.
@@ -343,6 +345,7 @@ fn read<'a>(source: &'a str, toks: &[Token], scope: Scope, need_calls: bool) -> 
 
 /// Whether the first scope splits a parameter of the program (a scalar `inout bool`, on which
 /// glslang may crash): the program then compiles rewritten at once.
+#[cfg(test)]
 pub(crate) fn splits(source: &str) -> bool {
     if !source.contains("inout") || !source.contains("bool") {
         return false;

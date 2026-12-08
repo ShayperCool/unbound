@@ -162,6 +162,7 @@ fn struct_resource_members(source: &str, struct_list: &[(String, Range<usize>)])
 /// Whether `source` declares any top-level struct with a storage-texture (`RWTexture*` /
 /// `RasterizerOrderedTexture*`) member: glslang accepts such structs by flattening them into
 /// storage-image function parameters, so programs with them prefer [`buffer_members`] first.
+#[cfg(test)]
 pub(crate) fn has_rw_texture_member(source: &str) -> bool {
     if !source.contains("RWTexture") && !source.contains("RasterizerOrderedTexture") {
         return false;
@@ -546,25 +547,30 @@ fn written_otherwise(text: &str, use_end: usize) -> bool {
 }
 
 /// The program with every buffer or storage-texture struct member that is given one global
-/// resource replaced by it (and unused ones dropped); `None` when unchanged.
-pub(crate) fn buffer_members_cow(source: &str) -> std::borrow::Cow<'_, str> {
+/// resource replaced by it (and unused ones dropped), together with whether any top-level struct
+/// declares a storage-texture (`RWTexture*` / `RasterizerOrderedTexture*`) member.
+pub(crate) fn buffer_members_detail(source: &str) -> (std::borrow::Cow<'_, str>, bool) {
     if !source.contains("Buffer")
         && !source.contains("RWTexture")
         && !source.contains("RasterizerOrderedTexture")
     {
-        return std::borrow::Cow::Borrowed(source);
+        return (std::borrow::Cow::Borrowed(source), false);
     }
     let struct_list = structs(source);
     let members = struct_resource_members(source, &struct_list);
     if members.is_empty() {
-        return std::borrow::Cow::Borrowed(source);
+        return (std::borrow::Cow::Borrowed(source), false);
     }
-    std::borrow::Cow::Owned(buffer_members_inner(source, struct_list, members))
+    let has_rw_texture = members.iter().any(|m| m.kind == ResourceKind::RwTexture);
+    (
+        std::borrow::Cow::Owned(buffer_members_inner(source, struct_list, members)),
+        has_rw_texture,
+    )
 }
 
 #[cfg(test)]
 pub(crate) fn buffer_members(source: &str) -> String {
-    buffer_members_cow(source).into_owned()
+    buffer_members_detail(source).0.into_owned()
 }
 
 fn buffer_members_inner(
