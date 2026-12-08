@@ -48,7 +48,9 @@ namespace Unbound.Runtime
             // NativeApi 109.
             SignalFenceOp = 42,
             // NativeApi 112.
-            CopyTextureAlphaOp = 43;
+            CopyTextureAlphaOp = 43,
+            // Per-stream interned string definition: [u32 localId][u32 utf8Len][utf8Bytes].
+            DefineStringOp = 44;
 
         /// <summary><see cref="DrawShape"/>'s topology byte for the drawn submesh's own.</summary>
         const byte DrawShapeMeshTopology = 0xFF;
@@ -135,6 +137,145 @@ namespace Unbound.Runtime
 
         /// <summary>The shared arrays written since the last hand-over, by their stream id.</summary>
         static readonly Dictionary<SharedArray, uint> s_SharedArrays = new Dictionary<SharedArray, uint>(ReferenceEqualityComparer.Instance);
+
+        /// <summary>Per-stream string table state: each unique non-empty string is emitted once per
+        /// flush via <see cref="DefineStringOp"/> and referenced by its compact <see cref="uint"/> id
+        /// in subsequent commands. Empty string is always id 0.</summary>
+        const int MaxCachedStrings = 4096;
+        static uint s_StreamEpoch = 1;
+        static uint s_NextLocalStringId = 1;
+        static int s_InternWatermark;
+        static uint[] s_PropEpoch = new uint[256];
+        static uint[] s_PropLocalId = new uint[256];
+
+        sealed class CachedString
+        {
+            internal readonly byte[] FramedUtf8;
+            internal uint Epoch;
+            internal uint LocalId;
+            internal CachedString(byte[] framedUtf8) { FramedUtf8 = framedUtf8; }
+        }
+
+        static readonly Dictionary<string, CachedString> s_StringCache = new Dictionary<string, CachedString>(256, StringComparer.Ordinal);
+        static readonly Dictionary<string, uint> s_OverflowStrings = new Dictionary<string, uint>(StringComparer.Ordinal);
+        static uint[] s_PassTagIds = Array.Empty<uint>();
+        static readonly List<uint> s_DispatchKeywordIds = new List<uint>();
+        static readonly List<uint> s_DispatchPropIds = new List<uint>();
+
+        static void ResetStreamStrings()
+        {
+            s_NextLocalStringId = 1;
+            s_InternWatermark = s_Length;
+            if (s_OverflowStrings.Count > 0) s_OverflowStrings.Clear();
+            s_StreamEpoch++;
+            if (s_StreamEpoch == 0)
+            {
+                Array.Clear(s_PropEpoch, 0, s_PropEpoch.Length);
+                foreach (var entry in s_StringCache.Values) entry.Epoch = 0;
+                s_StreamEpoch = 1;
+            }
+        }
+
+        static void EnsureStreamSync()
+        {
+            if (s_Length < s_InternWatermark)
+                ResetStreamStrings();
+        }
+
+        static void EmitDefineFramed(uint localId, byte[] framed)
+        {
+            int total = 1 + 4 + framed.Length;
+            Reserve(total);
+            int pos = s_Length;
+            s_Buffer[pos] = DefineStringOp;
+            fixed (byte* p = &s_Buffer[pos + 1]) *(uint*)p = localId;
+            Buffer.BlockCopy(framed, 0, s_Buffer, pos + 5, framed.Length);
+            s_Length = pos + total;
+            s_InternWatermark = s_Length;
+        }
+
+        static void EmitDefineDirect(uint localId, string s)
+        {
+            int byteCount = Encoding.UTF8.GetByteCount(s);
+            int total = 1 + 4 + 4 + byteCount;
+            Reserve(total);
+            int pos = s_Length;
+            s_Buffer[pos] = DefineStringOp;
+            fixed (byte* p = &s_Buffer[pos + 1])
+            {
+                *(uint*)p = localId;
+                *(uint*)(p + 4) = (uint)byteCount;
+            }
+            if (byteCount > 0)
+                Encoding.UTF8.GetBytes(s, 0, s.Length, s_Buffer, pos + 9);
+            s_Length = pos + total;
+            s_InternWatermark = s_Length;
+        }
+
+        static uint InternPropertyId(int propertyId)
+        {
+            EnsureStreamSync();
+            return InternPropertyIdFast(propertyId);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        static uint InternPropertyIdFast(int propertyId)
+        {
+            uint[] epochs = s_PropEpoch;
+            if ((uint)propertyId < (uint)epochs.Length && epochs[propertyId] == s_StreamEpoch)
+                return s_PropLocalId[propertyId];
+            return InternPropertyIdSlow(propertyId);
+        }
+
+        static uint InternPropertyIdSlow(int propertyId)
+        {
+            var framed = Shader.IdToFramedUtf8(propertyId);
+            if (framed == null || framed.Length <= 4) return 0;
+            if ((uint)propertyId >= (uint)s_PropEpoch.Length)
+            {
+                int newLen = s_PropEpoch.Length;
+                while (newLen <= propertyId) newLen *= 2;
+                Array.Resize(ref s_PropEpoch, newLen);
+                Array.Resize(ref s_PropLocalId, newLen);
+            }
+            uint localId = s_NextLocalStringId++;
+            s_PropEpoch[propertyId] = s_StreamEpoch;
+            s_PropLocalId[propertyId] = localId;
+            EmitDefineFramed(localId, framed);
+            return localId;
+        }
+
+        static uint InternString(string s)
+        {
+            EnsureStreamSync();
+            if (string.IsNullOrEmpty(s)) return 0;
+            if (s_StringCache.TryGetValue(s, out var entry))
+            {
+                if (entry.Epoch == s_StreamEpoch)
+                    return entry.LocalId;
+                uint id = s_NextLocalStringId++;
+                entry.Epoch = s_StreamEpoch;
+                entry.LocalId = id;
+                EmitDefineFramed(id, entry.FramedUtf8);
+                return id;
+            }
+            if (s_StringCache.Count < MaxCachedStrings)
+            {
+                var created = new CachedString(Shader.FramedUtf8(s));
+                uint id = s_NextLocalStringId++;
+                created.Epoch = s_StreamEpoch;
+                created.LocalId = id;
+                s_StringCache.Add(s, created);
+                EmitDefineFramed(id, created.FramedUtf8);
+                return id;
+            }
+            if (s_OverflowStrings.TryGetValue(s, out uint overflowId))
+                return overflowId;
+            uint newId = s_NextLocalStringId++;
+            s_OverflowStrings.Add(s, newId);
+            EmitDefineDirect(newId, s);
+            return newId;
+        }
 
         /// <summary>Mask stripping reserved element flags (e.g. depth element) from a texture handle,
         /// matching <c>render_protocol::handle::RESERVED</c>.</summary>
@@ -280,6 +421,7 @@ namespace Unbound.Runtime
             s_FlushCount++;
             fixed (byte* p = s_Buffer) Native.SubmitCommands(p, s_Length);
             s_Length = 0;
+            ResetStreamStrings();
             s_SharedArrays.Clear();
             s_PendingMaterials.Clear();
             s_PendingMeshes.Clear();
@@ -333,23 +475,6 @@ namespace Unbound.Runtime
                 for (int i = 0; i < 16; i++) f[i] = m[i];
             }
             s_Length += 64;
-        }
-
-        static void String(string s)
-        {
-            int n = Encoding.UTF8.GetByteCount(s);
-            U32((uint)n);
-            Reserve(n);
-            Encoding.UTF8.GetBytes(s, 0, s.Length, s_Buffer, s_Length);
-            s_Length += n;
-        }
-
-        static void FramedString(byte[] framed)
-        {
-            int n = framed.Length;
-            Reserve(n);
-            Buffer.BlockCopy(framed, 0, s_Buffer, s_Length, n);
-            s_Length += n;
         }
 
         internal static void BeginFrame(int screenWidth, int screenHeight, ColorSpace colorSpace)
@@ -743,32 +868,72 @@ namespace Unbound.Runtime
 
         internal static void GlobalFloat(string name, float value)
         {
+            uint nameId = InternString(name);
             U8(GlobalOp);
-            String(name);
+            U32(nameId);
+            U8(FloatKind);
+            F32(value);
+        }
+
+        internal static void GlobalFloat(int propertyId, float value)
+        {
+            uint nameId = InternPropertyId(propertyId);
+            U8(GlobalOp);
+            U32(nameId);
             U8(FloatKind);
             F32(value);
         }
 
         internal static void GlobalInt(string name, int value)
         {
+            uint nameId = InternString(name);
             U8(GlobalOp);
-            String(name);
+            U32(nameId);
+            U8(IntKind);
+            I32(value);
+        }
+
+        internal static void GlobalInt(int propertyId, int value)
+        {
+            uint nameId = InternPropertyId(propertyId);
+            U8(GlobalOp);
+            U32(nameId);
             U8(IntKind);
             I32(value);
         }
 
         internal static void GlobalVector(string name, Vector4 value)
         {
+            uint nameId = InternString(name);
             U8(GlobalOp);
-            String(name);
+            U32(nameId);
+            U8(VectorKind);
+            Vec4(value);
+        }
+
+        internal static void GlobalVector(int propertyId, Vector4 value)
+        {
+            uint nameId = InternPropertyId(propertyId);
+            U8(GlobalOp);
+            U32(nameId);
             U8(VectorKind);
             Vec4(value);
         }
 
         internal static void GlobalMatrix(string name, in Matrix4x4 value)
         {
+            uint nameId = InternString(name);
             U8(GlobalOp);
-            String(name);
+            U32(nameId);
+            U8(MatrixKind);
+            Matrix(value);
+        }
+
+        internal static void GlobalMatrix(int propertyId, in Matrix4x4 value)
+        {
+            uint nameId = InternPropertyId(propertyId);
+            U8(GlobalOp);
+            U32(nameId);
             U8(MatrixKind);
             Matrix(value);
         }
@@ -776,8 +941,20 @@ namespace Unbound.Runtime
         internal static void GlobalTexture(string name, ulong texture)
         {
             TrackTexture(texture);
+            uint nameId = InternString(name);
             U8(GlobalOp);
-            String(name);
+            U32(nameId);
+            U8(TextureKind);
+            U64(texture);
+            Vec4(new Vector4(1, 1, 0, 0));
+        }
+
+        internal static void GlobalTexture(int propertyId, ulong texture)
+        {
+            TrackTexture(texture);
+            uint nameId = InternPropertyId(propertyId);
+            U8(GlobalOp);
+            U32(nameId);
             U8(TextureKind);
             U64(texture);
             Vec4(new Vector4(1, 1, 0, 0));
@@ -785,8 +962,9 @@ namespace Unbound.Runtime
 
         internal static void Keyword(string name, bool enabled)
         {
+            uint nameId = InternString(name);
             U8(KeywordOp);
-            String(name);
+            U32(nameId);
             U8(enabled ? (byte)1 : (byte)0);
         }
 
@@ -798,8 +976,9 @@ namespace Unbound.Runtime
         internal static void RenderPipeline(string tag)
         {
             s_PendingPipelineChange = true;
+            uint tagId = InternString(tag);
             U8(RenderPipelineOp);
-            String(tag ?? "");
+            U32(tagId);
         }
 
         static string[] s_PassTags = Array.Empty<string>();
@@ -810,9 +989,13 @@ namespace Unbound.Runtime
         {
             if (SameTags(tags, s_PassTags)) return;
             s_PassTags = (string[])tags.Clone();
+            if (s_PassTagIds.Length < tags.Length)
+                s_PassTagIds = new uint[tags.Length];
+            for (int i = 0; i < tags.Length; i++)
+                s_PassTagIds[i] = InternString(tags[i]);
             U8(PassTagsOp);
             U32((uint)tags.Length);
-            foreach (var tag in tags) String(tag ?? "");
+            for (int i = 0; i < tags.Length; i++) U32(s_PassTagIds[i]);
         }
 
         /// <summary>The global depth bias (units, slope factor) added to every draw's Offset.</summary>
@@ -906,7 +1089,8 @@ namespace Unbound.Runtime
         /// must not happen in the middle of a command).</summary>
         struct PropertyValue
         {
-            internal byte[] FramedName;
+            internal int PropertyId;
+            internal uint StreamStringId;
             internal byte Kind;
             internal Vector4 Vector;
             /// <summary>An int's value, exact (a float holds 24 bits of it).</summary>
@@ -920,15 +1104,6 @@ namespace Unbound.Runtime
             /// referenced when it is already (decided when written: resolving can hand over).</summary>
             internal SharedArray Shared;
         }
-
-        static readonly byte[] s_BaseCommandIdFramed = Shader.FramedUtf8("unity_BaseCommandID");
-        static readonly byte[] s_MatrixPreviousMFramed = Shader.FramedUtf8("unity_MatrixPreviousM");
-        static readonly byte[] s_MatrixPreviousMIFramed = Shader.FramedUtf8("unity_MatrixPreviousMI");
-        static readonly byte[] s_MotionVectorsParamsFramed = Shader.FramedUtf8("unity_MotionVectorsParams");
-        static readonly byte[] s_PreviousMFramed = Shader.FramedUtf8("_PreviousM");
-        static readonly byte[] s_HasLastPositionDataFramed = Shader.FramedUtf8("_HasLastPositionData");
-        static readonly byte[] s_ForceNoMotionFramed = Shader.FramedUtf8("_ForceNoMotion");
-        static readonly byte[] s_MotionVectorDepthBiasFramed = Shader.FramedUtf8("_MotionVectorDepthBias");
 
         static uint s_DefaultRenderingLayer = 1u;
 
@@ -963,31 +1138,31 @@ namespace Unbound.Runtime
             int command = s_PendingCommand;
             s_PendingCommand = -1;
             if (command >= 0)
-                s_Properties.Add(new PropertyValue { FramedName = s_BaseCommandIdFramed, Kind = IntKind, Int = command });
+                s_Properties.Add(new PropertyValue { PropertyId = s_BaseCommandId, Kind = IntKind, Int = command });
             var motion = s_PendingMotion;
             s_PendingMotion = PendingMotion.None;
             if (motion == PendingMotion.RenderPipeline)
             {
-                s_Properties.Add(new PropertyValue { FramedName = s_MatrixPreviousMFramed, Kind = MatrixKind, Matrix = s_MotionPrevious });
-                s_Properties.Add(new PropertyValue { FramedName = s_MatrixPreviousMIFramed, Kind = MatrixKind, Matrix = s_MotionPrevious.inverseDoublePrecision });
-                s_Properties.Add(new PropertyValue { FramedName = s_MotionVectorsParamsFramed, Kind = VectorKind, Vector = s_MotionParams });
+                s_Properties.Add(new PropertyValue { PropertyId = s_PreviousMId, Kind = MatrixKind, Matrix = s_MotionPrevious });
+                s_Properties.Add(new PropertyValue { PropertyId = s_PreviousMIId, Kind = MatrixKind, Matrix = s_MotionPrevious.inverseDoublePrecision });
+                s_Properties.Add(new PropertyValue { PropertyId = s_MotionParamsId, Kind = VectorKind, Vector = s_MotionParams });
             }
             else if (motion == PendingMotion.BuiltIn)
             {
-                s_Properties.Add(new PropertyValue { FramedName = s_PreviousMFramed, Kind = MatrixKind, Matrix = s_MotionPrevious });
-                s_Properties.Add(new PropertyValue { FramedName = s_HasLastPositionDataFramed, Kind = FloatKind });
-                s_Properties.Add(new PropertyValue { FramedName = s_ForceNoMotionFramed, Kind = FloatKind, Vector = s_MotionParams });
-                s_Properties.Add(new PropertyValue { FramedName = s_MotionVectorDepthBiasFramed, Kind = FloatKind });
+                s_Properties.Add(new PropertyValue { PropertyId = s_BuiltinPreviousMId, Kind = MatrixKind, Matrix = s_MotionPrevious });
+                s_Properties.Add(new PropertyValue { PropertyId = s_HasLastPositionDataId, Kind = FloatKind });
+                s_Properties.Add(new PropertyValue { PropertyId = s_ForceNoMotionId, Kind = FloatKind, Vector = s_MotionParams });
+                s_Properties.Add(new PropertyValue { PropertyId = s_MotionVectorDepthBiasId, Kind = FloatKind });
             }
             if (properties != null)
             {
+                uint propCount = (uint)Shader.PropertyCount;
                 foreach (var p in properties)
                 {
                     if (command >= 0 && p.Key == s_BaseCommandId) continue;
                     if (IsMotionValue(motion, p.Key)) continue;
-                    var framedName = Shader.IdToFramedUtf8(p.Key);
-                    if (framedName == null) continue;
-                    var value = new PropertyValue { FramedName = framedName };
+                    if ((uint)p.Key >= propCount) continue;
+                    var value = new PropertyValue { PropertyId = p.Key };
                     switch (p.Value)
                     {
                         case float f: value.Kind = FloatKind; value.Vector = new Vector4(f, 0, 0, 0); break;
@@ -1021,6 +1196,15 @@ namespace Unbound.Runtime
         {
             if (s_State.Scissor is Rect scissor) clip = clip.HasValue ? Intersect(clip.Value, scissor) : scissor;
             Resolve(properties);
+            var props = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(s_Properties);
+            // Emit any DefineStringOp records after Resolve (which may trigger a stream flush)
+            // and before DrawOp so all string ids referenced by DrawOp are already defined.
+            if (props.Length > 0)
+            {
+                EnsureStreamSync();
+                for (int i = 0; i < props.Length; i++)
+                    props[i].StreamStringId = InternPropertyIdFast(props[i].PropertyId);
+            }
             if (OnScreen) ScreenWrites++;
             Unbound.Runtime.Profiling.RenderStats.Draw(material, pass);
             s_PendingMeshes.Add(mesh);
@@ -1038,12 +1222,11 @@ namespace Unbound.Runtime
             U8((byte)((clip.HasValue ? 1 : 0) | (rawWinding ? 2 : 0) | (flipWinding ? 4 : 0)
                 | (tint == DrawTint.Vertices ? 8 : 0) | (tint == DrawTint.Constant ? 16 : 0)));
             Rect(clip ?? default);
-            var props = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(s_Properties);
             U32((uint)props.Length);
             for (int i = 0; i < props.Length; i++)
             {
                 ref readonly var p = ref props[i];
-                FramedString(p.FramedName);
+                U32(p.StreamStringId);
                 if (p.Kind == SharedArrayKind && s_SharedArrays.TryGetValue(p.Shared, out uint id))
                 {
                     U8(ArrayRefKind);
@@ -1111,8 +1294,18 @@ namespace Unbound.Runtime
         /// <summary>A global array: <paramref name="components"/> floats per element.</summary>
         internal static void GlobalArray(string name, uint components, float[] data)
         {
+            uint nameId = InternString(name);
             U8(GlobalOp);
-            String(name);
+            U32(nameId);
+            U8(ArrayKind);
+            Floats(components, data);
+        }
+
+        internal static void GlobalArray(int propertyId, uint components, float[] data)
+        {
+            uint nameId = InternPropertyId(propertyId);
+            U8(GlobalOp);
+            U32(nameId);
             U8(ArrayKind);
             Floats(components, data);
         }
@@ -1145,8 +1338,18 @@ namespace Unbound.Runtime
 
         internal static void GlobalBuffer(string name, ulong buffer)
         {
+            uint nameId = InternString(name);
             U8(GlobalOp);
-            String(name);
+            U32(nameId);
+            U8(BufferKind);
+            U64(buffer);
+        }
+
+        internal static void GlobalBuffer(int propertyId, ulong buffer)
+        {
+            uint nameId = InternPropertyId(propertyId);
+            U8(GlobalOp);
+            U32(nameId);
             U8(BufferKind);
             U64(buffer);
         }
@@ -1195,6 +1398,8 @@ namespace Unbound.Runtime
         internal struct DispatchProperty
         {
             internal string Name;
+            /// <summary><c>Shader.PropertyToID + 1</c> when known (0 falls back to <see cref="Name"/>).</summary>
+            internal int PropertyIdPlusOne;
             internal byte Kind;
             internal Vector4 Vector;
             internal Matrix4x4 Matrix;
@@ -1235,9 +1440,44 @@ namespace Unbound.Runtime
         /// <summary>Runs a kernel of a <c>.compute</c> file over thread groups; with an
         /// <paramref name="args"/> buffer (not 0) the group counts are its three <c>uint</c>s at
         /// <paramref name="argsOffset"/>, read on the GPU.</summary>
+        internal static void Dispatch(string file, string kernel, HashSet<string> keywords, int x, int y, int z, List<DispatchProperty> properties,
+            ulong args = 0, uint argsOffset = 0)
+        {
+            s_DispatchKeywordIds.Clear();
+            if (keywords != null && keywords.Count > 0)
+            {
+                foreach (var kw in keywords)
+                    if (!string.IsNullOrEmpty(kw))
+                        s_DispatchKeywordIds.Add(InternString(kw));
+            }
+            DispatchWithInternedKeywords(file, kernel, x, y, z, properties, args, argsOffset);
+        }
+
         internal static void Dispatch(string file, string kernel, string keywords, int x, int y, int z, List<DispatchProperty> properties,
             ulong args = 0, uint argsOffset = 0)
         {
+            s_DispatchKeywordIds.Clear();
+            if (!string.IsNullOrWhiteSpace(keywords))
+            {
+                foreach (var kw in keywords.Split((char[])null, StringSplitOptions.RemoveEmptyEntries))
+                    s_DispatchKeywordIds.Add(InternString(kw));
+            }
+            DispatchWithInternedKeywords(file, kernel, x, y, z, properties, args, argsOffset);
+        }
+
+        static void DispatchWithInternedKeywords(string file, string kernel, int x, int y, int z, List<DispatchProperty> properties,
+            ulong args, uint argsOffset)
+        {
+            uint fileId = InternString(file);
+            uint kernelId = InternString(kernel);
+            s_DispatchPropIds.Clear();
+            for (int i = 0; i < properties.Count; i++)
+            {
+                var p = properties[i];
+                s_DispatchPropIds.Add(p.PropertyIdPlusOne > 0
+                    ? InternPropertyId(p.PropertyIdPlusOne - 1)
+                    : InternString(p.Name));
+            }
             s_PendingDrawOrDispatch = true;
             if (args != 0)
             {
@@ -1246,16 +1486,19 @@ namespace Unbound.Runtime
                 U32(argsOffset);
             }
             else U8(DispatchOp);
-            String(file);
-            String(kernel);
-            String(keywords);
+            U32(fileId);
+            U32(kernelId);
+            U32((uint)s_DispatchKeywordIds.Count);
+            for (int i = 0; i < s_DispatchKeywordIds.Count; i++)
+                U32(s_DispatchKeywordIds[i]);
             U32((uint)x);
             U32((uint)y);
             U32((uint)z);
             U32((uint)properties.Count);
-            foreach (var p in properties)
+            for (int i = 0; i < properties.Count; i++)
             {
-                String(p.Name);
+                var p = properties[i];
+                U32(s_DispatchPropIds[i]);
                 U8(p.Kind);
                 switch (p.Kind)
                 {

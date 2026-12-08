@@ -32,6 +32,7 @@ namespace UnityEngine.Tests
         const byte ViewportOp = 5;
         const byte CameraOp = 6;
         const byte DrawOp = 9;
+        const byte DefineStringOp = 44;
         const byte DrawSetupOp = 22;
         const byte DefaultRenderingLayerOp = 41;
 
@@ -165,6 +166,15 @@ namespace UnityEngine.Tests
                         }
                         else return;
                         break;
+                    case DefineStringOp:
+                        if (p + 8 <= span.Length)
+                        {
+                            int len = (int)BitConverter.ToUInt32(span.Slice(p + 4, 4));
+                            p += 8 + len;
+                            if (p > span.Length) return;
+                        }
+                        else return;
+                        break;
                     case DrawOp:
                         // DrawOp layout: mesh(8) + submesh(4) + material(8) + pass(4) + model(64)
                         // + color(16) + mainTex(8) + flags(1) + clip(16) + propCount(4) = 133 bytes.
@@ -178,18 +188,16 @@ namespace UnityEngine.Tests
                             p += 133;
                             for (uint i = 0; i < propCount; i++)
                             {
-                                if (p + 4 > span.Length) return;
-                                int nameLen = (int)BitConverter.ToUInt32(span.Slice(p, 4));
-                                p += 4 + nameLen;
-                                if (p >= span.Length) return;
+                                if (p + 5 > span.Length) return;
+                                p += 4; // interned string id
                                 byte kind = span[p++];
                                 p += kind switch
                                 {
-                                    0 or 1 or 6 => 4,  // Float, Int, ArrayRef
-                                    2 => 16,           // Vector
-                                    3 => 64,           // Matrix
-                                    4 => 24,           // Texture (handle + ST)
-                                    5 => 8,            // Buffer
+                                    GfxStream.FloatKind or GfxStream.IntKind or GfxStream.ArrayRefKind => 4,
+                                    GfxStream.VectorKind => 16,
+                                    GfxStream.MatrixKind => 64,
+                                    GfxStream.TextureKind => 24,
+                                    GfxStream.BufferKind => 8,
                                     _ => span.Length,
                                 };
                                 if (p > span.Length) return;

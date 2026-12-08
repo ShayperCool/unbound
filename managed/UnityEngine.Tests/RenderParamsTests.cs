@@ -342,6 +342,7 @@ namespace UnityEngine.Tests
                 using var cb = new CommandBuffer { name = "BuiltinAfterSrp" };
                 cb.DrawRenderer(mr, mat, 0, 0);
                 cb.DrawMesh(mesh, Matrix4x4.identity, mat, 0, 0);
+                GfxStream.Flush();
                 int start = GfxStream.RecordedLength;
                 cb.Execute(new CommandBuffer.Context());
                 var stream = GfxStream.CopyForTests(start);
@@ -417,18 +418,79 @@ namespace UnityEngine.Tests
         static List<uint> InspectDrawRenderingLayers(byte[] stream)
         {
             var result = new List<uint>();
-            byte[] needle = System.Text.Encoding.UTF8.GetBytes("unity_RenderingLayer");
-            for (int i = 0; i + needle.Length + 17 <= stream.Length; i++)
+            var nameTable = new Dictionary<uint, string> { [0] = "" };
+            int pos = 0;
+            while (pos < stream.Length)
             {
-                bool match = true;
-                for (int j = 0; j < needle.Length; j++)
-                    if (stream[i + j] != needle[j]) { match = false; break; }
-                if (!match) continue;
-                int kindPos = i + needle.Length;
-                if (stream[kindPos] == GfxStream.VectorKind)
+                byte op = stream[pos++];
+                switch (op)
                 {
-                    uint bits = BitConverter.ToUInt32(stream, kindPos + 1);
-                    result.Add(bits);
+                    case 44: // DefineStringOp
+                    {
+                        uint id = BitConverter.ToUInt32(stream, pos);
+                        int len = BitConverter.ToInt32(stream, pos + 4);
+                        pos += 8;
+                        nameTable[id] = System.Text.Encoding.UTF8.GetString(stream, pos, len);
+                        pos += len;
+                        break;
+                    }
+                    case 41: // DefaultRenderingLayerOp
+                        pos += 4;
+                        break;
+                    case 18: // StateOverrideOp
+                        pos += stream[pos++] == 0 ? 0 : 4 + 29;
+                        break;
+                    case 9: // DrawOp
+                    {
+                        pos += 8 + 4 + 8 + 4 + 64 + 16 + 8 + 1 + 16;
+                        uint count = BitConverter.ToUInt32(stream, pos);
+                        pos += 4;
+                        for (uint i = 0; i < count; i++)
+                        {
+                            uint nameId = BitConverter.ToUInt32(stream, pos);
+                            pos += 4;
+                            byte kind = stream[pos++];
+                            if (nameTable.TryGetValue(nameId, out var name) && name == "unity_RenderingLayer" && kind == GfxStream.VectorKind)
+                                result.Add(BitConverter.ToUInt32(stream, pos));
+                            switch (kind)
+                            {
+                                case GfxStream.FloatKind:
+                                case GfxStream.IntKind:
+                                case GfxStream.ArrayRefKind:
+                                    pos += 4;
+                                    break;
+                                case GfxStream.VectorKind:
+                                    pos += 16;
+                                    break;
+                                case GfxStream.MatrixKind:
+                                    pos += 64;
+                                    break;
+                                case GfxStream.TextureKind:
+                                    pos += 24;
+                                    break;
+                                case GfxStream.BufferKind:
+                                    pos += 8;
+                                    break;
+                                case GfxStream.ArrayKind:
+                                {
+                                    int floats = BitConverter.ToInt32(stream, pos + 4);
+                                    pos += 8 + floats * 4;
+                                    break;
+                                }
+                                case GfxStream.SharedArrayKind:
+                                {
+                                    int floats = BitConverter.ToInt32(stream, pos + 8);
+                                    pos += 12 + floats * 4;
+                                    break;
+                                }
+                                default:
+                                    throw new InvalidOperationException($"Unexpected property kind {kind}");
+                            }
+                        }
+                        break;
+                    }
+                    default:
+                        throw new InvalidOperationException($"Unexpected GfxStream op {op} at {pos - 1}");
                 }
             }
             return result;

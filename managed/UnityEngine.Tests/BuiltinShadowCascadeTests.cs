@@ -443,11 +443,13 @@ namespace UnityEngine.Tests
                     Bounds = new Bounds(Vector3.zero, Vector3.one),
                     Queue = 2000,
                 };
+                GfxStream.Flush();
                 int start = GfxStream.RecordedLength;
                 FrameBuilder.EmitItemsForTests(item, Matrix4x4.identity);
                 byte[] stream = GfxStream.CopyForTests(start);
 
-                var draws = ParseDraws(stream);
+                var nameTable = new Dictionary<uint, string> { [0] = "" };
+                var draws = ParseDraws(stream, nameTable);
                 Assert.Equal(3, draws.Count);
                 Assert.Equal(0, draws[0].Pass);
                 Assert.Contains("unity_LightPosition", draws[0].Props);
@@ -465,7 +467,7 @@ namespace UnityEngine.Tests
                 int startSecond = GfxStream.RecordedLength;
                 FrameBuilder.EmitItemsForTests(item, Matrix4x4.identity);
                 byte[] streamSecond = GfxStream.CopyForTests(startSecond);
-                var secondDraws = ParseDraws(streamSecond);
+                var secondDraws = ParseDraws(streamSecond, nameTable);
                 Assert.Equal(3, secondDraws.Count);
                 Assert.Equal(1f, draws[0].FirstVector4["unity_LightColor"].x, 3);
                 Assert.Equal(1f, draws[0].FirstVector4["unity_LightColor"].y, 3);
@@ -720,15 +722,17 @@ namespace UnityEngine.Tests
                 GfxStream.Flush();
                 int capacity = GfxStream.BufferCapacityForTests;
                 int targetPad = capacity - drawBytes;
-                Assert.True(targetPad >= 16);
+                Assert.True(targetPad >= 24);
+                int padSeq = 0;
                 while (GfxStream.RecordedLength < targetPad)
                 {
                     int remaining = targetPad - GfxStream.RecordedLength;
-                    // KeywordOp writes 1 + 4 + name.Length + 1 = name.Length + 6 bytes.
-                    int kwLen = remaining > 64 ? 50 : remaining - 6;
-                    if (kwLen < 0) throw new InvalidOperationException($"Unexpected pad remainder {remaining}");
-                    if (remaining > 64 && remaining - (kwLen + 6) < 6) kwLen = remaining - 12;
-                    GfxStream.Keyword(new string('k', kwLen), true);
+                    // Fresh keyword writes DefineStringOp (9 + kwLen) + KeywordOp (6) = kwLen + 15 bytes.
+                    int kwLen = remaining > 96 ? 60 : remaining - 15;
+                    if (remaining > 96 && remaining - (kwLen + 15) < 24) kwLen = remaining - 39;
+                    string prefix = $"p{padSeq++}_";
+                    if (kwLen < prefix.Length) throw new InvalidOperationException($"Unexpected pad remainder {remaining}");
+                    GfxStream.Keyword(prefix + new string('k', kwLen - prefix.Length), true);
                 }
                 Assert.Equal(targetPad, GfxStream.RecordedLength);
 
@@ -749,17 +753,27 @@ namespace UnityEngine.Tests
             }
         }
 
-        static List<(int Pass, HashSet<string> Props, Dictionary<string, Vector4> FirstVector4)> ParseDraws(byte[] stream)
+        static List<(int Pass, HashSet<string> Props, Dictionary<string, Vector4> FirstVector4)> ParseDraws(
+            byte[] stream, Dictionary<uint, string> nameTable = null)
         {
+            nameTable ??= new Dictionary<uint, string> { [0] = "" };
             var result = new List<(int, HashSet<string>, Dictionary<string, Vector4>)>();
             int pos = 0;
             while (pos < stream.Length)
             {
                 byte op = stream[pos++];
-                if (op == 8) // KeywordOp: u32 len + utf8 + u8 on
+                if (op == 44) // DefineStringOp: u32 id + u32 len + utf8
                 {
-                    int len = BitConverter.ToInt32(stream, pos);
-                    pos += 4 + len + 1;
+                    uint id = BitConverter.ToUInt32(stream, pos);
+                    int len = BitConverter.ToInt32(stream, pos + 4);
+                    pos += 8;
+                    nameTable[id] = System.Text.Encoding.UTF8.GetString(stream, pos, len);
+                    pos += len;
+                    continue;
+                }
+                if (op == 8) // KeywordOp: u32 id + u8 on
+                {
+                    pos += 5;
                     continue;
                 }
                 if (op == 9) // DrawOp
@@ -774,10 +788,9 @@ namespace UnityEngine.Tests
                     var firstVec4 = new Dictionary<string, Vector4>();
                     for (uint p = 0; p < count; p++)
                     {
-                        int nlen = BitConverter.ToInt32(stream, pos);
+                        uint nameId = BitConverter.ToUInt32(stream, pos);
                         pos += 4;
-                        string name = System.Text.Encoding.UTF8.GetString(stream, pos, nlen);
-                        pos += nlen;
+                        string name = nameTable[nameId];
                         props.Add(name);
                         byte kind = stream[pos++];
                         switch (kind)

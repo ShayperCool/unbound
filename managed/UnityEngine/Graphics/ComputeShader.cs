@@ -328,7 +328,7 @@ namespace UnityEngine
             var kernel = Kernel(kernelIndex);
             if (threadGroupsX <= 0 || threadGroupsY <= 0 || threadGroupsZ <= 0) return;
             var properties = Properties(kernelIndex, null);
-            GfxStream.Dispatch(m_File, kernel, string.Join(" ", m_Keywords), threadGroupsX, threadGroupsY, threadGroupsZ, properties);
+            GfxStream.Dispatch(m_File, kernel, m_Keywords, threadGroupsX, threadGroupsY, threadGroupsZ, properties);
         }
 
         public void DispatchIndirect(int kernelIndex, ComputeBuffer argsBuffer) => DispatchIndirect(kernelIndex, argsBuffer, 0);
@@ -345,7 +345,7 @@ namespace UnityEngine
             var kernel = Kernel(kernelIndex);
             if (!GpuBufferOps.IndirectArguments(args, ref argsOffset)) return;
             var properties = Properties(kernelIndex, overrides);
-            GfxStream.Dispatch(m_File, kernel, string.Join(" ", m_Keywords), 0, 0, 0, properties, args.Handle, argsOffset);
+            GfxStream.Dispatch(m_File, kernel, m_Keywords, 0, 0, 0, properties, args.Handle, argsOffset);
         }
 
         static readonly List<GfxStream.DispatchProperty> s_Properties = new List<GfxStream.DispatchProperty>();
@@ -359,7 +359,7 @@ namespace UnityEngine
             {
                 var name = Shader.IdToName(id);
                 if (name == null) return;
-                var p = new GfxStream.DispatchProperty { Name = name };
+                var p = new GfxStream.DispatchProperty { Name = name, PropertyIdPlusOne = id + 1 };
                 switch (value)
                 {
                     case float f: p.Kind = GfxStream.FloatKind; p.Vector = new Vector4(f, 0, 0, 0); break;

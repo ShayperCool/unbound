@@ -421,13 +421,17 @@ namespace UnityEngine.Tests
                         Skip(6);
                         stencil = new Stencil(mask, enabled, reference, read, write, comparison, pass, depth);
                         break;
+                    case 44: // DefineString
+                        Skip(4);
+                        Text();
+                        break;
                     case 9: // Draw
                         ulong mesh = input.ReadUInt64();
                         Skip(4 + 8 + 4 + 64 + 16 + 8 + 1 + 16);
                         int properties = input.ReadInt32();
                         for (int i = 0; i < properties; i++)
                         {
-                            Text();
+                            Skip(4); // interned string id
                             Assert.Equal(GfxStream.FloatKind, input.ReadByte()); // mask cutoff
                             Skip(4);
                         }
@@ -435,7 +439,7 @@ namespace UnityEngine.Tests
                         break;
                     case 16: // PassTags
                         int count = input.ReadInt32();
-                        for (int i = 0; i < count; i++) Text();
+                        Skip(4 * count);
                         break;
                     default: throw new InvalidOperationException($"Unexpected command at {input.BaseStream.Position - 1}");
                 }

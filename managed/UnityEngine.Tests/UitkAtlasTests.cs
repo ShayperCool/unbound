@@ -156,7 +156,14 @@ namespace UnityEngine.Tests
                 int offset = 0;
                 while (packet[offset] != 9)
                 {
-                    int size = packet[offset] switch { 3 => 25, 5 => 17, 6 => 133, _ => throw new InvalidOperationException("Unexpected atlas copy command") };
+                    int size = packet[offset] switch
+                    {
+                        3 => 25,
+                        5 => 17,
+                        6 => 133,
+                        44 => 9 + System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(packet.Slice(offset + 5, 4)),
+                        _ => throw new InvalidOperationException("Unexpected atlas copy command"),
+                    };
                     offset += size;
                 }
                 ulong drawnMesh = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(packet.Slice(offset + 1, 8));
