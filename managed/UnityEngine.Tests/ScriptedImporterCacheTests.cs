@@ -1,0 +1,759 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using Unbound.Runtime;
+using UnityEditor;
+using UnityEditor.AssetImporters;
+using UnityEditor.VFX;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.U2D;
+using UnityEngine.VFX;
+using Xunit;
+using Object = UnityEngine.Object;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Frames")]
+    public sealed class ScriptedImporterCacheTests : IDisposable
+    {
+        readonly string m_TempRoot;
+        readonly string m_AssetsDir;
+        readonly string m_UnboundDir;
+        readonly string m_PrevProject;
+        readonly string m_PrevUnbound;
+        readonly string m_PrevUnityVersion;
+        readonly string[] m_PrevDefines;
+        readonly bool m_PrevCacheEnabled;
+        readonly bool m_PrevVfxCacheEnabled;
+        readonly BuildTarget m_PrevBuildTarget;
+        readonly BuildTargetGroup m_PrevBuildGroup;
+        readonly ColorSpace m_PrevColorSpace;
+        readonly List<Object> m_Cleanup = new List<Object>();
+        readonly List<string> m_CustomDepPrefixes = new List<string>();
+
+        public ScriptedImporterCacheTests()
+        {
+            m_TempRoot = Path.Combine(Path.GetTempPath(), "unbound-siac-test-" + Guid.NewGuid().ToString("N"));
+            m_AssetsDir = Path.Combine(m_TempRoot, "Assets");
+            m_UnboundDir = Path.Combine(m_TempRoot, "LibraryUnbound");
+            Directory.CreateDirectory(m_AssetsDir);
+            Directory.CreateDirectory(m_UnboundDir);
+
+            m_PrevProject = ProjectInfo.ProjectPath;
+            m_PrevUnbound = ProjectInfo.UnboundDirectoryPath;
+            m_PrevUnityVersion = ProjectInfo.UnityVersion;
+            m_PrevDefines = ProjectInfo.Defines;
+            m_PrevCacheEnabled = ScriptedImporterArtifactCache.Enabled;
+            m_PrevVfxCacheEnabled = VisualEffectCompiledCache.Enabled;
+            m_PrevBuildTarget = EditorUserBuildSettingsInfo.ActiveBuildTarget;
+            m_PrevBuildGroup = EditorUserBuildSettingsInfo.ActiveGroup;
+            m_PrevColorSpace = QualitySettings.activeColorSpace;
+
+            ProjectInfo.ProjectPath = m_TempRoot;
+            ProjectInfo.UnboundDirectoryPath = m_UnboundDir;
+            ProjectInfo.UnityVersion = TestRelease.Measured;
+            ProjectInfo.Defines = new[] { "TEST_DEFINE_A", "TEST_DEFINE_B" };
+            ScriptedImporterArtifactCache.Enabled = true;
+            ScriptedImporterArtifactCache.ResetStats();
+            VisualEffectCompiledCache.Enabled = true;
+            VisualEffectCompiledCache.ResetStats();
+        }
+
+        public void Dispose()
+        {
+            foreach (var p in m_CustomDepPrefixes)
+            {
+                try { AssetDatabase.UnregisterCustomDependencyPrefixFilter(p); }
+                catch (Exception) { }
+            }
+            foreach (var obj in m_Cleanup)
+            {
+                if (obj != null)
+                {
+                    try { Object.DestroyImmediate(obj, true); }
+                    catch (Exception) { }
+                }
+            }
+            ProjectInfo.ProjectPath = m_PrevProject;
+            ProjectInfo.UnboundDirectoryPath = m_PrevUnbound;
+            ProjectInfo.UnityVersion = m_PrevUnityVersion;
+            ProjectInfo.Defines = m_PrevDefines;
+            ScriptedImporterArtifactCache.Enabled = m_PrevCacheEnabled;
+            ScriptedImporterArtifactCache.ResetStats();
+            VisualEffectCompiledCache.Enabled = m_PrevVfxCacheEnabled;
+            VisualEffectCompiledCache.ResetStats();
+            SetBuildTarget(m_PrevBuildTarget, m_PrevBuildGroup);
+            SetColorSpace(m_PrevColorSpace);
+            try { if (Directory.Exists(m_TempRoot)) Directory.Delete(m_TempRoot, true); }
+            catch (Exception) { }
+        }
+
+        static void SetBuildTarget(BuildTarget target, BuildTargetGroup group)
+        {
+            var t = typeof(EditorUserBuildSettingsInfo);
+            t.GetField("ActiveBuildTarget", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)?.SetValue(null, target);
+            t.GetField("ActiveGroup", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)?.SetValue(null, group);
+            t.GetProperty("ActiveBuildTarget", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)?.SetValue(null, target);
+            t.GetProperty("ActiveGroup", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)?.SetValue(null, group);
+        }
+
+        static void SetColorSpace(ColorSpace space)
+        {
+            var t = typeof(QualitySettings);
+            var f = t.GetField("s_ActiveColorSpace", BindingFlags.Static | BindingFlags.NonPublic)
+                 ?? t.GetField("m_ActiveColorSpace", BindingFlags.Static | BindingFlags.NonPublic);
+            if (f != null) f.SetValue(null, space);
+        }
+
+        T Track<T>(T obj) where T : Object
+        {
+            if (obj != null) m_Cleanup.Add(obj);
+            return obj;
+        }
+
+        void TrackAll(LoadedFile file)
+        {
+            if (file == null) return;
+            foreach (var o in file.Objects.Values)
+                if (o != null) m_Cleanup.Add(o);
+        }
+
+        AssetDatabaseRuntime.AssetInfo CreateAssetOnDisk(string relPath, string guid, string content, string metaContent = null)
+        {
+            var full = Path.Combine(m_TempRoot, relPath.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(full));
+            File.WriteAllText(full, content);
+            File.WriteAllText(full + ".meta", metaContent ?? $"fileFormatVersion: 2\nguid: {guid}\nScriptedImporter:\n  userData:\n");
+            return new AssetDatabaseRuntime.AssetInfo
+            {
+                Guid = guid,
+                Path = relPath,
+                File = full,
+                Kind = "scripted",
+                Importer = "11111111111111111111111111111111",
+                ImporterFileId = 11500000,
+            };
+        }
+
+        // ------------------------------------------------------------------ Test importer & payload types
+
+        [ScriptedImporter(1, "siactest")]
+        sealed class TestImporterV1 : ScriptedImporter
+        {
+            public override void OnImportAsset(AssetImportContext ctx) { }
+        }
+
+        [ScriptedImporter(2, "siactest")]
+        sealed class TestImporterV2 : ScriptedImporter
+        {
+            public override void OnImportAsset(AssetImportContext ctx) { }
+        }
+
+        interface IPolyNode { string Describe(); }
+
+        [Serializable]
+        sealed class PolyBranch : IPolyNode
+        {
+            public string Label;
+            public int Weight;
+            public string Describe() => $"{Label}:{Weight}";
+        }
+
+        sealed class CyclicPayloadAsset : ScriptableObject, ISerializationCallbackReceiver
+        {
+            public string Tag;
+            public int Number;
+            public float[] Scores;
+            public CyclicPayloadAsset Peer;
+            [SerializeReference] public IPolyNode Node;
+            [NonSerialized] public bool AfterDeserializeRan;
+
+            public void OnBeforeSerialize() { }
+            public void OnAfterDeserialize() => AfterDeserializeRan = true;
+        }
+
+        // ------------------------------------------------------------------ Tests
+
+        [Fact]
+        public void CacheFilesAreStoredStrictlyUnderProjectInfoUnboundDirectory()
+        {
+            var guid = "a0000000000000000000000000000001";
+            var info = CreateAssetOnDisk("Assets/LocationCheck.siactest", guid, "payload-1");
+
+            var text = Track(new TextAsset("hello-cache") { name = "LocationCheck", IsPersistentAsset = true });
+            var file = new LoadedFile { Guid = guid, Path = info.Path, MainObject = text };
+            file.Objects[1001] = text;
+
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, file, scope.Recorder);
+
+            Assert.Equal(1, ScriptedImporterArtifactCache.Saves);
+
+            var cachePath = ScriptedImporterArtifactCache.CacheFilePath(guid);
+            Assert.True(File.Exists(cachePath));
+            Assert.StartsWith(Path.GetFullPath(m_UnboundDir) + Path.DirectorySeparatorChar, Path.GetFullPath(cachePath));
+            Assert.False(Directory.Exists(Path.Combine(m_TempRoot, "Library")));
+            Assert.Equal(2, Directory.GetFiles(m_AssetsDir, "*", SearchOption.AllDirectories).Length); // only asset + .meta
+        }
+
+        [Fact]
+        public void RoundTripsCyclicScriptableObjectsSerializeReferenceAndTextAssets()
+        {
+            var guid = "a0000000000000000000000000000002";
+            var info = CreateAssetOnDisk("Assets/Cyclic.siactest", guid, "cyclic-v1");
+
+            var a = Track(ScriptableObject.CreateInstance<CyclicPayloadAsset>());
+            a.name = "RootPayload";
+            a.hideFlags = HideFlags.None;
+            a.IsPersistentAsset = true;
+            a.Tag = "alpha";
+            a.Number = 42;
+            a.Scores = new[] { 1.5f, 2.5f, -3.25f };
+            a.Node = new PolyBranch { Label = "leaf", Weight = 7 };
+
+            var b = Track(ScriptableObject.CreateInstance<CyclicPayloadAsset>());
+            b.name = "SubPayload";
+            b.hideFlags = HideFlags.HideInHierarchy;
+            b.IsPersistentAsset = true;
+            b.Tag = "beta";
+            b.Number = 99;
+            b.Peer = a;
+            a.Peer = b;
+
+            var txt = Track(new TextAsset(new byte[] { 0, 1, 2, 255, 65, 66 }) { name = "RawBytes", IsPersistentAsset = true });
+
+            var srcFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = a };
+            srcFile.Objects[11400001] = a;
+            srcFile.Objects[11400002] = b;
+            srcFile.Objects[49000001] = txt;
+
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
+
+            Assert.Equal(1, ScriptedImporterArtifactCache.Saves);
+            Assert.True(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out var loaded));
+            TrackAll(loaded);
+
+            Assert.Equal(1, ScriptedImporterArtifactCache.Hits);
+            Assert.Equal(3, loaded.Objects.Count);
+
+            var ra = Assert.IsType<CyclicPayloadAsset>(loaded.MainObject);
+            Assert.Same(ra, loaded.Objects[11400001]);
+            var rb = Assert.IsType<CyclicPayloadAsset>(loaded.Objects[11400002]);
+            var rt = Assert.IsType<TextAsset>(loaded.Objects[49000001]);
+
+            Assert.Equal("RootPayload", ra.name);
+            Assert.Equal("alpha", ra.Tag);
+            Assert.Equal(42, ra.Number);
+            Assert.Equal(new[] { 1.5f, 2.5f, -3.25f }, ra.Scores);
+            Assert.True(ra.AfterDeserializeRan);
+            Assert.IsType<PolyBranch>(ra.Node);
+            Assert.Equal("leaf:7", ra.Node.Describe());
+            Assert.Same(rb, ra.Peer);
+            Assert.Same(ra, rb.Peer);
+            Assert.Equal(HideFlags.HideInHierarchy, rb.hideFlags);
+            Assert.True(rb.IsPersistentAsset);
+            Assert.Equal(new byte[] { 0, 1, 2, 255, 65, 66 }, rt.bytes);
+        }
+
+        [Fact]
+        public void RoundTripsTexture2DUncompressedBlockCompressedAndSpriteSubAssets()
+        {
+            var guid = "a0000000000000000000000000000003";
+            var info = CreateAssetOnDisk("Assets/Sheet.siactest", guid, "sheet-v1");
+
+            // Uncompressed RGBA32 texture with custom sampler settings.
+            var tex = Track(new Texture2D(4, 4, TextureFormat.RGBA32, mipChain: false, linear: false)
+            {
+                name = "Atlas",
+                IsPersistentAsset = true,
+                wrapModeU = TextureWrapMode.Clamp,
+                wrapModeV = TextureWrapMode.Mirror,
+                filterMode = FilterMode.Point,
+                anisoLevel = 4,
+                mipMapBias = -0.5f,
+            });
+            var pixels = new Color32[16];
+            for (int i = 0; i < 16; i++)
+                pixels[i] = new Color32((byte)(i * 15), (byte)(255 - i * 10), (byte)(i * 7), 255);
+            tex.SetPixels32(pixels);
+            tex.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+
+            // Block-compressed DXT5 texture (4x4 = 1 block = 16 bytes).
+            var dxt = Track(new Texture2D(4, 4, TextureFormat.DXT5, mipChain: false, linear: true)
+            {
+                name = "CompressedTex",
+                IsPersistentAsset = true,
+            });
+            var rawBlocks = new byte[16];
+            for (int i = 0; i < rawBlocks.Length; i++) rawBlocks[i] = (byte)(0xA0 + i);
+            dxt.LoadRawTextureData(rawBlocks);
+            dxt.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+
+            var secondaryTex = Track(new Texture2D(2, 2, TextureFormat.RGBA32, mipChain: false)
+            {
+                name = "SecondaryMask",
+                IsPersistentAsset = true,
+            });
+
+            var sprite = Track(Sprite.Create(tex, new Rect(0, 0, 4, 4), new Vector2(0.25f, 0.75f), 32f, 0, SpriteMeshType.FullRect, new Vector4(1, 2, 3, 4)));
+            sprite.name = "HeroSprite";
+            sprite.IsPersistentAsset = true;
+            sprite.OverrideGeometry(
+                new[] { new Vector2(0, 0), new Vector2(4, 0), new Vector2(4, 4), new Vector2(0, 4) },
+                new ushort[] { 0, 1, 2, 0, 2, 3 });
+            sprite.OverridePhysicsShape(new List<Vector2[]> { new[] { new Vector2(0, 0), new Vector2(1, 0), new Vector2(1, 1) } });
+            sprite.SetSecondaryTextures(new[] { new SecondarySpriteTexture { name = "_MaskTex", texture = secondaryTex } });
+
+            var srcFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = tex };
+            srcFile.Objects[2800000] = tex;
+            srcFile.Objects[2800001] = dxt;
+            srcFile.Objects[2800002] = secondaryTex;
+            srcFile.Objects[21300000] = sprite;
+
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
+
+            Assert.True(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out var loaded));
+            TrackAll(loaded);
+
+            var rTex = Assert.IsType<Texture2D>(loaded.Objects[2800000]);
+            Assert.Equal(4, rTex.width);
+            Assert.Equal(4, rTex.height);
+            Assert.Equal(TextureFormat.RGBA32, rTex.format);
+            Assert.Equal(TextureWrapMode.Clamp, rTex.wrapModeU);
+            Assert.Equal(TextureWrapMode.Mirror, rTex.wrapModeV);
+            Assert.Equal(FilterMode.Point, rTex.filterMode);
+            Assert.Equal(4, rTex.anisoLevel);
+            Assert.Equal(-0.5f, rTex.mipMapBias);
+            Assert.Equal(pixels, rTex.GetPixels32());
+
+            var rDxt = Assert.IsType<Texture2D>(loaded.Objects[2800001]);
+            Assert.Equal(TextureFormat.DXT5, rDxt.format);
+            Assert.Equal(rawBlocks, rDxt.GetRawTextureData());
+
+            var rSprite = Assert.IsType<Sprite>(loaded.Objects[21300000]);
+            Assert.Same(rTex, rSprite.texture);
+            Assert.Equal(new Rect(0, 0, 4, 4), rSprite.rect);
+            Assert.Equal(32f, rSprite.pixelsPerUnit);
+            Assert.Equal(new Vector4(1, 2, 3, 4), rSprite.border);
+            Assert.Equal(4, rSprite.vertices.Length);
+            Assert.Equal(6, rSprite.triangles.Length);
+            Assert.Equal(1, rSprite.GetPhysicsShapeCount());
+            var secOut = new SecondarySpriteTexture[1];
+            Assert.Equal(1, rSprite.GetSecondaryTextures(secOut));
+            Assert.Equal("_MaskTex", secOut[0].name);
+            Assert.Same(loaded.Objects[2800002], secOut[0].texture);
+        }
+
+        [Fact]
+        public void RoundTripsMeshHierarchyMaterialAndSpeedTreeWindAssets()
+        {
+            var guid = "a0000000000000000000000000000004";
+            var info = CreateAssetOnDisk("Assets/Tree.siactest", guid, "tree-v1");
+
+            var mesh = Track(new Mesh { name = "TreeMesh", IsPersistentAsset = true });
+            mesh.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up };
+            mesh.normals = new[] { Vector3.forward, Vector3.forward, Vector3.forward };
+            mesh.tangents = new[] { new Vector4(1, 0, 0, 1), new Vector4(1, 0, 0, 1), new Vector4(1, 0, 0, 1) };
+            mesh.uv = new[] { new Vector2(0, 0), new Vector2(1, 0), new Vector2(0, 1) };
+            mesh.colors = new[] { Color.red, Color.green, Color.blue };
+            mesh.triangles = new[] { 0, 1, 2 };
+            mesh.boneWeights = new[]
+            {
+                new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                new BoneWeight { boneIndex0 = 0, weight0 = 0.5f, boneIndex1 = 1, weight1 = 0.5f },
+                new BoneWeight { boneIndex0 = 1, weight0 = 1f },
+            };
+            mesh.bindposes = new[] { Matrix4x4.identity, Matrix4x4.Translate(new Vector3(0, 2, 0)) };
+            mesh.AddBlendShapeFrame("Sway", 100f,
+                new[] { Vector3.zero, new Vector3(0.1f, 0, 0), new Vector3(0.2f, 0, 0) }, null, null);
+            mesh.RecalculateBounds();
+
+            var shader = Track(ShaderUtil.CreateShaderAsset(new AssetImportContext(info.Path),
+                "Shader \"Test/SIACTree\" { Properties { _Cutoff (\"Alpha Cutoff\", Range(0, 1)) = 0.5 } SubShader { Pass {} } }", false));
+            shader.name = "Test/SIACTree";
+            shader.IsPersistentAsset = true;
+            var genFile = GeneratedShaders.FileOf(shader);
+            Assert.False(string.IsNullOrEmpty(genFile));
+
+            var mat = Track(new Material(shader) { name = "BarkMat", IsPersistentAsset = true, enableInstancing = true });
+            mat.SetFloat("_Cutoff", 0.45f);
+            mat.EnableKeyword("_ALPHATEST_ON");
+
+            var cfg = new SpeedTreeWindConfig9 { strengthResponse = 6.25f, gustFrequency = 0.8f };
+            var wind = Track(new SpeedTreeWindAsset(1, cfg) { name = "WindAsset", IsPersistentAsset = true });
+
+            var root = Track(new GameObject("TreeRoot") { IsPersistentAsset = true });
+            root.transform.IsPersistentAsset = true;
+            var lod0 = new GameObject("LOD0") { IsPersistentAsset = true };
+            lod0.transform.IsPersistentAsset = true;
+            lod0.transform.SetParent(root.transform, false);
+            lod0.transform.localPosition = new Vector3(1, 2, 3);
+            var mf = lod0.AddComponent<MeshFilter>();
+            mf.IsPersistentAsset = true;
+            mf.sharedMesh = mesh;
+            var mr = lod0.AddComponent<MeshRenderer>();
+            mr.IsPersistentAsset = true;
+            mr.sharedMaterial = mat;
+
+            var srcFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = root };
+            srcFile.Objects[100001] = root;
+            srcFile.Objects[400001] = root.transform;
+            srcFile.Objects[100002] = lod0;
+            srcFile.Objects[400002] = lod0.transform;
+            srcFile.Objects[3300001] = mf;
+            srcFile.Objects[2300001] = mr;
+            srcFile.Objects[4300001] = mesh;
+            srcFile.Objects[4800001] = shader;
+            srcFile.Objects[2100001] = mat;
+            srcFile.Objects[22800001] = wind;
+
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
+
+            // Delete the generated .shader file on disk to prove cache load restores it cleanly.
+            if (File.Exists(genFile)) File.Delete(genFile);
+
+            Assert.True(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out var loaded));
+            TrackAll(loaded);
+
+            var rRoot = Assert.IsType<GameObject>(loaded.MainObject);
+            Assert.Equal("TreeRoot", rRoot.name);
+            Assert.Equal(1, rRoot.transform.childCount);
+            var rLod0 = rRoot.transform.GetChild(0).gameObject;
+            Assert.Equal("LOD0", rLod0.name);
+            Assert.Equal(new Vector3(1, 2, 3), rLod0.transform.localPosition);
+
+            var rMesh = Assert.IsType<Mesh>(loaded.Objects[4300001]);
+            Assert.Equal(3, rMesh.vertexCount);
+            Assert.Equal(new[] { 0, 1, 2 }, rMesh.triangles);
+            Assert.Equal(1, rMesh.blendShapeCount);
+            Assert.Equal("Sway", rMesh.GetBlendShapeName(0));
+            Assert.Equal(2, rMesh.bindposes.Length);
+            Assert.Same(rMesh, rLod0.GetComponent<MeshFilter>().sharedMesh);
+
+            var rShader = Assert.IsType<Shader>(loaded.Objects[4800001]);
+            Assert.Equal("Test/SIACTree", rShader.name);
+            Assert.Equal(1, rShader.GetPropertyCount());
+            Assert.Equal("_Cutoff", rShader.GetPropertyName(0));
+            var restoredShaderFile = GeneratedShaders.FileOf(rShader);
+            Assert.False(string.IsNullOrEmpty(restoredShaderFile));
+            Assert.True(File.Exists(restoredShaderFile));
+
+            var rMat = Assert.IsType<Material>(loaded.Objects[2100001]);
+            Assert.Same(rShader, rMat.shader);
+            Assert.True(rMat.enableInstancing);
+            Assert.Equal(0.45f, rMat.GetFloat("_Cutoff"), 3);
+            Assert.True(rMat.IsKeywordEnabled("_ALPHATEST_ON"));
+            Assert.Same(rMat, rLod0.GetComponent<MeshRenderer>().sharedMaterial);
+
+            var rWind = Assert.IsType<SpeedTreeWindAsset>(loaded.Objects[22800001]);
+            Assert.Equal(1, rWind.Version);
+            Assert.Equal(6.25f, rWind.Config.strengthResponse);
+            Assert.Equal(0.8f, rWind.Config.gustFrequency);
+        }
+
+        [Fact]
+        public void InvalidatesOnSourceMetaDependencyCustomDepVersionFamilyTargetDefinesAndBypass()
+        {
+            var guid = "a0000000000000000000000000000005";
+            var info = CreateAssetOnDisk("Assets/DepAsset.siactest", guid, "src-v1");
+            var depPath = "Assets/Included.hlsl";
+            var depFull = Path.Combine(m_TempRoot, "Assets", "Included.hlsl");
+            File.WriteAllText(depFull, "float x = 1.0;");
+            var missingDepPath = "Assets/FutureInclude.hlsl";
+            var missingDepFull = Path.Combine(m_TempRoot, "Assets", "FutureInclude.hlsl");
+
+            const string customKey = "siac_test/theme";
+            m_CustomDepPrefixes.Add("siac_test/");
+            AssetDatabase.RegisterCustomDependency(customKey, Hash128.Compute("dark"));
+
+            var text = Track(new TextAsset("compiled-output") { name = "DepAsset", IsPersistentAsset = true });
+            var srcFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = text };
+            srcFile.Objects[1] = text;
+
+            void SaveFresh()
+            {
+                using var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path);
+                ScriptedImporterArtifactCache.RecordSourcePath(depPath);
+                ScriptedImporterArtifactCache.RecordSourcePath(missingDepPath);
+                ScriptedImporterArtifactCache.RecordCustomDependency(customKey);
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
+            }
+
+            SaveFresh();
+            Assert.True(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out var hit1));
+            TrackAll(hit1);
+
+            // 1. Source asset edit invalidates.
+            File.WriteAllText(info.File, "src-v2");
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+            SaveFresh();
+            Assert.True(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out var hit2));
+            TrackAll(hit2);
+
+            // 2. .meta edit invalidates.
+            File.WriteAllText(info.File + ".meta", $"fileFormatVersion: 2\nguid: {guid}\nScriptedImporter:\n  userData: changed\n");
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+            SaveFresh();
+
+            // 3. Declared source dependency edit invalidates.
+            File.WriteAllText(depFull, "float x = 2.0;");
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+            SaveFresh();
+
+            // 4. Previously missing source dependency created on disk invalidates!
+            File.WriteAllText(missingDepFull, "float y = 3.0;");
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+            SaveFresh();
+
+            // 5. Custom dependency hash change invalidates.
+            AssetDatabase.RegisterCustomDependency(customKey, Hash128.Compute("light"));
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+            SaveFresh();
+
+            // 6. Custom dependency unregistered invalidates.
+            AssetDatabase.UnregisterCustomDependencyPrefixFilter("siac_test/");
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+            AssetDatabase.RegisterCustomDependency(customKey, Hash128.Compute("light"));
+            SaveFresh();
+
+            // 7. ScriptedImporterAttribute.version bump invalidates.
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV2), out _));
+
+            // 8. Compat.Family / UnityVersion change invalidates.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+
+            // 9. Scripting defines change invalidates.
+            ProjectInfo.Defines = new[] { "TEST_DEFINE_A", "TEST_DEFINE_C" };
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+            ProjectInfo.Defines = new[] { "TEST_DEFINE_A", "TEST_DEFINE_B" };
+
+            // 10. Build target change uses a distinct key/file and misses.
+            var altTarget = m_PrevBuildTarget == BuildTarget.Android ? BuildTarget.StandaloneLinux64 : BuildTarget.Android;
+            var altGroup = altTarget == BuildTarget.Android ? BuildTargetGroup.Android : BuildTargetGroup.Standalone;
+            SetBuildTarget(altTarget, altGroup);
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+            SetBuildTarget(m_PrevBuildTarget, m_PrevBuildGroup);
+
+            // 11. BypassScope (used by AssetDatabase.ImportAsset ForceUpdate) forces a miss.
+            using (ScriptedImporterArtifactCache.BypassScope())
+                Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+
+            // Confirm still valid when restored.
+            Assert.True(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out var hit3));
+            TrackAll(hit3);
+        }
+
+        [Fact]
+        public void RecoversFromCorruptOrTruncatedCacheFilesAndSkipsErrorsOrUnsupportedObjects()
+        {
+            var guid = "a0000000000000000000000000000006";
+            var info = CreateAssetOnDisk("Assets/Corrupt.siactest", guid, "payload");
+            var text = Track(new TextAsset("ok") { name = "Corrupt", IsPersistentAsset = true });
+            var srcFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = text };
+            srcFile.Objects[1] = text;
+
+            // Recorded import error skips writing cache entry.
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+            {
+                ScriptedImporterArtifactCache.RecordImportError();
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
+            }
+            Assert.Equal(1, ScriptedImporterArtifactCache.Skips);
+            Assert.False(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guid)));
+
+            // Unsupported object type skips writing cache entry cleanly.
+            var opaque = Track(new RenderTexture(4, 4, 0) { name = "OpaqueRT" });
+            var badFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = opaque };
+            badFile.Objects[1] = opaque;
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, badFile, scope.Recorder);
+            Assert.Equal(2, ScriptedImporterArtifactCache.Skips);
+            Assert.False(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guid)));
+
+            // Unlocatable live external reference skips cleanly instead of dropping the reference to null.
+            var orphanPeer = Track(ScriptableObject.CreateInstance<CyclicPayloadAsset>());
+            orphanPeer.name = "UnregisteredOrphan";
+            var refHolder = Track(ScriptableObject.CreateInstance<CyclicPayloadAsset>());
+            refHolder.name = "Holder";
+            refHolder.Peer = orphanPeer;
+            var unlocatableFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = refHolder };
+            unlocatableFile.Objects[1] = refHolder;
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, unlocatableFile, scope.Recorder);
+            Assert.Equal(3, ScriptedImporterArtifactCache.Skips);
+            Assert.False(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guid)));
+
+            // Write a valid entry, then corrupt it on disk and verify automatic recovery + deletion.
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
+            var cachePath = ScriptedImporterArtifactCache.CacheFilePath(guid);
+            Assert.True(File.Exists(cachePath));
+
+            File.WriteAllBytes(cachePath, new byte[] { 0xDE, 0xAD, 0xBE, 0xEF, 0x01 });
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+            Assert.Equal(1, ScriptedImporterArtifactCache.CorruptRecoveries);
+            Assert.False(File.Exists(cachePath));
+        }
+
+        [Fact]
+        public void VisualEffectCompiledCacheRoundTripsAndInvalidatesOnSourceVfxManagerAndCorruption()
+        {
+            var prevCompileHook = VisualEffectResource.onCompileResource;
+            VisualEffectResource.onCompileResource = _ => { };
+            try
+            {
+                var guid = "b0000000000000000000000000000001";
+                var info = CreateAssetOnDisk("Assets/Spark.vfx", guid, "%YAML 1.1\n# vfx-v1\n");
+                info.Kind = "vfx";
+                var settingsDir = Path.Combine(m_TempRoot, "ProjectSettings");
+                Directory.CreateDirectory(settingsDir);
+                var vfxMgrPath = Path.Combine(settingsDir, "VFXManager.asset");
+                File.WriteAllText(vfxMgrPath, "%YAML 1.1\nVFXManager:\n  m_FixedTimeStep: 0.0166667\n");
+
+                var shader = Track(ShaderUtil.CreateShaderAsset("Shader \"Hidden/VFX/SparkTest\" { SubShader { Pass {} } }", false));
+                shader.name = "Hidden/VFX/SparkTest";
+                shader.IsPersistentAsset = true;
+                var mat = Track(new Material(shader) { name = "SparkMat", IsPersistentAsset = true });
+
+                var curve = new AnimationCurve(new Keyframe(0f, 0f), new Keyframe(1f, 2.5f));
+                var grad = new Gradient();
+                grad.SetKeys(
+                    new[] { new GradientColorKey(Color.red, 0f), new GradientColorKey(Color.cyan, 1f) },
+                    new[] { new GradientAlphaKey(1f, 0f), new GradientAlphaKey(0f, 1f) });
+
+                var data = new VisualEffectCompiledData
+                {
+                    CompiledVersion = 4,
+                    ShadowCastingMode = ShadowCastingMode.On,
+                    MotionVectorGenerationMode = MotionVectorGenerationMode.Object,
+                    InstancingDisabledReason = VFXInstancingDisabledReason.None,
+                    Expressions = new[]
+                    {
+                        new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { 0, 0, 0, 0 } },
+                        new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { 1, 0, 0, 0 } },
+                        new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { 2, 0, 0, 0 } },
+                    },
+                    Values = new VFXExpressionValueContainerDesc[]
+                    {
+                        new VFXExpressionValueContainerDesc<float> { expressionIndex = 0, value = 3.5f },
+                        new VFXExpressionValueContainerDesc<AnimationCurve> { expressionIndex = 1, value = curve },
+                        new VFXExpressionValueContainerDesc<Gradient> { expressionIndex = 2, value = grad },
+                    },
+                    Exposed = new[] { new VFXExposedMapping { mapping = new VFXMapping("Rate", 0) } },
+                    Systems = new[]
+                    {
+                        new VFXEditorSystemDesc
+                        {
+                            name = "SparkSystem",
+                            type = VFXSystemType.Particle,
+                            flags = VFXSystemFlag.SystemHasKill,
+                            capacity = 256,
+                            tasks = new[]
+                            {
+                                new VFXEditorTaskDesc { type = VFXTaskType.ParticleQuadOutput }
+                            }
+                        }
+                    },
+                    Processors = new[] { new Object[] { mat } },
+                    OutputRefusals = new[] { new string[] { null } },
+                    Events = new[] { new VFXEventDesc { name = "OnPlay", startSystems = new uint[] { 0 } } },
+                    CpuBuffers = new[] { new VFXCPUBufferDesc { capacity = 1, stride = 4 } },
+                    CpuInitialWords = new[] { new uint[] { 0x12345678u } },
+                };
+                data.Seal();
+
+                var asset = Track(VisualEffectAsset.Create());
+                asset.name = "Spark";
+                asset.IsPersistentAsset = true;
+                asset.m_Settings = new VisualEffectSettings
+                {
+                    CullingFlags = VFXCullingFlags.CullSimulation | VFXCullingFlags.CullBoundsUpdate,
+                    UpdateMode = VFXUpdateMode.FixedDeltaAndExactTime,
+                    PreWarmDeltaTime = 0.05f,
+                    PreWarmStepCount = 12,
+                    InitialEventName = "OnPlay",
+                    InstancingMode = VFXInstancingMode.Auto,
+                    InstancingCapacity = 64,
+                };
+                asset.m_Data = data;
+                asset.m_ShaderSourceIndices = new[] { new[] { 0 } };
+                asset.m_Imported = new Object[] { shader, mat };
+
+                var resource = Track(new VisualEffectResource());
+                resource.m_Object = asset;
+                resource.m_AssetGuid = guid;
+                EditorUtility.ClearDirty(resource);
+
+                var srcFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = asset };
+                srcFile.Objects[VisualEffectImports.AssetFileId] = asset;
+                srcFile.Objects[4800001] = shader;
+                srcFile.Objects[2100001] = mat;
+
+                // Dirty resource must NOT be cached.
+                EditorUtility.SetDirty(resource);
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                    VisualEffectCompiledCache.TrySave(info, resource, asset, srcFile, scope.Recorder);
+                Assert.Equal(1, VisualEffectCompiledCache.Skips);
+                Assert.False(File.Exists(VisualEffectCompiledCache.CacheFilePath(guid)));
+
+                // Clean resource caches cleanly under ProjectInfo.UnboundDirectory.
+                EditorUtility.ClearDirty(resource);
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                    VisualEffectCompiledCache.TrySave(info, resource, asset, srcFile, scope.Recorder);
+                Assert.Equal(1, VisualEffectCompiledCache.Saves);
+                var cachePath = VisualEffectCompiledCache.CacheFilePath(guid);
+                Assert.True(File.Exists(cachePath));
+                Assert.StartsWith(Path.GetFullPath(m_UnboundDir) + Path.DirectorySeparatorChar, Path.GetFullPath(cachePath));
+
+                // Warm cache hit restores compiled data, settings, curves/gradients, and imported objects.
+                Assert.True(VisualEffectCompiledCache.TryLoad(info, out var loaded));
+                TrackAll(loaded);
+                Assert.Equal(1, VisualEffectCompiledCache.Hits);
+                var rAsset = Assert.IsType<VisualEffectAsset>(loaded.MainObject);
+                Assert.Equal(12u, rAsset.m_Settings.PreWarmStepCount);
+                Assert.Equal(0.05f, rAsset.m_Settings.PreWarmDeltaTime);
+                Assert.Equal("OnPlay", rAsset.m_Settings.InitialEventName);
+                Assert.Equal(4u, rAsset.m_Data.CompiledVersion);
+                Assert.Single(rAsset.m_Data.Systems);
+                Assert.Equal("SparkSystem", rAsset.m_Data.Systems[0].name);
+                Assert.Equal(256u, rAsset.m_Data.Systems[0].capacity);
+                Assert.Equal(3.5f, Assert.IsType<VFXExpressionValueContainerDesc<float>>(rAsset.m_Data.Values[0]).value);
+                Assert.Equal(2.5f, Assert.IsType<VFXExpressionValueContainerDesc<AnimationCurve>>(rAsset.m_Data.Values[1]).value.Evaluate(1f), 3);
+                Assert.Equal(new Color(0f, 1f, 1f, 0f), Assert.IsType<VFXExpressionValueContainerDesc<Gradient>>(rAsset.m_Data.Values[2]).value.Evaluate(1f));
+                Assert.Equal(0x12345678u, rAsset.m_Data.CpuInitialWords[0][0]);
+                Assert.Equal(2, rAsset.m_Imported.Length);
+                Assert.Same(loaded.Objects[2100001], rAsset.m_Data.Processors[0][0]);
+
+                // Editing VFXManager.asset invalidates cache!
+                File.WriteAllText(vfxMgrPath, "%YAML 1.1\nVFXManager:\n  m_FixedTimeStep: 0.0333333\n");
+                Assert.False(VisualEffectCompiledCache.TryLoad(info, out _));
+
+                // Re-save and verify .vfx source edit invalidates cache.
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                    VisualEffectCompiledCache.TrySave(info, resource, asset, srcFile, scope.Recorder);
+                File.WriteAllText(info.File, "%YAML 1.1\n# vfx-v2\n");
+                Assert.False(VisualEffectCompiledCache.TryLoad(info, out _));
+
+                // Re-save, corrupt file on disk, and verify corrupt recovery deletes file cleanly.
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                    VisualEffectCompiledCache.TrySave(info, resource, asset, srcFile, scope.Recorder);
+                File.WriteAllBytes(cachePath, new byte[] { 0x01, 0x02, 0x03 });
+                Assert.False(VisualEffectCompiledCache.TryLoad(info, out _));
+                Assert.Equal(1, VisualEffectCompiledCache.CorruptRecoveries);
+                Assert.False(File.Exists(cachePath));
+            }
+            finally
+            {
+                VisualEffectResource.onCompileResource = prevCompileHook;
+            }
+        }
+    }
+}
