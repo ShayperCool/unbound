@@ -149,6 +149,8 @@ namespace Unbound.Runtime.Profiling
             public bool Flushed;
             /// <summary>An engine stat sampled at the end of each frame.</summary>
             public Func<long> Sampler;
+            /// <summary>An engine floating-point stat sampled at the end of each frame.</summary>
+            public Func<double> DoubleSampler;
             /// <summary>The recorders attached; samples are only taken while there are running ones.</summary>
             public volatile Recorder[] Recorders = Array.Empty<Recorder>();
             public string[] MetadataNames;
@@ -396,6 +398,7 @@ namespace Unbound.Runtime.Profiling
             public long FrameValue;
             public long FrameCount;
             public ProfilerRecorderSample[] Samples;
+            public double[] DoubleSamples;
             public int Start;
             public int Count;
             public bool Wrapped;
@@ -403,19 +406,51 @@ namespace Unbound.Runtime.Profiling
             public void Push(long value, long count)
             {
                 if (Samples.Length == 0) return;
+                int index;
                 if (Count == Samples.Length)
                 {
                     if (!Wrap) return;
-                    Samples[Start] = MakeSample(value, count);
+                    index = Start;
                     Start = (Start + 1) % Samples.Length;
                     Wrapped = true;
-                    return;
                 }
-                Samples[(Start + Count) % Samples.Length] = MakeSample(value, count);
-                Count++;
+                else
+                {
+                    index = (Start + Count) % Samples.Length;
+                    Count++;
+                }
+                Samples[index] = MakeSample(value, count);
+                if (DoubleSamples != null) DoubleSamples[index] = value;
+            }
+
+            public void PushDouble(double value, long count)
+            {
+                if (Samples.Length == 0) return;
+                DoubleSamples ??= new double[Samples.Length];
+                int index;
+                if (Count == Samples.Length)
+                {
+                    if (!Wrap) return;
+                    index = Start;
+                    Start = (Start + 1) % Samples.Length;
+                    Wrapped = true;
+                }
+                else
+                {
+                    index = (Start + Count) % Samples.Length;
+                    Count++;
+                }
+                Samples[index] = MakeSample((long)value, count);
+                DoubleSamples[index] = value;
             }
 
             public ProfilerRecorderSample Sample(int index) => Samples[(Start + index) % Samples.Length];
+
+            public double LastDouble()
+            {
+                int index = (Start + Count - 1) % Samples.Length;
+                return DoubleSamples != null ? DoubleSamples[index] : Samples[index].Value;
+            }
         }
 
         static ProfilerRecorderSample MakeSample(long value, long count)
@@ -492,6 +527,7 @@ namespace Unbound.Runtime.Profiling
             var stat = recorder.Stat;
             if (stat == null) return 0;
             if (stat.IsCounter) return ReadValue(stat);
+            if (stat.DoubleSampler != null) return (long)stat.DoubleSampler();
             if (stat.Sampler != null) return stat.Sampler();
             lock (recorder) return recorder.FrameValue;
         }
@@ -508,24 +544,29 @@ namespace Unbound.Runtime.Profiling
             }
         }
 
+        static double ReadCounterAsDouble(Stat stat)
+        {
+            switch (stat.DataType)
+            {
+                case ProfilerMarkerDataType.Int32: return *(int*)stat.Value;
+                case ProfilerMarkerDataType.UInt32: return *(uint*)stat.Value;
+                case ProfilerMarkerDataType.Float: return *(float*)stat.Value;
+                case ProfilerMarkerDataType.Double: return *(double*)stat.Value;
+                default: return *(long*)stat.Value;
+            }
+        }
+
         internal static double ReadValueAsDouble(Recorder recorder)
         {
             var stat = recorder.Stat;
-            if (stat != null && stat.IsCounter)
-            {
-                if (stat.DataType == ProfilerMarkerDataType.Float) return *(float*)stat.Value;
-                if (stat.DataType == ProfilerMarkerDataType.Double) return *(double*)stat.Value;
-            }
+            if (stat == null) return 0;
+            if (stat.IsCounter) return ReadCounterAsDouble(stat);
+            if (stat.DoubleSampler != null) return stat.DoubleSampler();
             return CurrentValue(recorder);
         }
 
-        internal static double AsDouble(Recorder recorder, long value)
-        {
-            var stat = recorder.Stat;
-            if (stat != null && stat.IsCounter && (stat.DataType == ProfilerMarkerDataType.Float || stat.DataType == ProfilerMarkerDataType.Double))
-                return BitConverter.Int64BitsToDouble(value);
-            return value;
-        }
+        internal static double LastValueAsDouble(Recorder recorder) =>
+            recorder.Count == 0 ? 0 : recorder.LastDouble();
 
         // ------------------------------------------------------------------ frames
 
@@ -533,33 +574,48 @@ namespace Unbound.Runtime.Profiling
         static long s_LastFrameNanoseconds;
         static long s_AllocatedAtFrameStart = GC.GetTotalAllocatedBytes();
         static long s_AllocatedInLastFrame;
+        static Recorder[] s_EndFrameScratch = Array.Empty<Recorder>();
 
         static void RegisterBuiltinStats()
         {
             lock (s_Lock)
             {
+                const MarkerFlags BuiltinCounterFlags = MarkerFlags.AvailabilityNonDevelopment | MarkerFlags.Counter;
                 AddEngineStat("Main Thread", ProfilerUnsafeUtility.CategoryInternal, ProfilerMarkerDataUnit.TimeNanoseconds, () => s_LastFrameNanoseconds);
                 AddEngineStat("CPU Main Thread Frame Time", ProfilerUnsafeUtility.CategoryInternal, ProfilerMarkerDataUnit.TimeNanoseconds, () => s_LastFrameNanoseconds);
                 AddEngineStat("CPU Total Frame Time", ProfilerUnsafeUtility.CategoryInternal, ProfilerMarkerDataUnit.TimeNanoseconds, () => s_LastFrameNanoseconds);
+                AddEngineDoubleStat("GPU Frame Time", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.TimeNanoseconds, BuiltinCounterFlags, () => FrameTimings.LatestGpuFrameTimeNs);
                 AddEngineStat("GC Reserved Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => GC.GetGCMemoryInfo().TotalCommittedBytes);
                 AddEngineStat("GC Used Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => GC.GetTotalMemory(false));
                 AddEngineStat("GC Allocated In Frame", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => s_AllocatedInLastFrame);
                 AddEngineStat("System Used Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => Environment.WorkingSet);
                 AddEngineStat("Total Used Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => Environment.WorkingSet);
-                AddEngineStat("Draw Calls Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastDraws);
-                AddEngineStat("Batches Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastDraws);
-                AddEngineStat("SetPass Calls Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastSetPasses);
+                AddEngineStat("Draw Calls Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastDraws, ProfilerMarkerDataType.Int32, BuiltinCounterFlags);
+                AddEngineStat("Batches Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastDraws, ProfilerMarkerDataType.Int32, BuiltinCounterFlags);
+                AddEngineStat("SetPass Calls Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastSetPasses, ProfilerMarkerDataType.Int32, BuiltinCounterFlags);
+                AddEngineStat("Triangles Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastTriangles, ProfilerMarkerDataType.Int64, BuiltinCounterFlags);
+                AddEngineStat("Vertices Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastVertices, ProfilerMarkerDataType.Int64, BuiltinCounterFlags);
                 AddEngineStat("Total Reserved Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => Process.GetCurrentProcess().VirtualMemorySize64);
                 var gcAlloc = NewStat("GC.Alloc", ProfilerUnsafeUtility.CategoryAllocation, MarkerFlags.Default);
                 gcAlloc.Unit = ProfilerMarkerDataUnit.TimeNanoseconds;
             }
         }
 
-        static void AddEngineStat(string name, ushort category, ProfilerMarkerDataUnit unit, Func<long> sampler)
+        static void AddEngineStat(string name, ushort category, ProfilerMarkerDataUnit unit, Func<long> sampler,
+            ProfilerMarkerDataType dataType = ProfilerMarkerDataType.Int64, MarkerFlags? flags = null)
         {
-            var stat = NewStat(name, category, unit == ProfilerMarkerDataUnit.Bytes ? MarkerFlags.Counter : MarkerFlags.Default);
+            var stat = NewStat(name, category, flags ?? (unit == ProfilerMarkerDataUnit.Bytes ? MarkerFlags.Counter : MarkerFlags.Default));
+            stat.DataType = dataType;
             stat.Unit = unit;
             stat.Sampler = sampler;
+        }
+
+        static void AddEngineDoubleStat(string name, ushort category, ProfilerMarkerDataUnit unit, MarkerFlags flags, Func<double> sampler)
+        {
+            var stat = NewStat(name, category, flags);
+            stat.DataType = ProfilerMarkerDataType.Double;
+            stat.Unit = unit;
+            stat.DoubleSampler = sampler;
         }
 
         /// <summary>The end of a frame: running recorders take the frame's sample.</summary>
@@ -572,24 +628,43 @@ namespace Unbound.Runtime.Profiling
             long allocated = GC.GetTotalAllocatedBytes();
             s_AllocatedInLastFrame = allocated - s_AllocatedAtFrameStart;
             s_AllocatedAtFrameStart = allocated;
-            Recorder[] recorders;
-            lock (s_Lock)
+            var recorders = Interlocked.Exchange(ref s_EndFrameScratch, null) ?? Array.Empty<Recorder>();
+            int count = 0;
+            try
             {
-                recorders = new Recorder[s_Recorders.Count];
-                s_Recorders.Values.CopyTo(recorders, 0);
-            }
-            foreach (var recorder in recorders)
-            {
-                var stat = recorder.Stat;
-                if (!recorder.Running || stat == null) continue;
-                lock (recorder)
+                lock (s_Lock)
                 {
-                    if (stat.Sampler != null) recorder.Push(stat.Sampler(), 1);
-                    else if (stat.IsCounter) recorder.Push(ReadValue(stat), 1);
-                    else if (recorder.Sum) recorder.Push(recorder.FrameValue, recorder.FrameCount);
-                    recorder.FrameValue = 0;
-                    recorder.FrameCount = 0;
+                    count = s_Recorders.Count;
+                    if (recorders.Length < count)
+                        recorders = new Recorder[Math.Max(count, Math.Max(8, recorders.Length * 2))];
+                    if (count > 0) s_Recorders.Values.CopyTo(recorders, 0);
                 }
+                for (int i = 0; i < count; i++)
+                {
+                    var recorder = recorders[i];
+                    var stat = recorder.Stat;
+                    if (!recorder.Running || stat == null) continue;
+                    lock (recorder)
+                    {
+                        if (stat.DoubleSampler != null) recorder.PushDouble(stat.DoubleSampler(), 1);
+                        else if (stat.Sampler != null) recorder.Push(stat.Sampler(), 1);
+                        else if (stat.IsCounter)
+                        {
+                            if (stat.DataType == ProfilerMarkerDataType.Float || stat.DataType == ProfilerMarkerDataType.Double)
+                                recorder.PushDouble(ReadCounterAsDouble(stat), 1);
+                            else
+                                recorder.Push(ReadValue(stat), 1);
+                        }
+                        else if (recorder.Sum) recorder.Push(recorder.FrameValue, recorder.FrameCount);
+                        recorder.FrameValue = 0;
+                        recorder.FrameCount = 0;
+                    }
+                }
+            }
+            finally
+            {
+                if (count > 0) Array.Clear(recorders, 0, count);
+                Volatile.Write(ref s_EndFrameScratch, recorders);
             }
             lock (s_Lock)
             {

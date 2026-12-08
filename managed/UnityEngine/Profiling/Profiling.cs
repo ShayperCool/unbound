@@ -281,7 +281,7 @@ namespace Unity.Profiling
             get
             {
                 var recorder = Recorder;
-                lock (recorder) return recorder.Count == 0 ? 0 : ProfilerCore.AsDouble(recorder, recorder.Sample(recorder.Count - 1).Value);
+                lock (recorder) return ProfilerCore.LastValueAsDouble(recorder);
             }
         }
 

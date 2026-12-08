@@ -88,6 +88,15 @@ namespace Unbound.Runtime
         FrameTiming m_Current;
         ulong m_CurrentGpuFrameId;
         ulong m_RenderStart;
+        double m_LatestGpuFrameTimeNs;
+
+        internal double LatestGpuFrameTimeNs
+        {
+            get
+            {
+                lock (m_Lock) return m_LatestGpuFrameTimeNs;
+            }
+        }
 
         internal FrameTimingRing(Func<ulong, ulong> readGpuFrameTimeNs = null)
         {
@@ -124,6 +133,7 @@ namespace Unbound.Runtime
                     {
                         if (maturedGpuMs > 0) m_Ring[matured].gpuFrameTime = maturedGpuMs;
                         m_GpuFrameIds[matured] = 0;
+                        m_LatestGpuFrameTimeNs = m_Ring[matured].gpuFrameTime * 1e6;
                     }
                 }
             }
@@ -210,6 +220,10 @@ namespace Unbound.Runtime
             UseMetal ? Native.GpuFrameTimeNs(gpuFrameId) : 0;
 
         internal static readonly FrameTimingRing Engine = new FrameTimingRing(ReadGpuFrameTimeNs);
+
+        /// <summary>The newest matured frame's GPU time in nanoseconds (0 before maturity or when
+        /// GPU timing is unavailable), backing the built-in <c>"GPU Frame Time"</c> counter.</summary>
+        internal static double LatestGpuFrameTimeNs => Engine.LatestGpuFrameTimeNs;
 
         static ulong Now() => (ulong)((double)Stopwatch.GetTimestamp() * TimerFrequency / Stopwatch.Frequency);
 
