@@ -1,5 +1,6 @@
 using System;
 using Unity.Collections;
+using Unity.Jobs;
 using UnityEngine;
 using UnityEngine.Rendering;
 using Xunit;
@@ -253,6 +254,126 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(a);
                 Object.DestroyImmediate(b);
                 Object.DestroyImmediate(combined);
+            }
+        }
+
+        struct WriteBytesJob : IJob
+        {
+            public NativeArray<byte> Data;
+            public void Execute() { for (int i = 0; i < Data.Length; i++) Data[i] = (byte)(i & 0xFF); }
+        }
+
+        [Fact]
+        public void EditorCompressOnFloatStoredTextureInCellStorePreservesPixels()
+        {
+            var tex = new Texture2D(4, 4, TextureFormat.R16, false, linear: true);
+            try
+            {
+                var view = tex.GetPixelData<ushort>(0);
+                for (int i = 0; i < view.Length; i++) view[i] = 65535;
+                Assert.Null(tex.m_Hdr);
+                tex.EditorCompress(TextureFormat.RGBA32, 50);
+                Assert.Equal(TextureFormat.RGBA32, tex.format);
+                Assert.Equal(255, tex.GetPixels32()[0].r);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
+        public void EnsurePixelsRefreshesSourceBlockEditsWrittenThroughRawStore()
+        {
+            var tex = new Texture2D(4, 4, TextureFormat.DXT1, false);
+            try
+            {
+                // Seed decoded pixels on a fresh DXT1 texture (m_BlockCellsDirty is false) so only
+                // m_Store block hash changes trigger RefreshBlockCells.
+                tex.m_Pixels = new Color32[16];
+
+                // Unmodified block store does not re-decode.
+                var unchangedView = tex.GetRawTextureData<byte>();
+                Assert.Equal(8, unchangedView.Length);
+                Assert.NotNull(tex.EnsurePixels());
+
+                // Mutating block bytes through the raw store must be observed by RefreshBlockCells before LeaveStore clears m_Store.
+                var editedView = tex.GetRawTextureData<byte>();
+                editedView[0] ^= 0xFF;
+                var ex = Assert.Throws<InvalidOperationException>(() => tex.EnsurePixels());
+                Assert.Contains("native side is not connected", ex.Message);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
+        public void SetAtlasReadableFalseUploadsAndPreservesTextureInCellStore()
+        {
+            var tex = new Texture2D(4, 4, TextureFormat.RGBA32, false);
+            try
+            {
+                var view = tex.GetPixelData<Color32>(0);
+                view[0] = new Color32(12, 34, 56, 255);
+                Assert.Null(tex.m_Pixels);
+                Assert.Null(tex.m_Hdr);
+                Assert.True(tex.HasCpuTexels);
+
+                tex.SetAtlasReadableInternal(false);
+                Assert.False(tex.isReadable);
+                Assert.False(tex.m_PixelsDirty);
+
+                tex.SetAtlasReadableInternal(true);
+                Assert.True(tex.isReadable);
+                Assert.Equal(new Color32(12, 34, 56, 255), tex.GetPixels32()[0]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
+        public void CloneObjectRespectsCellStoreWriteSafetyHandle()
+        {
+            var tex = new Texture2D(4, 4, TextureFormat.R16, false, linear: true);
+            var view = tex.GetPixelData<byte>(0);
+            var job = new WriteBytesJob { Data = view }.Schedule();
+            try
+            {
+                Assert.Throws<InvalidOperationException>(() => tex.CloneObject());
+                job.Complete();
+            }
+            finally
+            {
+                job.Complete();
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
+        public void EnterStoreSlicesOversizedRawBufferToExactMipChainLength()
+        {
+            var tex = new Texture2D(4, 4, TextureFormat.R16, false, linear: true);
+            try
+            {
+                int expected = 4 * 4 * 2;
+                var oversized = new byte[expected + 16];
+                oversized[0] = 0x34;
+                oversized[1] = 0x12;
+                oversized[expected] = 0xAA;
+                tex.LoadRawTextureData(oversized);
+
+                var view = tex.GetRawTextureData<byte>();
+                Assert.Equal(expected, view.Length);
+                Assert.Equal(0x34, view[0]);
+                Assert.Equal(0x12, view[1]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tex);
             }
         }
     }

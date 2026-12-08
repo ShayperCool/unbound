@@ -70,7 +70,7 @@ namespace UnityEngine
             byte[] data;
             if (m_Raw != null && m_Pixels == null && m_Hdr == null && m_Raw.Length >= offsets[^1])
             {
-                data = m_Raw;
+                data = m_Raw.Length == offsets[^1] ? m_Raw : m_Raw.AsSpan(0, offsets[^1]).ToArray();
                 m_Raw = null;
             }
             else

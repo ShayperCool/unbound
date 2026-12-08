@@ -7,9 +7,11 @@ namespace UnityEngine
     {
         internal Object CloneObject()
         {
-            if (m_Raw == null && !CellStore)
-                DecodeRaw();
-            if (!CellStore)
+            if (CellStore)
+            {
+                CheckStoreRead();
+            }
+            else
             {
                 SyncFromStore();
                 RefreshBlockCells();

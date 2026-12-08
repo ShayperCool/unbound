@@ -339,6 +339,8 @@ namespace UnityEngine
             GraphicsFormatUtility.Texture2DGraphicsFormat(format, !m_Linear && QualitySettings.activeColorSpace == ColorSpace.Linear);
         public override bool isReadable => m_IsReadable;
 
+        internal bool HasCpuTexels => m_Pixels != null || m_Hdr != null || m_Raw != null || CellStore;
+
         /// <summary>Toggles CPU readability for <c>FontEngineEditorUtilities.SetAtlasTextureIsReadable</c>
         /// while preserving pixel data across unreadable/readable transitions (measured on Unity
         /// 6000.0.71f1, <c>tests/projects/textcoreevents</c> <c>fontatlas.*</c>).</summary>
@@ -356,7 +358,7 @@ namespace UnityEngine
                 return;
             }
 
-            if (m_NativeHandle == 0 && (m_Pixels != null || m_Hdr != null || m_Raw != null))
+            if (m_NativeHandle == 0 && HasCpuTexels)
                 Upload();
 
             byte[] rawCopy = null;
@@ -432,9 +434,9 @@ namespace UnityEngine
         /// decoded from the raw data when only that is kept, taken back from a pixel data store.</summary>
         internal Color32[] EnsurePixels()
         {
-            LeaveStore();
             DecodeRaw();
             RefreshBlockCells();
+            LeaveStore();
             return m_Pixels;
         }
 

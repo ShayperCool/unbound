@@ -595,7 +595,11 @@ namespace UnityEngine
         byte[] EncodeMipChain()
         {
             if (m_Width <= 0 || m_Height <= 0) return Array.Empty<byte>();
-            if (m_Store != null) return (byte[])m_Store.Clone();
+            if (m_Store != null)
+            {
+                CheckStoreRead();
+                return (byte[])m_Store.Clone();
+            }
             if (m_Raw != null && m_Pixels == null && m_Hdr == null && m_Raw.Length >= RawChainSize())
                 return m_Raw.Length == RawChainSize() ? (byte[])m_Raw.Clone() : m_Raw.AsSpan(0, RawChainSize()).ToArray();
             var data = new byte[RawChainSize()];

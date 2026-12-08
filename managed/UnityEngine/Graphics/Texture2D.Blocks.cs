@@ -378,7 +378,7 @@ namespace UnityEngine
             or TextureFormat.R8 or TextureFormat.RG16;
 
         Color32 EditorSourcePixel(int mip, int index) =>
-            m_Hdr != null
+            UseFloatCells
                 ? Texture2DTexels.Pixel32(m_Format, FloatCell(mip, index))
                 : Texture2DTexels.Pixel32(m_Format, Cell(mip, index));
 
