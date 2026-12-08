@@ -406,6 +406,7 @@ namespace Unbound.Runtime
         {
             bool canReuseResolved = ReferenceEquals(assemblies, s_LastAssemblies)
                 && s_LastLoadResolved != null
+                && string.Equals(facadeDir, s_LastFacadeDir, StringComparison.Ordinal)
                 && string.Equals(s_LastLoadFilterVersion, ImageFilterVersion, StringComparison.Ordinal)
                 && string.Equals(s_LastLoadUnboundDir, ProjectInfo.UnboundPath("AdaptedAssemblies"), StringComparison.Ordinal);
             var previousResolved = canReuseResolved ? s_LastLoadResolved : null;

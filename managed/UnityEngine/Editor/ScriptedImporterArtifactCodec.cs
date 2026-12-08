@@ -398,10 +398,87 @@ namespace UnityEngine
                     asset = new SpeedTreeWindAsset(version, cfg);
                 }
                 asset.m_Name = name ?? "";
-                asset.hideFlags = flags;
+                asset.SetHideFlagsQuietly(flags);
                 asset.IsPersistentAsset = true;
             }
             return asset;
+        }
+    }
+
+    public sealed partial class Mesh
+    {
+        internal bool PrepareForArtifactCache(out string skipReason)
+        {
+            EnsureModelLoaded();
+            if (RuntimeSkinWeights != null || m_RawFixedBoneWeights != null || m_RuntimeSkinLayout != null)
+            {
+                skipReason = $"mesh '{m_Name}' has variable/runtime bone weight layout";
+                return false;
+            }
+            if (m_IndexBuffer != null)
+            {
+                skipReason = $"mesh '{m_Name}' has custom index buffer";
+                return false;
+            }
+            skipReason = null;
+            return true;
+        }
+
+        internal void CaptureExtraMetadata(
+            out VertexAttributeDescriptor[] layout,
+            out bool hasPositionChannel,
+            out uint[] boneNameHashes,
+            out uint rootBoneNameHash,
+            out UnityEditor.ModelImporterMeshCompression compression,
+            out (int Slot, VertexAttributeDescriptor Descriptor, int Count, byte[] Bytes)[] packedChannels)
+        {
+            layout = m_Layout;
+            hasPositionChannel = m_HasPositionChannel;
+            boneNameHashes = m_BoneNameHashes;
+            rootBoneNameHash = m_RootBoneNameHash;
+            compression = m_MeshCompression;
+            if (m_PackedChannels == null)
+            {
+                packedChannels = null;
+            }
+            else
+            {
+                var list = new List<(int, VertexAttributeDescriptor, int, byte[])>();
+                for (int i = 0; i < m_PackedChannels.Length; i++)
+                {
+                    var ch = m_PackedChannels[i];
+                    if (ch != null) list.Add((i, ch.Descriptor, ch.Count, ch.Bytes ?? Array.Empty<byte>()));
+                }
+                packedChannels = list.Count > 0 ? list.ToArray() : null;
+            }
+        }
+
+        internal void RestoreExtraMetadata(
+            VertexAttributeDescriptor[] layout,
+            bool hasPositionChannel,
+            uint[] boneNameHashes,
+            uint rootBoneNameHash,
+            UnityEditor.ModelImporterMeshCompression compression,
+            (int Slot, VertexAttributeDescriptor Descriptor, int Count, byte[] Bytes)[] packedChannels)
+        {
+            m_Layout = layout;
+            m_HasPositionChannel = hasPositionChannel;
+            m_BoneNameHashes = boneNameHashes;
+            m_RootBoneNameHash = rootBoneNameHash;
+            m_MeshCompression = compression;
+            if (packedChannels == null || packedChannels.Length == 0)
+            {
+                m_PackedChannels = null;
+            }
+            else
+            {
+                m_PackedChannels = new PackedChannel[MaxVertexAttributes];
+                foreach (var (slot, desc, count, bytes) in packedChannels)
+                {
+                    if ((uint)slot < (uint)m_PackedChannels.Length)
+                        m_PackedChannels[slot] = new PackedChannel { Descriptor = desc, Count = count, Bytes = bytes };
+                }
+            }
         }
     }
 }
@@ -417,7 +494,7 @@ namespace Unbound.Runtime
     internal static class ScriptedArtifactObjectCodec
     {
         const uint PayloadMagic = 0x4F434953; // "SICO"
-        const int PayloadVersion = 1;
+        const int PayloadVersion = 2;
 
         enum ObjectKind : byte
         {
@@ -456,6 +533,7 @@ namespace Unbound.Runtime
             readonly string m_SelfGuid;
             readonly Dictionary<Object, long> m_BuiltinIds = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
             internal readonly List<(long SyntheticId, BuiltinRefKind Kind, string Key)> Builtins = new List<(long, BuiltinRefKind, string)>();
+            internal readonly HashSet<string> ExternalGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             long m_NextSynthetic = -1L;
             internal string Error;
 
@@ -464,6 +542,12 @@ namespace Unbound.Runtime
                 m_InternalIds = internalIds;
                 m_SelfGuid = selfGuid;
                 m_UsedFileIds = new HashSet<long>(internalIds.Values);
+            }
+
+            void RecordExternalGuid(string guid)
+            {
+                if (!string.IsNullOrEmpty(guid) && !UnityYamlWriter.Writer.IsBuiltinGuid(guid))
+                    ExternalGuids.Add(guid.ToLowerInvariant());
             }
 
             long AllocateSynthetic(Object o, BuiltinRefKind kind, string key)
@@ -477,24 +561,16 @@ namespace Unbound.Runtime
                 return id;
             }
 
-            static string DefaultTextureName(Texture2D t)
-            {
-                if (ReferenceEquals(t, Texture2D.whiteTexture)) return "white";
-                if (ReferenceEquals(t, Texture2D.blackTexture)) return "black";
-                if (ReferenceEquals(t, Texture2D.grayTexture)) return "gray";
-                if (ReferenceEquals(t, Texture2D.linearGrayTexture)) return "linearGray";
-                if (ReferenceEquals(t, Texture2D.redTexture)) return "red";
-                if (ReferenceEquals(t, Texture2D.normalTexture)) return "normal";
-                return null;
-            }
-
             internal string FormatYamlRef(Object o)
             {
                 if (o == null) return "{fileID: 0}";
                 if (m_InternalIds.TryGetValue(o, out var local))
                     return $"{{fileID: {local}}}";
                 if (o is MonoScript ms && !string.IsNullOrEmpty(ms.m_Guid))
+                {
+                    RecordExternalGuid(ms.m_Guid);
                     return $"{{fileID: 11500000, guid: {ms.m_Guid}, type: 3}}";
+                }
                 if (AssetDatabaseRuntime.TryGetLocation(o, out var guid, out var fileId))
                 {
                     if (string.Equals(guid, m_SelfGuid, StringComparison.OrdinalIgnoreCase))
@@ -502,6 +578,7 @@ namespace Unbound.Runtime
                         Error ??= $"internal object '{o.name}' ({o.GetType().FullName}) missing from file table";
                         return UnityYamlWriter.Writer.UnlocatedReference;
                     }
+                    RecordExternalGuid(guid);
                     int refType = UnityYamlWriter.Writer.IsBuiltinGuid(guid) ? 0 : 3;
                     if (refType != 0 && Native.IsReady)
                     {
@@ -557,6 +634,7 @@ namespace Unbound.Runtime
                         w.Write((byte)EncodedRefKind.Null);
                         return;
                     }
+                    RecordExternalGuid(guid);
                     w.Write((byte)EncodedRefKind.External);
                     w.Write(guid);
                     w.Write(fileId);
@@ -579,19 +657,32 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static string DefaultTextureName(Texture t)
+        {
+            if (ReferenceEquals(t, Texture2D.whiteTexture)) return "white";
+            if (ReferenceEquals(t, Texture2D.blackTexture)) return "black";
+            if (ReferenceEquals(t, Texture2D.grayTexture)) return "gray";
+            if (ReferenceEquals(t, Texture2D.linearGrayTexture)) return "linearGray";
+            if (ReferenceEquals(t, Texture2D.redTexture)) return "red";
+            if (ReferenceEquals(t, Texture2D.normalTexture)) return "normal";
+            return null;
+        }
+
+        internal static Texture2D ResolveDefaultTexture(string key) => key switch
+        {
+            "white" => Texture2D.whiteTexture,
+            "black" => Texture2D.blackTexture,
+            "gray" => Texture2D.grayTexture,
+            "linearGray" => Texture2D.linearGrayTexture,
+            "red" => Texture2D.redTexture,
+            "normal" => Texture2D.normalTexture,
+            _ => null,
+        };
+
         static Object ResolveBuiltin(BuiltinRefKind kind, string key) => kind switch
         {
             BuiltinRefKind.ShaderByName => Shader.Find(key),
-            BuiltinRefKind.DefaultTexture => key switch
-            {
-                "white" => Texture2D.whiteTexture,
-                "black" => Texture2D.blackTexture,
-                "gray" => Texture2D.grayTexture,
-                "linearGray" => Texture2D.linearGrayTexture,
-                "red" => Texture2D.redTexture,
-                "normal" => Texture2D.normalTexture,
-                _ => null,
-            },
+            BuiltinRefKind.DefaultTexture => ResolveDefaultTexture(key),
             _ => null,
         };
 
@@ -651,9 +742,16 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static bool TrySerialize(LoadedFile file, string assetPath, string guid, out byte[] payload, out string skipReason)
+        internal static bool TrySerialize(
+            LoadedFile file,
+            string assetPath,
+            string guid,
+            out byte[] payload,
+            out HashSet<string> externalGuids,
+            out string skipReason)
         {
             payload = null;
+            externalGuids = null;
             skipReason = null;
             if (file == null)
             {
@@ -802,6 +900,7 @@ namespace Unbound.Runtime
                 fw.Write(bodyBytes);
             }
             payload = finalStream.ToArray();
+            externalGuids = encoder.ExternalGuids;
             return true;
         }
 
@@ -903,15 +1002,48 @@ namespace Unbound.Runtime
             }
         }
 
+        static string EnsureTrailingSeparator(string dir) =>
+            string.IsNullOrEmpty(dir) || dir.EndsWith(Path.DirectorySeparatorChar) || dir.EndsWith(Path.AltDirectorySeparatorChar)
+                ? dir
+                : dir + Path.DirectorySeparatorChar;
+
+        static bool IsSafeFileName(string fileName) =>
+            !string.IsNullOrEmpty(fileName)
+            && Path.GetFileName(fileName) == fileName
+            && fileName != "."
+            && fileName != ".."
+            && !fileName.Contains("..")
+            && fileName.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+
+        static void WriteTextAtomically(string path, string content)
+        {
+            string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(tmp, content);
+                File.Move(tmp, path, overwrite: true);
+                tmp = null;
+            }
+            finally
+            {
+                if (tmp != null)
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); }
+                    catch (Exception) { }
+                }
+            }
+        }
+
         static bool TryWriteShader(BinaryWriter w, long fileId, Shader shader, RefEncoder encoder, out string skipReason)
         {
             skipReason = null;
+            shader.ImportedTextures();
             string genFileName = "";
             string genText = "";
             var genFile = GeneratedShaders.FileOf(shader);
             if (!string.IsNullOrEmpty(genFile))
             {
-                var genDir = Path.GetFullPath(ProjectInfo.UnboundPath("GeneratedShaders"));
+                var genDir = EnsureTrailingSeparator(Path.GetFullPath(ProjectInfo.UnboundPath("GeneratedShaders")));
                 var full = Path.GetFullPath(genFile);
                 if (!full.StartsWith(genDir, StringComparison.Ordinal) || !File.Exists(full))
                 {
@@ -926,6 +1058,7 @@ namespace Unbound.Runtime
             w.Write(shader.m_Name ?? "");
             w.Write((uint)shader.HideFlagsNoThrow);
             w.Write(shader.m_RenderQueue);
+            w.Write(shader.maximumLOD);
             w.Write(shader.m_SourceKey ?? "");
             w.Write(genFileName);
             w.Write(genText);
@@ -979,7 +1112,7 @@ namespace Unbound.Runtime
                 skipReason = "compute shader has no backing file";
                 return false;
             }
-            var genDir = Path.GetFullPath(ProjectInfo.UnboundPath("GeneratedShaders"));
+            var genDir = EnsureTrailingSeparator(Path.GetFullPath(ProjectInfo.UnboundPath("GeneratedShaders")));
             var full = Path.GetFullPath(compute.m_File);
             if (!full.StartsWith(genDir, StringComparison.Ordinal))
             {
@@ -1137,7 +1270,8 @@ namespace Unbound.Runtime
 
         static bool TryWriteMesh(BinaryWriter w, long fileId, Mesh mesh, out string skipReason)
         {
-            skipReason = null;
+            if (!mesh.PrepareForArtifactCache(out skipReason))
+                return false;
             using var engineRead = Mesh.EngineReads();
             w.Write((byte)ObjectKind.Mesh);
             w.Write(fileId);
@@ -1191,6 +1325,39 @@ namespace Unbound.Runtime
                         WriteVector3Array(w, dn);
                         WriteVector3Array(w, dt);
                     }
+                }
+            }
+            mesh.CaptureExtraMetadata(out var layout, out bool hasPos, out var boneNameHashes, out uint rootBoneHash, out var compression, out var packedChannels);
+            if (layout == null) w.Write(-1);
+            else
+            {
+                w.Write(layout.Length);
+                foreach (var d in layout)
+                {
+                    w.Write((int)d.attribute);
+                    w.Write((int)d.format);
+                    w.Write(d.dimension);
+                    w.Write(d.stream);
+                }
+            }
+            w.Write(hasPos);
+            WriteBlittableArray(w, boneNameHashes);
+            w.Write(rootBoneHash);
+            w.Write((int)compression);
+            if (packedChannels == null) w.Write(0);
+            else
+            {
+                w.Write(packedChannels.Length);
+                foreach (var (slot, desc, count, bytes) in packedChannels)
+                {
+                    w.Write(slot);
+                    w.Write((int)desc.attribute);
+                    w.Write((int)desc.format);
+                    w.Write(desc.dimension);
+                    w.Write(desc.stream);
+                    w.Write(count);
+                    w.Write(bytes.Length);
+                    w.Write(bytes);
                 }
             }
             return true;
@@ -1281,6 +1448,12 @@ namespace Unbound.Runtime
             return true;
         }
 
+        static bool IsSupportedScriptableObjectType(Type type) =>
+            type.Assembly != typeof(Object).Assembly
+            || type == typeof(UnityEngine.UIElements.StyleSheet)
+            || type == typeof(UnityEngine.UIElements.ThemeStyleSheet)
+            || type == typeof(UnityEngine.UIElements.VectorImage);
+
         static bool TryWriteScriptableObject(BinaryWriter w, long fileId, ScriptableObject so, Dictionary<Object, long> ids, RefEncoder encoder, out string skipReason)
         {
             skipReason = null;
@@ -1288,6 +1461,11 @@ namespace Unbound.Runtime
             if (type.IsGenericType || type.ContainsGenericParameters)
             {
                 skipReason = $"generic ScriptableObject {type.FullName}";
+                return false;
+            }
+            if (!IsSupportedScriptableObjectType(type))
+            {
+                skipReason = $"unsupported engine ScriptableObject {type.FullName}";
                 return false;
             }
             var sb = new StringBuilder();
@@ -1652,12 +1830,24 @@ namespace Unbound.Runtime
                     foreach (var sid in builtins.Keys) result.Objects.Remove(sid);
                 }
 
-                // Restore exact hideFlags and clear dirty flags across all restored objects.
+                // Invoke Awake/OnEnable on restored ScriptableObjects inside LoadCallbacks so
+                // runtime tables (e.g. StyleSheet.SetupReferences) initialize faithfully without
+                // marking loaded assets dirty.
+                if (pendingScriptableObjects.Count > 0)
+                {
+                    EditorUtility.LoadCallbacks(result.Objects.Values, () =>
+                    {
+                        foreach (var pso in pendingScriptableObjects)
+                            pso.Target.RunCreationCallbacks();
+                    });
+                }
+
+                // Restore exact hideFlags quietly (without GameObject propagation) and clear dirty flags.
                 foreach (var (fid, fl) in objectMeta)
                 {
                     if (result.Objects.TryGetValue(fid, out var o) && o != null)
                     {
-                        o.hideFlags = fl;
+                        o.SetHideFlagsQuietly(fl);
                         EditorUtility.ClearDirty(o);
                     }
                 }
@@ -1665,7 +1855,7 @@ namespace Unbound.Runtime
                 {
                     if (result.Objects.TryGetValue(fid, out var o) && o != null)
                     {
-                        o.hideFlags = fl;
+                        o.SetHideFlagsQuietly(fl);
                         EditorUtility.ClearDirty(o);
                     }
                 }
@@ -1733,11 +1923,12 @@ namespace Unbound.Runtime
         static Shader ReadShader(BinaryReader r, string name, HideFlags flags, List<PendingShader> pending)
         {
             int renderQueue = r.ReadInt32();
+            int maximumLod = r.ReadInt32();
             string sourceKey = r.ReadString();
             string genFileName = r.ReadString();
             string genText = r.ReadString();
             string customEditor = r.ReadString();
-            int pipeCount = r.ReadInt32();
+            int pipeCount = ReadCheckedCount(r, 2);
             var pipeEditors = new List<(string, string)>(pipeCount);
             for (int i = 0; i < pipeCount; i++) pipeEditors.Add((r.ReadString(), r.ReadString()));
             bool hasFallback = r.ReadBoolean();
@@ -1745,7 +1936,7 @@ namespace Unbound.Runtime
             bool fallbackParsed = r.ReadBoolean();
             bool? sourceInstancing = ReadNullableBool(r);
             bool? sourceTangentChannel = ReadNullableBool(r);
-            int propCount = r.ReadInt32();
+            int propCount = ReadCheckedCount(r, 40);
             var props = new List<ShaderPropertyInfo>(propCount);
             for (int i = 0; i < propCount; i++)
             {
@@ -1760,7 +1951,7 @@ namespace Unbound.Runtime
                     Range = ReadVector2(r),
                     Flags = (ShaderPropertyFlags)r.ReadInt32(),
                 };
-                int attrCount = r.ReadInt32();
+                int attrCount = ReadCheckedCount(r, 1);
                 if (attrCount > 0)
                 {
                     p.Attributes = new string[attrCount];
@@ -1768,34 +1959,33 @@ namespace Unbound.Runtime
                 }
                 props.Add(p);
             }
-            int defTexCount = r.ReadInt32();
+            int defTexCount = ReadCheckedCount(r, 2);
             var defTex = new List<(string, DecodedRef)>(defTexCount);
             for (int i = 0; i < defTexCount; i++) defTex.Add((r.ReadString(), ReadBinaryRef(r)));
-            int nonModCount = r.ReadInt32();
+            int nonModCount = ReadCheckedCount(r, 2);
             var nonMod = new List<(string, DecodedRef)>(nonModCount);
             for (int i = 0; i < nonModCount; i++) nonMod.Add((r.ReadString(), ReadBinaryRef(r)));
 
             string assetFile = null;
             if (!string.IsNullOrEmpty(genFileName))
             {
+                if (!IsSafeFileName(genFileName))
+                    throw new InvalidDataException($"Invalid generated shader filename '{genFileName}'");
                 var genDir = ProjectInfo.UnboundPath("GeneratedShaders");
                 Directory.CreateDirectory(genDir);
                 assetFile = Path.Combine(genDir, genFileName);
                 if (!File.Exists(assetFile))
-                {
-                    var tmp = assetFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                    File.WriteAllText(tmp, genText);
-                    File.Move(tmp, assetFile, overwrite: true);
-                }
+                    WriteTextAtomically(assetFile, genText);
             }
 
             Shader shader;
             using (ObjectRegistry.AsAssets())
             {
                 shader = Shader.Create(name, renderQueue);
-                shader.hideFlags = flags;
+                shader.SetHideFlagsQuietly(flags);
                 shader.IsPersistentAsset = true;
             }
+            shader.maximumLOD = maximumLod;
             shader.m_SourceKey = string.IsNullOrEmpty(sourceKey) ? null : sourceKey;
             if (!string.IsNullOrEmpty(assetFile)) GeneratedShaders.RememberFile(shader, assetFile);
             shader.m_CustomEditor = string.IsNullOrEmpty(customEditor) ? null : customEditor;
@@ -1817,19 +2007,17 @@ namespace Unbound.Runtime
         {
             string fileName = r.ReadString();
             string text = r.ReadString();
+            if (!IsSafeFileName(fileName))
+                throw new InvalidDataException($"Invalid generated compute shader filename '{fileName}'");
             var genDir = ProjectInfo.UnboundPath("GeneratedShaders");
             Directory.CreateDirectory(genDir);
             var full = Path.Combine(genDir, fileName);
             if (!File.Exists(full))
-            {
-                var tmp = full + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                File.WriteAllText(tmp, text);
-                File.Move(tmp, full, overwrite: true);
-            }
+                WriteTextAtomically(full, text);
             using (ObjectRegistry.AsAssets())
             {
                 var cs = ComputeShader.FromFile(full, name, text);
-                cs.hideFlags = flags;
+                cs.SetHideFlagsQuietly(flags);
                 cs.IsPersistentAsset = true;
                 return cs;
             }
@@ -1861,11 +2049,11 @@ namespace Unbound.Runtime
             };
             if (d.Storage == Texture2D.ArtifactPixelStorage.HdrFloat)
             {
-                int mipLevels = r.ReadInt32();
+                int mipLevels = ReadCheckedCount(r, 4, 64);
                 d.HdrMips = new Color[mipLevels][];
                 for (int m = 0; m < mipLevels; m++)
                 {
-                    int count = r.ReadInt32();
+                    int count = ReadCheckedCount(r, 16);
                     var arr = new Color[count];
                     if (count > 0)
                     {
@@ -1878,7 +2066,7 @@ namespace Unbound.Runtime
             }
             else
             {
-                int byteLen = r.ReadInt32();
+                int byteLen = ReadCheckedCount(r, 1);
                 var bytes = r.ReadBytes(byteLen);
                 if (bytes.Length != byteLen) return null;
                 d.Bytes = bytes;
@@ -1902,7 +2090,7 @@ namespace Unbound.Runtime
                 UV = ReadVector2Array(r),
                 Triangles = ReadUShortArray(r),
             };
-            int physLen = r.ReadInt32();
+            int physLen = ReadNullableCheckedCount(r, 4);
             if (physLen >= 0)
             {
                 d.PhysicsShape = new Vector2[physLen][];
@@ -1914,7 +2102,7 @@ namespace Unbound.Runtime
             if (r.ReadBoolean()) d.SerializedTextureRectOffset = ReadVector2(r);
             var guidStr = r.ReadString();
             d.SpriteID = string.IsNullOrEmpty(guidStr) ? default : new GUID(guidStr);
-            int boneCount = r.ReadInt32();
+            int boneCount = ReadCheckedCount(r, 42);
             var bones = boneCount > 0 ? new UnityEngine.U2D.SpriteBone[boneCount] : Array.Empty<UnityEngine.U2D.SpriteBone>();
             for (int i = 0; i < boneCount; i++)
             {
@@ -1935,7 +2123,7 @@ namespace Unbound.Runtime
             d.Normals = ReadVector3Array(r);
             d.Tangents = ReadVector4Array(r);
             d.Colors = ReadColor32Array(r);
-            int tcCount = r.ReadInt32();
+            int tcCount = ReadNullableCheckedCount(r, 4);
             if (tcCount >= 0)
             {
                 d.TexCoords = new Vector2[tcCount][];
@@ -1947,7 +2135,7 @@ namespace Unbound.Runtime
             var ownSecTex = ReadSecondaryTextures(r);
             d.OwnSecondaryGuids = ReadSecondaryGuids(r);
             d.SecondaryBound = r.ReadBoolean();
-            int soCount = r.ReadInt32();
+            int soCount = ReadNullableCheckedCount(r, 1);
             DecodedRef[] soRefs = null;
             if (soCount >= 0)
             {
@@ -1973,7 +2161,7 @@ namespace Unbound.Runtime
 
         static (string Name, DecodedRef TexRef)[] ReadSecondaryTextures(BinaryReader r)
         {
-            int n = r.ReadInt32();
+            int n = ReadNullableCheckedCount(r, 2);
             if (n < 0) return null;
             var arr = new (string, DecodedRef)[n];
             for (int i = 0; i < n; i++) arr[i] = (r.ReadString(), ReadBinaryRef(r));
@@ -1982,7 +2170,7 @@ namespace Unbound.Runtime
 
         static (string Name, string Guid)[] ReadSecondaryGuids(BinaryReader r)
         {
-            int n = r.ReadInt32();
+            int n = ReadNullableCheckedCount(r, 2);
             if (n < 0) return null;
             var arr = new (string, string)[n];
             for (int i = 0; i < n; i++) arr[i] = (r.ReadString(), r.ReadString());
@@ -2005,12 +2193,12 @@ namespace Unbound.Runtime
                 uvDims[c] = r.ReadInt32();
                 uvs[c] = ReadVector4Array(r);
             }
-            int metricLen = r.ReadInt32();
+            int metricLen = ReadCheckedCount(r, 4, 64);
             var metrics = new float[metricLen];
             for (int i = 0; i < metricLen; i++) metrics[i] = r.ReadSingle();
             var boneWeights = ReadBoneWeightArray(r);
             var bindposes = ReadMatrixArray(r);
-            int subMeshCount = r.ReadInt32();
+            int subMeshCount = ReadCheckedCount(r, 44);
             var subMeshes = new List<Mesh.SubMesh>(subMeshCount);
             for (int i = 0; i < subMeshCount; i++)
             {
@@ -2032,10 +2220,10 @@ namespace Unbound.Runtime
                 mesh = new Mesh
                 {
                     m_Name = name,
-                    hideFlags = flags,
                     IsPersistentAsset = true,
                     indexFormat = indexFormat,
                 };
+                mesh.SetHideFlagsQuietly(flags);
             }
             mesh.m_Vertices = vertices;
             mesh.m_Normals = normals;
@@ -2052,11 +2240,11 @@ namespace Unbound.Runtime
             if (bindposes != null && bindposes.Length > 0) mesh.bindposes = bindposes;
             mesh.m_SubMeshes.Clear();
             mesh.m_SubMeshes.AddRange(subMeshes);
-            int blendCount = r.ReadInt32();
+            int blendCount = ReadCheckedCount(r, 5);
             for (int b = 0; b < blendCount; b++)
             {
                 string bname = r.ReadString();
-                int frames = r.ReadInt32();
+                int frames = ReadCheckedCount(r, 16);
                 for (int f = 0; f < frames; f++)
                 {
                     float weight = r.ReadSingle();
@@ -2066,6 +2254,35 @@ namespace Unbound.Runtime
                     mesh.AddBlendShapeFrame(bname, weight, dv, dn, dt);
                 }
             }
+            int layoutLen = ReadNullableCheckedCount(r, 16, 64);
+            VertexAttributeDescriptor[] layout = null;
+            if (layoutLen >= 0)
+            {
+                layout = new VertexAttributeDescriptor[layoutLen];
+                for (int i = 0; i < layoutLen; i++)
+                    layout[i] = new VertexAttributeDescriptor((VertexAttribute)r.ReadInt32(), (VertexAttributeFormat)r.ReadInt32(), r.ReadInt32(), r.ReadInt32());
+            }
+            bool hasPos = r.ReadBoolean();
+            var boneNameHashes = ReadBlittableArray<uint>(r);
+            uint rootBoneHash = r.ReadUInt32();
+            var compression = (UnityEditor.ModelImporterMeshCompression)r.ReadInt32();
+            int packedCount = ReadCheckedCount(r, 28, 64);
+            (int, VertexAttributeDescriptor, int, byte[])[] packedChannels = null;
+            if (packedCount > 0)
+            {
+                packedChannels = new (int, VertexAttributeDescriptor, int, byte[])[packedCount];
+                for (int i = 0; i < packedCount; i++)
+                {
+                    int slot = r.ReadInt32();
+                    var desc = new VertexAttributeDescriptor((VertexAttribute)r.ReadInt32(), (VertexAttributeFormat)r.ReadInt32(), r.ReadInt32(), r.ReadInt32());
+                    int count = r.ReadInt32();
+                    int blen = ReadCheckedCount(r, 1);
+                    var bytes = r.ReadBytes(blen);
+                    if (bytes.Length != blen) throw new EndOfStreamException();
+                    packedChannels[i] = (slot, desc, count, bytes);
+                }
+            }
+            mesh.RestoreExtraMetadata(layout, hasPos, boneNameHashes, rootBoneHash, compression, packedChannels);
             mesh.bounds = bounds;
             mesh.m_Dirty = true;
             mesh.m_PositionsVersion++;
@@ -2078,7 +2295,7 @@ namespace Unbound.Runtime
         {
             int version = r.ReadInt32();
             bool isSt8 = r.ReadBoolean();
-            int len = r.ReadInt32();
+            int len = ReadCheckedCount(r, 1);
             var bytes = r.ReadBytes(len);
             if (bytes.Length != len) return null;
             return SpeedTreeWindAsset.RestoreFromArtifactCache(name, flags, version, isSt8, bytes);
@@ -2087,28 +2304,28 @@ namespace Unbound.Runtime
         static unsafe SpeedTreeImporterOutputData ReadSpeedTreeOutputShell(BinaryReader r, string name, HideFlags flags, List<PendingSpeedTreeOutput> pending)
         {
             var mainRef = ReadBinaryRef(r);
-            int matCount = r.ReadInt32();
+            int matCount = ReadCheckedCount(r, 3);
             var mats = new List<(DecodedRef, string, bool)>(matCount);
             for (int i = 0; i < matCount; i++)
                 mats.Add((ReadBinaryRef(r), r.ReadString(), r.ReadBoolean()));
-            int lodMapCount = r.ReadInt32();
+            int lodMapCount = ReadCheckedCount(r, 8);
             var lodMap = new Dictionary<int, List<int>>(lodMapCount);
             for (int i = 0; i < lodMapCount; i++)
             {
                 int key = r.ReadInt32();
-                int cnt = r.ReadInt32();
+                int cnt = ReadCheckedCount(r, 4);
                 var list = new List<int>(cnt);
                 for (int j = 0; j < cnt; j++) list.Add(r.ReadInt32());
                 lodMap[key] = list;
             }
-            int nameMapCount = r.ReadInt32();
+            int nameMapCount = ReadCheckedCount(r, 5);
             var nameMap = new Dictionary<string, int>(nameMapCount);
             for (int i = 0; i < nameMapCount; i++) nameMap[r.ReadString()] = r.ReadInt32();
-            int idCount = r.ReadInt32();
+            int idCount = ReadCheckedCount(r, 2);
             var matIds = new List<AssetIdentifier>(idCount);
             for (int i = 0; i < idCount; i++)
                 matIds.Add(new AssetIdentifier(typeof(Material), "x") { type = r.ReadString(), name = r.ReadString() });
-            int cfgLen = r.ReadInt32();
+            int cfgLen = ReadCheckedCount(r, 1);
             var cfgBytes = r.ReadBytes(cfgLen);
             if (cfgBytes.Length != sizeof(SpeedTreeWindConfig9)) return null;
             SpeedTreeWindConfig9 cfg = default;
@@ -2124,7 +2341,7 @@ namespace Unbound.Runtime
             {
                 data = ScriptableObject.CreateInstance<SpeedTreeImporterOutputData>();
                 data.m_Name = name;
-                data.hideFlags = flags;
+                data.SetHideFlagsQuietly(flags);
                 data.IsPersistentAsset = true;
             }
             data.lodMaterials.lodToMaterials = lodMap;
@@ -2163,14 +2380,37 @@ namespace Unbound.Runtime
         static void WriteBounds(BinaryWriter w, Bounds b) { WriteVector3(w, b.center); WriteVector3(w, b.size); }
         static Bounds ReadBounds(BinaryReader r) => new Bounds(ReadVector3(r), ReadVector3(r));
 
-        static void WriteBlittableArray<T>(BinaryWriter w, T[] arr) where T : unmanaged
+        internal static int ReadCheckedCount(BinaryReader r, int minBytesPerItem = 1, int maxCount = 10_000_000)
+        {
+            int n = r.ReadInt32();
+            if (n < 0 || n > maxCount)
+                throw new InvalidDataException($"Invalid stream count {n}");
+            long remaining = r.BaseStream.Length - r.BaseStream.Position;
+            if ((long)n * Math.Max(1, minBytesPerItem) > remaining)
+                throw new InvalidDataException($"Stream count {n} exceeds remaining {remaining} bytes");
+            return n;
+        }
+
+        internal static int ReadNullableCheckedCount(BinaryReader r, int minBytesPerItem = 1, int maxCount = 10_000_000)
+        {
+            int n = r.ReadInt32();
+            if (n < 0) return -1;
+            if (n > maxCount)
+                throw new InvalidDataException($"Invalid stream count {n}");
+            long remaining = r.BaseStream.Length - r.BaseStream.Position;
+            if ((long)n * Math.Max(1, minBytesPerItem) > remaining)
+                throw new InvalidDataException($"Stream count {n} exceeds remaining {remaining} bytes");
+            return n;
+        }
+
+        internal static void WriteBlittableArray<T>(BinaryWriter w, T[] arr) where T : unmanaged
         {
             if (arr == null) { w.Write(-1); return; }
             w.Write(arr.Length);
             if (arr.Length > 0) w.Write(MemoryMarshal.AsBytes(arr.AsSpan()));
         }
 
-        static unsafe T[] ReadBlittableArray<T>(BinaryReader r) where T : unmanaged
+        internal static unsafe T[] ReadBlittableArray<T>(BinaryReader r) where T : unmanaged
         {
             int n = r.ReadInt32();
             if (n < 0) return null;

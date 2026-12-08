@@ -83,6 +83,7 @@ namespace UnityEngine.Tests
             ProjectInfo.UnityVersion = m_PrevUnityVersion;
             ProjectInfo.Defines = m_PrevDefines;
             ScriptedImporterArtifactCache.Enabled = m_PrevCacheEnabled;
+            ScriptedImporterArtifactCache.TestScriptedResolver = null;
             ScriptedImporterArtifactCache.ResetStats();
             VisualEffectCompiledCache.Enabled = m_PrevVfxCacheEnabled;
             VisualEffectCompiledCache.ResetStats();
@@ -101,13 +102,7 @@ namespace UnityEngine.Tests
             t.GetProperty("ActiveGroup", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)?.SetValue(null, group);
         }
 
-        static void SetColorSpace(ColorSpace space)
-        {
-            var t = typeof(QualitySettings);
-            var f = t.GetField("s_ActiveColorSpace", BindingFlags.Static | BindingFlags.NonPublic)
-                 ?? t.GetField("m_ActiveColorSpace", BindingFlags.Static | BindingFlags.NonPublic);
-            if (f != null) f.SetValue(null, space);
-        }
+        static void SetColorSpace(ColorSpace space) => QualitySettings.s_ColorSpace = space;
 
         T Track<T>(T obj) where T : Object
         {
@@ -171,9 +166,20 @@ namespace UnityEngine.Tests
             public CyclicPayloadAsset Peer;
             [SerializeReference] public IPolyNode Node;
             [NonSerialized] public bool AfterDeserializeRan;
+            [NonSerialized] public bool AwakeRan;
+            [NonSerialized] public bool OnEnableRan;
 
             public void OnBeforeSerialize() { }
             public void OnAfterDeserialize() => AfterDeserializeRan = true;
+            void Awake() => AwakeRan = true;
+            void OnEnable() => OnEnableRan = true;
+        }
+
+        sealed class TestVfxExternalProcessor : ScriptableObject
+        {
+            public string Mode;
+            [NonSerialized] public bool EnabledOnRestore;
+            void OnEnable() => EnabledOnRestore = true;
         }
 
         // ------------------------------------------------------------------ Tests
@@ -251,6 +257,10 @@ namespace UnityEngine.Tests
             Assert.Equal(42, ra.Number);
             Assert.Equal(new[] { 1.5f, 2.5f, -3.25f }, ra.Scores);
             Assert.True(ra.AfterDeserializeRan);
+            Assert.True(ra.AwakeRan);
+            Assert.True(ra.OnEnableRan);
+            Assert.True(rb.AwakeRan);
+            Assert.True(rb.OnEnableRan);
             Assert.IsType<PolyBranch>(ra.Node);
             Assert.Equal("leaf:7", ra.Node.Describe());
             Assert.Same(rb, ra.Peer);
@@ -377,6 +387,7 @@ namespace UnityEngine.Tests
             var shader = Track(ShaderUtil.CreateShaderAsset(new AssetImportContext(info.Path),
                 "Shader \"Test/SIACTree\" { Properties { _Cutoff (\"Alpha Cutoff\", Range(0, 1)) = 0.5 } SubShader { Pass {} } }", false));
             shader.name = "Test/SIACTree";
+            shader.maximumLOD = 300;
             shader.IsPersistentAsset = true;
             var genFile = GeneratedShaders.FileOf(shader);
             Assert.False(string.IsNullOrEmpty(genFile));
@@ -397,6 +408,7 @@ namespace UnityEngine.Tests
             var mf = lod0.AddComponent<MeshFilter>();
             mf.IsPersistentAsset = true;
             mf.sharedMesh = mesh;
+            mf.SetHideFlagsQuietly(HideFlags.HideInInspector | HideFlags.NotEditable);
             var mr = lod0.AddComponent<MeshRenderer>();
             mr.IsPersistentAsset = true;
             mr.sharedMaterial = mat;
@@ -439,8 +451,10 @@ namespace UnityEngine.Tests
 
             var rShader = Assert.IsType<Shader>(loaded.Objects[4800001]);
             Assert.Equal("Test/SIACTree", rShader.name);
+            Assert.Equal(300, rShader.maximumLOD);
             Assert.Equal(1, rShader.GetPropertyCount());
             Assert.Equal("_Cutoff", rShader.GetPropertyName(0));
+            Assert.Equal(HideFlags.HideInInspector | HideFlags.NotEditable, rLod0.GetComponent<MeshFilter>().hideFlags);
             var restoredShaderFile = GeneratedShaders.FileOf(rShader);
             Assert.False(string.IsNullOrEmpty(restoredShaderFile));
             Assert.True(File.Exists(restoredShaderFile));
@@ -542,6 +556,12 @@ namespace UnityEngine.Tests
             Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
             SetBuildTarget(m_PrevBuildTarget, m_PrevBuildGroup);
 
+            // 10b. Active color space change invalidates.
+            var altColorSpace = m_PrevColorSpace == ColorSpace.Linear ? ColorSpace.Gamma : ColorSpace.Linear;
+            SetColorSpace(altColorSpace);
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
+            SetColorSpace(m_PrevColorSpace);
+
             // 11. BypassScope (used by AssetDatabase.ImportAsset ForceUpdate) forces a miss.
             using (ScriptedImporterArtifactCache.BypassScope())
                 Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
@@ -591,16 +611,104 @@ namespace UnityEngine.Tests
             Assert.Equal(3, ScriptedImporterArtifactCache.Skips);
             Assert.False(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guid)));
 
-            // Write a valid entry, then corrupt it on disk and verify automatic recovery + deletion.
+            // Write a valid entry, then verify subsequent skip on error deletes the stale cache file!
             using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
                 ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
             var cachePath = ScriptedImporterArtifactCache.CacheFilePath(guid);
+            Assert.True(File.Exists(cachePath));
+
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+            {
+                ScriptedImporterArtifactCache.RecordImportError();
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
+            }
+            Assert.False(File.Exists(cachePath));
+
+            // Non-script engine ScriptableObject (e.g. VisualTreeAsset) skips cleanly instead of dropping internal state.
+            var vta = Track(ScriptableObject.CreateInstance<UnityEngine.UIElements.VisualTreeAsset>());
+            vta.name = "UnsupportedUxml";
+            var vtaFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = vta };
+            vtaFile.Objects[1] = vta;
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, vtaFile, scope.Recorder);
+            Assert.False(File.Exists(cachePath));
+
+            // Mesh with custom index buffer skips cleanly instead of dropping buffer state.
+            var customMesh = Track(new Mesh { name = "CustomIndexBufferMesh", IsPersistentAsset = true });
+            customMesh.SetIndexBufferParams(3, IndexFormat.UInt16);
+            var meshFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = customMesh };
+            meshFile.Objects[1] = customMesh;
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, meshFile, scope.Recorder);
+            Assert.False(File.Exists(cachePath));
+
+            // Write a valid entry, then corrupt it on disk and verify automatic recovery + deletion.
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
             Assert.True(File.Exists(cachePath));
 
             File.WriteAllBytes(cachePath, new byte[] { 0xDE, 0xAD, 0xBE, 0xEF, 0x01 });
             Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
             Assert.Equal(1, ScriptedImporterArtifactCache.CorruptRecoveries);
             Assert.False(File.Exists(cachePath));
+        }
+
+        [Fact]
+        public void TransitiveScriptedDependencyInvalidatesEvenAfterEarlierValidationInSameSession()
+        {
+            var guidA1 = "c0000000000000000000000000000001";
+            var guidA2 = "c0000000000000000000000000000002";
+            var guidB = "c0000000000000000000000000000003";
+            var infoA1 = CreateAssetOnDisk("Assets/GraphA1.siactest", guidA1, "graph-a1");
+            var infoA2 = CreateAssetOnDisk("Assets/GraphA2.siactest", guidA2, "graph-a2");
+            var infoB = CreateAssetOnDisk("Assets/SubGraphB.siactest", guidB, "subgraph-b");
+            var includeCPath = "Assets/IncludeC.hlsl";
+            var includeCFull = Path.Combine(m_TempRoot, "Assets", "IncludeC.hlsl");
+            File.WriteAllText(includeCFull, "float k = 1.0;");
+
+            var map = new Dictionary<string, (AssetDatabaseRuntime.AssetInfo, Type)>(StringComparer.OrdinalIgnoreCase)
+            {
+                [guidA1] = (infoA1, typeof(TestImporterV1)),
+                [guidA2] = (infoA2, typeof(TestImporterV1)),
+                [guidB] = (infoB, typeof(TestImporterV1)),
+            };
+            ScriptedImporterArtifactCache.TestScriptedResolver = g => map.TryGetValue(g, out var v) ? v : null;
+
+            LoadedFile MakeFile(string g, string p, string label)
+            {
+                var t = Track(new TextAsset(label) { name = label, IsPersistentAsset = true });
+                var f = new LoadedFile { Guid = g, Path = p, MainObject = t };
+                f.Objects[1] = t;
+                return f;
+            }
+
+            // Cache B depending on IncludeC.hlsl.
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidB, infoB.Path))
+            {
+                ScriptedImporterArtifactCache.RecordSourcePath(includeCPath);
+                ScriptedImporterArtifactCache.TrySave(infoB, typeof(TestImporterV1), null, MakeFile(guidB, infoB.Path, "B"), scope.Recorder);
+            }
+            // Cache A1 and A2 depending on scripted artifact B.
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidA1, infoA1.Path))
+            {
+                ScriptedImporterArtifactCache.RecordArtifactGuid(guidB);
+                ScriptedImporterArtifactCache.TrySave(infoA1, typeof(TestImporterV1), null, MakeFile(guidA1, infoA1.Path, "A1"), scope.Recorder);
+            }
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidA2, infoA2.Path))
+            {
+                ScriptedImporterArtifactCache.RecordArtifactGuid(guidB);
+                ScriptedImporterArtifactCache.TrySave(infoA2, typeof(TestImporterV1), null, MakeFile(guidA2, infoA2.Path, "A2"), scope.Recorder);
+            }
+
+            // Validate A1 first (validates B -> IncludeC).
+            Assert.True(ScriptedImporterArtifactCache.TryLoad(infoA1, typeof(TestImporterV1), out var hitA1));
+            TrackAll(hitA1);
+
+            // Modify IncludeC.hlsl directly on disk (without touching B or calling Invalidate).
+            File.WriteAllText(includeCFull, "float k = 2.0;");
+
+            // Loading A2 in the same session MUST NOT get a stale hit from any cross-call validated-stamp memo!
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(infoA2, typeof(TestImporterV1), out _));
         }
 
         [Fact]
@@ -622,6 +730,14 @@ namespace UnityEngine.Tests
                 shader.name = "Hidden/VFX/SparkTest";
                 shader.IsPersistentAsset = true;
                 var mat = Track(new Material(shader) { name = "SparkMat", IsPersistentAsset = true });
+                var extProc = Track(ScriptableObject.CreateInstance<TestVfxExternalProcessor>());
+                extProc.name = "SpawnerCallback";
+                extProc.Mode = "Burst";
+                var depGuid = "b0000000000000000000000000000002";
+                var depInfo = CreateAssetOnDisk("Assets/SparkSub.vfxoperator", depGuid, "# subgraph v1\n");
+                depInfo.Kind = "vfx";
+                ScriptedImporterArtifactCache.TestScriptedResolver = g =>
+                    string.Equals(g, depGuid, StringComparison.OrdinalIgnoreCase) ? (depInfo, null) : null;
 
                 var curve = new AnimationCurve(new Keyframe(0f, 0f), new Keyframe(1f, 2.5f));
                 var grad = new Gradient();
@@ -658,12 +774,13 @@ namespace UnityEngine.Tests
                             capacity = 256,
                             tasks = new[]
                             {
-                                new VFXEditorTaskDesc { type = VFXTaskType.ParticleQuadOutput }
+                                new VFXEditorTaskDesc { type = VFXTaskType.ParticleQuadOutput },
+                                new VFXEditorTaskDesc { type = VFXTaskType.Spawner },
                             }
                         }
                     },
-                    Processors = new[] { new Object[] { mat } },
-                    OutputRefusals = new[] { new string[] { null } },
+                    Processors = new[] { new Object[] { mat, extProc } },
+                    OutputRefusals = new[] { new string[] { null, null } },
                     Events = new[] { new VFXEventDesc { name = "OnPlay", startSystems = new uint[] { 0 } } },
                     CpuBuffers = new[] { new VFXCPUBufferDesc { capacity = 1, stride = 4 } },
                     CpuInitialWords = new[] { new uint[] { 0x12345678u } },
@@ -684,7 +801,7 @@ namespace UnityEngine.Tests
                     InstancingCapacity = 64,
                 };
                 asset.m_Data = data;
-                asset.m_ShaderSourceIndices = new[] { new[] { 0 } };
+                asset.m_ShaderSourceIndices = new[] { new[] { 0, -1 } };
                 asset.m_Imported = new Object[] { shader, mat };
 
                 var resource = Track(new VisualEffectResource());
@@ -707,13 +824,16 @@ namespace UnityEngine.Tests
                 // Clean resource caches cleanly under ProjectInfo.UnboundDirectory.
                 EditorUtility.ClearDirty(resource);
                 using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                {
+                    ScriptedImporterArtifactCache.RecordObservedAsset(depGuid);
                     VisualEffectCompiledCache.TrySave(info, resource, asset, srcFile, scope.Recorder);
+                }
                 Assert.Equal(1, VisualEffectCompiledCache.Saves);
                 var cachePath = VisualEffectCompiledCache.CacheFilePath(guid);
                 Assert.True(File.Exists(cachePath));
                 Assert.StartsWith(Path.GetFullPath(m_UnboundDir) + Path.DirectorySeparatorChar, Path.GetFullPath(cachePath));
 
-                // Warm cache hit restores compiled data, settings, curves/gradients, and imported objects.
+                // Warm cache hit restores compiled data, settings, curves/gradients, imported objects, and externalProcessor.
                 Assert.True(VisualEffectCompiledCache.TryLoad(info, out var loaded));
                 TrackAll(loaded);
                 Assert.Equal(1, VisualEffectCompiledCache.Hits);
@@ -731,8 +851,20 @@ namespace UnityEngine.Tests
                 Assert.Equal(0x12345678u, rAsset.m_Data.CpuInitialWords[0][0]);
                 Assert.Equal(2, rAsset.m_Imported.Length);
                 Assert.Same(loaded.Objects[2100001], rAsset.m_Data.Processors[0][0]);
+                var rExtProc = Assert.IsType<TestVfxExternalProcessor>(rAsset.m_Data.Processors[0][1]);
+                Assert.Equal("Burst", rExtProc.Mode);
+                Assert.True(rExtProc.EnabledOnRestore);
 
-                // Editing VFXManager.asset invalidates cache!
+                // Editing an observed subgraph dependency invalidates cache!
+                File.WriteAllText(depInfo.File, "# subgraph v2\n");
+                Assert.False(VisualEffectCompiledCache.TryLoad(info, out _));
+
+                // Re-save and verify editing VFXManager.asset invalidates cache!
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                {
+                    ScriptedImporterArtifactCache.RecordObservedAsset(depGuid);
+                    VisualEffectCompiledCache.TrySave(info, resource, asset, srcFile, scope.Recorder);
+                }
                 File.WriteAllText(vfxMgrPath, "%YAML 1.1\nVFXManager:\n  m_FixedTimeStep: 0.0333333\n");
                 Assert.False(VisualEffectCompiledCache.TryLoad(info, out _));
 

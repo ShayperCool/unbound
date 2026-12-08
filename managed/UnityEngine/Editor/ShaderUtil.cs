@@ -254,6 +254,7 @@ namespace UnityEditor
             shader.m_Name = ShaderLab.Name(source) ?? shader.m_Name;
             shader.m_RenderQueue = ShaderLab.Queue(source);
             // Without a generated file the renderer knows the new source by its name only.
+            GeneratedShaders.RememberFile(shader, null);
             SetSourceKey(shader, null);
             Fill(shader, source);
         }

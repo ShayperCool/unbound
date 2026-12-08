@@ -25,7 +25,7 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class VisualEffectCompiledCache
     {
-        internal const int FormatVersion = 1;
+        internal const int FormatVersion = 2;
         const uint FileMagic = 0x43584656; // "VFXC"
         const string CacheFolderName = "VfxCompiledCache";
 
@@ -98,44 +98,20 @@ namespace Unbound.Runtime
             var sb = new StringBuilder(512);
             sb.Append("v=").Append(FormatVersion)
               .Append("|rt=").Append(VisualEffectAsset.RuntimeDataVersion).Append('\n');
-            sb.Append("family=").Append((int)Compat.Family).Append('|').Append(ProjectInfo.UnityVersion ?? "").Append('\n');
-            sb.Append("target=").Append((int)EditorUserBuildSettingsInfo.ActiveBuildTarget)
-              .Append('|').Append((int)EditorUserBuildSettingsInfo.ActiveGroup).Append('\n');
-            sb.Append("gfx=").Append((int)GraphicsDeviceProfile.Current.Type).Append('\n');
-            sb.Append("color=").Append((int)QualitySettings.activeColorSpace).Append('\n');
-            sb.Append("defines=");
-            var defines = ProjectInfo.Defines;
-            if (defines != null && defines.Length > 0)
-            {
-                var sorted = (string[])defines.Clone();
-                Array.Sort(sorted, StringComparer.Ordinal);
-                for (int i = 0; i < sorted.Length; i++)
-                {
-                    if (i > 0) sb.Append(';');
-                    sb.Append(sorted[i]);
-                }
-            }
-            sb.Append('\n');
-            var rp = GraphicsSettings.currentRenderPipeline;
-            sb.Append("rp=");
-            if (rp == null) sb.Append("none\n");
-            else if (AssetDatabaseRuntime.TryGetLocation(rp, out var rpGuid, out var rpFid) && !string.IsNullOrEmpty(rpGuid))
-            {
-                var rpFile = ScriptedImporterArtifactCache.ResolvePhysicalFileByGuid(rpGuid, out _);
-                sb.Append(rpGuid).Append(':').Append(rpFid).Append(':')
-                  .Append(ScriptedImporterArtifactCache.HashFile(rpFile, hashMemo)).Append(':')
-                  .Append(ScriptedImporterArtifactCache.HashFile(string.IsNullOrEmpty(rpFile) ? null : rpFile + ".meta", hashMemo)).Append('\n');
-            }
-            else sb.Append("mem:").Append(rp.GetType().FullName).Append('\n');
+            if (!ScriptedImporterArtifactCache.AppendEnvironmentKey(sb, hashMemo)) return null;
             if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
             {
                 var vfxMgr = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings", "VFXManager.asset");
-                sb.Append("vfxmgr=").Append(ScriptedImporterArtifactCache.HashFile(vfxMgr, hashMemo)).Append('\n');
+                var vfxMgrHash = ScriptedImporterArtifactCache.HashFile(vfxMgr, hashMemo);
+                if (ScriptedImporterArtifactCache.IsUnreadable(vfxMgrHash)) return null;
+                sb.Append("vfxmgr=").Append(vfxMgrHash).Append('\n');
             }
-            sb.Append("domain=").Append(GameDomain.AllAssembliesContentHash ?? "").Append('\n');
             sb.Append("asset=").Append(info.Guid).Append('|').Append(info.Path).Append('\n');
-            sb.Append("src=").Append(ScriptedImporterArtifactCache.HashFile(info.File, hashMemo)).Append('\n');
-            sb.Append("meta=").Append(ScriptedImporterArtifactCache.HashFile(string.IsNullOrEmpty(info.File) ? null : info.File + ".meta", hashMemo)).Append('\n');
+            var srcHash = ScriptedImporterArtifactCache.HashFile(info.File, hashMemo);
+            var metaHash = ScriptedImporterArtifactCache.HashFile(string.IsNullOrEmpty(info.File) ? null : info.File + ".meta", hashMemo);
+            if (ScriptedImporterArtifactCache.IsUnreadable(srcHash) || ScriptedImporterArtifactCache.IsUnreadable(metaHash)) return null;
+            sb.Append("src=").Append(srcHash).Append('\n');
+            sb.Append("meta=").Append(metaHash).Append('\n');
             return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()))).ToLowerInvariant();
         }
 
@@ -159,7 +135,10 @@ namespace Unbound.Runtime
 
             long perfStart = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             var hashMemo = new Dictionary<string, string>(StringComparer.Ordinal);
+            var validatedStamps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             bool corrupt = false;
+            LoadedFile importedFile = null;
+            VisualEffectAsset main = null;
             try
             {
                 using var fs = new FileStream(cachePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
@@ -171,12 +150,11 @@ namespace Unbound.Runtime
                 }
                 string storedKey = br.ReadString();
                 string expectedKey = ComputeCompositeKey(info, hashMemo);
-                if (!string.Equals(storedKey, expectedKey, StringComparison.Ordinal))
+                if (string.IsNullOrEmpty(expectedKey) || !string.Equals(storedKey, expectedKey, StringComparison.Ordinal))
                     goto Fail;
 
                 // Validate observed dependencies.
-                int depCount = br.ReadInt32();
-                if (depCount < 0 || depCount > 50000) { corrupt = true; goto Fail; }
+                int depCount = ScriptedArtifactObjectCodec.ReadCheckedCount(br, 7, 50000);
                 var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { info.Guid };
                 for (int i = 0; i < depCount; i++)
                 {
@@ -188,16 +166,9 @@ namespace Unbound.Runtime
                     bool isScripted = br.ReadBoolean();
                     string depStamp = br.ReadString();
 
-                    var phys = ScriptedImporterArtifactCache.ResolvePhysicalFileByGuid(depGuid, out var resolvedPath);
-                    if (!string.IsNullOrEmpty(depPath) && !string.IsNullOrEmpty(resolvedPath)
-                        && !string.Equals(resolvedPath, depPath, StringComparison.OrdinalIgnoreCase))
-                        goto Fail;
-                    bool exists = !string.IsNullOrEmpty(phys) && File.Exists(phys);
-                    if (exists != expectedExists) goto Fail;
-                    if (!exists) continue;
-                    if (!string.Equals(ScriptedImporterArtifactCache.HashFile(phys, hashMemo), expectedHash, StringComparison.Ordinal)) goto Fail;
-                    if (!string.Equals(ScriptedImporterArtifactCache.HashFile(phys + ".meta", hashMemo), expectedMetaHash, StringComparison.Ordinal)) goto Fail;
-                    if (isScripted && !ScriptedImporterArtifactCache.ValidateTransitiveScriptedDep(depGuid, depStamp, hashMemo, visited))
+                    if (!ScriptedImporterArtifactCache.ValidateArtifactDep(
+                            depGuid, depPath, expectedExists, expectedHash, expectedMetaHash,
+                            isScripted, depStamp, hashMemo, validatedStamps, visited))
                         goto Fail;
                 }
 
@@ -205,7 +176,7 @@ namespace Unbound.Runtime
                 int importedBlobLen = br.ReadInt32();
                 if (importedBlobLen < 0 || importedBlobLen > fs.Length - fs.Position) { corrupt = true; goto Fail; }
                 var importedBlob = br.ReadBytes(importedBlobLen);
-                if (!ScriptedArtifactObjectCodec.TryDeserialize(importedBlob, info.Path, info.Guid, out var importedFile, out var err))
+                if (!ScriptedArtifactObjectCodec.TryDeserialize(importedBlob, info.Path, info.Guid, out importedFile, out var err))
                 {
                     corrupt = true;
                     if (Trace.PerfOn && Native.IsReady)
@@ -213,7 +184,7 @@ namespace Unbound.Runtime
                     goto Fail;
                 }
 
-                int importedIdCount = br.ReadInt32();
+                int importedIdCount = ScriptedArtifactObjectCodec.ReadCheckedCount(br, 8, 50000);
                 var importedObjects = new List<Object>(importedIdCount);
                 for (int i = 0; i < importedIdCount; i++)
                 {
@@ -221,7 +192,6 @@ namespace Unbound.Runtime
                     if (!importedFile.Objects.TryGetValue(fid, out var obj) || obj == null)
                     {
                         corrupt = true;
-                        DestroyObjects(importedFile.Objects.Values);
                         goto Fail;
                     }
                     importedObjects.Add(obj);
@@ -232,12 +202,10 @@ namespace Unbound.Runtime
                 if (!dataOk)
                 {
                     corrupt = true;
-                    DestroyObjects(importedFile.Objects.Values);
                     goto Fail;
                 }
 
                 // Build final LoadedFile containing VisualEffectAsset + its imported sub-assets (Shaders/ComputeShaders/Materials).
-                VisualEffectAsset main;
                 using (ObjectRegistry.AsAssets())
                 {
                     main = VisualEffectAsset.Create();
@@ -267,7 +235,8 @@ namespace Unbound.Runtime
                 file = result;
                 return true;
             }
-            catch (Exception e) when (e is EndOfStreamException || e is InvalidDataException || e is FormatException)
+            catch (Exception e) when (e is EndOfStreamException || e is InvalidDataException || e is FormatException
+                || e is ArgumentOutOfRangeException || e is OverflowException)
             {
                 corrupt = true;
             }
@@ -277,6 +246,13 @@ namespace Unbound.Runtime
             }
 
         Fail:
+            if (main != null)
+            {
+                try { Object.DestroyImmediate(main, true); }
+                catch (Exception) { }
+            }
+            if (importedFile != null)
+                DestroyObjects(importedFile.Objects.Values);
             if (corrupt)
             {
                 CorruptRecoveries++;
@@ -301,13 +277,7 @@ namespace Unbound.Runtime
                 return;
             if (VisualEffectResource.onCompileResource == null)
                 return;
-            var data = asset.m_Data;
-            if (data == null || data.CompiledVersion == 0)
-            {
-                Skips++;
-                return;
-            }
-            // Do not cache unsaved in-memory edits.
+            // Do not cache unsaved in-memory edits (and leave on-disk cache untouched for unsaved edits).
             if (EditorUtility.IsDirty(resource))
             {
                 Skips++;
@@ -321,6 +291,14 @@ namespace Unbound.Runtime
 
             var cachePath = CacheFilePath(info.Guid);
             if (string.IsNullOrEmpty(cachePath)) return;
+
+            var data = asset.m_Data;
+            if (data == null || data.CompiledVersion == 0)
+            {
+                Invalidate(info.Guid);
+                Skips++;
+                return;
+            }
 
             // Collect all objects to serialize via ScriptedArtifactObjectCodec:
             // asset.m_Imported (Shaders, ComputeShaders, Materials) plus any externalProcessor ScriptableObjects.
@@ -337,6 +315,7 @@ namespace Unbound.Runtime
                 {
                     if (o == null || !objToId.TryGetValue(o, out long fid))
                     {
+                        Invalidate(info.Guid);
                         Skips++;
                         return;
                     }
@@ -370,6 +349,7 @@ namespace Unbound.Runtime
                         }
                         else
                         {
+                            Invalidate(info.Guid);
                             Skips++;
                             return;
                         }
@@ -377,13 +357,16 @@ namespace Unbound.Runtime
                 }
             }
 
-            if (!ScriptedArtifactObjectCodec.TrySerialize(subFile, info.Path, info.Guid, out var importedBlob, out var skipReason))
+            if (!ScriptedArtifactObjectCodec.TrySerialize(subFile, info.Path, info.Guid, out var importedBlob, out var codecExternalGuids, out var skipReason))
             {
+                Invalidate(info.Guid);
                 Skips++;
                 if (Trace.PerfOn && Native.IsReady)
                     Native.Log(3, $"[trace] vfx-cache: skip '{info.Path}': {skipReason}");
                 return;
             }
+
+            var valueExternalGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             // Pre-serialize compiled data into memory first so any unsupported value container skips cleanly.
             byte[] compiledBytes;
@@ -391,8 +374,9 @@ namespace Unbound.Runtime
             using (var cw = new BinaryWriter(cms, Encoding.UTF8, leaveOpen: true))
             {
                 WriteSettings(cw, asset.m_Settings);
-                if (!TryWriteCompiledData(cw, data, asset.m_ShaderSourceIndices, procToId, info.Guid, out var dataSkip))
+                if (!TryWriteCompiledData(cw, data, asset.m_ShaderSourceIndices, procToId, info.Guid, valueExternalGuids, out var dataSkip))
                 {
+                    Invalidate(info.Guid);
                     Skips++;
                     if (Trace.PerfOn && Native.IsReady)
                         Native.Log(3, $"[trace] vfx-cache: skip data '{info.Path}': {dataSkip}");
@@ -402,11 +386,16 @@ namespace Unbound.Runtime
                 compiledBytes = cms.ToArray();
             }
 
-            // Build dependency list from all observed assets during VisualEffectImports.Import,
+            // Build dependency list from all observed assets, codec external refs, and value external refs,
             // expanding any already-loaded VFX subgraphs (.vfxoperator / .vfxblock) transitively.
             var hashMemo = new Dictionary<string, string>(StringComparer.Ordinal);
+            var validatedStamps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var seedGuids = new HashSet<string>(recorded.ArtifactGuids, StringComparer.OrdinalIgnoreCase);
+            if (codecExternalGuids != null)
+                foreach (var g in codecExternalGuids) seedGuids.Add(g);
+            foreach (var g in valueExternalGuids) seedGuids.Add(g);
             var expanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            VisualEffectImports.CollectTransitiveSubgraphDeps(recorded.ArtifactGuids, expanded);
+            VisualEffectImports.CollectTransitiveSubgraphDeps(seedGuids, expanded);
             var depGuids = new List<string>(expanded);
             depGuids.Sort(StringComparer.OrdinalIgnoreCase);
             var deps = new List<(string Guid, string Path, bool Exists, string FileHash, string MetaHash, bool IsScripted, string DepStamp)>();
@@ -417,15 +406,22 @@ namespace Unbound.Runtime
                 bool exists = !string.IsNullOrEmpty(phys) && File.Exists(phys);
                 string fh = exists ? ScriptedImporterArtifactCache.HashFile(phys, hashMemo) : "";
                 string mh = exists ? ScriptedImporterArtifactCache.HashFile(phys + ".meta", hashMemo) : "";
+                if (ScriptedImporterArtifactCache.IsUnreadable(fh) || ScriptedImporterArtifactCache.IsUnreadable(mh))
+                {
+                    Invalidate(info.Guid);
+                    Skips++;
+                    return;
+                }
                 bool isScripted = false;
                 string depStamp = "";
-                if (exists && ScriptedImporterArtifactCache.TryGetScriptedDepStamp(depGuid, out bool depIsScr, out var st))
+                if (exists && ScriptedImporterArtifactCache.TryGetScriptedDepStamp(depGuid, hashMemo, validatedStamps, out bool depIsScr, out var st))
                 {
                     isScripted = depIsScr;
                     if (isScripted)
                     {
                         if (string.IsNullOrEmpty(st))
                         {
+                            Invalidate(info.Guid);
                             Skips++;
                             return;
                         }
@@ -436,10 +432,17 @@ namespace Unbound.Runtime
             }
 
             var compositeKey = ComputeCompositeKey(info, hashMemo);
+            if (string.IsNullOrEmpty(compositeKey))
+            {
+                Invalidate(info.Guid);
+                Skips++;
+                return;
+            }
+            string temp = null;
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(cachePath));
-                var temp = cachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                temp = cachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 using (var fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
                 using (var bw = new BinaryWriter(fs, Encoding.UTF8))
                 {
@@ -464,10 +467,16 @@ namespace Unbound.Runtime
                     bw.Write(compiledBytes);
                 }
                 File.Move(temp, cachePath, overwrite: true);
+                temp = null;
                 Saves++;
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
+                if (temp != null)
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); }
+                    catch (Exception) { }
+                }
                 if (Trace.PerfOn && Native.IsReady)
                     Native.Log(3, $"[trace] vfx-cache: write failed '{info.Path}': {e.Message}");
             }
@@ -524,6 +533,7 @@ namespace Unbound.Runtime
             int[][] sourceIndices,
             Dictionary<Object, long> procToId,
             string selfGuid,
+            HashSet<string> externalGuids,
             out string skipReason)
         {
             skipReason = null;
@@ -539,7 +549,7 @@ namespace Unbound.Runtime
             w.Write(values.Length);
             for (int i = 0; i < values.Length; i++)
             {
-                if (!TryWriteValueContainer(w, values[i], selfGuid, out skipReason))
+                if (!TryWriteValueContainer(w, values[i], selfGuid, externalGuids, out skipReason))
                     return false;
             }
 
@@ -667,7 +677,7 @@ namespace Unbound.Runtime
                 ExpressionsPerSpawnEventAttribute = ReadExpressions(r),
             };
 
-            int valCount = r.ReadInt32();
+            int valCount = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 5);
             d.Values = new VFXExpressionValueContainerDesc[valCount];
             for (int i = 0; i < valCount; i++)
             {
@@ -675,7 +685,7 @@ namespace Unbound.Runtime
                 if (!vOk) return null;
             }
 
-            int expCount = r.ReadInt32();
+            int expCount = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 9);
             d.Exposed = new VFXExposedMapping[expCount];
             for (int i = 0; i < expCount; i++)
             {
@@ -686,7 +696,7 @@ namespace Unbound.Runtime
                 };
             }
 
-            int sysCount = r.ReadInt32();
+            int sysCount = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 32);
             d.Systems = new VFXEditorSystemDesc[sysCount];
             d.Processors = new Object[sysCount][];
             d.OutputRefusals = new string[sysCount][];
@@ -703,12 +713,12 @@ namespace Unbound.Runtime
                     buffers = ReadMappings(r),
                     values = ReadMappings(r),
                 };
-                int splitCount = r.ReadInt32();
+                int splitCount = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 4);
                 sys.instanceSplitDescs = new VFXInstanceSplitDesc[splitCount];
                 for (int i = 0; i < splitCount; i++)
                     sys.instanceSplitDescs[i] = new VFXInstanceSplitDesc { values = ReadUIntArray(r) };
 
-                int taskCount = r.ReadInt32();
+                int taskCount = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 24);
                 sys.tasks = new VFXEditorTaskDesc[taskCount];
                 d.Processors[s] = new Object[taskCount];
                 d.OutputRefusals[s] = new string[taskCount];
@@ -720,7 +730,7 @@ namespace Unbound.Runtime
                         type = (VFXTaskType)r.ReadInt32(),
                         buffers = ReadMappings(r),
                     };
-                    int tbCount = r.ReadInt32();
+                    int tbCount = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 10);
                     task.temporaryBuffers = new VFXMappingTemporary[tbCount];
                     for (int i = 0; i < tbCount; i++)
                         task.temporaryBuffers[i] = new VFXMappingTemporary(new VFXMapping(r.ReadString(), r.ReadInt32()), r.ReadUInt32(), r.ReadBoolean());
@@ -748,7 +758,7 @@ namespace Unbound.Runtime
                 d.Systems[s] = sys;
             }
 
-            int evCount = r.ReadInt32();
+            int evCount = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 13);
             d.Events = new VFXEventDesc[evCount];
             for (int i = 0; i < evCount; i++)
             {
@@ -761,11 +771,11 @@ namespace Unbound.Runtime
                 };
             }
 
-            int gpuCount = r.ReadInt32();
+            int gpuCount = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 24);
             d.GpuBuffers = new VFXGPUBufferDesc[gpuCount];
             for (int i = 0; i < gpuCount; i++) d.GpuBuffers[i] = ReadGpuBuffer(r);
 
-            int cpuCount = r.ReadInt32();
+            int cpuCount = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 12);
             d.CpuBuffers = new VFXCPUBufferDesc[cpuCount];
             for (int i = 0; i < cpuCount; i++)
             {
@@ -777,11 +787,11 @@ namespace Unbound.Runtime
                 };
             }
 
-            int cwCount = r.ReadInt32();
+            int cwCount = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 4);
             d.CpuInitialWords = new uint[cwCount][];
             for (int i = 0; i < cwCount; i++) d.CpuInitialWords[i] = ReadUIntArray(r);
 
-            int tmpCount = r.ReadInt32();
+            int tmpCount = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 28);
             d.TemporaryBuffers = new VFXTemporaryGPUBufferDesc[tmpCount];
             for (int i = 0; i < tmpCount; i++)
             {
@@ -796,7 +806,7 @@ namespace Unbound.Runtime
             return d;
         }
 
-        static bool TryWriteValueContainer(BinaryWriter w, VFXExpressionValueContainerDesc entry, string selfGuid, out string skipReason)
+        static bool TryWriteValueContainer(BinaryWriter w, VFXExpressionValueContainerDesc entry, string selfGuid, HashSet<string> externalGuids, out string skipReason)
         {
             skipReason = null;
             if (entry == null) { skipReason = "null value container"; return false; }
@@ -859,16 +869,16 @@ namespace Unbound.Runtime
                 }
                 case VFXExpressionValueContainerDesc<Texture> v:
                     w.Write((byte)ValueKind.TextureValue); w.Write(v.expressionIndex);
-                    return TryWriteExternalObjectRef(w, v.value, selfGuid, out skipReason);
+                    return TryWriteExternalObjectRef(w, v.value, selfGuid, externalGuids, out skipReason);
                 case VFXExpressionObjectValueContainerDesc<Texture> v:
                     w.Write((byte)ValueKind.TextureObject); w.Write(v.expressionIndex);
-                    return TryWriteExternalObjectRef(w, v.instanceID != 0 ? ObjectRegistry.FindById(v.instanceID) : null, selfGuid, out skipReason);
+                    return TryWriteExternalObjectRef(w, v.instanceID != 0 ? ObjectRegistry.FindById(v.instanceID) : null, selfGuid, externalGuids, out skipReason);
                 case VFXExpressionValueContainerDesc<Mesh> v:
                     w.Write((byte)ValueKind.MeshValue); w.Write(v.expressionIndex);
-                    return TryWriteExternalObjectRef(w, v.value, selfGuid, out skipReason);
+                    return TryWriteExternalObjectRef(w, v.value, selfGuid, externalGuids, out skipReason);
                 case VFXExpressionObjectValueContainerDesc<Mesh> v:
                     w.Write((byte)ValueKind.MeshObject); w.Write(v.expressionIndex);
-                    return TryWriteExternalObjectRef(w, v.instanceID != 0 ? ObjectRegistry.FindById(v.instanceID) : null, selfGuid, out skipReason);
+                    return TryWriteExternalObjectRef(w, v.instanceID != 0 ? ObjectRegistry.FindById(v.instanceID) : null, selfGuid, externalGuids, out skipReason);
                 case VFXExpressionObjectValueContainerDesc<SkinnedMeshRenderer> v:
                     if (v.instanceID != 0) { skipReason = "non-null SkinnedMeshRenderer value"; return false; }
                     w.Write((byte)ValueKind.NullSkinnedMesh); w.Write(v.expressionIndex); return true;
@@ -881,32 +891,25 @@ namespace Unbound.Runtime
             }
         }
 
-        static bool TryWriteExternalObjectRef(BinaryWriter w, Object obj, string selfGuid, out string skipReason)
+        static bool TryWriteExternalObjectRef(BinaryWriter w, Object obj, string selfGuid, HashSet<string> externalGuids, out string skipReason)
         {
             skipReason = null;
             if (obj == null) { w.Write((byte)ObjRefKind.Null); return true; }
             if (AssetDatabaseRuntime.TryGetLocation(obj, out var guid, out var fileId)
                 && !string.Equals(guid, selfGuid, StringComparison.OrdinalIgnoreCase))
             {
+                if (!string.IsNullOrEmpty(guid) && !UnityYamlWriter.Writer.IsBuiltinGuid(guid))
+                    externalGuids?.Add(guid.ToLowerInvariant());
                 w.Write((byte)ObjRefKind.ExternalAsset);
                 w.Write(guid);
                 w.Write(fileId);
                 return true;
             }
-            if (obj is Texture2D t)
+            if (obj is Texture t && ScriptedArtifactObjectCodec.DefaultTextureName(t) is { } defName)
             {
-                string defName = ReferenceEquals(t, Texture2D.whiteTexture) ? "white"
-                    : ReferenceEquals(t, Texture2D.blackTexture) ? "black"
-                    : ReferenceEquals(t, Texture2D.grayTexture) ? "gray"
-                    : ReferenceEquals(t, Texture2D.linearGrayTexture) ? "linearGray"
-                    : ReferenceEquals(t, Texture2D.redTexture) ? "red"
-                    : ReferenceEquals(t, Texture2D.normalTexture) ? "normal" : null;
-                if (defName != null)
-                {
-                    w.Write((byte)ObjRefKind.DefaultTexture);
-                    w.Write(defName);
-                    return true;
-                }
+                w.Write((byte)ObjRefKind.DefaultTexture);
+                w.Write(defName);
+                return true;
             }
             skipReason = $"unlocatable VFX object value {obj.GetType().FullName} '{obj.name}'";
             return false;
@@ -926,16 +929,7 @@ namespace Unbound.Runtime
                     return AssetDatabaseRuntime.Load(guid, fileId, expected);
                 }
                 case ObjRefKind.DefaultTexture:
-                    return r.ReadString() switch
-                    {
-                        "white" => Texture2D.whiteTexture,
-                        "black" => Texture2D.blackTexture,
-                        "gray" => Texture2D.grayTexture,
-                        "linearGray" => Texture2D.linearGrayTexture,
-                        "red" => Texture2D.redTexture,
-                        "normal" => Texture2D.normalTexture,
-                        _ => null,
-                    };
+                    return ScriptedArtifactObjectCodec.ResolveDefaultTexture(r.ReadString());
                 default:
                     ok = false;
                     return null;
@@ -969,7 +963,7 @@ namespace Unbound.Runtime
                     {
                         var pre = (WrapMode)r.ReadInt32();
                         var post = (WrapMode)r.ReadInt32();
-                        int n = r.ReadInt32();
+                        int n = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 28);
                         var keys = new Keyframe[n];
                         for (int i = 0; i < n; i++)
                         {
@@ -989,11 +983,11 @@ namespace Unbound.Runtime
                     {
                         var mode = (GradientMode)r.ReadInt32();
                         var cs = (ColorSpace)r.ReadInt32();
-                        int cn = r.ReadInt32();
+                        int cn = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 20);
                         var ckeys = new GradientColorKey[cn];
                         for (int i = 0; i < cn; i++)
                             ckeys[i] = new GradientColorKey(new Color(r.ReadSingle(), r.ReadSingle(), r.ReadSingle(), r.ReadSingle()), r.ReadSingle());
-                        int an = r.ReadInt32();
+                        int an = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 8);
                         var akeys = new GradientAlphaKey[an];
                         for (int i = 0; i < an; i++)
                             akeys[i] = new GradientAlphaKey(r.ReadSingle(), r.ReadSingle());
@@ -1039,7 +1033,7 @@ namespace Unbound.Runtime
 
         static VFXExpressionDesc[] ReadExpressions(BinaryReader r)
         {
-            int n = r.ReadInt32();
+            int n = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 8);
             var arr = new VFXExpressionDesc[n];
             for (int i = 0; i < n; i++)
                 arr[i] = new VFXExpressionDesc { op = (VFXExpressionOperation)r.ReadInt32(), data = ReadIntArray(r) };
@@ -1055,7 +1049,7 @@ namespace Unbound.Runtime
 
         static VFXMapping[] ReadMappings(BinaryReader r)
         {
-            int n = r.ReadInt32();
+            int n = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 5);
             var arr = new VFXMapping[n];
             for (int i = 0; i < n; i++) arr[i] = new VFXMapping(r.ReadString(), r.ReadInt32());
             return arr;
@@ -1077,7 +1071,7 @@ namespace Unbound.Runtime
 
         static VFXLayoutElementDesc[] ReadLayout(BinaryReader r)
         {
-            int n = r.ReadInt32();
+            int n = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 17);
             var arr = new VFXLayoutElementDesc[n];
             for (int i = 0; i < n; i++)
                 arr[i] = new VFXLayoutElementDesc
@@ -1109,42 +1103,9 @@ namespace Unbound.Runtime
             mode = (ComputeBufferMode)r.ReadInt32(),
         };
 
-        static void WriteIntArray(BinaryWriter w, int[] arr)
-        {
-            if (arr == null) { w.Write(-1); return; }
-            w.Write(arr.Length);
-            if (arr.Length > 0) w.Write(MemoryMarshal.AsBytes(arr.AsSpan()));
-        }
-
-        static int[] ReadIntArray(BinaryReader r)
-        {
-            int n = r.ReadInt32();
-            if (n < 0) return null;
-            if (n == 0) return Array.Empty<int>();
-            var bytes = r.ReadBytes(n * 4);
-            if (bytes.Length != n * 4) throw new EndOfStreamException();
-            var arr = new int[n];
-            MemoryMarshal.Cast<byte, int>(bytes).CopyTo(arr);
-            return arr;
-        }
-
-        static void WriteUIntArray(BinaryWriter w, uint[] arr)
-        {
-            if (arr == null) { w.Write(-1); return; }
-            w.Write(arr.Length);
-            if (arr.Length > 0) w.Write(MemoryMarshal.AsBytes(arr.AsSpan()));
-        }
-
-        static uint[] ReadUIntArray(BinaryReader r)
-        {
-            int n = r.ReadInt32();
-            if (n < 0) return null;
-            if (n == 0) return Array.Empty<uint>();
-            var bytes = r.ReadBytes(n * 4);
-            if (bytes.Length != n * 4) throw new EndOfStreamException();
-            var arr = new uint[n];
-            MemoryMarshal.Cast<byte, uint>(bytes).CopyTo(arr);
-            return arr;
-        }
+        static void WriteIntArray(BinaryWriter w, int[] arr) => ScriptedArtifactObjectCodec.WriteBlittableArray(w, arr);
+        static int[] ReadIntArray(BinaryReader r) => ScriptedArtifactObjectCodec.ReadBlittableArray<int>(r);
+        static void WriteUIntArray(BinaryWriter w, uint[] arr) => ScriptedArtifactObjectCodec.WriteBlittableArray(w, arr);
+        static uint[] ReadUIntArray(BinaryReader r) => ScriptedArtifactObjectCodec.ReadBlittableArray<uint>(r);
     }
 }
