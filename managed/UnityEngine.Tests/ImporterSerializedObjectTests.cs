@@ -155,5 +155,206 @@ namespace UnityEngine.Tests
             Assert.Equal(5, nameProp.arraySize);
             Assert.Equal((sbyte)'!', nameProp.GetArrayElementAtIndex(4).intValue);
         }
+
+        sealed class SyntheticTypeTreeTarget : ITypeTreeTarget
+        {
+            public TypeTreeNode[] Tree { get; set; }
+            public YText Body { get; set; }
+            public string RootTypeName => "SyntheticTarget";
+            public UnityEngine.Object Resolve(ObjectRef reference) => null;
+            public ObjectRef Reference(UnityEngine.Object o) => default;
+            public void Applied() { }
+        }
+
+        static TypeTreeNode HexArraySchema(string fieldName, string elementTypeName, SerializedPropertyType elementPropType) =>
+            new TypeTreeNode
+            {
+                Name = fieldName,
+                TypeName = "vector",
+                Type = SerializedPropertyType.Generic,
+                Children = new[]
+                {
+                    new TypeTreeNode
+                    {
+                        Name = "Array",
+                        TypeName = "Array",
+                        Type = SerializedPropertyType.Generic,
+                        Children = new[]
+                        {
+                            new TypeTreeNode { Name = "size", TypeName = "int", Type = SerializedPropertyType.ArraySize },
+                            new TypeTreeNode { Name = "data", TypeName = elementTypeName, Type = elementPropType },
+                        },
+                    },
+                },
+            };
+
+        [Fact]
+        public void TryBuildHexArrayHandlesAllScalarTypesEmptyTruncatedAndMalformedRollback()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var body = YText.Map();
+            // Empty hex string -> 0 elements.
+            body.Add("emptyInts", YText.Scalar(""));
+            // Odd/truncated trailing hex bytes: 11 hex chars for 4-byte int -> 1 element (0x0000002a = 42); 3 hex chars -> 0 elements.
+            body.Add("truncatedInts", YText.Scalar("2a000000fff"));
+            body.Add("shortInts", YText.Scalar("fff"));
+            // Malformed hex on second element -> rolls back partial fast-decoded element and falls back cleanly without duplicating element 0.
+            body.Add("malformedInts", YText.Scalar("07000000ZZZZ"));
+            // Scalar types: float (1.5f = 0x3fc00000 -> 0000c03f), double (-2.25 = 0xc002000000000000 -> 00000000000002c0),
+            // short (-2 = 0xfffe -> feff), sbyte (-5 = 0xfb), bool (00, 01, 02), UInt64 (0x0102030405060708).
+            body.Add("floats", YText.Scalar("0000c03f"));
+            body.Add("doubles", YText.Scalar("00000000000002c0"));
+            body.Add("shorts", YText.Scalar("feff0500"));
+            body.Add("sbytes", YText.Scalar("fb03"));
+            body.Add("bools", YText.Scalar("000102"));
+            body.Add("ulongs", YText.Scalar("0807060504030201"));
+
+            var target = new SyntheticTypeTreeTarget
+            {
+                Body = body,
+                Tree = new[]
+                {
+                    HexArraySchema("emptyInts", "int", SerializedPropertyType.Integer),
+                    HexArraySchema("truncatedInts", "int", SerializedPropertyType.Integer),
+                    HexArraySchema("shortInts", "int", SerializedPropertyType.Integer),
+                    HexArraySchema("malformedInts", "int", SerializedPropertyType.Integer),
+                    HexArraySchema("floats", "float", SerializedPropertyType.Float),
+                    HexArraySchema("doubles", "double", SerializedPropertyType.Float),
+                    HexArraySchema("shorts", "short", SerializedPropertyType.Integer),
+                    HexArraySchema("sbytes", "SInt8", SerializedPropertyType.Integer),
+                    HexArraySchema("bools", "bool", SerializedPropertyType.Boolean),
+                    HexArraySchema("ulongs", "UInt64", SerializedPropertyType.Integer),
+                },
+            };
+
+            var root = TypeTreeSerialized.BuildRoot(target, null);
+
+            var empty = SerializedTree.Find(root, "emptyInts");
+            Assert.Equal(0, empty.Children[0].Children.Count - 1);
+
+            var truncated = SerializedTree.Find(root, "truncatedInts");
+            Assert.Equal(1, truncated.Children[0].Children.Count - 1);
+            Assert.Equal(42, truncated.Children[0].Children[1].Value);
+
+            var tooShort = SerializedTree.Find(root, "shortInts");
+            Assert.Equal(0, tooShort.Children[0].Children.Count - 1);
+
+            // Rollback must leave exactly the 1 valid element from Items() fallback, not 2.
+            var malformed = SerializedTree.Find(root, "malformedInts");
+            Assert.Equal(1, malformed.Children[0].Children.Count - 1);
+            Assert.Equal(7, malformed.Children[0].Children[1].Value);
+
+            Assert.Equal(1.5f, SerializedTree.Find(root, "floats.Array.data[0]").Value);
+            Assert.Equal(-2.25d, SerializedTree.Find(root, "doubles.Array.data[0]").Value);
+            Assert.Equal((short)-2, SerializedTree.Find(root, "shorts.Array.data[0]").Value);
+            Assert.Equal((short)5, SerializedTree.Find(root, "shorts.Array.data[1]").Value);
+            Assert.Equal((sbyte)-5, SerializedTree.Find(root, "sbytes.Array.data[0]").Value);
+            Assert.Equal((sbyte)3, SerializedTree.Find(root, "sbytes.Array.data[1]").Value);
+            Assert.Equal(false, SerializedTree.Find(root, "bools.Array.data[0]").Value);
+            Assert.Equal(true, SerializedTree.Find(root, "bools.Array.data[1]").Value);
+            Assert.Equal(true, SerializedTree.Find(root, "bools.Array.data[2]").Value);
+            Assert.Equal(0x0102030405060708UL, SerializedTree.Find(root, "ulongs.Array.data[0]").Value);
+        }
+
+        [Fact]
+        public void BuildRootBodyIndexWithOverSixteenKeysMatchesYTextFirstWinOnDuplicates()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var body = YText.Map();
+            for (int i = 0; i < 18; i++)
+                body.Add("k" + i, YText.Scalar(i.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            // Duplicate k5 after the first occurrence; YText.Get returns the first entry ("5").
+            body.Add("k5", YText.Scalar("999"));
+            Assert.Equal("5", body.Get("k5").Text);
+
+            var tree = new TypeTreeNode[18];
+            for (int i = 0; i < 18; i++)
+                tree[i] = new TypeTreeNode { Name = "k" + i, TypeName = "int", Type = SerializedPropertyType.Integer };
+
+            var root = TypeTreeSerialized.BuildRoot(new SyntheticTypeTreeTarget { Body = body, Tree = tree }, null);
+            Assert.Equal(5, SerializedTree.Find(root, "k5").Value);
+            Assert.Equal(17, SerializedTree.Find(root, "k17").Value);
+        }
+
+        sealed class StringArrayHolder : ScriptableObject
+        {
+            public string[] Labels = new[] { "alpha", "beta" };
+        }
+
+        [Fact]
+        public void DeferredStringCharsPreserveUnmeasuredSemanticsPropagateHiddenAndCloneCleanly()
+        {
+            // Unmeasured release control (6000.3.0f1): managed string + TypeTree deferred string
+            // must preserve hasVisibleChildren identically before and after materialization.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var unmeasuredObj = ScriptableObject.CreateInstance<StringArrayHolder>();
+                var so = new SerializedObject(unmeasuredObj);
+                var elem0 = so.FindProperty("Labels.Array.data[0]");
+                Assert.Equal("alpha", elem0.stringValue);
+                Assert.False(elem0.hasVisibleChildren);
+                Assert.Equal(5, elem0.arraySize);
+
+                var ttBody = YText.Map();
+                ttBody.Add("m_Label", YText.Scalar("abc"));
+                var ttTree = new[]
+                {
+                    new TypeTreeNode { Name = "m_Label", TypeName = "string", Type = SerializedPropertyType.String },
+                };
+                var ttRoot = TypeTreeSerialized.BuildRoot(new SyntheticTypeTreeTarget { Body = ttBody, Tree = ttTree }, null);
+                var ttNode = SerializedTree.Find(ttRoot, "m_Label");
+                Assert.True(ttNode.PendingStringChars);
+                Assert.True(SerializedTree.HasVisibleChildren(ttNode));
+                Assert.True(ttNode.PendingStringChars);
+                _ = ttNode.Children; // force materialization
+                Assert.False(ttNode.PendingStringChars);
+                Assert.True(SerializedTree.HasVisibleChildren(ttNode));
+            }
+
+            // Measured release: hidden deferred strings propagate Hidden when materialized,
+            // and cloning/inserting an array element with deferred strings keeps paths & values valid.
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var hiddenTree = new[]
+                {
+                    new TypeTreeNode { Name = "m_Secret", TypeName = "string", Type = SerializedPropertyType.String, Hidden = true },
+                };
+                var hiddenBody = YText.Map();
+                hiddenBody.Add("m_Secret", YText.Scalar("hi"));
+                var hiddenRoot = TypeTreeSerialized.BuildRoot(new SyntheticTypeTreeTarget { Body = hiddenBody, Tree = hiddenTree }, null);
+                var secretNode = SerializedTree.Find(hiddenRoot, "m_Secret");
+                Assert.True(secretNode.PendingStringChars);
+                SerializedTree.PropagateHidden(secretNode);
+                Assert.True(secretNode.PendingStringChars);
+                // Materializing now must inherit Hidden on the container, size, and every char child.
+                var arrayContainer = secretNode.Children[0];
+                Assert.True(arrayContainer.Hidden);
+                foreach (var child in arrayContainer.Children)
+                    Assert.True(child.Hidden);
+
+                var holder = ScriptableObject.CreateInstance<StringArrayHolder>();
+                var so = new SerializedObject(holder);
+                var labels = so.FindProperty("Labels");
+                var first = labels.GetArrayElementAtIndex(0);
+                // Checking hasChildren and arraySize on a deferred string must not fail and returns exact values.
+                Assert.True(first.hasChildren);
+                Assert.False(first.hasVisibleChildren);
+                Assert.Equal(5, first.arraySize);
+                Assert.True(SerializedTree.Find(so.m_UnboundRoot, "Labels.Array.data[0]").PendingStringChars);
+
+                // Duplicating element 0 clones the deferred string and re-paths it without losing content.
+                labels.InsertArrayElementAtIndex(0);
+                var inserted = labels.GetArrayElementAtIndex(1);
+                Assert.Equal("alpha", inserted.stringValue);
+                Assert.True(SerializedTree.Find(so.m_UnboundRoot, "Labels.Array.data[1]").PendingStringChars);
+                Assert.Equal((sbyte)'a', inserted.GetArrayElementAtIndex(0).intValue);
+                Assert.Equal("Labels.Array.data[1].Array.data[0]", inserted.GetArrayElementAtIndex(0).propertyPath);
+
+                // Editing a deferred string and applying preserves changes cleanly.
+                labels.GetArrayElementAtIndex(0).stringValue = "gamma";
+                Assert.True(so.ApplyModifiedProperties());
+                Assert.Equal(new[] { "gamma", "alpha", "beta" }, holder.Labels);
+            }
+        }
     }
 }

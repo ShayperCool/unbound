@@ -9,9 +9,14 @@
 //! Little endian.
 use unbound_yaml::{Document, Value};
 
+/// Magic header of the `YBinary` wire format (`encode_documents`).
+pub const BINARY_MAGIC: &[u8; 4] = b"UYB1";
+/// Bump whenever the `YBinary` encoding layout changes so cached encoded documents invalidate.
+pub const BINARY_FORMAT_VERSION: u32 = 1;
+
 pub fn encode_documents(docs: &[Document]) -> Vec<u8> {
     let mut out = Vec::with_capacity(docs.len() * 256);
-    out.extend_from_slice(b"UYB1");
+    out.extend_from_slice(BINARY_MAGIC);
     out.extend_from_slice(&(docs.len() as u32).to_le_bytes());
     for doc in docs {
         out.extend_from_slice(&doc.class_id.to_le_bytes());

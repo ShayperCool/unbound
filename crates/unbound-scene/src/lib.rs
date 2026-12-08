@@ -4,7 +4,7 @@ mod encode;
 mod flatten;
 pub mod path;
 
-pub use encode::{encode_documents, encode_value};
+pub use encode::{BINARY_FORMAT_VERSION, BINARY_MAGIC, encode_documents, encode_value};
 pub use flatten::{
     ADDED_COMPONENT_LAYERS, MISSING_PREFAB_NAME, MISSING_PREFAB_ROOT, MissingPrefab, PrefabSource,
     flatten, read_prefab_inputs, root_is_missing_prefab,

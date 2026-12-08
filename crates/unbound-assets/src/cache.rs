@@ -195,7 +195,7 @@ impl AssetCache {
     /// Reads only the uncompressed header of the cached entry at `(kind, key)`, returning `None`
     /// when absent, corrupt, or headerless.
     pub fn read_header<H: for<'de> Deserialize<'de>>(&self, kind: &str, key: &str) -> Option<H> {
-        let path = self.entry_path(kind, key);
+        let path = self.blob_path(kind, key).ok()?;
         let mut file = fs::File::open(&path).ok()?;
         let mut prefix = [0u8; 8];
         file.read_exact(&mut prefix).ok()?;
@@ -872,6 +872,15 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, Outcome::Imported);
         assert_eq!(importer.0.load(Ordering::SeqCst), 3);
+
+        // Invalid or path-traversal keys are rejected safely without panicking.
+        assert_eq!(cache.read_header::<Summary>(LazyImporter::KIND, ""), None);
+        assert_eq!(cache.read_header::<Summary>(LazyImporter::KIND, "a"), None);
+        assert_eq!(
+            cache.read_header::<Summary>(LazyImporter::KIND, "../escape"),
+            None
+        );
+        assert_eq!(cache.read_header::<Summary>(LazyImporter::KIND, "éé"), None);
 
         // Changing in-memory settings invalidates the header key immediately.
         cache

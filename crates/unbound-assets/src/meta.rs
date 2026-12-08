@@ -67,7 +67,7 @@ pub fn runs_as_scripted_importer(guid: &str, file_id: i64) -> bool {
     }
 }
 
-/// Summary of the metadata fields `asset-info` reads from an asset's `.meta` file in a single pass.
+/// Summary of the metadata fields `asset-info` reads from a `.meta` file after reading it once.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetaSummary {
     pub scripted_importer: Option<(String, i64)>,
@@ -76,7 +76,7 @@ pub struct MetaSummary {
     pub main_object_file_id: Option<i64>,
 }
 
-/// Parses [`MetaSummary`] from a `.meta` file's text in one pass over the string.
+/// Parses [`MetaSummary`] from a single `.meta` file string without re-reading the file per field.
 pub fn parse_summary(meta: &str) -> MetaSummary {
     let has_importer_override = has_importer_override_in(meta);
     MetaSummary {

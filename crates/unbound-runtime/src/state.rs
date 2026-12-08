@@ -1814,7 +1814,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             note_guid_only_texture(s, asset, &meta);
             let texture = s
                 .imports
-                .get_or_import(&texture_importer(s), &asset.file, &meta)?;
+                .get_or_import_shallow(&texture_importer(s), &asset.file, &meta)?;
             Ok(json!({
                 "layers": texture.layers,
                 "mipCount": texture.mip_count(),
@@ -2673,32 +2673,62 @@ pub fn load_documents(key: &str) -> Result<Vec<u8>> {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
         && is_binary_asset_file(&file)?
-        && let Ok(encoded) = load_binary_asset_documents(&s.imports, &file)
     {
-        return Ok(encoded);
+        match load_binary_asset_documents(&s.imports, &file) {
+            Ok(encoded) => return Ok(encoded),
+            Err(err) if err.is::<NotBinarySerializedFile>() => {}
+            Err(err) => return Err(err),
+        }
     }
     let docs = s.loader.load(&file)?;
     Ok(unbound_scene::encode_documents(&docs))
 }
 
-/// Checks whether `file` starts with a Unity binary SerializedFile header by reading only its
-/// leading 64 bytes (avoiding a redundant full-file read on YAML `.asset` files).
-fn is_binary_asset_file(file: &Path) -> Result<bool> {
-    use std::io::Read;
+/// Reads up to 64 leading bytes and the file length, retrying `EINTR` and short reads until 64
+/// bytes or EOF so binary header probes do not misclassify partial reads.
+fn read_header_prefix(file: &Path) -> Result<(u64, [u8; 64], usize)> {
+    use std::io::{ErrorKind, Read};
     let mut f = std::fs::File::open(file).with_context(|| format!("reading {}", file.display()))?;
     let size = f
         .metadata()
         .with_context(|| format!("reading {}", file.display()))?
         .len();
     let mut head = [0u8; 64];
-    let n = f
-        .read(&mut head)
-        .with_context(|| format!("reading {}", file.display()))?;
+    let mut filled = 0;
+    while filled < head.len() {
+        match f.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+        }
+    }
+    Ok((size, head, filled))
+}
+
+/// Checks whether `file` starts with a Unity binary SerializedFile header by reading only its
+/// leading 64 bytes (avoiding a redundant full-file read on YAML `.asset` files).
+fn is_binary_asset_file(file: &Path) -> Result<bool> {
+    let (size, head, n) = read_header_prefix(file)?;
     Ok(unbound_assets::serialized::looks_like_binary_header(
         &head[..n],
         size,
     ))
 }
+
+/// Marker error returned when a file passed the 64-byte header probe but is not a valid Unity
+/// binary `SerializedFile`, allowing callers to fall back to the YAML loader without swallowing
+/// genuine binary deserialization errors.
+#[derive(Debug)]
+struct NotBinarySerializedFile;
+
+impl std::fmt::Display for NotBinarySerializedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not a binary serialized file")
+    }
+}
+
+impl std::error::Error for NotBinarySerializedFile {}
 
 /// Raw byte buffer encoded via serde's byte-slice path for fast postcard serialization.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2748,7 +2778,22 @@ impl unbound_assets::Importer for BinaryAssetDocsImporter {
     const KIND: &'static str = "binary-docs";
     const VERSION: u32 = 1;
 
+    fn options_key(&self) -> String {
+        format!(
+            "uyb{}-docs{}",
+            unbound_scene::BINARY_FORMAT_VERSION,
+            unbound_assets::serialized::DOCUMENTS_FORMAT_VERSION
+        )
+    }
+
+    fn is_cache_valid(&self, output: &RawBytes) -> bool {
+        output.0.starts_with(unbound_scene::BINARY_MAGIC)
+    }
+
     fn import(&self, source: &Path, bytes: &[u8], _meta: &unbound_yaml::Value) -> Result<RawBytes> {
+        if !unbound_assets::serialized::is_binary(bytes) {
+            return Err(NotBinarySerializedFile.into());
+        }
         let docs = unbound_assets::serialized::documents(bytes)
             .with_context(|| format!("reading {}", source.display()))?;
         Ok(RawBytes(unbound_scene::encode_documents(&docs)))
@@ -2876,11 +2921,8 @@ fn yaml_fallback_main_file_id(s: &RuntimeState, file: &Path) -> i64 {
         return *id;
     }
     let id = (|| -> Option<i64> {
-        use std::io::Read;
-        let mut f = std::fs::File::open(file).ok()?;
-        let mut head = [0u8; 64];
-        let n = f.read(&mut head).ok()?;
-        if unbound_assets::serialized::looks_like_binary_header(&head[..n], size) {
+        let (file_size, head, n) = read_header_prefix(file).ok()?;
+        if unbound_assets::serialized::looks_like_binary_header(&head[..n], file_size) {
             return Some(0);
         }
         let text = std::fs::read_to_string(file).ok()?;
@@ -6541,6 +6583,88 @@ mod tests {
         let third = super::load_binary_asset_documents(&state.imports, &bin).unwrap();
         assert_eq!(third, expected_v2);
         assert_ne!(third, expected_v1);
+
+        // A valid SerializedFile whose object payload is truncated surfaces its real binary error
+        // (not NotBinarySerializedFile), while a header-only false positive returns
+        // NotBinarySerializedFile so load_documents can fall back to the YAML loader.
+        let mut corrupt_obj = make_bin("Corrupt");
+        // Truncate the last byte of object data while keeping the header/object table valid:
+        // build a valid SerializedFile with a 1-byte truncated object payload.
+        let truncated_payload_bin = {
+            use unbound_assets::serialized_writer::{File, FileObject, RawNode, RawType, write};
+            let strings =
+                b"TextAsset\0Base\0string\0m_Name\0Array\0int\0size\0char\0data\0".to_vec();
+            let ty = RawType {
+                class_id: 49,
+                stripped: 0,
+                script_index: -1,
+                script_hash: None,
+                hash: [0; 16],
+                strings,
+                dependencies: Vec::new(),
+                nodes: vec![
+                    RawNode {
+                        version: 1,
+                        level: 0,
+                        type_flags: 0,
+                        type_offset: 0,
+                        name_offset: 10,
+                        byte_size: -1,
+                        index: 0,
+                        meta_flag: 0,
+                        ref_hash: 0,
+                    },
+                    RawNode {
+                        version: 1,
+                        level: 1,
+                        type_flags: 0,
+                        type_offset: 15,
+                        name_offset: 22,
+                        byte_size: -1,
+                        index: 1,
+                        meta_flag: 0x4000,
+                        ref_hash: 0,
+                    },
+                ],
+            };
+            write(&File {
+                unity_version: "6000.0.71f1".into(),
+                platform: 24,
+                types: vec![ty],
+                objects: vec![FileObject {
+                    path_id: 11400000,
+                    type_index: 0,
+                    data: vec![0xFF, 0x00, 0x00, 0x00],
+                }],
+                data_order: vec![0],
+                externals: Vec::new(),
+            })
+        };
+        let corrupt_path = assets.join("Corrupt.asset");
+        std::fs::write(&corrupt_path, &truncated_payload_bin).unwrap();
+        let corrupt_err = super::load_binary_asset_documents(&state.imports, &corrupt_path)
+            .expect_err("truncated object payload must error");
+        assert!(
+            !corrupt_err.is::<super::NotBinarySerializedFile>(),
+            "genuine binary deserialization error must propagate: {corrupt_err:#}"
+        );
+
+        // False positive header (valid v22 size/version/offset prefix, garbage after byte 48):
+        // returns NotBinarySerializedFile so load_documents falls back cleanly.
+        corrupt_obj.truncate(64);
+        let false_pos_len = corrupt_obj.len() as u64;
+        corrupt_obj[24..32].copy_from_slice(&false_pos_len.to_be_bytes());
+        corrupt_obj[32..40].copy_from_slice(&64u64.to_be_bytes());
+        corrupt_obj[48..64].fill(0xAA);
+        let false_pos_path = assets.join("FalsePos.asset");
+        std::fs::write(&false_pos_path, &corrupt_obj).unwrap();
+        assert!(super::is_binary_asset_file(&false_pos_path).unwrap());
+        let false_pos_err = super::load_binary_asset_documents(&state.imports, &false_pos_path)
+            .expect_err("header-only false positive must return NotBinarySerializedFile");
+        assert!(
+            false_pos_err.is::<super::NotBinarySerializedFile>(),
+            "expected NotBinarySerializedFile, got: {false_pos_err:#}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

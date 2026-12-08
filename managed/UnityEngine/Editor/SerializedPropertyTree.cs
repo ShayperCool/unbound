@@ -433,6 +433,7 @@ namespace Unbound.Runtime
         static void SetNativeReferenceTypeNames(SerializedNode node)
         {
             if (node.Shape == Shape.UnityObject) node.TypeName = "PPtr<" + node.ClrType.Name + ">";
+            if (node.PendingStringChars) return;
             foreach (var child in node.Children) SetNativeReferenceTypeNames(child);
             if (Compat.SerializedPropertyArrayMeasured && node.Kind == SerializedNodeKind.Array && node.ElementShape == Shape.UnityObject)
             {
@@ -1716,6 +1717,7 @@ namespace Unbound.Runtime
         static void RePath(SerializedNode node, string path)
         {
             node.Path = path;
+            if (node.PendingStringChars) return;
             for (int i = 0; i < node.Children.Count; i++)
             {
                 var child = node.Children[i];
@@ -1937,6 +1939,7 @@ namespace Unbound.Runtime
         internal static object FindReference(SerializedNode root, long id)
         {
             if (root.Kind == SerializedNodeKind.ManagedReference && root.Value != null && ReferenceId(root.Value) == id) return root.Value;
+            if (root.PendingStringChars) return null;
             foreach (var child in root.Children)
             {
                 var found = FindReference(child, id);

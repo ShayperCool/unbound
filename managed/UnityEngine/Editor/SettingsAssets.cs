@@ -1155,9 +1155,6 @@ namespace Unbound.Runtime
 
         static string DefaultString(TypeTreeNode s) => s.Default is JsonElement d && d.ValueKind == JsonValueKind.String ? d.GetString() : "";
 
-        /// <summary>A string's characters, as the Editor iterates a native string: an array of chars.</summary>
-        internal static void Chars(SerializedNode node) => SerializedTree.PopulateStringChars(node, typeTree: true);
-
         static SerializedNode PPtrPart(SerializedNode pptr, TypeTreeNode s)
         {
             bool file = s.Name == "m_FileID";

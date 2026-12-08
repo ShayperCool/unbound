@@ -2920,6 +2920,9 @@ impl ShaderIndex {
             live: self.live.clone(),
             rules: self.rules,
         };
+        // Refresh live GeneratedShaders roots before scanning lower-priority extra roots so a
+        // newly generated shader takes precedence over a same-named shader in extra_roots.
+        index.rescan_live();
         for root in extra_roots {
             if is_generated_shaders(root) {
                 index.scan_generated(root);
@@ -4876,13 +4879,16 @@ Pass { Name "TAIL" }
                 .as_nanos()
         ));
         let proj = dir.join("proj");
+        let generated = unbound_project::unbound_dir(&dir).join(GENERATED_SHADERS);
         let extra = dir.join("extra");
         std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&generated).unwrap();
         std::fs::create_dir_all(&extra).unwrap();
 
         let proj_shared = proj.join("Shared.shader");
         let extra_shared = extra.join("Shared.shader");
         let extra_legacy = extra.join("VertexLit.shader");
+        let extra_shadowed = extra.join("Shadowed.shader");
         std::fs::write(
             &proj_shared,
             "Shader \"Custom/Shared\" { SubShader { Pass {} } }\n",
@@ -4898,12 +4904,31 @@ Pass { Name "TAIL" }
             "Shader \"Legacy Shaders/VertexLit\" { SubShader { Pass {} } }\n",
         )
         .unwrap();
+        std::fs::write(
+            &extra_shadowed,
+            "Shader \"Custom/Shadowed\" { SubShader { Pass {} } }\n",
+        )
+        .unwrap();
 
-        let base = ShaderIndex::scan(&[proj.clone()]);
+        let mut base = ShaderIndex::scan(&[proj.clone(), generated.clone()]);
+        assert_eq!(base.live.len(), 1);
+        // Simulate a newly written shader appearing in the live GeneratedShaders root after the
+        // initial project scan, before `clone_scanned_with_extra_roots` adds lower-priority roots.
+        let gen_shadowed = generated.join("Shadowed.shader");
+        std::fs::write(
+            &gen_shadowed,
+            "Shader \"Custom/Shadowed#0123456789abcdef\" { SubShader { Pass {} } }\n",
+        )
+        .unwrap();
+        for (_, seen) in &mut base.live {
+            *seen = Some(std::time::SystemTime::UNIX_EPOCH);
+        }
         let mut combined = base.clone_scanned_with_extra_roots(&[extra.clone()]);
 
-        // Earlier project root wins over extra root, legacy fallback resolves, and nothing is parsed.
+        // Earlier project root and refreshed live GeneratedShaders root win over extra roots,
+        // legacy fallback resolves, and nothing is parsed.
         assert_eq!(combined.path_of("Custom/Shared"), Some(&proj_shared));
+        assert_eq!(combined.path_of("Custom/Shadowed"), Some(&gen_shadowed));
         assert_eq!(combined.path_of("VertexLit"), Some(&extra_legacy));
         assert_eq!(combined.path_of("Missing/Shader"), None);
         assert!(combined.parsed.is_empty());
@@ -4912,6 +4937,10 @@ Pass { Name "TAIL" }
         assert_eq!(
             combined.get("Custom/Shared").map(|l| &l.path),
             Some(&proj_shared)
+        );
+        assert_eq!(
+            combined.get("Custom/Shadowed").map(|l| &l.path),
+            Some(&gen_shadowed)
         );
         assert_eq!(
             combined.get("VertexLit").map(|l| &l.path),

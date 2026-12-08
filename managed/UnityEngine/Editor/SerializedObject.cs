@@ -263,7 +263,7 @@ namespace UnityEditor
             void Leaves(SerializedNode node)
             {
                 if (!node.Dirty && !node.Replaced) return;
-                if (node.Children.Count == 0 || SerializedTree.IsAtomicLeaf(node)) { changed.Add(node); return; }
+                if (SerializedTree.IsAtomicLeaf(node) || node.Children.Count == 0) { changed.Add(node); return; }
                 foreach (var child in node.Children) Leaves(child);
             }
             Leaves(m_UnboundRoot);
@@ -350,7 +350,7 @@ namespace UnityEditor
             void Walk(SerializedNode node)
             {
                 if (!node.Dirty && !node.Replaced) return;
-                if (node.Parent != null && (node.Replaced || node.Children.Count == 0 || SerializedTree.IsAtomicLeaf(node)
+                if (node.Parent != null && (node.Replaced || SerializedTree.IsAtomicLeaf(node) || node.Children.Count == 0
                     || (node.Kind == SerializedNodeKind.Array && SerializedTree.IsResized(node))))
                 {
                     paths.Add(node.Path);
@@ -422,7 +422,7 @@ namespace UnityEditor
                     else if (Changed(node)) Count(node.Path);
                     return;
                 }
-                if (node.Children.Count == 0 || SerializedTree.IsAtomicLeaf(node))
+                if (SerializedTree.IsAtomicLeaf(node) || node.Children.Count == 0)
                 {
                     if (Changed(node)) Count(node.Path);
                     return;
@@ -653,7 +653,7 @@ namespace UnityEditor
             }
         }
 
-        public bool hasChildren => N.Children.Count > 0
+        public bool hasChildren => N.PendingStringChars || N.Children.Count > 0
             || (Compat.SerializedPropertyArrayMeasured && (N.Kind == SerializedNodeKind.ManagedReference
                 || N.Shape == Shape.AnimationCurve || N.Shape == Shape.Gradient));
 
@@ -828,6 +828,21 @@ namespace UnityEditor
                 var n = N;
                 if (Compat.SerializedPropertyArrayMeasured)
                 {
+                    if (n.PendingStringChars)
+                    {
+                        int minDeferred = StringByteCount(n);
+                        if (m_SerializedObject.isEditingMultipleObjects)
+                            foreach (var root in m_SerializedObject.OtherRoots())
+                            {
+                                var otherNode = root == null ? null : SerializedTree.Find(root, n.Path);
+                                if (otherNode == null) continue;
+                                if (otherNode.PendingStringChars)
+                                    minDeferred = Math.Min(minDeferred, StringByteCount(otherNode));
+                                else if (ArrayContainerOf(otherNode) is SerializedNode otherContainer)
+                                    minDeferred = Math.Min(minDeferred, otherContainer.Children.Count - 1);
+                            }
+                        return minDeferred;
+                    }
                     var container = ArrayContainerOf(n);
                     if (container == null)
                     {
@@ -839,8 +854,12 @@ namespace UnityEditor
                     if (m_SerializedObject.isEditingMultipleObjects)
                         foreach (var root in m_SerializedObject.OtherRoots())
                         {
-                            var other = root == null ? null : ArrayContainerOf(SerializedTree.Find(root, n.Path));
-                            if (other != null) minMeasured = Math.Min(minMeasured, other.Children.Count - 1);
+                            var otherNode = root == null ? null : SerializedTree.Find(root, n.Path);
+                            if (otherNode == null) continue;
+                            if (otherNode.PendingStringChars)
+                                minMeasured = Math.Min(minMeasured, StringByteCount(otherNode));
+                            else if (ArrayContainerOf(otherNode) is SerializedNode other)
+                                minMeasured = Math.Min(minMeasured, other.Children.Count - 1);
                         }
                     return minMeasured;
                 }
@@ -898,6 +917,8 @@ namespace UnityEditor
                 var n = N;
                 if (Compat.SerializedPropertyArrayMeasured)
                 {
+                    if (n.PendingStringChars)
+                        return m_SerializedObject.isEditingMultipleObjects ? minArraySize : StringByteCount(n);
                     var container = ArrayContainerOf(n);
                     if (container != null) return m_SerializedObject.isEditingMultipleObjects ? minArraySize : container.Children.Count - 1;
                     if (n.PropertyType == SerializedPropertyType.String && n.Kind == SerializedNodeKind.Leaf)

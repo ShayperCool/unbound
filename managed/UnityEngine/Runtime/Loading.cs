@@ -957,11 +957,8 @@ namespace Unbound.Runtime
             if (sceneRoots != null)
             {
                 foreach (var reference in RootReferences(sceneRoots.Body))
-                    if (file.Objects.TryGetValue(reference.FileId, out var o) && o is Transform root && root.m_Parent == null)
-                    {
+                    if (file.Objects.TryGetValue(reference.FileId, out var o) && o is Transform root && root.m_Parent == null && rootSet.Add(root))
                         roots.Add(root);
-                        rootSet.Add(root);
-                    }
             }
             var unlisted = new List<(Transform T, int Order)>();
             foreach (var (t, body) in transforms)

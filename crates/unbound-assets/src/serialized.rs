@@ -609,6 +609,10 @@ pub fn is_binary(data: &[u8]) -> bool {
     !data.starts_with(b"%YAML") && SerializedFile::parse(data).is_ok()
 }
 
+/// Format version of [`documents`] output. Bump whenever the YAML document shape produced from a
+/// binary serialized file changes so cached encoded documents invalidate automatically.
+pub const DOCUMENTS_FORMAT_VERSION: u32 = 1;
+
 /// A binary asset file (one the Editor wrote with type trees, as `NavMesh.asset`) as the
 /// documents its YAML form would hold: each object under its path id, its class's name and its
 /// fields read by the type tree.

@@ -1440,7 +1440,7 @@ impl ImportedTexture {
             return None;
         }
         if self.settings.shape == TextureShape::Texture3D {
-            return (layer == 0).then(|| &self.mips[mip]);
+            return (layer == 0).then(|| self.mips.get(mip)).flatten();
         }
         self.mips.get(layer * count + mip)
     }
@@ -1771,11 +1771,11 @@ impl Importer for TextureImporter {
             output.stored_mip_count = output.mip_count() as u32;
             output.mips_blob = Some(key);
             let saved = std::mem::take(&mut output.mips);
-            let encoded = postcard::to_allocvec(output)?;
-            if keep_in_memory {
+            let encoded = postcard::to_allocvec(output);
+            if keep_in_memory || encoded.is_err() {
                 output.mips = saved;
             }
-            return Ok(encoded);
+            return Ok(encoded?);
         }
         Ok(postcard::to_allocvec(output)?)
     }

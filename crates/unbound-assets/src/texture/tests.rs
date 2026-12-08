@@ -3201,6 +3201,10 @@ fn texture_cache_header_and_lazy_mips_blob_roundtrip() {
     assert!(shallow.mips_blob.is_some());
     assert!(shallow.mips.is_empty());
     assert_eq!(shallow.mip_count(), 5);
+    assert!(shallow.level(0, 0).is_none());
+    let mut shallow_3d = (*shallow).clone();
+    shallow_3d.settings.shape = TextureShape::Texture3D;
+    assert!(shallow_3d.level(0, 0).is_none());
 
     // Header fast path matches the full texture metadata without decoding blocks or mips.
     let (_, header) = cache
