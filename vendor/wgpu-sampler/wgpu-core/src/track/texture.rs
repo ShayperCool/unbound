@@ -183,8 +183,12 @@ impl TextureStateSet {
         }
     }
 
-    fn clear(&mut self) {
-        self.simple.clear();
+    fn clear_preserving_size<T: Clone>(&mut self, metadata: &ResourceMetadata<T>) {
+        for index in metadata.owned_indices() {
+            unsafe {
+                *self.simple.get_unchecked_mut(index) = TextureUses::UNINITIALIZED;
+            }
+        }
         self.complex.clear();
     }
 
@@ -285,8 +289,8 @@ impl TextureUsageScope {
     }
 
     pub fn clear(&mut self) {
-        self.set.clear();
-        self.metadata.clear();
+        self.set.clear_preserving_size(&self.metadata);
+        self.metadata.clear_preserving_size();
     }
 
     /// Sets the size of all the vectors inside the tracker.
@@ -478,6 +482,19 @@ impl TextureTracker {
     pub fn used_resources(&self) -> impl Iterator<Item = &Arc<Texture>> + '_ {
         self.metadata.owned_resources()
     }
+    /// Clears all pending transitions without building HAL barrier structs.
+    pub fn clear_pending_transitions(&mut self) {
+        self.temp.clear();
+    }
+
+    /// Resets all tracked texture states while preserving allocated vector lengths.
+    pub fn clear_preserving_size(&mut self) {
+        self.start_set.clear_preserving_size(&self.metadata);
+        self.end_set.clear_preserving_size(&self.metadata);
+        self.metadata.clear_preserving_size();
+        self.temp.clear();
+    }
+
     /// Drain all currently pending transitions.
     pub fn drain_transitions<'a>(
         &'a mut self,

@@ -61,5 +61,7 @@ PATCHES.append('native-metal-anisotropic-nearest-mip.patch')
 PATCHES.append('native-geom-tess-conservative.patch')
 # Persistent sharded Metal MTLBinaryArchive PSO cache and in-memory MTLLibrary deduplication.
 PATCHES.append('native-metal-pso-binary-archive.patch')
+# Pre-pass skip, Metal command-buffer/compute-encoder coalescing, per-slot bind-group dirty masks, and lock-free memory-init fast paths.
+PATCHES.append('native-metal-prepass-cb-coalesce.patch')
 
 if __name__ == '__main__': main()

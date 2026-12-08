@@ -511,6 +511,9 @@ pub struct Buffer {
     pub(crate) usage: wgt::BufferUsages,
     pub(crate) size: wgt::BufferAddress,
     pub(crate) initialization_status: RwLock<BufferInitTracker>,
+    /// Lock-free fast-path mirror of `initialization_status.is_empty()`.
+    /// Updated only while holding `initialization_status.write()`.
+    pub(crate) fully_initialized: core::sync::atomic::AtomicBool,
     /// The `label` from the descriptor used to create the resource.
     pub(crate) label: String,
     pub(crate) tracking_data: TrackingData,
@@ -549,6 +552,45 @@ impl RawResourceAccess for Buffer {
 }
 
 impl Buffer {
+    #[inline]
+    pub(crate) fn is_fully_initialized(&self) -> bool {
+        self.fully_initialized
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn sync_initialized_flag(&self, status: &BufferInitTracker) {
+        if status.is_empty() {
+            self.fully_initialized
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn check_init_action(
+        &self,
+        action: &crate::init_tracker::BufferInitTrackerAction,
+    ) -> Option<crate::init_tracker::BufferInitTrackerAction> {
+        if self.is_fully_initialized() {
+            return None;
+        }
+        self.initialization_status.read().check_action(action)
+    }
+
+    #[inline]
+    pub(crate) fn create_init_action(
+        self: &Arc<Self>,
+        query_range: Range<wgt::BufferAddress>,
+        kind: crate::init_tracker::MemoryInitKind,
+    ) -> Option<crate::init_tracker::BufferInitTrackerAction> {
+        if self.is_fully_initialized() {
+            return None;
+        }
+        self.initialization_status
+            .read()
+            .create_action(self, query_range, kind)
+    }
+
     pub(crate) fn check_destroyed(
         &self,
         guard: &SnatchGuard,
@@ -1422,6 +1464,9 @@ pub struct Texture {
     pub(crate) _hal_usage: wgt::TextureUses,
     pub(crate) format_features: wgt::TextureFormatFeatures,
     pub(crate) initialization_status: RwLock<TextureInitTracker>,
+    /// Lock-free fast-path mirror of `initialization_status.is_fully_initialized()`.
+    /// Updated only while holding `initialization_status.write()`.
+    pub(crate) fully_initialized: core::sync::atomic::AtomicBool,
     pub(crate) full_range: TextureSelector,
     pub(crate) tracking_data: TrackingData,
     pub(crate) clear_mode: RwLock<TextureClearMode>,
@@ -1455,6 +1500,9 @@ impl Texture {
                     TextureInitTracker::new(desc.mip_level_count, 0)
                 },
             ),
+            fully_initialized: core::sync::atomic::AtomicBool::new(
+                !init || desc.mip_level_count == 0 || desc.array_layer_count() == 0,
+            ),
             full_range: TextureSelector {
                 mips: 0..desc.mip_level_count,
                 layers: 0..desc.array_layer_count(),
@@ -1481,6 +1529,7 @@ impl Texture {
                 rank::TEXTURE_INITIALIZATION_STATUS,
                 TextureInitTracker::new(0, 0),
             ),
+            fully_initialized: core::sync::atomic::AtomicBool::new(true),
             full_range: TextureSelector {
                 mips: 0..desc.mip_level_count,
                 layers: 0..desc.array_layer_count(),
@@ -1490,6 +1539,26 @@ impl Texture {
             views: Mutex::new(rank::TEXTURE_VIEWS, WeakVec::new()),
             bind_groups: Mutex::new(rank::TEXTURE_BIND_GROUPS, WeakVec::new()),
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_fully_initialized(&self) -> bool {
+        self.fully_initialized
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn sync_initialized_flag(&self, status: &TextureInitTracker) {
+        self.fully_initialized.store(
+            status.is_fully_initialized(),
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+
+    #[inline]
+    pub(crate) fn mark_uninitialized(&self) {
+        self.fully_initialized
+            .store(false, core::sync::atomic::Ordering::Release);
     }
 
     /// Checks that the given texture usage contains the required texture usage,

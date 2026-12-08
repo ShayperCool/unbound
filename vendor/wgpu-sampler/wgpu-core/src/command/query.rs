@@ -89,6 +89,20 @@ impl QueryResetMap {
         mem::replace(&mut vec_pair.0[query as usize], true)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn validate_not_destroyed(
+        &mut self,
+        snatch_guard: &SnatchGuard<'_>,
+    ) -> Result<(), DestroyedResourceError> {
+        for (_, (_, query_set)) in self.map.drain() {
+            query_set.try_raw(snatch_guard)?;
+        }
+        Ok(())
+    }
+
     pub fn reset_queries(
         &mut self,
         raw_encoder: &mut dyn hal::DynCommandEncoder,

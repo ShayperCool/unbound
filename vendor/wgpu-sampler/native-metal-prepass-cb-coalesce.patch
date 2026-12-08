@@ -1,0 +1,2276 @@
+diff --git a/wgpu-core/src/command/bind.rs b/wgpu-core/src/command/bind.rs
+index 9db7fbcd8..d2adbda14 100644
+--- a/wgpu-core/src/command/bind.rs
++++ b/wgpu-core/src/command/bind.rs
+@@ -192,26 +192,45 @@ mod compat {
+     #[derive(Debug)]
+     pub(super) struct BoundBindGroupLayouts {
+         entries: [Entry; hal::MAX_BIND_GROUPS],
+-        rebind_start: usize,
++        dirty_mask: u32,
+     }
+ 
+     impl BoundBindGroupLayouts {
++        const ALL_MASK: u32 = {
++            assert!(hal::MAX_BIND_GROUPS <= u32::BITS as usize);
++            if hal::MAX_BIND_GROUPS == u32::BITS as usize {
++                u32::MAX
++            } else {
++                (1u32 << hal::MAX_BIND_GROUPS) - 1
++            }
++        };
++
+         pub fn new() -> Self {
+             Self {
+                 entries: [const { Entry::empty() }; hal::MAX_BIND_GROUPS],
+-                rebind_start: 0,
++                dirty_mask: 0,
+             }
+         }
+ 
+-        /// Takes the start index of the bind group range to be rebound, and clears it.
+-        pub fn take_rebind_start_index(&mut self) -> usize {
+-            let start = self.rebind_start;
+-            self.rebind_start = self.entries.len();
+-            start
++        /// Takes the bitmask of bind groups to be rebound, and clears it.
++        pub fn take_dirty_mask(&mut self) -> u32 {
++            let mask = self.dirty_mask;
++            self.dirty_mask = 0;
++            mask
+         }
+ 
+-        pub fn update_rebind_start_index(&mut self, start_index: usize) {
+-            self.rebind_start = self.rebind_start.min(start_index);
++        pub fn mark_dirty(&mut self, index: usize) {
++            self.dirty_mask |= 1u32 << index;
++        }
++
++        pub fn mark_dirty_from(&mut self, start_index: usize) {
++            if start_index < hal::MAX_BIND_GROUPS {
++                self.dirty_mask |= Self::ALL_MASK & !((1u32 << start_index) - 1);
++            }
++        }
++
++        pub fn is_valid_at(&self, index: usize) -> bool {
++            self.entries[index].is_valid()
+         }
+ 
+         pub fn update_expectations(&mut self, expectations: &[Option<Arc<BindGroupLayout>>]) {
+@@ -244,13 +263,13 @@ mod compat {
+             }
+ 
+             if let Some(rebind_start_index) = rebind_start_index {
+-                self.update_rebind_start_index(rebind_start_index);
++                self.mark_dirty_from(rebind_start_index);
+             }
+         }
+ 
+         pub fn assign(&mut self, index: usize, value: Arc<BindGroupLayout>) {
+             self.entries[index].assigned = Some(value);
+-            self.update_rebind_start_index(index);
++            self.mark_dirty(index);
+         }
+ 
+         pub fn clear(&mut self, index: usize) {
+@@ -378,7 +397,7 @@ impl Binder {
+         if let Some(old) = old {
+             // root constants are the base compatibility property
+             if old.immediate_size != new.immediate_size {
+-                self.manager.update_rebind_start_index(0);
++                self.manager.mark_dirty_from(0);
+             }
+         }
+ 
+@@ -392,6 +411,14 @@ impl Binder {
+         offsets: &[wgt::DynamicOffset],
+     ) {
+         let payload = &mut self.payloads[index];
++        if payload
++            .group
++            .as_ref()
++            .is_some_and(|existing| existing.is_equal(bind_group))
++            && payload.dynamic_offsets.as_slice() == offsets
++        {
++            return;
++        }
+         payload.group = Some(bind_group.clone());
+         payload.dynamic_offsets.clear();
+         payload.dynamic_offsets.extend_from_slice(offsets);
+@@ -431,26 +458,31 @@ impl Binder {
+         self.manager.clear(index);
+     }
+ 
+-    /// Takes the start index of the bind group range to be rebound, and clears it.
+-    pub(super) fn take_rebind_start_index(&mut self) -> usize {
+-        self.manager.take_rebind_start_index()
++    /// Takes the bitmask of bind groups to be rebound, and clears it.
++    pub(super) fn take_dirty_mask(&mut self) -> u32 {
++        self.manager.take_dirty_mask()
+     }
+ 
+-    pub(super) fn list_valid_with_start(
++    pub(super) fn list_valid_with_mask(
+         &self,
+-        start: usize,
++        mut mask: u32,
+     ) -> impl Iterator<Item = (usize, &Arc<BindGroup>, &[wgt::DynamicOffset])> + '_ {
+         let payloads = &self.payloads;
+-        self.manager
+-            .list_valid()
+-            .filter(move |i| *i >= start)
+-            .map(move |index| {
+-                (
+-                    index,
+-                    payloads[index].group.as_ref().unwrap(),
+-                    payloads[index].dynamic_offsets.as_slice(),
+-                )
+-            })
++        let manager = &self.manager;
++        core::iter::from_fn(move || {
++            while mask != 0 {
++                let index = mask.trailing_zeros() as usize;
++                mask &= mask - 1;
++                if manager.is_valid_at(index) {
++                    return Some((
++                        index,
++                        payloads[index].group.as_ref().unwrap(),
++                        payloads[index].dynamic_offsets.as_slice(),
++                    ));
++                }
++            }
++            None
++        })
+     }
+ 
+     pub(super) fn last_assigned_index(&self) -> Option<usize> {
+@@ -467,7 +499,14 @@ impl Binder {
+     pub(super) fn list_valid(
+         &self,
+     ) -> impl Iterator<Item = (usize, &Arc<BindGroup>, &[wgt::DynamicOffset])> + '_ {
+-        self.list_valid_with_start(0)
++        let payloads = &self.payloads;
++        self.manager.list_valid().map(move |index| {
++            (
++                index,
++                payloads[index].group.as_ref().unwrap(),
++                payloads[index].dynamic_offsets.as_slice(),
++            )
++        })
+     }
+ 
+     pub(super) fn check_compatibility<T: Labeled>(
+diff --git a/wgpu-core/src/command/bundle.rs b/wgpu-core/src/command/bundle.rs
+index a26876560..1cad835e3 100644
+--- a/wgpu-core/src/command/bundle.rs
++++ b/wgpu-core/src/command/bundle.rs
+@@ -1730,8 +1730,8 @@ impl State {
+     ///
+     /// This should be further deduplicated with similar code on render/compute passes.
+     fn flush_bindings(&mut self) {
+-        let start = self.binder.take_rebind_start_index();
+-        let entries = self.binder.list_valid_with_start(start);
++        let dirty_mask = self.binder.take_dirty_mask();
++        let entries = self.binder.list_valid_with_mask(dirty_mask);
+ 
+         self.commands
+             .extend(entries.map(|(i, bind_group, dynamic_offsets)| {
+diff --git a/wgpu-core/src/command/compute.rs b/wgpu-core/src/command/compute.rs
+index c4bc341be..b6b88a735 100644
+--- a/wgpu-core/src/command/compute.rs
++++ b/wgpu-core/src/command/compute.rs
+@@ -262,7 +262,7 @@ impl WebGpuError for ComputePassError {
+     }
+ }
+ 
+-struct State<'scope, 'snatch_guard, 'cmd_enc> {
++struct State<'scope, 'snatch_guard, 'cmd_enc, 'intermediate> {
+     pipeline: Option<Arc<ComputePipeline>>,
+ 
+     pass: pass::PassState<'scope, 'snatch_guard, 'cmd_enc>,
+@@ -275,10 +275,12 @@ struct State<'scope, 'snatch_guard, 'cmd_enc> {
+     /// Checked against the pipeline's required slots before each dispatch.
+     immediate_slots_set: naga::valid::ImmediateSlots,
+ 
+-    intermediate_trackers: Tracker,
++    intermediate_trackers: &'intermediate mut Tracker,
+ }
+ 
+-impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
++impl<'scope, 'snatch_guard, 'cmd_enc, 'intermediate>
++    State<'scope, 'snatch_guard, 'cmd_enc, 'intermediate>
++{
+     fn is_ready(&self) -> Result<(), DispatchError> {
+         if let Some(pipeline) = self.pipeline.as_ref() {
+             self.pass.binder.check_compatibility(pipeline.as_ref())?;
+@@ -382,11 +384,18 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
+ 
+         flush_bindings_helper(&mut self.pass)?;
+ 
+-        CommandEncoder::drain_barriers(
+-            self.pass.base.raw_encoder,
+-            &mut self.intermediate_trackers,
+-            self.pass.base.snatch_guard,
+-        );
++        if self.pass.base.device.backend() == wgt::Backend::Metal {
++            self.intermediate_trackers.buffers.clear_pending_transitions();
++            self.intermediate_trackers
++                .textures
++                .clear_pending_transitions();
++        } else {
++            CommandEncoder::drain_barriers(
++                self.pass.base.raw_encoder,
++                self.intermediate_trackers,
++                self.pass.base.snatch_guard,
++            );
++        }
+         Ok(())
+     }
+ }
+@@ -447,11 +456,22 @@ fn transition_resources(
+         .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.textures, &textures);
+ 
+     // Record any needed barriers based on tracker data
+-    CommandEncoder::drain_barriers(
+-        state.pass.base.raw_encoder,
+-        &mut state.intermediate_trackers,
+-        state.pass.base.snatch_guard,
+-    );
++    if state.pass.base.device.backend() == wgt::Backend::Metal {
++        state
++            .intermediate_trackers
++            .buffers
++            .clear_pending_transitions();
++        state
++            .intermediate_trackers
++            .textures
++            .clear_pending_transitions();
++    } else {
++        CommandEncoder::drain_barriers(
++            state.pass.base.raw_encoder,
++            state.intermediate_trackers,
++            state.pass.base.snatch_guard,
++        );
++    }
+     Ok(())
+ }
+ 
+@@ -654,26 +674,62 @@ impl Global {
+     }
+ }
+ 
++fn compute_pass_overlaps_discards(
++    commands: &[ArcComputeCommand],
++    texture_memory_actions: &super::memory_init::CommandBufferTextureMemoryActions,
++) -> bool {
++    if !texture_memory_actions.has_discards() {
++        return false;
++    }
++    commands.iter().any(|cmd| match cmd {
++        ArcComputeCommand::SetBindGroup {
++            bind_group: Some(bg),
++            ..
++        } => texture_memory_actions.overlaps_any_discard(&bg.texture_init_actions),
++        _ => false,
++    })
++}
++
+ pub(super) fn encode_compute_pass(
+     parent_state: &mut EncodingState<InnerCommandEncoder>,
+     mut base: BasePass<ArcComputeCommand, Infallible>,
+     mut timestamp_writes: Option<ArcPassTimestampWrites>,
++    intermediate_trackers: &mut Tracker,
+ ) -> Result<(), ComputePassError> {
+     let pass_scope = PassErrorScope::Pass;
+ 
+     let device = parent_state.device;
++    let is_metal = device.backend() == wgt::Backend::Metal;
+ 
+-    // We automatically keep extending command buffers over time, and because
+-    // we want to insert a command buffer _before_ what we're about to record,
+-    // we need to make sure to close the previous one.
+-    parent_state
+-        .raw_encoder
+-        .close_if_open()
+-        .map_pass_err(pass_scope)?;
+-    let raw_encoder = parent_state
+-        .raw_encoder
+-        .open_pass(base.label.as_deref())
+-        .map_pass_err(pass_scope)?;
++    intermediate_trackers.clear_stateful_preserving_size();
++
++    // Metal tracks hazards automatically across encoders within one MTLCommandBuffer
++    // and its HAL `transition_buffers`/`transition_textures`/`reset_queries` are no-ops.
++    // When no discarded-surface fixup can be triggered before this pass, we can encode
++    // directly into the currently open HAL command buffer without closing/reopening it
++    // or emitting a separate `(wgpu internal) Pre Pass` command buffer.
++    let can_reuse_open_encoder = is_metal
++        && *parent_state.debug_scope_depth == 0
++        && !compute_pass_overlaps_discards(&base.commands, parent_state.texture_memory_actions);
++
++    let raw_encoder = if can_reuse_open_encoder {
++        parent_state
++            .raw_encoder
++            .open_if_closed()
++            .map_pass_err(pass_scope)?
++    } else {
++        // We automatically keep extending command buffers over time, and because
++        // we want to insert a command buffer _before_ what we're about to record,
++        // we need to make sure to close the previous one.
++        parent_state
++            .raw_encoder
++            .close_if_open()
++            .map_pass_err(pass_scope)?;
++        parent_state
++            .raw_encoder
++            .open_pass(base.label.as_deref())
++            .map_pass_err(pass_scope)?
++    };
+ 
+     let mut debug_scope_depth = 0;
+ 
+@@ -708,10 +764,7 @@ pub(super) fn encode_compute_pass(
+ 
+         immediate_slots_set: Default::default(),
+ 
+-        intermediate_trackers: Tracker::new(
+-            device.ordered_buffer_usages,
+-            device.ordered_texture_usages,
+-        ),
++        intermediate_trackers,
+     };
+ 
+     let indices = &device.tracker_indices;
+@@ -920,42 +973,104 @@ pub(super) fn encode_compute_pass(
+             pending_discard_init_fixups,
+             ..
+         },
+-        intermediate_trackers,
+         ..
+     } = state;
+ 
++    if can_reuse_open_encoder {
++        debug_assert!(pending_discard_init_fixups.is_empty());
++        parent_state
++            .tracker
++            .buffers
++            .set_from_tracker(&intermediate_trackers.buffers);
++        parent_state
++            .tracker
++            .textures
++            .set_from_tracker(&intermediate_trackers.textures);
++        parent_state.tracker.buffers.clear_pending_transitions();
++        parent_state.tracker.textures.clear_pending_transitions();
++        intermediate_trackers.clear_stateful_preserving_size();
++        return Ok(());
++    }
++
+     // Stop the current command encoder.
+     parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+ 
+-    // Create a new command encoder, which we will insert _before_ the body of the compute pass.
+-    //
+-    // Use that buffer to insert barriers and clear discarded images.
+-    let transit = parent_state
+-        .raw_encoder
+-        .open_pass(hal_label(
+-            Some("(wgpu internal) Pre Pass"),
+-            device.instance_flags,
+-        ))
+-        .map_pass_err(pass_scope)?;
+-    fixup_discarded_surfaces(
+-        pending_discard_init_fixups.into_iter(),
+-        transit,
+-        &mut parent_state.tracker.textures,
+-        device,
+-        parent_state.snatch_guard,
+-    );
+-    CommandEncoder::insert_barriers_from_tracker(
+-        transit,
+-        parent_state.tracker,
+-        &intermediate_trackers,
+-        parent_state.snatch_guard,
+-    );
+-    // Close the command encoder, and swap it with the previous.
+-    parent_state
+-        .raw_encoder
+-        .close_and_swap()
+-        .map_pass_err(pass_scope)?;
++    // Create a new command encoder, which we will insert _before_ the body of the compute pass,
++    // only when there is actual pre-pass work (discard fixups or non-empty backend barriers).
++    if !pending_discard_init_fixups.is_empty() {
++        let transit = parent_state
++            .raw_encoder
++            .open_pass(hal_label(
++                Some("(wgpu internal) Pre Pass"),
++                device.instance_flags,
++            ))
++            .map_pass_err(pass_scope)?;
++        fixup_discarded_surfaces(
++            pending_discard_init_fixups.into_iter(),
++            transit,
++            &mut parent_state.tracker.textures,
++            device,
++            parent_state.snatch_guard,
++        );
++        CommandEncoder::insert_barriers_from_tracker(
++            transit,
++            parent_state.tracker,
++            intermediate_trackers,
++            parent_state.snatch_guard,
++        );
++        // Close the command encoder, and swap it with the previous.
++        parent_state
++            .raw_encoder
++            .close_and_swap()
++            .map_pass_err(pass_scope)?;
++    } else {
++        parent_state
++            .tracker
++            .buffers
++            .set_from_tracker(&intermediate_trackers.buffers);
++        parent_state
++            .tracker
++            .textures
++            .set_from_tracker(&intermediate_trackers.textures);
++        if is_metal {
++            parent_state.tracker.buffers.clear_pending_transitions();
++            parent_state.tracker.textures.clear_pending_transitions();
++        } else {
++            let buffer_barriers = parent_state
++                .tracker
++                .buffers
++                .drain_transitions(parent_state.snatch_guard)
++                .collect::<Vec<_>>();
++            let (transitions, textures) = parent_state
++                .tracker
++                .textures
++                .drain_transitions(parent_state.snatch_guard);
++            let texture_barriers = transitions
++                .into_iter()
++                .enumerate()
++                .map(|(i, p)| p.into_hal(textures[i].unwrap().raw()))
++                .collect::<Vec<_>>();
++            if !buffer_barriers.is_empty() || !texture_barriers.is_empty() {
++                let transit = parent_state
++                    .raw_encoder
++                    .open_pass(hal_label(
++                        Some("(wgpu internal) Pre Pass"),
++                        device.instance_flags,
++                    ))
++                    .map_pass_err(pass_scope)?;
++                unsafe {
++                    transit.transition_buffers(&buffer_barriers);
++                    transit.transition_textures(&texture_barriers);
++                }
++                parent_state
++                    .raw_encoder
++                    .close_and_swap()
++                    .map_pass_err(pass_scope)?;
++            }
++        }
++    }
+ 
++    intermediate_trackers.clear_stateful_preserving_size();
+     Ok(())
+ }
+ 
+diff --git a/wgpu-core/src/command/memory_init.rs b/wgpu-core/src/command/memory_init.rs
+index 85e5e644c..30d22f08f 100644
+--- a/wgpu-core/src/command/memory_init.rs
++++ b/wgpu-core/src/command/memory_init.rs
+@@ -9,7 +9,7 @@ use hashbrown::hash_map::Entry;
+ use crate::{
+     device::{Device, DeviceError},
+     init_tracker::*,
+-    resource::{DestroyedResourceError, ParentDevice, RawResourceAccess, Texture, Trackable},
++    resource::{ParentDevice, RawResourceAccess, Texture, Trackable},
+     snatch::SnatchGuard,
+     track::{DeviceTracker, TextureTracker},
+     FastHashMap,
+@@ -48,6 +48,87 @@ impl CommandBufferTextureMemoryActions {
+         self.discards.push(discard);
+     }
+ 
++    pub(crate) fn has_discards(&self) -> bool {
++        !self.discards.is_empty()
++    }
++
++    pub(crate) fn overlaps_discard(
++        &self,
++        texture: &Arc<Texture>,
++        range: &TextureInitRange,
++    ) -> bool {
++        self.discards.iter().any(|d| {
++            d.texture.is_equal(texture)
++                && range.layer_range.contains(&d.layer)
++                && range.mip_range.contains(&d.mip_level)
++        })
++    }
++
++    pub(crate) fn overlaps_any_discard(&self, actions: &[TextureInitTrackerAction]) -> bool {
++        if self.discards.is_empty() {
++            return false;
++        }
++        actions.iter().any(|action| {
++            matches!(action.kind, MemoryInitKind::NeedsInitializedMemory)
++                && self.overlaps_discard(&action.texture, &action.range)
++        })
++    }
++
++    // Registers a TextureInitTrackerAction, appending any previously discarded
++    // surfaces that need to be initialized *immediately* into `out_clears`.
++    pub(crate) fn register_init_action_into(
++        &mut self,
++        action: &TextureInitTrackerAction,
++        out_clears: &mut SurfacesInDiscardState,
++    ) {
++        if !action.texture.is_fully_initialized() {
++            // Note that within a command buffer we may stack arbitrary memory init
++            // actions on the same texture. Since we react to them in sequence, they
++            // are going to be dropped again at queue submit.
++            self.init_actions.extend(
++                action
++                    .texture
++                    .initialization_status
++                    .read()
++                    .check_action(action),
++            );
++        }
++
++        // Most of the time `self.discards` is empty; skip scanning it completely.
++        if !self.discards.is_empty() {
++            let init_actions = &mut self.init_actions;
++            self.discards.retain(|discarded_surface| {
++                if discarded_surface.texture.is_equal(&action.texture)
++                    && action.range.layer_range.contains(&discarded_surface.layer)
++                    && action
++                        .range
++                        .mip_range
++                        .contains(&discarded_surface.mip_level)
++                {
++                    if let MemoryInitKind::NeedsInitializedMemory = action.kind {
++                        out_clears.push(discarded_surface.clone());
++
++                        // Mark surface as implicitly initialized (this is relevant
++                        // because it might have been uninitialized prior to
++                        // discarding).
++                        init_actions.push(TextureInitTrackerAction {
++                            texture: discarded_surface.texture.clone(),
++                            range: TextureInitRange {
++                                mip_range: discarded_surface.mip_level
++                                    ..(discarded_surface.mip_level + 1),
++                                layer_range: discarded_surface.layer..(discarded_surface.layer + 1),
++                            },
++                            kind: MemoryInitKind::ImplicitlyInitialized,
++                        });
++                    }
++                    false
++                } else {
++                    true
++                }
++            });
++        }
++    }
++
+     // Registers a TextureInitTrackerAction.
+     // Returns previously discarded surface that need to be initialized *immediately* now.
+     // Only returns a non-empty list if action is MemoryInitKind::NeedsInitializedMemory.
+@@ -57,56 +138,7 @@ impl CommandBufferTextureMemoryActions {
+         action: &TextureInitTrackerAction,
+     ) -> SurfacesInDiscardState {
+         let mut immediately_necessary_clears = SurfacesInDiscardState::new();
+-
+-        // Note that within a command buffer we may stack arbitrary memory init
+-        // actions on the same texture Since we react to them in sequence, they
+-        // are going to be dropped again at queue submit
+-        //
+-        // We don't need to add MemoryInitKind::NeedsInitializedMemory to
+-        // init_actions if a surface is part of the discard list. But that would
+-        // mean splitting up the action which is more than we'd win here.
+-        self.init_actions.extend(
+-            action
+-                .texture
+-                .initialization_status
+-                .read()
+-                .check_action(action),
+-        );
+-
+-        // We expect very few discarded surfaces at any point in time which is
+-        // why a simple linear search is likely best. (i.e. most of the time
+-        // self.discards is empty!)
+-        let init_actions = &mut self.init_actions;
+-        self.discards.retain(|discarded_surface| {
+-            if discarded_surface.texture.is_equal(&action.texture)
+-                && action.range.layer_range.contains(&discarded_surface.layer)
+-                && action
+-                    .range
+-                    .mip_range
+-                    .contains(&discarded_surface.mip_level)
+-            {
+-                if let MemoryInitKind::NeedsInitializedMemory = action.kind {
+-                    immediately_necessary_clears.push(discarded_surface.clone());
+-
+-                    // Mark surface as implicitly initialized (this is relevant
+-                    // because it might have been uninitialized prior to
+-                    // discarding
+-                    init_actions.push(TextureInitTrackerAction {
+-                        texture: discarded_surface.texture.clone(),
+-                        range: TextureInitRange {
+-                            mip_range: discarded_surface.mip_level
+-                                ..(discarded_surface.mip_level + 1),
+-                            layer_range: discarded_surface.layer..(discarded_surface.layer + 1),
+-                        },
+-                        kind: MemoryInitKind::ImplicitlyInitialized,
+-                    });
+-                }
+-                false
+-            } else {
+-                true
+-            }
+-        });
+-
++        self.register_init_action_into(action, &mut immediately_necessary_clears);
+         immediately_necessary_clears
+     }
+ 
+@@ -162,7 +194,8 @@ impl BakedCommands {
+         &mut self,
+         device_tracker: &mut DeviceTracker,
+         snatch_guard: &SnatchGuard<'_>,
+-    ) -> Result<(), DestroyedResourceError> {
++        transit_label: Option<&str>,
++    ) -> Result<(), crate::device::queue::QueueSubmitError> {
+         profiling::scope!("initialize_buffer_memory");
+ 
+         // Gather init ranges for each buffer so we can collapse them.
+@@ -182,7 +215,9 @@ impl BakedCommands {
+             let uninitialized_ranges = initialization_status.drain(buffer_use.range.start..end);
+ 
+             match buffer_use.kind {
+-                MemoryInitKind::ImplicitlyInitialized => {}
++                MemoryInitKind::ImplicitlyInitialized => {
++                    drop(uninitialized_ranges);
++                }
+                 MemoryInitKind::NeedsInitializedMemory => {
+                     match uninitialized_ranges_per_buffer.entry(buffer_use.buffer.tracker_index()) {
+                         Entry::Vacant(e) => {
+@@ -197,9 +232,15 @@ impl BakedCommands {
+                     }
+                 }
+             }
++            buffer_use
++                .buffer
++                .sync_initialized_flag(&initialization_status);
+         }
+ 
+         for (buffer, mut ranges) in uninitialized_ranges_per_buffer.into_values() {
++            if ranges.is_empty() {
++                continue;
++            }
+             // Collapse touching ranges.
+             ranges.sort_by_key(|r| r.start);
+             for i in (1..ranges.len()).rev() {
+@@ -211,6 +252,10 @@ impl BakedCommands {
+                 }
+             }
+ 
++            if !self.encoder.is_open {
++                self.encoder.open_pass(transit_label)?;
++            }
++
+             // Don't do use_replace since the buffer may already no longer have
+             // a ref_count.
+             //
+@@ -263,7 +308,8 @@ impl BakedCommands {
+         device_tracker: &mut DeviceTracker,
+         device: &Device,
+         snatch_guard: &SnatchGuard<'_>,
+-    ) -> Result<(), DestroyedResourceError> {
++        transit_label: Option<&str>,
++    ) -> Result<(), crate::device::queue::QueueSubmitError> {
+         profiling::scope!("initialize_texture_memory");
+ 
+         let mut ranges: Vec<TextureInitRange> = Vec::new();
+@@ -294,9 +340,15 @@ impl BakedCommands {
+                     }
+                 }
+             }
++            texture_use
++                .texture
++                .sync_initialized_flag(&initialization_status);
+ 
+             // TODO: Could we attempt some range collapsing here?
+             for range in ranges.drain(..) {
++                if !self.encoder.is_open {
++                    self.encoder.open_pass(transit_label)?;
++                }
+                 let clear_result = clear_texture(
+                     &texture_use.texture,
+                     range,
+@@ -312,7 +364,7 @@ impl BakedCommands {
+                 // and now, this is out of our control so we have to handle
+                 // it gracefully.
+                 if let Err(ClearError::DestroyedResource(e)) = clear_result {
+-                    return Err(e);
++                    return Err(e.into());
+                 }
+ 
+                 // Other errors are unexpected.
+@@ -326,11 +378,9 @@ impl BakedCommands {
+         // cmdbuf start, we discard init states for textures it left discarded
+         // after its execution.
+         for surface_discard in self.texture_memory_actions.discards.iter() {
+-            surface_discard
+-                .texture
+-                .initialization_status
+-                .write()
+-                .discard(surface_discard.mip_level, surface_discard.layer);
++            let mut status = surface_discard.texture.initialization_status.write();
++            surface_discard.texture.mark_uninitialized();
++            status.discard(surface_discard.mip_level, surface_discard.layer);
+         }
+ 
+         Ok(())
+diff --git a/wgpu-core/src/command/mod.rs b/wgpu-core/src/command/mod.rs
+index 4c86c68b3..b383a13e6 100644
+--- a/wgpu-core/src/command/mod.rs
++++ b/wgpu-core/src/command/mod.rs
+@@ -1068,28 +1068,43 @@ impl CommandEncoder {
+         }
+     }
+ 
+-    pub(crate) fn insert_barriers_from_device_tracker(
+-        raw: &mut dyn hal::DynCommandEncoder,
++    pub(crate) fn insert_barriers_from_device_tracker_lazy(
++        encoder: &mut InnerCommandEncoder,
+         base: &mut DeviceTracker,
+         head: &Tracker,
+         snatch_guard: &SnatchGuard,
+-    ) {
++        transit_label: Option<&str>,
++        skip_hal_barriers: bool,
++    ) -> Result<(), DeviceError> {
+         profiling::scope!("insert_barriers_from_device_tracker");
+ 
+         let buffer_barriers = base
+             .buffers
+-            .set_from_tracker_and_drain_transitions(&head.buffers, snatch_guard)
+-            .collect::<Vec<_>>();
+-
++            .set_from_tracker_and_drain_transitions(&head.buffers, snatch_guard);
+         let texture_barriers = base
+             .textures
+-            .set_from_tracker_and_drain_transitions(&head.textures, snatch_guard)
+-            .collect::<Vec<_>>();
++            .set_from_tracker_and_drain_transitions(&head.textures, snatch_guard);
++
++        if skip_hal_barriers {
++            buffer_barriers.for_each(drop);
++            texture_barriers.for_each(drop);
++            return Ok(());
++        }
++
++        let buffer_barriers = buffer_barriers.collect::<Vec<_>>();
++        let texture_barriers = texture_barriers.collect::<Vec<_>>();
++        if buffer_barriers.is_empty() && texture_barriers.is_empty() {
++            return Ok(());
++        }
+ 
++        if !encoder.is_open {
++            encoder.open_pass(transit_label)?;
++        }
+         unsafe {
+-            raw.transition_buffers(&buffer_barriers);
+-            raw.transition_textures(&texture_barriers);
++            encoder.raw.transition_buffers(&buffer_barriers);
++            encoder.raw.transition_textures(&texture_barriers);
+         }
++        Ok(())
+     }
+ 
+     fn encode_commands(
+@@ -1118,6 +1133,8 @@ impl CommandEncoder {
+             );
+         }
+ 
++        let mut compute_intermediate_trackers: Option<Tracker> = None;
++
+         for command in commands {
+             if matches!(
+                 command,
+@@ -1186,7 +1203,18 @@ impl CommandEncoder {
+                             "Begin encoding compute pass with '{}' label",
+                             pass.label.as_deref().unwrap_or("")
+                         );
+-                        let res = compute::encode_compute_pass(&mut state, pass, timestamp_writes);
++                        let intermediate_trackers = compute_intermediate_trackers.get_or_insert_with(|| {
++                            Tracker::new(
++                                device.ordered_buffer_usages,
++                                device.ordered_texture_usages,
++                            )
++                        });
++                        let res = compute::encode_compute_pass(
++                            &mut state,
++                            pass,
++                            timestamp_writes,
++                            intermediate_trackers,
++                        );
+                         match res.as_ref() {
+                             Err(err) => {
+                                 api_log!("Finished encoding compute pass ({err:?})")
+diff --git a/wgpu-core/src/command/pass.rs b/wgpu-core/src/command/pass.rs
+index fd90492b1..4ffe4e25a 100644
+--- a/wgpu-core/src/command/pass.rs
++++ b/wgpu-core/src/command/pass.rs
+@@ -142,43 +142,43 @@ where
+ /// See the compute pass version of `State::flush_bindings` for an explanation
+ /// of some differences in handling the two types of passes.
+ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), DestroyedResourceError> {
+-    let start = state.binder.take_rebind_start_index();
+-    let entries = state.binder.list_valid_with_start(start);
++    let dirty_mask = state.binder.take_dirty_mask();
++    if dirty_mask == 0 {
++        return Ok(());
++    }
++    let entries = state.binder.list_valid_with_mask(dirty_mask);
+     let pipeline_layout = state.binder.pipeline_layout.as_ref().unwrap();
++    let raw_layout = pipeline_layout
++        .raw()
++        .expect("Pipeline layout should be valid at this point");
+ 
+     for (i, bind_group, dynamic_offsets) in entries {
+-        state.base.buffer_memory_init_actions.extend(
+-            bind_group.buffer_init_actions.iter().filter_map(|action| {
+-                action
+-                    .buffer
+-                    .initialization_status
+-                    .read()
+-                    .check_action(action)
+-            }),
+-        );
++        for action in bind_group.buffer_init_actions.iter() {
++            if let Some(pending) = action.buffer.check_init_action(action) {
++                state.base.buffer_memory_init_actions.push(pending);
++            }
++        }
+         for action in bind_group.texture_init_actions.iter() {
+-            state.pending_discard_init_fixups.extend(
+-                state
+-                    .base
+-                    .texture_memory_actions
+-                    .register_init_action(action),
++            state.base.texture_memory_actions.register_init_action_into(
++                action,
++                &mut state.pending_discard_init_fixups,
+             );
+         }
+ 
+-        let used_resource = bind_group
+-            .used
+-            .acceleration_structures
+-            .into_iter()
+-            .map(|tlas| crate::ray_tracing::AsAction::UseTlas(tlas.clone()));
++        if !bind_group.used.acceleration_structures.is_empty() {
++            let used_resource = bind_group
++                .used
++                .acceleration_structures
++                .into_iter()
++                .map(|tlas| crate::ray_tracing::AsAction::UseTlas(tlas.clone()));
+ 
+-        state.base.as_actions.extend(used_resource);
++            state.base.as_actions.extend(used_resource);
++        }
+ 
+         let raw_bg = bind_group.try_raw(state.base.snatch_guard)?;
+         unsafe {
+             state.base.raw_encoder.set_bind_group(
+-                pipeline_layout
+-                    .raw()
+-                    .expect("Pipeline layout should be valid at this point"),
++                raw_layout,
+                 i as u32,
+                 raw_bg,
+                 dynamic_offsets,
+diff --git a/wgpu-core/src/command/query.rs b/wgpu-core/src/command/query.rs
+index 59b3d487b..316d57984 100644
+--- a/wgpu-core/src/command/query.rs
++++ b/wgpu-core/src/command/query.rs
+@@ -89,6 +89,20 @@ impl QueryResetMap {
+         mem::replace(&mut vec_pair.0[query as usize], true)
+     }
+ 
++    pub fn is_empty(&self) -> bool {
++        self.map.is_empty()
++    }
++
++    pub fn validate_not_destroyed(
++        &mut self,
++        snatch_guard: &SnatchGuard<'_>,
++    ) -> Result<(), DestroyedResourceError> {
++        for (_, (_, query_set)) in self.map.drain() {
++            query_set.try_raw(snatch_guard)?;
++        }
++        Ok(())
++    }
++
+     pub fn reset_queries(
+         &mut self,
+         raw_encoder: &mut dyn hal::DynCommandEncoder,
+diff --git a/wgpu-core/src/command/render.rs b/wgpu-core/src/command/render.rs
+index c18a2083a..e1ec187aa 100644
+--- a/wgpu-core/src/command/render.rs
++++ b/wgpu-core/src/command/render.rs
+@@ -2297,6 +2297,56 @@ impl Global {
+     }
+ }
+ 
++fn render_pass_overlaps_discards(
++    color_attachments: &[Option<ArcRenderPassColorAttachment>],
++    depth_stencil_attachment: Option<&ResolvedRenderPassDepthStencilAttachment<Arc<TextureView>>>,
++    commands: &[ArcRenderCommand],
++    texture_memory_actions: &CommandBufferTextureMemoryActions,
++) -> bool {
++    if !texture_memory_actions.has_discards() {
++        return false;
++    }
++    if let Some(ds) = depth_stencil_attachment {
++        if (ds.depth.load_op() == LoadOp::Load || ds.stencil.load_op() == LoadOp::Load)
++            && texture_memory_actions.overlaps_discard(
++                &ds.view.parent,
++                &TextureInitRange::from(ds.view.selector.clone()),
++            )
++        {
++            return true;
++        }
++    }
++    for at in color_attachments.iter().flatten() {
++        if matches!(at.load_op, LoadOp::Load)
++            && texture_memory_actions.overlaps_discard(
++                &at.view.parent,
++                &TextureInitRange::from(at.view.selector.clone()),
++            )
++        {
++            return true;
++        }
++    }
++    commands.iter().any(|cmd| match cmd {
++        ArcRenderCommand::SetBindGroup {
++            bind_group: Some(bg),
++            ..
++        } => texture_memory_actions.overlaps_any_discard(&bg.texture_init_actions),
++        ArcRenderCommand::ExecuteBundle(_) => true,
++        _ => false,
++    })
++}
++
++fn render_pass_has_indirect_or_bundle(commands: &[ArcRenderCommand]) -> bool {
++    commands.iter().any(|cmd| {
++        matches!(
++            cmd,
++            ArcRenderCommand::DrawIndirect { .. }
++                | ArcRenderCommand::MultiDrawIndirectCount { .. }
++                | ArcRenderCommand::ExecuteBundle(_)
++        )
++    })
++}
++
+ pub(super) fn encode_render_pass(
+     parent_state: &mut EncodingState<InnerCommandEncoder>,
+     mut base: BasePass<ArcRenderCommand, Infallible>,
+@@ -2311,20 +2361,43 @@ pub(super) fn encode_render_pass(
+     let pass_scope = PassErrorScope::Pass;
+ 
+     let device = parent_state.device;
++    let is_metal = device.backend() == wgt::Backend::Metal;
+ 
+     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
+ 
+-    // We automatically keep extending command buffers over time, and because
+-    // we want to insert a command buffer _before_ what we're about to record,
+-    // we need to make sure to close the previous one.
+-    parent_state
+-        .raw_encoder
+-        .close_if_open()
+-        .map_pass_err(pass_scope)?;
+-    let raw_encoder = parent_state
+-        .raw_encoder
+-        .open_pass(base.label.as_deref())
+-        .map_pass_err(pass_scope)?;
++    // Metal tracks hazards automatically across encoders within one MTLCommandBuffer
++    // and its HAL `transition_buffers`/`transition_textures`/`reset_queries` are no-ops.
++    // When neither discard fixups nor indirect draw validation can be injected before
++    // this pass, encode directly into the currently open HAL command buffer.
++    let can_reuse_open_encoder = is_metal
++        && *parent_state.debug_scope_depth == 0
++        && !render_pass_overlaps_discards(
++            &color_attachments,
++            depth_stencil_attachment.as_ref(),
++            &base.commands,
++            parent_state.texture_memory_actions,
++        )
++        && !(device.indirect_validation.is_some()
++            && render_pass_has_indirect_or_bundle(&base.commands));
++
++    let raw_encoder = if can_reuse_open_encoder {
++        parent_state
++            .raw_encoder
++            .open_if_closed()
++            .map_pass_err(pass_scope)?
++    } else {
++        // We automatically keep extending command buffers over time, and because
++        // we want to insert a command buffer _before_ what we're about to record,
++        // we need to make sure to close the previous one.
++        parent_state
++            .raw_encoder
++            .close_if_open()
++            .map_pass_err(pass_scope)?;
++        parent_state
++            .raw_encoder
++            .open_pass(base.label.as_deref())
++            .map_pass_err(pass_scope)?
++    };
+ 
+     let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
+         let mut pending_query_resets = QueryResetMap::new();
+@@ -2725,14 +2798,33 @@ pub(super) fn encode_render_pass(
+ 
+         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
+ 
+-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
++        if !can_reuse_open_encoder {
++            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
++        }
+         (trackers, pending_discard_init_fixups, pending_query_resets)
+     };
+ 
+     let encoder = &mut parent_state.raw_encoder;
+     let tracker = &mut parent_state.tracker;
+ 
+-    {
++    if can_reuse_open_encoder {
++        debug_assert!(pending_discard_init_fixups.is_empty());
++        debug_assert!(indirect_draw_validation_batcher.is_empty());
++        pending_query_resets
++            .validate_not_destroyed(parent_state.snatch_guard)
++            .map_pass_err(pass_scope)?;
++        tracker.buffers.set_from_usage_scope(&scope.buffers);
++        tracker.textures.set_from_usage_scope(&scope.textures);
++        tracker.buffers.clear_pending_transitions();
++        tracker.textures.clear_pending_transitions();
++        return Ok(());
++    }
++
++    let has_non_barrier_pre_pass = !pending_discard_init_fixups.is_empty()
++        || (!is_metal && !pending_query_resets.is_empty())
++        || (device.indirect_validation.is_some() && !indirect_draw_validation_batcher.is_empty());
++
++    if has_non_barrier_pre_pass {
+         let transit = encoder
+             .open_pass(hal_label(
+                 Some("(wgpu internal) Pre Pass"),
+@@ -2772,9 +2864,45 @@ pub(super) fn encode_render_pass(
+                 )
+                 .map_pass_err(pass_scope)?;
+         }
+-    }
+ 
+-    encoder.close_and_swap().map_pass_err(pass_scope)?;
++        encoder.close_and_swap().map_pass_err(pass_scope)?;
++    } else {
++        pending_query_resets
++            .validate_not_destroyed(parent_state.snatch_guard)
++            .map_pass_err(pass_scope)?;
++        tracker.buffers.set_from_usage_scope(&scope.buffers);
++        tracker.textures.set_from_usage_scope(&scope.textures);
++        if is_metal {
++            tracker.buffers.clear_pending_transitions();
++            tracker.textures.clear_pending_transitions();
++        } else {
++            let buffer_barriers = tracker
++                .buffers
++                .drain_transitions(parent_state.snatch_guard)
++                .collect::<Vec<_>>();
++            let (transitions, textures) = tracker
++                .textures
++                .drain_transitions(parent_state.snatch_guard);
++            let texture_barriers = transitions
++                .into_iter()
++                .enumerate()
++                .map(|(i, p)| p.into_hal(textures[i].unwrap().raw()))
++                .collect::<Vec<_>>();
++            if !buffer_barriers.is_empty() || !texture_barriers.is_empty() {
++                let transit = encoder
++                    .open_pass(hal_label(
++                        Some("(wgpu internal) Pre Pass"),
++                        device.instance_flags,
++                    ))
++                    .map_pass_err(pass_scope)?;
++                unsafe {
++                    transit.transition_buffers(&buffer_barriers);
++                    transit.transition_textures(&texture_barriers);
++                }
++                encoder.close_and_swap().map_pass_err(pass_scope)?;
++            }
++        }
++    }
+ 
+     Ok(())
+ }
+@@ -2882,13 +3010,12 @@ fn set_index_buffer(
+     let end = offset + resolved_size;
+     state.index.update_buffer(offset..end, index_format);
+ 
+-    state.pass.base.buffer_memory_init_actions.extend(
+-        buffer.initialization_status.read().create_action(
+-            &buffer,
+-            offset..end,
+-            MemoryInitKind::NeedsInitializedMemory,
+-        ),
+-    );
++    if let Some(action) = buffer.create_init_action(
++        offset..end,
++        MemoryInitKind::NeedsInitializedMemory,
++    ) {
++        state.pass.base.buffer_memory_init_actions.push(action);
++    }
+ 
+     unsafe {
+         hal::DynCommandEncoder::set_index_buffer(
+@@ -2945,13 +3072,12 @@ fn set_vertex_buffer(
+             .buffers
+             .merge_single(&buffer, wgt::BufferUses::VERTEX)?;
+ 
+-        state.pass.base.buffer_memory_init_actions.extend(
+-            buffer.initialization_status.read().create_action(
+-                &buffer,
+-                buffer_range.clone(),
+-                MemoryInitKind::NeedsInitializedMemory,
+-            ),
+-        );
++        if let Some(action) = buffer.create_init_action(
++            buffer_range.clone(),
++            MemoryInitKind::NeedsInitializedMemory,
++        ) {
++            state.pass.base.buffer_memory_init_actions.push(action);
++        }
+ 
+         state
+             .vertex
+@@ -3595,26 +3721,17 @@ fn execute_bundle(
+         );
+     }
+ 
+-    state.pass.base.buffer_memory_init_actions.extend(
+-        bundle
+-            .buffer_memory_init_actions
+-            .iter()
+-            .filter_map(|action| {
+-                action
+-                    .buffer
+-                    .initialization_status
+-                    .read()
+-                    .check_action(action)
+-            }),
+-    );
++    for action in bundle.buffer_memory_init_actions.iter() {
++        if let Some(pending) = action.buffer.check_init_action(action) {
++            state.pass.base.buffer_memory_init_actions.push(pending);
++        }
++    }
+     for action in bundle.texture_memory_init_actions.iter() {
+-        state.pass.pending_discard_init_fixups.extend(
+-            state
+-                .pass
+-                .base
+-                .texture_memory_actions
+-                .register_init_action(action),
+-        );
++        state
++            .pass
++            .base
++            .texture_memory_actions
++            .register_init_action_into(action, &mut state.pass.pending_discard_init_fixups);
+     }
+ 
+     unsafe {
+diff --git a/wgpu-core/src/device/mod.rs b/wgpu-core/src/device/mod.rs
+index ef309581f..093d9cfbb 100644
+--- a/wgpu-core/src/device/mod.rs
++++ b/wgpu-core/src/device/mod.rs
+@@ -310,11 +310,8 @@ pub(crate) fn map_buffer(
+             mapped[fill_range].fill(0);
+         }
+     } else {
+-        for uninitialized in buffer
+-            .initialization_status
+-            .write()
+-            .drain(offset..(size + offset))
+-        {
++        let mut status = buffer.initialization_status.write();
++        for uninitialized in status.drain(offset..(size + offset)) {
+             // The mapping's pointer is already offset, however we track the
+             // uninitialized range relative to the buffer's start.
+             let fill_range =
+@@ -329,6 +326,7 @@ pub(crate) fn map_buffer(
+                 unsafe { raw_device.flush_mapped_ranges(raw_buffer, &[uninitialized]) };
+             }
+         }
++        buffer.sync_initialized_flag(&status);
+     }
+ 
+     Ok(mapping)
+diff --git a/wgpu-core/src/device/queue.rs b/wgpu-core/src/device/queue.rs
+index 1c0ac264a..42e808d15 100644
+--- a/wgpu-core/src/device/queue.rs
++++ b/wgpu-core/src/device/queue.rs
+@@ -165,7 +165,11 @@ impl Queue {
+                 ClearError::Device(e) => e,
+                 _ => DeviceError::Lost,
+             })?;
+-            texture.initialization_status.write().mips[0].drain(0..1);
++            {
++                let mut status = texture.initialization_status.write();
++                status.mips[0].drain(0..1);
++                texture.sync_initialized_flag(&status);
++            }
+         }
+ 
+         // Transition the texture to PRESENT in the device tracker.
+@@ -841,10 +845,9 @@ impl Queue {
+         // Ensure the overwritten bytes are marked as initialized so
+         // they don't need to be nulled prior to mapping or binding.
+         {
+-            buffer
+-                .initialization_status
+-                .write()
+-                .drain(buffer_offset..(buffer_offset + staging_buffer.size.get()));
++            let mut status = buffer.initialization_status.write();
++            status.drain(buffer_offset..(buffer_offset + staging_buffer.size.get()));
++            buffer.sync_initialized_flag(&status);
+         }
+ 
+         Ok(())
+@@ -965,6 +968,7 @@ impl Queue {
+                 dst_initialization_status.mips[destination.mip_level as usize]
+                     .drain(init_layer_range);
+             }
++            dst.sync_initialized_flag(&dst_initialization_status);
+         }
+ 
+         let (block_width, block_height) = dst.desc.format.block_dimensions();
+@@ -1227,6 +1231,7 @@ impl Queue {
+                 dst_initialization_status.mips[destination.mip_level as usize]
+                     .drain(init_layer_range);
+             }
++            dst.sync_initialized_flag(&dst_initialization_status);
+         }
+ 
+         let snatch_guard = self.device.snatchable_lock.read();
+@@ -1445,64 +1450,78 @@ impl Queue {
+                             break 'error Err(e.into());
+                         }
+ 
+-                        // execute resource transitions
+-                        if let Err(e) = baked.encoder.open_pass(hal_label(
++                        // execute resource transitions lazily (skip empty Transit CB)
++                        let transit_label = hal_label(
+                             Some("(wgpu internal) Transit"),
+                             self.device.instance_flags,
+-                        )) {
+-                            break 'error Err(e.into());
+-                        }
++                        );
++                        let is_metal = self.device.backend() == wgt::Backend::Metal;
+ 
+                         //Note: locking the trackers has to be done after the storages
+                         let mut trackers = self.device.trackers.lock();
+-                        if let Err(e) =
+-                            baked.initialize_buffer_memory(&mut trackers, &submission.snatch_guard)
+-                        {
+-                            break 'error Err(e.into());
++                        if let Err(e) = baked.initialize_buffer_memory(
++                            &mut trackers,
++                            &submission.snatch_guard,
++                            transit_label,
++                        ) {
++                            break 'error Err(e);
+                         }
+                         if let Err(e) = baked.initialize_texture_memory(
+                             &mut trackers,
+                             &self.device,
+                             &submission.snatch_guard,
++                            transit_label,
+                         ) {
+-                            break 'error Err(e.into());
++                            break 'error Err(e);
+                         }
+ 
+                         //Note: stateless trackers are not merged:
+                         // device already knows these resources exist.
+-                        CommandEncoder::insert_barriers_from_device_tracker(
+-                            baked.encoder.raw.as_mut(),
++                        if let Err(e) = CommandEncoder::insert_barriers_from_device_tracker_lazy(
++                            &mut baked.encoder,
+                             &mut trackers,
+                             &baked.trackers,
+                             &submission.snatch_guard,
+-                        );
+-
+-                        if let Err(e) = baked.encoder.close_and_push_front() {
++                            transit_label,
++                            is_metal,
++                        ) {
+                             break 'error Err(e.into());
+                         }
+ 
++                        if baked.encoder.is_open {
++                            if let Err(e) = baked.encoder.close_and_push_front() {
++                                break 'error Err(e.into());
++                            }
++                        }
++
+                         // Transition surface textures into `Present` state.
+                         // Note: we could technically do it after all of the command buffers,
+                         // but here we have a command encoder by hand, so it's easier to use it.
+                         if !used_surface_textures.is_empty() {
+-                            if let Err(e) = baked.encoder.open_pass(hal_label(
+-                                Some("(wgpu internal) Present"),
+-                                self.device.instance_flags,
+-                            )) {
+-                                break 'error Err(e.into());
+-                            }
+                             let texture_barriers = trackers
+                                 .textures
+                                 .set_from_usage_scope_and_drain_transitions(
+                                     &used_surface_textures,
+                                     &submission.snatch_guard,
+-                                )
+-                                .collect::<Vec<_>>();
+-                            unsafe {
+-                                baked.encoder.raw.transition_textures(&texture_barriers);
+-                            };
+-                            if let Err(e) = baked.encoder.close() {
+-                                break 'error Err(e.into());
++                                );
++                            if is_metal {
++                                texture_barriers.for_each(drop);
++                            } else {
++                                let texture_barriers = texture_barriers.collect::<Vec<_>>();
++                                if !texture_barriers.is_empty() {
++                                    if let Err(e) = baked.encoder.open_pass(hal_label(
++                                        Some("(wgpu internal) Present"),
++                                        self.device.instance_flags,
++                                    )) {
++                                        break 'error Err(e.into());
++                                    }
++                                    unsafe {
++                                        baked.encoder.raw.transition_textures(&texture_barriers);
++                                    };
++                                    if let Err(e) = baked.encoder.close() {
++                                        break 'error Err(e.into());
++                                    }
++                                }
+                             }
+                             used_surface_textures = track::TextureUsageScope::default();
+                         }
+diff --git a/wgpu-core/src/device/resource.rs b/wgpu-core/src/device/resource.rs
+index f9abf3497..c7eceedf0 100644
+--- a/wgpu-core/src/device/resource.rs
++++ b/wgpu-core/src/device/resource.rs
+@@ -1132,6 +1132,7 @@ impl Device {
+                 rank::BUFFER_INITIALIZATION_STATUS,
+                 BufferInitTracker::new(aligned_size),
+             ),
++            fully_initialized: AtomicBool::new(aligned_size == 0),
+             map_state: Mutex::new(rank::BUFFER_MAP_STATE, resource::BufferMapState::Idle),
+             label: desc.label.to_string(),
+             tracking_data: TrackingData::new(self.tracker_indices.buffers.clone()),
+@@ -1169,7 +1170,11 @@ impl Device {
+             // Zero initialize memory and then mark the buffer as initialized
+             // (it's guaranteed that this is the case by the time the buffer is usable)
+             staging_buffer.write_zeros();
+-            buffer.initialization_status.write().drain(0..aligned_size);
++            {
++                let mut status = buffer.initialization_status.write();
++                status.drain(0..aligned_size);
++                buffer.sync_initialized_flag(&status);
++            }
+ 
+             *buffer.map_state.lock() = resource::BufferMapState::Init { staging_buffer };
+             wgt::BufferUses::COPY_DST
+@@ -1329,6 +1334,7 @@ impl Device {
+                 rank::BUFFER_INITIALIZATION_STATUS,
+                 BufferInitTracker::new(0),
+             ),
++            fully_initialized: AtomicBool::new(true),
+             map_state: Mutex::new(rank::BUFFER_MAP_STATE, resource::BufferMapState::Idle),
+             label: desc.label.to_string(),
+             tracking_data: TrackingData::new(self.tracker_indices.buffers.clone()),
+diff --git a/wgpu-core/src/indirect_validation/draw.rs b/wgpu-core/src/indirect_validation/draw.rs
+index df22818df..19ebf70cd 100644
+--- a/wgpu-core/src/indirect_validation/draw.rs
++++ b/wgpu-core/src/indirect_validation/draw.rs
+@@ -982,6 +982,10 @@ impl DrawBatcher {
+         }
+     }
+ 
++    pub(crate) fn is_empty(&self) -> bool {
++        self.batches.is_empty()
++    }
++
+     /// Add an indirect draw to be validated.
+     ///
+     /// Returns the index of the indirect buffer in `indirect_draw_validation_resources`
+diff --git a/wgpu-core/src/init_tracker/mod.rs b/wgpu-core/src/init_tracker/mod.rs
+index 879dd5b3d..dcccfa368 100644
+--- a/wgpu-core/src/init_tracker/mod.rs
++++ b/wgpu-core/src/init_tracker/mod.rs
+@@ -181,10 +181,19 @@ where
+ {
+     pub(crate) fn new(size: Idx) -> Self {
+         Self {
+-            uninitialized_ranges: iter::once(Idx::default()..size).collect(),
++            uninitialized_ranges: if size > Idx::default() {
++                iter::once(Idx::default()..size).collect()
++            } else {
++                SmallVec::new()
++            },
+         }
+     }
+ 
++    /// Returns `true` if there are no remaining uninitialized ranges.
++    pub(crate) fn is_empty(&self) -> bool {
++        self.uninitialized_ranges.is_empty()
++    }
++
+     /// Checks for uninitialized ranges within a given query range.
+     ///
+     /// If `query_range` includes any uninitialized portions of this init
+diff --git a/wgpu-core/src/init_tracker/texture.rs b/wgpu-core/src/init_tracker/texture.rs
+index 454e1d79b..a3e690c28 100644
+--- a/wgpu-core/src/init_tracker/texture.rs
++++ b/wgpu-core/src/init_tracker/texture.rs
+@@ -62,6 +62,10 @@ impl TextureInitTracker {
+         }
+     }
+ 
++    pub(crate) fn is_fully_initialized(&self) -> bool {
++        self.mips.iter().all(|mip| mip.is_empty())
++    }
++
+     pub(crate) fn check_action(
+         &self,
+         action: &TextureInitTrackerAction,
+diff --git a/wgpu-core/src/resource.rs b/wgpu-core/src/resource.rs
+index f806a5688..b29bc861a 100644
+--- a/wgpu-core/src/resource.rs
++++ b/wgpu-core/src/resource.rs
+@@ -511,6 +511,9 @@ pub struct Buffer {
+     pub(crate) usage: wgt::BufferUsages,
+     pub(crate) size: wgt::BufferAddress,
+     pub(crate) initialization_status: RwLock<BufferInitTracker>,
++    /// Lock-free fast-path mirror of `initialization_status.is_empty()`.
++    /// Updated only while holding `initialization_status.write()`.
++    pub(crate) fully_initialized: core::sync::atomic::AtomicBool,
+     /// The `label` from the descriptor used to create the resource.
+     pub(crate) label: String,
+     pub(crate) tracking_data: TrackingData,
+@@ -549,6 +552,45 @@ impl RawResourceAccess for Buffer {
+ }
+ 
+ impl Buffer {
++    #[inline]
++    pub(crate) fn is_fully_initialized(&self) -> bool {
++        self.fully_initialized
++            .load(core::sync::atomic::Ordering::Acquire)
++    }
++
++    #[inline]
++    pub(crate) fn sync_initialized_flag(&self, status: &BufferInitTracker) {
++        if status.is_empty() {
++            self.fully_initialized
++                .store(true, core::sync::atomic::Ordering::Release);
++        }
++    }
++
++    #[inline]
++    pub(crate) fn check_init_action(
++        &self,
++        action: &crate::init_tracker::BufferInitTrackerAction,
++    ) -> Option<crate::init_tracker::BufferInitTrackerAction> {
++        if self.is_fully_initialized() {
++            return None;
++        }
++        self.initialization_status.read().check_action(action)
++    }
++
++    #[inline]
++    pub(crate) fn create_init_action(
++        self: &Arc<Self>,
++        query_range: Range<wgt::BufferAddress>,
++        kind: crate::init_tracker::MemoryInitKind,
++    ) -> Option<crate::init_tracker::BufferInitTrackerAction> {
++        if self.is_fully_initialized() {
++            return None;
++        }
++        self.initialization_status
++            .read()
++            .create_action(self, query_range, kind)
++    }
++
+     pub(crate) fn check_destroyed(
+         &self,
+         guard: &SnatchGuard,
+@@ -1422,6 +1464,9 @@ pub struct Texture {
+     pub(crate) _hal_usage: wgt::TextureUses,
+     pub(crate) format_features: wgt::TextureFormatFeatures,
+     pub(crate) initialization_status: RwLock<TextureInitTracker>,
++    /// Lock-free fast-path mirror of `initialization_status.is_fully_initialized()`.
++    /// Updated only while holding `initialization_status.write()`.
++    pub(crate) fully_initialized: core::sync::atomic::AtomicBool,
+     pub(crate) full_range: TextureSelector,
+     pub(crate) tracking_data: TrackingData,
+     pub(crate) clear_mode: RwLock<TextureClearMode>,
+@@ -1455,6 +1500,9 @@ impl Texture {
+                     TextureInitTracker::new(desc.mip_level_count, 0)
+                 },
+             ),
++            fully_initialized: core::sync::atomic::AtomicBool::new(
++                !init || desc.mip_level_count == 0 || desc.array_layer_count() == 0,
++            ),
+             full_range: TextureSelector {
+                 mips: 0..desc.mip_level_count,
+                 layers: 0..desc.array_layer_count(),
+@@ -1481,6 +1529,7 @@ impl Texture {
+                 rank::TEXTURE_INITIALIZATION_STATUS,
+                 TextureInitTracker::new(0, 0),
+             ),
++            fully_initialized: core::sync::atomic::AtomicBool::new(true),
+             full_range: TextureSelector {
+                 mips: 0..desc.mip_level_count,
+                 layers: 0..desc.array_layer_count(),
+@@ -1492,6 +1541,26 @@ impl Texture {
+         }
+     }
+ 
++    #[inline]
++    pub(crate) fn is_fully_initialized(&self) -> bool {
++        self.fully_initialized
++            .load(core::sync::atomic::Ordering::Acquire)
++    }
++
++    #[inline]
++    pub(crate) fn sync_initialized_flag(&self, status: &TextureInitTracker) {
++        self.fully_initialized.store(
++            status.is_fully_initialized(),
++            core::sync::atomic::Ordering::Release,
++        );
++    }
++
++    #[inline]
++    pub(crate) fn mark_uninitialized(&self) {
++        self.fully_initialized
++            .store(false, core::sync::atomic::Ordering::Release);
++    }
++
+     /// Checks that the given texture usage contains the required texture usage,
+     /// returns an error otherwise.
+     pub(crate) fn check_usage(
+diff --git a/wgpu-core/src/track/buffer.rs b/wgpu-core/src/track/buffer.rs
+index 8fdbe8101..ed1c6d480 100644
+--- a/wgpu-core/src/track/buffer.rs
++++ b/wgpu-core/src/track/buffer.rs
+@@ -92,8 +92,12 @@ impl BufferUsageScope {
+         self.metadata.tracker_assert_in_bounds(index);
+     }
+     pub fn clear(&mut self) {
+-        self.state.clear();
+-        self.metadata.clear();
++        for index in self.metadata.owned_indices() {
++            unsafe {
++                *self.state.get_unchecked_mut(index) = BufferUses::empty();
++            }
++        }
++        self.metadata.clear_preserving_size();
+     }
+ 
+     /// Sets the size of all the vectors inside the tracker.
+@@ -337,6 +341,23 @@ impl BufferTracker {
+         self.metadata.owned_resources()
+     }
+ 
++    /// Clears all pending transitions without building HAL barrier structs.
++    pub fn clear_pending_transitions(&mut self) {
++        self.temp.clear();
++    }
++
++    /// Resets all tracked buffer states while preserving allocated vector lengths.
++    pub fn clear_preserving_size(&mut self) {
++        for index in self.metadata.owned_indices() {
++            unsafe {
++                *self.start.get_unchecked_mut(index) = BufferUses::empty();
++                *self.end.get_unchecked_mut(index) = BufferUses::empty();
++            }
++        }
++        self.metadata.clear_preserving_size();
++        self.temp.clear();
++    }
++
+     /// Drains all currently pending transitions.
+     pub fn drain_transitions<'a, 'b: 'a>(
+         &'b mut self,
+diff --git a/wgpu-core/src/track/metadata.rs b/wgpu-core/src/track/metadata.rs
+index f946a5337..912a0ba0b 100644
+--- a/wgpu-core/src/track/metadata.rs
++++ b/wgpu-core/src/track/metadata.rs
+@@ -34,8 +34,12 @@ impl<T: Clone> ResourceMetadata<T> {
+         resize_bitvec(&mut self.owned, size);
+     }
+ 
+-    pub(super) fn clear(&mut self) {
+-        self.resources.clear();
++    pub(super) fn clear_preserving_size(&mut self) {
++        for index in iterate_bitvec_indices(&self.owned) {
++            unsafe {
++                *self.resources.get_unchecked_mut(index) = None;
++            }
++        }
+         self.owned.fill(false);
+     }
+ 
+diff --git a/wgpu-core/src/track/mod.rs b/wgpu-core/src/track/mod.rs
+index bc88a300c..9a6346406 100644
+--- a/wgpu-core/src/track/mod.rs
++++ b/wgpu-core/src/track/mod.rs
+@@ -671,6 +671,12 @@ impl Tracker {
+         }
+     }
+ 
++    /// Resets stateful buffer and texture trackers while preserving allocated capacities.
++    pub fn clear_stateful_preserving_size(&mut self) {
++        self.buffers.clear_preserving_size();
++        self.textures.clear_preserving_size();
++    }
++
+     /// Iterates through all resources in the given bind group and adopts
+     /// the state given for those resources in the UsageScope. It also
+     /// removes all touched resources from the usage scope.
+diff --git a/wgpu-core/src/track/stateless.rs b/wgpu-core/src/track/stateless.rs
+index 26aec9308..ab8ae6109 100644
+--- a/wgpu-core/src/track/stateless.rs
++++ b/wgpu-core/src/track/stateless.rs
+@@ -16,6 +16,10 @@ impl<T> StatelessTracker<T> {
+         }
+     }
+ 
++    pub fn is_empty(&self) -> bool {
++        self.resources.is_empty()
++    }
++
+     /// Inserts a single resource into the resource tracker.
+     ///
+     /// Returns a reference to the newly inserted resource.
+diff --git a/wgpu-core/src/track/texture.rs b/wgpu-core/src/track/texture.rs
+index 6cea59290..fbb7a199a 100644
+--- a/wgpu-core/src/track/texture.rs
++++ b/wgpu-core/src/track/texture.rs
+@@ -183,8 +183,12 @@ impl TextureStateSet {
+         }
+     }
+ 
+-    fn clear(&mut self) {
+-        self.simple.clear();
++    fn clear_preserving_size<T: Clone>(&mut self, metadata: &ResourceMetadata<T>) {
++        for index in metadata.owned_indices() {
++            unsafe {
++                *self.simple.get_unchecked_mut(index) = TextureUses::UNINITIALIZED;
++            }
++        }
+         self.complex.clear();
+     }
+ 
+@@ -285,8 +289,8 @@ impl TextureUsageScope {
+     }
+ 
+     pub fn clear(&mut self) {
+-        self.set.clear();
+-        self.metadata.clear();
++        self.set.clear_preserving_size(&self.metadata);
++        self.metadata.clear_preserving_size();
+     }
+ 
+     /// Sets the size of all the vectors inside the tracker.
+@@ -478,6 +482,19 @@ impl TextureTracker {
+     pub fn used_resources(&self) -> impl Iterator<Item = &Arc<Texture>> + '_ {
+         self.metadata.owned_resources()
+     }
++    /// Clears all pending transitions without building HAL barrier structs.
++    pub fn clear_pending_transitions(&mut self) {
++        self.temp.clear();
++    }
++
++    /// Resets all tracked texture states while preserving allocated vector lengths.
++    pub fn clear_preserving_size(&mut self) {
++        self.start_set.clear_preserving_size(&self.metadata);
++        self.end_set.clear_preserving_size(&self.metadata);
++        self.metadata.clear_preserving_size();
++        self.temp.clear();
++    }
++
+     /// Drain all currently pending transitions.
+     pub fn drain_transitions<'a>(
+         &'a mut self,
+diff --git a/wgpu-hal/src/metal/command.rs b/wgpu-hal/src/metal/command.rs
+index ba41a6312..0051f06ca 100644
+--- a/wgpu-hal/src/metal/command.rs
++++ b/wgpu-hal/src/metal/command.rs
+@@ -36,6 +36,9 @@ impl Default for super::CommandState {
+             acceleration_structure_builder: None,
+             render: None,
+             compute: None,
++            in_compute_pass: false,
++            compute_has_timestamps: false,
++            compute_needs_end_on_pass_exit: false,
+             raw_primitive_type: MTLPrimitiveType::Point,
+             index: None,
+             stage_infos: Default::default(),
+@@ -159,6 +162,7 @@ impl super::CommandEncoder {
+ 
+     fn enter_blit(&mut self) -> Retained<ProtocolObject<dyn MTLBlitCommandEncoder>> {
+         if self.state.blit.is_none() {
++            self.leave_compute();
+             self.leave_acceleration_structure_builder();
+             debug_assert!(self.state.render.is_none() && self.state.compute.is_none());
+             let cmd_buf = self.raw_cmd_buf.as_ref().unwrap();
+@@ -266,6 +270,7 @@ impl super::CommandEncoder {
+     ) -> Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>> {
+         if self.state.acceleration_structure_builder.is_none() {
+             self.leave_blit();
++            self.leave_compute();
+             debug_assert!(
+                 self.state.render.is_none()
+                     && self.state.compute.is_none()
+@@ -286,13 +291,25 @@ impl super::CommandEncoder {
+         }
+     }
+ 
++    pub(super) fn leave_compute(&mut self) {
++        self.state.in_compute_pass = false;
++        self.state.compute_has_timestamps = false;
++        self.state.compute_needs_end_on_pass_exit = false;
++        if let Some(encoder) = self.state.compute.take() {
++            encoder.endEncoding();
++        }
++    }
++
+     fn active_encoder(&mut self) -> Option<&ProtocolObject<dyn MTLCommandEncoder>> {
+         if let Some(ref encoder) = self.state.render {
+             Some(ProtocolObject::from_ref(&**encoder))
+         } else if let Some(ref encoder) = self.state.acceleration_structure_builder {
+             Some(ProtocolObject::from_ref(&**encoder))
+-        } else if let Some(ref encoder) = self.state.compute {
+-            Some(ProtocolObject::from_ref(&**encoder))
++        } else if self.state.in_compute_pass {
++            self.state
++                .compute
++                .as_ref()
++                .map(|encoder| ProtocolObject::from_ref(&**encoder))
+         } else if let Some(ref encoder) = self.state.blit {
+             Some(ProtocolObject::from_ref(&**encoder))
+         } else {
+@@ -303,12 +320,20 @@ impl super::CommandEncoder {
+     fn begin_pass(&mut self) {
+         self.state.reset();
+         self.leave_blit();
++        self.leave_compute();
+         self.leave_acceleration_structure_builder();
+     }
+ 
+     /// Updates the bindings for a single shader stage, called in `set_bind_group`.
+-    fn update_bind_group_state(
+-        &mut self,
++    #[allow(clippy::too_many_arguments)]
++    fn update_bind_group_state_split(
++        storage_buffer_length_map: &mut super::FastHashMap<
++            (naga::ResourceBinding, u32),
++            wgt::BufferSize,
++        >,
++        vertex_buffer_size_map: &super::FastHashMap<u32, wgt::BufferSize>,
++        stage_infos: &super::MultiStageData<super::PipelineStageInfo>,
++        binding_sizes: &mut Vec<u32>,
+         encoder: Encoder<'_>,
+         index_base: super::ResourceData<u32>,
+         bg_info: &super::BindGroupLayoutInfo,
+@@ -317,7 +342,22 @@ impl super::CommandEncoder {
+         group: &super::BindGroup,
+     ) {
+         use naga::ShaderStage as S;
+-        let resource_indices = match encoder.stage() {
++        let stage = encoder.stage();
++        let stage_counters = match stage {
++            S::Vertex => &group.counters.vs,
++            S::Fragment => &group.counters.fs,
++            S::Task => &group.counters.ts,
++            S::Mesh => &group.counters.ms,
++            S::Compute => &group.counters.cs,
++            S::RayGeneration | S::AnyHit | S::ClosestHit | S::Miss => unimplemented!(),
++        };
++        if stage_counters.buffers == 0
++            && stage_counters.samplers == 0
++            && stage_counters.textures == 0
++        {
++            return;
++        }
++        let resource_indices = match stage {
+             S::Vertex => &bg_info.base_resource_indices.vs,
+             S::Fragment => &bg_info.base_resource_indices.fs,
+             S::Task => &bg_info.base_resource_indices.ts,
+@@ -325,14 +365,7 @@ impl super::CommandEncoder {
+             S::Compute => &bg_info.base_resource_indices.cs,
+             S::RayGeneration | S::AnyHit | S::ClosestHit | S::Miss => unimplemented!(),
+         };
+-        let buffers = match encoder.stage() {
+-            S::Vertex => group.counters.vs.buffers,
+-            S::Fragment => group.counters.fs.buffers,
+-            S::Task => group.counters.ts.buffers,
+-            S::Mesh => group.counters.ms.buffers,
+-            S::Compute => group.counters.cs.buffers,
+-            S::RayGeneration | S::AnyHit | S::ClosestHit | S::Miss => unimplemented!(),
+-        };
++        let buffers = stage_counters.buffers;
+         let mut changes_sizes_buffer = false;
+         for index in 0..buffers {
+             let res = &group.buffers[(index_base.buffers + index) as usize];
+@@ -355,7 +388,7 @@ impl super::CommandEncoder {
+                         binding: *binding_location,
+                     };
+                     if let Some(size) = binding_size {
+-                        self.state.storage_buffer_length_map.insert((br, 0), *size);
++                        storage_buffer_length_map.insert((br, 0), *size);
+                         changes_sizes_buffer = true;
+                     }
+                 }
+@@ -372,9 +405,7 @@ impl super::CommandEncoder {
+                         binding: *binding_location,
+                     };
+                     for &(array_idx, size) in array_element_sizes {
+-                        self.state
+-                            .storage_buffer_length_map
+-                            .insert((br, array_idx), size);
++                        storage_buffer_length_map.insert((br, array_idx), size);
+                         changes_sizes_buffer = true;
+                     }
+                 }
+@@ -386,24 +417,20 @@ impl super::CommandEncoder {
+             }
+         }
+         if changes_sizes_buffer {
+-            if let Some((index, sizes)) = self
+-                .state
+-                .make_sizes_buffer_update(encoder.stage(), &mut self.temp.binding_sizes)
+-            {
++            if let Some((index, sizes)) = super::CommandState::make_sizes_buffer_update_split(
++                storage_buffer_length_map,
++                vertex_buffer_size_map,
++                stage_infos,
++                stage,
++                binding_sizes,
++            ) {
+                 let bytes_ptr = NonNull::new(sizes.as_ptr().cast_mut().cast()).unwrap();
+                 let length = sizes.len() * WORD_SIZE;
+                 let index = index as _;
+                 encoder.set_bytes(bytes_ptr, length, index);
+             }
+         }
+-        let samplers = match encoder.stage() {
+-            S::Vertex => group.counters.vs.samplers,
+-            S::Fragment => group.counters.fs.samplers,
+-            S::Task => group.counters.ts.samplers,
+-            S::Mesh => group.counters.ms.samplers,
+-            S::Compute => group.counters.cs.samplers,
+-            S::RayGeneration | S::AnyHit | S::ClosestHit | S::Miss => unimplemented!(),
+-        };
++        let samplers = stage_counters.samplers;
+         for index in 0..samplers {
+             let res = group.samplers[(index_base.samplers + index) as usize];
+             let index = (resource_indices.samplers + index) as usize;
+@@ -411,14 +438,7 @@ impl super::CommandEncoder {
+             encoder.set_sampler_state(state, index);
+         }
+ 
+-        let textures = match encoder.stage() {
+-            S::Vertex => group.counters.vs.textures,
+-            S::Fragment => group.counters.fs.textures,
+-            S::Task => group.counters.ts.textures,
+-            S::Mesh => group.counters.ms.textures,
+-            S::Compute => group.counters.cs.textures,
+-            S::RayGeneration | S::AnyHit | S::ClosestHit | S::Miss => unimplemented!(),
+-        };
++        let textures = stage_counters.textures;
+         for index in 0..textures {
+             let res = group.textures[(index_base.textures + index) as usize];
+             let index = (resource_indices.textures + index) as usize;
+@@ -440,17 +460,42 @@ impl super::CommandState {
+         self.immediates.clear();
+     }
+ 
++    fn reset_compute_pass(&mut self) {
++        self.storage_buffer_length_map.clear();
++        self.stage_infos.cs.clear();
++        self.immediates.clear();
++    }
++
+     fn make_sizes_buffer_update<'a>(
+         &self,
+         stage: naga::ShaderStage,
+         result_sizes: &'a mut Vec<u32>,
+     ) -> Option<(u32, &'a [u32])> {
+-        let stage_info = &self.stage_infos[stage];
++        Self::make_sizes_buffer_update_split(
++            &self.storage_buffer_length_map,
++            &self.vertex_buffer_size_map,
++            &self.stage_infos,
++            stage,
++            result_sizes,
++        )
++    }
++
++    fn make_sizes_buffer_update_split<'a>(
++        storage_buffer_length_map: &super::FastHashMap<
++            (naga::ResourceBinding, u32),
++            wgt::BufferSize,
++        >,
++        vertex_buffer_size_map: &super::FastHashMap<u32, wgt::BufferSize>,
++        stage_infos: &super::MultiStageData<super::PipelineStageInfo>,
++        stage: naga::ShaderStage,
++        result_sizes: &'a mut Vec<u32>,
++    ) -> Option<(u32, &'a [u32])> {
++        let stage_info = &stage_infos[stage];
+         let slot = stage_info.sizes_slot?;
+ 
+         result_sizes.clear();
+         result_sizes.extend(stage_info.sized_bindings.iter().map(|(br, array_idx)| {
+-            self.storage_buffer_length_map
++            storage_buffer_length_map
+                 .get(&(*br, *array_idx))
+                 .map(|size| u32::try_from(size.get()).unwrap_or(u32::MAX))
+                 .unwrap_or_default()
+@@ -459,7 +504,7 @@ impl super::CommandState {
+         // Extend with the sizes of the mapped vertex buffers, in the order
+         // they were added to the map.
+         result_sizes.extend(stage_info.vertex_buffer_mappings.iter().map(|vbm| {
+-            self.vertex_buffer_size_map
++            vertex_buffer_size_map
+                 .get(&vbm.id)
+                 .map(|size| u32::try_from(size.get()).unwrap_or(u32::MAX))
+                 .unwrap_or_default()
+@@ -532,15 +577,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
+ 
+     unsafe fn discard_encoding(&mut self) {
+         self.leave_blit();
++        self.leave_compute();
+         self.leave_acceleration_structure_builder();
+         // when discarding, we don't have a guarantee that
+         // everything is in a good state, so check carefully
+         if let Some(encoder) = self.state.render.take() {
+             encoder.endEncoding();
+         }
+-        if let Some(encoder) = self.state.compute.take() {
+-            encoder.endEncoding();
+-        }
+         self.state.pending_timer_queries.clear();
+         let had_command_buffer = self.raw_cmd_buf.is_some();
+         // Clear the Option first so the underlying `metal::CommandBuffer` is
+@@ -554,6 +597,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+     }
+ 
+     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
++        self.leave_compute();
+         // Handle pending timer query if any.
+         if !self.state.pending_timer_queries.is_empty() {
+             self.leave_blit();
+@@ -826,10 +870,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                     with_barrier,
+                 )
+             };
+-        } else if let (true, Some(encoder)) = (
++        } else if let (true, true, Some(encoder)) = (
++            self.state.in_compute_pass,
+             support.contains(TimestampQuerySupport::ON_COMPUTE_ENCODER),
+             self.state.compute.as_ref(),
+         ) {
++            self.state.compute_has_timestamps = true;
+             unsafe {
+                 encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
+                     sample_buffer,
+@@ -838,6 +884,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                 )
+             };
+         } else {
++            if !self.state.in_compute_pass {
++                self.leave_compute();
++            }
+             // If we're here it means we either have no encoder open, or it's not supported to sample within them.
+             // If this happens with render/compute open, this is an invalid usage!
+             debug_assert!(self.state.render.is_none() && self.state.compute.is_none());
+@@ -1095,11 +1144,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         let bg_info = layout.bind_group_infos[group_index as usize]
+             .as_ref()
+             .unwrap();
+-        let render_encoder = self.state.render.clone();
+-        let compute_encoder = self.state.compute.clone();
+-        if let Some(encoder) = render_encoder {
+-            self.update_bind_group_state(
+-                Encoder::Vertex(&encoder),
++        if let Some(ref encoder) = self.state.render {
++            Self::update_bind_group_state_split(
++                &mut self.state.storage_buffer_length_map,
++                &self.state.vertex_buffer_size_map,
++                &self.state.stage_infos,
++                &mut self.temp.binding_sizes,
++                Encoder::Vertex(encoder),
+                 // All zeros, as vs comes first
+                 super::ResourceData::default(),
+                 bg_info,
+@@ -1107,8 +1158,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                 group_index,
+                 group,
+             );
+-            self.update_bind_group_state(
+-                Encoder::Task(&encoder),
++            Self::update_bind_group_state_split(
++                &mut self.state.storage_buffer_length_map,
++                &self.state.vertex_buffer_size_map,
++                &self.state.stage_infos,
++                &mut self.temp.binding_sizes,
++                Encoder::Task(encoder),
+                 // All zeros, as ts comes first
+                 super::ResourceData::default(),
+                 bg_info,
+@@ -1116,16 +1171,24 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                 group_index,
+                 group,
+             );
+-            self.update_bind_group_state(
+-                Encoder::Mesh(&encoder),
++            Self::update_bind_group_state_split(
++                &mut self.state.storage_buffer_length_map,
++                &self.state.vertex_buffer_size_map,
++                &self.state.stage_infos,
++                &mut self.temp.binding_sizes,
++                Encoder::Mesh(encoder),
+                 group.counters.ts.clone(),
+                 bg_info,
+                 dynamic_offsets,
+                 group_index,
+                 group,
+             );
+-            self.update_bind_group_state(
+-                Encoder::Fragment(&encoder),
++            Self::update_bind_group_state_split(
++                &mut self.state.storage_buffer_length_map,
++                &self.state.vertex_buffer_size_map,
++                &self.state.stage_infos,
++                &mut self.temp.binding_sizes,
++                Encoder::Fragment(encoder),
+                 super::ResourceData {
+                     buffers: group.counters.vs.buffers
+                         + group.counters.ts.buffers
+@@ -1151,34 +1214,43 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                 );
+             }
+         }
+-        if let Some(encoder) = compute_encoder {
+-            self.update_bind_group_state(
+-                Encoder::Compute(&encoder),
+-                super::ResourceData {
+-                    buffers: group.counters.vs.buffers
+-                        + group.counters.ts.buffers
+-                        + group.counters.ms.buffers
+-                        + group.counters.fs.buffers,
+-                    textures: group.counters.vs.textures
+-                        + group.counters.ts.textures
+-                        + group.counters.ms.textures
+-                        + group.counters.fs.textures,
+-                    samplers: group.counters.vs.samplers
+-                        + group.counters.ts.samplers
+-                        + group.counters.ms.samplers
+-                        + group.counters.fs.samplers,
+-                },
+-                bg_info,
+-                dynamic_offsets,
+-                group_index,
+-                group,
+-            );
+-            // Call useResource on all textures and buffers used indirectly so they are alive
+-            for (resource, use_info) in group.resources_to_use.iter() {
+-                if !use_info.visible_in_compute {
+-                    continue;
++        if self.state.in_compute_pass {
++            if let Some(ref encoder) = self.state.compute {
++                if group.counters.cs.textures > 0 || !group.resources_to_use.is_empty() {
++                    self.state.compute_needs_end_on_pass_exit = true;
++                }
++                Self::update_bind_group_state_split(
++                    &mut self.state.storage_buffer_length_map,
++                    &self.state.vertex_buffer_size_map,
++                    &self.state.stage_infos,
++                    &mut self.temp.binding_sizes,
++                    Encoder::Compute(encoder),
++                    super::ResourceData {
++                        buffers: group.counters.vs.buffers
++                            + group.counters.ts.buffers
++                            + group.counters.ms.buffers
++                            + group.counters.fs.buffers,
++                        textures: group.counters.vs.textures
++                            + group.counters.ts.textures
++                            + group.counters.ms.textures
++                            + group.counters.fs.textures,
++                        samplers: group.counters.vs.samplers
++                            + group.counters.ts.samplers
++                            + group.counters.ms.samplers
++                            + group.counters.fs.samplers,
++                    },
++                    bg_info,
++                    dynamic_offsets,
++                    group_index,
++                    group,
++                );
++                // Call useResource on all textures and buffers used indirectly so they are alive
++                for (resource, use_info) in group.resources_to_use.iter() {
++                    if !use_info.visible_in_compute {
++                        continue;
++                    }
++                    encoder.useResource_usage(unsafe { resource.as_ref() }, use_info.uses);
+                 }
+-                encoder.useResource_usage(unsafe { resource.as_ref() }, use_info.uses);
+             }
+         }
+     }
+@@ -1199,14 +1271,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         state_pc[offset_words..offset_words + data.len()].copy_from_slice(data);
+ 
+         let bytes = NonNull::new(state_pc.as_ptr().cast_mut().cast()).unwrap();
+-        if let Some(ref compute) = self.state.compute {
+-            unsafe {
+-                compute.setBytes_length_atIndex(
+-                    bytes,
+-                    layout.total_immediates as usize * WORD_SIZE,
+-                    layout.immediates_infos.cs.unwrap().buffer_index as usize,
+-                )
+-            };
++        if self.state.in_compute_pass {
++            if let Some(ref compute) = self.state.compute {
++                unsafe {
++                    compute.setBytes_length_atIndex(
++                        bytes,
++                        layout.total_immediates as usize * WORD_SIZE,
++                        layout.immediates_infos.cs.unwrap().buffer_index as usize,
++                    )
++                };
++            }
+         }
+         if let Some(ref render) = self.state.render {
+             if let Some(vs) = layout.immediates_infos.vs {
+@@ -1253,11 +1327,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+     }
+ 
+     unsafe fn insert_debug_marker(&mut self, label: &str) {
++        if !self.state.in_compute_pass {
++            self.leave_compute();
++        }
+         if let Some(encoder) = self.active_encoder() {
+             encoder.insertDebugSignpost(&NSString::from_str(label));
+         }
+     }
+     unsafe fn begin_debug_marker(&mut self, group_label: &str) {
++        if !self.state.in_compute_pass {
++            self.leave_compute();
++        }
+         if let Some(encoder) = self.active_encoder() {
+             encoder.pushDebugGroup(&NSString::from_str(group_label));
+         } else if let Some(ref buf) = self.raw_cmd_buf {
+@@ -1265,6 +1345,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         }
+     }
+     unsafe fn end_debug_marker(&mut self) {
++        if !self.state.in_compute_pass {
++            self.leave_compute();
++        }
+         if let Some(encoder) = self.active_encoder() {
+             encoder.popDebugGroup();
+         } else if let Some(ref buf) = self.raw_cmd_buf {
+@@ -1683,6 +1766,24 @@ impl crate::CommandEncoder for super::CommandEncoder {
+     // compute
+ 
+     unsafe fn begin_compute_pass(&mut self, desc: &crate::ComputePassDescriptor<super::QuerySet>) {
++        let has_timestamps =
++            !self.state.pending_timer_queries.is_empty() || desc.timestamp_writes.is_some();
++
++        // Reuse an already-open serial MTLComputeCommandEncoder across consecutive
++        // timestamp-free buffer compute passes inside the same MTLCommandBuffer.
++        // Metal's default MTLDispatchTypeSerial automatically tracks hazards on
++        // directly-bound buffers between dispatches within one compute encoder.
++        if !has_timestamps && self.state.compute.is_some() {
++            debug_assert!(!self.state.in_compute_pass);
++            debug_assert!(self.state.blit.is_none());
++            debug_assert!(self.state.render.is_none());
++            self.state.reset_compute_pass();
++            self.state.in_compute_pass = true;
++            self.state.compute_has_timestamps = false;
++            self.state.compute_needs_end_on_pass_exit = false;
++            return;
++        }
++
+         self.begin_pass();
+ 
+         debug_assert!(self.state.blit.is_none());
+@@ -1692,9 +1793,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         let raw = self.raw_cmd_buf.as_ref().unwrap();
+ 
+         autoreleasepool(|_| {
+-            // TimeStamp Queries and ComputePassDescriptor were both introduced in Metal 2.3 (macOS 11, iOS 14)
+-            // and we currently only need ComputePassDescriptor for timestamp queries
+-            let encoder = if self.shared.private_caps.timestamp_query_support.is_empty() {
++            // Only allocate an `MTLComputePassDescriptor` when timestamp counter
++            // sampling is actually requested for this pass.
++            let encoder = if !has_timestamps
++                || self.shared.private_caps.timestamp_query_support.is_empty()
++            {
+                 raw.computeCommandEncoder().unwrap()
+             } else {
+                 let descriptor = MTLComputePassDescriptor::new();
+@@ -1753,10 +1856,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+             }
+ 
+             self.state.compute = Some(encoder.to_owned());
++            self.state.in_compute_pass = true;
++            self.state.compute_has_timestamps = has_timestamps;
++            self.state.compute_needs_end_on_pass_exit = false;
+         });
+     }
+     unsafe fn end_compute_pass(&mut self) {
+-        self.state.compute.take().unwrap().endEncoding();
++        debug_assert!(self.state.in_compute_pass);
++        self.state.in_compute_pass = false;
++        if self.state.compute_has_timestamps || self.state.compute_needs_end_on_pass_exit {
++            self.leave_compute();
++        }
+     }
+ 
+     unsafe fn set_compute_pipeline(&mut self, pipeline: &super::ComputePipeline) {
+diff --git a/wgpu-hal/src/metal/mod.rs b/wgpu-hal/src/metal/mod.rs
+index cdf349010..6fb8fea94 100644
+--- a/wgpu-hal/src/metal/mod.rs
++++ b/wgpu-hal/src/metal/mod.rs
+@@ -1322,6 +1322,9 @@ struct CommandState {
+         Option<Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>>,
+     render: Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>>,
+     compute: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
++    in_compute_pass: bool,
++    compute_has_timestamps: bool,
++    compute_needs_end_on_pass_exit: bool,
+     raw_primitive_type: MTLPrimitiveType,
+     index: Option<IndexState>,
+     stage_infos: MultiStageData<PipelineStageInfo>,

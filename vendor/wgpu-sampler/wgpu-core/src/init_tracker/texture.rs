@@ -62,6 +62,10 @@ impl TextureInitTracker {
         }
     }
 
+    pub(crate) fn is_fully_initialized(&self) -> bool {
+        self.mips.iter().all(|mip| mip.is_empty())
+    }
+
     pub(crate) fn check_action(
         &self,
         action: &TextureInitTrackerAction,

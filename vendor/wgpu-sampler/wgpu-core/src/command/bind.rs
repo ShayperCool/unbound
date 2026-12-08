@@ -192,26 +192,45 @@ mod compat {
     #[derive(Debug)]
     pub(super) struct BoundBindGroupLayouts {
         entries: [Entry; hal::MAX_BIND_GROUPS],
-        rebind_start: usize,
+        dirty_mask: u32,
     }
 
     impl BoundBindGroupLayouts {
+        const ALL_MASK: u32 = {
+            assert!(hal::MAX_BIND_GROUPS <= u32::BITS as usize);
+            if hal::MAX_BIND_GROUPS == u32::BITS as usize {
+                u32::MAX
+            } else {
+                (1u32 << hal::MAX_BIND_GROUPS) - 1
+            }
+        };
+
         pub fn new() -> Self {
             Self {
                 entries: [const { Entry::empty() }; hal::MAX_BIND_GROUPS],
-                rebind_start: 0,
+                dirty_mask: 0,
             }
         }
 
-        /// Takes the start index of the bind group range to be rebound, and clears it.
-        pub fn take_rebind_start_index(&mut self) -> usize {
-            let start = self.rebind_start;
-            self.rebind_start = self.entries.len();
-            start
+        /// Takes the bitmask of bind groups to be rebound, and clears it.
+        pub fn take_dirty_mask(&mut self) -> u32 {
+            let mask = self.dirty_mask;
+            self.dirty_mask = 0;
+            mask
         }
 
-        pub fn update_rebind_start_index(&mut self, start_index: usize) {
-            self.rebind_start = self.rebind_start.min(start_index);
+        pub fn mark_dirty(&mut self, index: usize) {
+            self.dirty_mask |= 1u32 << index;
+        }
+
+        pub fn mark_dirty_from(&mut self, start_index: usize) {
+            if start_index < hal::MAX_BIND_GROUPS {
+                self.dirty_mask |= Self::ALL_MASK & !((1u32 << start_index) - 1);
+            }
+        }
+
+        pub fn is_valid_at(&self, index: usize) -> bool {
+            self.entries[index].is_valid()
         }
 
         pub fn update_expectations(&mut self, expectations: &[Option<Arc<BindGroupLayout>>]) {
@@ -244,13 +263,13 @@ mod compat {
             }
 
             if let Some(rebind_start_index) = rebind_start_index {
-                self.update_rebind_start_index(rebind_start_index);
+                self.mark_dirty_from(rebind_start_index);
             }
         }
 
         pub fn assign(&mut self, index: usize, value: Arc<BindGroupLayout>) {
             self.entries[index].assigned = Some(value);
-            self.update_rebind_start_index(index);
+            self.mark_dirty(index);
         }
 
         pub fn clear(&mut self, index: usize) {
@@ -378,7 +397,7 @@ impl Binder {
         if let Some(old) = old {
             // root constants are the base compatibility property
             if old.immediate_size != new.immediate_size {
-                self.manager.update_rebind_start_index(0);
+                self.manager.mark_dirty_from(0);
             }
         }
 
@@ -392,6 +411,14 @@ impl Binder {
         offsets: &[wgt::DynamicOffset],
     ) {
         let payload = &mut self.payloads[index];
+        if payload
+            .group
+            .as_ref()
+            .is_some_and(|existing| existing.is_equal(bind_group))
+            && payload.dynamic_offsets.as_slice() == offsets
+        {
+            return;
+        }
         payload.group = Some(bind_group.clone());
         payload.dynamic_offsets.clear();
         payload.dynamic_offsets.extend_from_slice(offsets);
@@ -431,26 +458,31 @@ impl Binder {
         self.manager.clear(index);
     }
 
-    /// Takes the start index of the bind group range to be rebound, and clears it.
-    pub(super) fn take_rebind_start_index(&mut self) -> usize {
-        self.manager.take_rebind_start_index()
+    /// Takes the bitmask of bind groups to be rebound, and clears it.
+    pub(super) fn take_dirty_mask(&mut self) -> u32 {
+        self.manager.take_dirty_mask()
     }
 
-    pub(super) fn list_valid_with_start(
+    pub(super) fn list_valid_with_mask(
         &self,
-        start: usize,
+        mut mask: u32,
     ) -> impl Iterator<Item = (usize, &Arc<BindGroup>, &[wgt::DynamicOffset])> + '_ {
         let payloads = &self.payloads;
-        self.manager
-            .list_valid()
-            .filter(move |i| *i >= start)
-            .map(move |index| {
-                (
-                    index,
-                    payloads[index].group.as_ref().unwrap(),
-                    payloads[index].dynamic_offsets.as_slice(),
-                )
-            })
+        let manager = &self.manager;
+        core::iter::from_fn(move || {
+            while mask != 0 {
+                let index = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if manager.is_valid_at(index) {
+                    return Some((
+                        index,
+                        payloads[index].group.as_ref().unwrap(),
+                        payloads[index].dynamic_offsets.as_slice(),
+                    ));
+                }
+            }
+            None
+        })
     }
 
     pub(super) fn last_assigned_index(&self) -> Option<usize> {
@@ -467,7 +499,14 @@ impl Binder {
     pub(super) fn list_valid(
         &self,
     ) -> impl Iterator<Item = (usize, &Arc<BindGroup>, &[wgt::DynamicOffset])> + '_ {
-        self.list_valid_with_start(0)
+        let payloads = &self.payloads;
+        self.manager.list_valid().map(move |index| {
+            (
+                index,
+                payloads[index].group.as_ref().unwrap(),
+                payloads[index].dynamic_offsets.as_slice(),
+            )
+        })
     }
 
     pub(super) fn check_compatibility<T: Labeled>(

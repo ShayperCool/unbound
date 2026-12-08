@@ -9,7 +9,7 @@ use hashbrown::hash_map::Entry;
 use crate::{
     device::{Device, DeviceError},
     init_tracker::*,
-    resource::{DestroyedResourceError, ParentDevice, RawResourceAccess, Texture, Trackable},
+    resource::{ParentDevice, RawResourceAccess, Texture, Trackable},
     snatch::SnatchGuard,
     track::{DeviceTracker, TextureTracker},
     FastHashMap,
@@ -48,6 +48,87 @@ impl CommandBufferTextureMemoryActions {
         self.discards.push(discard);
     }
 
+    pub(crate) fn has_discards(&self) -> bool {
+        !self.discards.is_empty()
+    }
+
+    pub(crate) fn overlaps_discard(
+        &self,
+        texture: &Arc<Texture>,
+        range: &TextureInitRange,
+    ) -> bool {
+        self.discards.iter().any(|d| {
+            d.texture.is_equal(texture)
+                && range.layer_range.contains(&d.layer)
+                && range.mip_range.contains(&d.mip_level)
+        })
+    }
+
+    pub(crate) fn overlaps_any_discard(&self, actions: &[TextureInitTrackerAction]) -> bool {
+        if self.discards.is_empty() {
+            return false;
+        }
+        actions.iter().any(|action| {
+            matches!(action.kind, MemoryInitKind::NeedsInitializedMemory)
+                && self.overlaps_discard(&action.texture, &action.range)
+        })
+    }
+
+    // Registers a TextureInitTrackerAction, appending any previously discarded
+    // surfaces that need to be initialized *immediately* into `out_clears`.
+    pub(crate) fn register_init_action_into(
+        &mut self,
+        action: &TextureInitTrackerAction,
+        out_clears: &mut SurfacesInDiscardState,
+    ) {
+        if !action.texture.is_fully_initialized() {
+            // Note that within a command buffer we may stack arbitrary memory init
+            // actions on the same texture. Since we react to them in sequence, they
+            // are going to be dropped again at queue submit.
+            self.init_actions.extend(
+                action
+                    .texture
+                    .initialization_status
+                    .read()
+                    .check_action(action),
+            );
+        }
+
+        // Most of the time `self.discards` is empty; skip scanning it completely.
+        if !self.discards.is_empty() {
+            let init_actions = &mut self.init_actions;
+            self.discards.retain(|discarded_surface| {
+                if discarded_surface.texture.is_equal(&action.texture)
+                    && action.range.layer_range.contains(&discarded_surface.layer)
+                    && action
+                        .range
+                        .mip_range
+                        .contains(&discarded_surface.mip_level)
+                {
+                    if let MemoryInitKind::NeedsInitializedMemory = action.kind {
+                        out_clears.push(discarded_surface.clone());
+
+                        // Mark surface as implicitly initialized (this is relevant
+                        // because it might have been uninitialized prior to
+                        // discarding).
+                        init_actions.push(TextureInitTrackerAction {
+                            texture: discarded_surface.texture.clone(),
+                            range: TextureInitRange {
+                                mip_range: discarded_surface.mip_level
+                                    ..(discarded_surface.mip_level + 1),
+                                layer_range: discarded_surface.layer..(discarded_surface.layer + 1),
+                            },
+                            kind: MemoryInitKind::ImplicitlyInitialized,
+                        });
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
     // Registers a TextureInitTrackerAction.
     // Returns previously discarded surface that need to be initialized *immediately* now.
     // Only returns a non-empty list if action is MemoryInitKind::NeedsInitializedMemory.
@@ -57,56 +138,7 @@ impl CommandBufferTextureMemoryActions {
         action: &TextureInitTrackerAction,
     ) -> SurfacesInDiscardState {
         let mut immediately_necessary_clears = SurfacesInDiscardState::new();
-
-        // Note that within a command buffer we may stack arbitrary memory init
-        // actions on the same texture Since we react to them in sequence, they
-        // are going to be dropped again at queue submit
-        //
-        // We don't need to add MemoryInitKind::NeedsInitializedMemory to
-        // init_actions if a surface is part of the discard list. But that would
-        // mean splitting up the action which is more than we'd win here.
-        self.init_actions.extend(
-            action
-                .texture
-                .initialization_status
-                .read()
-                .check_action(action),
-        );
-
-        // We expect very few discarded surfaces at any point in time which is
-        // why a simple linear search is likely best. (i.e. most of the time
-        // self.discards is empty!)
-        let init_actions = &mut self.init_actions;
-        self.discards.retain(|discarded_surface| {
-            if discarded_surface.texture.is_equal(&action.texture)
-                && action.range.layer_range.contains(&discarded_surface.layer)
-                && action
-                    .range
-                    .mip_range
-                    .contains(&discarded_surface.mip_level)
-            {
-                if let MemoryInitKind::NeedsInitializedMemory = action.kind {
-                    immediately_necessary_clears.push(discarded_surface.clone());
-
-                    // Mark surface as implicitly initialized (this is relevant
-                    // because it might have been uninitialized prior to
-                    // discarding
-                    init_actions.push(TextureInitTrackerAction {
-                        texture: discarded_surface.texture.clone(),
-                        range: TextureInitRange {
-                            mip_range: discarded_surface.mip_level
-                                ..(discarded_surface.mip_level + 1),
-                            layer_range: discarded_surface.layer..(discarded_surface.layer + 1),
-                        },
-                        kind: MemoryInitKind::ImplicitlyInitialized,
-                    });
-                }
-                false
-            } else {
-                true
-            }
-        });
-
+        self.register_init_action_into(action, &mut immediately_necessary_clears);
         immediately_necessary_clears
     }
 
@@ -162,7 +194,8 @@ impl BakedCommands {
         &mut self,
         device_tracker: &mut DeviceTracker,
         snatch_guard: &SnatchGuard<'_>,
-    ) -> Result<(), DestroyedResourceError> {
+        transit_label: Option<&str>,
+    ) -> Result<(), crate::device::queue::QueueSubmitError> {
         profiling::scope!("initialize_buffer_memory");
 
         // Gather init ranges for each buffer so we can collapse them.
@@ -182,7 +215,9 @@ impl BakedCommands {
             let uninitialized_ranges = initialization_status.drain(buffer_use.range.start..end);
 
             match buffer_use.kind {
-                MemoryInitKind::ImplicitlyInitialized => {}
+                MemoryInitKind::ImplicitlyInitialized => {
+                    drop(uninitialized_ranges);
+                }
                 MemoryInitKind::NeedsInitializedMemory => {
                     match uninitialized_ranges_per_buffer.entry(buffer_use.buffer.tracker_index()) {
                         Entry::Vacant(e) => {
@@ -197,9 +232,15 @@ impl BakedCommands {
                     }
                 }
             }
+            buffer_use
+                .buffer
+                .sync_initialized_flag(&initialization_status);
         }
 
         for (buffer, mut ranges) in uninitialized_ranges_per_buffer.into_values() {
+            if ranges.is_empty() {
+                continue;
+            }
             // Collapse touching ranges.
             ranges.sort_by_key(|r| r.start);
             for i in (1..ranges.len()).rev() {
@@ -209,6 +250,10 @@ impl BakedCommands {
                     ranges[i - 1].end = ranges[i].end;
                     ranges.swap_remove(i); // Ordering not important at this point
                 }
+            }
+
+            if !self.encoder.is_open {
+                self.encoder.open_pass(transit_label)?;
             }
 
             // Don't do use_replace since the buffer may already no longer have
@@ -263,7 +308,8 @@ impl BakedCommands {
         device_tracker: &mut DeviceTracker,
         device: &Device,
         snatch_guard: &SnatchGuard<'_>,
-    ) -> Result<(), DestroyedResourceError> {
+        transit_label: Option<&str>,
+    ) -> Result<(), crate::device::queue::QueueSubmitError> {
         profiling::scope!("initialize_texture_memory");
 
         let mut ranges: Vec<TextureInitRange> = Vec::new();
@@ -294,9 +340,15 @@ impl BakedCommands {
                     }
                 }
             }
+            texture_use
+                .texture
+                .sync_initialized_flag(&initialization_status);
 
             // TODO: Could we attempt some range collapsing here?
             for range in ranges.drain(..) {
+                if !self.encoder.is_open {
+                    self.encoder.open_pass(transit_label)?;
+                }
                 let clear_result = clear_texture(
                     &texture_use.texture,
                     range,
@@ -312,7 +364,7 @@ impl BakedCommands {
                 // and now, this is out of our control so we have to handle
                 // it gracefully.
                 if let Err(ClearError::DestroyedResource(e)) = clear_result {
-                    return Err(e);
+                    return Err(e.into());
                 }
 
                 // Other errors are unexpected.
@@ -326,11 +378,9 @@ impl BakedCommands {
         // cmdbuf start, we discard init states for textures it left discarded
         // after its execution.
         for surface_discard in self.texture_memory_actions.discards.iter() {
-            surface_discard
-                .texture
-                .initialization_status
-                .write()
-                .discard(surface_discard.mip_level, surface_discard.layer);
+            let mut status = surface_discard.texture.initialization_status.write();
+            surface_discard.texture.mark_uninitialized();
+            status.discard(surface_discard.mip_level, surface_discard.layer);
         }
 
         Ok(())

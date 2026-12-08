@@ -181,8 +181,17 @@ where
 {
     pub(crate) fn new(size: Idx) -> Self {
         Self {
-            uninitialized_ranges: iter::once(Idx::default()..size).collect(),
+            uninitialized_ranges: if size > Idx::default() {
+                iter::once(Idx::default()..size).collect()
+            } else {
+                SmallVec::new()
+            },
         }
+    }
+
+    /// Returns `true` if there are no remaining uninitialized ranges.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.uninitialized_ranges.is_empty()
     }
 
     /// Checks for uninitialized ranges within a given query range.

@@ -2297,6 +2297,56 @@ impl Global {
     }
 }
 
+fn render_pass_overlaps_discards(
+    color_attachments: &[Option<ArcRenderPassColorAttachment>],
+    depth_stencil_attachment: Option<&ResolvedRenderPassDepthStencilAttachment<Arc<TextureView>>>,
+    commands: &[ArcRenderCommand],
+    texture_memory_actions: &CommandBufferTextureMemoryActions,
+) -> bool {
+    if !texture_memory_actions.has_discards() {
+        return false;
+    }
+    if let Some(ds) = depth_stencil_attachment {
+        if (ds.depth.load_op() == LoadOp::Load || ds.stencil.load_op() == LoadOp::Load)
+            && texture_memory_actions.overlaps_discard(
+                &ds.view.parent,
+                &TextureInitRange::from(ds.view.selector.clone()),
+            )
+        {
+            return true;
+        }
+    }
+    for at in color_attachments.iter().flatten() {
+        if matches!(at.load_op, LoadOp::Load)
+            && texture_memory_actions.overlaps_discard(
+                &at.view.parent,
+                &TextureInitRange::from(at.view.selector.clone()),
+            )
+        {
+            return true;
+        }
+    }
+    commands.iter().any(|cmd| match cmd {
+        ArcRenderCommand::SetBindGroup {
+            bind_group: Some(bg),
+            ..
+        } => texture_memory_actions.overlaps_any_discard(&bg.texture_init_actions),
+        ArcRenderCommand::ExecuteBundle(_) => true,
+        _ => false,
+    })
+}
+
+fn render_pass_has_indirect_or_bundle(commands: &[ArcRenderCommand]) -> bool {
+    commands.iter().any(|cmd| {
+        matches!(
+            cmd,
+            ArcRenderCommand::DrawIndirect { .. }
+                | ArcRenderCommand::MultiDrawIndirectCount { .. }
+                | ArcRenderCommand::ExecuteBundle(_)
+        )
+    })
+}
+
 pub(super) fn encode_render_pass(
     parent_state: &mut EncodingState<InnerCommandEncoder>,
     mut base: BasePass<ArcRenderCommand, Infallible>,
@@ -2311,20 +2361,43 @@ pub(super) fn encode_render_pass(
     let pass_scope = PassErrorScope::Pass;
 
     let device = parent_state.device;
+    let is_metal = device.backend() == wgt::Backend::Metal;
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
-    // We automatically keep extending command buffers over time, and because
-    // we want to insert a command buffer _before_ what we're about to record,
-    // we need to make sure to close the previous one.
-    parent_state
-        .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    // Metal tracks hazards automatically across encoders within one MTLCommandBuffer
+    // and its HAL `transition_buffers`/`transition_textures`/`reset_queries` are no-ops.
+    // When neither discard fixups nor indirect draw validation can be injected before
+    // this pass, encode directly into the currently open HAL command buffer.
+    let can_reuse_open_encoder = is_metal
+        && *parent_state.debug_scope_depth == 0
+        && !render_pass_overlaps_discards(
+            &color_attachments,
+            depth_stencil_attachment.as_ref(),
+            &base.commands,
+            parent_state.texture_memory_actions,
+        )
+        && !(device.indirect_validation.is_some()
+            && render_pass_has_indirect_or_bundle(&base.commands));
+
+    let raw_encoder = if can_reuse_open_encoder {
+        parent_state
+            .raw_encoder
+            .open_if_closed()
+            .map_pass_err(pass_scope)?
+    } else {
+        // We automatically keep extending command buffers over time, and because
+        // we want to insert a command buffer _before_ what we're about to record,
+        // we need to make sure to close the previous one.
+        parent_state
+            .raw_encoder
+            .close_if_open()
+            .map_pass_err(pass_scope)?;
+        parent_state
+            .raw_encoder
+            .open_pass(base.label.as_deref())
+            .map_pass_err(pass_scope)?
+    };
 
     let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
         let mut pending_query_resets = QueryResetMap::new();
@@ -2725,14 +2798,33 @@ pub(super) fn encode_render_pass(
 
         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
 
-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        if !can_reuse_open_encoder {
+            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        }
         (trackers, pending_discard_init_fixups, pending_query_resets)
     };
 
     let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
 
-    {
+    if can_reuse_open_encoder {
+        debug_assert!(pending_discard_init_fixups.is_empty());
+        debug_assert!(indirect_draw_validation_batcher.is_empty());
+        pending_query_resets
+            .validate_not_destroyed(parent_state.snatch_guard)
+            .map_pass_err(pass_scope)?;
+        tracker.buffers.set_from_usage_scope(&scope.buffers);
+        tracker.textures.set_from_usage_scope(&scope.textures);
+        tracker.buffers.clear_pending_transitions();
+        tracker.textures.clear_pending_transitions();
+        return Ok(());
+    }
+
+    let has_non_barrier_pre_pass = !pending_discard_init_fixups.is_empty()
+        || (!is_metal && !pending_query_resets.is_empty())
+        || (device.indirect_validation.is_some() && !indirect_draw_validation_batcher.is_empty());
+
+    if has_non_barrier_pre_pass {
         let transit = encoder
             .open_pass(hal_label(
                 Some("(wgpu internal) Pre Pass"),
@@ -2772,9 +2864,45 @@ pub(super) fn encode_render_pass(
                 )
                 .map_pass_err(pass_scope)?;
         }
-    }
 
-    encoder.close_and_swap().map_pass_err(pass_scope)?;
+        encoder.close_and_swap().map_pass_err(pass_scope)?;
+    } else {
+        pending_query_resets
+            .validate_not_destroyed(parent_state.snatch_guard)
+            .map_pass_err(pass_scope)?;
+        tracker.buffers.set_from_usage_scope(&scope.buffers);
+        tracker.textures.set_from_usage_scope(&scope.textures);
+        if is_metal {
+            tracker.buffers.clear_pending_transitions();
+            tracker.textures.clear_pending_transitions();
+        } else {
+            let buffer_barriers = tracker
+                .buffers
+                .drain_transitions(parent_state.snatch_guard)
+                .collect::<Vec<_>>();
+            let (transitions, textures) = tracker
+                .textures
+                .drain_transitions(parent_state.snatch_guard);
+            let texture_barriers = transitions
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| p.into_hal(textures[i].unwrap().raw()))
+                .collect::<Vec<_>>();
+            if !buffer_barriers.is_empty() || !texture_barriers.is_empty() {
+                let transit = encoder
+                    .open_pass(hal_label(
+                        Some("(wgpu internal) Pre Pass"),
+                        device.instance_flags,
+                    ))
+                    .map_pass_err(pass_scope)?;
+                unsafe {
+                    transit.transition_buffers(&buffer_barriers);
+                    transit.transition_textures(&texture_barriers);
+                }
+                encoder.close_and_swap().map_pass_err(pass_scope)?;
+            }
+        }
+    }
 
     Ok(())
 }
@@ -2882,13 +3010,12 @@ fn set_index_buffer(
     let end = offset + resolved_size;
     state.index.update_buffer(offset..end, index_format);
 
-    state.pass.base.buffer_memory_init_actions.extend(
-        buffer.initialization_status.read().create_action(
-            &buffer,
-            offset..end,
-            MemoryInitKind::NeedsInitializedMemory,
-        ),
-    );
+    if let Some(action) = buffer.create_init_action(
+        offset..end,
+        MemoryInitKind::NeedsInitializedMemory,
+    ) {
+        state.pass.base.buffer_memory_init_actions.push(action);
+    }
 
     unsafe {
         hal::DynCommandEncoder::set_index_buffer(
@@ -2945,13 +3072,12 @@ fn set_vertex_buffer(
             .buffers
             .merge_single(&buffer, wgt::BufferUses::VERTEX)?;
 
-        state.pass.base.buffer_memory_init_actions.extend(
-            buffer.initialization_status.read().create_action(
-                &buffer,
-                buffer_range.clone(),
-                MemoryInitKind::NeedsInitializedMemory,
-            ),
-        );
+        if let Some(action) = buffer.create_init_action(
+            buffer_range.clone(),
+            MemoryInitKind::NeedsInitializedMemory,
+        ) {
+            state.pass.base.buffer_memory_init_actions.push(action);
+        }
 
         state
             .vertex
@@ -3595,26 +3721,17 @@ fn execute_bundle(
         );
     }
 
-    state.pass.base.buffer_memory_init_actions.extend(
-        bundle
-            .buffer_memory_init_actions
-            .iter()
-            .filter_map(|action| {
-                action
-                    .buffer
-                    .initialization_status
-                    .read()
-                    .check_action(action)
-            }),
-    );
+    for action in bundle.buffer_memory_init_actions.iter() {
+        if let Some(pending) = action.buffer.check_init_action(action) {
+            state.pass.base.buffer_memory_init_actions.push(pending);
+        }
+    }
     for action in bundle.texture_memory_init_actions.iter() {
-        state.pass.pending_discard_init_fixups.extend(
-            state
-                .pass
-                .base
-                .texture_memory_actions
-                .register_init_action(action),
-        );
+        state
+            .pass
+            .base
+            .texture_memory_actions
+            .register_init_action_into(action, &mut state.pass.pending_discard_init_fixups);
     }
 
     unsafe {

@@ -34,8 +34,12 @@ impl<T: Clone> ResourceMetadata<T> {
         resize_bitvec(&mut self.owned, size);
     }
 
-    pub(super) fn clear(&mut self) {
-        self.resources.clear();
+    pub(super) fn clear_preserving_size(&mut self) {
+        for index in iterate_bitvec_indices(&self.owned) {
+            unsafe {
+                *self.resources.get_unchecked_mut(index) = None;
+            }
+        }
         self.owned.fill(false);
     }
 

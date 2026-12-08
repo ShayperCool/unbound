@@ -671,6 +671,12 @@ impl Tracker {
         }
     }
 
+    /// Resets stateful buffer and texture trackers while preserving allocated capacities.
+    pub fn clear_stateful_preserving_size(&mut self) {
+        self.buffers.clear_preserving_size();
+        self.textures.clear_preserving_size();
+    }
+
     /// Iterates through all resources in the given bind group and adopts
     /// the state given for those resources in the UsageScope. It also
     /// removes all touched resources from the usage scope.

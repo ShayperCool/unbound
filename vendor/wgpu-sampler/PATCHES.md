@@ -13,7 +13,8 @@ The SHA-256 values below identify the published `.crate` archives and are checke
 `reproduce.py` finishes with `native-vulkan-depth-pass.patch`, then `gl-present-wait.patch`,
 `native-layout-gap-rebind.patch`, `gl-context-pin.patch`, `native-metal-packed-formats.patch`,
 `native-texture-swizzle.patch`, `native-metal-anisotropic-nearest-mip.patch`,
-`native-geom-tess-conservative.patch`, and `native-metal-pso-binary-archive.patch`, after applying
+`native-geom-tess-conservative.patch`, `native-metal-pso-binary-archive.patch`, and
+`native-metal-prepass-cb-coalesce.patch`, after applying
 `native-lod-bias.patch`, `gl-device.patch`,
 `native-mirror-clamp.patch`, `native-depth-state.patch`,
 `native-external-texture.patch`, `native-gl-mirror-clamp.patch`,
@@ -418,3 +419,49 @@ a persistent `MTLBinaryArchive`.
 
 Verified on macOS arm64 Metal (`crates/unbound-app/src/render/metal_pso_cache.rs` unit tests and
 macOS Metal rendering probes).
+
+## Pre-pass elision, Metal CB/compute coalescing, and bind-group/init tracking (`native-metal-prepass-cb-coalesce.patch`)
+
+Reduces command-buffer and per-draw encoding overhead in `wgpu-core` and `wgpu-hal::metal` without
+altering public WebGPU APIs or cross-backend barrier/zero-init semantics.
+
+- **Empty pre-pass and transition CB elision (`wgpu-core/src/command/{compute.rs,render.rs,memory_init.rs,query.rs}`, `indirect_validation/draw.rs`, `device/queue.rs`):**
+  - Skips opening `(wgpu internal) Pre Pass`, `(wgpu internal) Transit`, and `(wgpu internal) Present`
+    HAL command buffers when there are no discard fixups, no query resets, no indirect-validation
+    batches, and no buffer/texture barriers (and on Metal where HAL barriers and query resets are
+    no-ops).
+  - Still validates query-set liveness (`QueryResetMap::validate_not_destroyed`) and updates
+    tracker states identically.
+- **Metal command-buffer coalescing (`wgpu-core/src/command/{mod.rs,compute.rs,render.rs}`):**
+  - On `wgt::Backend::Metal`, keeps a single HAL `CommandEncoder` (`MTLCommandBuffer`) open across
+    sequential compute passes, render passes, and copies whenever `*debug_scope_depth == 0`, no
+    attachment or bound texture overlaps `texture_memory_actions.discards`, and (for render passes)
+    no `DrawIndirect`/`MultiDrawIndirectCount`/`ExecuteBundle` is present when
+    `device.indirect_validation.is_some()`.
+  - Reuses one `intermediate_trackers` across compute passes in `CommandEncoder::encode_commands`
+    with sparse `clear_preserving_size` (`track/{metadata.rs,buffer.rs,texture.rs,mod.rs,stateless.rs}`)
+    and avoids barrier `Vec` allocations on Metal (`clear_pending_transitions`).
+- **Metal serial compute-encoder coalescing and split-borrow bind-group updates (`wgpu-hal/src/metal/{mod.rs,command.rs}`):**
+  - Lazily keeps an open `MTLDispatchTypeSerial` `MTLComputeCommandEncoder` across consecutive
+    timestamp-free buffer-only compute passes; immediately ends the compute encoder on pass exit
+    whenever textures (`group.counters.cs.textures > 0`), bindless `resources_to_use`, or
+    timestamps were touched, and skips allocating `MTLComputePassDescriptor` when no timestamps are
+    requested.
+  - Uses split borrows (`update_bind_group_state_split`) to avoid cloning retained encoder handles
+    and skips stages with zero bindings in the group.
+- **Per-group bind-group dirty mask (`wgpu-core/src/command/{bind.rs,pass.rs,bundle.rs}`):**
+  - Replaces `BoundBindGroupLayouts::rebind_start` with a per-slot `dirty_mask: u32`. Assigning a
+    bind group marks only its slot dirty (and skips identical `(bind_group, dynamic_offsets)`
+    rebinds), while layout expectation changes (including gaps from `native-layout-gap-rebind.patch`)
+    and `immediate_size` changes still call `mark_dirty_from(idx)` so Vulkan descriptor-set
+    compatibility rules are preserved.
+- **Lock-free memory-initialization fast path (`wgpu-core/src/resource.rs`, `init_tracker/{mod.rs,texture.rs}`, `command/memory_init.rs`, `device/{mod.rs,queue.rs,resource.rs}`):**
+  - Mirrors `initialization_status` completeness in an `AtomicBool` (`fully_initialized`) on `Buffer`
+    and `Texture`, updated strictly while holding `initialization_status.write()` (and cleared to
+    `false` before `Texture::mark_uninitialized()` discards surfaces).
+  - `CommandBufferTextureMemoryActions::register_init_action_into` short-circuits `RwLock::read()`
+    and mip iteration when `is_fully_initialized()` and skips `discards.retain` when `discards` is
+    empty.
+
+Verified by `wgpu-core` unit tests, `crates/unbound-app/src/render/metal_cb_tests.rs`,
+`crates/unbound-app/src/render/layout_gpu_tests.rs`, and macOS Metal parity probes.

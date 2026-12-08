@@ -142,43 +142,43 @@ where
 /// See the compute pass version of `State::flush_bindings` for an explanation
 /// of some differences in handling the two types of passes.
 pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), DestroyedResourceError> {
-    let start = state.binder.take_rebind_start_index();
-    let entries = state.binder.list_valid_with_start(start);
+    let dirty_mask = state.binder.take_dirty_mask();
+    if dirty_mask == 0 {
+        return Ok(());
+    }
+    let entries = state.binder.list_valid_with_mask(dirty_mask);
     let pipeline_layout = state.binder.pipeline_layout.as_ref().unwrap();
+    let raw_layout = pipeline_layout
+        .raw()
+        .expect("Pipeline layout should be valid at this point");
 
     for (i, bind_group, dynamic_offsets) in entries {
-        state.base.buffer_memory_init_actions.extend(
-            bind_group.buffer_init_actions.iter().filter_map(|action| {
-                action
-                    .buffer
-                    .initialization_status
-                    .read()
-                    .check_action(action)
-            }),
-        );
+        for action in bind_group.buffer_init_actions.iter() {
+            if let Some(pending) = action.buffer.check_init_action(action) {
+                state.base.buffer_memory_init_actions.push(pending);
+            }
+        }
         for action in bind_group.texture_init_actions.iter() {
-            state.pending_discard_init_fixups.extend(
-                state
-                    .base
-                    .texture_memory_actions
-                    .register_init_action(action),
+            state.base.texture_memory_actions.register_init_action_into(
+                action,
+                &mut state.pending_discard_init_fixups,
             );
         }
 
-        let used_resource = bind_group
-            .used
-            .acceleration_structures
-            .into_iter()
-            .map(|tlas| crate::ray_tracing::AsAction::UseTlas(tlas.clone()));
+        if !bind_group.used.acceleration_structures.is_empty() {
+            let used_resource = bind_group
+                .used
+                .acceleration_structures
+                .into_iter()
+                .map(|tlas| crate::ray_tracing::AsAction::UseTlas(tlas.clone()));
 
-        state.base.as_actions.extend(used_resource);
+            state.base.as_actions.extend(used_resource);
+        }
 
         let raw_bg = bind_group.try_raw(state.base.snatch_guard)?;
         unsafe {
             state.base.raw_encoder.set_bind_group(
-                pipeline_layout
-                    .raw()
-                    .expect("Pipeline layout should be valid at this point"),
+                raw_layout,
                 i as u32,
                 raw_bg,
                 dynamic_offsets,

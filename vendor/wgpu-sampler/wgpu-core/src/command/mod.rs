@@ -1068,28 +1068,43 @@ impl CommandEncoder {
         }
     }
 
-    pub(crate) fn insert_barriers_from_device_tracker(
-        raw: &mut dyn hal::DynCommandEncoder,
+    pub(crate) fn insert_barriers_from_device_tracker_lazy(
+        encoder: &mut InnerCommandEncoder,
         base: &mut DeviceTracker,
         head: &Tracker,
         snatch_guard: &SnatchGuard,
-    ) {
+        transit_label: Option<&str>,
+        skip_hal_barriers: bool,
+    ) -> Result<(), DeviceError> {
         profiling::scope!("insert_barriers_from_device_tracker");
 
         let buffer_barriers = base
             .buffers
-            .set_from_tracker_and_drain_transitions(&head.buffers, snatch_guard)
-            .collect::<Vec<_>>();
-
+            .set_from_tracker_and_drain_transitions(&head.buffers, snatch_guard);
         let texture_barriers = base
             .textures
-            .set_from_tracker_and_drain_transitions(&head.textures, snatch_guard)
-            .collect::<Vec<_>>();
+            .set_from_tracker_and_drain_transitions(&head.textures, snatch_guard);
 
-        unsafe {
-            raw.transition_buffers(&buffer_barriers);
-            raw.transition_textures(&texture_barriers);
+        if skip_hal_barriers {
+            buffer_barriers.for_each(drop);
+            texture_barriers.for_each(drop);
+            return Ok(());
         }
+
+        let buffer_barriers = buffer_barriers.collect::<Vec<_>>();
+        let texture_barriers = texture_barriers.collect::<Vec<_>>();
+        if buffer_barriers.is_empty() && texture_barriers.is_empty() {
+            return Ok(());
+        }
+
+        if !encoder.is_open {
+            encoder.open_pass(transit_label)?;
+        }
+        unsafe {
+            encoder.raw.transition_buffers(&buffer_barriers);
+            encoder.raw.transition_textures(&texture_barriers);
+        }
+        Ok(())
     }
 
     fn encode_commands(
@@ -1117,6 +1132,8 @@ impl CommandEncoder {
                     .collect(),
             );
         }
+
+        let mut compute_intermediate_trackers: Option<Tracker> = None;
 
         for command in commands {
             if matches!(
@@ -1186,7 +1203,18 @@ impl CommandEncoder {
                             "Begin encoding compute pass with '{}' label",
                             pass.label.as_deref().unwrap_or("")
                         );
-                        let res = compute::encode_compute_pass(&mut state, pass, timestamp_writes);
+                        let intermediate_trackers = compute_intermediate_trackers.get_or_insert_with(|| {
+                            Tracker::new(
+                                device.ordered_buffer_usages,
+                                device.ordered_texture_usages,
+                            )
+                        });
+                        let res = compute::encode_compute_pass(
+                            &mut state,
+                            pass,
+                            timestamp_writes,
+                            intermediate_trackers,
+                        );
                         match res.as_ref() {
                             Err(err) => {
                                 api_log!("Finished encoding compute pass ({err:?})")

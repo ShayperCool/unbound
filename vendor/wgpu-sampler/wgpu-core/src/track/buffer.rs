@@ -92,8 +92,12 @@ impl BufferUsageScope {
         self.metadata.tracker_assert_in_bounds(index);
     }
     pub fn clear(&mut self) {
-        self.state.clear();
-        self.metadata.clear();
+        for index in self.metadata.owned_indices() {
+            unsafe {
+                *self.state.get_unchecked_mut(index) = BufferUses::empty();
+            }
+        }
+        self.metadata.clear_preserving_size();
     }
 
     /// Sets the size of all the vectors inside the tracker.
@@ -335,6 +339,23 @@ impl BufferTracker {
     /// Returns a list of all buffers tracked.
     pub fn used_resources(&self) -> impl Iterator<Item = &Arc<Buffer>> + '_ {
         self.metadata.owned_resources()
+    }
+
+    /// Clears all pending transitions without building HAL barrier structs.
+    pub fn clear_pending_transitions(&mut self) {
+        self.temp.clear();
+    }
+
+    /// Resets all tracked buffer states while preserving allocated vector lengths.
+    pub fn clear_preserving_size(&mut self) {
+        for index in self.metadata.owned_indices() {
+            unsafe {
+                *self.start.get_unchecked_mut(index) = BufferUses::empty();
+                *self.end.get_unchecked_mut(index) = BufferUses::empty();
+            }
+        }
+        self.metadata.clear_preserving_size();
+        self.temp.clear();
     }
 
     /// Drains all currently pending transitions.

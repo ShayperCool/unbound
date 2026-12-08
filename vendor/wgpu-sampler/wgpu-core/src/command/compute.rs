@@ -262,7 +262,7 @@ impl WebGpuError for ComputePassError {
     }
 }
 
-struct State<'scope, 'snatch_guard, 'cmd_enc> {
+struct State<'scope, 'snatch_guard, 'cmd_enc, 'intermediate> {
     pipeline: Option<Arc<ComputePipeline>>,
 
     pass: pass::PassState<'scope, 'snatch_guard, 'cmd_enc>,
@@ -275,10 +275,12 @@ struct State<'scope, 'snatch_guard, 'cmd_enc> {
     /// Checked against the pipeline's required slots before each dispatch.
     immediate_slots_set: naga::valid::ImmediateSlots,
 
-    intermediate_trackers: Tracker,
+    intermediate_trackers: &'intermediate mut Tracker,
 }
 
-impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
+impl<'scope, 'snatch_guard, 'cmd_enc, 'intermediate>
+    State<'scope, 'snatch_guard, 'cmd_enc, 'intermediate>
+{
     fn is_ready(&self) -> Result<(), DispatchError> {
         if let Some(pipeline) = self.pipeline.as_ref() {
             self.pass.binder.check_compatibility(pipeline.as_ref())?;
@@ -382,11 +384,18 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
 
         flush_bindings_helper(&mut self.pass)?;
 
-        CommandEncoder::drain_barriers(
-            self.pass.base.raw_encoder,
-            &mut self.intermediate_trackers,
-            self.pass.base.snatch_guard,
-        );
+        if self.pass.base.device.backend() == wgt::Backend::Metal {
+            self.intermediate_trackers.buffers.clear_pending_transitions();
+            self.intermediate_trackers
+                .textures
+                .clear_pending_transitions();
+        } else {
+            CommandEncoder::drain_barriers(
+                self.pass.base.raw_encoder,
+                self.intermediate_trackers,
+                self.pass.base.snatch_guard,
+            );
+        }
         Ok(())
     }
 }
@@ -447,11 +456,22 @@ fn transition_resources(
         .set_and_remove_from_usage_scope_sparse(&mut state.pass.scope.textures, &textures);
 
     // Record any needed barriers based on tracker data
-    CommandEncoder::drain_barriers(
-        state.pass.base.raw_encoder,
-        &mut state.intermediate_trackers,
-        state.pass.base.snatch_guard,
-    );
+    if state.pass.base.device.backend() == wgt::Backend::Metal {
+        state
+            .intermediate_trackers
+            .buffers
+            .clear_pending_transitions();
+        state
+            .intermediate_trackers
+            .textures
+            .clear_pending_transitions();
+    } else {
+        CommandEncoder::drain_barriers(
+            state.pass.base.raw_encoder,
+            state.intermediate_trackers,
+            state.pass.base.snatch_guard,
+        );
+    }
     Ok(())
 }
 
@@ -654,26 +674,62 @@ impl Global {
     }
 }
 
+fn compute_pass_overlaps_discards(
+    commands: &[ArcComputeCommand],
+    texture_memory_actions: &super::memory_init::CommandBufferTextureMemoryActions,
+) -> bool {
+    if !texture_memory_actions.has_discards() {
+        return false;
+    }
+    commands.iter().any(|cmd| match cmd {
+        ArcComputeCommand::SetBindGroup {
+            bind_group: Some(bg),
+            ..
+        } => texture_memory_actions.overlaps_any_discard(&bg.texture_init_actions),
+        _ => false,
+    })
+}
+
 pub(super) fn encode_compute_pass(
     parent_state: &mut EncodingState<InnerCommandEncoder>,
     mut base: BasePass<ArcComputeCommand, Infallible>,
     mut timestamp_writes: Option<ArcPassTimestampWrites>,
+    intermediate_trackers: &mut Tracker,
 ) -> Result<(), ComputePassError> {
     let pass_scope = PassErrorScope::Pass;
 
     let device = parent_state.device;
+    let is_metal = device.backend() == wgt::Backend::Metal;
 
-    // We automatically keep extending command buffers over time, and because
-    // we want to insert a command buffer _before_ what we're about to record,
-    // we need to make sure to close the previous one.
-    parent_state
-        .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    intermediate_trackers.clear_stateful_preserving_size();
+
+    // Metal tracks hazards automatically across encoders within one MTLCommandBuffer
+    // and its HAL `transition_buffers`/`transition_textures`/`reset_queries` are no-ops.
+    // When no discarded-surface fixup can be triggered before this pass, we can encode
+    // directly into the currently open HAL command buffer without closing/reopening it
+    // or emitting a separate `(wgpu internal) Pre Pass` command buffer.
+    let can_reuse_open_encoder = is_metal
+        && *parent_state.debug_scope_depth == 0
+        && !compute_pass_overlaps_discards(&base.commands, parent_state.texture_memory_actions);
+
+    let raw_encoder = if can_reuse_open_encoder {
+        parent_state
+            .raw_encoder
+            .open_if_closed()
+            .map_pass_err(pass_scope)?
+    } else {
+        // We automatically keep extending command buffers over time, and because
+        // we want to insert a command buffer _before_ what we're about to record,
+        // we need to make sure to close the previous one.
+        parent_state
+            .raw_encoder
+            .close_if_open()
+            .map_pass_err(pass_scope)?;
+        parent_state
+            .raw_encoder
+            .open_pass(base.label.as_deref())
+            .map_pass_err(pass_scope)?
+    };
 
     let mut debug_scope_depth = 0;
 
@@ -708,10 +764,7 @@ pub(super) fn encode_compute_pass(
 
         immediate_slots_set: Default::default(),
 
-        intermediate_trackers: Tracker::new(
-            device.ordered_buffer_usages,
-            device.ordered_texture_usages,
-        ),
+        intermediate_trackers,
     };
 
     let indices = &device.tracker_indices;
@@ -920,42 +973,104 @@ pub(super) fn encode_compute_pass(
             pending_discard_init_fixups,
             ..
         },
-        intermediate_trackers,
         ..
     } = state;
+
+    if can_reuse_open_encoder {
+        debug_assert!(pending_discard_init_fixups.is_empty());
+        parent_state
+            .tracker
+            .buffers
+            .set_from_tracker(&intermediate_trackers.buffers);
+        parent_state
+            .tracker
+            .textures
+            .set_from_tracker(&intermediate_trackers.textures);
+        parent_state.tracker.buffers.clear_pending_transitions();
+        parent_state.tracker.textures.clear_pending_transitions();
+        intermediate_trackers.clear_stateful_preserving_size();
+        return Ok(());
+    }
 
     // Stop the current command encoder.
     parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
 
-    // Create a new command encoder, which we will insert _before_ the body of the compute pass.
-    //
-    // Use that buffer to insert barriers and clear discarded images.
-    let transit = parent_state
-        .raw_encoder
-        .open_pass(hal_label(
-            Some("(wgpu internal) Pre Pass"),
-            device.instance_flags,
-        ))
-        .map_pass_err(pass_scope)?;
-    fixup_discarded_surfaces(
-        pending_discard_init_fixups.into_iter(),
-        transit,
-        &mut parent_state.tracker.textures,
-        device,
-        parent_state.snatch_guard,
-    );
-    CommandEncoder::insert_barriers_from_tracker(
-        transit,
-        parent_state.tracker,
-        &intermediate_trackers,
-        parent_state.snatch_guard,
-    );
-    // Close the command encoder, and swap it with the previous.
-    parent_state
-        .raw_encoder
-        .close_and_swap()
-        .map_pass_err(pass_scope)?;
+    // Create a new command encoder, which we will insert _before_ the body of the compute pass,
+    // only when there is actual pre-pass work (discard fixups or non-empty backend barriers).
+    if !pending_discard_init_fixups.is_empty() {
+        let transit = parent_state
+            .raw_encoder
+            .open_pass(hal_label(
+                Some("(wgpu internal) Pre Pass"),
+                device.instance_flags,
+            ))
+            .map_pass_err(pass_scope)?;
+        fixup_discarded_surfaces(
+            pending_discard_init_fixups.into_iter(),
+            transit,
+            &mut parent_state.tracker.textures,
+            device,
+            parent_state.snatch_guard,
+        );
+        CommandEncoder::insert_barriers_from_tracker(
+            transit,
+            parent_state.tracker,
+            intermediate_trackers,
+            parent_state.snatch_guard,
+        );
+        // Close the command encoder, and swap it with the previous.
+        parent_state
+            .raw_encoder
+            .close_and_swap()
+            .map_pass_err(pass_scope)?;
+    } else {
+        parent_state
+            .tracker
+            .buffers
+            .set_from_tracker(&intermediate_trackers.buffers);
+        parent_state
+            .tracker
+            .textures
+            .set_from_tracker(&intermediate_trackers.textures);
+        if is_metal {
+            parent_state.tracker.buffers.clear_pending_transitions();
+            parent_state.tracker.textures.clear_pending_transitions();
+        } else {
+            let buffer_barriers = parent_state
+                .tracker
+                .buffers
+                .drain_transitions(parent_state.snatch_guard)
+                .collect::<Vec<_>>();
+            let (transitions, textures) = parent_state
+                .tracker
+                .textures
+                .drain_transitions(parent_state.snatch_guard);
+            let texture_barriers = transitions
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| p.into_hal(textures[i].unwrap().raw()))
+                .collect::<Vec<_>>();
+            if !buffer_barriers.is_empty() || !texture_barriers.is_empty() {
+                let transit = parent_state
+                    .raw_encoder
+                    .open_pass(hal_label(
+                        Some("(wgpu internal) Pre Pass"),
+                        device.instance_flags,
+                    ))
+                    .map_pass_err(pass_scope)?;
+                unsafe {
+                    transit.transition_buffers(&buffer_barriers);
+                    transit.transition_textures(&texture_barriers);
+                }
+                parent_state
+                    .raw_encoder
+                    .close_and_swap()
+                    .map_pass_err(pass_scope)?;
+            }
+        }
+    }
 
+    intermediate_trackers.clear_stateful_preserving_size();
     Ok(())
 }
 
