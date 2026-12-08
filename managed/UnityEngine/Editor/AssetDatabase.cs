@@ -80,6 +80,7 @@ namespace UnityEditor
             s_UnicodeIconPaths = null;
             s_DependencyHashes.Clear();
             ScriptedImports.InvalidateRegistrationCache();
+            ScriptedImporterArtifactCache.ClearSessionMemo();
             UnityEditor.Presets.Preset.ResetDefaultsCache();
         }
 
@@ -1363,7 +1364,8 @@ namespace UnityEditor
                 Stubs.Ignored("AssetDatabase.ImportAsset from an asset's own import", $"does not import it again ({path})");
             else if (!AssetDatabaseRuntime.IsLoaded(guid))
             {
-                ImportNow(guid);
+                using (ScriptedImporterArtifactCache.BypassScope())
+                    ImportNow(guid);
                 return;
             }
             else if (Compat.PackageExtractCompressMeasured && IsModelImporterAsset(path))

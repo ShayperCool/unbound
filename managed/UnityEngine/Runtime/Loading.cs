@@ -1635,6 +1635,8 @@ namespace Unbound.Runtime
 
         internal static LoadedFile LoadFile(string guid)
         {
+            if (ScriptedImporterArtifactCache.IsRecording && !string.IsNullOrEmpty(guid))
+                ScriptedImporterArtifactCache.RecordObservedAsset(guid);
             if (s_Files.TryGetValue(guid, out var loaded)) return loaded;
             // An import's own postprocessors loading the asset: the Editor's first import has no
             // artifact to give yet (ShaderGraph's OnPreprocessAsset asks, expecting null), and the
@@ -2540,7 +2542,11 @@ namespace Unbound.Runtime
             if (sharedTexture != null) s_ReimportTextureHandles[guid] = sharedTexture.m_NativeHandle;
             LoadedFile fresh;
             Dictionary<(string, long), Object> registered;
-            try { (fresh, registered) = ReadFileAgain(guid); }
+            try
+            {
+                using (ScriptedImporterArtifactCache.BypassScope())
+                    (fresh, registered) = ReadFileAgain(guid);
+            }
             finally { s_ReimportTextureHandles.Remove(guid); }
             var kept = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
             List<(long Key, Sprite Sprite)> addedSprites = null;
