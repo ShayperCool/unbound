@@ -91,22 +91,36 @@ namespace Unbound.Runtime
             }
             joint.m_JointDirty = false;
         }
+        static readonly Stack<List<Joint2D>> s_AfterStepPool = new Stack<List<Joint2D>>();
+
         /// <summary>Breaks the joints of the world that was just stepped whose reaction exceeds their
         /// limits.</summary>
         internal static void AfterStep(World world, float deltaTime)
         {
-            if (deltaTime <= 0f) return;
-            foreach (var joint in s_Joints.ToArray())
+            if (deltaTime <= 0f || s_Joints.Count == 0) return;
+            var snapshot = s_AfterStepPool.Count > 0 ? s_AfterStepPool.Pop() : new List<Joint2D>(s_Joints.Count);
+            snapshot.Clear();
+            snapshot.AddRange(s_Joints);
+            try
             {
-                if (joint == null || joint.m_Joint == null || !joint.m_Joint.SimulationEnabled || joint.m_BreakAction == JointBreakAction2D.Ignore) continue;
-                if (joint.m_Joint.BodyA.World != world) continue;
-                var force = joint.GetReactionForce(deltaTime);
-                var torque = joint.GetReactionTorque(deltaTime);
-                if (force.sqrMagnitude <= joint.m_BreakForce * joint.m_BreakForce && Mathf.Abs(torque) <= joint.m_BreakTorque) continue;
-                Physics2DWorld.Deliver(joint.gameObject, "OnJointBreak2D", typeof(Joint2D), joint);
-                if (joint == null) continue;
-                if (joint.m_BreakAction == JointBreakAction2D.Disable) joint.enabled = false;
-                else if (joint.m_BreakAction == JointBreakAction2D.Destroy) Object.DestroyImmediate(joint);
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    var joint = snapshot[i];
+                    if (joint == null || joint.m_Joint == null || !joint.m_Joint.SimulationEnabled || joint.m_BreakAction == JointBreakAction2D.Ignore) continue;
+                    if (joint.m_Joint.BodyA.World != world) continue;
+                    var force = joint.GetReactionForce(deltaTime);
+                    var torque = joint.GetReactionTorque(deltaTime);
+                    if (force.sqrMagnitude <= joint.m_BreakForce * joint.m_BreakForce && Mathf.Abs(torque) <= joint.m_BreakTorque) continue;
+                    Physics2DWorld.Deliver(joint.gameObject, "OnJointBreak2D", typeof(Joint2D), joint);
+                    if (joint == null) continue;
+                    if (joint.m_BreakAction == JointBreakAction2D.Disable) joint.enabled = false;
+                    else if (joint.m_BreakAction == JointBreakAction2D.Destroy) Object.DestroyImmediate(joint);
+                }
+            }
+            finally
+            {
+                snapshot.Clear();
+                s_AfterStepPool.Push(snapshot);
             }
         }
     }

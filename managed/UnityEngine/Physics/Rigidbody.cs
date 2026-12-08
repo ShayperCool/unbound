@@ -69,6 +69,8 @@ namespace UnityEngine
         /// <summary>The body's mass properties as applied: center (body frame) and inertia about it.</summary>
         internal static int s_LiveCount;
         bool m_TrackedLive;
+        internal ulong m_ContactRequestStamp;
+        internal int m_CachedContactRequest;
         Vector3 m_AppliedCenter;
         B3.Matrix3 m_AppliedInertia;
         Vector3 m_AppliedMoments = Vector3.one;
@@ -294,13 +296,12 @@ namespace UnityEngine
             if (m_IsKinematic) SetMoveTarget(position, rotation);
         }
 
-        internal void EndStep()
+        internal void EndStep(Vector3 linearVelocity)
         {
             m_AccumulatedForce = Vector3.zero;
             m_AccumulatedTorque = Vector3.zero;
-            var v = B3.ua3_body_get_linear_velocity(m_Body);
-            if (v.sqrMagnitude > m_MaxLinearVelocity * m_MaxLinearVelocity)
-                B3.ua3_body_set_linear_velocity(m_Body, v.normalized * m_MaxLinearVelocity);
+            if (linearVelocity.sqrMagnitude > m_MaxLinearVelocity * m_MaxLinearVelocity)
+                B3.ua3_body_set_linear_velocity(m_Body, linearVelocity.normalized * m_MaxLinearVelocity);
         }
 
         // ------------------------------------------------------------------ properties

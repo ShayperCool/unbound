@@ -23,8 +23,11 @@ namespace Unbound.Runtime
             if (effector is PlatformEffector2D platform)
             {
                 platform.ClearContacts();
-                foreach (var contact in s_PlatformContacts.Keys.ToArray())
-                    if (s_PlatformContacts[contact].Remove(platform) && s_PlatformContacts[contact].Count == 0) s_PlatformContacts.Remove(contact);
+                if (s_PlatformContacts.Count > 0)
+                {
+                    foreach (var contact in s_PlatformContacts.Keys.ToArray())
+                        if (s_PlatformContacts[contact].Remove(platform) && s_PlatformContacts[contact].Count == 0) s_PlatformContacts.Remove(contact);
+                }
             }
             Refilter(effector);
         }
@@ -110,7 +113,7 @@ namespace Unbound.Runtime
         // Compound bodies receive Area/Point force once; their application points differ.
         internal static void AfterStep(float dt)
         {
-            if (dt <= 0f) return;
+            if (dt <= 0f || s_Effectors.Count == 0) return;
             foreach (var effector in s_Effectors.Values)
             {
                 // Only the effectors of the physics scene that was just stepped act.

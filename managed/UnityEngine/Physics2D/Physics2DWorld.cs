@@ -1508,6 +1508,8 @@ namespace Unbound.Runtime
             internal bool RemovalExit;
             internal bool FirstIsB;
             internal bool PublicListed;
+            internal int PublicListIndex = -1;
+            internal ulong DispatchStamp;
             internal bool VelocityCaptured;
             internal Vector2 EnterRelativeVelocity;
         }
@@ -1535,10 +1537,17 @@ namespace Unbound.Runtime
         static void RemovePublicContactPair(Pair pair)
         {
             if (!pair.PublicListed) return;
-            int index = s_ContactPairs.IndexOf(pair);
-            s_ContactPairs[index] = s_ContactPairs[s_ContactPairs.Count - 1];
-            s_ContactPairs.RemoveAt(s_ContactPairs.Count - 1);
+            int index = pair.PublicListIndex;
+            int lastIndex = s_ContactPairs.Count - 1;
+            if (index != lastIndex)
+            {
+                var last = s_ContactPairs[lastIndex];
+                s_ContactPairs[index] = last;
+                last.PublicListIndex = index;
+            }
+            s_ContactPairs.RemoveAt(lastIndex);
             pair.PublicListed = false;
+            pair.PublicListIndex = -1;
             unchecked { s_ContactPairRemovalVersion++; }
         }
 
@@ -1608,6 +1617,7 @@ namespace Unbound.Runtime
                 {
                     if (!pair.PublicListed)
                     {
+                        pair.PublicListIndex = s_ContactPairs.Count;
                         s_ContactPairs.Add(pair);
                         pair.PublicListed = true;
                     }
@@ -1745,6 +1755,8 @@ namespace Unbound.Runtime
                 return sent;
             }
 
+            static ulong s_DispatchStamp;
+
             /// <summary>Sends the callbacks of the step that just ended.</summary>
             internal void Dispatch()
             {
@@ -1758,12 +1770,13 @@ namespace Unbound.Runtime
                     // phase; creation order across the two kinds must not interleave callbacks.
                     for (int kind = 0; kind < 2; kind++)
                     {
-                        var dispatched = new HashSet<Pair>();
+                        ulong stamp = ++s_DispatchStamp;
                         for (int i = 0; i < s_ContactPairs.Count;)
                         {
                             var pair = s_ContactPairs[i];
                             if (pair.IsTrigger != (kind == 0) ||
-                                !dispatched.Add(pair)) { i++; continue; }
+                                pair.DispatchStamp == stamp) { i++; continue; }
+                            pair.DispatchStamp = stamp;
                             uint removalVersion = s_ContactPairRemovalVersion;
                             bool enter = pair.EnterPending, exit = pair.ExitPending;
                             pair.EnterPending = false;
@@ -1845,11 +1858,16 @@ namespace Unbound.Runtime
             else
             {
                 var name = s_CollisionMessages[(int)phase];
+                bool ownReceiver = HasReceiver(go, name, typeof(Collision2D));
+                bool bodyReceiver = rbGo != null && rbGo != go && rbGo.activeInHierarchy && HasReceiver(rbGo, name, typeof(Collision2D));
+                if (!ownReceiver && !bodyReceiver) return;
                 var collision = MakeCollision(pair, self, other, phase, flip);
-                Deliver(go, name, typeof(Collision2D), collision);
+                if (ownReceiver) Deliver(go, name, typeof(Collision2D), collision);
                 if (rbGo != null && rbGo != go && rbGo.activeInHierarchy) Deliver(rbGo, name, typeof(Collision2D), collision);
             }
         }
+
+        static readonly List<ContactPoint2D> s_ScratchContacts = new List<ContactPoint2D>(4);
 
         static Collision2D MakeCollision(Pair pair, Collider2D self, Collider2D other, Phase phase, bool flip)
         {
@@ -1864,14 +1882,16 @@ namespace Unbound.Runtime
             };
             // Unity's exit messages carry no contacts and no relative velocity.
             if (phase == Phase.Exit) return collision;
-            var points = new List<ContactPoint2D>(2);
+            var points = s_ScratchContacts;
+            points.Clear();
             bool enabled = CollectContacts(self, other, points);
-            collision.m_CollisionContacts = points.ToArray();
+            collision.m_CollisionContacts = points.Count > 0 ? points.ToArray() : Array.Empty<ContactPoint2D>();
             collision.m_CollisionContactCount = points.Count;
             collision.m_CollisionEnabled = enabled;
             collision.m_CollisionRelativeVelocity = !s_MeasuredSimulation && phase == Phase.Enter && pair.VelocityCaptured
                 ? (flip ? -pair.EnterRelativeVelocity : pair.EnterRelativeVelocity)
                 : points.Count > 0 ? points[0].relativeVelocity : RelativeVelocity(self, other);
+            points.Clear();
             return collision;
         }
 
@@ -1968,29 +1988,102 @@ namespace Unbound.Runtime
 
         static readonly ConcurrentDictionary<(Type, string, Type), Func<MonoBehaviour, object, object>> s_Calls =
             new ConcurrentDictionary<(Type, string, Type), Func<MonoBehaviour, object, object>>();
+        static readonly Stack<List<(MonoBehaviour Target, Func<MonoBehaviour, object, object> Call)>> s_DeliverPool =
+            new Stack<List<(MonoBehaviour, Func<MonoBehaviour, object, object>)>>();
 
-        internal static void ClearCaches() => s_Calls.Clear();
+        internal static void ClearCaches()
+        {
+            s_Calls.Clear();
+            s_DeliverPool.Clear();
+            s_ScratchContacts.Clear();
+        }
+
+        static Func<MonoBehaviour, object, object> LookupCall(Type type, string name, Type argumentType)
+        {
+            var key = (type, name, argumentType);
+            if (s_Calls.TryGetValue(key, out var call)) return call;
+            call = Compile(type, name, argumentType);
+            s_Calls[key] = call;
+            return call;
+        }
+
+        internal static bool HasReceiver(GameObject go, string name, Type argumentType)
+        {
+            var components = go.m_Components;
+            int count = components.Count;
+            for (int i = 0; i < count; i++)
+            {
+                if (!(components[i] is MonoBehaviour mb) || mb.m_Destroyed) continue;
+                if (LookupCall(mb.GetType(), name, argumentType) != null) return true;
+            }
+            return false;
+        }
 
         /// <summary>A physics message to every script of a GameObject, enabled or not, as Unity sends
         /// them (so a callback can enable its behaviour). The method may take the argument or nothing,
         /// and may be a coroutine.</summary>
         internal static void Deliver(GameObject go, string name, Type argumentType, object argument)
         {
-            var components = go.m_Components.ToArray();
-            foreach (var component in components)
+            var components = go.m_Components;
+            int count = components.Count;
+            if (count == 0) return;
+
+            MonoBehaviour firstTarget = null;
+            Func<MonoBehaviour, object, object> firstCall = null;
+            List<(MonoBehaviour Target, Func<MonoBehaviour, object, object> Call)> batch = null;
+            for (int i = 0; i < count; i++)
             {
-                if (!(component is MonoBehaviour mb) || mb.m_Destroyed) continue;
-                var call = s_Calls.GetOrAdd((mb.GetType(), name, argumentType), key => Compile(key.Item1, key.Item2, key.Item3));
+                if (!(components[i] is MonoBehaviour mb) || mb.m_Destroyed) continue;
+                var call = LookupCall(mb.GetType(), name, argumentType);
                 if (call == null) continue;
-                try
+                if (firstTarget == null)
                 {
-                    var result = call(mb, argument);
-                    if (result is IEnumerator routine && mb.IsActiveAndEnabledNoThrow) Coroutines.Start(mb, routine, name);
+                    firstTarget = mb;
+                    firstCall = call;
                 }
-                catch (Exception e)
+                else
                 {
-                    Debug.LogException(e, mb);
+                    if (batch == null)
+                    {
+                        batch = s_DeliverPool.Count > 0 ? s_DeliverPool.Pop() : new List<(MonoBehaviour, Func<MonoBehaviour, object, object>)>(4);
+                        batch.Clear();
+                        batch.Add((firstTarget, firstCall));
+                    }
+                    batch.Add((mb, call));
                 }
+            }
+            if (firstTarget == null) return;
+            if (batch == null)
+            {
+                InvokeReceiver(firstTarget, firstCall, name, argument);
+                return;
+            }
+            try
+            {
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    var item = batch[i];
+                    if (item.Target.m_Destroyed) continue;
+                    InvokeReceiver(item.Target, item.Call, name, argument);
+                }
+            }
+            finally
+            {
+                batch.Clear();
+                s_DeliverPool.Push(batch);
+            }
+        }
+
+        static void InvokeReceiver(MonoBehaviour mb, Func<MonoBehaviour, object, object> call, string name, object argument)
+        {
+            try
+            {
+                var result = call(mb, argument);
+                if (result is IEnumerator routine && mb.IsActiveAndEnabledNoThrow) Coroutines.Start(mb, routine, name);
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e, mb);
             }
         }
 
