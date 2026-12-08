@@ -1059,3 +1059,88 @@ fn culling_group_and_transform_dispatch_and_header_scrub() {
         });
     }
 }
+
+#[test]
+fn bvh_extreme_finite_bounds_and_collect_invisible_capacity_guard() {
+    use crate::render_world::*;
+
+    let mut rw = RenderWorld::default();
+    // Extreme finite extent near f32::MAX must route to non_finite_slots without producing
+    // Inf/NaN in BVH nodes.
+    let extreme = rw.renderers.add(
+        RENDERER_FLAG_ALIVE | RENDERER_FLAG_ACTIVE | RENDERER_FLAG_WORLD_BOUNDS_OVERRIDE,
+        0,
+        SHADOW_CASTING_ON,
+        1,
+        0,
+        -1,
+        0,
+        1,
+        std::ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [0.0; 3],
+        [0.0, 0.0, 0.0],
+        [f32::MAX, 1.0, 1.0],
+    );
+    let normal1 = rw.renderers.add(
+        RENDERER_FLAG_ALIVE | RENDERER_FLAG_ACTIVE | RENDERER_FLAG_VISIBLE,
+        0,
+        SHADOW_CASTING_ON,
+        1,
+        0,
+        -1,
+        0,
+        1,
+        std::ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [1.0; 3],
+        [0.0, 0.0, 5.0],
+        [1.0, 1.0, 1.0],
+    );
+    let normal2 = rw.renderers.add(
+        RENDERER_FLAG_ALIVE | RENDERER_FLAG_ACTIVE | RENDERER_FLAG_VISIBLE,
+        0,
+        SHADOW_CASTING_ON,
+        1,
+        0,
+        -1,
+        0,
+        1,
+        std::ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [1.0; 3],
+        [2.0, 0.0, 5.0],
+        [1.0, 1.0, 1.0],
+    );
+    rw.renderers.force_rebuild_bvh();
+    assert!(rw.renderers.bvh.non_finite_slots.contains(&extreme));
+    for node in &rw.renderers.bvh.nodes {
+        assert!(node.cx.is_finite() && node.cy.is_finite() && node.cz.is_finite());
+        assert!(node.ex.is_finite() && node.ey.is_finite() && node.ez.is_finite());
+    }
+
+    // Small output buffer in collect_invisible must not drop remaining transitions.
+    let mut one = [u32::MAX; 1];
+    let first = rw.renderers.collect_invisible(2, &mut one);
+    assert_eq!(first, 1);
+    assert_eq!(one[0], normal1);
+    assert_eq!(
+        rw.renderers.flags[normal1 as usize] & RENDERER_FLAG_VISIBLE,
+        0
+    );
+    assert_ne!(
+        rw.renderers.flags[normal2 as usize] & RENDERER_FLAG_VISIBLE,
+        0
+    );
+    let second = rw.renderers.collect_invisible(2, &mut one);
+    assert_eq!(second, 1);
+    assert_eq!(one[0], normal2);
+    assert_eq!(
+        rw.renderers.flags[normal2 as usize] & RENDERER_FLAG_VISIBLE,
+        0
+    );
+    assert_eq!(rw.renderers.collect_invisible(2, &mut one), 0);
+}
