@@ -66,13 +66,19 @@ namespace Unbound.Runtime
 
             internal void Set(int id, WeakReference<Object> value)
             {
+                // Keep any ID already stored in overflow in place so lock-free readers in FindFast
+                // never observe a transient miss during an overflow-to-dense migration.
+                if (m_Overflow != null && m_Overflow.ContainsKey(id))
+                {
+                    m_Overflow[id] = value;
+                    return;
+                }
                 if (id > 0 && (id & 1) == 0)
                 {
                     int slot = (id >> 1) - 1;
                     if (slot <= MaxDenseSlot && (slot < m_Assets.Length || slot <= m_AssetLimit + MaxSparseGap))
                     {
                         SetDense(ref m_Assets, ref m_AssetLimit, slot, value);
-                        RemoveOverflow(id);
                         return;
                     }
                 }
@@ -82,7 +88,6 @@ namespace Unbound.Runtime
                     if (slot <= MaxDenseSlot && (slot < m_Runtime.Length || slot <= m_RuntimeLimit + MaxSparseGap))
                     {
                         SetDense(ref m_Runtime, ref m_RuntimeLimit, slot, value);
-                        RemoveOverflow(id);
                         return;
                     }
                 }

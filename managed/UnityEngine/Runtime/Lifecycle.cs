@@ -21,12 +21,19 @@ namespace Unbound.Runtime
                 new List<(int, long, MonoBehaviour, Action<MonoBehaviour>)>();
             readonly HashSet<MonoBehaviour> m_Members = new HashSet<MonoBehaviour>(ReferenceEqualityComparer.Instance);
             List<(int Order, long Seq, MonoBehaviour Behaviour, Action<MonoBehaviour> Call)> m_PendingAdds;
+            HashSet<MonoBehaviour> m_PendingDedup;
             int m_Removed;
             int m_RunningDepth;
 
             internal void Add(MonoBehaviour b, int order, long seq, Action<MonoBehaviour> call)
             {
-                if (!m_Members.Add(b)) return;
+                if (m_Members.Contains(b)) return;
+                if (m_RunningDepth == 0 && m_Removed > 0)
+                {
+                    CompactRemoved(null);
+                    m_Removed = 0;
+                }
+                m_Members.Add(b);
                 var item = (order, seq, b, call);
                 if (m_RunningDepth > 0)
                 {
@@ -79,7 +86,7 @@ namespace Unbound.Runtime
                 m_RunningDepth++;
                 try
                 {
-                    for (int i = 0; i < count; i++)
+                    for (int i = 0; i < count && i < m_Items.Count; i++)
                     {
                         var item = m_Items[i];
                         // This hook sits between negative and nonnegative script orders. The forces
@@ -118,33 +125,50 @@ namespace Unbound.Runtime
                 {
                     m_RunningDepth--;
                     if (m_RunningDepth == 0)
-                    {
-                        if (m_Removed > 0)
-                        {
-                            CompactRemoved();
-                            m_Removed = 0;
-                        }
-                        if (m_PendingAdds != null && m_PendingAdds.Count > 0)
-                        {
-                            for (int i = 0; i < m_PendingAdds.Count; i++)
-                            {
-                                var pending = m_PendingAdds[i];
-                                if (m_Members.Contains(pending.Behaviour))
-                                    InsertSorted(pending);
-                            }
-                            m_PendingAdds.Clear();
-                        }
-                    }
+                        FlushPendingAndCompact();
                 }
             }
 
-            void CompactRemoved()
+            void FlushPendingAndCompact()
+            {
+                if (m_PendingAdds != null && m_PendingAdds.Count > 0)
+                {
+                    // Keep only the latest pending entry per still-active behaviour, and evict any
+                    // stale entry for those behaviours from m_Items before reinserting them once.
+                    var dedup = m_PendingDedup ??= new HashSet<MonoBehaviour>(ReferenceEqualityComparer.Instance);
+                    dedup.Clear();
+                    int kept = 0;
+                    for (int i = m_PendingAdds.Count - 1; i >= 0; i--)
+                    {
+                        var pending = m_PendingAdds[i];
+                        if (m_Members.Contains(pending.Behaviour) && dedup.Add(pending.Behaviour))
+                            m_PendingAdds[m_PendingAdds.Count - 1 - kept++] = pending;
+                    }
+                    if (m_Removed > 0 || dedup.Count > 0)
+                    {
+                        CompactRemoved(dedup.Count > 0 ? dedup : null);
+                        m_Removed = 0;
+                    }
+                    int start = m_PendingAdds.Count - kept;
+                    for (int i = m_PendingAdds.Count - 1; i >= start; i--)
+                        InsertSorted(m_PendingAdds[i]);
+                    m_PendingAdds.Clear();
+                    dedup.Clear();
+                }
+                else if (m_Removed > 0)
+                {
+                    CompactRemoved(null);
+                    m_Removed = 0;
+                }
+            }
+
+            void CompactRemoved(HashSet<MonoBehaviour> alsoEvict)
             {
                 int write = 0;
                 for (int i = 0; i < m_Items.Count; i++)
                 {
                     var entry = m_Items[i];
-                    if (m_Members.Contains(entry.Behaviour))
+                    if (m_Members.Contains(entry.Behaviour) && (alsoEvict == null || !alsoEvict.Contains(entry.Behaviour)))
                         m_Items[write++] = entry;
                 }
                 if (write < m_Items.Count) m_Items.RemoveRange(write, m_Items.Count - write);
@@ -155,6 +179,7 @@ namespace Unbound.Runtime
                 m_Items.Clear();
                 m_Members.Clear();
                 m_PendingAdds?.Clear();
+                m_PendingDedup?.Clear();
                 m_Removed = 0;
             }
 
@@ -162,7 +187,8 @@ namespace Unbound.Runtime
             {
                 if (oldContext == null) return;
                 m_Members.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
-                CompactRemoved();
+                CompactRemoved(null);
+                m_Removed = 0;
                 if (m_PendingAdds != null)
                 {
                     int write = 0;

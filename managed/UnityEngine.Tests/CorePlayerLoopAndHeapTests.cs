@@ -479,5 +479,267 @@ namespace UnityEngine.Tests
                 UnityEngine.LowLevel.PlayerLoop.SetPlayerLoop(saved);
             }
         }
+
+        [Fact]
+        public void DisposingDefaultEngineScopeDoesNotBypassSubsequentJobOrConstructorChecks()
+        {
+            var go = Own(new GameObject("default-scope"));
+            // Disposing a default (unentered) EngineScope must be a no-op and never drive
+            // t_EngineDepth or t_SlowPathDepth negative.
+            default(MainThreadCheck.EngineScope).Dispose();
+            default(MainThreadCheck.EngineScope).Dispose();
+
+            var result = new NativeArray<int>(1, Allocator.TempJob);
+            try
+            {
+                new ApiCheckJob { Result = result }.Run();
+                Assert.Equal(2, result[0]);
+            }
+            finally { result.Dispose(); }
+
+            if (Compat.MainThreadContextsMeasured)
+            {
+                using (MainThreadCheck.Construct(typeof(OrderedBehaviour), "default-scope"))
+                    Assert.Throws<UnityException>(() => _ = go.name);
+            }
+            Assert.Equal("default-scope", go.name);
+        }
+
+        [Fact]
+        public void LifecycleToggleDuringAndBetweenUpdatesAndResetDuringUpdateNeverDuplicateOrThrow()
+        {
+            var log = new List<string>();
+            var goA = Own(new GameObject("ToggleA"));
+            var goB = Own(new GameObject("ToggleB"));
+            var a = goA.AddComponent<OrderedBehaviour>();
+            var b = goB.AddComponent<OrderedBehaviour>();
+            a.Log = log;
+            b.Log = log;
+            Lifecycle.RunPendingStarts();
+
+            // 1. Disable + re-enable B during A.Update(), plus Add -> Remove -> Add of C during A.Update().
+            OrderedBehaviour c = null;
+            a.OnUpdate = () =>
+            {
+                b.enabled = false;
+                b.enabled = true;
+                var goC = Own(new GameObject("ToggleC"));
+                c = goC.AddComponent<OrderedBehaviour>();
+                c.Log = log;
+                c.enabled = false;
+                c.enabled = true;
+                a.OnUpdate = null;
+            };
+            Lifecycle.RunUpdate();
+            Lifecycle.RunPendingStarts();
+
+            // Next pass: each of A, B, C must run strictly once.
+            log.Clear();
+            Lifecycle.RunUpdate();
+            Assert.Equal(new[] { "mid:ToggleA", "mid:ToggleB", "mid:ToggleC" }, log);
+
+            // 2. Disable + re-enable B outside Run() (m_RunningDepth == 0): must still run strictly once.
+            b.enabled = false;
+            b.enabled = true;
+            log.Clear();
+            Lifecycle.RunUpdate();
+            Assert.Equal(new[] { "mid:ToggleA", "mid:ToggleC", "mid:ToggleB" }, log);
+
+            // 3. Lifecycle.Reset() called during Update must not throw ArgumentOutOfRangeException.
+            a.OnUpdate = () => Lifecycle.Reset();
+            log.Clear();
+            Lifecycle.RunUpdate();
+            Assert.Equal(new[] { "mid:ToggleA" }, log);
+            // Re-register cleanly so Dispose finds consistent state.
+            Lifecycle.RefreshRegistrations();
+        }
+
+        struct MidPhaseTriggerNode { }
+        struct MidPhaseTargetNode { }
+        struct FixedMidTriggerNode { }
+        struct FixedMidTargetNode { }
+
+        [Fact]
+        public void PlayerLoopMidPhaseRegistrationAndReflectionCurrentRestoreTakeEffectImmediately()
+        {
+            var saved = UnityEngine.LowLevel.PlayerLoop.GetCurrentPlayerLoop();
+            var engineField = typeof(PlayerLoopDriver).GetField("s_Engine", BindingFlags.Static | BindingFlags.NonPublic);
+            var currentField = typeof(PlayerLoopDriver).GetField("s_Current", BindingFlags.Static | BindingFlags.NonPublic);
+            var bootedField = typeof(PlayerLoopDriver).GetField("s_Booted", BindingFlags.Static | BindingFlags.NonPublic);
+            var engineDict = (System.Collections.IDictionary)engineField.GetValue(null);
+            bool savedBooted = (bool)bootedField.GetValue(null);
+            double savedTime = Time.s_Time;
+            double savedFixed = Time.s_FixedTime;
+            bool savedFixedStarted = Time.s_FixedStarted;
+            try
+            {
+                // 1. Direct reflection restore of s_Current must immediately update HasDestroyDeliveryPoints.
+                Assert.True(PlayerLoopDriver.HasDestroyDeliveryPoints);
+                var minimal = new PlayerLoopSystem
+                {
+                    subSystemList = new[]
+                    {
+                        new PlayerLoopSystem { type = typeof(CustomNode) }
+                    }
+                };
+                UnityEngine.LowLevel.PlayerLoop.SetPlayerLoop(minimal);
+                Assert.False(PlayerLoopDriver.HasDestroyDeliveryPoints);
+                currentField.SetValue(null, (PlayerLoopSystem?)saved);
+                Assert.True(PlayerLoopDriver.HasDestroyDeliveryPoints);
+
+                // 2. Mid-phase Register of a brand-new key during Tick (both regular phase and multi-step FixedUpdate).
+                int regularTargetHits = 0;
+                int fixedTargetHits = 0;
+                bool registeredRegular = false;
+                bool registeredFixed = false;
+
+                var customLoop = new PlayerLoopSystem
+                {
+                    subSystemList = new[]
+                    {
+                        new PlayerLoopSystem
+                        {
+                            type = typeof(PL.Update),
+                            subSystemList = new[]
+                            {
+                                new PlayerLoopSystem
+                                {
+                                    type = typeof(MidPhaseTriggerNode),
+                                    updateDelegate = () =>
+                                    {
+                                        if (!registeredRegular)
+                                        {
+                                            registeredRegular = true;
+                                            PlayerLoopDriver.Register(typeof(MidPhaseTargetNode), () => regularTargetHits++);
+                                        }
+                                    }
+                                },
+                                new PlayerLoopSystem { type = typeof(MidPhaseTargetNode) }
+                            }
+                        },
+                        new PlayerLoopSystem
+                        {
+                            type = typeof(PL.FixedUpdate),
+                            subSystemList = new[]
+                            {
+                                new PlayerLoopSystem
+                                {
+                                    type = typeof(FixedMidTriggerNode),
+                                    updateDelegate = () =>
+                                    {
+                                        if (!registeredFixed)
+                                        {
+                                            registeredFixed = true;
+                                            PlayerLoopDriver.Register(typeof(FixedMidTargetNode), () => fixedTargetHits++);
+                                        }
+                                    }
+                                },
+                                new PlayerLoopSystem { type = typeof(FixedMidTargetNode) }
+                            }
+                        }
+                    }
+                };
+
+                UnityEngine.LowLevel.PlayerLoop.SetPlayerLoop(customLoop);
+                bootedField.SetValue(null, true);
+                // Configure 2 fixed steps on the Tick call.
+                Time.s_FixedStarted = true;
+                Time.s_FixedTime = 0.0;
+                Time.s_Time = Time.FixedClockDuration * 2.0 + 1e-4;
+
+                unsafe
+                {
+                    var input = new FrameInput { RealDeltaTime = 0.016f, FixedStep = (float)Time.FixedClockDuration, Focused = 1 };
+                    PlayerLoopDriver.Tick(&input);
+                }
+
+                Assert.Equal(1, regularTargetHits);
+                Assert.Equal(2, fixedTargetHits);
+            }
+            finally
+            {
+                engineDict.Remove(typeof(MidPhaseTargetNode));
+                engineDict.Remove(typeof(FixedMidTargetNode));
+                bootedField.SetValue(null, savedBooted);
+                Time.s_Time = savedTime;
+                Time.s_FixedTime = savedFixed;
+                Time.s_FixedStarted = savedFixedStarted;
+                UnityEngine.LowLevel.PlayerLoop.SetPlayerLoop(saved);
+            }
+        }
+
+        [Fact]
+        public void InvokesDetectsSameCountReflectionRestoreOfEntries()
+        {
+            var goA = Own(new GameObject("inv-a"));
+            var goB = Own(new GameObject("inv-b"));
+            var hostA = goA.AddComponent<CoroutineHost>();
+            var hostB = goB.AddComponent<CoroutineHost>();
+            var entriesField = typeof(Invokes).GetField("s_Entries", BindingFlags.Static | BindingFlags.NonPublic);
+            var entries = (System.Collections.IList)entriesField.GetValue(null);
+            var backup = new object[entries.Count];
+            entries.CopyTo(backup, 0);
+            double savedTime = Time.s_Time;
+            double savedFixed = Time.s_FixedTime;
+            try
+            {
+                entries.Clear();
+                Time.s_Time = 100.0;
+                Time.s_FixedTime = 100.0;
+                hostA.Invoke("InvokeTarget", 5.0f);
+                var savedA = new object[entries.Count];
+                entries.CopyTo(savedA, 0);
+
+                // Replace s_Entries with a same-count entry for hostB and sync s_Due via Run().
+                entries.Clear();
+                hostB.Invoke("InvokeTarget", 5.0f);
+                Invokes.Run();
+
+                // Restore hostA's single entry via reflection (same count == 1).
+                entries.Clear();
+                foreach (var item in savedA) entries.Add(item);
+
+                Time.s_Time = 106.0;
+                Invokes.Run();
+                Assert.Equal(new[] { "invoked" }, hostA.Log);
+                Assert.Empty(hostB.Log);
+            }
+            finally
+            {
+                entries.Clear();
+                foreach (var item in backup) entries.Add(item);
+                Time.s_Time = savedTime;
+                Time.s_FixedTime = savedFixed;
+            }
+        }
+
+        [Fact]
+        public void ObjectRegistryHandlesSpecialAndSparseOverflowIdsAcrossReplaceWrapper()
+        {
+            var texMin = Own(new Texture2D(2, 2));
+            var texZero = Own(new Texture2D(2, 2));
+            var texSparse = Own(new Texture2D(2, 2));
+
+            ObjectRegistry.ReassignId(texMin, int.MinValue);
+            ObjectRegistry.ReassignId(texZero, 0);
+            const int sparseEven = 10_000_000; // > MaxDenseSlot
+            ObjectRegistry.ReassignId(texSparse, sparseEven);
+
+            Assert.Same(texMin, ObjectRegistry.FindById(int.MinValue));
+            Assert.Same(texZero, ObjectRegistry.FindById(0));
+            Assert.Same(texSparse, ObjectRegistry.FindById(sparseEven));
+
+            var reloaded = texSparse.CreateReloadWrapper();
+            Assert.Same(reloaded, ObjectRegistry.FindById(sparseEven));
+            reloaded.name = "reloaded-sparse";
+            Assert.Equal("reloaded-sparse", texSparse.name);
+
+            Object.DestroyImmediate(texMin);
+            Object.DestroyImmediate(texZero);
+            Object.DestroyImmediate(reloaded);
+            Assert.Null(ObjectRegistry.FindById(int.MinValue));
+            Assert.Null(ObjectRegistry.FindById(0));
+            Assert.Null(ObjectRegistry.FindById(sparseEven));
+        }
     }
 }

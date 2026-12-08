@@ -127,18 +127,21 @@ namespace Unbound.Runtime
         static int s_EngineKeyVersion;
         static bool s_HasDestroyDeliveryPointsValid;
         static bool s_HasDestroyDeliveryPoints;
+        static PlayerLoopSystem[] s_HasDestroyDeliveryPointsSubSystems;
 
         readonly struct CompiledNode
         {
             internal readonly Type Type;
             internal readonly List<Action> Actions;
             internal readonly PlayerLoopSystem.UpdateFunction Delegate;
+            internal readonly int FlatIndex;
 
-            internal CompiledNode(Type type, List<Action> actions, PlayerLoopSystem.UpdateFunction updateDelegate)
+            internal CompiledNode(Type type, List<Action> actions, PlayerLoopSystem.UpdateFunction updateDelegate, int flatIndex)
             {
                 Type = type;
                 Actions = actions;
                 Delegate = updateDelegate;
+                FlatIndex = flatIndex;
             }
         }
 
@@ -146,17 +149,20 @@ namespace Unbound.Runtime
         {
             internal readonly bool IsFixedUpdate;
             internal readonly CompiledNode[] Nodes;
+            internal readonly PlayerLoopSystem[] FlatAll;
             internal readonly PlayerLoopSystem RawPhase;
 
-            internal CompiledPhase(bool isFixedUpdate, CompiledNode[] nodes, PlayerLoopSystem rawPhase)
+            internal CompiledPhase(bool isFixedUpdate, CompiledNode[] nodes, PlayerLoopSystem[] flatAll, PlayerLoopSystem rawPhase)
             {
                 IsFixedUpdate = isFixedUpdate;
                 Nodes = nodes;
+                FlatAll = flatAll;
                 RawPhase = rawPhase;
             }
         }
 
         static CompiledPhase[] s_CompiledPhases;
+        static PlayerLoopSystem[] s_PlanSubSystems;
         static int s_PlanLoopVersion = -1;
         static int s_PlanEngineVersion = -1;
         static int s_PlanEngineKeyVersion = -1;
@@ -210,7 +216,9 @@ namespace Unbound.Runtime
             s_Current = null;
             s_LoopVersion++;
             s_HasDestroyDeliveryPointsValid = false;
+            s_HasDestroyDeliveryPointsSubSystems = null;
             s_CompiledPhases = null;
+            s_PlanSubSystems = null;
             MainThreadContext.Instance.RemoveDomainItems(oldContext);
         }
 
@@ -223,12 +231,13 @@ namespace Unbound.Runtime
         {
             get
             {
-                if (!s_HasDestroyDeliveryPointsValid)
+                var phases = CurrentLoop.subSystemList;
+                if (!s_HasDestroyDeliveryPointsValid || !ReferenceEquals(phases, s_HasDestroyDeliveryPointsSubSystems))
                 {
-                    var phases = CurrentLoop.subSystemList;
                     s_HasDestroyDeliveryPoints = HasPointInPhase(phases, typeof(PL.FixedUpdate), typeof(PL.FixedUpdate.ScriptRunDelayedFixedFrameRate))
                         && HasPointInPhase(phases, typeof(PL.Update), typeof(PL.Update.ScriptRunDelayedDynamicFrameRate))
                         && HasPointInPhase(phases, typeof(PL.PostLateUpdate), typeof(PL.PostLateUpdate.ScriptRunDelayedDynamicFrameRate));
+                    s_HasDestroyDeliveryPointsSubSystems = phases;
                     s_HasDestroyDeliveryPointsValid = true;
                 }
                 return s_HasDestroyDeliveryPoints;
@@ -693,8 +702,8 @@ namespace Unbound.Runtime
                     }
                     else
                     {
-                        if (phase.IsFixedUpdate) RunFixedStepsCompiled(in phase, planEngineVersion);
-                        else RunCompiledNodes(phase.Nodes, planEngineVersion);
+                        if (phase.IsFixedUpdate) RunFixedStepsCompiled(in phase, planEngineVersion, planKeyVersion);
+                        else RunCompiledNodes(in phase, planEngineVersion, planKeyVersion);
                     }
                     // The engine hands the jobs scheduled in a phase to the workers.
                     Jobs.JobSystem.Flush();
@@ -828,24 +837,30 @@ namespace Unbound.Runtime
             keyVersion = s_EngineKeyVersion;
             if (s_CompiledPhases != null
                 && s_PlanLoopVersion == s_LoopVersion
+                && ReferenceEquals(s_PlanSubSystems, loop.subSystemList)
                 && s_PlanEngineVersion == engineVersion
                 && s_PlanEngineKeyVersion == keyVersion
-                && s_PlanEngineCount == s_Engine.Count)
+                && s_PlanEngineCount == s_Engine.Count
+                && PlanMatchesEngine(s_CompiledPhases))
                 return s_CompiledPhases;
 
             var subs = loop.subSystemList;
             var phases = new CompiledPhase[subs.Length];
-            var scratch = new List<CompiledNode>(32);
+            var activeScratch = new List<CompiledNode>(32);
+            var flatScratch = new List<PlayerLoopSystem>(64);
             for (int i = 0; i < subs.Length; i++)
             {
-                scratch.Clear();
-                CollectCompiledNodes(subs[i], scratch);
+                activeScratch.Clear();
+                flatScratch.Clear();
+                CollectCompiledNodes(subs[i], activeScratch, flatScratch);
                 phases[i] = new CompiledPhase(
                     subs[i].type == typeof(PL.FixedUpdate),
-                    scratch.Count == 0 ? Array.Empty<CompiledNode>() : scratch.ToArray(),
+                    activeScratch.Count == 0 ? Array.Empty<CompiledNode>() : activeScratch.ToArray(),
+                    flatScratch.Count == 0 ? Array.Empty<PlayerLoopSystem>() : flatScratch.ToArray(),
                     subs[i]);
             }
             s_CompiledPhases = phases;
+            s_PlanSubSystems = subs;
             s_PlanLoopVersion = s_LoopVersion;
             s_PlanEngineVersion = engineVersion;
             s_PlanEngineKeyVersion = keyVersion;
@@ -853,20 +868,44 @@ namespace Unbound.Runtime
             return phases;
         }
 
-        static void CollectCompiledNodes(PlayerLoopSystem system, List<CompiledNode> into)
+        // Detects direct reflection restores of s_Engine that preserve Count and versions.
+        static bool PlanMatchesEngine(CompiledPhase[] phases)
         {
+            for (int i = 0; i < phases.Length; i++)
+            {
+                var nodes = phases[i].Nodes;
+                for (int j = 0; j < nodes.Length; j++)
+                {
+                    ref readonly var node = ref nodes[j];
+                    if (node.Actions == null)
+                    {
+                        if (node.Type != null && s_Engine.ContainsKey(node.Type))
+                            return false;
+                        continue;
+                    }
+                    if (!s_Engine.TryGetValue(node.Type, out var current) || !ReferenceEquals(current, node.Actions))
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        static void CollectCompiledNodes(PlayerLoopSystem system, List<CompiledNode> activeInto, List<PlayerLoopSystem> flatInto)
+        {
+            int flatIndex = flatInto.Count;
+            flatInto.Add(system);
             List<Action> actions = null;
             if (system.type != null) s_Engine.TryGetValue(system.type, out actions);
             if (actions != null || system.updateDelegate != null)
-                into.Add(new CompiledNode(system.type, actions, system.updateDelegate));
+                activeInto.Add(new CompiledNode(system.type, actions, system.updateDelegate, flatIndex));
             if (system.subSystemList != null)
             {
                 for (int i = 0; i < system.subSystemList.Length; i++)
-                    CollectCompiledNodes(system.subSystemList[i], into);
+                    CollectCompiledNodes(system.subSystemList[i], activeInto, flatInto);
             }
         }
 
-        static void RunFixedStepsCompiled(in CompiledPhase phase, int planEngineVersion)
+        static void RunFixedStepsCompiled(in CompiledPhase phase, int planEngineVersion, int planKeyVersion)
         {
             bool first = !Time.s_FixedStarted;
             Time.s_FixedStarted = true;
@@ -881,7 +920,8 @@ namespace Unbound.Runtime
                 Time.s_InFixedTimeStep = true;
                 try
                 {
-                    RunCompiledNodes(phase.Nodes, planEngineVersion);
+                    if (s_EngineKeyVersion != planKeyVersion) RunSystem(phase.RawPhase);
+                    else RunCompiledNodes(in phase, planEngineVersion, planKeyVersion);
                 }
                 finally
                 {
@@ -890,21 +930,43 @@ namespace Unbound.Runtime
             }
         }
 
-        static void RunCompiledNodes(CompiledNode[] nodes, int planEngineVersion)
+        static void RunCompiledNodes(in CompiledPhase phase, int planEngineVersion, int planKeyVersion)
         {
+            var nodes = phase.Nodes;
             for (int i = 0; i < nodes.Length; i++)
             {
                 ref readonly var node = ref nodes[i];
                 var actions = node.Actions;
+                if (s_EngineVersion != planEngineVersion && node.Type != null)
+                    s_Engine.TryGetValue(node.Type, out actions);
                 if (actions != null)
-                {
-                    if (s_EngineVersion != planEngineVersion && s_Engine.TryGetValue(node.Type, out var refreshed))
-                        actions = refreshed;
                     RunActions(node.Type, actions);
-                }
                 if (node.Delegate != null)
                 {
                     try { node.Delegate(); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+                // A mid-phase registration of a new engine node key may target a later node in this
+                // same phase that was omitted from the compiled active list: finish via the full
+                // pre-order node array from the next position onward.
+                if (s_EngineKeyVersion != planKeyVersion)
+                {
+                    RunFlatRemainder(phase.FlatAll, node.FlatIndex + 1);
+                    return;
+                }
+            }
+        }
+
+        static void RunFlatRemainder(PlayerLoopSystem[] flatAll, int startIndex)
+        {
+            for (int i = startIndex; i < flatAll.Length; i++)
+            {
+                ref readonly var sys = ref flatAll[i];
+                if (sys.type != null && s_Engine.TryGetValue(sys.type, out var actions))
+                    RunActions(sys.type, actions);
+                if (sys.updateDelegate != null)
+                {
+                    try { sys.updateDelegate(); }
                     catch (Exception e) { Debug.LogException(e); }
                 }
             }

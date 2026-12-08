@@ -196,16 +196,24 @@ namespace Unbound.Runtime
         {
             t_EngineDepth++;
             t_SlowPathDepth++;
-            return default;
+            return new EngineScope(entered: true);
         }
 
         internal readonly ref struct EngineScope
         {
+            readonly bool m_Entered;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal EngineScope(bool entered) { m_Entered = entered; }
+
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public void Dispose()
             {
-                t_EngineDepth--;
-                t_SlowPathDepth--;
+                if (m_Entered)
+                {
+                    t_EngineDepth--;
+                    t_SlowPathDepth--;
+                }
             }
         }
     }

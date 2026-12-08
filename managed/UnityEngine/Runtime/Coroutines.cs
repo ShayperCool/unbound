@@ -455,26 +455,33 @@ namespace Unbound.Runtime
             if (s_Running.CountValue == 0) return;
             var due = s_Due;
             due.Clear();
-            // A snapshot: a wait's check (keepWaiting) may complete an operation, whose waiting
-            // routine then resumes and moves in the running list.
             s_Scan.Clear();
-            for (var node = s_Running.Head; node != null; node = node.Next)
-                s_Scan.Add(node);
-            for (int i = 0; i < s_Scan.Count; i++)
+            try
             {
-                var c = s_Scan[i];
-                if (!c.Done && c.ReadyIn(phase)) due.Add(c);
+                // A snapshot: a wait's check (keepWaiting) may complete an operation, whose waiting
+                // routine then resumes and moves in the running list.
+                for (var node = s_Running.Head; node != null; node = node.Next)
+                    s_Scan.Add(node);
+                for (int i = 0; i < s_Scan.Count; i++)
+                {
+                    var c = s_Scan[i];
+                    if (!c.Done && c.ReadyIn(phase)) due.Add(c);
+                }
+                s_Scan.Clear();
+                for (int i = 0; i < due.Count; i++)
+                {
+                    var c = due[i];
+                    if (c.Done) continue;
+                    Step(c);
+                    // Waiting again: it goes behind the routines already waiting.
+                    if (!c.Done) s_Running.MoveToTail(c);
+                }
             }
-            s_Scan.Clear();
-            for (int i = 0; i < due.Count; i++)
+            finally
             {
-                var c = due[i];
-                if (c.Done) continue;
-                Step(c);
-                // Waiting again: it goes behind the routines already waiting.
-                if (!c.Done) s_Running.MoveToTail(c);
+                s_Scan.Clear();
+                due.Clear();
             }
-            due.Clear();
         }
 
         /// <summary>A routine waiting for <paramref name="operation"/> resumes now, as it completes
@@ -571,6 +578,8 @@ namespace Unbound.Runtime
         static readonly PriorityQueue<Entry, (double Time, long Sequence)> s_Due = new PriorityQueue<Entry, (double, long)>();
         static long s_Check, s_Sequence;
         static bool s_QueueDirty;
+        static Entry s_SyncedFirst;
+        static Entry s_SyncedLast;
 
         static (double Time, long Sequence) Priority(Entry entry) => (entry.Time, entry.Sequence);
 
@@ -591,6 +600,8 @@ namespace Unbound.Runtime
             // Reserve when scheduling, so repeat delivery and rebuilding the queue do not allocate.
             s_Due.EnsureCapacity(s_Entries.Count);
             s_Due.Enqueue(entry, Priority(entry));
+            if (s_Entries.Count == 1) s_SyncedFirst = entry;
+            s_SyncedLast = entry;
         }
 
         internal static void Cancel(MonoBehaviour target, string method)
@@ -628,13 +639,19 @@ namespace Unbound.Runtime
             {
                 if (s_Due.Count > 0) s_Due.Clear();
                 s_QueueDirty = false;
+                s_SyncedFirst = null;
+                s_SyncedLast = null;
                 return;
             }
-            if (s_Due.Count != s_Entries.Count)
+            if (s_Due.Count != s_Entries.Count
+                || !ReferenceEquals(s_Entries[0], s_SyncedFirst)
+                || !ReferenceEquals(s_Entries[s_Entries.Count - 1], s_SyncedLast))
             {
                 s_Due.Clear();
                 for (int i = 0; i < s_Entries.Count; i++)
                     s_Due.Enqueue(s_Entries[i], Priority(s_Entries[i]));
+                s_SyncedFirst = s_Entries[0];
+                s_SyncedLast = s_Entries[s_Entries.Count - 1];
             }
             double now = UnityEngine.Time.TimeAsDoubleNoCheck;
             bool measured = Compat.InvokeTimingMeasured;
@@ -687,6 +704,8 @@ namespace Unbound.Runtime
             s_Due.Clear();
             for (int i = 0; i < s_Entries.Count; i++)
                 s_Due.Enqueue(s_Entries[i], Priority(s_Entries[i]));
+            s_SyncedFirst = s_Entries.Count > 0 ? s_Entries[0] : null;
+            s_SyncedLast = s_Entries.Count > 0 ? s_Entries[s_Entries.Count - 1] : null;
         }
 
         internal static void Reset()
@@ -695,6 +714,8 @@ namespace Unbound.Runtime
             s_Due.Clear();
             s_Check = s_Sequence = 0;
             s_QueueDirty = false;
+            s_SyncedFirst = null;
+            s_SyncedLast = null;
         }
 
     }
