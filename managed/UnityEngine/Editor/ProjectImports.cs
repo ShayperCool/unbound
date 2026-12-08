@@ -78,6 +78,8 @@ namespace UnityEditor
         /// <summary>The record the session's end brings up to date (null: no record kept).</summary>
         static List<Entry> s_Base;
         static List<Entry> s_Pending;
+        static bool s_PendingMatchesDisk;
+        static bool s_BaseMatchesDisk;
         /// <summary>The project paths the session wrote, imported, created, moved or deleted.</summary>
         static readonly HashSet<string> s_Written = new HashSet<string>(StringComparer.Ordinal);
         /// <summary>The folders the session moved, copied or deleted whole: all they hold.</summary>
@@ -110,7 +112,7 @@ namespace UnityEditor
                 See(s_Base);
                 return null;
             }
-            var changes = Scan(ProjectAssets(), file, out s_Pending);
+            var changes = Scan(ProjectAssets(), file, out s_Pending, out s_PendingMatchesDisk);
             See(s_Pending);
             return changes;
         }
@@ -122,6 +124,14 @@ namespace UnityEditor
             if (s_Pending == null) return;
             s_Base = s_Pending;
             s_Pending = null;
+            if (s_PendingMatchesDisk && s_Written.Count == 0 && s_WrittenTrees.Count == 0)
+            {
+                s_PendingMatchesDisk = false;
+                s_BaseMatchesDisk = true;
+                return;
+            }
+            s_PendingMatchesDisk = false;
+            s_BaseMatchesDisk = false;
             Settle();
         }
 
@@ -134,6 +144,7 @@ namespace UnityEditor
             if (path == null) return;
             s_Written.Add(path);
             if (tree) s_WrittenTrees.Add(path);
+            s_BaseMatchesDisk = false;
             if (s_Session == null) return;
             s_Unseen.Add(path);
             if (tree) s_UnseenTrees.Add(path);
@@ -260,7 +271,9 @@ namespace UnityEditor
         internal static void Settle()
         {
             if (s_Base == null) return;
+            if (s_BaseMatchesDisk && s_Written.Count == 0 && s_WrittenTrees.Count == 0) return;
             Settle(ProjectAssets(), RecordPath());
+            s_BaseMatchesDisk = true;
         }
 
         /// <summary><see cref="Settle()"/> of these assets into this record file.</summary>
@@ -286,7 +299,11 @@ namespace UnityEditor
         }
 
         /// <summary>The record the session's end brings up to date (tests).</summary>
-        internal static void BaseForTests(List<Entry> entries) => s_Base = entries;
+        internal static void BaseForTests(List<Entry> entries)
+        {
+            s_Base = entries;
+            s_BaseMatchesDisk = false;
+        }
 
         static string RecordPath() => ProjectInfo.UnboundPath(RecordFile);
 
@@ -317,7 +334,10 @@ namespace UnityEditor
 
         /// <summary>The changes since the record in <paramref name="recordFile"/> (all assets imported
         /// when it is missing or of another format), and the record of the assets as they are.</summary>
-        internal static Changes Scan(IReadOnlyList<Asset> assets, string recordFile, out List<Entry> now)
+        internal static Changes Scan(IReadOnlyList<Asset> assets, string recordFile, out List<Entry> now) =>
+            Scan(assets, recordFile, out now, out _);
+
+        static Changes Scan(IReadOnlyList<Asset> assets, string recordFile, out List<Entry> now, out bool matchesDisk)
         {
             var old = Load(recordFile);
             var byPath = new Dictionary<string, Entry>(StringComparer.Ordinal);
@@ -337,14 +357,17 @@ namespace UnityEditor
             var movedFrom = new List<string>();
             var gone = new HashSet<string>(StringComparer.Ordinal);
             now = new List<Entry>(assets.Count);
-            foreach (var a in assets)
+            bool exact = old != null && old.Count == assets.Count;
+            for (int i = 0; i < assets.Count; i++)
             {
+                var a = assets[i];
                 byPath.TryGetValue(a.Path, out var before);
                 Entry from = null;
                 if (before == null && a.Guid.Length > 0 && byGuid.TryGetValue(a.Guid, out var other) && !current.Contains(other.Path))
                     from = other;
                 var entry = Observe(a, before ?? from);
                 now.Add(entry);
+                if (exact && !SameEntry(entry, old[i])) exact = false;
                 if (old == null) imported.Add(a.Path);
                 else if (from != null)
                 {
@@ -363,8 +386,14 @@ namespace UnityEditor
             changes.Deleted = deleted.ToArray();
             changes.Moved = moved.ToArray();
             changes.MovedFrom = movedFrom.ToArray();
+            matchesDisk = exact && imported.Count == 0 && deleted.Count == 0 && moved.Count == 0;
             return changes;
         }
+
+        static bool SameEntry(Entry a, Entry b) =>
+            a.Path == b.Path && a.Guid == b.Guid
+            && a.Size == b.Size && a.Time == b.Time && a.Hash == b.Hash
+            && a.MetaSize == b.MetaSize && a.MetaTime == b.MetaTime && a.MetaHash == b.MetaHash;
 
         static bool SameContent(Entry a, Entry b) =>
             a.Hash == b.Hash && a.MetaHash == b.MetaHash && a.MetaSize == b.MetaSize;
@@ -456,6 +485,8 @@ namespace UnityEditor
             s_Taken = false;
             s_Base = null;
             s_Pending = null;
+            s_PendingMatchesDisk = false;
+            s_BaseMatchesDisk = false;
             s_Written.Clear();
             s_WrittenTrees.Clear();
             s_Session = null;

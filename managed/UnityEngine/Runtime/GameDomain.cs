@@ -264,6 +264,36 @@ namespace Unbound.Runtime
         static readonly Dictionary<string, List<(long FileId, Type Class)>> s_PluginScriptAssets = new Dictionary<string, List<(long, Type)>>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<Type, (string Guid, long FileId)> s_PluginScriptLocations = new Dictionary<Type, (string, long)>();
         static int s_Generation;
+        static string s_AllAssembliesContentHash = "";
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, string> s_AssemblyContentHashes = new();
+        static Dictionary<GameAssembly, ResolvedAssemblyCache> s_LastLoadResolved;
+        static string s_LastLoadFilterVersion;
+        static string s_LastLoadUnboundDir;
+
+        internal sealed class ResolvedAssemblyCache
+        {
+            internal string FullPath;
+            internal long Length;
+            internal long LastWriteTicks;
+            internal string AdaptedPath;
+            internal string ContentHash;
+            internal AssemblyName Identity;
+            internal bool IsReference;
+        }
+
+        /// <summary>Combined SHA-256 content hash of all loaded game assemblies, the active image
+        /// filter version, and the engine assembly identity. Changes whenever any C# script, package
+        /// assembly, plugin DLL, or engine build changes.</summary>
+        internal static string AllAssembliesContentHash => s_AllAssembliesContentHash;
+
+        /// <summary>Content hash of <paramref name="assembly"/> (original DLL SHA-256 for game
+        /// assemblies, ModuleVersionId for engine/runtime assemblies).</summary>
+        internal static string AssemblyContentHash(Assembly assembly)
+        {
+            if (assembly == null) return "";
+            if (s_AssemblyContentHashes.TryGetValue(assembly, out var hash)) return hash;
+            return assembly.ManifestModule.ModuleVersionId.ToString("N");
+        }
 
         internal static IReadOnlyList<Assembly> Assemblies() => s_Assemblies;
 
@@ -374,6 +404,26 @@ namespace Unbound.Runtime
 
         internal static void Load(IReadOnlyList<GameAssembly> assemblies, string facadeDir, bool collectible = false)
         {
+            bool canReuseResolved = ReferenceEquals(assemblies, s_LastAssemblies)
+                && s_LastLoadResolved != null
+                && string.Equals(s_LastLoadFilterVersion, ImageFilterVersion, StringComparison.Ordinal)
+                && string.Equals(s_LastLoadUnboundDir, ProjectInfo.UnboundPath("AdaptedAssemblies"), StringComparison.Ordinal);
+            var previousResolved = canReuseResolved ? s_LastLoadResolved : null;
+            var currentResolved = new Dictionary<GameAssembly, ResolvedAssemblyCache>(assemblies.Count, ReferenceEqualityComparer.Instance);
+            // Verify every file's (Length, LastWriteTimeUtc) still matches before reusing any
+            // previous plugin dependency or adapted-image decision on reload.
+            if (previousResolved != null)
+            {
+                foreach (var pair in previousResolved)
+                {
+                    if (!FileStampMatches(pair.Value.FullPath, pair.Value.Length, pair.Value.LastWriteTicks))
+                    {
+                        previousResolved = null;
+                        break;
+                    }
+                }
+            }
+
             s_Generation++;
             s_LastAssemblies = assemblies;
             s_LastFacadeDir = facadeDir;
@@ -388,16 +438,35 @@ namespace Unbound.Runtime
                 s_FacadeContext.SetFacadeDir(facadeDir);
             }
             s_Context = null;
+            var identityByAssembly = new Dictionary<GameAssembly, AssemblyName>(assemblies.Count, ReferenceEqualityComparer.Instance);
             var skippedReferences = new HashSet<GameAssembly>();
             var loadable = new List<GameAssembly>(assemblies.Count);
             foreach (var a in assemblies)
             {
-                if (IsRuntimeProvidedReferenceAssembly(a, s_FacadeContext))
+                ResolvedAssemblyCache cached = null;
+                previousResolved?.TryGetValue(a, out cached);
+                var identity = cached != null ? cached.Identity : GameLoadContext.ReadIdentity(a);
+                identityByAssembly[a] = identity;
+                bool isReference = cached != null ? cached.IsReference : IsRuntimeProvidedReferenceAssembly(a, s_FacadeContext, identity);
+                if (isReference)
                     skippedReferences.Add(a);
                 else
                     loadable.Add(a);
+                if (cached != null)
+                    currentResolved[a] = cached;
+                else if (TryStatFile(a.Dll, out var fullPath, out var length, out var ticks))
+                {
+                    currentResolved[a] = new ResolvedAssemblyCache
+                    {
+                        FullPath = fullPath,
+                        Length = length,
+                        LastWriteTicks = ticks,
+                        Identity = identity,
+                        IsReference = isReference,
+                    };
+                }
             }
-            s_Context = new GameLoadContext($"Unbound.Game.{s_Generation}", s_FacadeContext, loadable, collectible);
+            s_Context = new GameLoadContext($"Unbound.Game.{s_Generation}", s_FacadeContext, loadable, collectible, identityByAssembly, currentResolved);
             if (!s_DefaultResolvingHooked)
             {
                 s_DefaultResolvingHooked = true;
@@ -416,13 +485,15 @@ namespace Unbound.Runtime
             SerializationRules.ClearCache();
             ScriptMessages.ClearCache();
             Physics2DWorld.ClearCaches();
+            var contentEntries = new SortedDictionary<string, string>(StringComparer.Ordinal);
             foreach (var a in assemblies)
             {
                 if (skippedReferences.Contains(a)) continue;
                 Assembly assembly;
+                var identityName = identityByAssembly.TryGetValue(a, out var id) && id?.Name != null ? id.Name : a.Name;
                 try
                 {
-                    assembly = s_Context.LoadFromAssemblyName(new AssemblyName(GameLoadContext.IdentityName(a)));
+                    assembly = s_Context.LoadFromAssemblyName(new AssemblyName(identityName));
                 }
                 catch (Exception e)
                 {
@@ -435,10 +506,70 @@ namespace Unbound.Runtime
                 {
                     s_Assemblies.Add(assembly);
                     s_SourcePaths[assembly] = a.SourcePath ?? a.Dll;
+                    if (currentResolved.TryGetValue(a, out var res) && !string.IsNullOrEmpty(res.ContentHash))
+                    {
+                        s_AssemblyContentHashes.AddOrUpdate(assembly, res.ContentHash);
+                        contentEntries[identityName] = res.ContentHash;
+                    }
+                    else
+                    {
+                        var fallback = assembly.ManifestModule.ModuleVersionId.ToString("N");
+                        s_AssemblyContentHashes.AddOrUpdate(assembly, fallback);
+                        contentEntries[identityName] = fallback;
+                    }
                 }
                 IndexScripts(assembly, a);
             }
+            s_LastLoadResolved = currentResolved;
+            s_LastLoadFilterVersion = ImageFilterVersion;
+            s_LastLoadUnboundDir = ProjectInfo.UnboundPath("AdaptedAssemblies");
+            s_AllAssembliesContentHash = ComputeAllAssembliesHash(contentEntries);
             ApplyExecutionOrders();
+        }
+
+        static string ComputeAllAssembliesHash(SortedDictionary<string, string> entries)
+        {
+            var sb = new StringBuilder();
+            sb.Append(typeof(UnityEngine.Object).Assembly.ManifestModule.ModuleVersionId.ToString("N"))
+              .Append('|').Append(ImageFilterVersion ?? "").Append('\n');
+            foreach (var pair in entries)
+                sb.Append(pair.Key).Append('=').Append(pair.Value).Append('\n');
+            return GameLoadContext.Hash(Encoding.UTF8.GetBytes(sb.ToString()), "all-assemblies");
+        }
+
+        static bool TryStatFile(string path, out string fullPath, out long length, out long lastWriteTicks)
+        {
+            fullPath = null;
+            length = 0;
+            lastWriteTicks = 0;
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                fullPath = Path.GetFullPath(path);
+                var info = new FileInfo(fullPath);
+                if (!info.Exists) return false;
+                length = info.Length;
+                lastWriteTicks = info.LastWriteTimeUtc.Ticks;
+                return true;
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        static bool FileStampMatches(string fullPath, long length, long lastWriteTicks)
+        {
+            if (string.IsNullOrEmpty(fullPath)) return false;
+            try
+            {
+                var info = new FileInfo(fullPath);
+                return info.Exists && info.Length == length && info.LastWriteTimeUtc.Ticks == lastWriteTicks;
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                return false;
+            }
         }
 
         /// <summary>Whether <paramref name="a"/> is a reference-only assembly (carries
@@ -446,10 +577,13 @@ namespace Unbound.Runtime
         /// is already provided by the runtime, framework directory, or module facades. CoreCLR
         /// refuses to load reference assemblies for execution (0x80131058), so skipping them lets
         /// the runtime's executable implementation bind cleanly.</summary>
-        internal static bool IsRuntimeProvidedReferenceAssembly(GameAssembly a, FacadeLoadContext facades = null)
+        internal static bool IsRuntimeProvidedReferenceAssembly(GameAssembly a, FacadeLoadContext facades = null) =>
+            IsRuntimeProvidedReferenceAssembly(a, facades, null);
+
+        static bool IsRuntimeProvidedReferenceAssembly(GameAssembly a, FacadeLoadContext facades, AssemblyName knownIdentity)
         {
             if (a == null || !PeImage.IsReferenceAssembly(a.Dll)) return false;
-            var identityName = GameLoadContext.IdentityName(a);
+            var identityName = knownIdentity?.Name ?? GameLoadContext.IdentityName(a);
             if (string.IsNullOrEmpty(identityName)) return false;
             if (facades != null && facades.Handles(identityName)) return true;
             if (!string.IsNullOrEmpty(FrameworkDir))
@@ -477,6 +611,7 @@ namespace Unbound.Runtime
             {
                 s_ShownFiles.Remove(asm);
                 s_LoadedFiles.Remove(asm);
+                s_AssemblyContentHashes.Remove(asm);
             }
             s_Assemblies.Clear();
             s_SourcePaths.Clear();
@@ -907,13 +1042,19 @@ namespace Unbound.Runtime
         {
             readonly FacadeLoadContext m_Facades;
             readonly Dictionary<string, GameAssembly> m_ByName = new Dictionary<string, GameAssembly>(StringComparer.OrdinalIgnoreCase);
+            readonly Dictionary<GameAssembly, AssemblyName> m_Identities;
+            readonly Dictionary<GameAssembly, ResolvedAssemblyCache> m_Resolved;
             static readonly Assembly s_Engine = typeof(UnityEngine.Object).Assembly;
 
-            internal GameLoadContext(string name, FacadeLoadContext facades, IReadOnlyList<GameAssembly> assemblies, bool isCollectible)
+            internal GameLoadContext(string name, FacadeLoadContext facades, IReadOnlyList<GameAssembly> assemblies, bool isCollectible,
+                Dictionary<GameAssembly, AssemblyName> identities = null,
+                Dictionary<GameAssembly, ResolvedAssemblyCache> resolved = null)
                 : base(name, isCollectible: isCollectible)
             {
                 m_Facades = facades;
-                foreach (var pair in BoundByName(assemblies)) m_ByName[pair.Key] = pair.Value;
+                m_Identities = identities;
+                m_Resolved = resolved;
+                foreach (var pair in BoundByName(assemblies, identities)) m_ByName[pair.Key] = pair.Value;
                 Resolving += (_, assemblyName) => m_Facades?.ResolveFrameworkFallback(assemblyName);
             }
 
@@ -921,13 +1062,16 @@ namespace Unbound.Runtime
             /// the highest version, also for assemblies that compiled against another copy
             /// (Unity 6000.0.71f1, tests/projects/compilesetup <c>plugins.alias.*</c>); of the
             /// same version the first listed (unmeasured).</summary>
-            internal static Dictionary<string, GameAssembly> BoundByName(IReadOnlyList<GameAssembly> assemblies)
+            internal static Dictionary<string, GameAssembly> BoundByName(IReadOnlyList<GameAssembly> assemblies) =>
+                BoundByName(assemblies, null);
+
+            static Dictionary<string, GameAssembly> BoundByName(IReadOnlyList<GameAssembly> assemblies, Dictionary<GameAssembly, AssemblyName> identities)
             {
                 var bound = new Dictionary<string, GameAssembly>(StringComparer.OrdinalIgnoreCase);
                 var versions = new Dictionary<string, Version>(StringComparer.OrdinalIgnoreCase);
                 foreach (var a in assemblies)
                 {
-                    var identity = Identity(a);
+                    var identity = identities != null && identities.TryGetValue(a, out var cached) ? cached : ReadIdentity(a);
                     var name = identity?.Name ?? a.Name;
                     var version = identity?.Version ?? new Version();
                     // Among plugin copies the highest version (the first of equal ones); otherwise
@@ -941,13 +1085,19 @@ namespace Unbound.Runtime
             }
 
             /// <summary>Whether <paramref name="a"/> is the copy its name binds to.</summary>
-            internal bool Binds(GameAssembly a) => m_ByName.TryGetValue(IdentityName(a), out var bound) && ReferenceEquals(bound, a);
+            internal bool Binds(GameAssembly a)
+            {
+                var name = m_Identities != null && m_Identities.TryGetValue(a, out var id) && id?.Name != null
+                    ? id.Name
+                    : IdentityName(a);
+                return m_ByName.TryGetValue(name, out var bound) && ReferenceEquals(bound, a);
+            }
 
             /// <summary>The name an assembly is bound by: its own (a plugin DLL's file can be named
             /// otherwise, `log4netPlastic.dll` holding `log4net`), as Unity binds plugins.</summary>
-            internal static string IdentityName(GameAssembly a) => Identity(a)?.Name ?? a.Name;
+            internal static string IdentityName(GameAssembly a) => ReadIdentity(a)?.Name ?? a.Name;
 
-            static AssemblyName Identity(GameAssembly a)
+            internal static AssemblyName ReadIdentity(GameAssembly a)
             {
                 if (a.Dll == null || !File.Exists(a.Dll)) return null;
                 try
@@ -990,34 +1140,51 @@ namespace Unbound.Runtime
 
             Assembly LoadGameAssemblyLocked(GameAssembly game)
             {
-                var original = File.ReadAllBytes(game.Dll);
-                // Adapting is slow (most assemblies are read and rewritten): the outcome is cached
-                // under the input's hash plus the filters' version.
-                var adapted = ProjectInfo.UnboundPath("AdaptedAssemblies");
-                var key = Hash(original, Path.GetFileName(game.Dll) + "|" + ImageFilterVersion + "|" + PeImage.Version
-                    + (game.PluginGuid != null ? "|" + Dependencies(original) : ""));
-                var record = Path.Combine(adapted, "inputs", key);
-                string path = File.Exists(record) ? File.ReadAllText(record) : null;
-                if (path == null || (path.Length > 0 && !File.Exists(path)))
+                ResolvedAssemblyCache resolved = null;
+                m_Resolved?.TryGetValue(game, out resolved);
+                string path = null;
+                if (resolved != null && resolved.AdaptedPath != null
+                    && (resolved.AdaptedPath.Length == 0 || File.Exists(resolved.AdaptedPath)))
                 {
-                    var image = PeImage.MakePortable(original);
-                    var symbols = game.Pdb != null && File.Exists(game.Pdb) ? File.ReadAllBytes(game.Pdb) : null;
-                    using var adapting = new PluginScope(game.PluginGuid != null);
-                    if (ImageFilter != null) (image, symbols) = ImageFilter(image, symbols);
-                    // Script assemblies load from a file named as Unity names it (the Test Framework
-                    // matches Assembly.Location's file name with the compiled assemblies').
-                    var fileName = game.PluginGuid == null ? game.Name + ".dll" : Path.GetFileName(game.Dll);
-                    path = ReferenceEquals(image, original) && fileName == Path.GetFileName(game.Dll)
-                        ? "" : Path.Combine(adapted, Hash(image, ""), fileName);
-                    if (path.Length > 0 && !File.Exists(path))
+                    path = resolved.AdaptedPath;
+                }
+                else
+                {
+                    var original = File.ReadAllBytes(game.Dll);
+                    var contentHash = Hash(original, "");
+                    // Adapting is slow (most assemblies are read and rewritten): the outcome is cached
+                    // under the input's hash plus the filters' version.
+                    var adapted = ProjectInfo.UnboundPath("AdaptedAssemblies");
+                    var key = Hash(original, Path.GetFileName(game.Dll) + "|" + ImageFilterVersion + "|" + PeImage.Version
+                        + (game.PluginGuid != null ? "|" + Dependencies(original) : ""));
+                    var record = Path.Combine(adapted, "inputs", key);
+                    path = File.Exists(record) ? File.ReadAllText(record) : null;
+                    if (path == null || (path.Length > 0 && !File.Exists(path)))
                     {
-                        // The symbols go under the name the image's debug directory gives, where
-                        // the runtime looks for them: stack traces then show the game's lines.
-                        var pdbName = symbols == null ? null : PeImage.PdbName(image);
-                        if (pdbName != null) WriteAtomically(Path.Combine(Path.GetDirectoryName(path), pdbName), symbols);
-                        WriteAtomically(path, image);
+                        var image = PeImage.MakePortable(original);
+                        var symbols = game.Pdb != null && File.Exists(game.Pdb) ? File.ReadAllBytes(game.Pdb) : null;
+                        using var adapting = new PluginScope(game.PluginGuid != null);
+                        if (ImageFilter != null) (image, symbols) = ImageFilter(image, symbols);
+                        // Script assemblies load from a file named as Unity names it (the Test Framework
+                        // matches Assembly.Location's file name with the compiled assemblies').
+                        var fileName = game.PluginGuid == null ? game.Name + ".dll" : Path.GetFileName(game.Dll);
+                        path = ReferenceEquals(image, original) && fileName == Path.GetFileName(game.Dll)
+                            ? "" : Path.Combine(adapted, Hash(image, ""), fileName);
+                        if (path.Length > 0 && !File.Exists(path))
+                        {
+                            // The symbols go under the name the image's debug directory gives, where
+                            // the runtime looks for them: stack traces then show the game's lines.
+                            var pdbName = symbols == null ? null : PeImage.PdbName(image);
+                            if (pdbName != null) WriteAtomically(Path.Combine(Path.GetDirectoryName(path), pdbName), symbols);
+                            WriteAtomically(path, image);
+                        }
+                        WriteAtomically(record, System.Text.Encoding.UTF8.GetBytes(path));
                     }
-                    WriteAtomically(record, System.Text.Encoding.UTF8.GetBytes(path));
+                    if (resolved != null)
+                    {
+                        resolved.AdaptedPath = path;
+                        resolved.ContentHash = contentHash;
+                    }
                 }
                 var file = path.Length == 0 ? game.Dll : path;
                 var loaded = LoadFromFile(this, file, pdbPath: path.Length == 0 ? game.Pdb : null);
