@@ -62,6 +62,13 @@ namespace Unbound.Runtime
             return m_Matrices[node];
         }
 
+        /// <summary>Ensures global matrices are up to date and returns the backing array for bulk skinning.</summary>
+        internal Matrix4x4[] GlobalMatrices()
+        {
+            Apply();
+            return m_Matrices;
+        }
+
         /// <summary>The Animator's direct children the skeleton poses: each named as a node (the first
         /// of the name), a skinned renderer's by its mesh's root bone when the skeleton has it.</summary>
         internal void BindExposed()

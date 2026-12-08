@@ -84,10 +84,287 @@ namespace UnityEngine
         internal static void SkinningPass()
         {
             s_SkinPassFrame = Time.s_FrameCount;
+            if (SkinningNative.Enabled && s_BufferUsers.Count >= 2)
+            {
+                SkinBatchCore(CollectionsMarshal.AsSpan(s_BufferUsers), filterSkinning: true);
+                return;
+            }
             for (int i = 0; i < s_BufferUsers.Count; i++)
             {
                 var r = s_BufferUsers[i];
                 if (r.Skinning && !r.ClothSimulating) r.Deform();
+            }
+        }
+
+        /// <summary>Skins a batch of renderers for the current <see cref="SkinPass"/> in one parallel
+        /// native dispatch when native skinning is active, preserving exact per-renderer semantics.</summary>
+        internal static void SkinBatch(ReadOnlySpan<SkinnedMeshRenderer> renderers)
+        {
+            if (renderers.Length == 0) return;
+            if (!SkinningNative.Enabled || renderers.Length == 1)
+            {
+                for (int i = 0; i < renderers.Length; i++)
+                {
+                    var r = renderers[i];
+                    if (r != null && r.m_Mesh != null) r.Deform();
+                }
+                return;
+            }
+            SkinBatchCore(renderers, filterSkinning: false);
+        }
+
+        struct PendingSkinBatchItem
+        {
+            internal SkinnedMeshRenderer Renderer;
+            internal Mesh SourceMesh;
+            internal Vector3[] Positions;
+            internal Vector3[] Normals;
+            internal Vector4[] Tangents;
+            internal bool Rooted;
+            internal bool IsSkinned;
+            internal bool ClampWeights;
+            internal int MaxBones;
+        }
+
+        [ThreadStatic] static PendingSkinBatchItem[] t_BatchItems;
+        [ThreadStatic] static NativeSkinJob[] t_BatchJobs;
+        [ThreadStatic] static NativeSkinBounds[] t_BatchBounds;
+        [ThreadStatic] static NativeBlendShapeTerm[] t_BatchBlendTerms;
+
+        static unsafe void SkinBatchCore(ReadOnlySpan<SkinnedMeshRenderer> renderers, bool filterSkinning)
+        {
+            int n = renderers.Length;
+            if (t_BatchItems == null || t_BatchItems.Length < n) t_BatchItems = new PendingSkinBatchItem[Math.Max(n, 32)];
+            if (t_BatchJobs == null || t_BatchJobs.Length < n) t_BatchJobs = new NativeSkinJob[Math.Max(n, 32)];
+            if (t_BatchBounds == null || t_BatchBounds.Length < n) t_BatchBounds = new NativeSkinBounds[Math.Max(n, 32)];
+            var items = t_BatchItems;
+            var jobs = t_BatchJobs;
+            var boundsArr = t_BatchBounds;
+            var blendTerms = t_BatchBlendTerms;
+            if (blendTerms == null) t_BatchBlendTerms = blendTerms = new NativeBlendShapeTerm[32];
+            int totalBlendTerms = 0;
+
+            var pins = SkinningNative.EnsurePins(Math.Max(n * 10, 64));
+            int pinCount = 0;
+            int jobCount = 0;
+            int pass = SkinPass;
+
+            try
+            {
+                var boundsPtr = SkinningNative.PinArray(boundsArr, ref pins, ref pinCount);
+                for (int i = 0; i < n; i++)
+                {
+                    var r = renderers[i];
+                    if (r == null || r.m_Mesh == null) continue;
+                    if (filterSkinning && (!r.Skinning || r.ClothSimulating)) continue;
+                    if (r.m_Skinned != null && r.m_SkinnedEpoch == pass && r.m_SkinnedSource == r.m_Mesh) continue;
+                    if (r.m_Skinned != null && r.m_SkinnedSource != r.m_Mesh) r.DropPreviousSkin();
+                    if (r.m_Skinned != null && r.m_SkinnedSource == r.m_Mesh && r.m_GraphicsOutputRequested && r.m_SkinnedMotionVectors
+                        && r.m_SkinnedEpoch >= 0 && r.m_MotionEpoch == r.m_SkinnedEpoch)
+                        r.AlternateSkin();
+                    r.m_SkinnedEpoch = pass;
+
+                    bool rooted = r.m_GraphicsOutputRequested;
+                    var mesh = r.m_Mesh;
+                    mesh.EnsureModelLoaded();
+                    bool freshMesh = r.m_Skinned == null || r.m_SkinnedSource != mesh;
+                    if (freshMesh)
+                    {
+                        if (r.m_Skinned != null) DestroyImmediate(r.m_Skinned);
+                        r.m_Skinned = (Mesh)mesh.CloneObject();
+                        r.m_Skinned.ClearBlendShapes();
+                        r.m_Skinned.m_BoneWeights = null;
+                        r.m_Skinned.DropRuntimeBoneWeights();
+                        r.m_Skinned.ResetBindposes();
+                        r.m_Skinned.SetSkinOutputLayout();
+                        r.m_Skinned.vertexBufferTarget = r.m_VertexBufferTarget;
+                        r.m_Skinned.name = mesh.name + " (Skinned)";
+                        r.m_SkinnedSource = mesh;
+                        r.m_SkinCache.Valid = false;
+                    }
+                    r.FitWeights();
+                    var blendWeights = CollectionsMarshal.AsSpan(r.m_BlendShapeWeights);
+                    bool isSkinned = r.IsSkinned;
+                    bool clampWeights = mesh.blendShapeCount > 0 && Compat.BlendShapeBuffersMeasured && UnityEditor.PlayerSettings.LegacyClampBlendShapeWeightsFast;
+                    int maxBones = isSkinned ? r.MaxBones : 0;
+
+                    bool changed = freshMesh
+                        || !r.m_SkinCache.Valid
+                        || r.m_SkinCache.DeformVersion != mesh.m_DeformVersion
+                        || r.m_SkinCache.BindposeVersion != mesh.BindposeVersion
+                        || r.m_SkinCache.OutputPositionsVersion != r.m_Skinned.m_PositionsVersion
+                        || r.m_SkinCache.Rooted != rooted
+                        || r.m_SkinCache.IsSkinned != isSkinned
+                        || r.m_SkinCache.MaxBones != maxBones
+                        || r.m_SkinCache.ClampWeights != clampWeights;
+
+                    if (UpdateBlendWeightsCache(ref r.m_SkinCache, blendWeights))
+                        changed = true;
+                    if (isSkinned && r.UpdateBoneMatrices(mesh, rooted, ref r.m_SkinCache))
+                        changed = true;
+
+                    if (!changed)
+                    {
+                        if (r.m_SkinCache.IndicesVersion != mesh.m_IndicesVersion)
+                        {
+                            r.m_Skinned.ShareDrawIndices(mesh);
+                            r.m_Skinned.m_Dirty = true;
+                            r.m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
+                        }
+                        if (rooted)
+                            r.m_Skinned.MarkGraphicsVerticesDirty();
+                        continue;
+                    }
+
+                    var srcPositions = mesh.m_Vertices;
+                    int vertCount = srcPositions.Length;
+                    var srcNormals = mesh.m_Normals != null && mesh.m_Normals.Length == vertCount ? mesh.m_Normals : null;
+                    var srcTangents = mesh.m_Tangents != null && mesh.m_Tangents.Length == vertCount ? mesh.m_Tangents : null;
+                    var positions = EnsureBuffer(ref r.m_DeformedPositions, vertCount);
+                    var normals = srcNormals != null ? EnsureBuffer(ref r.m_DeformedNormals, vertCount) : null;
+                    var tangents = srcTangents != null ? EnsureBuffer(ref r.m_DeformedTangents, vertCount) : null;
+
+                    ManagedBlendShapeTerm[] managedTerms = null;
+                    int termCount = mesh.blendShapeCount > 0
+                        ? mesh.ResolveBlendShapeTerms(blendWeights, vertCount, clampWeights, ref managedTerms)
+                        : 0;
+                    int termOffset = totalBlendTerms;
+                    if (termCount > 0)
+                    {
+                        if (totalBlendTerms + termCount > blendTerms.Length)
+                        {
+                            Array.Resize(ref blendTerms, Math.Max(totalBlendTerms + termCount, blendTerms.Length * 2));
+                            t_BatchBlendTerms = blendTerms;
+                        }
+                        SkinningNative.PinBlendShapeTerms(
+                            managedTerms, termCount,
+                            normals != null, tangents != null,
+                            blendTerms, termOffset,
+                            ref pins, ref pinCount);
+                        totalBlendTerms += termCount;
+                    }
+
+                    var normalMatrices = rooted ? r.m_SkinCache.NormalMatrices : r.m_SkinCache.Matrices;
+                    var varWeights = isSkinned ? mesh.VariableSkinningWeights : null;
+                    var fixedWeights = isSkinned && varWeights == null ? mesh.FixedSkinningWeights : null;
+                    bool sameNormMat = ReferenceEquals(r.m_SkinCache.Matrices, normalMatrices);
+                    bool variable = isSkinned && varWeights != null;
+
+                    uint flags = SkinningNative.FlagComputeBounds;
+                    if (isSkinned) flags |= SkinningNative.FlagIsSkinned;
+                    if (variable) flags |= SkinningNative.FlagVariableWeights;
+                    if (sameNormMat) flags |= SkinningNative.FlagSameNormalMat;
+                    if (SkinningNative.ForceSingleThread) flags |= SkinningNative.FlagForceSingleThread;
+
+                    NativeSkinJob job = default;
+                    job.VertexCount = (uint)vertCount;
+                    job.Flags = flags;
+                    job.MaxBones = (uint)Math.Max(0, maxBones);
+                    job.BoneCount = (uint)Math.Max(0, r.m_SkinCache.BoneCount);
+                    job.SrcPositions = SkinningNative.PinArray(srcPositions, ref pins, ref pinCount);
+                    job.DstPositions = SkinningNative.PinArray(positions, ref pins, ref pinCount);
+                    if (normals != null)
+                    {
+                        job.SrcNormals = SkinningNative.PinArray(srcNormals, ref pins, ref pinCount);
+                        job.DstNormals = SkinningNative.PinArray(normals, ref pins, ref pinCount);
+                    }
+                    if (tangents != null)
+                    {
+                        job.SrcTangents = SkinningNative.PinArray(srcTangents, ref pins, ref pinCount);
+                        job.DstTangents = SkinningNative.PinArray(tangents, ref pins, ref pinCount);
+                    }
+                    if (isSkinned)
+                    {
+                        if (variable)
+                        {
+                            job.VarCounts = SkinningNative.PinArray(varWeights.Counts, ref pins, ref pinCount);
+                            job.VarCountsLen = varWeights.Counts != null ? (uint)varWeights.Counts.Length : 0u;
+                            job.VarOffsets = SkinningNative.PinArray(varWeights.Offsets, ref pins, ref pinCount);
+                            job.VarInfluences = SkinningNative.PinArray(varWeights.Weights, ref pins, ref pinCount);
+                            job.VarInfluencesLen = varWeights.Weights != null ? (uint)varWeights.Weights.Length : 0u;
+                        }
+                        else
+                        {
+                            job.FixedWeights = SkinningNative.PinArray(fixedWeights, ref pins, ref pinCount);
+                        }
+                        job.Matrices = SkinningNative.PinArray(r.m_SkinCache.Matrices, ref pins, ref pinCount);
+                        job.NormalMatrices = sameNormMat
+                            ? job.Matrices
+                            : SkinningNative.PinArray(normalMatrices, ref pins, ref pinCount);
+                    }
+                    job.Fallback = r.m_SkinCache.Fallback;
+                    job.NormalFallback = r.m_SkinCache.NormalFallback;
+                    // Store relative term offset in Pad temporarily; patch to pinned pointer after loop
+                    // in case `blendTerms` grew during iteration.
+                    job.BlendTermCount = (uint)termCount;
+                    job.Pad = (uint)termOffset;
+                    job.OutBounds = boundsPtr + jobCount;
+
+                    jobs[jobCount] = job;
+                    items[jobCount] = new PendingSkinBatchItem
+                    {
+                        Renderer = r,
+                        SourceMesh = mesh,
+                        Positions = positions,
+                        Normals = normals,
+                        Tangents = tangents,
+                        Rooted = rooted,
+                        IsSkinned = isSkinned,
+                        ClampWeights = clampWeights,
+                        MaxBones = maxBones,
+                    };
+                    jobCount++;
+                }
+
+                if (jobCount > 0)
+                {
+                    if (totalBlendTerms > 0)
+                    {
+                        var termsPtr = SkinningNative.PinArray(blendTerms, ref pins, ref pinCount);
+                        for (int j = 0; j < jobCount; j++)
+                        {
+                            if (jobs[j].BlendTermCount > 0)
+                                jobs[j].BlendTerms = termsPtr + jobs[j].Pad;
+                            jobs[j].Pad = 0;
+                        }
+                    }
+                    else
+                    {
+                        for (int j = 0; j < jobCount; j++) jobs[j].Pad = 0;
+                    }
+                    SkinningNative.TrySkinBatch(jobs, jobCount);
+                }
+            }
+            finally
+            {
+                SkinningNative.FreePins(pins, pinCount);
+            }
+
+            for (int j = 0; j < jobCount; j++)
+            {
+                ref var item = ref items[j];
+                var r = item.Renderer;
+                var mesh = item.SourceMesh;
+                var bounds = item.Positions.Length > 0
+                    ? Mesh.BoundsOf(boundsArr[j].Min, boundsArr[j].Max)
+                    : default;
+                bool layoutChanged = (r.m_Skinned.m_Normals == null) != (item.Normals == null)
+                    || (r.m_Skinned.m_Tangents == null) != (item.Tangents == null);
+                if (!r.m_SkinCache.Valid || r.m_SkinCache.IndicesVersion != mesh.m_IndicesVersion)
+                    r.m_Skinned.ShareDrawIndices(mesh);
+                r.m_Skinned.AdoptDeformedGeometry(item.Positions, item.Normals, item.Tangents, bounds);
+                if (layoutChanged) r.m_Skinned.SetSkinOutputLayout();
+
+                r.m_SkinCache.Valid = true;
+                r.m_SkinCache.DeformVersion = mesh.m_DeformVersion;
+                r.m_SkinCache.BindposeVersion = mesh.BindposeVersion;
+                r.m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
+                r.m_SkinCache.OutputPositionsVersion = r.m_Skinned.m_PositionsVersion;
+                r.m_SkinCache.Rooted = item.Rooted;
+                r.m_SkinCache.IsSkinned = item.IsSkinned;
+                r.m_SkinCache.MaxBones = item.MaxBones;
+                r.m_SkinCache.ClampWeights = item.ClampWeights;
+                item = default;
             }
         }
 
@@ -135,6 +412,56 @@ namespace UnityEngine
 
         SkinCacheState m_SkinCache;
         SkinCacheState m_NowSkinCache;
+
+        // Cached TransformWorld handles for `m_Bones`, invalidated on TransformWorld topology change.
+        NativeBoneTransform[] m_NativeBoneRefs;
+        Transform[] m_NativeBoneSource;
+        long m_NativeBoneTopologyVersion = long.MinValue;
+        bool m_HasRectBones;
+        bool m_AllBonesNative;
+
+        unsafe bool EnsureNativeBoneRefs(int boneCount)
+        {
+            long topo = TransformWorldNative.TopologyVersion;
+            if (ReferenceEquals(m_NativeBoneSource, m_Bones)
+                && m_NativeBoneTopologyVersion == topo
+                && (boneCount == 0 || (m_NativeBoneRefs != null && m_NativeBoneRefs.Length >= boneCount)))
+            {
+                return m_AllBonesNative;
+            }
+
+            if (boneCount > 0 && (m_NativeBoneRefs == null || m_NativeBoneRefs.Length < boneCount))
+                m_NativeBoneRefs = new NativeBoneTransform[boneCount];
+
+            bool allNative = true;
+            bool hasRect = false;
+            var bones = m_Bones;
+            var refs = m_NativeBoneRefs;
+            for (int b = 0; b < boneCount; b++)
+            {
+                var bone = bones[b];
+                if (bone == null)
+                {
+                    refs[b] = default;
+                    continue;
+                }
+                var h = bone.m_Header;
+                if (h == null || (h->Flags & TransformHierarchyHeader.HierarchyFlagManagedFallback) != 0)
+                {
+                    allNative = false;
+                    break;
+                }
+                if ((h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
+                    hasRect = true;
+                refs[b] = new NativeBoneTransform { Header = h, Slot = (uint)bone.m_Slot };
+            }
+
+            m_NativeBoneSource = bones;
+            m_NativeBoneTopologyVersion = topo;
+            m_HasRectBones = hasRect;
+            m_AllBonesNative = allNative;
+            return allNative;
+        }
 
         public SkinnedMeshRenderer()
         {
@@ -537,6 +864,13 @@ namespace UnityEngine
                 // Relative to the skin's root node, placed by this renderer's transform (which the
                 // Animator keeps at that node's pose when it is exposed).
                 var toWorld = m_SkinRoot > 0 ? rendererToWorld * skeleton.Global(m_SkinRoot).inverseDoublePrecision : rendererToWorld;
+                if (SkinningNative.TryAssembleBoneMatricesFromSkeleton(
+                    skeleton.GlobalMatrices(), m_SkinNodes, bindposes, boneCount,
+                    toWorld, rendererToWorld, rooted, toRoot, normalToRoot,
+                    matrices, normalMatrices, !changed, out bool nativeChanged))
+                {
+                    return changed || nativeChanged;
+                }
                 for (int b = 0; b < boneCount; b++)
                 {
                     int node = m_SkinNodes[b];
@@ -554,6 +888,25 @@ namespace UnityEngine
             }
             else
             {
+                if (SkinningNative.Enabled && EnsureNativeBoneRefs(boneCount))
+                {
+                    if (m_HasRectBones)
+                    {
+                        for (int b = 0; b < boneCount; b++)
+                        {
+                            var bone = m_Bones[b];
+                            if (bone != null) bone.EnsureWorld();
+                        }
+                    }
+                    if (SkinningNative.TryAssembleBoneMatricesFromTransforms(
+                        m_NativeBoneRefs, bindposes, boneCount,
+                        rendererToWorld, rooted, toRoot, normalToRoot,
+                        Compat.TransformLocalPoseMatrixMeasured,
+                        matrices, normalMatrices, !changed, out bool nativeChanged))
+                    {
+                        return changed || nativeChanged;
+                    }
+                }
                 for (int b = 0; b < boneCount; b++)
                 {
                     var bone = m_Bones[b];
@@ -639,40 +992,40 @@ namespace UnityEngine
             var srcPositions = mesh.m_Vertices;
             var srcNormals = mesh.m_Normals != null && mesh.m_Normals.Length == srcPositions.Length ? mesh.m_Normals : null;
             var srcTangents = mesh.m_Tangents != null && mesh.m_Tangents.Length == srcPositions.Length ? mesh.m_Tangents : null;
-            bool activeShapes = mesh.HasActiveBlendShapes(blendWeights);
 
             Vector3[] positions;
             Vector3[] normals;
             Vector4[] tangents;
             Bounds bounds;
 
-            if (isSkinned && !activeShapes)
+            if (SkinningNative.Enabled)
             {
-                // Skip pre-copying source arrays when no blend shapes run: skin directly from source into output.
+                ManagedBlendShapeTerm[] blendTerms = null;
+                int blendTermCount = mesh.blendShapeCount > 0
+                    ? mesh.ResolveBlendShapeTerms(blendWeights, srcPositions.Length, clampWeights, ref blendTerms)
+                    : 0;
                 positions = EnsureBuffer(ref m_DeformedPositions, srcPositions.Length);
                 normals = srcNormals != null ? EnsureBuffer(ref m_DeformedNormals, srcPositions.Length) : null;
                 tangents = srcTangents != null ? EnsureBuffer(ref m_DeformedTangents, srcPositions.Length) : null;
                 var normalMatrices = rooted ? m_SkinCache.NormalMatrices : m_SkinCache.Matrices;
-                bounds = SkinVertices(mesh, srcPositions, positions, srcNormals, normals, srcTangents, tangents,
-                    m_SkinCache.Matrices, normalMatrices, m_SkinCache.BoneCount, m_SkinCache.Fallback, m_SkinCache.NormalFallback, maxBones);
+                var varWeights = isSkinned ? mesh.VariableSkinningWeights : null;
+                var fixedWeights = isSkinned && varWeights == null ? mesh.FixedSkinningWeights : null;
+                if (!SkinningNative.TrySkinMesh(
+                    srcPositions.Length, isSkinned,
+                    srcPositions, positions, srcNormals, normals, srcTangents, tangents,
+                    fixedWeights, varWeights,
+                    m_SkinCache.Matrices, normalMatrices, m_SkinCache.BoneCount,
+                    m_SkinCache.Fallback, m_SkinCache.NormalFallback, maxBones,
+                    blendTerms, blendTermCount, out bounds))
+                {
+                    bounds = SkinManagedFallback(mesh, blendWeights, isSkinned, rooted, maxBones,
+                        srcPositions, srcNormals, srcTangents, out positions, out normals, out tangents);
+                }
             }
             else
             {
-                positions = Refill(ref m_DeformedPositions, srcPositions);
-                normals = srcNormals != null ? Refill(ref m_DeformedNormals, srcNormals) : null;
-                tangents = srcTangents != null ? Refill(ref m_DeformedTangents, srcTangents) : null;
-                if (activeShapes)
-                    mesh.AddBlendShapes(blendWeights, positions, normals, tangents);
-                if (isSkinned)
-                {
-                    var normalMatrices = rooted ? m_SkinCache.NormalMatrices : m_SkinCache.Matrices;
-                    bounds = SkinVertices(mesh, positions, positions, normals, normals, tangents, tangents,
-                        m_SkinCache.Matrices, normalMatrices, m_SkinCache.BoneCount, m_SkinCache.Fallback, m_SkinCache.NormalFallback, maxBones);
-                }
-                else
-                {
-                    bounds = ComputeBounds(positions);
-                }
+                bounds = SkinManagedFallback(mesh, blendWeights, isSkinned, rooted, maxBones,
+                    srcPositions, srcNormals, srcTangents, out positions, out normals, out tangents);
             }
 
             bool layoutChanged = (m_Skinned.m_Normals == null) != (normals == null) || (m_Skinned.m_Tangents == null) != (tangents == null);
@@ -691,6 +1044,36 @@ namespace UnityEngine
             m_SkinCache.MaxBones = maxBones;
             m_SkinCache.ClampWeights = clampWeights;
             return m_Skinned;
+        }
+
+        Bounds SkinManagedFallback(
+            Mesh mesh, ReadOnlySpan<float> blendWeights, bool isSkinned, bool rooted, int maxBones,
+            Vector3[] srcPositions, Vector3[] srcNormals, Vector4[] srcTangents,
+            out Vector3[] positions, out Vector3[] normals, out Vector4[] tangents)
+        {
+            bool activeShapes = mesh.HasActiveBlendShapes(blendWeights);
+            if (isSkinned && !activeShapes)
+            {
+                positions = EnsureBuffer(ref m_DeformedPositions, srcPositions.Length);
+                normals = srcNormals != null ? EnsureBuffer(ref m_DeformedNormals, srcPositions.Length) : null;
+                tangents = srcTangents != null ? EnsureBuffer(ref m_DeformedTangents, srcPositions.Length) : null;
+                var normalMatrices = rooted ? m_SkinCache.NormalMatrices : m_SkinCache.Matrices;
+                return SkinVertices(mesh, srcPositions, positions, srcNormals, normals, srcTangents, tangents,
+                    m_SkinCache.Matrices, normalMatrices, m_SkinCache.BoneCount, m_SkinCache.Fallback, m_SkinCache.NormalFallback, maxBones);
+            }
+
+            positions = Refill(ref m_DeformedPositions, srcPositions);
+            normals = srcNormals != null ? Refill(ref m_DeformedNormals, srcNormals) : null;
+            tangents = srcTangents != null ? Refill(ref m_DeformedTangents, srcTangents) : null;
+            if (activeShapes)
+                mesh.AddBlendShapes(blendWeights, positions, normals, tangents);
+            if (isSkinned)
+            {
+                var normalMatrices = rooted ? m_SkinCache.NormalMatrices : m_SkinCache.Matrices;
+                return SkinVertices(mesh, positions, positions, normals, normals, tangents, tangents,
+                    m_SkinCache.Matrices, normalMatrices, m_SkinCache.BoneCount, m_SkinCache.Fallback, m_SkinCache.NormalFallback, maxBones);
+            }
+            return ComputeBounds(positions);
         }
 
         /// <summary>The current skin becomes the previous one, with its arrays; the other mesh (a
@@ -1394,6 +1777,28 @@ namespace UnityEngine
             mesh.Clear();
             int count = source.m_Vertices.Length;
             var dstVerts = mesh.PrepareBakeVertices(count);
+            bool hasNorms = count > 0 && source.m_Normals != null && source.m_Normals.Length == count;
+            bool hasTans = count > 0 && source.m_Tangents != null && source.m_Tangents.Length == count;
+
+            if (count > 0 && SkinningNative.Enabled)
+            {
+                var dstNorms = hasNorms ? mesh.PrepareBakeNormals(count) : null;
+                var dstTans = hasTans ? mesh.PrepareBakeTangents(count) : null;
+                if (SkinningNative.TryTransformVertices(
+                    count, fromSource,
+                    source.m_Vertices, dstVerts,
+                    hasNorms ? source.m_Normals : null, dstNorms,
+                    hasTans ? source.m_Tangents : null, dstTans,
+                    out var bounds))
+                {
+                    mesh.AdoptDeformedGeometry(dstVerts, dstNorms, dstTans, bounds);
+                    mesh.CopyUV0ForBake(m_Mesh);
+                    mesh.CopyColorsForBake(m_Mesh);
+                    mesh.CopyTriangleSubMeshesForBake(m_Mesh);
+                    return;
+                }
+            }
+
             if (count > 0)
             {
                 fixed (Vector3* src = source.m_Vertices, dst = dstVerts)
@@ -1404,7 +1809,7 @@ namespace UnityEngine
             mesh.AdoptVertices(dstVerts);
 
             // Normals and tangents as the matrices take them, not renormalized (as Unity's).
-            if (count > 0 && source.m_Normals != null && source.m_Normals.Length == count)
+            if (hasNorms)
             {
                 var dstNorms = mesh.PrepareBakeNormals(count);
                 fixed (Vector3* src = source.m_Normals, dst = dstNorms)
@@ -1413,7 +1818,7 @@ namespace UnityEngine
                 }
                 mesh.AdoptNormals(dstNorms);
             }
-            if (count > 0 && source.m_Tangents != null && source.m_Tangents.Length == count)
+            if (hasTans)
             {
                 var dstTans = mesh.PrepareBakeTangents(count);
                 fixed (Vector4* src = source.m_Tangents, dst = dstTans)
@@ -1479,6 +1884,9 @@ namespace UnityEngine
             m_Skinned = m_SkinnedNow = null;
             m_SkinCache = default;
             m_NowSkinCache = default;
+            m_NativeBoneRefs = null;
+            m_NativeBoneSource = null;
+            m_NativeBoneTopologyVersion = long.MinValue;
             DropPreviousSkin();
             RemoveBufferUser(this);
         }

@@ -144,6 +144,61 @@ namespace UnityEngine
             return false;
         }
 
+        /// <summary>Resolves active blend-shape frame contributions into <paramref name="dst"/>
+        /// using the exact Unity 6000.0 weight/frame interpolation and clamping rules. Returns the
+        /// number of active terms written (zero heap allocations on steady-state calls).</summary>
+        internal int ResolveBlendShapeTerms(
+            ReadOnlySpan<float> weights,
+            int vertexCount,
+            bool clampWeights,
+            ref ManagedBlendShapeTerm[] dst)
+        {
+            int shapeCount = Math.Min(m_BlendShapes.Count, weights.Length);
+            if (shapeCount == 0 || vertexCount == 0) return 0;
+            int termCount = 0;
+            for (int s = 0; s < shapeCount; s++)
+            {
+                float w = clampWeights ? Mathf.Max(weights[s], 0f) : weights[s];
+                var frames = m_BlendShapes[s].Frames;
+                if (frames.Count == 0 || frames[0].Vertices.Length != vertexCount) continue;
+                var first = frames[0];
+                var last = frames[frames.Count - 1];
+                bool multiFromNegative = frames.Count > 1 && first.Weight < 0f;
+                if (w == 0f && !multiFromNegative) continue;
+                if (dst == null || termCount >= dst.Length)
+                    dst = SkinningNative.EnsureManagedTerms(Math.Max(termCount + 1, shapeCount));
+                if (frames.Count == 1 || w <= first.Weight)
+                {
+                    if (first.Weight != 0f)
+                    {
+                        float t = w / first.Weight;
+                        if (clampWeights) t = Mathf.Clamp01(t);
+                        dst[termCount++] = new ManagedBlendShapeTerm { FrameA = first, WeightA = t };
+                    }
+                    continue;
+                }
+                if (w >= last.Weight)
+                {
+                    float before = frames[frames.Count - 2].Weight;
+                    float t = (w - before) / (last.Weight - before);
+                    if (clampWeights) t = Mathf.Min(t, 1f);
+                    dst[termCount++] = new ManagedBlendShapeTerm { FrameA = last, WeightA = t };
+                    continue;
+                }
+                int j = 0;
+                while (frames[j + 1].Weight < w) j++;
+                float u = (w - frames[j].Weight) / (frames[j + 1].Weight - frames[j].Weight);
+                dst[termCount++] = new ManagedBlendShapeTerm
+                {
+                    FrameA = frames[j],
+                    FrameB = frames[j + 1],
+                    WeightA = 1f - u,
+                    WeightB = u,
+                };
+            }
+            return termCount;
+        }
+
         /// <summary>Adds the shapes at the weights (a shape's weight in percent, as the
         /// SkinnedMeshRenderer keeps them) to copies of the vertices, normals and tangents: below the
         /// first frame its deltas scaled by weight / its weight (negative weights too); between two
@@ -154,40 +209,20 @@ namespace UnityEngine
         /// (measured: tests/projects/blendshapebuffers).</summary>
         internal void AddBlendShapes(ReadOnlySpan<float> weights, Vector3[] vertices, Vector3[] normals, Vector4[] tangents)
         {
-            int shapeCount = Math.Min(m_BlendShapes.Count, weights.Length);
-            if (shapeCount == 0 || vertices.Length == 0) return;
+            if (m_BlendShapes.Count == 0 || weights.Length == 0 || vertices.Length == 0) return;
             bool clampWeights = Compat.BlendShapeBuffersMeasured && UnityEditor.PlayerSettings.LegacyClampBlendShapeWeightsFast;
-            for (int s = 0; s < shapeCount; s++)
+            ManagedBlendShapeTerm[] terms = null;
+            int termCount = ResolveBlendShapeTerms(weights, vertices.Length, clampWeights, ref terms);
+            if (termCount == 0) return;
+            if (SkinningNative.TryApplyBlendShapes(vertices.Length, vertices, normals, tangents, terms, termCount))
+                return;
+            for (int t = 0; t < termCount; t++)
             {
-                float w = clampWeights ? Mathf.Max(weights[s], 0f) : weights[s];
-                var frames = m_BlendShapes[s].Frames;
-                if (frames.Count == 0 || frames[0].Vertices.Length != vertices.Length) continue;
-                var first = frames[0];
-                var last = frames[frames.Count - 1];
-                bool multiFromNegative = frames.Count > 1 && first.Weight < 0f;
-                if (w == 0f && !multiFromNegative) continue;
-                if (frames.Count == 1 || w <= first.Weight)
-                {
-                    if (first.Weight != 0f)
-                    {
-                        float t = w / first.Weight;
-                        if (clampWeights) t = Mathf.Clamp01(t);
-                        AddSingleFrame(first, t, vertices, normals, tangents);
-                    }
-                    continue;
-                }
-                if (w >= last.Weight)
-                {
-                    float before = frames[frames.Count - 2].Weight;
-                    float t = (w - before) / (last.Weight - before);
-                    if (clampWeights) t = Mathf.Min(t, 1f);
-                    AddSingleFrame(last, t, vertices, normals, tangents);
-                    continue;
-                }
-                int j = 0;
-                while (frames[j + 1].Weight < w) j++;
-                float u = (w - frames[j].Weight) / (frames[j + 1].Weight - frames[j].Weight);
-                AddTwoFrames(frames[j], 1f - u, frames[j + 1], u, vertices, normals, tangents);
+                ref readonly var term = ref terms[t];
+                if (term.FrameB == null)
+                    AddSingleFrame(term.FrameA, term.WeightA, vertices, normals, tangents);
+                else
+                    AddTwoFrames(term.FrameA, term.WeightA, term.FrameB, term.WeightB, vertices, normals, tangents);
             }
         }
 
