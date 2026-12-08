@@ -86,6 +86,8 @@ namespace Unbound.Runtime
         internal static AudioListenerPose s_HearingPose = AudioListenerPose.Identity;
         static readonly List<AudioSource> s_Sources = new List<AudioSource>();
         static readonly List<AudioListener> s_Listeners = new List<AudioListener>();
+        static int s_FixedModeSources;
+        static int s_FixedModeListeners;
         static readonly List<AudioListener> s_ListenerEffects = new List<AudioListener>();
         static readonly LinkedList<AudioListener> s_ListenerConnections = new LinkedList<AudioListener>();
         static bool s_ListenerConnectionsChanged;
@@ -136,15 +138,51 @@ namespace Unbound.Runtime
 
         internal static void Add(AudioSource source)
         {
-            if (!s_Sources.Contains(source)) s_Sources.Add(source);
+            if (!s_Sources.Contains(source))
+            {
+                s_Sources.Add(source);
+                if (source.m_VelocityUpdateMode == AudioVelocityUpdateMode.Fixed && !source.m_TrackedFixedMode)
+                {
+                    source.m_TrackedFixedMode = true;
+                    s_FixedModeSources++;
+                }
+            }
         }
 
-        internal static void Remove(AudioSource source) => s_Sources.Remove(source);
+        internal static void Remove(AudioSource source)
+        {
+            if (s_Sources.Remove(source) && source.m_TrackedFixedMode)
+            {
+                source.m_TrackedFixedMode = false;
+                s_FixedModeSources = Math.Max(0, s_FixedModeSources - 1);
+            }
+        }
+
+        internal static void UpdateSourceFixedMode(AudioSource source)
+        {
+            bool want = source.m_VelocityUpdateMode == AudioVelocityUpdateMode.Fixed && s_Sources.Contains(source);
+            if (want == source.m_TrackedFixedMode) return;
+            source.m_TrackedFixedMode = want;
+            s_FixedModeSources = Math.Max(0, s_FixedModeSources + (want ? 1 : -1));
+        }
+
+        internal static void UpdateListenerFixedMode(AudioListener listener)
+        {
+            bool want = listener.m_VelocityUpdateMode == AudioVelocityUpdateMode.Fixed && s_Listeners.Contains(listener);
+            if (want == listener.m_TrackedFixedMode) return;
+            listener.m_TrackedFixedMode = want;
+            s_FixedModeListeners = Math.Max(0, s_FixedModeListeners + (want ? 1 : -1));
+        }
 
         internal static void Add(AudioListener listener)
         {
             s_Listeners.Remove(listener);
             s_Listeners.Add(listener);
+            if (listener.m_VelocityUpdateMode == AudioVelocityUpdateMode.Fixed && !listener.m_TrackedFixedMode)
+            {
+                listener.m_TrackedFixedMode = true;
+                s_FixedModeListeners++;
+            }
             if (Compat.AudioListenerChainMeasured) ConnectListener(listener);
             s_HearingPose = AudioListenerPose.Of(listener);
             if (Compat.AudioSpatialStereoMeasured) s_HearingPosition = s_HearingPose.Position;
@@ -155,6 +193,11 @@ namespace Unbound.Runtime
         {
             bool wasHearing = s_Listeners.Count > 0 && ReferenceEquals(s_Listeners[s_Listeners.Count - 1], listener);
             s_Listeners.Remove(listener);
+            if (listener.m_TrackedFixedMode)
+            {
+                listener.m_TrackedFixedMode = false;
+                s_FixedModeListeners = Math.Max(0, s_FixedModeListeners - 1);
+            }
             if (listener.m_FilterConnection?.List != null)
             {
                 s_ListenerConnections.Remove(listener.m_FilterConnection);
@@ -283,6 +326,7 @@ namespace Unbound.Runtime
             {
                 source.m_Paused = false;
                 source.m_Dirty = true;
+                source.m_HasSentPacket = false;
                 source.m_HasAudioFrame = false;
                 source.OnAudioResetContainer();
             }
@@ -320,13 +364,14 @@ namespace Unbound.Runtime
         internal static bool UpdatesInFixedStep(AudioVelocityUpdateMode mode, GameObject go)
         {
             if (mode == AudioVelocityUpdateMode.Fixed) return true;
-            if (mode != AudioVelocityUpdateMode.Auto || go == null) return false;
+            if (mode != AudioVelocityUpdateMode.Auto || go == null || Rigidbody.s_LiveCount == 0) return false;
             for (var t = go.transform; t != null; t = t.m_Parent)
             {
                 var owner = t.m_GameObject;
                 if (owner == null) break;
-                foreach (var c in owner.m_Components)
-                    if (c is Rigidbody body && !body.m_Destroyed) return true;
+                var components = owner.m_Components;
+                for (int i = 0; i < components.Count; i++)
+                    if (components[i] is Rigidbody body && !body.m_Destroyed) return true;
             }
             return false;
         }
@@ -406,7 +451,20 @@ namespace Unbound.Runtime
         internal static void SampleMotion(GameObject owner, bool useBodyVelocity, Vector3 position, double deltaTime,
             ref Vector3 previous, ref bool hasPrevious, ref Vector3 velocity)
         {
-            if (useBodyVelocity && Compat.AudioSpatialStereoMeasured && owner != null && owner.GetComponent<Rigidbody>() is Rigidbody body)
+            Rigidbody body = null;
+            if (useBodyVelocity && Compat.AudioSpatialStereoMeasured && owner != null && Rigidbody.s_LiveCount > 0)
+            {
+                var components = owner.m_Components;
+                for (int i = 0; i < components.Count; i++)
+                {
+                    if (components[i] is Rigidbody candidate && !candidate.m_Destroyed)
+                    {
+                        body = candidate;
+                        break;
+                    }
+                }
+            }
+            if (body != null)
                 velocity = body.linearVelocity;
             else if (hasPrevious && deltaTime > 0f)
                 velocity = Compat.AudioSpatialStereoMeasured
@@ -428,10 +486,21 @@ namespace Unbound.Runtime
         /// </summary>
         internal static void FixedUpdate()
         {
+            if (Rigidbody.s_LiveCount == 0 && s_FixedModeSources == 0 && s_FixedModeListeners == 0)
+            {
+                if (Compat.AudioSpatialStereoMeasured && s_Listeners.Count == 0)
+                {
+                    s_HearingVelocity = Vector3.zero;
+                    s_HearingPose = AudioListenerPose.Identity;
+                    s_HearingPosition = Vector3.zero;
+                }
+                return;
+            }
             double step = Compat.AudioSpatialStereoMeasured ? Time.FixedClockDuration : Time.fixedDeltaTime;
             bool submit = false;
             var previousListenerPose = s_HearingPose;
-            if (Compat.AudioSpatialStereoMeasured) SampleHearingMotion(fixedStep: true, step);
+            bool listenerInFixedStep = false;
+            if (Compat.AudioSpatialStereoMeasured) listenerInFixedStep = SampleHearingMotion(fixedStep: true, step);
             int n = s_Sources.Count;
             if (n > 0)
             {
@@ -444,8 +513,8 @@ namespace Unbound.Runtime
                     if (source == null || source.m_GameObject == null) continue;
                     try
                     {
-                        source.SampleMotion(fixedStep: true, step, previousListenerPose);
-                        if (Compat.AudioSpatialStereoMeasured && UpdatesInFixedStep(source.m_VelocityUpdateMode, source.gameObject))
+                        bool inFixedStep = source.SampleMotion(fixedStep: true, step, previousListenerPose);
+                        if (Compat.AudioSpatialStereoMeasured && inFixedStep)
                         {
                             source.Flush(always: true);
                             submit = true;
@@ -461,7 +530,7 @@ namespace Unbound.Runtime
                 try
                 {
                     if (!Compat.AudioSpatialStereoMeasured) listener.SampleMotion(fixedStep: true, step);
-                    submit |= Compat.AudioSpatialStereoMeasured && UpdatesInFixedStep(listener.m_VelocityUpdateMode, listener.gameObject);
+                    submit |= Compat.AudioSpatialStereoMeasured && listenerInFixedStep;
                 }
                 catch (Exception e) { Debug.LogException(e, listener); }
             }
@@ -486,7 +555,7 @@ namespace Unbound.Runtime
             if (write < count) list.RemoveRange(write, count - write);
         }
 
-        static void SampleHearingMotion(bool fixedStep, double deltaTime)
+        static bool SampleHearingMotion(bool fixedStep, double deltaTime)
         {
             RemoveNulls(s_Listeners);
             if (s_Listeners.Count == 0)
@@ -494,17 +563,18 @@ namespace Unbound.Runtime
                 s_HearingVelocity = Vector3.zero;
                 s_HearingPose = AudioListenerPose.Identity;
                 s_HearingPosition = Vector3.zero;
-                return;
+                return false;
             }
             var listener = s_Listeners[s_Listeners.Count - 1];
-            listener.SampleMotion(fixedStep, deltaTime);
+            bool inFixedStep = listener.SampleMotion(fixedStep, deltaTime);
             s_HearingVelocity = listener.m_Velocity;
-            if (fixedStep == UpdatesInFixedStep(listener.m_VelocityUpdateMode, listener.gameObject))
+            if (fixedStep == inFixedStep)
             {
                 s_HearingPose = AudioListenerPose.Of(listener);
                 s_HearingPose.Position = listener.m_LastPosition;
                 s_HearingPosition = s_HearingPose.Position;
             }
+            return inFixedStep;
         }
 
         internal static void AdvanceClock()
@@ -540,9 +610,10 @@ namespace Unbound.Runtime
             s_Loading.Clear();
 
             var previousListenerPose = s_HearingPose;
+            bool hearingInFixedStep = false;
             if (Compat.AudioSpatialStereoMeasured)
             {
-                SampleHearingMotion(fixedStep: false, motionDelta);
+                hearingInFixedStep = SampleHearingMotion(fixedStep: false, motionDelta);
                 // Frame sources use the listener's latest pose; fixed sources retain the pose
                 // from before the fixed listener sample (tests/projects/audioreverb).
                 previousListenerPose = s_HearingPose;
@@ -558,6 +629,10 @@ namespace Unbound.Runtime
             s_Sources.CopyTo(s_Snapshot);
             int playing = 0;
             bool needPlayingCount = s_Listeners.Count == 0 && !s_WarnedNoListener;
+            bool measuredSpatial = Compat.AudioSpatialStereoMeasured;
+            bool canUseGlobalListener = measuredSpatial && !hearingInFixedStep && backend.SupportsGlobalListener;
+            bool lazyHandle = backend.SupportsLazySourceHandle;
+            bool noLiveFilterComponents = AudioFilterChain.s_LiveFilterCount == 0;
             for (int i = 0; i < n; i++)
             {
                 var source = s_Snapshot[i];
@@ -566,10 +641,31 @@ namespace Unbound.Runtime
                 if (source == null || source.m_GameObject == null) continue;
                 try
                 {
-                    source.SampleMotion(fixedStep: false, motionDelta, previousListenerPose);
-                    bool hasFilter = AudioFilters.Update(source.Handle, source.m_GameObject);
+                    bool inFixedStep = source.SampleMotion(fixedStep: false, motionDelta, previousListenerPose);
+                    bool hasFilter;
+                    if (lazyHandle && source.m_Handle == 0)
+                    {
+                        hasFilter = AudioFilters.HasAnyActiveFilterScript(source.m_GameObject);
+                        if (hasFilter) hasFilter = AudioFilters.Update(source.Handle, source.m_GameObject);
+                    }
+                    else
+                    {
+                        hasFilter = AudioFilters.Update(source.Handle, source.m_GameObject);
+                    }
                     source.m_HasFilter = hasFilter;
-                    source.Flush(always: true);
+                    if (lazyHandle && source.m_Handle == 0 && !hasFilter && noLiveFilterComponents
+                        && !source.m_Spatialize && !source.m_KeepOutput && !source.m_ResetComponents
+                        && !source.IsContainerVoicePlaying)
+                    {
+                        if (source.m_OutputGroup != null && source.m_OutputGroup.m_Handle == 0)
+                            _ = source.m_OutputGroup.Handle;
+                        source.m_ActivationPending = false;
+                        source.m_ReconnectionPending = false;
+                        source.UpdateContainerRuntime();
+                        source.m_HasAudioFrame = true;
+                        continue;
+                    }
+                    source.FlushFromUpdate(canUseGlobalListener && !inFixedStep, sampledPositionValid: !inFixedStep);
                     source.UpdateContainerRuntime();
                     source.m_ReconnectionPending = false;
                     if (needPlayingCount && playing == 0 && !source.m_Paused)
@@ -697,8 +793,12 @@ namespace Unbound.Runtime
         {
             unchecked { s_ResetGeneration++; }
             s_HearingPose = AudioListenerPose.Identity;
+            foreach (var source in s_Sources) if (source != null) source.m_TrackedFixedMode = false;
+            foreach (var listener in s_Listeners) if (listener != null) listener.m_TrackedFixedMode = false;
             s_Sources.Clear();
             s_Listeners.Clear();
+            s_FixedModeSources = 0;
+            s_FixedModeListeners = 0;
             s_ListenerEffects.Clear();
             s_ListenerConnections.Clear();
             s_ListenerConnectionsChanged = false;
@@ -845,18 +945,25 @@ namespace Unbound.Runtime
             return count;
         }
 
-        static bool HasAnyActiveFilterScript(GameObject go)
+        internal static bool HasAnyActiveFilterScript(GameObject go)
         {
             if (go == null) return false;
             var components = go.m_Components;
             for (int i = 0; i < components.Count; i++)
-                if (IsFilterScript(components[i])) return true;
+            {
+                if (components[i] is MonoBehaviour mb && !mb.m_Destroyed && mb.isActiveAndEnabled && MethodOf(mb.GetType()) != null)
+                    return true;
+            }
             return false;
         }
 
         internal static bool Update(ulong key, GameObject go)
         {
-            if (go != null && s_Filters.TryGetValue(key, out var current))
+            if (s_Filters.IsEmpty)
+            {
+                if (!HasAnyActiveFilterScript(go)) return false;
+            }
+            else if (go != null && s_Filters.TryGetValue(key, out var current))
             {
                 int index = 0;
                 if (SameScripts(current, go, ref index) && index == current.Length)
@@ -864,7 +971,7 @@ namespace Unbound.Runtime
             }
             else if (!HasAnyActiveFilterScript(go))
             {
-                if (!s_Filters.IsEmpty) s_Filters.TryRemove(key, out _);
+                s_Filters.TryRemove(key, out _);
                 return false;
             }
             List<Action<float[], int>> list = null;

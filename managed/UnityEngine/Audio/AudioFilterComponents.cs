@@ -180,6 +180,10 @@ namespace UnityEngine
             // The cutoff field of older files is not read (the curve is the cutoff).
             AudioFilterChain.CheckSerialized(this, body, "m_CutoffFrequency", "m_LowpassResonanceQ", "lowpassLevelCustomCurve");
         }
+
+        bool m_TrackedFilter;
+        internal override void OnAttached() { base.OnAttached(); AudioFilterChain.TrackAttached(ref m_TrackedFilter); }
+        internal override void OnEngineDestroy() { AudioFilterChain.TrackDestroyed(ref m_TrackedFilter); base.OnEngineDestroy(); }
     }
 
     /// <summary>Passes the high frequencies of an AudioSource. Cutoff 10 to 22000 Hz (default
@@ -236,6 +240,10 @@ namespace UnityEngine
             m_HighpassResonanceQ = body.Float("m_HighpassResonanceQ", 1f);
             AudioFilterChain.CheckSerialized(this, body, "m_CutoffFrequency", "m_HighpassResonanceQ");
         }
+
+        bool m_TrackedFilter;
+        internal override void OnAttached() { base.OnAttached(); AudioFilterChain.TrackAttached(ref m_TrackedFilter); }
+        internal override void OnEngineDestroy() { AudioFilterChain.TrackDestroyed(ref m_TrackedFilter); base.OnEngineDestroy(); }
     }
 
     /// <summary>Repeats an AudioSource's sound after a delay. Delay 10 to 5000 ms (default 500),
@@ -305,6 +313,10 @@ namespace UnityEngine
             m_WetMix = body.Float("m_WetMix", 1f);
             AudioFilterChain.CheckSerialized(this, body, "m_Delay", "m_DecayRatio", "m_DryMix", "m_WetMix");
         }
+
+        bool m_TrackedFilter;
+        internal override void OnAttached() { base.OnAttached(); AudioFilterChain.TrackAttached(ref m_TrackedFilter); }
+        internal override void OnEngineDestroy() { AudioFilterChain.TrackDestroyed(ref m_TrackedFilter); base.OnEngineDestroy(); }
     }
 
     /// <summary>AudioSource Chorus, measured with the mixer kernel on 6000.0.71f1.
@@ -347,6 +359,10 @@ namespace UnityEngine
             for (int i = 0; i < m_Values.Length; i++) m_Values[i] = body.Float(s_Fields[i], s_Defaults[i]);
             AudioFilterChain.CheckSerialized(this, body, s_Fields);
         }
+
+        bool m_TrackedFilter;
+        internal override void OnAttached() { base.OnAttached(); AudioFilterChain.TrackAttached(ref m_TrackedFilter); }
+        internal override void OnEngineDestroy() { AudioFilterChain.TrackDestroyed(ref m_TrackedFilter); base.OnEngineDestroy(); }
     }
 
     /// <summary>The measured AudioMixer Distortion kernel on an AudioSource. Native keeps setter
@@ -371,6 +387,10 @@ namespace UnityEngine
             m_DistortionLevel = body.Float("m_DistortionLevel", 0.5f);
             AudioFilterChain.CheckSerialized(this, body, "m_DistortionLevel");
         }
+
+        bool m_TrackedFilter;
+        internal override void OnAttached() { base.OnAttached(); AudioFilterChain.TrackAttached(ref m_TrackedFilter); }
+        internal override void OnEngineDestroy() { AudioFilterChain.TrackDestroyed(ref m_TrackedFilter); base.OnEngineDestroy(); }
     }
 
     /// <summary>
@@ -511,6 +531,10 @@ namespace UnityEngine
             read[s_Fields.Length] = "m_ReverbPreset";
             AudioFilterChain.CheckSerialized(this, body, read);
         }
+
+        bool m_TrackedFilter;
+        internal override void OnAttached() { base.OnAttached(); AudioFilterChain.TrackAttached(ref m_TrackedFilter); }
+        internal override void OnEngineDestroy() { AudioFilterChain.TrackDestroyed(ref m_TrackedFilter); base.OnEngineDestroy(); }
     }
 }
 
@@ -529,6 +553,19 @@ namespace Unbound.Runtime
         };
         static readonly HashSet<string> s_ReportedFields = new HashSet<string>();
         static readonly HashSet<int> s_ReportedListeners = new HashSet<int>();
+        internal static int s_LiveFilterCount;
+
+        internal static void TrackAttached(ref bool tracked)
+        {
+            if (!tracked) { tracked = true; s_LiveFilterCount++; }
+        }
+
+        internal static void TrackDestroyed(ref bool tracked)
+        {
+            if (tracked) { tracked = false; s_LiveFilterCount = Math.Max(0, s_LiveFilterCount - 1); }
+        }
+
+        internal static void UpdateActivationNoFilters(AudioSource source) => UpdateActivation(source, 0);
 
         // Unity 6000.0.71f1, tests/projects/audiodistortion live bypass controls: a changed list
         // of filter components and scripts reconnects the chain; the reconnection completes at

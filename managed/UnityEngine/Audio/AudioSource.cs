@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using UnityEngine.Audio;
 
@@ -87,11 +88,23 @@ namespace UnityEngine
         internal bool m_HasLastPosition;
         // The loop the last position was sampled in (false: the frame loop).
         internal bool m_MotionInFixedStep;
+        internal bool m_TrackedFixedMode;
         float[] m_RolloffTable, m_SpatialBlendTable, m_SpreadTable;
         // The filter components sent with the last packet (reused), and the chain error reported.
         internal AudioFilterDescriptor[] m_FilterTable;
         internal Dictionary<ulong, AudioFilterDescriptor> m_FilterDescriptors;
         string m_FilterChainError;
+        // Last packet submitted to the native mixer for m_Handle, used to skip redundant FFI syncs.
+        AudioSourcePacket m_LastPacket;
+        AudioBackend m_LastPacketBackend;
+        uint m_LastPacketResetGen;
+        int m_LastFilterCount;
+        int m_LastRolloffBits;
+        bool m_LastHasRolloffScalar;
+        internal bool m_HasSentPacket;
+        int m_LastReverbMixBits;
+        float m_CachedReverbSend;
+        bool m_HasCachedReverbSend;
 
         /// <summary>Samples per distance curve sent to the mixer.</summary>
         const int CurveSamples = 64;
@@ -354,7 +367,13 @@ namespace UnityEngine
         public AudioVelocityUpdateMode velocityUpdateMode
         {
             get { MainThreadCheck.Check("get_velocityUpdateMode"); return m_VelocityUpdateMode; }
-            set { MainThreadCheck.Check("set_velocityUpdateMode"); m_VelocityUpdateMode = value; }
+            set
+            {
+                MainThreadCheck.Check("set_velocityUpdateMode");
+                if (m_VelocityUpdateMode == value) return;
+                m_VelocityUpdateMode = value;
+                AudioSystem.UpdateSourceFixedMode(this);
+            }
         }
 
         public float panStereo
@@ -486,9 +505,11 @@ namespace UnityEngine
         Vector3 AudioPosition => Compat.AudioSpatialStereoMeasured && m_MotionInFixedStep && m_HasLastPosition
             ? m_LastPosition : transform.position;
 
-        float CurveTimeAtListener()
+        float CurveTimeAtListener() => CurveTimeAtListener(AudioPosition);
+
+        float CurveTimeAtListener(Vector3 audioPosition)
         {
-            float distance = m_GameObject != null ? Vector3.Distance(AudioPosition, Compat.AudioSpatialStereoMeasured ? m_DopplerListenerPosition : AudioSystem.s_HearingPosition) : 0f;
+            float distance = m_GameObject != null ? Vector3.Distance(audioPosition, Compat.AudioSpatialStereoMeasured ? m_DopplerListenerPosition : AudioSystem.s_HearingPosition) : 0f;
             return m_MaxDistance > 0f ? distance / m_MaxDistance : 1f;
         }
 
@@ -497,14 +518,24 @@ namespace UnityEngine
         /// distance over maxDistance, measured for normalized keys in tests/projects/audioreverb)
         /// clamped to 0..1.1, then 2000 log10 of it in whole mB up to 1 and
         /// (mix - 1) * 10000 mB above; 0 with <c>bypassReverbZones</c>.</summary>
-        internal float ReverbZoneSend()
+        internal float ReverbZoneSend() => ReverbZoneSend(AudioPosition);
+
+        float ReverbZoneSend(Vector3 audioPosition)
         {
             if (m_BypassReverbZones) return 0f;
-            float mix = DistanceCurveValue(m_ReverbZoneMixCurve);
-            mix = Math.Min(1.1f, mix);
-            if (mix < 0f) mix = 0f;
-            int mB = mix > 1f ? (int)((mix - 1f) * 10000f) : mix > 0f ? (int)(MathF.Log10(mix) * 2000f) : -10000;
-            return MathF.Pow(10f, mB / 2000f);
+            float mix = m_ReverbZoneMixCurve.length <= 1 || !(m_MaxDistance > 0f) || m_GameObject == null
+                ? ConstantOf(m_ReverbZoneMixCurve)
+                : m_ReverbZoneMixCurve.Evaluate(CurveTimeAtListener(audioPosition));
+            int mixBits = BitConverter.SingleToInt32Bits(mix);
+            if (m_HasCachedReverbSend && mixBits == m_LastReverbMixBits) return m_CachedReverbSend;
+            float clamped = Math.Min(1.1f, mix);
+            if (clamped < 0f) clamped = 0f;
+            int mB = clamped > 1f ? (int)((clamped - 1f) * 10000f) : clamped > 0f ? (int)(MathF.Log10(clamped) * 2000f) : -10000;
+            float send = MathF.Pow(10f, mB / 2000f);
+            m_LastReverbMixBits = mixBits;
+            m_CachedReverbSend = send;
+            m_HasCachedReverbSend = true;
+            return send;
         }
 
         /// <summary>A distance curve's value for this source: a curve of more than one key at the
@@ -983,14 +1014,24 @@ namespace UnityEngine
             SendPacket(Handle, m_Clip, m_Volume, m_Loop);
         }
 
+        internal void FlushFromUpdate(bool useGlobalListener, bool sampledPositionValid)
+        {
+            m_Dirty = false;
+            SendPacket(Handle, m_Clip, m_Volume, m_Loop, m_Pitch, useGlobalListener, sampledPositionValid);
+        }
+
         /// <summary>This source's settings (and transform) for a mixer source: its own, or a voice
         /// playing another clip through it (audio playables or container voices).</summary>
         internal void SendPacket(ulong handle, AudioClip clip, float volume, bool loop) =>
-            SendPacket(handle, clip, volume, loop, m_Pitch);
+            SendPacket(handle, clip, volume, loop, m_Pitch, useGlobalListener: false, sampledPositionValid: false);
 
-        internal void SendPacket(ulong handle, AudioClip clip, float volume, bool loop, float pitch)
+        internal void SendPacket(ulong handle, AudioClip clip, float volume, bool loop, float pitch) =>
+            SendPacket(handle, clip, volume, loop, pitch, useGlobalListener: false, sampledPositionValid: false);
+
+        void SendPacket(ulong handle, AudioClip clip, float volume, bool loop, float pitch, bool useGlobalListener, bool sampledPositionValid)
         {
-            if (m_CurvesDirty)
+            bool curvesRebuilt = m_CurvesDirty;
+            if (curvesRebuilt)
             {
                 m_CurvesDirty = false;
                 if (Compat.AudioSpatialStereoMeasured)
@@ -1008,15 +1049,26 @@ namespace UnityEngine
                     m_SpreadTable = m_SpreadCurve.length > 1 ? Sample(m_SpreadCurve) : null;
                 }
             }
+            Vector3 audioPosition = m_GameObject != null
+                ? (sampledPositionValid || (Compat.AudioSpatialStereoMeasured && m_MotionInFixedStep && m_HasLastPosition)
+                    ? m_LastPosition : transform.position)
+                : Vector3.zero;
             float blendValue = ConstantOf(m_SpatialBlendCurve);
             float spreadValue = ConstantOf(m_SpreadCurve);
             if (Compat.AudioSpatialStereoMeasured)
             {
-                float time = CurveTimeAtListener();
-                if (m_RolloffTable != null) m_RolloffTable[0] = m_RolloffCurve.Evaluate(time);
-                blendValue = m_SpatialBlendCurve.Evaluate(time);
-                spreadValue = m_SpreadCurve.Evaluate(time);
+                bool evalRolloff = m_RolloffTable != null;
+                bool evalBlend = m_SpatialBlendCurve.length > 1;
+                bool evalSpread = m_SpreadCurve.length > 1;
+                if (evalRolloff || evalBlend || evalSpread)
+                {
+                    float time = CurveTimeAtListener(audioPosition);
+                    if (evalRolloff) m_RolloffTable[0] = m_RolloffCurve.Evaluate(time);
+                    if (evalBlend) blendValue = m_SpatialBlendCurve.Evaluate(time);
+                    if (evalSpread) spreadValue = m_SpreadCurve.Evaluate(time);
+                }
             }
+            bool useSnapshot = Compat.AudioSpatialStereoMeasured && !useGlobalListener;
             uint flags = 0;
             if (loop) flags |= AudioSourceFlags.Loop;
             if (m_Mute) flags |= AudioSourceFlags.Mute;
@@ -1035,22 +1087,23 @@ namespace UnityEngine
             if (Compat.AudioComponentTailMeasured) flags |= AudioSourceFlags.ComponentFilterTail;
             if (Compat.AudioComponentActivationMeasured) flags |= AudioSourceFlags.ComponentHistory;
             if (Compat.AudioSpatialStereoMeasured) flags |= AudioSourceFlags.SpatialStereo;
-            if (Compat.AudioSpatialStereoMeasured) flags |= AudioSourceFlags.ListenerSnapshot;
+            if (useSnapshot) flags |= AudioSourceFlags.ListenerSnapshot;
             if (Compat.AudioZoneVoiceSendMeasured) flags |= AudioSourceFlags.ZoneVoiceSend;
             if (m_HasFilter && isActiveAndEnabled) flags |= AudioSourceFlags.Filter;
             // Component parameter changes share the measured mixer effect transitions.
             if (Compat.MixerEffectTransitionsMeasured) flags |= AudioSourceFlags.EffectTransitions;
             if (Compat.AudioSurroundEffectsMeasured) flags |= AudioSourceFlags.SurroundEffects;
+            bool needsSourceMatrix = m_Spatialize || (clip != null && clip.ambisonic);
             var packet = new AudioSourcePacket
             {
                 Clip = clip != null ? clip.m_Handle : 0,
                 Group = m_OutputGroup != null ? m_OutputGroup.Handle : 0,
-                Position = m_GameObject != null ? AudioPosition : Vector3.zero,
-                Velocity = Compat.AudioSpatialStereoMeasured ? m_Velocity - m_SampledListenerVelocity : m_Velocity,
-                ListenerPosition = m_ListenerPose.Position,
-                ListenerForward = m_ListenerPose.Forward,
-                ListenerUp = m_ListenerPose.Up,
-                DopplerListenerPosition = m_DopplerListenerPosition,
+                Position = audioPosition,
+                Velocity = useSnapshot ? m_Velocity - m_SampledListenerVelocity : m_Velocity,
+                ListenerPosition = useSnapshot ? m_ListenerPose.Position : default,
+                ListenerForward = useSnapshot ? m_ListenerPose.Forward : default,
+                ListenerUp = useSnapshot ? m_ListenerPose.Up : default,
+                DopplerListenerPosition = useSnapshot ? m_DopplerListenerPosition : default,
                 Volume = volume,
                 Pitch = Compat.StreamingClipBufferLifetimeMeasured && clip != null && clip.DisallowsNegativePitch && pitch < 0f ? 1f : pitch,
                 PanStereo = m_PanStereo,
@@ -1059,40 +1112,78 @@ namespace UnityEngine
                 DopplerLevel = m_DopplerLevel,
                 MinDistance = m_MinDistance,
                 MaxDistance = m_MaxDistance,
-                ReverbZoneMix = ReverbZoneSend(),
+                ReverbZoneMix = ReverbZoneSend(audioPosition),
                 RolloffMode = (int)m_RolloffMode,
                 Priority = m_Priority,
                 Flags = flags,
                 CurveLength = Compat.AudioSpatialStereoMeasured ? 1 : CurveSamples,
-                SourceMatrix = m_GameObject != null ? transform.localToWorldMatrix : Matrix4x4.identity,
+                SourceMatrix = needsSourceMatrix && m_GameObject != null ? transform.localToWorldMatrix : Matrix4x4.identity,
             };
             // A clipless source with OnAudioFilterRead plays its first script as the clip.
             bool generator = packet.Clip == 0 && (flags & AudioSourceFlags.Filter) != 0;
-            int filterCount = AudioFilterChain.Collect(this, generator, ref m_FilterTable);
+            int filterCount;
+            if (AudioFilterChain.s_LiveFilterCount == 0 && !m_HasFilter && m_FilterScripts == null
+                && m_FilterIdentity == 0 && m_FilterTable == null && m_FilterChainError == null)
+            {
+                filterCount = 0;
+                if (m_ActivationPending || m_ReconnectionPending) AudioFilterChain.UpdateActivationNoFilters(this);
+            }
+            else
+            {
+                filterCount = AudioFilterChain.Collect(this, generator, ref m_FilterTable);
+            }
             if (Compat.AudioComponentActivationMeasured && m_BypassEffects && m_ComponentsInactive)
             {
                 packet.Flags |= AudioSourceFlags.ComponentsInactive;
                 if (m_LastComponentActive) packet.Flags |= AudioSourceFlags.LastComponentActive;
             }
-            unsafe
+            packet.FilterCount = filterCount;
+            var backend = AudioBackend.Current;
+            bool isOwnHandle = handle == m_Handle && handle != 0;
+            bool hasRolloffScalar = m_RolloffTable != null && packet.CurveLength == 1;
+            int rolloffBits = hasRolloffScalar ? BitConverter.SingleToInt32Bits(m_RolloffTable[0]) : 0;
+            bool canCompare = isOwnHandle && !curvesRebuilt && filterCount == 0 && m_LastFilterCount == 0
+                && m_SpatialBlendTable == null && m_SpreadTable == null
+                && (m_RolloffTable == null || hasRolloffScalar);
+            bool unchanged = canCompare
+                && m_HasSentPacket
+                && ReferenceEquals(m_LastPacketBackend, backend)
+                && m_LastPacketResetGen == AudioSystem.s_ResetGeneration
+                && m_LastHasRolloffScalar == hasRolloffScalar
+                && (!hasRolloffScalar || m_LastRolloffBits == rolloffBits)
+                && MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref packet, 1))
+                    .SequenceEqual(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref m_LastPacket, 1)));
+            if (!unchanged)
             {
-                fixed (float* rolloff = m_RolloffTable)
-                fixed (float* blend = m_SpatialBlendTable)
-                fixed (float* spread = m_SpreadTable)
-                fixed (AudioFilterDescriptor* filters = m_FilterTable)
+                if (isOwnHandle)
                 {
-                    packet.RolloffCurve = rolloff;
-                    packet.SpatialBlendCurve = blend;
-                    packet.SpreadCurve = spread;
-                    packet.FilterCount = filterCount;
-                    packet.Filters = filterCount > 0 ? filters : null;
-                    AudioBackend.Current.UpdateSource(handle, ref packet);
+                    m_LastPacket = packet;
+                    m_LastPacketBackend = backend;
+                    m_LastPacketResetGen = AudioSystem.s_ResetGeneration;
+                    m_LastFilterCount = filterCount;
+                    m_LastHasRolloffScalar = hasRolloffScalar;
+                    m_LastRolloffBits = rolloffBits;
+                    m_HasSentPacket = true;
+                }
+                unsafe
+                {
+                    fixed (float* rolloff = m_RolloffTable)
+                    fixed (float* blend = m_SpatialBlendTable)
+                    fixed (float* spread = m_SpreadTable)
+                    fixed (AudioFilterDescriptor* filters = m_FilterTable)
+                    {
+                        packet.RolloffCurve = rolloff;
+                        packet.SpatialBlendCurve = blend;
+                        packet.SpreadCurve = spread;
+                        packet.Filters = filterCount > 0 ? filters : null;
+                        backend.UpdateSource(handle, ref packet);
+                    }
                 }
             }
             if (m_ResetComponents)
             {
                 m_ResetComponents = false;
-                AudioBackend.Current.Command(handle, new AudioSourceCommand { Kind = AudioCommandKind.ResetComponents });
+                backend.Command(handle, new AudioSourceCommand { Kind = AudioCommandKind.ResetComponents });
             }
         }
 
@@ -1124,10 +1215,10 @@ namespace UnityEngine
         /// <c>velocityUpdateMode</c> picks (<see cref="AudioSystem.UpdatesInFixedStep"/>). When the
         /// picked loop changes, sampling starts again from the next position and the last velocity
         /// is kept until then (Unbound's choice, unmeasured).</summary>
-        internal void SampleMotion(bool fixedStep, double deltaTime, AudioListenerPose? previousListenerPose = null)
+        internal bool SampleMotion(bool fixedStep, double deltaTime, AudioListenerPose? previousListenerPose = null)
         {
             bool inFixedStep = AudioSystem.UpdatesInFixedStep(m_VelocityUpdateMode, m_GameObject);
-            if (inFixedStep != fixedStep) return;
+            if (inFixedStep != fixedStep) return inFixedStep;
             if (inFixedStep != m_MotionInFixedStep)
             {
                 m_MotionInFixedStep = inFixedStep;
@@ -1136,13 +1227,14 @@ namespace UnityEngine
             if (!fixedStep)
             {
                 UpdateMotion(deltaTime, previousListenerPose);
-                return;
+                return false;
             }
             // The step's simulated pose, not an interpolated Transform's (Unbound's choice, unmeasured).
             var position = AudioSystem.FixedStepPosition(transform);
             AudioSystem.SampleMotion(m_GameObject, true, position, deltaTime,
                 ref m_LastPosition, ref m_HasLastPosition, ref m_Velocity);
             SampleListenerMotion(previousListenerPose);
+            return true;
         }
 
         void SampleListenerMotion(AudioListenerPose? previousListenerPose = null)
@@ -1172,6 +1264,7 @@ namespace UnityEngine
         {
             m_PendingPlayOnAwake = Compat.MainThreadContextsMeasured && m_PlayOnAwake && m_Resource == null;
             m_HasAudioFrame = false;
+            m_HasSentPacket = false;
             AudioSystem.Add(this);
             m_HasLastPosition = false;
             m_Velocity = Vector3.zero;
@@ -1182,6 +1275,7 @@ namespace UnityEngine
         internal override void OnEngineDisable()
         {
             m_PendingPlayOnAwake = false;
+            m_HasSentPacket = false;
             AudioSystem.Remove(this);
             if ((m_Handle != 0 || m_ContainerRuntime != null) && AudioSystem.IsCallerAllowed()) StopInternal();
         }
@@ -1199,6 +1293,7 @@ namespace UnityEngine
                 m_ContainerRuntime = null;
             }
             ReleaseStreamBuffers();
+            m_HasSentPacket = false;
             AudioSystem.Remove(this);
             if (m_Handle == 0) return;
             AudioBackend.Current.ReleaseSource(m_Handle);
@@ -1241,6 +1336,7 @@ namespace UnityEngine
             m_Spatialize = s.m_Spatialize;
             m_SpatializePostEffects = s.m_SpatializePostEffects;
             m_VelocityUpdateMode = s.m_VelocityUpdateMode;
+            AudioSystem.UpdateSourceFixedMode(this);
             AssignCurve(ref m_RolloffCurve, ref m_RolloffReservedKeys, new AnimationCurve(s.m_RolloffCurve.keys));
             AssignCurve(ref m_SpatialBlendCurve, ref m_SpatialBlendReservedKeys, new AnimationCurve(s.m_SpatialBlendCurve.keys));
             AssignCurve(ref m_SpreadCurve, ref m_SpreadReservedKeys, new AnimationCurve(s.m_SpreadCurve.keys));

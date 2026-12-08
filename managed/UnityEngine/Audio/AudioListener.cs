@@ -26,6 +26,7 @@ namespace UnityEngine
         internal LinkedListNode<AudioListener> m_FilterConnection;
         // The loop the last position was sampled in (false: the frame loop).
         internal bool m_MotionInFixedStep;
+        internal bool m_TrackedFixedMode;
 
         public AudioListener() { }
 
@@ -46,7 +47,12 @@ namespace UnityEngine
         public AudioVelocityUpdateMode velocityUpdateMode
         {
             get => m_VelocityUpdateMode;
-            set => m_VelocityUpdateMode = value;
+            set
+            {
+                if (m_VelocityUpdateMode == value) return;
+                m_VelocityUpdateMode = value;
+                AudioSystem.UpdateListenerFixedMode(this);
+            }
         }
 
         [Obsolete("GetOutputData returning a float[] is deprecated, use GetOutputData and pass a pre allocated array instead.")]
@@ -91,10 +97,10 @@ namespace UnityEngine
         /// <c>velocityUpdateMode</c> picks (<see cref="AudioSystem.UpdatesInFixedStep"/>). When the
         /// picked loop changes, sampling starts again from the next position and the last velocity
         /// is kept until then (Unbound's choice, unmeasured).</summary>
-        internal void SampleMotion(bool fixedStep, double deltaTime)
+        internal bool SampleMotion(bool fixedStep, double deltaTime)
         {
             bool inFixedStep = AudioSystem.UpdatesInFixedStep(m_VelocityUpdateMode, m_GameObject);
-            if (inFixedStep != fixedStep) return;
+            if (inFixedStep != fixedStep) return inFixedStep;
             if (inFixedStep != m_MotionInFixedStep)
             {
                 m_MotionInFixedStep = inFixedStep;
@@ -103,12 +109,13 @@ namespace UnityEngine
             if (!fixedStep)
             {
                 UpdateMotion(deltaTime);
-                return;
+                return false;
             }
             // The step's simulated pose, not an interpolated Transform's (Unbound's choice, unmeasured).
             var position = AudioSystem.FixedStepPosition(transform);
             AudioSystem.SampleMotion(m_GameObject, false, position, deltaTime,
                 ref m_LastPosition, ref m_HasLastPosition, ref m_Velocity);
+            return true;
         }
 
         internal override void OnEngineEnable()
@@ -126,7 +133,10 @@ namespace UnityEngine
 
         internal override void OnEngineDestroy() => AudioSystem.Remove(this);
 
-        internal override void CopyFrom(Component source, Func<Object, Object> remap) =>
+        internal override void CopyFrom(Component source, Func<Object, Object> remap)
+        {
             m_VelocityUpdateMode = ((AudioListener)source).m_VelocityUpdateMode;
+            AudioSystem.UpdateListenerFixedMode(this);
+        }
     }
 }

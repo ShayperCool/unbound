@@ -122,6 +122,7 @@ namespace UnityEngine
             }
             if (!AudioBackend.Current.SetSpatializerPluginName(pluginName ?? ""))
                 throw new ArgumentException("Invalid spatializer plugin name");
+            unchecked { AudioSystem.s_ResetGeneration++; }
         }
 
         public static AudioConfiguration GetConfiguration() => AudioBackend.Current.Configuration;

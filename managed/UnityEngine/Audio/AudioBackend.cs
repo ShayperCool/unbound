@@ -104,6 +104,14 @@ namespace Unbound.Runtime
         internal abstract bool Reset(AudioConfiguration configuration);
         internal abstract void InstallCallback();
 
+        /// <summary>True when the backend resolves dynamic-source listener poses from the
+        /// global AudioFramePacket rather than requiring per-source ListenerSnapshot fields.</summary>
+        internal virtual bool SupportsGlobalListener => false;
+
+        /// <summary>True when unplayed filterless sources can defer native handle creation until
+        /// playback or output/plugin queries start.</summary>
+        internal virtual bool SupportsLazySourceHandle => false;
+
         // ------------------------------------------------------------------ microphone
         internal virtual bool MicrophoneSupported => true;
         internal abstract string[] MicrophoneDevices();
@@ -317,6 +325,9 @@ namespace Unbound.Runtime
             var fn = Native.Api.AudioSetCallback;
             if (Native.IsReady && fn != null) fn((delegate* unmanaged<int, ulong, float*, int, int, long, void>)&AudioFilters.Invoke);
         }
+
+        internal override bool SupportsGlobalListener => true;
+        internal override bool SupportsLazySourceHandle => true;
 
         internal override bool MicrophoneSupported => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
 
