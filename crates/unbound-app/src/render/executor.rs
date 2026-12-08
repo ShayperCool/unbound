@@ -5798,10 +5798,10 @@ impl UnityRenderer {
                         self.target_handles = (color, depth);
                         self.target_extra_handles.clear();
                         self.target_extra_handles.extend_from_slice(extra);
+                        self.target_generation = self.target_generation.wrapping_add(1).max(1);
                         self.mark_active_target_textures();
                         self.plugins.target = (mip, slice);
                         let mut resolved_target = self.resolve_target(color, depth, mip, slice);
-                        self.target_generation = self.target_generation.wrapping_add(1).max(1);
                         self.camera_revision = self.camera_revision.wrapping_add(1).max(1);
                         // Further colors are drawn as the first is stored.
                         let stand_in = self.screen_stand_in;
@@ -6804,9 +6804,7 @@ impl UnityRenderer {
             // pending budget so offscreen workloads without `EndFrame` stay memory-bounded).
             if !end_frame && !self.exceeds_pending_budget(&passes) {
                 if passes.is_empty() {
-                    if passes.capacity() > self.passes_scratch.capacity() {
-                        self.passes_scratch = std::mem::take(&mut passes);
-                    }
+                    self.recycle_passes_scratch(std::mem::take(&mut passes));
                 } else {
                     self.deferred_passes = std::mem::take(&mut passes);
                 }
@@ -7280,27 +7278,34 @@ impl UnityRenderer {
                 })
             } else {
                 let uav_key = self.active_uav_format_key();
-                let key = (
-                    pass_index,
-                    self.keyword_set,
-                    linear,
-                    mode,
-                    multisampled,
-                    uav_key,
-                );
-                self.materials.get(&draw.material).and_then(|m| {
-                    m.variants.get(&key).copied().or_else(|| {
-                        let v @ (Some(id), false) = m.variants_no_uav.get(&fast_key).copied()?
-                        else {
-                            return None;
-                        };
-                        self.compiled
-                            .program(id)
-                            .storage_textures
-                            .is_empty()
-                            .then_some(v)
+                if uav_key == [None; 8] {
+                    self.materials
+                        .get(&draw.material)
+                        .and_then(|m| m.variants_no_uav.get(&fast_key).copied())
+                } else {
+                    let key = (
+                        pass_index,
+                        self.keyword_set,
+                        linear,
+                        mode,
+                        multisampled,
+                        uav_key,
+                    );
+                    self.materials.get(&draw.material).and_then(|m| {
+                        m.variants.get(&key).copied().or_else(|| {
+                            let v @ (Some(id), false) =
+                                m.variants_no_uav.get(&fast_key).copied()?
+                            else {
+                                return None;
+                            };
+                            self.compiled
+                                .program(id)
+                                .storage_textures
+                                .is_empty()
+                                .then_some(v)
+                        })
                     })
-                })
+                }
             };
             let (id, errored) = match cached {
                 Some(v) => v,
@@ -8610,13 +8615,34 @@ impl UnityRenderer {
         })
     }
 
+    fn recycle_passes_scratch(&mut self, mut passes: Vec<Op>) {
+        debug_assert!(passes.is_empty());
+        if passes.capacity() > self.passes_scratch.capacity() {
+            if passes.capacity() > MAX_POOLED_PASSES_CAP {
+                passes.shrink_to(MAX_POOLED_PASSES_CAP);
+            }
+            self.passes_scratch = passes;
+        }
+    }
+
     /// Uploads the planned uniforms and staged writes through [`StagingRing`], encodes the passes
     /// into a single `CommandEncoder`, and submits once.
     fn encode(&mut self, mut passes: Vec<Op>) {
         if passes.is_empty() && self.pre_stage_copies.is_empty() {
-            if passes.capacity() > self.passes_scratch.capacity() {
-                self.passes_scratch = passes;
+            let mut upload = self.compiled.take_mapped_upload();
+            for (buf, sz, frame) in upload.unused_mapped.drain(..) {
+                self.staging_ring
+                    .return_mapped_unused(staging::AcquiredChunk::from_parts(buf, sz, frame));
             }
+            for chunk in upload.chunks {
+                self.staging_ring
+                    .recycle(staging::AcquiredChunk::from_parts(
+                        chunk.buffer,
+                        chunk.size,
+                        chunk.last_used_frame,
+                    ));
+            }
+            self.recycle_passes_scratch(passes);
             return;
         }
         self.encoded_ops += passes.len();
@@ -9406,12 +9432,7 @@ impl UnityRenderer {
                 self.pass_item_pool.push_back(pass.items);
             }
         }
-        if passes.capacity() > self.passes_scratch.capacity() {
-            if passes.capacity() > MAX_POOLED_PASSES_CAP {
-                passes.shrink_to(MAX_POOLED_PASSES_CAP);
-            }
-            self.passes_scratch = passes;
-        }
+        self.recycle_passes_scratch(passes);
     }
 
     pub(crate) fn readback_hub(&self) -> Arc<readback::AsyncReadbackHub> {
@@ -12856,6 +12877,86 @@ mod tests {
         assert!(
             renderer.textures.contains_key(&grab_bound),
             "grab texture still bound in globals must be preserved"
+        );
+    }
+
+    #[test]
+    fn set_target_marks_pending_handles_across_multiple_switches_in_one_batch() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let rt_a = 9101u64;
+        let rt_b = 9102u64;
+        for h in [rt_a, rt_b] {
+            renderer.apply(Upload::UploadTexture(
+                h,
+                owned::Texture {
+                    width: 8,
+                    height: 8,
+                    format: 0,
+                    mip_count: 1,
+                    data: Vec::new(),
+                    filter_mode: 1,
+                    wrap_u: 1,
+                    wrap_v: 1,
+                    wrap_w: 0,
+                    aniso_level: 0,
+                    render_target: true,
+                    random_write: false,
+                    auto_generate_mips: false,
+                    defer_mips: false,
+                    retain_resolve: false,
+                    bind_ms: false,
+                    depth_compare: None,
+                    samples: 1,
+                    depth_bits: 0,
+                    layers: 1,
+                    dimension: 2,
+                    logical: None,
+                    screen_order: false,
+                    blue_first: false,
+                    packed: 0,
+                },
+            ));
+        }
+        // Switch from rt_a -> Clear -> rt_b within a single deferred batch (no EndFrame) and verify
+        // both targets are recorded in `pending_texture_handles` so neither can be released early.
+        let mut b = CommandBatch::new();
+        b.push(Command::BeginFrame {
+            screen_width: 16,
+            screen_height: 16,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        let extra = commands::ArenaRange::EMPTY;
+        b.push(Command::SetTarget {
+            color: rt_a,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra,
+        });
+        b.push(Command::Clear {
+            flags: 1,
+            color: [0.0, 0.0, 0.0, 1.0],
+            depth: 1.0,
+            stencil: 0,
+        });
+        b.push(Command::SetTarget {
+            color: rt_b,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra,
+        });
+        renderer.execute(b);
+        assert!(
+            renderer.pending_texture_handles.contains(&rt_a),
+            "first SetTarget handle must be marked pending"
+        );
+        assert!(
+            renderer.pending_texture_handles.contains(&rt_b),
+            "second SetTarget handle in the same batch must be marked pending"
         );
     }
 }

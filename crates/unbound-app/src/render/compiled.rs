@@ -3309,7 +3309,7 @@ fn push_program_uniforms_with_hints(
     if block.is_some() && !values.overrides.is_empty() {
         let hidden = values.hidden;
         for (idx, (property, value)) in values.overrides.iter().enumerate() {
-            if hidden == Some(*property) || matches!(value, PropertyValue::Buffer(_)) {
+            if hidden == Some(*property) {
                 continue;
             }
             let bidx = (property.id() as usize) & 511;
@@ -7034,7 +7034,7 @@ mod tests {
     }
 
     #[test]
-    fn override_bits_prefilter_matches_targets_and_skips_buffers() {
+    fn override_bits_prefilter_matches_fill_including_shadowing_buffer() {
         let program = Compiled {
             vertex: String::new(),
             fragment: String::new(),
@@ -7081,17 +7081,29 @@ mod tests {
                 prop.as_str()
             );
         }
-        let material = Material::default();
+        let mut material = Material::default();
+        material
+            .properties
+            .push(("_Gain".into(), PropertyValue::Float(9.0)));
+        material.properties.push((
+            "_MainTex".into(),
+            PropertyValue::Texture {
+                handle: 5,
+                st: [4.0, 5.0, 0.5, 0.5],
+            },
+        ));
         let lab = ShaderLab::default();
         let block = material_block(&program, &plan, &layout, &material, &lab, false);
-        let globals = Vec::new();
-        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let globals = vec![(PropName::from("_Gain"), PropertyValue::Float(2.0))];
+        let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        globals_index.refresh(&globals);
         let size = |_: PropName| None;
         let cb = |_: PropName| None;
         let ident = [
             1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
-        let overrides = vec![
+        // Case 1: unrelated buffer + matching scalar and texture overrides.
+        let overrides_normal = vec![
             (PropName::from("_UnusedBuffer"), PropertyValue::Buffer(77)),
             (PropName::from("_UnusedScalar"), PropertyValue::Float(99.0)),
             (PropName::from("_Gain"), PropertyValue::Float(3.5)),
@@ -7103,54 +7115,69 @@ mod tests {
                 },
             ),
         ];
-        let values = DrawValues {
-            gizmo_draw: false,
-            default_rendering_layer: 1,
-            color: [1.0; 4],
-            sprite_color: [1.0; 4],
-            model: ident,
-            view: ident,
-            proj: ident,
-            gpu_proj: ident,
-            flipped: false,
-            reversed_z: true,
-            camera_view: ident,
-            camera_proj: ident,
-            camera_clip_planes: None,
-            screen: [640.0, 480.0],
-            time: 1.0,
-            linear: false,
-            material: &material,
-            overrides: &overrides,
-            hidden: None,
-            lab: &lab,
-            globals: &globals,
-            globals_index: &globals_index,
-            globals_revision: 1,
-            textures_generation: 1,
-            main_texture_handle: 0,
-            texture_size: &size,
-            constant_buffer: &cb,
-            instance: None,
-            instance_empty: false,
-            element: None,
-        };
-        let cam = CachedCamera::compute(1, CameraInput::from_values(&values), &values);
+        // Case 2: buffer overrides shadowing declared uniform `_Gain` and texture base `_MainTex`
+        // must match `fill()` semantics (shadowing material values instead of preserving them).
+        let overrides_shadow = vec![
+            (PropName::from("_Gain"), PropertyValue::Buffer(88)),
+            (PropName::from("_MainTex"), PropertyValue::Buffer(89)),
+        ];
         let mut caches = UniformCaches::default();
-        let offs = push_program_uniforms(
-            0,
-            &program,
-            &plan,
-            &layout,
-            Some(&block),
-            &values,
-            &cam,
-            &mut caches,
-        );
-        let mut expected = vec![0u8; 64];
-        fill(&program, &plan, &values, &mut expected);
-        let start = offs.offsets[0] as usize;
-        assert_eq!(&caches.data[start..start + 64], expected.as_slice());
+        for (label, overrides) in [
+            ("unrelated_buffer", overrides_normal.as_slice()),
+            ("shadowing_buffer", overrides_shadow.as_slice()),
+        ] {
+            let values = DrawValues {
+                gizmo_draw: false,
+                default_rendering_layer: 1,
+                color: [1.0; 4],
+                sprite_color: [1.0; 4],
+                model: ident,
+                view: ident,
+                proj: ident,
+                gpu_proj: ident,
+                flipped: false,
+                reversed_z: true,
+                camera_view: ident,
+                camera_proj: ident,
+                camera_clip_planes: None,
+                screen: [640.0, 480.0],
+                time: 1.0,
+                linear: false,
+                material: &material,
+                overrides,
+                hidden: None,
+                lab: &lab,
+                globals: &globals,
+                globals_index: &globals_index,
+                globals_revision: 1,
+                textures_generation: 1,
+                main_texture_handle: 0,
+                texture_size: &size,
+                constant_buffer: &cb,
+                instance: None,
+                instance_empty: false,
+                element: None,
+            };
+            let cam = CachedCamera::compute(1, CameraInput::from_values(&values), &values);
+            let offs = push_program_uniforms(
+                0,
+                &program,
+                &plan,
+                &layout,
+                Some(&block),
+                &values,
+                &cam,
+                &mut caches,
+            );
+            let mut expected = vec![0u8; 64];
+            fill(&program, &plan, &values, &mut expected);
+            let start = offs.offsets[0] as usize;
+            assert_eq!(
+                &caches.data[start..start + 64],
+                expected.as_slice(),
+                "mismatch for {label}"
+            );
+        }
     }
 
     #[test]
