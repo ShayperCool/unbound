@@ -777,11 +777,7 @@ namespace UnityEngine
             if (count == 0) return default;
 
             var runtimeWeights = mesh.VariableSkinningWeights;
-            bool hasNormals = dstNormals != null;
-            bool hasTangents = dstTangents != null;
-            uint uBoneCount = (uint)boneCount;
-            Vector3 min = default, max = default;
-
+            bool sameNormMat = ReferenceEquals(matrices, normalMatrices);
             fixed (Vector3* pSrcPos = srcPositions, pDstPos = dstPositions)
             fixed (Vector3* pSrcNorm = srcNormals, pDstNorm = dstNormals)
             fixed (Vector4* pSrcTan = srcTangents, pDstTan = dstTangents)
@@ -789,259 +785,357 @@ namespace UnityEngine
             {
                 if (runtimeWeights != null)
                 {
-                    int countsLen = runtimeWeights.Counts.Length;
-                    fixed (byte* pCounts = runtimeWeights.Counts)
-                    fixed (int* pOffsets = runtimeWeights.Offsets)
-                    fixed (BoneWeight1* pInfluences = runtimeWeights.Weights)
-                    {
-                        for (int i = 0; i < count; i++)
-                        {
-                            var v = pSrcPos[i];
-                            Vector3 sn = hasNormals ? pSrcNorm[i] : default;
-                            Vector3 st = hasTangents ? new Vector3(pSrcTan[i].x, pSrcTan[i].y, pSrcTan[i].z) : default;
-                            float tw = hasTangents ? pSrcTan[i].w : 0f;
-                            Vector3 p = default, n = default, t = default;
-                            float total = 0f;
-                            int infCount = i < countsLen ? pCounts[i] : 0;
-                            int limit = Math.Min(maxBones, infCount);
-                            if (limit > 0)
-                            {
-                                BoneWeight1* row = pInfluences + pOffsets[i];
-                                for (int k = 0; k < limit; k++)
-                                {
-                                    float weight = row[k].weight;
-                                    int index = row[k].boneIndex;
-                                    if (weight <= 0f || (uint)index >= uBoneCount) continue;
-                                    if (maxBones == 1) weight = 1f;
-                                    Matrix4x4* m = pMat + index;
-                                    p += MulPoint3x4(m, v) * weight;
-                                    if (hasNormals) n += MulVec(pNormMat + index, sn) * weight;
-                                    if (hasTangents) t += MulVec(m, st) * weight;
-                                    total += weight;
-                                }
-                            }
-                            if (total <= 0f)
-                            {
-                                p = MulPoint3x4(&fallback, v);
-                                if (hasNormals) n = MulVec(&normalFallback, sn);
-                                if (hasTangents) t = MulVec(&fallback, st);
-                            }
-                            else if (total < 0.999f)
-                            {
-                                p /= total;
-                                if (hasNormals) n /= total;
-                                if (hasTangents) t /= total;
-                            }
-                            pDstPos[i] = p;
-                            if (i == 0) { min = p; max = p; }
-                            else { min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
-                            if (hasNormals) pDstNorm[i] = n;
-                            if (hasTangents) pDstTan[i] = new Vector4(t.x, t.y, t.z, tw);
-                        }
-                    }
-                    return Mesh.BoundsOf(min, max);
+                    return SkinVariable(runtimeWeights, count, pSrcPos, pDstPos, pSrcNorm, pDstNorm, pSrcTan, pDstTan,
+                        pMat, pNormMat, (uint)boneCount, &fallback, &normalFallback, maxBones);
                 }
 
                 var weights = mesh.FixedSkinningWeights;
                 fixed (BoneWeight* pWeights = weights)
                 {
                     if (maxBones == 1)
+                        return SkinFixed1(pWeights, count, pSrcPos, pDstPos, pSrcNorm, pDstNorm, pSrcTan, pDstTan,
+                            pMat, pNormMat, sameNormMat, (uint)boneCount, &fallback, &normalFallback);
+                    if (maxBones == 2)
+                        return SkinFixed2(pWeights, count, pSrcPos, pDstPos, pSrcNorm, pDstNorm, pSrcTan, pDstTan,
+                            pMat, pNormMat, sameNormMat, (uint)boneCount, &fallback, &normalFallback);
+                    return SkinFixed4(pWeights, count, pSrcPos, pDstPos, pSrcNorm, pDstNorm, pSrcTan, pDstTan,
+                        pMat, pNormMat, sameNormMat, (uint)boneCount, &fallback, &normalFallback);
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static unsafe void AccumulateBone(
+            Matrix4x4* m, Matrix4x4* nm, bool sameNormMat, float weight,
+            float vx, float vy, float vz,
+            bool hasNormals, float snx, float sny, float snz,
+            bool hasTangents, float stx, float sty, float stz,
+            ref float px, ref float py, ref float pz,
+            ref float nx, ref float ny, ref float nz,
+            ref float tx, ref float ty, ref float tz)
+        {
+            float m00 = m->m00, m01 = m->m01, m02 = m->m02;
+            float m10 = m->m10, m11 = m->m11, m12 = m->m12;
+            float m20 = m->m20, m21 = m->m21, m22 = m->m22;
+            px += (m00 * vx + m01 * vy + m02 * vz + m->m03) * weight;
+            py += (m10 * vx + m11 * vy + m12 * vz + m->m13) * weight;
+            pz += (m20 * vx + m21 * vy + m22 * vz + m->m23) * weight;
+            if (hasNormals)
+            {
+                if (sameNormMat)
+                {
+                    nx += (m00 * snx + m01 * sny + m02 * snz) * weight;
+                    ny += (m10 * snx + m11 * sny + m12 * snz) * weight;
+                    nz += (m20 * snx + m21 * sny + m22 * snz) * weight;
+                }
+                else
+                {
+                    nx += (nm->m00 * snx + nm->m01 * sny + nm->m02 * snz) * weight;
+                    ny += (nm->m10 * snx + nm->m11 * sny + nm->m12 * snz) * weight;
+                    nz += (nm->m20 * snx + nm->m21 * sny + nm->m22 * snz) * weight;
+                }
+            }
+            if (hasTangents)
+            {
+                tx += (m00 * stx + m01 * sty + m02 * stz) * weight;
+                ty += (m10 * stx + m11 * sty + m12 * stz) * weight;
+                tz += (m20 * stx + m21 * sty + m22 * stz) * weight;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static unsafe void TransformSingleBone(
+            Matrix4x4* m, Matrix4x4* nm, bool sameNormMat,
+            float vx, float vy, float vz,
+            bool hasNormals, Vector3* pSrcNorm, Vector3* pDstNorm,
+            bool hasTangents, Vector4* pSrcTan, Vector4* pDstTan,
+            int i, out float px, out float py, out float pz)
+        {
+            float m00 = m->m00, m01 = m->m01, m02 = m->m02;
+            float m10 = m->m10, m11 = m->m11, m12 = m->m12;
+            float m20 = m->m20, m21 = m->m21, m22 = m->m22;
+            px = m00 * vx + m01 * vy + m02 * vz + m->m03;
+            py = m10 * vx + m11 * vy + m12 * vz + m->m13;
+            pz = m20 * vx + m21 * vy + m22 * vz + m->m23;
+            if (hasNormals)
+            {
+                var sn = pSrcNorm[i];
+                if (sameNormMat)
+                {
+                    pDstNorm[i] = new Vector3(
+                        m00 * sn.x + m01 * sn.y + m02 * sn.z,
+                        m10 * sn.x + m11 * sn.y + m12 * sn.z,
+                        m20 * sn.x + m21 * sn.y + m22 * sn.z);
+                }
+                else
+                {
+                    pDstNorm[i] = MulVec(nm, sn);
+                }
+            }
+            if (hasTangents)
+            {
+                var st = pSrcTan[i];
+                pDstTan[i] = new Vector4(
+                    m00 * st.x + m01 * st.y + m02 * st.z,
+                    m10 * st.x + m11 * st.y + m12 * st.z,
+                    m20 * st.x + m21 * st.y + m22 * st.z,
+                    st.w);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void ExpandBounds(int i, float px, float py, float pz,
+            ref float minX, ref float minY, ref float minZ,
+            ref float maxX, ref float maxY, ref float maxZ)
+        {
+            if (i == 0)
+            {
+                minX = maxX = px;
+                minY = maxY = py;
+                minZ = maxZ = pz;
+            }
+            else
+            {
+                minX = minX < px ? minX : px;
+                minY = minY < py ? minY : py;
+                minZ = minZ < pz ? minZ : pz;
+                maxX = maxX > px ? maxX : px;
+                maxY = maxY > py ? maxY : py;
+                maxZ = maxZ > pz ? maxZ : pz;
+            }
+        }
+
+        static unsafe Bounds SkinFixed1(
+            BoneWeight* pWeights, int count,
+            Vector3* pSrcPos, Vector3* pDstPos,
+            Vector3* pSrcNorm, Vector3* pDstNorm,
+            Vector4* pSrcTan, Vector4* pDstTan,
+            Matrix4x4* pMat, Matrix4x4* pNormMat, bool sameNormMat, uint uBoneCount,
+            Matrix4x4* fallback, Matrix4x4* normalFallback)
+        {
+            bool hasNormals = pDstNorm != null;
+            bool hasTangents = pDstTan != null;
+            float minX = 0f, minY = 0f, minZ = 0f, maxX = 0f, maxY = 0f, maxZ = 0f;
+            for (int i = 0; i < count; i++)
+            {
+                var v = pSrcPos[i];
+                BoneWeight* w = pWeights + i;
+                int i0 = w->boneIndex0;
+                float px, py, pz;
+                if (w->weight0 > 0f && (uint)i0 < uBoneCount)
+                    TransformSingleBone(pMat + i0, pNormMat + i0, sameNormMat, v.x, v.y, v.z, hasNormals, pSrcNorm, pDstNorm, hasTangents, pSrcTan, pDstTan, i, out px, out py, out pz);
+                else
+                    TransformSingleBone(fallback, normalFallback, sameNormMat, v.x, v.y, v.z, hasNormals, pSrcNorm, pDstNorm, hasTangents, pSrcTan, pDstTan, i, out px, out py, out pz);
+                pDstPos[i] = new Vector3(px, py, pz);
+                ExpandBounds(i, px, py, pz, ref minX, ref minY, ref minZ, ref maxX, ref maxY, ref maxZ);
+            }
+            return Mesh.BoundsOf(new Vector3(minX, minY, minZ), new Vector3(maxX, maxY, maxZ));
+        }
+
+        static unsafe Bounds SkinFixed2(
+            BoneWeight* pWeights, int count,
+            Vector3* pSrcPos, Vector3* pDstPos,
+            Vector3* pSrcNorm, Vector3* pDstNorm,
+            Vector4* pSrcTan, Vector4* pDstTan,
+            Matrix4x4* pMat, Matrix4x4* pNormMat, bool sameNormMat, uint uBoneCount,
+            Matrix4x4* fallback, Matrix4x4* normalFallback)
+        {
+            bool hasNormals = pDstNorm != null;
+            bool hasTangents = pDstTan != null;
+            float minX = 0f, minY = 0f, minZ = 0f, maxX = 0f, maxY = 0f, maxZ = 0f;
+            for (int i = 0; i < count; i++)
+            {
+                var v = pSrcPos[i];
+                BoneWeight* w = pWeights + i;
+                float w0 = w->weight0, w1 = w->weight1;
+                int i0 = w->boneIndex0, i1 = w->boneIndex1;
+                float px, py, pz;
+                if (w0 == 1f && (uint)i0 < uBoneCount && w1 <= 0f)
+                {
+                    TransformSingleBone(pMat + i0, pNormMat + i0, sameNormMat, v.x, v.y, v.z, hasNormals, pSrcNorm, pDstNorm, hasTangents, pSrcTan, pDstTan, i, out px, out py, out pz);
+                }
+                else
+                {
+                    float snx = 0f, sny = 0f, snz = 0f, stx = 0f, sty = 0f, stz = 0f, tw = 0f;
+                    if (hasNormals) { var sn = pSrcNorm[i]; snx = sn.x; sny = sn.y; snz = sn.z; }
+                    if (hasTangents) { var st = pSrcTan[i]; stx = st.x; sty = st.y; stz = st.z; tw = st.w; }
+                    px = 0f; py = 0f; pz = 0f;
+                    float nx = 0f, ny = 0f, nz = 0f, tx = 0f, ty = 0f, tz = 0f, total = 0f;
+                    if (w0 > 0f && (uint)i0 < uBoneCount)
                     {
-                        for (int i = 0; i < count; i++)
-                        {
-                            var v = pSrcPos[i];
-                            BoneWeight* w = pWeights + i;
-                            int i0 = w->boneIndex0;
-                            Vector3 p;
-                            if (w->weight0 > 0f && (uint)i0 < uBoneCount)
-                            {
-                                Matrix4x4* m = pMat + i0;
-                                p = MulPoint3x4(m, v);
-                                if (hasNormals) pDstNorm[i] = MulVec(pNormMat + i0, pSrcNorm[i]);
-                                if (hasTangents)
-                                {
-                                    var st4 = pSrcTan[i];
-                                    var t = MulVec(m, new Vector3(st4.x, st4.y, st4.z));
-                                    pDstTan[i] = new Vector4(t.x, t.y, t.z, st4.w);
-                                }
-                            }
-                            else
-                            {
-                                p = MulPoint3x4(&fallback, v);
-                                if (hasNormals) pDstNorm[i] = MulVec(&normalFallback, pSrcNorm[i]);
-                                if (hasTangents)
-                                {
-                                    var st4 = pSrcTan[i];
-                                    var t = MulVec(&fallback, new Vector3(st4.x, st4.y, st4.z));
-                                    pDstTan[i] = new Vector4(t.x, t.y, t.z, st4.w);
-                                }
-                            }
-                            pDstPos[i] = p;
-                            if (i == 0) { min = p; max = p; }
-                            else { min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
-                        }
+                        AccumulateBone(pMat + i0, pNormMat + i0, sameNormMat, w0, v.x, v.y, v.z, hasNormals, snx, sny, snz, hasTangents, stx, sty, stz, ref px, ref py, ref pz, ref nx, ref ny, ref nz, ref tx, ref ty, ref tz);
+                        total += w0;
                     }
-                    else if (maxBones == 2)
+                    if (w1 > 0f && (uint)i1 < uBoneCount)
                     {
-                        for (int i = 0; i < count; i++)
-                        {
-                            var v = pSrcPos[i];
-                            BoneWeight* w = pWeights + i;
-                            float w0 = w->weight0, w1 = w->weight1;
-                            int i0 = w->boneIndex0, i1 = w->boneIndex1;
-                            Vector3 p;
-                            if (w0 == 1f && (uint)i0 < uBoneCount && w1 <= 0f)
-                            {
-                                Matrix4x4* m = pMat + i0;
-                                p = MulPoint3x4(m, v);
-                                if (hasNormals) pDstNorm[i] = MulVec(pNormMat + i0, pSrcNorm[i]);
-                                if (hasTangents)
-                                {
-                                    var st4 = pSrcTan[i];
-                                    var t = MulVec(m, new Vector3(st4.x, st4.y, st4.z));
-                                    pDstTan[i] = new Vector4(t.x, t.y, t.z, st4.w);
-                                }
-                            }
-                            else
-                            {
-                                Vector3 sn = hasNormals ? pSrcNorm[i] : default;
-                                Vector3 st = hasTangents ? new Vector3(pSrcTan[i].x, pSrcTan[i].y, pSrcTan[i].z) : default;
-                                float tw = hasTangents ? pSrcTan[i].w : 0f;
-                                p = default;
-                                Vector3 n = default, t = default;
-                                float total = 0f;
-                                if (w0 > 0f && (uint)i0 < uBoneCount)
-                                {
-                                    Matrix4x4* m = pMat + i0;
-                                    p += MulPoint3x4(m, v) * w0;
-                                    if (hasNormals) n += MulVec(pNormMat + i0, sn) * w0;
-                                    if (hasTangents) t += MulVec(m, st) * w0;
-                                    total += w0;
-                                }
-                                if (w1 > 0f && (uint)i1 < uBoneCount)
-                                {
-                                    Matrix4x4* m = pMat + i1;
-                                    p += MulPoint3x4(m, v) * w1;
-                                    if (hasNormals) n += MulVec(pNormMat + i1, sn) * w1;
-                                    if (hasTangents) t += MulVec(m, st) * w1;
-                                    total += w1;
-                                }
-                                if (total <= 0f)
-                                {
-                                    p = MulPoint3x4(&fallback, v);
-                                    if (hasNormals) n = MulVec(&normalFallback, sn);
-                                    if (hasTangents) t = MulVec(&fallback, st);
-                                }
-                                else if (total < 0.999f)
-                                {
-                                    p /= total;
-                                    if (hasNormals) n /= total;
-                                    if (hasTangents) t /= total;
-                                }
-                                if (hasNormals) pDstNorm[i] = n;
-                                if (hasTangents) pDstTan[i] = new Vector4(t.x, t.y, t.z, tw);
-                            }
-                            pDstPos[i] = p;
-                            if (i == 0) { min = p; max = p; }
-                            else { min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
-                        }
+                        AccumulateBone(pMat + i1, pNormMat + i1, sameNormMat, w1, v.x, v.y, v.z, hasNormals, snx, sny, snz, hasTangents, stx, sty, stz, ref px, ref py, ref pz, ref nx, ref ny, ref nz, ref tx, ref ty, ref tz);
+                        total += w1;
+                    }
+                    if (total <= 0f)
+                    {
+                        TransformSingleBone(fallback, normalFallback, sameNormMat, v.x, v.y, v.z, hasNormals, pSrcNorm, pDstNorm, hasTangents, pSrcTan, pDstTan, i, out px, out py, out pz);
                     }
                     else
                     {
-                        for (int i = 0; i < count; i++)
+                        if (total < 0.999f)
                         {
-                            var v = pSrcPos[i];
-                            BoneWeight* w = pWeights + i;
-                            float w0 = w->weight0, w1 = w->weight1, w2 = w->weight2, w3 = w->weight3;
-                            int i0 = w->boneIndex0;
-                            Vector3 p;
-                            if (w0 == 1f && (uint)i0 < uBoneCount && w1 <= 0f && w2 <= 0f && w3 <= 0f)
-                            {
-                                Matrix4x4* m = pMat + i0;
-                                p = MulPoint3x4(m, v);
-                                if (hasNormals) pDstNorm[i] = MulVec(pNormMat + i0, pSrcNorm[i]);
-                                if (hasTangents)
-                                {
-                                    var st4 = pSrcTan[i];
-                                    var t = MulVec(m, new Vector3(st4.x, st4.y, st4.z));
-                                    pDstTan[i] = new Vector4(t.x, t.y, t.z, st4.w);
-                                }
-                            }
-                            else
-                            {
-                                Vector3 sn = hasNormals ? pSrcNorm[i] : default;
-                                Vector3 st = hasTangents ? new Vector3(pSrcTan[i].x, pSrcTan[i].y, pSrcTan[i].z) : default;
-                                float tw = hasTangents ? pSrcTan[i].w : 0f;
-                                p = default;
-                                Vector3 n = default, t = default;
-                                float total = 0f;
-                                if (w0 > 0f && (uint)i0 < uBoneCount)
-                                {
-                                    Matrix4x4* m = pMat + i0;
-                                    p += MulPoint3x4(m, v) * w0;
-                                    if (hasNormals) n += MulVec(pNormMat + i0, sn) * w0;
-                                    if (hasTangents) t += MulVec(m, st) * w0;
-                                    total += w0;
-                                }
-                                if (w1 > 0f)
-                                {
-                                    int i1 = w->boneIndex1;
-                                    if ((uint)i1 < uBoneCount)
-                                    {
-                                        Matrix4x4* m = pMat + i1;
-                                        p += MulPoint3x4(m, v) * w1;
-                                        if (hasNormals) n += MulVec(pNormMat + i1, sn) * w1;
-                                        if (hasTangents) t += MulVec(m, st) * w1;
-                                        total += w1;
-                                    }
-                                }
-                                if (w2 > 0f)
-                                {
-                                    int i2 = w->boneIndex2;
-                                    if ((uint)i2 < uBoneCount)
-                                    {
-                                        Matrix4x4* m = pMat + i2;
-                                        p += MulPoint3x4(m, v) * w2;
-                                        if (hasNormals) n += MulVec(pNormMat + i2, sn) * w2;
-                                        if (hasTangents) t += MulVec(m, st) * w2;
-                                        total += w2;
-                                    }
-                                }
-                                if (w3 > 0f)
-                                {
-                                    int i3 = w->boneIndex3;
-                                    if ((uint)i3 < uBoneCount)
-                                    {
-                                        Matrix4x4* m = pMat + i3;
-                                        p += MulPoint3x4(m, v) * w3;
-                                        if (hasNormals) n += MulVec(pNormMat + i3, sn) * w3;
-                                        if (hasTangents) t += MulVec(m, st) * w3;
-                                        total += w3;
-                                    }
-                                }
-                                if (total <= 0f)
-                                {
-                                    p = MulPoint3x4(&fallback, v);
-                                    if (hasNormals) n = MulVec(&normalFallback, sn);
-                                    if (hasTangents) t = MulVec(&fallback, st);
-                                }
-                                else if (total < 0.999f)
-                                {
-                                    p /= total;
-                                    if (hasNormals) n /= total;
-                                    if (hasTangents) t /= total;
-                                }
-                                if (hasNormals) pDstNorm[i] = n;
-                                if (hasTangents) pDstTan[i] = new Vector4(t.x, t.y, t.z, tw);
-                            }
-                            pDstPos[i] = p;
-                            if (i == 0) { min = p; max = p; }
-                            else { min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
+                            px /= total; py /= total; pz /= total;
+                            if (hasNormals) { nx /= total; ny /= total; nz /= total; }
+                            if (hasTangents) { tx /= total; ty /= total; tz /= total; }
                         }
+                        if (hasNormals) pDstNorm[i] = new Vector3(nx, ny, nz);
+                        if (hasTangents) pDstTan[i] = new Vector4(tx, ty, tz, tw);
                     }
                 }
+                pDstPos[i] = new Vector3(px, py, pz);
+                ExpandBounds(i, px, py, pz, ref minX, ref minY, ref minZ, ref maxX, ref maxY, ref maxZ);
             }
-            return Mesh.BoundsOf(min, max);
+            return Mesh.BoundsOf(new Vector3(minX, minY, minZ), new Vector3(maxX, maxY, maxZ));
+        }
+
+        static unsafe Bounds SkinFixed4(
+            BoneWeight* pWeights, int count,
+            Vector3* pSrcPos, Vector3* pDstPos,
+            Vector3* pSrcNorm, Vector3* pDstNorm,
+            Vector4* pSrcTan, Vector4* pDstTan,
+            Matrix4x4* pMat, Matrix4x4* pNormMat, bool sameNormMat, uint uBoneCount,
+            Matrix4x4* fallback, Matrix4x4* normalFallback)
+        {
+            bool hasNormals = pDstNorm != null;
+            bool hasTangents = pDstTan != null;
+            float minX = 0f, minY = 0f, minZ = 0f, maxX = 0f, maxY = 0f, maxZ = 0f;
+            for (int i = 0; i < count; i++)
+            {
+                var v = pSrcPos[i];
+                BoneWeight* w = pWeights + i;
+                float w0 = w->weight0, w1 = w->weight1, w2 = w->weight2, w3 = w->weight3;
+                int i0 = w->boneIndex0;
+                float px, py, pz;
+                if (w0 == 1f && (uint)i0 < uBoneCount && w1 <= 0f && w2 <= 0f && w3 <= 0f)
+                {
+                    TransformSingleBone(pMat + i0, pNormMat + i0, sameNormMat, v.x, v.y, v.z, hasNormals, pSrcNorm, pDstNorm, hasTangents, pSrcTan, pDstTan, i, out px, out py, out pz);
+                }
+                else
+                {
+                    float snx = 0f, sny = 0f, snz = 0f, stx = 0f, sty = 0f, stz = 0f, tw = 0f;
+                    if (hasNormals) { var sn = pSrcNorm[i]; snx = sn.x; sny = sn.y; snz = sn.z; }
+                    if (hasTangents) { var st = pSrcTan[i]; stx = st.x; sty = st.y; stz = st.z; tw = st.w; }
+                    px = 0f; py = 0f; pz = 0f;
+                    float nx = 0f, ny = 0f, nz = 0f, tx = 0f, ty = 0f, tz = 0f, total = 0f;
+                    if (w0 > 0f && (uint)i0 < uBoneCount)
+                    {
+                        AccumulateBone(pMat + i0, pNormMat + i0, sameNormMat, w0, v.x, v.y, v.z, hasNormals, snx, sny, snz, hasTangents, stx, sty, stz, ref px, ref py, ref pz, ref nx, ref ny, ref nz, ref tx, ref ty, ref tz);
+                        total += w0;
+                    }
+                    if (w1 > 0f)
+                    {
+                        int i1 = w->boneIndex1;
+                        if ((uint)i1 < uBoneCount)
+                        {
+                            AccumulateBone(pMat + i1, pNormMat + i1, sameNormMat, w1, v.x, v.y, v.z, hasNormals, snx, sny, snz, hasTangents, stx, sty, stz, ref px, ref py, ref pz, ref nx, ref ny, ref nz, ref tx, ref ty, ref tz);
+                            total += w1;
+                        }
+                    }
+                    if (w2 > 0f)
+                    {
+                        int i2 = w->boneIndex2;
+                        if ((uint)i2 < uBoneCount)
+                        {
+                            AccumulateBone(pMat + i2, pNormMat + i2, sameNormMat, w2, v.x, v.y, v.z, hasNormals, snx, sny, snz, hasTangents, stx, sty, stz, ref px, ref py, ref pz, ref nx, ref ny, ref nz, ref tx, ref ty, ref tz);
+                            total += w2;
+                        }
+                    }
+                    if (w3 > 0f)
+                    {
+                        int i3 = w->boneIndex3;
+                        if ((uint)i3 < uBoneCount)
+                        {
+                            AccumulateBone(pMat + i3, pNormMat + i3, sameNormMat, w3, v.x, v.y, v.z, hasNormals, snx, sny, snz, hasTangents, stx, sty, stz, ref px, ref py, ref pz, ref nx, ref ny, ref nz, ref tx, ref ty, ref tz);
+                            total += w3;
+                        }
+                    }
+                    if (total <= 0f)
+                    {
+                        TransformSingleBone(fallback, normalFallback, sameNormMat, v.x, v.y, v.z, hasNormals, pSrcNorm, pDstNorm, hasTangents, pSrcTan, pDstTan, i, out px, out py, out pz);
+                    }
+                    else
+                    {
+                        if (total < 0.999f)
+                        {
+                            px /= total; py /= total; pz /= total;
+                            if (hasNormals) { nx /= total; ny /= total; nz /= total; }
+                            if (hasTangents) { tx /= total; ty /= total; tz /= total; }
+                        }
+                        if (hasNormals) pDstNorm[i] = new Vector3(nx, ny, nz);
+                        if (hasTangents) pDstTan[i] = new Vector4(tx, ty, tz, tw);
+                    }
+                }
+                pDstPos[i] = new Vector3(px, py, pz);
+                ExpandBounds(i, px, py, pz, ref minX, ref minY, ref minZ, ref maxX, ref maxY, ref maxZ);
+            }
+            return Mesh.BoundsOf(new Vector3(minX, minY, minZ), new Vector3(maxX, maxY, maxZ));
+        }
+
+        static unsafe Bounds SkinVariable(
+            MeshSkinWeightData runtimeWeights, int count,
+            Vector3* pSrcPos, Vector3* pDstPos,
+            Vector3* pSrcNorm, Vector3* pDstNorm,
+            Vector4* pSrcTan, Vector4* pDstTan,
+            Matrix4x4* pMat, Matrix4x4* pNormMat, uint uBoneCount,
+            Matrix4x4* fallback, Matrix4x4* normalFallback, int maxBones)
+        {
+            bool hasNormals = pDstNorm != null;
+            bool hasTangents = pDstTan != null;
+            bool sameNormMat = pMat == pNormMat;
+            int countsLen = runtimeWeights.Counts.Length;
+            float minX = 0f, minY = 0f, minZ = 0f, maxX = 0f, maxY = 0f, maxZ = 0f;
+            fixed (byte* pCounts = runtimeWeights.Counts)
+            fixed (int* pOffsets = runtimeWeights.Offsets)
+            fixed (BoneWeight1* pInfluences = runtimeWeights.Weights)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var v = pSrcPos[i];
+                    float snx = 0f, sny = 0f, snz = 0f, stx = 0f, sty = 0f, stz = 0f, tw = 0f;
+                    if (hasNormals) { var sn = pSrcNorm[i]; snx = sn.x; sny = sn.y; snz = sn.z; }
+                    if (hasTangents) { var st = pSrcTan[i]; stx = st.x; sty = st.y; stz = st.z; tw = st.w; }
+                    float px = 0f, py = 0f, pz = 0f;
+                    float nx = 0f, ny = 0f, nz = 0f, tx = 0f, ty = 0f, tz = 0f, total = 0f;
+                    int infCount = i < countsLen ? pCounts[i] : 0;
+                    int limit = Math.Min(maxBones, infCount);
+                    if (limit > 0)
+                    {
+                        BoneWeight1* row = pInfluences + pOffsets[i];
+                        for (int k = 0; k < limit; k++)
+                        {
+                            float weight = row[k].weight;
+                            int index = row[k].boneIndex;
+                            if (weight <= 0f || (uint)index >= uBoneCount) continue;
+                            if (maxBones == 1) weight = 1f;
+                            AccumulateBone(pMat + index, pNormMat + index, sameNormMat, weight, v.x, v.y, v.z, hasNormals, snx, sny, snz, hasTangents, stx, sty, stz, ref px, ref py, ref pz, ref nx, ref ny, ref nz, ref tx, ref ty, ref tz);
+                            total += weight;
+                        }
+                    }
+                    if (total <= 0f)
+                    {
+                        TransformSingleBone(fallback, normalFallback, sameNormMat, v.x, v.y, v.z, hasNormals, pSrcNorm, pDstNorm, hasTangents, pSrcTan, pDstTan, i, out px, out py, out pz);
+                    }
+                    else
+                    {
+                        if (total < 0.999f)
+                        {
+                            px /= total; py /= total; pz /= total;
+                            if (hasNormals) { nx /= total; ny /= total; nz /= total; }
+                            if (hasTangents) { tx /= total; ty /= total; tz /= total; }
+                        }
+                        if (hasNormals) pDstNorm[i] = new Vector3(nx, ny, nz);
+                        if (hasTangents) pDstTan[i] = new Vector4(tx, ty, tz, tw);
+                    }
+                    pDstPos[i] = new Vector3(px, py, pz);
+                    ExpandBounds(i, px, py, pz, ref minX, ref minY, ref minZ, ref maxX, ref maxY, ref maxZ);
+                }
+            }
+            return Mesh.BoundsOf(new Vector3(minX, minY, minZ), new Vector3(maxX, maxY, maxZ));
         }
 
         /// <summary>The object matrix of a bone-skinned mesh, which its object motion follows: its

@@ -566,7 +566,7 @@ namespace UnityEngine
 
         /// <summary>The sprite's mesh with the deformed positions, when a deformable buffer is active
         /// and matches the sprite's vertices; null otherwise.</summary>
-        unsafe Mesh DeformedMesh()
+        internal unsafe Mesh DeformedMesh()
         {
             if (m_DeformSource == IntPtr.Zero || m_DeformedBytes == 0 || m_Sprite == null) return null;
             int count = m_Sprite.m_Vertices.Length;
