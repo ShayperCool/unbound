@@ -21,6 +21,8 @@ mod host_ime;
 mod host_keyboard;
 mod host_pen;
 mod host_pointer;
+#[cfg(target_os = "macos")]
+mod macos_activity;
 
 /// Opens the host keymap before the managed keyboard is discovered.
 pub fn initialize_keyboard() {
@@ -441,6 +443,8 @@ pub fn run(
     backend: Arc<GpuBackend>,
     options: AppOptions,
 ) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let _activity = macos_activity::AppNapGuard::begin();
     let resources = render::device::take_started(unbound_runtime::graphics_device::get());
     let captures = render::install_renderer(
         &resources,
