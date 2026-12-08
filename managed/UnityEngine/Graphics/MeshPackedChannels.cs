@@ -15,11 +15,22 @@ namespace UnityEngine
         }
 
         PackedChannel[] m_PackedChannels;
+        PackedChannel m_CachedFloatColorChannel;
+        byte[] m_CachedFloatColorBytes;
+
+        void StashFloatColorChannel(PackedChannel color)
+        {
+            if (color == null) return;
+            m_CachedFloatColorChannel = color;
+            if (color.Descriptor.format == VertexAttributeFormat.Float32 && color.Descriptor.dimension == 4 && color.Bytes != null && color.Bytes.Length > 0)
+                m_CachedFloatColorBytes = color.Bytes;
+        }
 
         void ClearPackedChannels(bool keepLayout)
         {
-            if (!keepLayout) { m_PackedChannels = null; return; }
             if (m_PackedChannels == null) return;
+            StashFloatColorChannel(m_PackedChannels[(int)VertexAttribute.Color]);
+            if (!keepLayout) { Array.Clear(m_PackedChannels); return; }
             // Retain format metadata without retaining data or freezing the default layout.
             foreach (var channel in m_PackedChannels)
                 if (channel != null)
@@ -31,7 +42,9 @@ namespace UnityEngine
 
         void InvalidatePackedChannel(VertexAttribute attribute)
         {
-            if (m_PackedChannels != null) m_PackedChannels[(int)attribute] = null;
+            if (m_PackedChannels == null) return;
+            if (attribute == VertexAttribute.Color) StashFloatColorChannel(m_PackedChannels[(int)attribute]);
+            m_PackedChannels[(int)attribute] = null;
         }
 
         /// <summary>Remaps every populated packed vertex channel (except <paramref name="exclude"/>)
@@ -171,16 +184,37 @@ namespace UnityEngine
                     m_Layout[i] = new VertexAttributeDescriptor(VertexAttribute.Color,format,4,m_Layout[i].stream);
         }
 
-        void KeepFloatColors(Color[] colors)
+        void KeepFloatColors(ReadOnlySpan<Color> colors)
         {
             if (m_Colors == null) return;
             m_PackedChannels ??= new PackedChannel[MaxVertexAttributes];
-            m_PackedChannels[(int)VertexAttribute.Color] = new PackedChannel
+            var srcBytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(colors);
+            var existing = m_PackedChannels[(int)VertexAttribute.Color];
+            var descriptor = new VertexAttributeDescriptor(VertexAttribute.Color, VertexAttributeFormat.Float32, 4);
+            byte[] bytes;
+            if (existing != null && existing.Bytes != null && existing.Bytes.Length == srcBytes.Length)
             {
-                Descriptor = new VertexAttributeDescriptor(VertexAttribute.Color,VertexAttributeFormat.Float32,4),
-                Count = colors.Length,
-                Bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(colors.AsSpan()).ToArray(),
-            };
+                bytes = existing.Bytes;
+            }
+            else if (m_CachedFloatColorBytes != null && m_CachedFloatColorBytes.Length == srcBytes.Length)
+            {
+                bytes = m_CachedFloatColorBytes;
+                m_CachedFloatColorBytes = null;
+            }
+            else
+            {
+                bytes = new byte[srcBytes.Length];
+            }
+            srcBytes.CopyTo(bytes);
+            if (existing == null)
+            {
+                existing = m_CachedFloatColorChannel ?? new PackedChannel();
+                m_CachedFloatColorChannel = null;
+                m_PackedChannels[(int)VertexAttribute.Color] = existing;
+            }
+            existing.Descriptor = descriptor;
+            existing.Count = colors.Length;
+            existing.Bytes = bytes;
             SetColorFormat(VertexAttributeFormat.Float32);
         }
 
@@ -189,6 +223,7 @@ namespace UnityEngine
         // Colors are also written in place (mesh buffers, meshes that reuse their arrays), so the
         // conversion is redone when these bytes differ, not when an array is replaced.
         Color32[] m_RenderColorsFrom;
+        int m_RenderColorsCount = -1;
         byte[] m_RenderColorsRawFrom;
         VertexAttributeDescriptor m_RenderColorsRawDescriptor;
         int m_RenderColorsRawCount = -1;
@@ -197,11 +232,14 @@ namespace UnityEngine
         internal Vector4[] RenderColors()
         {
             if (m_Colors == null) return null;
+            bool streaming = m_StreamVertexCount >= 0;
+            int count = streaming ? Math.Min(m_StreamVertexCount, m_Colors.Length) : m_Colors.Length;
             var raw = m_PackedChannels?[(int)VertexAttribute.Color];
-            if (m_RenderColors != null && RenderColorsCurrent(raw)) return m_RenderColors;
-            if (m_RenderColors == null || m_RenderColors.Length != m_Colors.Length) m_RenderColors = new Vector4[m_Colors.Length];
-            KeepRenderColorsSource(raw);
-            for (int vertex = 0; vertex < m_RenderColors.Length; vertex++)
+            if (m_RenderColors != null && RenderColorsCurrent(raw, count)) return m_RenderColors;
+            if (m_RenderColors == null || (streaming ? m_RenderColors.Length < count : m_RenderColors.Length != count))
+                m_RenderColors = new Vector4[streaming ? Math.Max(count, m_Colors.Length) : count];
+            KeepRenderColorsSource(raw, count, streaming);
+            for (int vertex = 0; vertex < count; vertex++)
             {
                 Vector4 color = (Color)m_Colors[vertex];
                 if (raw != null && vertex < raw.Count)
@@ -216,29 +254,28 @@ namespace UnityEngine
             return m_RenderColors;
         }
 
-        bool RenderColorsCurrent(PackedChannel raw)
+        bool RenderColorsCurrent(PackedChannel raw, int count)
         {
-            if (m_RenderColorsFrom == null || !System.Runtime.InteropServices.MemoryMarshal.AsBytes(m_Colors.AsSpan())
-                    .SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.AsBytes(m_RenderColorsFrom.AsSpan())))
+            if (m_RenderColorsCount != count || m_RenderColorsFrom == null || m_RenderColorsFrom.Length < count) return false;
+            if (!System.Runtime.InteropServices.MemoryMarshal.AsBytes(m_Colors.AsSpan(0, count))
+                    .SequenceEqual(System.Runtime.InteropServices.MemoryMarshal.AsBytes(m_RenderColorsFrom.AsSpan(0, count))))
                 return false;
             if (raw == null) return m_RenderColorsRawCount < 0;
             return m_RenderColorsRawCount == raw.Count && m_RenderColorsRawDescriptor.Equals(raw.Descriptor)
                 && raw.Bytes.AsSpan().SequenceEqual(m_RenderColorsRawFrom);
         }
 
-        void KeepRenderColorsSource(PackedChannel raw)
+        void KeepRenderColorsSource(PackedChannel raw, int count, bool streaming)
         {
-            Copy(ref m_RenderColorsFrom, m_Colors);
+            if (m_RenderColorsFrom == null || (streaming ? m_RenderColorsFrom.Length < count : m_RenderColorsFrom.Length != count))
+                m_RenderColorsFrom = new Color32[streaming ? Math.Max(count, m_Colors.Length) : count];
+            m_Colors.AsSpan(0, count).CopyTo(m_RenderColorsFrom.AsSpan(0, count));
+            m_RenderColorsCount = count;
             if (raw == null) { m_RenderColorsRawCount = -1; return; }
-            Copy(ref m_RenderColorsRawFrom, raw.Bytes);
+            if (m_RenderColorsRawFrom == null || m_RenderColorsRawFrom.Length != raw.Bytes.Length) m_RenderColorsRawFrom = new byte[raw.Bytes.Length];
+            raw.Bytes.AsSpan().CopyTo(m_RenderColorsRawFrom);
             m_RenderColorsRawDescriptor = raw.Descriptor;
             m_RenderColorsRawCount = raw.Count;
-
-            static void Copy<T>(ref T[] to, T[] from)
-            {
-                if (to == null || to.Length != from.Length) to = new T[from.Length];
-                from.AsSpan().CopyTo(to);
-            }
         }
 
         PackedChannel WritablePackedChannel(VertexAttributeDescriptor d)

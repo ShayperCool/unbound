@@ -526,7 +526,7 @@ namespace UnityEngine
             // The submeshes see the new indices.
             foreach (var s in m_SubMeshes)
                 if (s.IndexStart >= 0 && s.IndexStart + s.Indices.Length <= buffer.Length)
-                    s.Indices = new ArraySegment<int>(buffer, s.IndexStart, s.Indices.Length).ToArray();
+                    Array.Copy(buffer, s.IndexStart, s.Indices, 0, s.Indices.Length);
             Changed(false);
         }
 
@@ -559,7 +559,10 @@ namespace UnityEngine
             if (desc.indexStart < 0 || desc.indexCount < 0 || desc.indexStart + desc.indexCount > buffer.Length)
                 throw new ArgumentException($"Bad SubMesh index start/count (start:{desc.indexStart} count:{desc.indexCount} buffer:{buffer.Length})");
             var s = m_SubMeshes[index];
-            s.Indices = new ArraySegment<int>(buffer, desc.indexStart, desc.indexCount).ToArray();
+            var dst = ReuseOrAllocate(s.Indices, ref s.CachedIndices, desc.indexCount);
+            if (desc.indexCount > 0) Array.Copy(buffer, desc.indexStart, dst, 0, desc.indexCount);
+            s.Indices = dst;
+            s.StreamIndexCount = -1;
             s.IndexStart = desc.indexStart;
             s.Topology = desc.topology;
             s.BaseVertex = desc.baseVertex;
@@ -616,113 +619,110 @@ namespace UnityEngine
             CheckRange(indices.Length, indicesStart, indicesLength);
             int size = UnsafeUtility.SizeOf<T>();
             if (size != 2 && size != 4) throw new ArgumentException("SetIndices with NativeArray should use type is 2 or 4 bytes in size");
-            var values = new int[indicesLength];
+            if (!CanAccessSubmesh(submesh, triangles: false) || !Readable(TrianglesOrIndices)) return;
             unsafe
             {
                 byte* p = (byte*)NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(indices) + (long)indicesStart * size;
-                for (int i = 0; i < indicesLength; i++) values[i] = size == 4 ? ((int*)p)[i] : ((ushort*)p)[i];
+                if (size == 4) SetIndicesSpan(submesh, new ReadOnlySpan<int>(p, indicesLength), topology, calculateBounds, baseVertex);
+                else SetIndicesSpan(submesh, new ReadOnlySpan<ushort>(p, indicesLength), topology, calculateBounds, baseVertex);
             }
-            SetIndices(values, topology, submesh, calculateBounds, baseVertex);
         }
 
-        public void SetIndices(ushort[] indices, int indicesStart, int indicesLength, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0) =>
-            SetIndices(new ArraySegment<ushort>(indices, indicesStart, indicesLength).ToArray(), topology, submesh, calculateBounds, baseVertex);
+        public void SetIndices(ushort[] indices, int indicesStart, int indicesLength, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0)
+        {
+            if (!CanAccessSubmesh(submesh, triangles: false) || !Readable(TrianglesOrIndices)) return;
+            SetIndicesSpan(submesh, SliceSpan(indices, indicesStart, indicesLength), topology, calculateBounds, baseVertex);
+        }
 
-        public void SetIndices(List<int> indices, int indicesStart, int indicesLength, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0) =>
-            SetIndices(indices.GetRange(indicesStart, indicesLength).ToArray(), topology, submesh, calculateBounds, baseVertex);
+        public void SetIndices(List<int> indices, int indicesStart, int indicesLength, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0)
+        {
+            if (!CanAccessSubmesh(submesh, triangles: false) || !Readable(TrianglesOrIndices)) return;
+            SetIndicesSpan(submesh, SliceSpan(indices, indicesStart, indicesLength), topology, calculateBounds, baseVertex);
+        }
 
-        public void SetIndices(List<ushort> indices, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0) =>
-            SetIndices(indices.ToArray(), topology, submesh, calculateBounds, baseVertex);
+        public void SetIndices(List<ushort> indices, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0)
+        {
+            if (!CanAccessSubmesh(submesh, triangles: false) || !Readable(TrianglesOrIndices)) return;
+            if (indices == null) throw new ArgumentNullException(nameof(indices), "indices can't be null");
+            SetIndicesSpan(submesh, CollectionsMarshal.AsSpan(indices), topology, calculateBounds, baseVertex);
+        }
 
-        public void SetIndices(List<ushort> indices, int indicesStart, int indicesLength, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0) =>
-            SetIndices(indices.GetRange(indicesStart, indicesLength).ToArray(), topology, submesh, calculateBounds, baseVertex);
+        public void SetIndices(List<ushort> indices, int indicesStart, int indicesLength, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0)
+        {
+            if (!CanAccessSubmesh(submesh, triangles: false) || !Readable(TrianglesOrIndices)) return;
+            SetIndicesSpan(submesh, SliceSpan(indices, indicesStart, indicesLength), topology, calculateBounds, baseVertex);
+        }
     }
 }
 
 namespace UnityEngine
 {
-    /// <summary>The channel setters' range and native-array overloads: the values copied out and
-    /// set through the array setters.</summary>
+    /// <summary>The channel setters' range and native-array overloads: zero-allocation span views
+    /// routed into the channel span setters.</summary>
     public sealed partial class Mesh
     {
-        static T[] Range<T>(IList<T> values, int start, int length)
-        {
-            if (values == null) throw new ArgumentNullException(nameof(values));
-            if (start < 0 || length < 0 || start + length > values.Count)
-                throw new ArgumentOutOfRangeException(nameof(start), $"Bad start/length arguments (start:{start} length:{length} count:{values.Count})");
-            var range = new T[length];
-            for (int i = 0; i < length; i++) range[i] = values[start + i];
-            return range;
-        }
-
-        /// <summary>A native array's elements reinterpreted as <typeparamref name="U"/> (Unity
+        /// <summary>A native array slice viewed as <typeparamref name="U"/> without copying (Unity
         /// takes any struct of the channel's size).</summary>
-        static unsafe U[] FromNative<T, U>(NativeArray<T> values, int start, int length) where T : struct where U : unmanaged
+        static unsafe ReadOnlySpan<U> NativeSpan<T, U>(NativeArray<T> values, int start, int length) where T : struct where U : unmanaged
         {
             CheckRange(values.Length, start, length);
             int size = UnsafeUtility.SizeOf<T>();
             if (size != sizeof(U)) throw new ArgumentException($"{typeof(T)} must be {sizeof(U)} bytes to set {typeof(U).Name} values (it is {size})");
-            var result = new U[length];
             byte* p = (byte*)NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(values) + (long)start * size;
-            fixed (U* d = result) UnsafeUtility.MemCpy(d, p, (long)length * size);
-            return result;
+            return new ReadOnlySpan<U>(p, length);
         }
 
-        public void SetVertices(List<Vector3> inVertices, int start, int length) => vertices = Range(inVertices, start, length);
-        public void SetVertices(Vector3[] inVertices, int start, int length) => vertices = Range(inVertices, start, length);
-        public void SetVertices<T>(NativeArray<T> inVertices) where T : struct => vertices = FromNative<T, Vector3>(inVertices, 0, inVertices.Length);
-        public void SetVertices<T>(NativeArray<T> inVertices, int start, int length) where T : struct => vertices = FromNative<T, Vector3>(inVertices, start, length);
-        public void SetVertices<T>(NativeArray<T> inVertices, int start, int length, MeshUpdateFlags flags) where T : struct => vertices = FromNative<T, Vector3>(inVertices, start, length);
+        public void SetVertices(List<Vector3> inVertices, int start, int length) => SetVerticesSpan(SliceSpan(inVertices, start, length));
+        public void SetVertices(Vector3[] inVertices, int start, int length) => SetVerticesSpan(SliceSpan(inVertices, start, length));
+        public void SetVertices<T>(NativeArray<T> inVertices) where T : struct => SetVerticesSpan(NativeSpan<T, Vector3>(inVertices, 0, inVertices.Length));
+        public void SetVertices<T>(NativeArray<T> inVertices, int start, int length) where T : struct => SetVerticesSpan(NativeSpan<T, Vector3>(inVertices, start, length));
+        public void SetVertices<T>(NativeArray<T> inVertices, int start, int length, MeshUpdateFlags flags) where T : struct => SetVerticesSpan(NativeSpan<T, Vector3>(inVertices, start, length));
 
-        public void SetNormals(List<Vector3> inNormals, int start, int length) => normals = Range(inNormals, start, length);
-        public void SetNormals(Vector3[] inNormals, int start, int length) => normals = Range(inNormals, start, length);
-        public void SetNormals<T>(NativeArray<T> inNormals) where T : struct => normals = FromNative<T, Vector3>(inNormals, 0, inNormals.Length);
-        public void SetNormals<T>(NativeArray<T> inNormals, int start, int length) where T : struct => normals = FromNative<T, Vector3>(inNormals, start, length);
-        public void SetNormals<T>(NativeArray<T> inNormals, int start, int length, MeshUpdateFlags flags) where T : struct => normals = FromNative<T, Vector3>(inNormals, start, length);
+        public void SetNormals(List<Vector3> inNormals, int start, int length) => SetNormalsSpan(SliceSpan(inNormals, start, length));
+        public void SetNormals(Vector3[] inNormals, int start, int length) => SetNormalsSpan(SliceSpan(inNormals, start, length));
+        public void SetNormals<T>(NativeArray<T> inNormals) where T : struct => SetNormalsSpan(NativeSpan<T, Vector3>(inNormals, 0, inNormals.Length));
+        public void SetNormals<T>(NativeArray<T> inNormals, int start, int length) where T : struct => SetNormalsSpan(NativeSpan<T, Vector3>(inNormals, start, length));
+        public void SetNormals<T>(NativeArray<T> inNormals, int start, int length, MeshUpdateFlags flags) where T : struct => SetNormalsSpan(NativeSpan<T, Vector3>(inNormals, start, length));
 
-        public void SetTangents(List<Vector4> inTangents, int start, int length) => tangents = Range(inTangents, start, length);
-        public void SetTangents(Vector4[] inTangents, int start, int length) => tangents = Range(inTangents, start, length);
-        public void SetTangents<T>(NativeArray<T> inTangents) where T : struct => tangents = FromNative<T, Vector4>(inTangents, 0, inTangents.Length);
-        public void SetTangents<T>(NativeArray<T> inTangents, int start, int length) where T : struct => tangents = FromNative<T, Vector4>(inTangents, start, length);
-        public void SetTangents<T>(NativeArray<T> inTangents, int start, int length, MeshUpdateFlags flags) where T : struct => tangents = FromNative<T, Vector4>(inTangents, start, length);
+        public void SetTangents(List<Vector4> inTangents, int start, int length) => SetTangentsSpan(SliceSpan(inTangents, start, length));
+        public void SetTangents(Vector4[] inTangents, int start, int length) => SetTangentsSpan(SliceSpan(inTangents, start, length));
+        public void SetTangents<T>(NativeArray<T> inTangents) where T : struct => SetTangentsSpan(NativeSpan<T, Vector4>(inTangents, 0, inTangents.Length));
+        public void SetTangents<T>(NativeArray<T> inTangents, int start, int length) where T : struct => SetTangentsSpan(NativeSpan<T, Vector4>(inTangents, start, length));
+        public void SetTangents<T>(NativeArray<T> inTangents, int start, int length, MeshUpdateFlags flags) where T : struct => SetTangentsSpan(NativeSpan<T, Vector4>(inTangents, start, length));
 
-        public void SetColors(List<Color> inColors, int start, int length) => colors = Range(inColors, start, length);
-        public void SetColors(Color[] inColors, int start, int length) => colors = Range(inColors, start, length);
-        public void SetColors(List<Color32> inColors, int start, int length) => colors32 = Range(inColors, start, length);
-        public void SetColors(Color32[] inColors, int start, int length) => colors32 = Range(inColors, start, length);
+        public void SetColors(List<Color> inColors, int start, int length) => SetColorsFloatSpan(SliceSpan(inColors, start, length));
+        public void SetColors(Color[] inColors, int start, int length) => SetColorsFloatSpan(SliceSpan(inColors, start, length));
+        public void SetColors(List<Color32> inColors, int start, int length) => SetColors32Span(SliceSpan(inColors, start, length));
+        public void SetColors(Color32[] inColors, int start, int length) => SetColors32Span(SliceSpan(inColors, start, length));
         public void SetColors<T>(NativeArray<T> inColors) where T : struct => SetColors(inColors, 0, inColors.Length);
         public void SetColors<T>(NativeArray<T> inColors, int start, int length, MeshUpdateFlags flags) where T : struct => SetColors(inColors, start, length);
 
         /// <summary>Colors as Color32 (4 bytes) or Color (16 bytes) by the element's size.</summary>
         public void SetColors<T>(NativeArray<T> inColors, int start, int length) where T : struct
         {
-            if (UnsafeUtility.SizeOf<T>() == 4) colors32 = FromNative<T, Color32>(inColors, start, length);
-            else colors = FromNative<T, Color>(inColors, start, length);
+            if (UnsafeUtility.SizeOf<T>() == 4) SetColors32Span(NativeSpan<T, Color32>(inColors, start, length));
+            else SetColorsFloatSpan(NativeSpan<T, Color>(inColors, start, length));
         }
 
-        public void SetUVs(int channel, List<Vector2> uvs, int start, int length) => SetUVs(channel, Range(uvs, start, length));
-        public void SetUVs(int channel, List<Vector3> uvs, int start, int length) => SetUVs(channel, Range(uvs, start, length));
-        public void SetUVs(int channel, List<Vector4> uvs, int start, int length) => SetUVs(channel, Range(uvs, start, length));
-        public void SetUVs(int channel, Vector2[] uvs, int start, int length) => SetUVs(channel, Range(uvs, start, length));
-        public void SetUVs(int channel, Vector3[] uvs, int start, int length) => SetUVs(channel, Range(uvs, start, length));
-        public void SetUVs(int channel, Vector4[] uvs, int start, int length) => SetUVs(channel, Range(uvs, start, length));
+        public void SetUVs(int channel, List<Vector2> uvs, int start, int length) => SetUVsSpan(channel, SliceSpan(uvs, start, length));
+        public void SetUVs(int channel, List<Vector3> uvs, int start, int length) => SetUVsSpan(channel, SliceSpan(uvs, start, length));
+        public void SetUVs(int channel, List<Vector4> uvs, int start, int length) => SetUVsSpan(channel, SliceSpan(uvs, start, length));
+        public void SetUVs(int channel, Vector2[] uvs, int start, int length) => SetUVsSpan(CheckedUVChannel(channel), SliceSpan(uvs, start, length));
+        public void SetUVs(int channel, Vector3[] uvs, int start, int length) => SetUVsSpan(CheckedUVChannel(channel), SliceSpan(uvs, start, length));
+        public void SetUVs(int channel, Vector4[] uvs, int start, int length) => SetUVsSpan(CheckedUVChannel(channel), SliceSpan(uvs, start, length));
         public void SetUVs<T>(int channel, NativeArray<T> uvs) where T : struct => SetUVs(channel, uvs, 0, uvs.Length);
         public void SetUVs<T>(int channel, NativeArray<T> uvs, int start, int length, MeshUpdateFlags flags) where T : struct => SetUVs(channel, uvs, start, length);
 
         /// <summary>UVs of 1 to 4 floats by the element's size.</summary>
         public void SetUVs<T>(int channel, NativeArray<T> uvs, int start, int length) where T : struct
         {
+            CheckedUVChannel(channel);
             switch (UnsafeUtility.SizeOf<T>())
             {
-                case 8: SetUVs(channel, FromNative<T, Vector2>(uvs, start, length)); break;
-                case 12: SetUVs(channel, FromNative<T, Vector3>(uvs, start, length)); break;
-                case 16: SetUVs(channel, FromNative<T, Vector4>(uvs, start, length)); break;
-                default:
-                {
-                    var values = FromNative<T, float>(uvs, start, length);
-                    SetUVs(channel, Array.ConvertAll(values, v => new Vector2(v, 0f)));
-                    break;
-                }
+                case 8: SetUVsSpan(channel, NativeSpan<T, Vector2>(uvs, start, length)); break;
+                case 12: SetUVsSpan(channel, NativeSpan<T, Vector3>(uvs, start, length)); break;
+                case 16: SetUVsSpan(channel, NativeSpan<T, Vector4>(uvs, start, length)); break;
+                default: SetUVsSpan(channel, NativeSpan<T, float>(uvs, start, length)); break;
             }
         }
     }

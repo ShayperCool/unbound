@@ -593,6 +593,7 @@ namespace UnityEngine
 
         Color[] UploadHdrChain()
         {
+            if (m_MipCount == 1 && !CellStore && FloatChannels >= 3) return m_Hdr;
             int count = 0;
             for (int mip = 0; mip < m_MipCount; mip++) count += FloatLevel(mip).Length;
             var result = new Color[count];

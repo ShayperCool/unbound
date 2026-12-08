@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using UnityEngine.Rendering;
 
@@ -27,6 +28,7 @@ namespace UnityEngine
         /// <summary>Where the last upload put each submesh's indices in the renderer's list:
         /// submesh i's are from entry i to entry i + 1 (see <see cref="UploadedIndexRange"/>).</summary>
         uint[] m_UploadedStarts;
+        int m_UploadedStartsCount;
         /// <summary>Changes whenever the positions or normals are set, also into the arrays the
         /// mesh already has (<see cref="AdoptVertices"/>): caches of them compare it, not only
         /// the arrays.</summary>
@@ -42,8 +44,12 @@ namespace UnityEngine
         internal sealed class SubMesh
         {
             internal int[] Indices = Array.Empty<int>();
+            /// <summary>Stashed array from Clear() for exact-length reuse on rebuild.</summary>
+            internal int[] CachedIndices;
             /// <summary>Index count while the mesh is deferred (Indices stays empty until loaded).</summary>
             internal int DeferredIndexCount;
+            /// <summary>Active index count when written via multi-submesh streaming; -1 uses IndexCount.</summary>
+            internal int StreamIndexCount = -1;
             internal int IndexCount => Indices.Length != 0 ? Indices.Length : DeferredIndexCount;
             internal MeshTopology Topology = MeshTopology.Triangles;
             internal int BaseVertex;
@@ -191,10 +197,25 @@ namespace UnityEngine
             m_IsReadable = saved.m_IsReadable;
         }
 
+        // Stashed channel arrays from Clear() so dynamic meshes that clear and refill with the same
+        // vertex/index count reuse their backing arrays without allocating.
+        Vector3[] m_CachedVertices;
+        Vector3[] m_CachedNormals;
+        Vector4[] m_CachedTangents;
+        Color32[] m_CachedColors;
+        Vector4[][] m_CachedUVs;
+        List<SubMesh> m_SpareSubMeshes;
+        bool m_HasStreamedSubMeshCounts;
+
         void Changed(bool vertices = true, bool indices = true)
         {
             // An edit through the API makes the arrays the mesh again (not a streamed prefix).
             m_StreamVertexCount = m_StreamIndexCount = -1;
+            if (m_HasStreamedSubMeshCounts)
+            {
+                m_HasStreamedSubMeshCounts = false;
+                for (int i = 0; i < m_SubMeshes.Count; i++) m_SubMeshes[i].StreamIndexCount = -1;
+            }
             m_Dirty = true; m_GraphicsBuffersDirty = true;
             m_GraphicsVerticesDirty |= vertices; m_GraphicsDirtyIndices |= indices;
             if (!m_LoadingModel) ObjectDispatch.Changed(this);
@@ -317,6 +338,19 @@ namespace UnityEngine
             return m_Vertices;
         }
 
+        static T[] ReuseOrAllocate<T>(T[] current, ref T[] cached, int length)
+        {
+            if (length == 0) return Array.Empty<T>();
+            if (current != null && current.Length == length) return current;
+            if (cached != null && cached.Length == length)
+            {
+                var reused = cached;
+                cached = null;
+                return reused;
+            }
+            return new T[length];
+        }
+
         public Vector3[] vertices
         {
             get
@@ -325,29 +359,33 @@ namespace UnityEngine
                 EnsureModelLoaded();
                 return (Vector3[])m_Vertices.Clone();
             }
-            set
+            set => SetVerticesSpan(value == null ? ReadOnlySpan<Vector3>.Empty : value.AsSpan());
+        }
+
+        void SetVerticesSpan(ReadOnlySpan<Vector3> value)
+        {
+            MainThreadCheck.Check("get_canAccess");
+            // Fewer vertices than the indices reference (null counts as none): an error, and the
+            // mesh keeps everything it had (6000.0.71f1, tests/projects/blendshapes misuse
+            // "vertices change"; the macOS Editor, outside a committed reference: the vertices
+            // setter and SetVertices alike, whatever the submeshes' topology, their base vertex
+            // added). Only a shorter array needs the indices read: indices set without
+            // validation (MeshUpdateFlags.DontValidateIndices) past the current vertices are not
+            // checked against a longer array (unmeasured).
+            // Refused on a mesh scripts cannot read, with the read's error, as every channel and
+            // index setter is (matches the Unity 6000.0.71f1 Editor, tests/projects/meshreadable
+            // `set.lockedVertices`, `write.*`).
+            if (!Readable("vertices")) return;
+            EnsureModelLoaded();
+            int length = value.Length;
+            if (length < m_Vertices.Length && HighestIndexedVertex() >= length)
             {
-                MainThreadCheck.Check("get_canAccess");
-                // Fewer vertices than the indices reference (null counts as none): an error, and the
-                // mesh keeps everything it had (6000.0.71f1, tests/projects/blendshapes misuse
-                // "vertices change"; the macOS Editor, outside a committed reference: the vertices
-                // setter and SetVertices alike, whatever the submeshes' topology, their base vertex
-                // added). Only a shorter array needs the indices read: indices set without
-                // validation (MeshUpdateFlags.DontValidateIndices) past the current vertices are not
-                // checked against a longer array (unmeasured).
-                // Refused on a mesh scripts cannot read, with the read's error, as every channel and
-                // index setter is (matches the Unity 6000.0.71f1 Editor, tests/projects/meshreadable
-                // `set.lockedVertices`, `write.*`).
-                if (!Readable("vertices")) return;
-                EnsureModelLoaded();
-                int length = value?.Length ?? 0;
-                if (length < m_Vertices.Length && HighestIndexedVertex() >= length)
-                {
-                    Debug.LogError("Mesh.vertices is too small. The supplied vertex array has less vertices than are referenced by the triangles array.");
-                    return;
-                }
-                AdoptVertices(value != null ? (Vector3[])value.Clone() : Array.Empty<Vector3>(), scriptSet: true);
+                Debug.LogError("Mesh.vertices is too small. The supplied vertex array has less vertices than are referenced by the triangles array.");
+                return;
             }
+            var dst = ReuseOrAllocate(m_Vertices, ref m_CachedVertices, length);
+            if (length > 0) value.CopyTo(dst);
+            AdoptVertices(dst, scriptSet: true);
         }
 
         /// <summary>The highest vertex the submeshes' indices reach (their base vertex added), -1
@@ -385,13 +423,16 @@ namespace UnityEngine
             // Unity 6000.0 Mesh.vertices documents that existing vertex attributes resize
             // with the positions. Null channels stay absent; UV dimensions stay unchanged.
             int count = m_Vertices.Length;
-            ResizeVertexChannel(ref m_Normals, count);
-            ResizeVertexChannel(ref m_Tangents, count);
-            ResizeVertexChannel(ref m_Colors, count);
+            ResizeVertexChannel(ref m_Normals, count, ref m_CachedNormals);
+            ResizeVertexChannel(ref m_Tangents, count, ref m_CachedTangents);
+            ResizeVertexChannel(ref m_Colors, count, ref m_CachedColors);
             if (resized) ChangeBoneWeightVertexCount(count);
             ResizeVertexChannel(ref m_BoneWeights, count);
             for (int channel = 0; channel < m_UVs.Length; channel++)
-                ResizeVertexChannel(ref m_UVs[channel], count);
+            {
+                if (m_CachedUVs != null) ResizeVertexChannel(ref m_UVs[channel], count, ref m_CachedUVs[channel]);
+                else ResizeVertexChannel(ref m_UVs[channel], count);
+            }
             if (!scriptSet || resized) UpdateBounds();
             // A script's new vertex count measures the sub-meshes again too (mesh-bounds verticesMoreCount).
             if (scriptSet && resized)
@@ -406,6 +447,20 @@ namespace UnityEngine
             if (channel != null && channel.Length != count) Array.Resize(ref channel, count);
         }
 
+        static void ResizeVertexChannel<T>(ref T[] channel, int count, ref T[] cached)
+        {
+            if (channel == null || channel.Length == count) return;
+            if (channel.Length == 0 && cached != null && cached.Length == count)
+            {
+                var reused = cached;
+                cached = null;
+                Array.Clear(reused, 0, count);
+                channel = reused;
+                return;
+            }
+            Array.Resize(ref channel, count);
+        }
+
         public Vector3[] normals
         {
             get
@@ -414,7 +469,23 @@ namespace UnityEngine
                 EnsureModelLoaded();
                 return m_Normals != null ? (Vector3[])m_Normals.Clone() : Array.Empty<Vector3>();
             }
-            set { if (Readable("normals")) { EnsureModelLoaded(); AdoptNormals(Checked(value, "normals")); } }
+            set => SetNormalsSpan(value == null ? ReadOnlySpan<Vector3>.Empty : value.AsSpan());
+        }
+
+        void SetNormalsSpan(ReadOnlySpan<Vector3> value)
+        {
+            if (!Readable("normals")) return;
+            EnsureModelLoaded();
+            if (value.Length == 0) { AdoptNormals(null); return; }
+            if (value.Length != m_Vertices.Length)
+            {
+                Debug.LogError("Mesh.normals is out of bounds. The supplied array needs to be the same size as the Mesh.vertices array.");
+                AdoptNormals(null);
+                return;
+            }
+            var dst = ReuseOrAllocate(m_Normals, ref m_CachedNormals, value.Length);
+            value.CopyTo(dst);
+            AdoptNormals(dst);
         }
 
         /// <summary>Mesh.normals with a checked array the mesh keeps (see <see cref="AdoptVertices"/>).</summary>
@@ -432,7 +503,23 @@ namespace UnityEngine
                 EnsureModelLoaded();
                 return m_Tangents != null ? (Vector4[])m_Tangents.Clone() : Array.Empty<Vector4>();
             }
-            set { if (Readable("tangents")) { EnsureModelLoaded(); AdoptTangents(Checked(value, "tangents")); } }
+            set => SetTangentsSpan(value == null ? ReadOnlySpan<Vector4>.Empty : value.AsSpan());
+        }
+
+        void SetTangentsSpan(ReadOnlySpan<Vector4> value)
+        {
+            if (!Readable("tangents")) return;
+            EnsureModelLoaded();
+            if (value.Length == 0) { AdoptTangents(null); return; }
+            if (value.Length != m_Vertices.Length)
+            {
+                Debug.LogError("Mesh.tangents is out of bounds. The supplied array needs to be the same size as the Mesh.vertices array.");
+                AdoptTangents(null);
+                return;
+            }
+            var dst = ReuseOrAllocate(m_Tangents, ref m_CachedTangents, value.Length);
+            value.CopyTo(dst);
+            AdoptTangents(dst);
         }
 
         /// <summary>Mesh.tangents with a checked array the mesh keeps (see <see cref="AdoptVertices"/>).</summary>
@@ -454,18 +541,36 @@ namespace UnityEngine
                 for (int i = 0; i < result.Length; i++) result[i] = colors[i];
                 return result;
             }
-            set
+            set => SetColorsFloatSpan(value == null ? ReadOnlySpan<Color>.Empty : value.AsSpan());
+        }
+
+        void SetColorsFloatSpan(ReadOnlySpan<Color> value)
+        {
+            if (!Readable("colors")) return;
+            EnsureModelLoaded();
+            if (value.Length == 0)
             {
-                if (!Readable("colors")) return;
-                EnsureModelLoaded();
-                if (value == null || value.Length == 0) { m_Colors = null; InvalidatePackedChannel(VertexAttribute.Color); Changed(indices: false); return; }
-                var c = new Color32[value.Length];
-                for (int i = 0; i < c.Length; i++) c[i] = value[i];
-                m_Colors = Checked(c, "colors");
+                m_Colors = null;
                 InvalidatePackedChannel(VertexAttribute.Color);
-                KeepFloatColors(value);
+                m_PositionsVersion++;
                 Changed(indices: false);
+                return;
             }
+            if (value.Length != m_Vertices.Length)
+            {
+                Debug.LogError("Mesh.colors is out of bounds. The supplied array needs to be the same size as the Mesh.vertices array.");
+                m_Colors = null;
+                InvalidatePackedChannel(VertexAttribute.Color);
+                m_PositionsVersion++;
+                Changed(indices: false);
+                return;
+            }
+            var dst = ReuseOrAllocate(m_Colors, ref m_CachedColors, value.Length);
+            for (int i = 0; i < value.Length; i++) dst[i] = value[i];
+            m_Colors = dst;
+            KeepFloatColors(value);
+            m_PositionsVersion++;
+            Changed(indices: false);
         }
 
         public Color32[] colors32
@@ -476,7 +581,39 @@ namespace UnityEngine
                 EnsureModelLoaded();
                 return m_Colors != null ? (Color32[])m_Colors.Clone() : Array.Empty<Color32>();
             }
-            set { if (!Readable("colors")) return; EnsureModelLoaded(); m_Colors = Checked(value, "colors32"); InvalidatePackedChannel(VertexAttribute.Color); SetColorFormat(VertexAttributeFormat.UNorm8); Changed(indices: false); }
+            set => SetColors32Span(value == null ? ReadOnlySpan<Color32>.Empty : value.AsSpan());
+        }
+
+        void SetColors32Span(ReadOnlySpan<Color32> value)
+        {
+            if (!Readable("colors")) return;
+            EnsureModelLoaded();
+            if (value.Length == 0)
+            {
+                m_Colors = null;
+                InvalidatePackedChannel(VertexAttribute.Color);
+                SetColorFormat(VertexAttributeFormat.UNorm8);
+                m_PositionsVersion++;
+                Changed(indices: false);
+                return;
+            }
+            if (value.Length != m_Vertices.Length)
+            {
+                Debug.LogError("Mesh.colors32 is out of bounds. The supplied array needs to be the same size as the Mesh.vertices array.");
+                m_Colors = null;
+                InvalidatePackedChannel(VertexAttribute.Color);
+                SetColorFormat(VertexAttributeFormat.UNorm8);
+                m_PositionsVersion++;
+                Changed(indices: false);
+                return;
+            }
+            var dst = ReuseOrAllocate(m_Colors, ref m_CachedColors, value.Length);
+            value.CopyTo(dst);
+            m_Colors = dst;
+            InvalidatePackedChannel(VertexAttribute.Color);
+            SetColorFormat(VertexAttributeFormat.UNorm8);
+            m_PositionsVersion++;
+            Changed(indices: false);
         }
 
         T[] Checked<T>(T[] value, string what)
@@ -513,30 +650,29 @@ namespace UnityEngine
             return r;
         }
 
-        void SetUV2(int channel, Vector2[] value)
+        void SetUV2(int channel, Vector2[] value) =>
+            SetUVsSpan(channel, value == null ? ReadOnlySpan<Vector2>.Empty : value.AsSpan());
+
+        static ReadOnlySpan<T> SliceSpan<T>(List<T> values, int start, int length)
         {
-            if (!Readable(s_UVNames[channel])) return;
-            EnsureModelLoaded();
-            if (value == null || value.Length == 0) { InvalidatePackedChannel(VertexAttribute.TexCoord0 + channel); m_UVs[channel] = null; m_UVDimensions[channel] = 0; Changed(indices: false); return; }
-            if (value.Length != m_Vertices.Length)
-            {
-                Debug.LogError("Mesh.uv is out of bounds. The supplied array needs to be the same size as the Mesh.vertices array.");
-                return;
-            }
-            var r = new Vector4[value.Length];
-            for (int i = 0; i < r.Length; i++) r[i] = value[i];
-            InvalidatePackedChannel(VertexAttribute.TexCoord0 + channel);
-            m_UVs[channel] = r;
-            m_UVDimensions[channel] = 2;
-            Changed(indices: false);
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            CheckRange(values.Count, start, length);
+            return CollectionsMarshal.AsSpan(values).Slice(start, length);
         }
 
-        public void SetVertices(List<Vector3> inVertices) => vertices = inVertices?.ToArray();
-        public void SetVertices(Vector3[] inVertices) => vertices = inVertices;
-        public void SetVertices(List<Vector3> inVertices, int start, int length, [Internal.DefaultValue("MeshUpdateFlags.Default")] MeshUpdateFlags flags ) =>
-            vertices = inVertices.GetRange(start, length).ToArray();
-        public void SetVertices(Vector3[] inVertices, int start, int length, [Internal.DefaultValue("MeshUpdateFlags.Default")] MeshUpdateFlags flags ) =>
-            vertices = new ArraySegment<Vector3>(inVertices, start, length).ToArray();
+        static ReadOnlySpan<T> SliceSpan<T>(T[] values, int start, int length)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            CheckRange(values.Length, start, length);
+            return values.AsSpan(start, length);
+        }
+
+        public void SetVertices(List<Vector3> inVertices) => SetVerticesSpan(inVertices == null ? ReadOnlySpan<Vector3>.Empty : CollectionsMarshal.AsSpan(inVertices));
+        public void SetVertices(Vector3[] inVertices) => SetVerticesSpan(inVertices == null ? ReadOnlySpan<Vector3>.Empty : inVertices.AsSpan());
+        public void SetVertices(List<Vector3> inVertices, int start, int length, [Internal.DefaultValue("MeshUpdateFlags.Default")] MeshUpdateFlags flags) =>
+            SetVerticesSpan(SliceSpan(inVertices, start, length));
+        public void SetVertices(Vector3[] inVertices, int start, int length, [Internal.DefaultValue("MeshUpdateFlags.Default")] MeshUpdateFlags flags) =>
+            SetVerticesSpan(SliceSpan(inVertices, start, length));
 
         public void GetVertices(List<Vector3> vertices)
         {
@@ -546,10 +682,10 @@ namespace UnityEngine
             vertices.AddRange(m_Vertices);
         }
 
-        public void SetNormals(List<Vector3> inNormals) => normals = inNormals.ToArray();
-        public void SetNormals(Vector3[] inNormals) => normals = inNormals;
-        public void SetNormals(List<Vector3> inNormals, int start, int length, MeshUpdateFlags flags ) => normals = inNormals.GetRange(start, length).ToArray();
-        public void SetNormals(Vector3[] inNormals, int start, int length, MeshUpdateFlags flags ) => normals = new ArraySegment<Vector3>(inNormals, start, length).ToArray();
+        public void SetNormals(List<Vector3> inNormals) => SetNormalsSpan(inNormals == null ? ReadOnlySpan<Vector3>.Empty : CollectionsMarshal.AsSpan(inNormals));
+        public void SetNormals(Vector3[] inNormals) => SetNormalsSpan(inNormals == null ? ReadOnlySpan<Vector3>.Empty : inNormals.AsSpan());
+        public void SetNormals(List<Vector3> inNormals, int start, int length, MeshUpdateFlags flags) => SetNormalsSpan(SliceSpan(inNormals, start, length));
+        public void SetNormals(Vector3[] inNormals, int start, int length, MeshUpdateFlags flags) => SetNormalsSpan(SliceSpan(inNormals, start, length));
 
         public void GetNormals(List<Vector3> normals)
         {
@@ -559,10 +695,10 @@ namespace UnityEngine
             if (m_Normals != null) normals.AddRange(m_Normals);
         }
 
-        public void SetTangents(List<Vector4> inTangents) => tangents = inTangents.ToArray();
-        public void SetTangents(Vector4[] inTangents) => tangents = inTangents;
-        public void SetTangents(List<Vector4> inTangents, int start, int length, MeshUpdateFlags flags ) => tangents = inTangents.GetRange(start, length).ToArray();
-        public void SetTangents(Vector4[] inTangents, int start, int length, MeshUpdateFlags flags ) => tangents = new ArraySegment<Vector4>(inTangents, start, length).ToArray();
+        public void SetTangents(List<Vector4> inTangents) => SetTangentsSpan(inTangents == null ? ReadOnlySpan<Vector4>.Empty : CollectionsMarshal.AsSpan(inTangents));
+        public void SetTangents(Vector4[] inTangents) => SetTangentsSpan(inTangents == null ? ReadOnlySpan<Vector4>.Empty : inTangents.AsSpan());
+        public void SetTangents(List<Vector4> inTangents, int start, int length, MeshUpdateFlags flags) => SetTangentsSpan(SliceSpan(inTangents, start, length));
+        public void SetTangents(Vector4[] inTangents, int start, int length, MeshUpdateFlags flags) => SetTangentsSpan(SliceSpan(inTangents, start, length));
 
         public void GetTangents(List<Vector4> tangents)
         {
@@ -574,19 +710,24 @@ namespace UnityEngine
 
         // A null list or array is an empty one: the channel is cleared
         // (tests/projects/apierrors `mesh.set_colors_null`).
-        public void SetColors(List<Color> inColors) => colors = inColors?.ToArray();
-        public void SetColors(Color[] inColors) => colors = inColors;
-        public void SetColors(List<Color32> inColors) => colors32 = inColors?.ToArray();
-        public void SetColors(Color32[] inColors) => colors32 = inColors;
-        public void SetColors(List<Color> inColors, int start, int length, MeshUpdateFlags flags ) => colors = inColors.GetRange(start, length).ToArray();
-        public void SetColors(Color[] inColors, int start, int length, MeshUpdateFlags flags ) => colors = new ArraySegment<Color>(inColors, start, length).ToArray();
-        public void SetColors(List<Color32> inColors, int start, int length, MeshUpdateFlags flags ) => colors32 = inColors.GetRange(start, length).ToArray();
-        public void SetColors(Color32[] inColors, int start, int length, MeshUpdateFlags flags ) => colors32 = new ArraySegment<Color32>(inColors, start, length).ToArray();
+        public void SetColors(List<Color> inColors) => SetColorsFloatSpan(inColors == null ? ReadOnlySpan<Color>.Empty : CollectionsMarshal.AsSpan(inColors));
+        public void SetColors(Color[] inColors) => SetColorsFloatSpan(inColors == null ? ReadOnlySpan<Color>.Empty : inColors.AsSpan());
+        public void SetColors(List<Color32> inColors) => SetColors32Span(inColors == null ? ReadOnlySpan<Color32>.Empty : CollectionsMarshal.AsSpan(inColors));
+        public void SetColors(Color32[] inColors) => SetColors32Span(inColors == null ? ReadOnlySpan<Color32>.Empty : inColors.AsSpan());
+        public void SetColors(List<Color> inColors, int start, int length, MeshUpdateFlags flags) => SetColorsFloatSpan(SliceSpan(inColors, start, length));
+        public void SetColors(Color[] inColors, int start, int length, MeshUpdateFlags flags) => SetColorsFloatSpan(SliceSpan(inColors, start, length));
+        public void SetColors(List<Color32> inColors, int start, int length, MeshUpdateFlags flags) => SetColors32Span(SliceSpan(inColors, start, length));
+        public void SetColors(Color32[] inColors, int start, int length, MeshUpdateFlags flags) => SetColors32Span(SliceSpan(inColors, start, length));
 
         public void GetColors(List<Color> colors)
         {
             colors.Clear();
-            colors.AddRange(this.colors);
+            if (!Readable("colors")) return;
+            EnsureModelLoaded();
+            if (m_Colors == null) return;
+            var render = RenderColors();
+            if (colors.Capacity < m_Colors.Length) colors.Capacity = m_Colors.Length;
+            for (int i = 0; i < m_Colors.Length; i++) colors.Add(render[i]);
         }
 
         public void GetColors(List<Color32> colors)
@@ -607,6 +748,77 @@ namespace UnityEngine
             IsUVChannel(channel) ? channel : throw new ArgumentOutOfRangeException("uvIndex", channel, InvalidUVChannel);
 
         internal void SetUVsNoCopy(int channel, Vector4[] values, int dimension) => SetUVsInternal(channel, values, dimension);
+
+        bool PrepareUVChannel(int channel, int length, int dimension, out Vector4[] dst)
+        {
+            dst = null;
+            if (!IsUVChannel(channel))
+            {
+                Debug.LogError(InvalidUVChannel);
+                return false;
+            }
+            if (!Readable(s_UVNames[channel])) return false;
+            EnsureModelLoaded();
+            if (length == 0)
+            {
+                InvalidatePackedChannel(VertexAttribute.TexCoord0 + channel);
+                m_UVs[channel] = null;
+                m_UVDimensions[channel] = 0;
+                Changed(indices: false);
+                return false;
+            }
+            if (length != m_Vertices.Length)
+            {
+                Debug.LogError("Mesh.uv is out of bounds. The supplied array needs to be the same size as the Mesh.vertices array.");
+                return false;
+            }
+            var current = m_UVs[channel];
+            if (current != null && current.Length == length)
+            {
+                dst = current;
+            }
+            else if (m_CachedUVs != null && m_CachedUVs[channel] != null && m_CachedUVs[channel].Length == length)
+            {
+                dst = m_CachedUVs[channel];
+                m_CachedUVs[channel] = null;
+            }
+            else
+            {
+                dst = new Vector4[length];
+            }
+            InvalidatePackedChannel(VertexAttribute.TexCoord0 + channel);
+            m_UVs[channel] = dst;
+            m_UVDimensions[channel] = dimension;
+            return true;
+        }
+
+        void SetUVsSpan(int channel, ReadOnlySpan<float> values)
+        {
+            if (!PrepareUVChannel(channel, values.Length, 2, out var dst)) return;
+            for (int i = 0; i < values.Length; i++) dst[i] = new Vector4(values[i], 0f, 0f, 0f);
+            Changed(indices: false);
+        }
+
+        void SetUVsSpan(int channel, ReadOnlySpan<Vector2> values)
+        {
+            if (!PrepareUVChannel(channel, values.Length, 2, out var dst)) return;
+            for (int i = 0; i < values.Length; i++) dst[i] = values[i];
+            Changed(indices: false);
+        }
+
+        void SetUVsSpan(int channel, ReadOnlySpan<Vector3> values)
+        {
+            if (!PrepareUVChannel(channel, values.Length, 3, out var dst)) return;
+            for (int i = 0; i < values.Length; i++) dst[i] = values[i];
+            Changed(indices: false);
+        }
+
+        void SetUVsSpan(int channel, ReadOnlySpan<Vector4> values)
+        {
+            if (!PrepareUVChannel(channel, values.Length, 4, out var dst)) return;
+            values.CopyTo(dst);
+            Changed(indices: false);
+        }
 
         void SetUVsInternal(int channel, Vector4[] values, int dimension)
         {
@@ -636,39 +848,18 @@ namespace UnityEngine
             Changed(indices: false);
         }
 
-        static Vector4[] Widen(IList<Vector2> list, int start, int length)
-        {
-            var r = new Vector4[length];
-            for (int i = 0; i < length; i++) r[i] = list[start + i];
-            return r;
-        }
-
-        static Vector4[] Widen(IList<Vector3> list, int start, int length)
-        {
-            var r = new Vector4[length];
-            for (int i = 0; i < length; i++) r[i] = list[start + i];
-            return r;
-        }
-
-        static Vector4[] Copy(IList<Vector4> list, int start, int length)
-        {
-            var r = new Vector4[length];
-            for (int i = 0; i < length; i++) r[i] = list[start + i];
-            return r;
-        }
-
-        public void SetUVs(int channel, List<Vector2> uvs) => SetUVsInternal(channel, Widen(uvs, 0, uvs.Count), 2);
-        public void SetUVs(int channel, List<Vector3> uvs) => SetUVsInternal(channel, Widen(uvs, 0, uvs.Count), 3);
-        public void SetUVs(int channel, List<Vector4> uvs) => SetUVsInternal(channel, Copy(uvs, 0, uvs.Count), 4);
-        public void SetUVs(int channel, Vector2[] uvs) => SetUVsInternal(CheckedUVChannel(channel), Widen(uvs, 0, uvs.Length), 2);
-        public void SetUVs(int channel, Vector3[] uvs) => SetUVsInternal(CheckedUVChannel(channel), Widen(uvs, 0, uvs.Length), 3);
-        public void SetUVs(int channel, Vector4[] uvs) => SetUVsInternal(CheckedUVChannel(channel), Copy(uvs, 0, uvs.Length), 4);
-        public void SetUVs(int channel, List<Vector2> uvs, int start, int length, MeshUpdateFlags flags ) => SetUVsInternal(channel, Widen(uvs, start, length), 2);
-        public void SetUVs(int channel, List<Vector3> uvs, int start, int length, MeshUpdateFlags flags ) => SetUVsInternal(channel, Widen(uvs, start, length), 3);
-        public void SetUVs(int channel, List<Vector4> uvs, int start, int length, MeshUpdateFlags flags ) => SetUVsInternal(channel, Copy(uvs, start, length), 4);
-        public void SetUVs(int channel, Vector2[] uvs, int start, int length, MeshUpdateFlags flags ) => SetUVsInternal(CheckedUVChannel(channel), Widen(uvs, start, length), 2);
-        public void SetUVs(int channel, Vector3[] uvs, int start, int length, MeshUpdateFlags flags ) => SetUVsInternal(CheckedUVChannel(channel), Widen(uvs, start, length), 3);
-        public void SetUVs(int channel, Vector4[] uvs, int start, int length, MeshUpdateFlags flags ) => SetUVsInternal(CheckedUVChannel(channel), Copy(uvs, start, length), 4);
+        public void SetUVs(int channel, List<Vector2> uvs) => SetUVsSpan(channel, uvs == null ? ReadOnlySpan<Vector2>.Empty : CollectionsMarshal.AsSpan(uvs));
+        public void SetUVs(int channel, List<Vector3> uvs) => SetUVsSpan(channel, uvs == null ? ReadOnlySpan<Vector3>.Empty : CollectionsMarshal.AsSpan(uvs));
+        public void SetUVs(int channel, List<Vector4> uvs) => SetUVsSpan(channel, uvs == null ? ReadOnlySpan<Vector4>.Empty : CollectionsMarshal.AsSpan(uvs));
+        public void SetUVs(int channel, Vector2[] uvs) => SetUVsSpan(CheckedUVChannel(channel), uvs == null ? ReadOnlySpan<Vector2>.Empty : uvs.AsSpan());
+        public void SetUVs(int channel, Vector3[] uvs) => SetUVsSpan(CheckedUVChannel(channel), uvs == null ? ReadOnlySpan<Vector3>.Empty : uvs.AsSpan());
+        public void SetUVs(int channel, Vector4[] uvs) => SetUVsSpan(CheckedUVChannel(channel), uvs == null ? ReadOnlySpan<Vector4>.Empty : uvs.AsSpan());
+        public void SetUVs(int channel, List<Vector2> uvs, int start, int length, MeshUpdateFlags flags) => SetUVsSpan(channel, SliceSpan(uvs, start, length));
+        public void SetUVs(int channel, List<Vector3> uvs, int start, int length, MeshUpdateFlags flags) => SetUVsSpan(channel, SliceSpan(uvs, start, length));
+        public void SetUVs(int channel, List<Vector4> uvs, int start, int length, MeshUpdateFlags flags) => SetUVsSpan(channel, SliceSpan(uvs, start, length));
+        public void SetUVs(int channel, Vector2[] uvs, int start, int length, MeshUpdateFlags flags) => SetUVsSpan(CheckedUVChannel(channel), SliceSpan(uvs, start, length));
+        public void SetUVs(int channel, Vector3[] uvs, int start, int length, MeshUpdateFlags flags) => SetUVsSpan(CheckedUVChannel(channel), SliceSpan(uvs, start, length));
+        public void SetUVs(int channel, Vector4[] uvs, int start, int length, MeshUpdateFlags flags) => SetUVsSpan(CheckedUVChannel(channel), SliceSpan(uvs, start, length));
 
         /// <summary>The list getters' checks, as the release's reference assemblies make them.</summary>
         Vector4[] UVsFor(int channel, object uvs)
@@ -767,7 +958,9 @@ namespace UnityEngine
             if (triangles == null) throw new ArgumentNullException(nameof(triangles), "The result triangles list cannot be null.");
             CheckSubmesh(submesh);
             triangles.Clear();
-            if (TriangleTopology(submesh)) triangles.AddRange(TrianglesOf(submesh, applyBaseVertex));
+            if (!TriangleTopology(submesh)) return;
+            EnsureModelLoaded();
+            AppendSubMeshIndices(triangles, m_SubMeshes[submesh], applyBaseVertex);
         }
 
         public int[] GetIndices(int submesh) => GetIndices(submesh, true);
@@ -795,7 +988,22 @@ namespace UnityEngine
             if (indices == null) throw new ArgumentNullException(nameof(indices), "The result indices list cannot be null.");
             CheckSubmesh(submesh);
             indices.Clear();
-            indices.AddRange(IndicesOf(submesh, applyBaseVertex));
+            EnsureModelLoaded();
+            AppendSubMeshIndices(indices, m_SubMeshes[submesh], applyBaseVertex);
+        }
+
+        static void AppendSubMeshIndices(List<int> target, SubMesh submesh, bool applyBaseVertex)
+        {
+            var src = submesh.Indices;
+            if (src.Length == 0) return;
+            int baseVertex = applyBaseVertex ? submesh.BaseVertex : 0;
+            if (baseVertex == 0)
+            {
+                target.AddRange(src);
+                return;
+            }
+            if (target.Capacity < src.Length) target.Capacity = src.Length;
+            for (int i = 0; i < src.Length; i++) target.Add(src[i] + baseVertex);
         }
 
         public uint GetIndexStart(int submesh)
@@ -837,16 +1045,36 @@ namespace UnityEngine
 
         /// <summary>The engine's checks of indices being set: whole triangles, and vertices the
         /// mesh has (tests/projects/apierrors `mesh.triangles_*`, `mesh.set_indices_bad_count`).</summary>
-        bool AcceptsIndices(int[] indices, MeshTopology topology, int baseVertex)
+        bool AcceptsIndices(ReadOnlySpan<int> indices, MeshTopology topology, int baseVertex)
         {
             if (topology == MeshTopology.Triangles && indices.Length % 3 != 0)
             {
                 Debug.LogError("Failed setting triangles. The number of supplied triangle indices must be a multiple of 3.");
                 return false;
             }
-            foreach (var i in indices)
+            for (int k = 0; k < indices.Length; k++)
             {
-                if (i + baseVertex < 0 || i + baseVertex >= m_Vertices.Length)
+                int v = indices[k] + baseVertex;
+                if (v < 0 || v >= m_Vertices.Length)
+                {
+                    Debug.LogError($"Failed setting triangles. Some indices are referencing out of bounds vertices. IndexCount: {indices.Length}, VertexCount: {m_Vertices.Length}");
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool AcceptsIndices(ReadOnlySpan<ushort> indices, MeshTopology topology, int baseVertex)
+        {
+            if (topology == MeshTopology.Triangles && indices.Length % 3 != 0)
+            {
+                Debug.LogError("Failed setting triangles. The number of supplied triangle indices must be a multiple of 3.");
+                return false;
+            }
+            for (int k = 0; k < indices.Length; k++)
+            {
+                int v = indices[k] + baseVertex;
+                if (v < 0 || v >= m_Vertices.Length)
                 {
                     Debug.LogError($"Failed setting triangles. Some indices are referencing out of bounds vertices. IndexCount: {indices.Length}, VertexCount: {m_Vertices.Length}");
                     return false;
@@ -860,46 +1088,82 @@ namespace UnityEngine
 
         public void SetTriangles(int[] triangles, int submesh, [Internal.DefaultValue("true")] bool calculateBounds, [Internal.DefaultValue("0")] int baseVertex)
         {
-            if (CanAccessSubmesh(submesh, triangles: true) && Readable(TrianglesOrIndices)) SetIndicesOf(submesh, triangles, MeshTopology.Triangles, calculateBounds, baseVertex);
+            if (!CanAccessSubmesh(submesh, triangles: true) || !Readable(TrianglesOrIndices)) return;
+            if (triangles == null) throw new ArgumentNullException(nameof(triangles), "indices can't be null");
+            SetIndicesSpan(submesh, triangles.AsSpan(), MeshTopology.Triangles, calculateBounds, baseVertex);
         }
 
         public void SetTriangles(int[] triangles, int trianglesStart, int trianglesLength, int submesh, bool calculateBounds = true, int baseVertex = 0)
         {
-            if (CanAccessSubmesh(submesh, triangles: true) && Readable(TrianglesOrIndices))
-                SetIndicesOf(submesh, new ArraySegment<int>(triangles, trianglesStart, trianglesLength).ToArray(), MeshTopology.Triangles, calculateBounds, baseVertex);
+            if (!CanAccessSubmesh(submesh, triangles: true) || !Readable(TrianglesOrIndices)) return;
+            SetIndicesSpan(submesh, SliceSpan(triangles, trianglesStart, trianglesLength), MeshTopology.Triangles, calculateBounds, baseVertex);
         }
 
-        public void SetTriangles(List<int> triangles, int submesh) => SetTriangles(triangles.ToArray(), submesh, true, 0);
-        public void SetTriangles(List<int> triangles, int submesh, [Internal.DefaultValue("true")] bool calculateBounds) => SetTriangles(triangles.ToArray(), submesh, calculateBounds, 0);
-        public void SetTriangles(List<int> triangles, int submesh, [Internal.DefaultValue("true")] bool calculateBounds, [Internal.DefaultValue("0")] int baseVertex) => SetTriangles(triangles.ToArray(), submesh, calculateBounds, baseVertex);
-        public void SetTriangles(List<int> triangles, int trianglesStart, int trianglesLength, int submesh, bool calculateBounds = true, int baseVertex = 0) =>
-            SetTriangles(triangles.GetRange(trianglesStart, trianglesLength).ToArray(), submesh, calculateBounds, baseVertex);
+        public void SetTriangles(List<int> triangles, int submesh) => SetTriangles(triangles, submesh, true, 0);
+        public void SetTriangles(List<int> triangles, int submesh, [Internal.DefaultValue("true")] bool calculateBounds) => SetTriangles(triangles, submesh, calculateBounds, 0);
+        public void SetTriangles(List<int> triangles, int submesh, [Internal.DefaultValue("true")] bool calculateBounds, [Internal.DefaultValue("0")] int baseVertex)
+        {
+            if (!CanAccessSubmesh(submesh, triangles: true) || !Readable(TrianglesOrIndices)) return;
+            if (triangles == null) throw new ArgumentNullException(nameof(triangles), "indices can't be null");
+            SetIndicesSpan(submesh, CollectionsMarshal.AsSpan(triangles), MeshTopology.Triangles, calculateBounds, baseVertex);
+        }
+        public void SetTriangles(List<int> triangles, int trianglesStart, int trianglesLength, int submesh, bool calculateBounds = true, int baseVertex = 0)
+        {
+            if (!CanAccessSubmesh(submesh, triangles: true) || !Readable(TrianglesOrIndices)) return;
+            SetIndicesSpan(submesh, SliceSpan(triangles, trianglesStart, trianglesLength), MeshTopology.Triangles, calculateBounds, baseVertex);
+        }
 
         public void SetTriangles(ushort[] triangles, int submesh, bool calculateBounds = true, int baseVertex = 0)
         {
-            var r = new int[triangles.Length];
-            for (int i = 0; i < r.Length; i++) r[i] = triangles[i];
-            SetTriangles(r, submesh, calculateBounds, baseVertex);
+            if (!CanAccessSubmesh(submesh, triangles: true) || !Readable(TrianglesOrIndices)) return;
+            if (triangles == null) throw new ArgumentNullException(nameof(triangles), "indices can't be null");
+            SetIndicesSpan(submesh, triangles.AsSpan(), MeshTopology.Triangles, calculateBounds, baseVertex);
         }
 
-        public void SetTriangles(List<ushort> triangles, int submesh, bool calculateBounds = true, int baseVertex = 0) => SetTriangles(triangles.ToArray(), submesh, calculateBounds, baseVertex);
+        public void SetTriangles(List<ushort> triangles, int submesh, bool calculateBounds = true, int baseVertex = 0)
+        {
+            if (!CanAccessSubmesh(submesh, triangles: true) || !Readable(TrianglesOrIndices)) return;
+            if (triangles == null) throw new ArgumentNullException(nameof(triangles), "indices can't be null");
+            SetIndicesSpan(submesh, CollectionsMarshal.AsSpan(triangles), MeshTopology.Triangles, calculateBounds, baseVertex);
+        }
 
         public void SetIndices(int[] indices, MeshTopology topology, int submesh) => SetIndices(indices, topology, submesh, true, 0);
         public void SetIndices(int[] indices, MeshTopology topology, int submesh, [Internal.DefaultValue("true")] bool calculateBounds) => SetIndices(indices, topology, submesh, calculateBounds, 0);
 
         public void SetIndices(int[] indices, MeshTopology topology, int submesh, [Internal.DefaultValue("true")] bool calculateBounds, [Internal.DefaultValue("0")] int baseVertex)
         {
-            if (CanAccessSubmesh(submesh, triangles: false) && Readable(TrianglesOrIndices)) SetIndicesOf(submesh, indices, topology, calculateBounds, baseVertex);
+            if (!CanAccessSubmesh(submesh, triangles: false) || !Readable(TrianglesOrIndices)) return;
+            if (indices == null) throw new ArgumentNullException(nameof(indices), "indices can't be null");
+            SetIndicesSpan(submesh, indices.AsSpan(), topology, calculateBounds, baseVertex);
         }
 
-        void SetIndicesOf(int submesh, int[] indices, MeshTopology topology, bool calculateBounds, int baseVertex)
+        void SetIndicesSpan(int submesh, ReadOnlySpan<int> indices, MeshTopology topology, bool calculateBounds, int baseVertex)
         {
-            if (indices == null) throw new ArgumentNullException(nameof(indices), "indices can't be null");
             EnsureModelLoaded();
             if (!AcceptsIndices(indices, topology, baseVertex)) return;
             var s = m_SubMeshes[submesh];
             s.DeferredIndexCount = 0;
-            s.Indices = (int[])indices.Clone();
+            s.StreamIndexCount = -1;
+            var dst = ReuseOrAllocate(s.Indices, ref s.CachedIndices, indices.Length);
+            if (indices.Length > 0) indices.CopyTo(dst);
+            FinishSetIndices(s, dst, topology, calculateBounds, baseVertex);
+        }
+
+        void SetIndicesSpan(int submesh, ReadOnlySpan<ushort> indices, MeshTopology topology, bool calculateBounds, int baseVertex)
+        {
+            EnsureModelLoaded();
+            if (!AcceptsIndices(indices, topology, baseVertex)) return;
+            var s = m_SubMeshes[submesh];
+            s.DeferredIndexCount = 0;
+            s.StreamIndexCount = -1;
+            var dst = ReuseOrAllocate(s.Indices, ref s.CachedIndices, indices.Length);
+            for (int i = 0; i < indices.Length; i++) dst[i] = indices[i];
+            FinishSetIndices(s, dst, topology, calculateBounds, baseVertex);
+        }
+
+        void FinishSetIndices(SubMesh s, int[] dst, MeshTopology topology, bool calculateBounds, int baseVertex)
+        {
+            s.Indices = dst;
             s.Topology = topology;
             s.BaseVertex = baseVertex;
             // The sub-mesh's bounds are measured with calculateBounds, its range always; the mesh's
@@ -913,18 +1177,25 @@ namespace UnityEngine
             Changed(false);
         }
 
-        public void SetIndices(int[] indices, int indicesStart, int indicesLength, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0) =>
-            SetIndices(new ArraySegment<int>(indices, indicesStart, indicesLength).ToArray(), topology, submesh, calculateBounds, baseVertex);
+        public void SetIndices(int[] indices, int indicesStart, int indicesLength, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0)
+        {
+            if (!CanAccessSubmesh(submesh, triangles: false) || !Readable(TrianglesOrIndices)) return;
+            SetIndicesSpan(submesh, SliceSpan(indices, indicesStart, indicesLength), topology, calculateBounds, baseVertex);
+        }
 
         public void SetIndices(ushort[] indices, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0)
         {
-            var r = new int[indices.Length];
-            for (int i = 0; i < r.Length; i++) r[i] = indices[i];
-            SetIndices(r, topology, submesh, calculateBounds, baseVertex);
+            if (!CanAccessSubmesh(submesh, triangles: false) || !Readable(TrianglesOrIndices)) return;
+            if (indices == null) throw new ArgumentNullException(nameof(indices), "indices can't be null");
+            SetIndicesSpan(submesh, indices.AsSpan(), topology, calculateBounds, baseVertex);
         }
 
-        public void SetIndices(List<int> indices, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0) =>
-            SetIndices(indices.ToArray(), topology, submesh, calculateBounds, baseVertex);
+        public void SetIndices(List<int> indices, MeshTopology topology, int submesh, bool calculateBounds = true, int baseVertex = 0)
+        {
+            if (!CanAccessSubmesh(submesh, triangles: false) || !Readable(TrianglesOrIndices)) return;
+            if (indices == null) throw new ArgumentNullException(nameof(indices), "indices can't be null");
+            SetIndicesSpan(submesh, CollectionsMarshal.AsSpan(indices), topology, calculateBounds, baseVertex);
+        }
 
         public SubMeshDescriptor GetSubMesh(int index)
         {
@@ -1001,12 +1272,21 @@ namespace UnityEngine
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
             ClearPackedChannels(keepVertexLayout);
+            if (m_Vertices.Length > 0) m_CachedVertices = m_Vertices;
+            if (m_Normals != null && m_Normals.Length > 0) m_CachedNormals = m_Normals;
+            if (m_Tangents != null && m_Tangents.Length > 0) m_CachedTangents = m_Tangents;
+            if (m_Colors != null && m_Colors.Length > 0) m_CachedColors = m_Colors;
             m_Vertices = Array.Empty<Vector3>();
             m_Normals = keepNormal ? Array.Empty<Vector3>() : null;
             m_Tangents = keepTangent ? Array.Empty<Vector4>() : null;
             m_Colors = keepColor ? Array.Empty<Color32>() : null;
             for (int i = 0; i < 8; i++)
             {
+                if (m_UVs[i] != null && m_UVs[i].Length > 0)
+                {
+                    m_CachedUVs ??= new Vector4[8][];
+                    m_CachedUVs[i] = m_UVs[i];
+                }
                 m_UVs[i] = (keepUvMask & (1 << i)) != 0 ? Array.Empty<Vector4>() : null;
                 if (!keepVertexLayout) m_UVDimensions[i] = 0;
             }
@@ -1016,8 +1296,10 @@ namespace UnityEngine
             InvalidateBlendShapeBuffers();
             foreach (var s in m_SubMeshes)
             {
+                if (s.Indices.Length > 0) s.CachedIndices = s.Indices;
                 s.Indices = Array.Empty<int>();
                 s.DeferredIndexCount = 0;
+                s.StreamIndexCount = -1;
                 s.IndexStart = -1;
                 // A sub-mesh without indices has no bounds or vertex range (tests/projects/scenesave
                 // mesh-bounds clear, clearKeepLayout).
@@ -1084,17 +1366,20 @@ namespace UnityEngine
         /// <summary>The mesh's bounds made again from the vertices alone: for the engine's own writes
         /// (the deformed copies of meshes scripts cannot read among them, meshes it builds each
         /// frame), without RecalculateBounds' check, sub-meshes and blend shapes.</summary>
-        internal void UpdateBounds()
+        internal void UpdateBounds() => UpdateBounds(m_Vertices.Length);
+
+        internal void UpdateBounds(int count)
         {
-            if (m_Vertices.Length == 0)
+            if (count <= 0)
             {
                 m_Bounds = default;
                 return;
             }
             var min = m_Vertices[0];
             var max = m_Vertices[0];
-            foreach (var v in m_Vertices)
+            for (int i = 1; i < count; i++)
             {
+                var v = m_Vertices[i];
                 min = Vector3.Min(min, v);
                 max = Vector3.Max(max, v);
             }
@@ -1489,6 +1774,101 @@ namespace UnityEngine
             m_Dirty = true;
         }
 
+        /// <summary>Writes UI Toolkit panel geometry (positions, colors, 8 UV4 channels, and one
+        /// triangle submesh per batch) into capacity-sized arrays, reusing backing storage and
+        /// submesh entries across frames so dynamic panel rebuilds allocate nothing once grown.</summary>
+        internal void WriteStreamedPanel(
+            List<Vector3> positions,
+            List<Color32> colors,
+            List<Vector4>[] uvs,
+            List<int> indices,
+            int batchCount,
+            ReadOnlySpan<(int Start, int Count)> batchRanges)
+        {
+            m_DeferredModel = false;
+            m_ModelGuid = null;
+            m_DeferredVertexCount = 0;
+            m_DeferredChannels = 0;
+            m_IndexFormat = IndexFormat.UInt32;
+            m_IndexBuffer = null;
+            m_Layout = null;
+            m_HasPositionChannel = true;
+            m_Normals = null;
+            m_Tangents = null;
+            m_BoneWeights = null;
+            InvalidatePackedChannel(VertexAttribute.Position);
+            InvalidatePackedChannel(VertexAttribute.Color);
+
+            int vertexCount = positions.Count;
+            int capacity = vertexCount == 0 ? m_Vertices.Length : StreamCapacity(m_Vertices.Length, vertexCount);
+            if (capacity > 0)
+            {
+                if (m_Vertices.Length != capacity) m_Vertices = new Vector3[capacity];
+                if (m_Colors == null || m_Colors.Length != capacity) m_Colors = new Color32[capacity];
+                if (vertexCount > 0)
+                {
+                    CollectionsMarshal.AsSpan(positions).CopyTo(m_Vertices);
+                    CollectionsMarshal.AsSpan(colors).CopyTo(m_Colors);
+                }
+                for (int ch = 0; ch < 8; ch++)
+                {
+                    if (m_UVs[ch] == null || m_UVs[ch].Length != capacity) m_UVs[ch] = new Vector4[capacity];
+                    if (vertexCount > 0) CollectionsMarshal.AsSpan(uvs[ch]).CopyTo(m_UVs[ch]);
+                    m_UVDimensions[ch] = 4;
+                    InvalidatePackedChannel(VertexAttribute.TexCoord0 + ch);
+                }
+            }
+
+            int subCount = Math.Max(1, batchCount);
+            while (m_SubMeshes.Count < subCount)
+            {
+                if (m_SpareSubMeshes != null && m_SpareSubMeshes.Count > 0)
+                {
+                    int last = m_SpareSubMeshes.Count - 1;
+                    m_SubMeshes.Add(m_SpareSubMeshes[last]);
+                    m_SpareSubMeshes.RemoveAt(last);
+                }
+                else
+                {
+                    m_SubMeshes.Add(new SubMesh());
+                }
+            }
+            while (m_SubMeshes.Count > subCount)
+            {
+                int last = m_SubMeshes.Count - 1;
+                (m_SpareSubMeshes ??= new List<SubMesh>()).Add(m_SubMeshes[last]);
+                m_SubMeshes.RemoveAt(last);
+            }
+
+            var indexSpan = CollectionsMarshal.AsSpan(indices);
+            for (int i = 0; i < subCount; i++)
+            {
+                var s = m_SubMeshes[i];
+                s.DeferredIndexCount = 0;
+                s.IndexStart = -1;
+                s.Topology = MeshTopology.Triangles;
+                s.BaseVertex = 0;
+                int count = i < batchCount ? batchRanges[i].Count : 0;
+                if (count > 0)
+                {
+                    int idxCap = StreamCapacity(s.Indices.Length, count);
+                    if (s.Indices.Length != idxCap) s.Indices = new int[idxCap];
+                    indexSpan.Slice(batchRanges[i].Start, count).CopyTo(s.Indices);
+                }
+                s.StreamIndexCount = count;
+            }
+
+            UpdateBounds(vertexCount);
+            m_StreamVertexCount = vertexCount;
+            m_StreamIndexCount = -1;
+            m_HasStreamedSubMeshCounts = true;
+            m_PositionsVersion++;
+            m_Dirty = true;
+            m_GraphicsBuffersDirty = true;
+            m_GraphicsVerticesDirty = true;
+            m_GraphicsDirtyIndices = true;
+        }
+
         // Index and submesh packets reused by every upload (main thread; ThreadStatic for safety).
         [ThreadStatic] static uint[] s_UploadIndices;
         [ThreadStatic] static SubMeshPacket[] s_UploadSubmeshes;
@@ -1509,8 +1889,9 @@ namespace UnityEngine
                     m_Dirty = false;
                     m_SyncVersion++;
                     int deferredSubs = m_SubMeshes.Count;
-                    if (m_UploadedStarts == null || m_UploadedStarts.Length != deferredSubs + 1)
+                    if (m_UploadedStarts == null || m_UploadedStarts.Length < deferredSubs + 1)
                         m_UploadedStarts = new uint[deferredSubs + 1];
+                    m_UploadedStartsCount = deferredSubs + 1;
                     m_UploadedStarts[0] = 0;
                     for (int i = 0; i < deferredSubs; i++)
                         m_UploadedStarts[i + 1] = m_UploadedStarts[i] + UploadedIndexCount(i);
@@ -1552,7 +1933,8 @@ namespace UnityEngine
             var indexArray = s_UploadIndices;
             var subs = s_UploadSubmeshes;
             int written = 0;
-            if (m_UploadedStarts == null || m_UploadedStarts.Length != submeshCount + 1) m_UploadedStarts = new uint[submeshCount + 1];
+            if (m_UploadedStarts == null || m_UploadedStarts.Length < submeshCount + 1) m_UploadedStarts = new uint[Math.Max(submeshCount + 1, 4)];
+            m_UploadedStartsCount = submeshCount + 1;
             m_UploadedStarts[0] = 0;
             for (int i = 0; i < submeshCount; i++)
             {
@@ -1612,7 +1994,7 @@ namespace UnityEngine
         internal (uint Start, uint Count, int BaseVertex) UploadedIndexRange(int submesh)
         {
             int baseVertex = m_SubMeshes[submesh].BaseVertex;
-            if (!m_Dirty && m_UploadedStarts != null && m_UploadedStarts.Length == m_SubMeshes.Count + 1)
+            if (!m_Dirty && m_UploadedStarts != null && m_UploadedStartsCount == m_SubMeshes.Count + 1)
                 return (m_UploadedStarts[submesh], m_UploadedStarts[submesh + 1] - m_UploadedStarts[submesh], baseVertex);
             uint start = 0;
             for (int i = 0; i < submesh; i++) start += UploadedIndexCount(i);
@@ -1626,7 +2008,9 @@ namespace UnityEngine
         }
 
         int SyncedIndexCount(int submesh) =>
-            m_StreamIndexCount >= 0 && submesh == 0 ? m_StreamIndexCount : m_SubMeshes[submesh].IndexCount;
+            m_StreamIndexCount >= 0 && submesh == 0 ? m_StreamIndexCount
+            : m_StreamVertexCount >= 0 && m_SubMeshes[submesh].StreamIndexCount >= 0 ? m_SubMeshes[submesh].StreamIndexCount
+            : m_SubMeshes[submesh].IndexCount;
 
         static void CheckVertexChannelLength(Array values, int count, string channel, int uvChannel = -1, bool streaming = false)
         {
@@ -1874,6 +2258,14 @@ namespace UnityEngine
 
         internal override void OnEngineDestroy()
         {
+            m_CachedVertices = null;
+            m_CachedNormals = null;
+            m_CachedTangents = null;
+            m_CachedColors = null;
+            m_CachedUVs = null;
+            m_SpareSubMeshes = null;
+            m_CachedFloatColorBytes = null;
+            m_CachedFloatColorChannel = null;
             EndBindposeViews();
             InvalidateBoneWeightArrays();
             ReleaseBoneWeightBuffers();
