@@ -27,18 +27,52 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
 /// The source with namespaces and out-of-line member function definitions rewritten.
+#[cfg(test)]
 pub(crate) fn flatten_scopes(source: &str) -> String {
-    qualify_member_calls(&inline_member_definitions(&flatten_namespaces(
-        &hoist_cbuffer_statics(source),
-    )))
+    let mut text = std::borrow::Cow::Borrowed(source);
+    let mut toks = None;
+    flatten_scopes_with_tokens(&mut text, &mut toks);
+    text.into_owned()
+}
+
+/// Applies all scope-flattening rewrites in place, lazily computing and reusing `toks` across
+/// sub-passes that leave the source unchanged.
+pub(crate) fn flatten_scopes_with_tokens(
+    source: &mut std::borrow::Cow<'_, str>,
+    toks: &mut Option<Vec<Token>>,
+) {
+    if source.contains("cbuffer") && source.contains("static") {
+        let t = toks.get_or_insert_with(|| tokens(source));
+        if let Some(next) = hoist_cbuffer_statics_with_tokens(source, t) {
+            *source = std::borrow::Cow::Owned(next);
+            *toks = None;
+        }
+    }
+    if source.contains("namespace") {
+        let t = toks.get_or_insert_with(|| tokens(source));
+        if let Some(next) = flatten_namespaces_with_tokens(source, t) {
+            *source = std::borrow::Cow::Owned(next);
+            *toks = None;
+        }
+    }
+    if source.contains("::") {
+        let t = toks.get_or_insert_with(|| tokens(source));
+        if let Some(next) = inline_member_definitions_with_tokens(source, t) {
+            *source = std::borrow::Cow::Owned(next);
+            *toks = None;
+        }
+    }
+    if source.contains("struct") {
+        let t = toks.get_or_insert_with(|| tokens(source));
+        if let Some(next) = qualify_member_calls_with_tokens(source, t) {
+            *source = std::borrow::Cow::Owned(next);
+            *toks = None;
+        }
+    }
 }
 
 /// `static` declarations of cbuffers moved out of them, right after each block.
-fn hoist_cbuffer_statics(source: &str) -> String {
-    if !source.contains("cbuffer") || !source.contains("static") {
-        return source.to_string();
-    }
-    let toks = tokens(source);
+fn hoist_cbuffer_statics_with_tokens(source: &str, toks: &[Token]) -> Option<String> {
     let is = |k: usize, s: &str| toks.get(k).is_some_and(|t| text(source, t) == s);
     let mut removed = Vec::new();
     let mut inserts = Vec::new();
@@ -54,7 +88,7 @@ fn hoist_cbuffer_statics(source: &str) -> String {
             open += 1;
         }
         let Some(close) = is(open, "{")
-            .then(|| matching(source, &toks, open))
+            .then(|| matching(source, toks, open))
             .flatten()
         else {
             k = open + 1;
@@ -85,9 +119,9 @@ fn hoist_cbuffer_statics(source: &str) -> String {
         k = close + 1;
     }
     if removed.is_empty() {
-        return source.to_string();
+        return None;
     }
-    edit(source, removed, inserts)
+    Some(edit(source, removed, inserts))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,11 +260,7 @@ pub(crate) fn edit(
 
 /// Drops `namespace N {` with its closing brace, `using namespace N;` and every `N::`
 /// qualifier of a namespace the source declares.
-fn flatten_namespaces(source: &str) -> String {
-    if !source.contains("namespace") {
-        return source.to_string();
-    }
-    let toks = tokens(source);
+fn flatten_namespaces_with_tokens(source: &str, toks: &[Token]) -> Option<String> {
     let word = |k: usize, w: &str| {
         toks.get(k)
             .is_some_and(|t| t.kind == Kind::Word && text(source, t) == w)
@@ -249,7 +279,7 @@ fn flatten_namespaces(source: &str) -> String {
         }
     }
     if names.is_empty() {
-        return source.to_string();
+        return None;
     }
     let mut removed = Vec::new();
     // Per open brace: whether it opens a namespace.
@@ -281,7 +311,7 @@ fn flatten_namespaces(source: &str) -> String {
         }
         k += 1;
     }
-    edit(source, removed, Vec::new())
+    Some(edit(source, removed, Vec::new()))
 }
 
 /// A top-level struct definition: its name and the token indices of its braces.
@@ -417,11 +447,7 @@ struct TopItem<'a> {
 
 /// Moves every member function defined outside its struct into the struct, in place of its
 /// declaration, and moves the declarations those bodies use up to the struct.
-fn inline_member_definitions(source: &str) -> String {
-    if !source.contains("::") {
-        return source.to_string();
-    }
-    let toks = tokens(source);
+fn inline_member_definitions_with_tokens(source: &str, toks: &[Token]) -> Option<String> {
     let is = |k: usize, s: &str| toks.get(k).is_some_and(|t| text(source, t) == s);
     let word_at = |k: usize| {
         toks.get(k)
@@ -435,11 +461,11 @@ fn inline_member_definitions(source: &str) -> String {
             && is(k, "struct")
             && let Some(name) = word_at(k + 1)
             && is(k + 2, "{")
-            && let Some(close) = matching(source, &toks, k + 2)
+            && let Some(close) = matching(source, toks, k + 2)
         {
             structs.push(StructDef {
                 name,
-                item: item_start(source, &toks, k, 0),
+                item: item_start(source, toks, k, 0),
                 open: k + 2,
                 close,
             });
@@ -454,7 +480,7 @@ fn inline_member_definitions(source: &str) -> String {
             && is(k + 1, "::")
             && let Some(method) = word_at(k + 2)
             && is(k + 3, "(")
-            && let Some(close) = matching(source, &toks, k + 3)
+            && let Some(close) = matching(source, toks, k + 3)
         {
             // An optional semantic, then the body.
             let mut body = close + 1;
@@ -462,12 +488,12 @@ fn inline_member_definitions(source: &str) -> String {
                 body += 1;
             }
             if is(body, "{")
-                && let Some(end) = matching(source, &toks, body)
+                && let Some(end) = matching(source, toks, body)
             {
                 definitions.push(OutOfLine {
                     owner,
                     method,
-                    item: item_start(source, &toks, k, 0),
+                    item: item_start(source, toks, k, 0),
                     name: k + 2,
                     open: k + 3,
                     close,
@@ -480,7 +506,7 @@ fn inline_member_definitions(source: &str) -> String {
         k += 1;
     }
     if definitions.is_empty() {
-        return source.to_string();
+        return None;
     }
 
     let mut removed: Vec<Range<usize>> = Vec::new();
@@ -540,7 +566,7 @@ fn inline_member_definitions(source: &str) -> String {
         }
     }
     if !moved_any {
-        return source.to_string();
+        return None;
     }
 
     // Top-level declarations between each struct and its last moved definition that the moved
@@ -551,7 +577,7 @@ fn inline_member_definitions(source: &str) -> String {
     let mut hoist_items: Vec<(usize, TopItem)> = Vec::new();
     for (s_index, used, last) in &uses {
         let s = &structs[*s_index];
-        let items = top_items(source, &toks, s.close + 1, *last, &definitions);
+        let items = top_items(source, toks, s.close + 1, *last, &definitions);
         let mut wanted: BTreeSet<&str> = used.clone();
         loop {
             let mut grew = false;
@@ -585,15 +611,11 @@ fn inline_member_definitions(source: &str) -> String {
         inserts.push((toks[at].start, format!("{}\n", &source[range.clone()])));
         removed.push(range);
     }
-    edit(source, removed, inserts)
+    Some(edit(source, removed, inserts))
 }
 
 /// `this.` before each call of a struct's member function in the bodies of its member functions.
-fn qualify_member_calls(source: &str) -> String {
-    if !source.contains("struct") {
-        return source.to_string();
-    }
-    let toks = tokens(source);
+fn qualify_member_calls_with_tokens(source: &str, toks: &[Token]) -> Option<String> {
     let is = |k: usize, s: &str| toks.get(k).is_some_and(|t| text(source, t) == s);
     let mut inserts = Vec::new();
     let mut k = 0;
@@ -601,7 +623,7 @@ fn qualify_member_calls(source: &str) -> String {
         let Some(close) = (is(k, "struct")
             && toks.get(k + 1).is_some_and(|t| t.kind == Kind::Word)
             && is(k + 2, "{"))
-        .then(|| matching(source, &toks, k + 2))
+        .then(|| matching(source, toks, k + 2))
         .flatten() else {
             k += 1;
             continue;
@@ -615,7 +637,7 @@ fn qualify_member_calls(source: &str) -> String {
             if toks[m].depth == member_depth
                 && toks[m].kind == Kind::Word
                 && is(m + 1, "(")
-                && let Some(params) = matching(source, &toks, m + 1)
+                && let Some(params) = matching(source, toks, m + 1)
             {
                 let mut end = params + 1;
                 while end < close && !is(end, ";") && !is(end, "{") {
@@ -623,10 +645,10 @@ fn qualify_member_calls(source: &str) -> String {
                 }
                 // A static member function has no `this`: neither its body nor calls of it are
                 // qualified.
-                let first = item_start(source, &toks, m, member_depth);
+                let first = item_start(source, toks, m, member_depth);
                 if toks[first..m].iter().any(|t| text(source, t) == "static") {
                     m = if is(end, "{") {
-                        matching(source, &toks, end).map_or(end + 1, |b| b + 1)
+                        matching(source, toks, end).map_or(end + 1, |b| b + 1)
                     } else {
                         end + 1
                     };
@@ -634,7 +656,7 @@ fn qualify_member_calls(source: &str) -> String {
                 }
                 methods.insert(text(source, &toks[m]));
                 if is(end, "{")
-                    && let Some(body) = matching(source, &toks, end)
+                    && let Some(body) = matching(source, toks, end)
                 {
                     bodies.push((end, body));
                     m = body + 1;
@@ -660,9 +682,9 @@ fn qualify_member_calls(source: &str) -> String {
         k = close + 1;
     }
     if inserts.is_empty() {
-        return source.to_string();
+        return None;
     }
-    edit(source, Vec::new(), inserts)
+    Some(edit(source, Vec::new(), inserts))
 }
 
 /// The top-level items whose first token is in `from..to`, other than out-of-line member
@@ -734,6 +756,42 @@ fn top_items<'a>(
         k = last + 1;
     }
     items
+}
+
+#[cfg(test)]
+fn hoist_cbuffer_statics(source: &str) -> String {
+    if !source.contains("cbuffer") || !source.contains("static") {
+        return source.to_string();
+    }
+    let toks = tokens(source);
+    hoist_cbuffer_statics_with_tokens(source, &toks).unwrap_or_else(|| source.to_string())
+}
+
+#[cfg(test)]
+fn flatten_namespaces(source: &str) -> String {
+    if !source.contains("namespace") {
+        return source.to_string();
+    }
+    let toks = tokens(source);
+    flatten_namespaces_with_tokens(source, &toks).unwrap_or_else(|| source.to_string())
+}
+
+#[cfg(test)]
+fn inline_member_definitions(source: &str) -> String {
+    if !source.contains("::") {
+        return source.to_string();
+    }
+    let toks = tokens(source);
+    inline_member_definitions_with_tokens(source, &toks).unwrap_or_else(|| source.to_string())
+}
+
+#[cfg(test)]
+fn qualify_member_calls(source: &str) -> String {
+    if !source.contains("struct") {
+        return source.to_string();
+    }
+    let toks = tokens(source);
+    qualify_member_calls_with_tokens(source, &toks).unwrap_or_else(|| source.to_string())
 }
 
 #[cfg(test)]

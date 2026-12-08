@@ -161,14 +161,12 @@ struct Declaration {
 /// the places of the split parameters of each name split, and the calls of those names (their
 /// parentheses), innermost first.
 struct Reading<'a> {
-    toks: Vec<Token>,
     declarations: BTreeMap<&'a str, Vec<Declaration>>,
     split: BTreeMap<&'a str, Vec<usize>>,
     calls: Vec<(&'a str, usize, usize)>,
 }
 
-fn read(source: &str, scope: Scope) -> Reading<'_> {
-    let toks = tokens(source);
+fn read<'a>(source: &'a str, toks: &[Token], scope: Scope, need_calls: bool) -> Reading<'a> {
     let word = |j: usize| {
         toks.get(j)
             .filter(|t| t.kind == Kind::Word)
@@ -195,7 +193,7 @@ fn read(source: &str, scope: Scope) -> Reading<'_> {
         if !qualified && word(k - 1).is_none_or(|before| NOT_TYPES.contains(&before)) {
             continue;
         }
-        let Some(close) = matching(source, &toks, k + 1) else {
+        let Some(close) = matching(source, toks, k + 1) else {
             continue;
         };
         let after = punct(close + 1);
@@ -223,10 +221,10 @@ fn read(source: &str, scope: Scope) -> Reading<'_> {
     // of which holds a template type.
     let places_of = |list: &[Declaration], scope: Scope| -> Vec<usize> {
         let places = |d: &Declaration| -> Vec<usize> {
-            parts(source, &toks, d.open, d.close)
+            parts(source, toks, d.open, d.close)
                 .iter()
                 .enumerate()
-                .filter(|(_, (first, _))| inout_at(source, &toks, *first, scope))
+                .filter(|(_, (first, _))| inout_at(source, toks, *first, scope))
                 .map(|(i, _)| i)
                 .collect()
         };
@@ -250,14 +248,23 @@ fn read(source: &str, scope: Scope) -> Reading<'_> {
         // The second scope splits what the first does at least: a name whose declarations
         // disagree at another place keeps its first scope's places.
         let first = places_of(list, Scope::Bools);
-        let second = places_of(list, Scope::All);
         if !first.is_empty() {
             bools.insert(name, first.clone());
         }
-        let second = if second.is_empty() { first } else { second };
-        if !second.is_empty() {
-            all.insert(name, second);
+        if scope == Scope::All {
+            let second = places_of(list, Scope::All);
+            let second = if second.is_empty() { first } else { second };
+            if !second.is_empty() {
+                all.insert(name, second);
+            }
         }
+    }
+    if scope == Scope::Bools && (bools.is_empty() || !need_calls) {
+        return Reading {
+            declarations,
+            split: bools,
+            calls: Vec::new(),
+        };
     }
     // A call inside a split argument that may change state (one of the program's functions,
     // which can write an argument or a static global, a struct's member function or a method
@@ -274,6 +281,9 @@ fn read(source: &str, scope: Scope) -> Reading<'_> {
     // Calls: the name, not a member's (after `.` or `::`), then a parenthesised list that is no
     // declaration's; innermost first (by their closing parenthesis).
     let calls_of = |split: &BTreeMap<&str, Vec<usize>>| {
+        if split.is_empty() {
+            return Vec::new();
+        }
         let mut calls = Vec::new();
         for k in 0..toks.len() {
             let Some(name) = word(k) else {
@@ -286,7 +296,7 @@ fn read(source: &str, scope: Scope) -> Reading<'_> {
             {
                 continue;
             }
-            if let Some(close) = matching(source, &toks, k + 1) {
+            if let Some(close) = matching(source, toks, k + 1) {
                 calls.push((name, k + 1, close));
             }
         }
@@ -301,7 +311,7 @@ fn read(source: &str, scope: Scope) -> Reading<'_> {
         // split.
         let mut effects = BTreeSet::new();
         for (name, open, close) in calls_of(&all) {
-            let arguments = parts(source, &toks, open, close);
+            let arguments = parts(source, toks, open, close);
             if all[name].iter().any(|&place| {
                 arguments.get(place).is_some_and(|&(first, end)| {
                     has_side_effect(&source[toks[first].start..toks[end - 1].end])
@@ -319,9 +329,12 @@ fn read(source: &str, scope: Scope) -> Reading<'_> {
         }
         all
     };
-    let calls = calls_of(&split);
+    let calls = if need_calls {
+        calls_of(&split)
+    } else {
+        Vec::new()
+    };
     Reading {
-        toks,
         declarations,
         split,
         calls,
@@ -331,30 +344,37 @@ fn read(source: &str, scope: Scope) -> Reading<'_> {
 /// Whether the first scope splits a parameter of the program (a scalar `inout bool`, on which
 /// glslang may crash): the program then compiles rewritten at once.
 pub(crate) fn splits(source: &str) -> bool {
-    source.contains("inout") && !read(source, Scope::Bools).split.is_empty()
+    if !source.contains("inout") || !source.contains("bool") {
+        return false;
+    }
+    let toks = tokens(source);
+    !read(source, &toks, Scope::Bools, false).split.is_empty()
 }
 
 /// The program with the scope's `inout` parameters split and their calls passing the argument
-/// twice (see the module's description); unchanged without such a parameter.
-pub(crate) fn inout_parameters(source: &str, scope: Scope) -> String {
-    if !source.contains("inout") {
-        return source.to_string();
+/// twice (see the module's description); `None` when unchanged.
+pub(crate) fn inout_parameters_with_tokens(
+    source: &str,
+    toks: &[Token],
+    scope: Scope,
+) -> Option<String> {
+    if !source.contains("inout") || (scope == Scope::Bools && !source.contains("bool")) {
+        return None;
     }
     let Reading {
-        toks,
         declarations,
         split,
         calls,
-    } = read(source, scope);
+    } = read(source, toks, scope, true);
     if split.is_empty() {
-        return source.to_string();
+        return None;
     }
     let mut removed = Vec::new();
     let mut inserts: Vec<(usize, String)> = Vec::new();
     for (name, places) in &split {
         for d in &declarations[name] {
             let mut assignments = String::new();
-            let parameters = parts(source, &toks, d.open, d.close);
+            let parameters = parts(source, toks, d.open, d.close);
             for &place in places {
                 let (first, _) = parameters[place];
                 let ty = text(source, &toks[first + 1]);
@@ -372,7 +392,7 @@ pub(crate) fn inout_parameters(source: &str, scope: Scope) -> String {
     // Each split argument again after itself, rewritten as it is: the calls inside it come
     // first, so their copies are in it.
     for (name, open, close) in calls {
-        let arguments = parts(source, &toks, open, close);
+        let arguments = parts(source, toks, open, close);
         for &place in &split[name] {
             let Some(&(first, end)) = arguments.get(place) else {
                 continue;
@@ -387,7 +407,16 @@ pub(crate) fn inout_parameters(source: &str, scope: Scope) -> String {
             inserts.push((stop, format!(", {argument}")));
         }
     }
-    edit(source, removed, inserts)
+    Some(edit(source, removed, inserts))
+}
+
+#[cfg(test)]
+pub(crate) fn inout_parameters(source: &str, scope: Scope) -> String {
+    if !source.contains("inout") {
+        return source.to_string();
+    }
+    let toks = tokens(source);
+    inout_parameters_with_tokens(source, &toks, scope).unwrap_or_else(|| source.to_string())
 }
 
 #[cfg(test)]

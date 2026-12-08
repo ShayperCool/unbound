@@ -130,8 +130,15 @@ fn first_non_directive_offset(raw: &str, base: usize) -> usize {
 fn struct_resource_members(source: &str, struct_list: &[(String, Range<usize>)]) -> Vec<Member> {
     let mut members = Vec::new();
     for (owner, body) in struct_list {
+        let body_text = &source[body.clone()];
+        if !body_text.contains("Buffer")
+            && !body_text.contains("RWTexture")
+            && !body_text.contains("RasterizerOrderedTexture")
+        {
+            continue;
+        }
         let mut start = body.start;
-        for (offset, _) in source[body.clone()].match_indices(';') {
+        for (offset, _) in body_text.match_indices(';') {
             let end = body.start + offset + 1;
             let raw = &source[start..end - 1];
             let statement = strip_preprocessor_lines(raw);
@@ -539,19 +546,32 @@ fn written_otherwise(text: &str, use_end: usize) -> bool {
 }
 
 /// The program with every buffer or storage-texture struct member that is given one global
-/// resource replaced by it (and unused ones dropped).
-pub(crate) fn buffer_members(source: &str) -> String {
+/// resource replaced by it (and unused ones dropped); `None` when unchanged.
+pub(crate) fn buffer_members_cow(source: &str) -> std::borrow::Cow<'_, str> {
     if !source.contains("Buffer")
         && !source.contains("RWTexture")
         && !source.contains("RasterizerOrderedTexture")
     {
-        return source.to_string();
+        return std::borrow::Cow::Borrowed(source);
     }
     let struct_list = structs(source);
     let members = struct_resource_members(source, &struct_list);
     if members.is_empty() {
-        return source.to_string();
+        return std::borrow::Cow::Borrowed(source);
     }
+    std::borrow::Cow::Owned(buffer_members_inner(source, struct_list, members))
+}
+
+#[cfg(test)]
+pub(crate) fn buffer_members(source: &str) -> String {
+    buffer_members_cow(source).into_owned()
+}
+
+fn buffer_members_inner(
+    source: &str,
+    struct_list: Vec<(String, Range<usize>)>,
+    members: Vec<Member>,
+) -> String {
     let functions = function_bodies(source);
     // Top-level buffer and storage-texture declarations (outside struct bodies and functions).
     let mut buffer_globals: std::collections::HashMap<String, GlobalDecl> =

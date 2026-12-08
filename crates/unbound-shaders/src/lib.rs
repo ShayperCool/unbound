@@ -2397,28 +2397,69 @@ const FRAMEBUFFER_INPUT_MACROS: &[&str] = &[
 /// functions declared to return a `const` value ([`plain_returns`]), structs declared without
 /// members ([`empty_structs`]).
 fn fxc_compatible(source: &str, inout: inout_parameters::Scope) -> String {
-    empty_structs::empty_structs(&buffer_members::buffer_members(&writable_globals(
-        &constructor_statements(&flat_bool_varyings(&rename_type_semantics(
-            &drop_empty_declarations(&drop_duplicate_overloads(&half_literals(
-                &matrix_swizzles::matrix_swizzles(&exponents::exponent_calls(
-                    &buffer_parameters::buffer_parameters(&plain_returns(
-                        &opaque_members::opaque_members(&scopes::flatten_scopes(
-                            &inout_parameters::inout_parameters(source, inout),
-                        )),
-                    )),
-                )),
-            ))),
-        ))),
-    )))
+    use std::borrow::Cow;
+    let mut text = Cow::Borrowed(source);
+    let mut toks: Option<Vec<scopes::Token>> = None;
+
+    if text.contains("inout") && (inout == inout_parameters::Scope::All || text.contains("bool")) {
+        let t = toks.get_or_insert_with(|| scopes::tokens(&text));
+        if let Some(next) = inout_parameters::inout_parameters_with_tokens(&text, t, inout) {
+            text = Cow::Owned(next);
+            toks = None;
+        }
+    }
+    scopes::flatten_scopes_with_tokens(&mut text, &mut toks);
+    if text.contains("struct") {
+        let t = toks.get_or_insert_with(|| scopes::tokens(&text));
+        if let Some(next) = opaque_members::opaque_members_with_tokens(&text, t) {
+            text = Cow::Owned(next);
+            toks = None;
+        }
+    }
+    if text.contains("const") {
+        let t = toks.get_or_insert_with(|| scopes::tokens(&text));
+        if let Some(next) = plain_returns_with_tokens(&text, t) {
+            text = Cow::Owned(next);
+            toks = None;
+        }
+    }
+    if text.contains("StructuredBuffer") {
+        let t = toks.get_or_insert_with(|| scopes::tokens(&text));
+        if let Some(next) = buffer_parameters::buffer_parameters_with_tokens(&text, t) {
+            text = Cow::Owned(next);
+            toks = None;
+        }
+    }
+    drop(toks);
+
+    macro_rules! apply_cow {
+        ($func:path) => {
+            if let Cow::Owned(next) = $func(&text) {
+                text = Cow::Owned(next);
+            }
+        };
+    }
+
+    apply_cow!(exponents::exponent_calls_cow);
+    apply_cow!(matrix_swizzles::matrix_swizzles_cow);
+    apply_cow!(half_literals_cow);
+    apply_cow!(drop_duplicate_overloads_cow);
+    apply_cow!(drop_empty_declarations_cow);
+    apply_cow!(rename_type_semantics_cow);
+    apply_cow!(flat_bool_varyings_cow);
+    apply_cow!(constructor_statements_cow);
+    apply_cow!(writable_globals_cow);
+    apply_cow!(buffer_members::buffer_members_cow);
+    apply_cow!(empty_structs::empty_structs_cow);
+    text.into_owned()
 }
 
 /// Functions declared to return a `const` value (`const StripData GetStripData(uint i) {..}`,
 /// the Visual Effect Graph's strip helpers) without the qualifier. To FXC it says nothing of a
 /// value returned by copy; glslang takes a call of such a function for a constant expression,
 /// and rejects `const StripData data = GetStripData(i);` as a constant of another type.
-fn plain_returns(source: &str) -> String {
-    use scopes::{Kind, edit, matching, text, tokens};
-    let toks = tokens(source);
+fn plain_returns_with_tokens(source: &str, toks: &[scopes::Token]) -> Option<String> {
+    use scopes::{Kind, edit, matching, text};
     let word = |k: usize| {
         toks.get(k)
             .filter(|t| t.kind == Kind::Word)
@@ -2442,7 +2483,7 @@ fn plain_returns(source: &str) -> String {
         if punct(k + 3) != Some("(") {
             continue;
         }
-        let Some(close) = matching(source, &toks, k + 3) else {
+        let Some(close) = matching(source, toks, k + 3) else {
             continue;
         };
         if matches!(punct(close + 1), Some("{" | ";" | ":")) {
@@ -2450,17 +2491,26 @@ fn plain_returns(source: &str) -> String {
         }
     }
     if removed.is_empty() {
+        return None;
+    }
+    Some(edit(source, removed, Vec::new()))
+}
+
+#[cfg(test)]
+fn plain_returns(source: &str) -> String {
+    if !source.contains("const") {
         return source.to_string();
     }
-    edit(source, removed, Vec::new())
+    let toks = scopes::tokens(source);
+    plain_returns_with_tokens(source, &toks).unwrap_or_else(|| source.to_string())
 }
 
 /// Float literals with the `h` suffix (`1.0h`) written as plain float literals. FXC reads them as
 /// `half`, which is `float` on desktop, so `uint * 1.0h` multiplies as floats; glslang rejects a
 /// `uint` times such a literal (URP's `PackMaterialFlags`, in Terrain Lit's passes).
-fn half_literals(source: &str) -> String {
+fn half_literals_cow(source: &str) -> std::borrow::Cow<'_, str> {
     let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
+    let mut out = String::new();
     let mut copied = 0;
     let mut i = 0;
     while i < bytes.len() {
@@ -2497,6 +2547,9 @@ fn half_literals(source: &str) -> String {
             && matches!(bytes.get(i), Some(b'h' | b'H'))
             && !bytes.get(i + 1).is_some_and(|&c| is_ident_byte(c));
         if suffixed {
+            if out.is_empty() {
+                out.reserve(source.len());
+            }
             out.push_str(&source[copied..i]);
             // `1h` is a float too.
             if !fractional {
@@ -2511,8 +2564,16 @@ fn half_literals(source: &str) -> String {
             }
         }
     }
+    if out.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
     out.push_str(&source[copied..]);
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+fn half_literals(source: &str) -> String {
+    half_literals_cow(source).into_owned()
 }
 
 /// The functions of a program: where each one's header starts, and its body as the byte range
@@ -2526,15 +2587,27 @@ fn function_bodies(source: &str) -> Vec<(usize, std::ops::Range<usize>)> {
         match b {
             b'{' => {
                 if depth == 0 {
-                    let header: String = source[header_start..i]
-                        .lines()
-                        .filter(|l| !l.trim_start().starts_with('#'))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let first = header.split_whitespace().next().unwrap_or("");
-                    function = !matches!(first, "struct" | "cbuffer" | "tbuffer")
-                        && !header.contains('=')
-                        && header.contains(')');
+                    let mut first: Option<&str> = None;
+                    let mut has_eq = false;
+                    let mut has_rparen = false;
+                    for line in source[header_start..i].lines() {
+                        let trimmed = line.trim_start();
+                        if trimmed.starts_with('#') {
+                            continue;
+                        }
+                        if first.is_none() {
+                            first = trimmed.split_whitespace().next();
+                        }
+                        if !has_eq && trimmed.contains('=') {
+                            has_eq = true;
+                        }
+                        if !has_rparen && trimmed.contains(')') {
+                            has_rparen = true;
+                        }
+                    }
+                    let first = first.unwrap_or("");
+                    function =
+                        !matches!(first, "struct" | "cbuffer" | "tbuffer") && !has_eq && has_rparen;
                     open = i + 1;
                 }
                 depth += 1;
@@ -2571,24 +2644,105 @@ fn identifier_uses<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usi
         })
 }
 
+/// Scans every maximal identifier token in `text` not immediately preceded by `.`, invoking `f`
+/// with `(ident, start_offset, end_offset)`.
+fn scan_ident_uses<'a>(text: &'a str, mut f: impl FnMut(&'a str, usize, usize)) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_ident_byte(bytes[i]) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if start == 0 || bytes[start - 1] != b'.' {
+                f(&text[start..i], start, i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Parses `[uniform] type name [: ... | = ...]` from a raw declaration slice, skipping `#` lines
+/// without heap allocation on non-matching statements.
+fn parse_global_decl(raw: &str) -> Option<(&str, &str)> {
+    let mut words = [""; 3];
+    let mut count = 0usize;
+    'lines: for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        // Stop at the first `:` or `=` across non-preprocessor lines.
+        let part = match trimmed.find([':', '=']) {
+            Some(pos) => {
+                let before = &trimmed[..pos];
+                if before.contains(['(', '[']) {
+                    return None;
+                }
+                for w in before.split_whitespace() {
+                    if w == "uniform" {
+                        continue;
+                    }
+                    if count == 2 {
+                        return None;
+                    }
+                    words[count] = w;
+                    count += 1;
+                }
+                break 'lines;
+            }
+            None => trimmed,
+        };
+        if part.contains(['(', '[']) {
+            return None;
+        }
+        for w in part.split_whitespace() {
+            if w == "uniform" {
+                continue;
+            }
+            if count == 2 {
+                return None;
+            }
+            words[count] = w;
+            count += 1;
+        }
+    }
+    if count == 2 && is_type_name(words[0]) && words[1].bytes().all(is_ident_byte) {
+        Some((words[0], words[1]))
+    } else {
+        None
+    }
+}
+
 /// Globals a function writes (`_Time *= x;`, `_MainTex_ST.zw -= y;`), which FXC (Unity compiles
 /// with backwards compatibility) allows as a copy of the uniform each invocation writes, and
 /// glslang rejects as a write to a uniform. Each becomes a `static` copy, initialized from the
 /// uniform (which keeps its name, as properties bind by name), that the functions use instead.
-fn writable_globals(source: &str) -> String {
+fn writable_globals_cow(source: &str) -> std::borrow::Cow<'_, str> {
     let functions = function_bodies(source);
-    let in_body = |at: usize| functions.iter().any(|(_, b)| b.contains(&at));
+    if functions.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
     // Declarations outside functions: `[uniform] type name [: register(..)];`, at the top level
     // or in a cbuffer; each with where its copy can be declared (after it, or after the cbuffer).
-    let mut globals: Vec<(String, String, usize)> = Vec::new();
+    let mut globals: Vec<(&str, &str, usize)> = Vec::new();
     let bytes = source.as_bytes();
     let (mut depth, mut start, mut cbuffer_members) = (0usize, 0usize, Vec::new());
     let mut in_cbuffer = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_body(i) {
+    let mut fn_idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while fn_idx < functions.len() && functions[fn_idx].1.end <= i {
+            fn_idx += 1;
+        }
+        if fn_idx < functions.len() && i >= functions[fn_idx].1.start {
+            i = functions[fn_idx].1.end;
             continue;
         }
-        match b {
+        match bytes[i] {
             b'{' => {
                 if depth == 0 {
                     let header = source[start..i].trim_start();
@@ -2601,46 +2755,117 @@ fn writable_globals(source: &str) -> String {
                 depth = depth.saturating_sub(1);
                 start = i + 1;
                 if depth == 0 {
-                    let after = source[i + 1..]
-                        .find(|c: char| !c.is_whitespace())
-                        .filter(|&n| bytes[i + 1 + n] == b';')
-                        .map_or(i + 1, |n| i + 2 + n);
-                    for (ty, name) in cbuffer_members.drain(..) {
-                        globals.push((ty, name, after));
+                    if !cbuffer_members.is_empty() {
+                        let after = source[i + 1..]
+                            .find(|c: char| !c.is_whitespace())
+                            .filter(|&n| bytes[i + 1 + n] == b';')
+                            .map_or(i + 1, |n| i + 2 + n);
+                        for (ty, name) in cbuffer_members.drain(..) {
+                            globals.push((ty, name, after));
+                        }
                     }
                 }
             }
             b';' => {
-                let statement: String = source[start..i]
-                    .lines()
-                    .filter(|l| !l.trim_start().starts_with('#'))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                // An initializer (`float2 g = 0.0.xx;`) is the uniform's default value.
-                let declaration = statement.split([':', '=']).next().unwrap_or("");
-                let words: Vec<&str> = declaration
-                    .split_whitespace()
-                    .filter(|w| *w != "uniform")
-                    .collect();
-                if let [ty, name] = words[..]
-                    && is_type_name(ty)
-                    && name.bytes().all(is_ident_byte)
-                    && !declaration.contains(['(', '['])
+                if (depth == 0 || (depth == 1 && in_cbuffer))
+                    && let Some((ty, name)) = parse_global_decl(&source[start..i])
                 {
                     if depth == 0 {
-                        globals.push((ty.to_string(), name.to_string(), i + 1));
-                    } else if depth == 1 && in_cbuffer {
-                        cbuffer_members.push((ty.to_string(), name.to_string()));
+                        globals.push((ty, name, i + 1));
+                    } else {
+                        cbuffer_members.push((ty, name));
                     }
                 }
                 start = i + 1;
             }
             _ => {}
         }
+        i += 1;
+    }
+    if globals.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
     }
     // A name declared again (FXC merges repeated declarations): its first declaration.
-    let mut seen = std::collections::HashSet::new();
-    globals.retain(|(_, name, _)| seen.insert(name.clone()));
+    let mut global_index: HashMap<&str, usize> = HashMap::with_capacity(globals.len());
+    let mut deduped: Vec<(&str, &str, usize)> = Vec::with_capacity(globals.len());
+    for g in globals {
+        if !global_index.contains_key(g.1) {
+            let idx = deduped.len();
+            global_index.insert(g.1, idx);
+            deduped.push(g);
+        }
+    }
+    let globals = deduped;
+
+    // Single linear scan over all function headers and bodies: find globals written by at least
+    // one function that sees them (not shadowed by a parameter or local of the same name).
+    let mut shadowed_stamp = vec![0u32; globals.len()];
+    let mut is_written = vec![false; globals.len()];
+    let mut fn_writes: Vec<usize> = Vec::new();
+    for (fn_i, (header, body)) in functions.iter().enumerate() {
+        let stamp = (fn_i as u32) + 1;
+        fn_writes.clear();
+        scan_ident_uses(&source[*header..body.start], |ident, _, _| {
+            if let Some(&gi) = global_index.get(ident) {
+                shadowed_stamp[gi] = stamp;
+            }
+        });
+        let text = &source[body.clone()];
+        let tb = text.as_bytes();
+        scan_ident_uses(text, |ident, at, end| {
+            let Some(&gi) = global_index.get(ident) else {
+                return;
+            };
+            if shadowed_stamp[gi] == stamp {
+                return;
+            }
+            let before = text[..at].trim_end();
+            let prev_word = before
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            if is_type_name(prev_word) {
+                shadowed_stamp[gi] = stamp;
+                return;
+            }
+            if is_written[gi] {
+                return;
+            }
+            let mut after_end = end;
+            // A swizzle or member: `.xyzw`.
+            if tb.get(after_end) == Some(&b'.') {
+                after_end += 1;
+                while after_end < tb.len() && is_ident_byte(tb[after_end]) {
+                    after_end += 1;
+                }
+            }
+            let after = text[after_end..].trim_start();
+            let written_here = (after.starts_with('=') && !after.starts_with("=="))
+                || ["+=", "-=", "*=", "/=", "%=", "++", "--"]
+                    .iter()
+                    .any(|op| after.starts_with(op))
+                || before.ends_with("++")
+                || before.ends_with("--");
+            if written_here {
+                fn_writes.push(gi);
+            }
+        });
+        for &gi in &fn_writes {
+            if shadowed_stamp[gi] != stamp {
+                is_written[gi] = true;
+            }
+        }
+    }
+
+    let written: Vec<(&str, &str, usize)> = globals
+        .into_iter()
+        .enumerate()
+        .filter_map(|(gi, g)| is_written[gi].then_some(g))
+        .collect();
+    if written.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
+
     // The functions that see a global: not those with a parameter or local of its name.
     let sees = |header: usize, body: &std::ops::Range<usize>, name: &str| {
         identifier_uses(&source[header..body.start], name)
@@ -2655,46 +2880,9 @@ fn writable_globals(source: &str) -> String {
                 is_type_name(word)
             })
     };
-    let written: Vec<&(String, String, usize)> = globals
-        .iter()
-        .filter(|(_, name, _)| {
-            functions
-                .iter()
-                .filter(|(h, b)| sees(*h, b, name))
-                .any(|(_, body)| {
-                    let text = &source[body.clone()];
-                    identifier_uses(text, name).any(|at| {
-                        let tb = text.as_bytes();
-                        let mut end = at + name.len();
-                        // A swizzle or member: `.xyzw`.
-                        if tb.get(end) == Some(&b'.') {
-                            end += 1;
-                            while end < tb.len() && is_ident_byte(tb[end]) {
-                                end += 1;
-                            }
-                        }
-                        let after = text[end..].trim_start();
-                        let before = text[..at].trim_end();
-                        (after.starts_with('=') && !after.starts_with("=="))
-                            || ["+=", "-=", "*=", "/=", "%=", "++", "--"]
-                                .iter()
-                                .any(|op| after.starts_with(op))
-                            || before.ends_with("++")
-                            || before.ends_with("--")
-                    })
-                })
-        })
-        .collect();
-    if written.is_empty() {
-        return source.to_string();
-    }
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    for (ty, name, at) in &written {
-        edits.push((
-            *at,
-            *at,
-            format!("\nstatic {ty} {name}__unbound = {name};\n"),
-        ));
+    for &(ty, name, at) in &written {
+        edits.push((at, at, format!("\nstatic {ty} {name}__unbound = {name};\n")));
         for (header, body) in &functions {
             if !sees(*header, body, name) {
                 continue;
@@ -2714,12 +2902,17 @@ fn writable_globals(source: &str) -> String {
         copied = end;
     }
     out.push_str(&source[copied..]);
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+fn writable_globals(source: &str) -> String {
+    writable_globals_cow(source).into_owned()
 }
 
 /// A constructor alone as a statement (`half4(c.rgb, 1.0);`, its value unused), which FXC takes
 /// as an expression and glslang as a broken declaration: it is parenthesized.
-fn constructor_statements(source: &str) -> String {
+fn constructor_statements_cow(source: &str) -> std::borrow::Cow<'_, str> {
     let bytes = source.as_bytes();
     let mut edits = Vec::new();
     for (_, body) in function_bodies(source) {
@@ -2733,37 +2926,40 @@ fn constructor_statements(source: &str) -> String {
             while end < body.end && is_ident_byte(bytes[end]) {
                 end += 1;
             }
-            let previous = source[body.start..i]
-                .trim_end()
-                .bytes()
-                .last()
-                .unwrap_or(b'{');
-            if matches!(previous, b';' | b'{' | b'}')
-                && is_type_name(&source[i..end])
-                && bytes.get(end) == Some(&b'(')
-            {
-                let mut parens = 0;
-                let mut close = end;
-                while close < body.end {
-                    match bytes[close] {
-                        b'(' => parens += 1,
-                        b')' => {
-                            parens -= 1;
-                            if parens == 0 {
-                                break;
+            if bytes.get(end) == Some(&b'(') && is_type_name(&source[i..end]) {
+                let previous = source[body.start..i]
+                    .trim_end()
+                    .bytes()
+                    .last()
+                    .unwrap_or(b'{');
+                if matches!(previous, b';' | b'{' | b'}') {
+                    let mut parens = 0;
+                    let mut close = end;
+                    while close < body.end {
+                        match bytes[close] {
+                            b'(' => parens += 1,
+                            b')' => {
+                                parens -= 1;
+                                if parens == 0 {
+                                    break;
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
+                        close += 1;
                     }
-                    close += 1;
-                }
-                if close < body.end && source[close + 1..body.end].trim_start().starts_with(';') {
-                    edits.push(i);
-                    edits.push(close + 1);
+                    if close < body.end && source[close + 1..body.end].trim_start().starts_with(';')
+                    {
+                        edits.push(i);
+                        edits.push(close + 1);
+                    }
                 }
             }
             i = end;
         }
+    }
+    if edits.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
     }
     let mut out = String::with_capacity(source.len() + edits.len());
     let mut copied = 0;
@@ -2773,14 +2969,22 @@ fn constructor_statements(source: &str) -> String {
         copied = at;
     }
     out.push_str(&source[copied..]);
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+fn constructor_statements(source: &str) -> String {
+    constructor_statements_cow(source).into_owned()
 }
 
 /// A struct member `boolN name : SEMANTIC;` (a varying or vertex input): FXC passes it as an
 /// integer, which interpolates flat; SPIR-V allows no bool in a stage's inputs and outputs. It
 /// becomes `nointerpolation uintN`, which converts to and from bool as FXC's did. System values
 /// (`SV_*`, `VFACE`) keep their type.
-fn flat_bool_varyings(source: &str) -> String {
+fn flat_bool_varyings_cow(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source.contains("bool") {
+        return std::borrow::Cow::Borrowed(source);
+    }
     let bytes = source.as_bytes();
     let ident = |at: usize| -> usize {
         let mut end = at;
@@ -2795,7 +2999,7 @@ fn flat_bool_varyings(source: &str) -> String {
         }
         at
     };
-    let mut out = String::with_capacity(source.len());
+    let mut out = String::new();
     let mut copied = 0;
     let mut i = 0;
     while let Some(found) = source[i..].find("bool") {
@@ -2822,7 +3026,7 @@ fn flat_bool_varyings(source: &str) -> String {
         let semantic_end = ident(semantic_start);
         let semantic = &source[semantic_start..semantic_end];
         if semantic.is_empty()
-            || semantic.to_ascii_uppercase().starts_with("SV_")
+            || semantic.len() >= 3 && semantic[..3].eq_ignore_ascii_case("SV_")
             || semantic.eq_ignore_ascii_case("VFACE")
         {
             continue;
@@ -2830,48 +3034,74 @@ fn flat_bool_varyings(source: &str) -> String {
         if bytes.get(skip_space(semantic_end)) != Some(&b';') {
             continue;
         }
+        if out.is_empty() {
+            out.reserve(source.len() + 64);
+        }
         out.push_str(&source[copied..at]);
         out.push_str("nointerpolation uint");
         out.push_str(dims);
         copied = type_end;
     }
+    if out.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
     out.push_str(&source[copied..]);
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+fn flat_bool_varyings(source: &str) -> String {
+    flat_bool_varyings_cow(source).into_owned()
 }
 
 /// A member's semantic that is a type name once expanded (`fixed3 other : fixed3;`, the macro
 /// becoming `half3`), which FXC takes as any semantic and glslang does not parse: it becomes the
 /// user semantic `UNBOUND_<type>`.
-fn rename_type_semantics(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    let mut rest = source;
-    while let Some(colon) = rest.find(':') {
-        let (before, after) = rest.split_at(colon + 1);
-        out.push_str(before);
-        rest = after;
+fn rename_type_semantics_cow(source: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = source[pos..].find(':') {
+        let colon = pos + rel;
+        let after = &source[colon + 1..];
         let trimmed = after.trim_start();
         let word_len = trimmed
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(trimmed.len());
         let word = &trimmed[..word_len];
         if is_type_name(word) && trimmed[word_len..].trim_start().starts_with(';') {
+            if out.is_empty() {
+                out.reserve(source.len() + 64);
+            }
             let skipped = after.len() - trimmed.len();
-            out.push_str(&after[..skipped]);
+            let word_start = colon + 1 + skipped;
+            out.push_str(&source[copied..word_start]);
             out.push_str("UNBOUND_");
             out.push_str(word);
-            rest = &trimmed[word_len..];
+            copied = word_start + word_len;
+            pos = copied;
+        } else {
+            pos = colon + 1;
         }
     }
-    out.push_str(rest);
-    out
+    if out.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    out.push_str(&source[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+fn rename_type_semantics(source: &str) -> String {
+    rename_type_semantics_cow(source).into_owned()
 }
 
 fn is_type_name(word: &str) -> bool {
     let base = word.trim_end_matches(|c: char| c.is_ascii_digit() || c == 'x');
     let dims = &word[base.len()..];
     let dims_ok = dims.is_empty()
-        || dims.chars().all(|c| c.is_ascii_digit() || c == 'x')
-            && dims.chars().next().is_some_and(|c| c.is_ascii_digit());
+        || dims.bytes().all(|c| c.is_ascii_digit() || c == b'x')
+            && dims.as_bytes().first().is_some_and(u8::is_ascii_digit);
     dims_ok
         && matches!(
             base,
@@ -2890,93 +3120,209 @@ fn is_type_name(word: &str) -> bool {
 }
 
 /// Removes a `;` that only repeats the previous one inside braces (not in a `for (;;)`).
-fn drop_empty_declarations(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
+fn drop_empty_declarations_cow(source: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = source.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0usize;
     let (mut braces, mut parens) = (0i32, 0i32);
-    let mut last_significant = ' ';
-    for c in source.chars() {
-        match c {
-            '{' => braces += 1,
-            '}' => braces -= 1,
-            '(' => parens += 1,
-            ')' => parens -= 1,
+    let mut last_significant = b' ';
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'{' => braces += 1,
+            b'}' => braces -= 1,
+            b'(' => parens += 1,
+            b')' => parens -= 1,
             _ => {}
         }
-        if c == ';' && last_significant == ';' && braces > 0 && parens == 0 {
+        if b == b';' && last_significant == b';' && braces > 0 && parens == 0 {
+            if out.is_empty() {
+                out.reserve(source.len());
+            }
+            out.push_str(&source[copied..i]);
+            copied = i + 1;
+            i += 1;
             continue;
         }
-        if !c.is_whitespace() {
-            last_significant = c;
+        if b < 0x80 {
+            if !b.is_ascii_whitespace() {
+                last_significant = b;
+            }
+            i += 1;
+        } else {
+            let ch = source[i..].chars().next().unwrap();
+            if !ch.is_whitespace() {
+                last_significant = 0xff;
+            }
+            i += ch.len_utf8();
         }
-        out.push(c);
     }
-    out
+    if out.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    out.push_str(&source[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+fn drop_empty_declarations(source: &str) -> String {
+    drop_empty_declarations_cow(source).into_owned()
 }
 
 /// Drops top-level function definitions whose signature repeats an earlier one once `half` and
 /// minimum precision types are read as the full types glslang gives them (the first definition
 /// stays; the render pipelines define the float overload first, and on desktop half is float).
-fn drop_duplicate_overloads(source: &str) -> String {
-    fn normalize(header: &str) -> Option<String> {
-        let header: String = header
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let header = header.trim();
-        let close = header.rfind(')')?;
-        let open = header.find('(')?;
-        if open > close {
-            return None;
+fn drop_duplicate_overloads_cow(source: &str) -> std::borrow::Cow<'_, str> {
+    fn push_normalized_word(word: &str, out: &mut String) {
+        if let Some(rest) = word.strip_prefix("half")
+            && rest.bytes().all(|c| c.is_ascii_digit() || c == b'x')
+        {
+            out.push_str("float");
+            out.push_str(rest);
+            out.push(' ');
+            return;
         }
-        let first = header.split_whitespace().next()?;
+        if word.contains("min1") {
+            let mut rem = word;
+            while !rem.is_empty() {
+                if let Some(rest) = rem.strip_prefix("min16float") {
+                    out.push_str("float");
+                    rem = rest;
+                } else if let Some(rest) = rem.strip_prefix("min10float") {
+                    out.push_str("float");
+                    rem = rest;
+                } else if let Some(rest) = rem.strip_prefix("min16uint") {
+                    out.push_str("uint");
+                    rem = rest;
+                } else if let Some(rest) = rem.strip_prefix("min16int") {
+                    out.push_str("int");
+                    rem = rest;
+                } else if let Some(rest) = rem.strip_prefix("min12int") {
+                    out.push_str("int");
+                    rem = rest;
+                } else {
+                    let ch = rem.chars().next().unwrap();
+                    out.push(ch);
+                    rem = &rem[ch.len_utf8()..];
+                }
+            }
+            out.push(' ');
+            return;
+        }
+        out.push_str(word);
+        out.push(' ');
+    }
+
+    fn normalize_into(header: &str, out: &mut String) -> bool {
+        if !header.contains('(') || !header.contains(')') {
+            return false;
+        }
+        // Locate first `(` and last `)` across non-preprocessor lines, plus the leading word.
+        let mut first_word: Option<&str> = None;
+        let mut first_open: Option<usize> = None;
+        let mut last_close: Option<usize> = None;
+        let mut offset = 0usize;
+        for line in header.split_inclusive('\n') {
+            let line_start = offset;
+            offset += line.len();
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if first_word.is_none() {
+                first_word = trimmed.split_whitespace().next();
+            }
+            if first_open.is_none()
+                && let Some(pos) = line.find('(')
+            {
+                first_open = Some(line_start + pos);
+            }
+            if let Some(pos) = line.rfind(')') {
+                last_close = Some(line_start + pos);
+            }
+        }
+        let (Some(open), Some(close), Some(first)) = (first_open, last_close, first_word) else {
+            return false;
+        };
+        if open > close {
+            return false;
+        }
         if matches!(
             first,
             "struct" | "cbuffer" | "tbuffer" | "class" | "interface" | "namespace"
         ) {
-            return None;
+            return false;
         }
-        let mut normalized = String::new();
-        for word in header[..=close]
-            .replace('(', " ( ")
-            .replace(')', " ) ")
-            .replace(',', " , ")
-            .split_whitespace()
-        {
-            // `half` is float to glslang too (FXC keeps it apart for overloads).
-            let word = match word.strip_prefix("half") {
-                Some(rest) if rest.chars().all(|c| c.is_ascii_digit() || c == 'x') => {
-                    format!("float{rest}")
+        out.clear();
+        let mut pos = 0usize;
+        for line in header[..=close].split_inclusive('\n') {
+            pos += line.len();
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            let bytes = line.as_bytes();
+            let mut k = 0usize;
+            while k < bytes.len() {
+                let b = bytes[k];
+                if b < 0x80 && b.is_ascii_whitespace() {
+                    k += 1;
+                    continue;
                 }
-                _ => word.to_string(),
-            };
-            let word = word
-                .replace("min16float", "float")
-                .replace("min10float", "float")
-                .replace("min16uint", "uint")
-                .replace("min16int", "int")
-                .replace("min12int", "int");
-            normalized.push_str(&word);
-            normalized.push(' ');
+                if matches!(b, b'(' | b')' | b',') {
+                    out.push(b as char);
+                    out.push(' ');
+                    k += 1;
+                    continue;
+                }
+                let tok_start = k;
+                while k < bytes.len() {
+                    let c = bytes[k];
+                    if (c < 0x80 && c.is_ascii_whitespace()) || matches!(c, b'(' | b')' | b',') {
+                        break;
+                    }
+                    k += if c < 0x80 {
+                        1
+                    } else {
+                        let ch = line[k..].chars().next().unwrap();
+                        if ch.is_whitespace() {
+                            break;
+                        }
+                        ch.len_utf8()
+                    };
+                }
+                if k > tok_start {
+                    push_normalized_word(&line[tok_start..k], out);
+                } else {
+                    let ch = line[k..].chars().next().unwrap();
+                    k += ch.len_utf8();
+                }
+            }
+            let _ = pos;
         }
-        Some(normalized)
+        true
     }
 
     let bytes = source.as_bytes();
-    let mut seen = std::collections::HashSet::new();
-    let mut out = String::with_capacity(source.len());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut sig_buf = String::with_capacity(128);
+    let mut out = String::new();
     let mut depth = 0usize;
     // The start of the current top-level declaration (after the last `;` or `}` at depth 0).
     let mut start = 0usize;
+    let mut has_non_ws = false;
+    let mut starts_with_hash = false;
     let mut copied = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        match bytes[i] {
+        let b = bytes[i];
+        match b {
             b'{' => {
                 if depth == 0 {
                     let header = &source[start..i];
-                    if let Some(signature) = normalize(header) {
-                        if !seen.insert(signature) {
+                    if normalize_into(header, &mut sig_buf) {
+                        if seen.contains(sig_buf.as_str()) {
                             // Skip this definition: from its header to its closing brace.
                             let mut d = 0usize;
                             let mut j = i;
@@ -2993,12 +3339,18 @@ fn drop_duplicate_overloads(source: &str) -> String {
                                 }
                                 j += 1;
                             }
+                            if out.is_empty() {
+                                out.reserve(source.len());
+                            }
                             out.push_str(&source[copied..start]);
                             copied = (j + 1).min(bytes.len());
                             start = copied;
+                            has_non_ws = false;
+                            starts_with_hash = false;
                             i = copied;
                             continue;
                         }
+                        seen.insert(sig_buf.clone());
                     }
                 }
                 depth += 1;
@@ -3007,16 +3359,52 @@ fn drop_duplicate_overloads(source: &str) -> String {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     start = i + 1;
+                    has_non_ws = false;
+                    starts_with_hash = false;
                 }
             }
-            b';' if depth == 0 => start = i + 1,
-            b'\n' if depth == 0 && source[start..i].trim_start().starts_with('#') => start = i + 1,
+            b';' if depth == 0 => {
+                start = i + 1;
+                has_non_ws = false;
+                starts_with_hash = false;
+            }
+            b'\n' if depth == 0 => {
+                if starts_with_hash {
+                    start = i + 1;
+                    has_non_ws = false;
+                    starts_with_hash = false;
+                }
+            }
+            _ if depth == 0 && !has_non_ws => {
+                if b < 0x80 {
+                    if !b.is_ascii_whitespace() {
+                        has_non_ws = true;
+                        starts_with_hash = b == b'#';
+                    }
+                } else {
+                    let ch = source[i..].chars().next().unwrap();
+                    if !ch.is_whitespace() {
+                        has_non_ws = true;
+                        starts_with_hash = false;
+                    }
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
             _ => {}
         }
         i += 1;
     }
+    if out.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
     out.push_str(&source[copied..]);
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+fn drop_duplicate_overloads(source: &str) -> String {
+    drop_duplicate_overloads_cow(source).into_owned()
 }
 
 fn stage_name(kind: shaderc::ShaderKind) -> &'static str {
@@ -7686,5 +8074,37 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         assert!(compiler.compile(&prog_fixed, &[], true).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writable_globals_and_duplicate_overloads_preserve_edge_cases() {
+        // Local shadowing after an earlier write expression, parameter shadowing, cbuffer
+        // member write, and non-written globals.
+        let src = "\
+            cbuffer UnityPerMaterial {\n\
+                float4 _Tint;\n\
+                float _Unused;\n\
+            };\n\
+            float _Scale;\n\
+            void ParamShadow(float _Scale) { _Scale *= 2.0; }\n\
+            void LocalShadow() { _Unused += 1.0; float _Unused = 0.0; }\n\
+            void RealWrite() { _Tint.rgb *= _Scale; }\n";
+        let rewritten = writable_globals(src);
+        assert!(rewritten.contains("static float4 _Tint__unbound = _Tint;"));
+        assert!(!rewritten.contains("_Scale__unbound"));
+        assert!(!rewritten.contains("_Unused__unbound"));
+        assert!(rewritten.contains("_Tint__unbound.rgb *= _Scale;"));
+
+        // Duplicate overloads with many blank lines and `#line` directives before definitions.
+        let blanks = "\n".repeat(500);
+        let dup_src = format!(
+            "{blanks}#line 10 \"a.hlsl\"\nfloat Foo(float x) {{ return x; }}\n\
+             {blanks}#line 20 \"b.hlsl\"\nhalf Foo(half x) {{ return x; }}\n\
+             float Bar(float x) {{ return x; }}\n"
+        );
+        let deduped = drop_duplicate_overloads(&dup_src);
+        assert!(deduped.contains("float Foo(float x)"));
+        assert!(!deduped.contains("half Foo(half x)"));
+        assert!(deduped.contains("float Bar(float x)"));
     }
 }

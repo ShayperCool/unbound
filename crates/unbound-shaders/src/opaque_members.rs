@@ -12,7 +12,9 @@
 //! expands to such a call of core's `UnityBuildTexture2DStructInternal`), in every target,
 //! including the Visual Effect Graph's.
 
-use crate::scopes::{Kind, Token, edit, matching, text, tokens};
+#[cfg(test)]
+use crate::scopes::tokens;
+use crate::scopes::{Kind, Token, edit, matching, text};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -27,16 +29,18 @@ fn opaque_type(name: &str) -> bool {
 /// The prefix of the locals the calls become.
 const LOCAL: &str = "unbound_opaque_";
 
-/// The source with each such call's uses read from a local of its function.
-pub(crate) fn opaque_members(source: &str) -> String {
-    let toks = tokens(source);
-    let structs = opaque_structs(source, &toks);
-    if structs.is_empty() {
-        return source.to_string();
+/// The source with each such call's uses read from a local of its function; `None` when unchanged.
+pub(crate) fn opaque_members_with_tokens(source: &str, toks: &[Token]) -> Option<String> {
+    if !source.contains("struct") {
+        return None;
     }
-    let returning = functions_returning(source, &toks, &structs);
+    let structs = opaque_structs(source, toks);
+    if structs.is_empty() {
+        return None;
+    }
+    let returning = functions_returning(source, toks, &structs);
     if returning.is_empty() {
-        return source.to_string();
+        return None;
     }
     let punct = |k: usize, p: &str| {
         toks.get(k)
@@ -45,9 +49,9 @@ pub(crate) fn opaque_members(source: &str) -> String {
     let mut removed = Vec::new();
     let mut inserts = Vec::new();
     let mut count = 0usize;
-    for body in bodies(source, &toks) {
-        let mut locals = declared(source, &toks, body.open, body.close);
-        locals.extend(written_parameters(source, &toks, body.params, body.open));
+    for body in bodies(source, toks) {
+        let mut locals = declared(source, toks, body.open, body.close);
+        locals.extend(written_parameters(source, toks, body.params, body.open));
         // Per call text, its local.
         let mut hoisted: HashMap<String, String> = HashMap::new();
         let mut declarations = String::new();
@@ -57,7 +61,7 @@ pub(crate) fn opaque_members(source: &str) -> String {
             let returned = (t.kind == Kind::Word && punct(k + 1, "("))
                 .then(|| returning.get(text(source, t)))
                 .flatten();
-            let close = returned.and_then(|_| matching(source, &toks, k + 1));
+            let close = returned.and_then(|_| matching(source, toks, k + 1));
             let (Some(ty), Some(close)) = (returned, close) else {
                 k += 1;
                 continue;
@@ -98,9 +102,18 @@ pub(crate) fn opaque_members(source: &str) -> String {
         }
     }
     if removed.is_empty() {
+        return None;
+    }
+    Some(edit(source, removed, inserts))
+}
+
+#[cfg(test)]
+pub(crate) fn opaque_members(source: &str) -> String {
+    if !source.contains("struct") {
         return source.to_string();
     }
-    edit(source, removed, inserts)
+    let toks = tokens(source);
+    opaque_members_with_tokens(source, &toks).unwrap_or_else(|| source.to_string())
 }
 
 /// Top-level structs with texture or sampler members.

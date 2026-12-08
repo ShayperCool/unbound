@@ -230,26 +230,49 @@ fn item_removal(toks: &[Token], items: &[Range<usize>], i: usize) -> Range<usize
 }
 
 /// The source with every call that gives a counter buffer parameter a global buffer calling a
-/// copy of its function made for that buffer.
+/// copy of its function made for that buffer; `None` when unchanged.
+pub(crate) fn buffer_parameters_with_tokens(source: &str, toks: &[Token]) -> Option<String> {
+    if !COUNTER_BUFFER_TYPES.iter().any(|t| source.contains(t)) {
+        return None;
+    }
+    let (functions, globals) = declarations(source, toks);
+    if functions.is_empty() {
+        return None;
+    }
+    let mut current: Option<String> = specialize_with(source, toks, &functions, &globals);
+    if let Some(ref mut owned) = current {
+        for _ in 1..MAX_ROUNDS {
+            let next_toks = tokens(owned);
+            let (fns, globs) = declarations(owned, &next_toks);
+            match specialize_with(owned, &next_toks, &fns, &globs) {
+                Some(next) => *owned = next,
+                None => break,
+            }
+        }
+    }
+    match current {
+        Some(owned) => Some(drop_uncalled(&owned).unwrap_or(owned)),
+        None => drop_uncalled_with_tokens(source, toks, &functions),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn buffer_parameters(source: &str) -> String {
     if !COUNTER_BUFFER_TYPES.iter().any(|t| source.contains(t)) {
         return source.to_string();
     }
-    let mut source = source.to_string();
-    for _ in 0..MAX_ROUNDS {
-        match specialize(&source) {
-            Some(next) => source = next,
-            None => break,
-        }
-    }
-    drop_uncalled(&source)
+    let toks = tokens(source);
+    buffer_parameters_with_tokens(source, &toks).unwrap_or_else(|| source.to_string())
 }
 
 /// One round: the copies the calls with global buffers need, and those calls renamed. `None`
 /// when no call can be resolved.
-fn specialize(source: &str) -> Option<String> {
-    let toks = tokens(source);
-    let (functions, globals) = declarations(source, &toks);
+fn specialize_with(
+    source: &str,
+    toks: &[Token],
+    functions: &[Function<'_>],
+    globals: &HashSet<&str>,
+) -> Option<String> {
     let definitions: Vec<&Function> = functions.iter().filter(|f| f.defined).collect();
     if definitions.is_empty() || globals.is_empty() {
         return None;
@@ -259,8 +282,8 @@ fn specialize(source: &str) -> Option<String> {
     let mut inserts = Vec::new();
     // Each copy made once: (function, the globals of its buffer parameters) -> its name.
     let mut copies: BTreeMap<(usize, Vec<&str>), String> = BTreeMap::new();
-    for call in calls(source, &toks, &names) {
-        let Some((_, f)) = callee(source, &toks, &functions, &call) else {
+    for call in calls(source, toks, &names) {
+        let Some((_, f)) = callee(source, toks, functions, &call) else {
             continue;
         };
         // The definition the call's declaration stands for.
@@ -289,9 +312,9 @@ fn specialize(source: &str) -> Option<String> {
             let name = format!("{}_of_{}", f.name, given.join("_"));
             // The copy stands before the function that calls it, where the buffer is declared
             // already; a function defined after its caller keeps its place, declared before.
-            let caller = enclosing_item(source, &toks, call.name_token);
+            let caller = enclosing_item(source, toks, call.name_token);
             let at = toks[caller].start;
-            let (copy, declaration) = copy_of(source, &toks, f, &name, &given);
+            let (copy, declaration) = copy_of(source, toks, f, &name, &given);
             if f.item < caller {
                 inserts.push((at, copy));
             } else {
@@ -304,7 +327,7 @@ fn specialize(source: &str) -> Option<String> {
         inserts.push((toks[call.name_token].start, name.clone()));
         for (i, (_, buffer)) in f.params.iter().enumerate() {
             if buffer.is_some() {
-                removed.push(item_removal(&toks, &call.args, i));
+                removed.push(item_removal(toks, &call.args, i));
             }
         }
     }
@@ -368,17 +391,27 @@ fn copy_of(
 
 /// The source without the functions taking counter buffers that nothing calls any more (each
 /// call resolved to a copy), with their declarations.
-fn drop_uncalled(source: &str) -> String {
-    let mut source = source.to_string();
-    loop {
-        let toks = tokens(&source);
-        let (functions, _) = declarations(&source, &toks);
+fn drop_uncalled(source: &str) -> Option<String> {
+    let toks = tokens(source);
+    let (functions, _) = declarations(source, &toks);
+    drop_uncalled_with_tokens(source, &toks, &functions)
+}
+
+fn drop_uncalled_with_tokens(
+    source: &str,
+    first_toks: &[Token],
+    first_functions: &[Function<'_>],
+) -> Option<String> {
+    let remove_once = |src: &str, toks: &[Token], functions: &[Function<'_>]| -> Option<String> {
+        if functions.is_empty() {
+            return None;
+        }
         let names: HashSet<&str> = functions.iter().map(|f| f.name).collect();
         let mut called = vec![false; functions.len()];
-        for call in calls(&source, &toks, &names) {
+        for call in calls(src, toks, &names) {
             // A call no single function answers keeps every function of its name.
-            let name = text(&source, &toks[call.name_token]);
-            match callee(&source, &toks, &functions, &call) {
+            let name = text(src, &toks[call.name_token]);
+            match callee(src, toks, functions, &call) {
                 Some((_, f)) => {
                     let inside = functions
                         .iter()
@@ -404,10 +437,16 @@ fn drop_uncalled(source: &str) -> String {
             .filter(|(_, called)| !**called)
             .map(|(f, _)| toks[f.item].start..toks[f.last].end)
             .collect();
-        if removed.is_empty() {
-            return source;
+        (!removed.is_empty()).then(|| edit(src, removed, Vec::new()))
+    };
+    let mut current = remove_once(source, first_toks, first_functions)?;
+    loop {
+        let toks = tokens(&current);
+        let (functions, _) = declarations(&current, &toks);
+        match remove_once(&current, &toks, &functions) {
+            Some(next) => current = next,
+            None => return Some(current),
         }
-        source = edit(&source, removed, Vec::new());
     }
 }
 

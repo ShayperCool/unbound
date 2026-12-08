@@ -103,11 +103,13 @@ fn in_buffers(source: &str) -> HashSet<&str> {
 
 /// `source` with every struct declared without members given one ([`FILLER`]), but those that
 /// may lie in a buffer's memory ([`in_buffers`]).
-pub(crate) fn empty_structs(source: &str) -> String {
-    let kept = in_buffers(source);
+pub(crate) fn empty_structs_cow(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source.contains("struct") {
+        return std::borrow::Cow::Borrowed(source);
+    }
     let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut copied = 0;
+    // Collect candidate empty structs first; skip the `in_buffers` scan entirely when none exist.
+    let mut candidates: Vec<(&str, usize, usize)> = Vec::new();
     let mut at = 0;
     while let Some(found) = source[at..].find("struct") {
         let start = at + found;
@@ -129,7 +131,7 @@ pub(crate) fn empty_structs(source: &str) -> String {
             + source[name_start..]
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .unwrap_or(source.len() - name_start);
-        if name_end == name_start || kept.contains(&source[name_start..name_end]) {
+        if name_end == name_start {
             continue;
         }
         let after_name = source[name_end..].trim_start();
@@ -142,15 +144,39 @@ pub(crate) fn empty_structs(source: &str) -> String {
         if !inside[body_len..].starts_with('}') {
             continue;
         }
+        let close = open + 1 + body_len;
+        candidates.push((&source[name_start..name_end], open, close));
+        at = close;
+    }
+    if candidates.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let kept = in_buffers(source);
+    let mut out = String::new();
+    let mut copied = 0;
+    for (name, open, close) in candidates {
+        if kept.contains(name) {
+            continue;
+        }
+        if out.is_empty() {
+            out.reserve(source.len() + FILLER.len() + 2);
+        }
         out.push_str(&source[copied..=open]);
         out.push(' ');
         out.push_str(FILLER);
         out.push(' ');
-        copied = open + 1 + body_len;
-        at = copied;
+        copied = close;
+    }
+    if out.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
     }
     out.push_str(&source[copied..]);
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+pub(crate) fn empty_structs(source: &str) -> String {
+    empty_structs_cow(source).into_owned()
 }
 
 #[cfg(test)]

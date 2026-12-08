@@ -13,11 +13,24 @@ pub(crate) fn calls_frexp(source: &str) -> bool {
 
 /// The source with each `frexp` call made a call of a helper that takes an integer or a float
 /// exponent variable, and each `ldexp(x, e)` written as `((x) * exp2(e))`.
-pub(crate) fn exponent_calls(source: &str) -> String {
-    let frexps: Vec<usize> = calls(source, "frexp").collect();
-    let ldexps: Vec<usize> = calls(source, "ldexp").collect();
+pub(crate) fn exponent_calls_cow(source: &str) -> std::borrow::Cow<'_, str> {
+    let has_frexp = source.contains("frexp");
+    let has_ldexp = source.contains("ldexp");
+    if !has_frexp && !has_ldexp {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let frexps: Vec<usize> = if has_frexp {
+        calls(source, "frexp").collect()
+    } else {
+        Vec::new()
+    };
+    let ldexps: Vec<usize> = if has_ldexp {
+        calls(source, "ldexp").collect()
+    } else {
+        Vec::new()
+    };
     if frexps.is_empty() && ldexps.is_empty() {
-        return source.to_string();
+        return std::borrow::Cow::Borrowed(source);
     }
     let bytes = source.as_bytes();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
@@ -39,7 +52,7 @@ pub(crate) fn exponent_calls(source: &str) -> String {
     }
     edits.sort_by_key(|e| e.0);
     let mut out = String::with_capacity(source.len() + 2048);
-    if source.contains("frexp") {
+    if has_frexp {
         out.push_str(&helpers());
     }
     let mut copied = 0;
@@ -53,7 +66,12 @@ pub(crate) fn exponent_calls(source: &str) -> String {
         copied = end;
     }
     out.push_str(&source[copied..]);
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+#[cfg(test)]
+pub(crate) fn exponent_calls(source: &str) -> String {
+    exponent_calls_cow(source).into_owned()
 }
 
 /// Where `name(` is called: the name as an identifier (not a member), followed by `(`.

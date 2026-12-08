@@ -58,7 +58,10 @@ fn integer_literal(word: &str) -> Option<u64> {
 /// The source with each integer or boolean literal that is the whole operand of a cast to a
 /// float matrix (`(float4x4)0`, `(half3x3)(-1)`, `(float2x2)true`) written as a float literal
 /// of its value.
-pub(crate) fn matrix_literal_casts(source: &str) -> String {
+pub(crate) fn matrix_literal_casts(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source.contains('(') || !source.contains('x') {
+        return std::borrow::Cow::Borrowed(source);
+    }
     let toks = tokens(source);
     let punct = |k: usize, p: &str| {
         toks.get(k)
@@ -99,9 +102,9 @@ pub(crate) fn matrix_literal_casts(source: &str) -> String {
         k = j.max(k + 1);
     }
     if removed.is_empty() {
-        return source.to_string();
+        return std::borrow::Cow::Borrowed(source);
     }
-    edit(source, removed, inserts)
+    std::borrow::Cow::Owned(edit(source, removed, inserts))
 }
 
 #[cfg(test)]
