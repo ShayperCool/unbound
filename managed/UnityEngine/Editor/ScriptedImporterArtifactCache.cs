@@ -57,12 +57,14 @@ namespace Unbound.Runtime
             Saves = 0;
             Skips = 0;
             CorruptRecoveries = 0;
+            s_ForcedReimportGuids.Clear();
             ClearSessionMemo();
         }
 
         [ThreadStatic] static int s_BypassDepth;
         [ThreadStatic] static Stack<DependencyRecorder> s_Recorders;
         static readonly HashSet<string> s_LoggedSkips = new HashSet<string>(StringComparer.Ordinal);
+        static readonly HashSet<string> s_ForcedReimportGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         internal static bool IsBypassing => s_BypassDepth > 0 || !Enabled;
         internal static bool IsRecording => s_Recorders != null && s_Recorders.Count > 0;
@@ -217,13 +219,32 @@ namespace Unbound.Runtime
             return Path.Combine(root, prefix, $"{clean}_{(int)EditorUserBuildSettingsInfo.ActiveBuildTarget}.bin");
         }
 
-        internal static void InvalidateAsset(string guid)
+        internal static bool InvalidateAsset(string guid)
         {
             ClearSessionMemo();
             var path = CacheFilePath(guid);
-            if (string.IsNullOrEmpty(path)) return;
-            try { if (File.Exists(path)) File.Delete(path); }
-            catch (Exception) { }
+            if (string.IsNullOrEmpty(path)) return true;
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+                return true;
+            }
+            catch (Exception)
+            {
+                return !File.Exists(path);
+            }
+        }
+
+        /// <summary>Invalidates <paramref name="guid"/> on disk for an explicit reimport (e.g.
+        /// <see cref="AssetImporter.SaveAndReimport"/>, <see cref="AssetImporterEditor.SaveChanges"/>,
+        /// or <see cref="AssetDatabase.ImportAsset(string, ImportAssetOptions)"/>). If removing the
+        /// on-disk cache file fails, records a one-shot in-memory bypass so the next load still
+        /// executes <see cref="ScriptedImporter.OnImportAsset"/>.</summary>
+        internal static void InvalidateForReimport(string guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return;
+            if (!InvalidateAsset(guid))
+                s_ForcedReimportGuids.Add(guid);
         }
 
         internal static int ImporterVersionOf(Type importerType)
@@ -314,8 +335,14 @@ namespace Unbound.Runtime
         internal static bool TryLoad(AssetDatabaseRuntime.AssetInfo info, Type importerType, out LoadedFile file)
         {
             file = null;
+            bool forced = !string.IsNullOrEmpty(info?.Guid) && s_ForcedReimportGuids.Remove(info.Guid);
             if (IsBypassing || info == null || importerType == null || string.IsNullOrEmpty(info.Guid) || string.IsNullOrEmpty(info.File))
                 return false;
+            if (forced)
+            {
+                Misses++;
+                return false;
+            }
             var cachePath = CacheFilePath(info.Guid);
             if (string.IsNullOrEmpty(cachePath) || !File.Exists(cachePath))
             {
@@ -373,6 +400,8 @@ namespace Unbound.Runtime
             LoadedFile file,
             DependencyRecorder recorded)
         {
+            if (info != null && !string.IsNullOrEmpty(info.Guid))
+                s_ForcedReimportGuids.Remove(info.Guid);
             if (!Enabled || info == null || importerType == null || file == null || recorded == null)
                 return;
             if (string.IsNullOrEmpty(info.Guid) || string.IsNullOrEmpty(info.File))
@@ -654,6 +683,7 @@ namespace Unbound.Runtime
             if (!TryResolveScriptedAsset(depGuid, out var depInfo, out var depImporterType))
                 return false;
             isScripted = true;
+            if (s_ForcedReimportGuids.Contains(depGuid)) return true;
             if (validatedStamps != null && validatedStamps.TryGetValue(depGuid, out var cachedStamp))
             {
                 stamp = cachedStamp;
@@ -848,6 +878,7 @@ namespace Unbound.Runtime
             HashSet<string> visited)
         {
             if (string.IsNullOrEmpty(expectedStamp)) return false;
+            if (s_ForcedReimportGuids.Contains(depGuid)) return false;
             if (validatedStamps != null && validatedStamps.TryGetValue(depGuid, out var memoStamp)
                 && string.Equals(memoStamp, expectedStamp, StringComparison.Ordinal))
                 return true;

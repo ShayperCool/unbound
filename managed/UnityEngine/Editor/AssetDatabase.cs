@@ -1454,8 +1454,9 @@ namespace UnityEditor
         {
             AssetDatabaseRuntime.ImportedInSession(guid);
             AssetPostprocessing.ForgetPreprocessed(GUIDToAssetPath(guid));
-            using (ScriptedImporterArtifactCache.BypassScope())
-                AssetDatabaseRuntime.LoadFile(guid);
+            ScriptedImporterArtifactCache.InvalidateForReimport(guid);
+            VisualEffectCompiledCache.InvalidateForReimport(guid);
+            AssetDatabaseRuntime.LoadFile(guid);
         }
 
         [Unbound.EditorFaithful("Unbound keeps no asset files open")]

@@ -148,6 +148,19 @@ namespace UnityEngine.Tests
             public override void OnImportAsset(AssetImportContext ctx) { }
         }
 
+        [ScriptedImporter(1, "siaccount")]
+        sealed class CountingScriptedImporter : ScriptedImporter
+        {
+            public int ImportCount;
+            public override void OnImportAsset(AssetImportContext ctx)
+            {
+                ImportCount++;
+                var asset = new TextAsset("import-" + ImportCount) { name = Path.GetFileNameWithoutExtension(ctx.assetPath) };
+                ctx.AddObjectToAsset("main", asset);
+                ctx.SetMainObject(asset);
+            }
+        }
+
         interface IPolyNode { string Describe(); }
 
         [Serializable]
@@ -917,6 +930,226 @@ namespace UnityEngine.Tests
                 Assert.False(VisualEffectCompiledCache.TryLoad(info, out _));
                 Assert.Equal(1, VisualEffectCompiledCache.CorruptRecoveries);
                 Assert.False(File.Exists(cachePath));
+            }
+            finally
+            {
+                VisualEffectResource.onCompileResource = prevCompileHook;
+            }
+        }
+
+        LoadedFile ImportOrLoadCached(AssetDatabaseRuntime.AssetInfo info, CountingScriptedImporter importer)
+        {
+            if (ScriptedImporterArtifactCache.TryLoad(info, typeof(CountingScriptedImporter), out var cached))
+            {
+                TrackAll(cached);
+                return cached;
+            }
+            var ctx = new AssetImportContext(info.Path);
+            ScriptedImporterArtifactCache.DependencyRecorder recorded;
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(info.Guid, info.Path))
+            {
+                recorded = scope.Recorder;
+                importer.OnImportAsset(ctx);
+            }
+            var file = new LoadedFile { Guid = info.Guid, Path = info.Path, MainObject = ctx.mainObject };
+            foreach (var (id, obj) in ctx.m_Objects)
+                file.Objects[ScriptedImports.FileId(id, obj)] = obj;
+            TrackAll(file);
+            ScriptedImporterArtifactCache.TrySave(info, typeof(CountingScriptedImporter), importer, file, recorded);
+            return file;
+        }
+
+        [Fact]
+        public void SaveAndReimportRerunsScriptedImporterWhenUnchangedAndRefreshesCache()
+        {
+            const string guid = "d0000000000000000000000000000001";
+            const string path = "Assets/Counted.siaccount";
+            var info = CreateAssetOnDisk(path, guid, "same-source-bytes");
+            using var listing = AssetDatabase.ListForTests(
+                "[{\"guid\":\"" + guid + "\",\"path\":\"" + path + "\",\"kind\":\"scripted\"}]");
+
+            CountingScriptedImporter importer;
+            using (ObjectRegistry.AsAssets())
+                importer = (CountingScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(CountingScriptedImporter));
+            Track(importer);
+            importer.m_AssetPath = path;
+
+            // 1. Cold import runs OnImportAsset once and populates the cache.
+            var first = ImportOrLoadCached(info, importer);
+            Assert.Equal(1, importer.ImportCount);
+            Assert.Equal("import-1", Assert.IsType<TextAsset>(first.MainObject).text);
+            Assert.Equal(1, ScriptedImporterArtifactCache.Saves);
+
+            // 2. Subsequent unchanged cold-process load hits the cache without running OnImportAsset.
+            var warm = ImportOrLoadCached(info, importer);
+            Assert.Equal(1, importer.ImportCount);
+            Assert.Equal(1, ScriptedImporterArtifactCache.Hits);
+            Assert.Equal("import-1", Assert.IsType<TextAsset>(warm.MainObject).text);
+
+            // 3. Explicit SaveAndReimport() with unchanged source + .meta bytes MUST re-run OnImportAsset
+            //    (as in ScriptedImporterEditor.SaveChanges / AssetImporter.SaveAndReimport).
+            importer.SaveAndReimport();
+            var second = ImportOrLoadCached(info, importer);
+            Assert.Equal(2, importer.ImportCount);
+            Assert.Equal("import-2", Assert.IsType<TextAsset>(second.MainObject).text);
+
+            // 4. A second consecutive SaveAndReimport() with unchanged bytes MUST re-run again.
+            importer.SaveAndReimport();
+            var third = ImportOrLoadCached(info, importer);
+            Assert.Equal(3, importer.ImportCount);
+            Assert.Equal("import-3", Assert.IsType<TextAsset>(third.MainObject).text);
+
+            // 5. Subsequent cold-process / startup load after forced reimport hits the refreshed cache.
+            int hitsBefore = ScriptedImporterArtifactCache.Hits;
+            var warmAfterReimport = ImportOrLoadCached(info, importer);
+            Assert.Equal(3, importer.ImportCount);
+            Assert.Equal(hitsBefore + 1, ScriptedImporterArtifactCache.Hits);
+            Assert.Equal("import-3", Assert.IsType<TextAsset>(warmAfterReimport.MainObject).text);
+
+            // 6. Verify the same contract holds under an unmeasured release family (6000.3.0f1).
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var unmeasuredFirst = ImportOrLoadCached(info, importer);
+                Assert.Equal(4, importer.ImportCount);
+                Assert.Equal("import-4", Assert.IsType<TextAsset>(unmeasuredFirst.MainObject).text);
+
+                importer.SaveAndReimport();
+                var unmeasuredReimported = ImportOrLoadCached(info, importer);
+                Assert.Equal(5, importer.ImportCount);
+                Assert.Equal("import-5", Assert.IsType<TextAsset>(unmeasuredReimported.MainObject).text);
+
+                int unmeasuredHitsBefore = ScriptedImporterArtifactCache.Hits;
+                var unmeasuredWarm = ImportOrLoadCached(info, importer);
+                Assert.Equal(5, importer.ImportCount);
+                Assert.Equal(unmeasuredHitsBefore + 1, ScriptedImporterArtifactCache.Hits);
+                Assert.Equal("import-5", Assert.IsType<TextAsset>(unmeasuredWarm.MainObject).text);
+            }
+        }
+
+        [Fact]
+        public void ImportAssetForceUpdateInvalidatesTargetWithoutInvalidatingUnrelatedOrUnloadedAssets()
+        {
+            const string guidA = "d0000000000000000000000000000002";
+            const string guidB = "d0000000000000000000000000000003";
+            const string guidSo = "d0000000000000000000000000000004";
+            const string pathA = "Assets/ForcedA.siaccount";
+            const string pathB = "Assets/UnrelatedB.siaccount";
+            const string pathSo = "Assets/UnloadableSo.siactest";
+
+            var infoA = CreateAssetOnDisk(pathA, guidA, "asset-a");
+            var infoB = CreateAssetOnDisk(pathB, guidB, "asset-b");
+            var infoSo = CreateAssetOnDisk(pathSo, guidSo, "asset-so");
+            using var listing = AssetDatabase.ListForTests(
+                "[{\"guid\":\"" + guidA + "\",\"path\":\"" + pathA + "\",\"kind\":\"scripted\"},"
+                + "{\"guid\":\"" + guidB + "\",\"path\":\"" + pathB + "\",\"kind\":\"scripted\"},"
+                + "{\"guid\":\"" + guidSo + "\",\"path\":\"" + pathSo + "\",\"kind\":\"scripted\"}]");
+            AssetDatabase.SetRootsForTests(("Assets", true));
+
+            CountingScriptedImporter impA, impB;
+            using (ObjectRegistry.AsAssets())
+            {
+                impA = (CountingScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(CountingScriptedImporter));
+                impB = (CountingScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(CountingScriptedImporter));
+            }
+            Track(impA);
+            Track(impB);
+            impA.m_AssetPath = pathA;
+            impB.m_AssetPath = pathB;
+
+            try
+            {
+                // Populate caches for A and B.
+                ImportOrLoadCached(infoA, impA);
+                ImportOrLoadCached(infoB, impB);
+                Assert.Equal(1, impA.ImportCount);
+                Assert.Equal(1, impB.ImportCount);
+
+                // Force-reimporting A via AssetDatabase.ImportAsset(pathA, ForceUpdate) invalidates A's cache
+                // even when source and .meta bytes are unchanged, while leaving B's cache intact.
+                AssetDatabase.ImportAsset(pathA, ImportAssetOptions.ForceUpdate);
+
+                var reimportedA = ImportOrLoadCached(infoA, impA);
+                Assert.Equal(2, impA.ImportCount);
+                Assert.Equal("import-2", Assert.IsType<TextAsset>(reimportedA.MainObject).text);
+
+                // Unrelated B still hits cache without re-running OnImportAsset.
+                int hitsBeforeB = ScriptedImporterArtifactCache.Hits;
+                var cachedB = ImportOrLoadCached(infoB, impB);
+                Assert.Equal(1, impB.ImportCount);
+                Assert.Equal(hitsBeforeB + 1, ScriptedImporterArtifactCache.Hits);
+                Assert.Equal("import-1", Assert.IsType<TextAsset>(cachedB.MainObject).text);
+
+                // Subsequent warm load of A hits the updated artifact from the forced reimport.
+                int hitsBeforeA = ScriptedImporterArtifactCache.Hits;
+                var warmA = ImportOrLoadCached(infoA, impA);
+                Assert.Equal(2, impA.ImportCount);
+                Assert.Equal(hitsBeforeA + 1, ScriptedImporterArtifactCache.Hits);
+                Assert.Equal("import-2", Assert.IsType<TextAsset>(warmA.MainObject).text);
+
+                // Control: Resources.UnloadAsset of a single-ScriptableObject scripted asset evicts RAM
+                // without deleting or invalidating the persistent artifact cache.
+                var so = Track(ScriptableObject.CreateInstance<CyclicPayloadAsset>());
+                so.name = "UnloadableSo";
+                so.Tag = "keep-cached";
+                so.IsPersistentAsset = true;
+                var soFile = AssetDatabaseRuntime.Adopt(guidSo, pathSo, so, 11400001);
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidSo, pathSo))
+                    ScriptedImporterArtifactCache.TrySave(infoSo, typeof(TestImporterV1), null, soFile, scope.Recorder);
+                Assert.True(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guidSo)));
+
+                Resources.UnloadAsset(so);
+                Assert.False(AssetDatabaseRuntime.IsLoaded(guidSo));
+                Assert.True(ScriptedImporterArtifactCache.TryLoad(infoSo, typeof(TestImporterV1), out var reloadedSo));
+                TrackAll(reloadedSo);
+                Assert.Equal("keep-cached", Assert.IsType<CyclicPayloadAsset>(reloadedSo.MainObject).Tag);
+            }
+            finally
+            {
+                AssetDatabase.SetRootsForTests(null);
+                AssetDatabaseRuntime.Invalidate(guidA);
+                AssetDatabaseRuntime.Invalidate(guidB);
+                AssetDatabaseRuntime.Invalidate(guidSo);
+            }
+        }
+
+        [Fact]
+        public void InvalidateForReimportClearsVisualEffectCompiledCacheWhenUnchanged()
+        {
+            var prevCompileHook = VisualEffectResource.onCompileResource;
+            VisualEffectResource.onCompileResource = _ => { };
+            const string guid = "d0000000000000000000000000000005";
+            const string path = "Assets/ReimportSpark.vfx";
+            try
+            {
+                var info = CreateAssetOnDisk(path, guid, "%YAML 1.1\n# vfx-same\n");
+                info.Kind = "vfx";
+                var data = new VisualEffectCompiledData { CompiledVersion = 4 };
+                data.Seal();
+                var asset = Track(VisualEffectAsset.Create());
+                asset.name = "ReimportSpark";
+                asset.IsPersistentAsset = true;
+                asset.m_Data = data;
+                asset.m_Imported = Array.Empty<Object>();
+                var resource = Track(new VisualEffectResource { m_Object = asset, m_AssetGuid = guid });
+                EditorUtility.ClearDirty(resource);
+                var srcFile = new LoadedFile { Guid = guid, Path = path, MainObject = asset };
+                srcFile.Objects[VisualEffectImports.AssetFileId] = asset;
+
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, path))
+                    VisualEffectCompiledCache.TrySave(info, resource, asset, srcFile, scope.Recorder);
+                Assert.True(VisualEffectCompiledCache.TryLoad(info, out var hit1));
+                TrackAll(hit1);
+
+                // Explicit AssetDatabaseRuntime.Invalidate(guid) (as called by VisualEffectImporter.SaveAndReimport)
+                // invalidates the compiled cache even when source and .meta bytes are unchanged.
+                AssetDatabaseRuntime.Invalidate(guid);
+                Assert.False(VisualEffectCompiledCache.TryLoad(info, out _));
+
+                // Re-saving restores warm cache hits.
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, path))
+                    VisualEffectCompiledCache.TrySave(info, resource, asset, srcFile, scope.Recorder);
+                Assert.True(VisualEffectCompiledCache.TryLoad(info, out var hit2));
+                TrackAll(hit2);
             }
             finally
             {

@@ -38,6 +38,8 @@ namespace Unbound.Runtime
         internal static int Skips;
         internal static int CorruptRecoveries;
 
+        static readonly HashSet<string> s_ForcedReimportGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         internal static void ResetStats()
         {
             Hits = 0;
@@ -45,6 +47,7 @@ namespace Unbound.Runtime
             Saves = 0;
             Skips = 0;
             CorruptRecoveries = 0;
+            s_ForcedReimportGuids.Clear();
         }
 
         enum ValueKind : byte
@@ -85,12 +88,26 @@ namespace Unbound.Runtime
                 $"{clean}_{(int)EditorUserBuildSettingsInfo.ActiveBuildTarget}.bin");
         }
 
-        internal static void Invalidate(string guid)
+        internal static bool Invalidate(string guid)
         {
             var path = CacheFilePath(guid);
-            if (string.IsNullOrEmpty(path)) return;
-            try { if (File.Exists(path)) File.Delete(path); }
-            catch (Exception) { }
+            if (string.IsNullOrEmpty(path)) return true;
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+                return true;
+            }
+            catch (Exception)
+            {
+                return !File.Exists(path);
+            }
+        }
+
+        internal static void InvalidateForReimport(string guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return;
+            if (!Invalidate(guid))
+                s_ForcedReimportGuids.Add(guid);
         }
 
         static string ComputeCompositeKey(AssetDatabaseRuntime.AssetInfo info, Dictionary<string, string> hashMemo)
@@ -118,6 +135,7 @@ namespace Unbound.Runtime
         internal static bool TryLoad(AssetDatabaseRuntime.AssetInfo info, out LoadedFile file)
         {
             file = null;
+            bool forced = !string.IsNullOrEmpty(info?.Guid) && s_ForcedReimportGuids.Remove(info.Guid);
             if (!Enabled || ScriptedImporterArtifactCache.IsBypassing || info == null
                 || string.IsNullOrEmpty(info.Guid) || string.IsNullOrEmpty(info.File))
                 return false;
@@ -125,6 +143,11 @@ namespace Unbound.Runtime
                 return false;
             if (VisualEffectResource.onCompileResource == null)
                 return false;
+            if (forced)
+            {
+                Misses++;
+                return false;
+            }
 
             var cachePath = CacheFilePath(info.Guid);
             if (string.IsNullOrEmpty(cachePath) || !File.Exists(cachePath))
@@ -271,6 +294,8 @@ namespace Unbound.Runtime
             LoadedFile file,
             ScriptedImporterArtifactCache.DependencyRecorder recorded)
         {
+            if (info != null && !string.IsNullOrEmpty(info.Guid))
+                s_ForcedReimportGuids.Remove(info.Guid);
             if (!Enabled || info == null || resource == null || asset == null || file == null || recorded == null)
                 return;
             if (!info.Path.EndsWith(VisualEffectResource.Extension, StringComparison.OrdinalIgnoreCase))

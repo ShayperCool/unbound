@@ -1862,7 +1862,7 @@ namespace Unbound.Runtime
             switch (canonical)
             {
                 case ScriptableObject when aloneInFile:
-                    Invalidate(guid);
+                    Invalidate(guid, invalidateArtifactCache: false);
                     DestroyWhileUnloading(canonical);
                     return true;
                 case ScriptableObject when Compat.UnloadAssetKindsMeasured:
@@ -2542,10 +2542,11 @@ namespace Unbound.Runtime
             if (sharedTexture != null) s_ReimportTextureHandles[guid] = sharedTexture.m_NativeHandle;
             LoadedFile fresh;
             Dictionary<(string, long), Object> registered;
+            ScriptedImporterArtifactCache.InvalidateForReimport(guid);
+            VisualEffectCompiledCache.InvalidateForReimport(guid);
             try
             {
-                using (ScriptedImporterArtifactCache.BypassScope())
-                    (fresh, registered) = ReadFileAgain(guid);
+                (fresh, registered) = ReadFileAgain(guid);
             }
             finally { s_ReimportTextureHandles.Remove(guid); }
             var kept = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
@@ -3513,12 +3514,19 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Forgets one file so that the next load reads it again (hot reload of content);
-        /// that load is an import of this session.</summary>
-        internal static void Invalidate(string guid)
+        /// that load is an import of this session. When <paramref name="invalidateArtifactCache"/>
+        /// is true (explicit reimports, overwrites, deletions), also clears any persisted scripted
+        /// or compiled-VFX artifact cache entry so the next load re-executes the importer.</summary>
+        internal static void Invalidate(string guid, bool invalidateArtifactCache = true)
         {
             UnityEditor.Presets.Preset.ResetDefaultsCache();
             UnityEditor.MonoScript.ResetMetaIconCache(guid);
             ImportedInSession(guid);
+            if (invalidateArtifactCache && !string.IsNullOrEmpty(guid))
+            {
+                ScriptedImporterArtifactCache.InvalidateForReimport(guid);
+                VisualEffectCompiledCache.InvalidateForReimport(guid);
+            }
             if (s_Files.Remove(guid, out var file))
             {
                 if (file != null)
