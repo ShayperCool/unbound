@@ -1,8 +1,16 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.Rendering;
+using Object = UnityEngine.Object;
 
 namespace Unbound.Runtime
 {
@@ -22,9 +30,99 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class MaterialValidation
     {
-        static readonly Dictionary<string, Type> s_Editors = new Dictionary<string, Type>(StringComparer.Ordinal);
+        internal const int CacheFormatVersion = 1;
+        const string CacheFileName = "material-validation-cache.json";
+        const int MaxVariantChainDepth = 16;
 
-        internal static void ClearCache() => s_Editors.Clear();
+        sealed class EditorEntry
+        {
+            internal readonly Type Type;
+            internal readonly bool IsBuiltin;
+            internal readonly bool HasValidation;
+            internal readonly bool IsStub;
+            internal readonly bool IsCacheablePure;
+            internal readonly string AssemblyFingerprint;
+
+            internal EditorEntry(Type type, bool isBuiltin, bool hasValidation, bool isStub, bool isCacheablePure, string assemblyFingerprint)
+            {
+                Type = type;
+                IsBuiltin = isBuiltin;
+                HasValidation = hasValidation;
+                IsStub = isStub;
+                IsCacheablePure = isCacheablePure;
+                AssemblyFingerprint = assemblyFingerprint;
+            }
+        }
+
+        sealed class LoadedStamp
+        {
+            internal readonly string AssetPath;
+            internal readonly string Guid;
+            internal readonly int Version;
+            internal readonly string Name;
+            internal readonly HideFlags HideFlags;
+            internal readonly Shader Shader;
+            internal readonly Material Parent;
+
+            internal LoadedStamp(Material material, LoadedFile file)
+            {
+                AssetPath = file?.Path;
+                Guid = file?.Guid;
+                Version = material.m_Version;
+                Name = material.name;
+                HideFlags = material.hideFlags;
+                Shader = material.shader;
+                Parent = material.parent;
+            }
+        }
+
+        sealed class CacheFile
+        {
+            public int Format { get; set; }
+            public string Family { get; set; }
+            public string UnityDataPath { get; set; }
+            public Dictionary<string, string> Clean { get; set; }
+        }
+
+        static readonly HashSet<string> s_PureEditorAssemblies = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "Unity.RenderPipelines.Universal.Editor",
+            "Unity.RenderPipelines.HighDefinition.Editor",
+            "Unity.RenderPipelines.Core.Editor",
+            "Unity.ShaderGraph.Editor",
+        };
+
+        static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { WriteIndented = false };
+        static readonly Dictionary<string, EditorEntry> s_Editors = new Dictionary<string, EditorEntry>(StringComparer.Ordinal);
+        static readonly Dictionary<Assembly, string> s_AssemblyFingerprints = new Dictionary<Assembly, string>(ReferenceEqualityComparer.Instance);
+        static readonly ConditionalWeakTable<Material, LoadedStamp> s_LoadedStamps = new ConditionalWeakTable<Material, LoadedStamp>();
+
+        static Dictionary<string, string> s_CleanCache;
+        static string s_CleanCachePath;
+        static string s_CleanCacheFamily;
+        static string s_CleanCacheUnityDataPath;
+        static bool s_CleanCacheDirty;
+
+        /// <summary>Stats from the most recent <see cref="ValidateDrawnBeforePlay"/> or cached validation (tests).</summary>
+        internal static int LastCacheHits { get; private set; }
+        internal static int LastCacheMisses { get; private set; }
+
+        internal static void ClearCache()
+        {
+            s_Editors.Clear();
+            s_AssemblyFingerprints.Clear();
+        }
+
+        internal static void ResetDiskCacheForTests()
+        {
+            s_CleanCache = null;
+            s_CleanCachePath = null;
+            s_CleanCacheFamily = null;
+            s_CleanCacheUnityDataPath = null;
+            s_CleanCacheDirty = false;
+            LastCacheHits = 0;
+            LastCacheMisses = 0;
+        }
 
         internal static void DeferImportedEditor(Material material)
         {
@@ -33,7 +131,7 @@ namespace Unbound.Runtime
         }
 
         internal static bool UsesBuiltinEditor(Shader shader) =>
-            SelectedEditor(shader)?.Assembly == typeof(ShaderGUI).Assembly;
+            SelectedEditor(shader)?.IsBuiltin == true;
 
         /// <summary>Schedules the first-use validation of the materials in a loaded project file.
         /// A release whose timing is unmeasured validates them as they load, leaving them clean.</summary>
@@ -44,17 +142,24 @@ namespace Unbound.Runtime
             foreach (var obj in file.Objects.Values)
             {
                 if (obj is not Material material || !(seen ??= new HashSet<Material>()).Add(material)) continue;
-                ValidateSingle(material);
+                ValidateSingle(material, file);
             }
         }
 
-        internal static void ValidateSingle(Material material)
+        internal static void ValidateSingle(Material material) => ValidateSingle(material, null);
+
+        static void ValidateSingle(Material material, LoadedFile file)
         {
             if (material == null) return;
             if (Compat.DeferredMaterialValidationMeasured)
+            {
                 material.PendingEditorValidation = PendingValidation.Loaded;
+                s_LoadedStamps.AddOrUpdate(material, new LoadedStamp(material, file));
+            }
             else
+            {
                 Validate(material, keepClean: true);
+            }
         }
 
         /// <summary>
@@ -74,34 +179,94 @@ namespace Unbound.Runtime
         internal static void ValidateDrawnBeforePlay(SceneData scene)
         {
             if (!Compat.DeferredMaterialValidationMeasured || scene == null) return;
-            if (scene == SceneRegistry.Active) Drawn(RenderSettings.skybox);
-            foreach (var root in scene.Roots.ToArray())
+            long perfStart = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            LastCacheHits = 0;
+            LastCacheMisses = 0;
+
+            var pending = new List<Material>();
+            var seen = new HashSet<Material>(ReferenceEqualityComparer.Instance);
+            if (scene == SceneRegistry.Active) CollectPending(RenderSettings.skybox, seen, pending);
+
+            var stack = new Stack<Transform>();
+            var roots = scene.Roots;
+            for (int r = 0; r < roots.Count; r++)
             {
-                if (root == null) continue;
-                foreach (var renderer in root.GetComponentsInChildren<Renderer>(true))
-                    if (renderer.enabled && ActiveInScene(renderer.transform))
-                        foreach (var material in renderer.sharedMaterials) Drawn(material);
-                // A Skybox draws for the camera on its object (Skybox.Of).
-                foreach (var skybox in root.GetComponentsInChildren<Skybox>(true))
-                    if (skybox.enabled && ActiveInScene(skybox.transform) && skybox.GetComponent<Camera>() is Camera camera && camera.enabled)
-                        Drawn(skybox.material);
-                foreach (var terrain in root.GetComponentsInChildren<Terrain>(true))
-                    if (terrain.enabled && ActiveInScene(terrain.transform)) Drawn(terrain.materialTemplate);
+                var root = roots[r];
+                if (root == null || root.m_Destroyed || !root.m_IsActive) continue;
+                var rootTransform = root.m_Transform;
+                if (rootTransform == null) continue;
+                stack.Push(rootTransform);
+                while (stack.Count > 0)
+                {
+                    var current = stack.Pop();
+                    var go = current.m_GameObject;
+                    if (go == null || go.m_Destroyed || !go.m_IsActive) continue;
+                    var components = go.m_Components;
+                    for (int i = 0; i < components.Count; i++)
+                    {
+                        var component = components[i];
+                        if (component == null || component.m_Destroyed) continue;
+                        if (component is Renderer renderer)
+                        {
+                            if (!renderer.enabled) continue;
+                            var mats = renderer.m_Materials;
+                            if (mats == null) continue;
+                            for (int m = 0; m < mats.Length; m++) CollectPending(mats[m], seen, pending);
+                        }
+                        else if (component is Skybox skybox)
+                        {
+                            // A Skybox draws for the camera on its object (Skybox.Of).
+                            if (skybox.enabled && HasEnabledCamera(components)) CollectPending(skybox.material, seen, pending);
+                        }
+                        else if (component is Terrain terrain)
+                        {
+                            if (terrain.enabled) CollectPending(terrain.materialTemplate, seen, pending);
+                        }
+                    }
+                    var children = current.m_Children;
+                    for (int c = children.Count - 1; c >= 0; c--)
+                    {
+                        var child = children[c];
+                        if (child != null && child.m_GameObject != null && !child.m_GameObject.m_Destroyed && child.m_GameObject.m_IsActive)
+                            stack.Push(child);
+                    }
+                }
             }
+
+            if (pending.Count > 0)
+            {
+                var batch = new ValidationBatch();
+                try
+                {
+                    for (int i = 0; i < pending.Count; i++)
+                    {
+                        var material = pending[i];
+                        if (material == null || material.PendingEditorValidation == PendingValidation.None) continue;
+                        material.PendingEditorValidation = PendingValidation.None;
+                        Validate(material, editorsOfTheEditor: true, keepClean: false, batch: batch);
+                    }
+                }
+                finally
+                {
+                    batch.Flush();
+                }
+            }
+
+            if (Trace.PerfOn) Trace.Perf("MaterialValidation.ValidateDrawnBeforePlay", perfStart);
         }
 
-        static void Drawn(Material material)
+        static void CollectPending(Material material, HashSet<Material> seen, List<Material> pending)
         {
-            if (material != null) material.ValidateDeferredEditor();
+            if (material != null && material.PendingEditorValidation != PendingValidation.None && seen.Add(material))
+                pending.Add(material);
         }
 
-        /// <summary>Whether the object and its parents are active as saved (before the scene's
-        /// objects wake, activeInHierarchy is still false).</summary>
-        static bool ActiveInScene(Transform transform)
+        static bool HasEnabledCamera(List<Component> components)
         {
-            for (var t = transform; t != null; t = t.parent)
-                if (!t.gameObject.activeSelf) return false;
-            return true;
+            for (int i = 0; i < components.Count; i++)
+                if (components[i] is Camera camera && !camera.m_Destroyed)
+                    return camera.enabled;
+            return false;
         }
 
         /// <param name="editorsOfTheEditor">Whether the Editor's own shader editors (Unbound's
@@ -110,49 +275,90 @@ namespace Unbound.Runtime
         /// timing is unmeasured: its changes leave a clean asset clean. A validation on first use
         /// that changes the material dirties it (tests/projects/urpwrites access.StandardStale.dirty,
         /// read.LitStaleRead.dirty), as do the changes that cause one.</param>
-        internal static void Validate(Material material, bool editorsOfTheEditor = true, bool keepClean = false)
+        internal static void Validate(Material material, bool editorsOfTheEditor = true, bool keepClean = false) =>
+            Validate(material, editorsOfTheEditor, keepClean, batch: null);
+
+        static void Validate(Material material, bool editorsOfTheEditor, bool keepClean, ValidationBatch batch)
         {
-            var type = SelectedEditor(material.shader);
-            if (type == null || (!editorsOfTheEditor && type.Assembly == typeof(ShaderGUI).Assembly)) return;
-            var method = type.GetMethod(nameof(ShaderGUI.ValidateMaterial), BindingFlags.Instance | BindingFlags.Public,
-                null, new[] { typeof(Material) }, null);
+            var entry = SelectedEditor(material.shader);
+            if (entry == null || (!editorsOfTheEditor && entry.IsBuiltin)) return;
             // An editor without its own validation validates nothing (ShaderGUI's does nothing).
-            if (method == null || method.DeclaringType == typeof(ShaderGUI)) return;
-            if (method.IsDefined(typeof(StubAttribute), false))
+            if (!entry.HasValidation) return;
+            if (entry.IsStub)
             {
-                Stubs.Ignored(type.FullName + ".ValidateMaterial",
+                Stubs.Ignored(entry.Type.FullName + ".ValidateMaterial",
                     "is not implemented: materials of its shaders keep their saved keywords, render queue and tags when they load");
                 return;
             }
+
             bool wasDirty = EditorUtility.IsDirty(material);
             int dirtyCount = EditorUtility.GetDirtyCount(material);
+
+            string cacheKey = null;
+            string inputHash = null;
+            bool cacheEligible = batch != null && editorsOfTheEditor && !keepClean && !wasDirty && dirtyCount == 0
+                && entry.IsCacheablePure && batch.TryBuildKey(material, entry, out cacheKey, out inputHash);
+            if (cacheEligible)
+            {
+                if (batch.IsCleanHit(cacheKey, inputHash))
+                {
+                    LastCacheHits++;
+                    return;
+                }
+                LastCacheMisses++;
+            }
+
             // A validation that leaves the material's data as it was leaves a clean asset clean
             // (tests/projects/urpwrites read.LitCleanRead.dirty).
-            string before = wasDirty || keepClean ? null : MaterialTypeTree.Snapshot(material);
+            MaterialStateSnapshot before = wasDirty || keepClean ? null : MaterialStateSnapshot.Capture(material);
+            bool threw = false;
+            bool unchanged = false;
             try
             {
-                var editor = (ShaderGUI)Activator.CreateInstance(type, nonPublic: true);
+                var editor = (ShaderGUI)Activator.CreateInstance(entry.Type, nonPublic: true);
                 editor.ValidateMaterial(material);
             }
             catch (Exception e)
             {
+                threw = true;
                 Debug.LogException(e is TargetInvocationException t ? t.InnerException ?? e : e);
             }
             finally
             {
-                if (!wasDirty && (keepClean || before == MaterialTypeTree.Snapshot(material)))
-                    EditorUtility.RestoreClean(material, dirtyCount);
+                if (!wasDirty)
+                {
+                    if (keepClean)
+                    {
+                        EditorUtility.RestoreClean(material, dirtyCount);
+                    }
+                    else if (!EditorUtility.IsDirty(material) && EditorUtility.GetDirtyCount(material) == dirtyCount)
+                    {
+                        unchanged = true;
+                    }
+                    else if (before != null && before.Matches(material))
+                    {
+                        unchanged = true;
+                        EditorUtility.RestoreClean(material, dirtyCount);
+                    }
+                }
+                if (cacheEligible)
+                {
+                    if (!threw && unchanged && !EditorUtility.IsDirty(material))
+                        batch.RecordClean(cacheKey, inputHash);
+                    else
+                        batch.Invalidate(cacheKey);
+                }
             }
         }
 
-        static Type SelectedEditor(Shader shader) => shader == null ? null : EditorType(CurrentEditor(shader));
+        static EditorEntry SelectedEditor(Shader shader) => shader == null ? null : ResolveEditor(CurrentEditor(shader));
 
         /// <summary>The shader's editor for the active render pipeline, else its own.</summary>
         static string CurrentEditor(Shader shader)
         {
             if (Compat.EditorMaterialEditorMeasured)
                 return ShaderUtil.GetCurrentCustomEditor(shader);
-            var pipeline = UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline;
+            var pipeline = GraphicsSettings.currentRenderPipeline;
             if (pipeline != null)
                 foreach (var (editor, pipelineType) in shader.m_PipelineEditors)
                     if (pipeline.GetType().FullName == pipelineType || pipeline.GetType().Name == pipelineType)
@@ -160,7 +366,7 @@ namespace Unbound.Runtime
             return shader.m_CustomEditor;
         }
 
-        static Type EditorType(string name)
+        static EditorEntry ResolveEditor(string name)
         {
             if (string.IsNullOrEmpty(name)) return null;
             if (s_Editors.TryGetValue(name, out var cached)) return cached;
@@ -170,7 +376,39 @@ namespace Unbound.Runtime
                 foreach (var assembly in GameDomain.Assemblies())
                     if (assembly != typeof(ShaderGUI).Assembly && (found = Find(assembly, name, prefixed)) != null)
                         break;
-            return s_Editors[name] = found;
+            if (found == null)
+                return s_Editors[name] = null;
+
+            bool isBuiltin = found.Assembly == typeof(ShaderGUI).Assembly;
+            var method = found.GetMethod(nameof(ShaderGUI.ValidateMaterial), BindingFlags.Instance | BindingFlags.Public,
+                null, new[] { typeof(Material) }, null);
+            bool hasValidation = method != null && method.DeclaringType != typeof(ShaderGUI);
+            bool isStub = hasValidation && method.IsDefined(typeof(StubAttribute), false);
+            bool isCacheablePure = hasValidation && !isStub
+                && (isBuiltin || s_PureEditorAssemblies.Contains(found.Assembly.GetName().Name ?? ""));
+            string assemblyFingerprint = isCacheablePure ? AssemblyFingerprint(found.Assembly) : null;
+            return s_Editors[name] = new EditorEntry(found, isBuiltin, hasValidation, isStub, isCacheablePure, assemblyFingerprint);
+        }
+
+        static string AssemblyFingerprint(Assembly assembly)
+        {
+            if (assembly == null) return "";
+            if (s_AssemblyFingerprints.TryGetValue(assembly, out var cached)) return cached;
+            var sb = new StringBuilder(128);
+            sb.Append(assembly.FullName).Append('|').Append(assembly.ManifestModule.ModuleVersionId.ToString("N"));
+            try
+            {
+                var location = assembly.Location;
+                if (!string.IsNullOrEmpty(location) && File.Exists(location))
+                {
+                    using var stream = new FileStream(location, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
+                    sb.Append('|').Append(Convert.ToHexString(SHA256.HashData(stream)));
+                }
+            }
+            catch (Exception) { }
+            var result = sb.ToString();
+            s_AssemblyFingerprints[assembly] = result;
+            return result;
         }
 
         static Type Find(Assembly assembly, string name, string prefixed)
@@ -182,6 +420,745 @@ namespace Unbound.Runtime
                 if (!type.IsAbstract && typeof(ShaderGUI).IsAssignableFrom(type) && (type.FullName == name || type.FullName == prefixed))
                     return type;
             return null;
+        }
+
+        // ------------------------------------------------------------------ lightweight material state comparison
+
+        /// <summary>
+        /// Captures the serialized state of a <see cref="Material"/> (matching
+        /// <see cref="MaterialTypeTree.Snapshot"/>) without building a YAML tree or querying
+        /// <see cref="ShaderDeclarations"/> unless keywords actually changed during validation.
+        /// </summary>
+        sealed class MaterialStateSnapshot
+        {
+            readonly struct TexEntry
+            {
+                internal readonly int Id;
+                internal readonly ObjectRef? Unresolved;
+                internal readonly int TextureId;
+                internal readonly Vector2 Scale;
+                internal readonly Vector2 Offset;
+
+                internal TexEntry(int id, ObjectRef? unresolved, int textureId, Vector2 scale, Vector2 offset)
+                {
+                    Id = id;
+                    Unresolved = unresolved;
+                    TextureId = textureId;
+                    Scale = scale;
+                    Offset = offset;
+                }
+            }
+
+            readonly uint m_HideFlags;
+            readonly string m_Name;
+            readonly ObjectRef? m_UnresolvedShader;
+            readonly Shader m_Shader;
+            readonly int m_ShaderId;
+            readonly int m_ParentId;
+            readonly MaterialSerializedProperty m_ModifiedProps;
+            readonly int m_LightmapFlags;
+            readonly bool m_EnableInstancing;
+            readonly bool m_DoubleSidedGI;
+            readonly int m_RenderQueue;
+            readonly bool m_AllowLocking;
+            readonly string[] m_Keywords;
+            readonly string[] m_KeywordExtras;
+            readonly KeyValuePair<string, string>[] m_Tags;
+            readonly string[] m_DisabledPasses;
+            readonly string[] m_LockedProperties;
+            readonly TexEntry[] m_Textures;
+            readonly (int Id, int Value)[] m_Ints;
+            readonly (int Id, float Value)[] m_Floats;
+            readonly (int Id, Vector4 Value)[] m_Colors;
+
+            MaterialStateSnapshot(Material m)
+            {
+                m.Inherit();
+                m_HideFlags = (uint)m.hideFlags;
+                m_Name = m.name ?? "";
+                m_UnresolvedShader = m.UnresolvedShaderReference;
+                m_Shader = m.shader;
+                m_ShaderId = m_Shader == null ? 0 : m_Shader.GetInstanceID();
+                m_ParentId = m.parent == null ? 0 : m.parent.GetInstanceID();
+                m_ModifiedProps = m.ModifiedSerializedProperties;
+                m_LightmapFlags = (int)m.SerializedLightmapFlags;
+                m_EnableInstancing = m.SerializedEnableInstancing;
+                m_DoubleSidedGI = m.SerializedDoubleSidedGI;
+                m_RenderQueue = m.SerializedRenderQueue;
+                m_AllowLocking = m.m_AllowLockingValue;
+
+                m_Keywords = CopyNonEmptySorted(m.m_Keywords);
+                m_KeywordExtras = CopySorted(m.m_KeywordExtras);
+
+                if (m.m_Tags.Count == 0)
+                {
+                    m_Tags = Array.Empty<KeyValuePair<string, string>>();
+                }
+                else
+                {
+                    m_Tags = new KeyValuePair<string, string>[m.m_Tags.Count];
+                    int idx = 0;
+                    foreach (var kv in m.m_Tags) m_Tags[idx++] = kv;
+                    Array.Sort(m_Tags, (a, b) => string.CompareOrdinal(a.Key, b.Key));
+                }
+
+                var disabled = new List<string>();
+                foreach (var pass in m.DisabledPassNames()) disabled.Add(pass);
+                m_DisabledPasses = disabled.Count == 0 ? Array.Empty<string>() : disabled.ToArray();
+
+                var locked = new List<string>();
+                foreach (var prop in m.LockedPropertyNames()) locked.Add(prop);
+                locked.Sort(StringComparer.Ordinal);
+                m_LockedProperties = locked.Count == 0 ? Array.Empty<string>() : locked.ToArray();
+
+                var texIds = m.SheetNames(Material.SheetKind.Textures);
+                if (texIds.Count == 0)
+                {
+                    m_Textures = Array.Empty<TexEntry>();
+                }
+                else
+                {
+                    m_Textures = new TexEntry[texIds.Count];
+                    for (int i = 0; i < texIds.Count; i++)
+                    {
+                        int id = texIds[i];
+                        var (tex, scale, offset) = m.SheetTexture(id);
+                        m_Textures[i] = new TexEntry(id, m.UnresolvedTexture(id), tex == null ? 0 : tex.GetInstanceID(), scale, offset);
+                    }
+                }
+
+                var intIds = m.SheetNames(Material.SheetKind.Ints);
+                if (intIds.Count == 0)
+                {
+                    m_Ints = Array.Empty<(int, int)>();
+                }
+                else
+                {
+                    m_Ints = new (int, int)[intIds.Count];
+                    for (int i = 0; i < intIds.Count; i++) m_Ints[i] = (intIds[i], m.SheetInt(intIds[i]));
+                }
+
+                var floatIds = m.SheetNames(Material.SheetKind.Floats);
+                if (floatIds.Count == 0)
+                {
+                    m_Floats = Array.Empty<(int, float)>();
+                }
+                else
+                {
+                    m_Floats = new (int, float)[floatIds.Count];
+                    for (int i = 0; i < floatIds.Count; i++) m_Floats[i] = (floatIds[i], m.SheetFloat(floatIds[i]));
+                }
+
+                var colorIds = m.SheetNames(Material.SheetKind.Colors);
+                if (colorIds.Count == 0)
+                {
+                    m_Colors = Array.Empty<(int, Vector4)>();
+                }
+                else
+                {
+                    m_Colors = new (int, Vector4)[colorIds.Count];
+                    for (int i = 0; i < colorIds.Count; i++) m_Colors[i] = (colorIds[i], m.SheetColor(colorIds[i]));
+                }
+            }
+
+            internal static MaterialStateSnapshot Capture(Material m) => new MaterialStateSnapshot(m);
+
+            internal bool Matches(Material m)
+            {
+                m.Inherit();
+                if (m_HideFlags != (uint)m.hideFlags) return false;
+                if (!string.Equals(m_Name, m.name ?? "", StringComparison.Ordinal)) return false;
+                if (!SameObjectRef(m_UnresolvedShader, m.UnresolvedShaderReference)) return false;
+                int shaderId = m.shader == null ? 0 : m.shader.GetInstanceID();
+                if (!m_UnresolvedShader.HasValue && m_ShaderId != shaderId) return false;
+                if (m_ParentId != (m.parent == null ? 0 : m.parent.GetInstanceID())) return false;
+                if (m_ModifiedProps != m.ModifiedSerializedProperties) return false;
+                if (m_LightmapFlags != (int)m.SerializedLightmapFlags) return false;
+                if (m_EnableInstancing != m.SerializedEnableInstancing) return false;
+                if (m_DoubleSidedGI != m.SerializedDoubleSidedGI) return false;
+                if (m_RenderQueue != m.SerializedRenderQueue) return false;
+                if (m_AllowLocking != m.m_AllowLockingValue) return false;
+
+                if (!MatchesTags(m.m_Tags)) return false;
+                if (!MatchesDisabledPasses(m)) return false;
+                if (!MatchesLockedProperties(m)) return false;
+                if (!MatchesTextures(m)) return false;
+                if (!MatchesInts(m)) return false;
+                if (!MatchesFloats(m)) return false;
+                if (!MatchesColors(m)) return false;
+                if (!MatchesKeywords(m)) return false;
+                return true;
+            }
+
+            bool MatchesTags(Dictionary<string, string> tags)
+            {
+                if (tags.Count != m_Tags.Length) return false;
+                if (m_Tags.Length == 0) return true;
+                var current = new KeyValuePair<string, string>[tags.Count];
+                int idx = 0;
+                foreach (var kv in tags) current[idx++] = kv;
+                Array.Sort(current, (a, b) => string.CompareOrdinal(a.Key, b.Key));
+                for (int i = 0; i < m_Tags.Length; i++)
+                {
+                    if (!string.Equals(current[i].Key, m_Tags[i].Key, StringComparison.Ordinal)
+                        || !string.Equals(current[i].Value ?? "", m_Tags[i].Value ?? "", StringComparison.Ordinal))
+                        return false;
+                }
+                return true;
+            }
+
+            bool MatchesDisabledPasses(Material m)
+            {
+                int idx = 0;
+                foreach (var pass in m.DisabledPassNames())
+                {
+                    if (idx >= m_DisabledPasses.Length || !string.Equals(m_DisabledPasses[idx], pass ?? "", StringComparison.Ordinal))
+                        return false;
+                    idx++;
+                }
+                return idx == m_DisabledPasses.Length;
+            }
+
+            bool MatchesLockedProperties(Material m)
+            {
+                var current = new List<string>();
+                foreach (var prop in m.LockedPropertyNames()) current.Add(prop);
+                if (current.Count != m_LockedProperties.Length) return false;
+                current.Sort(StringComparer.Ordinal);
+                for (int i = 0; i < m_LockedProperties.Length; i++)
+                    if (!string.Equals(m_LockedProperties[i], current[i], StringComparison.Ordinal)) return false;
+                return true;
+            }
+
+            bool MatchesTextures(Material m)
+            {
+                var ids = m.SheetNames(Material.SheetKind.Textures);
+                if (ids.Count != m_Textures.Length) return false;
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    var expected = m_Textures[i];
+                    if (ids[i] != expected.Id) return false;
+                    var unresolved = m.UnresolvedTexture(expected.Id);
+                    if (!SameObjectRef(expected.Unresolved, unresolved)) return false;
+                    var (tex, scale, offset) = m.SheetTexture(expected.Id);
+                    if (!expected.Unresolved.HasValue && expected.TextureId != (tex == null ? 0 : tex.GetInstanceID())) return false;
+                    if (!SameFloat(expected.Scale.x, scale.x) || !SameFloat(expected.Scale.y, scale.y)
+                        || !SameFloat(expected.Offset.x, offset.x) || !SameFloat(expected.Offset.y, offset.y))
+                        return false;
+                }
+                return true;
+            }
+
+            bool MatchesInts(Material m)
+            {
+                var ids = m.SheetNames(Material.SheetKind.Ints);
+                if (ids.Count != m_Ints.Length) return false;
+                for (int i = 0; i < ids.Count; i++)
+                    if (ids[i] != m_Ints[i].Id || m.SheetInt(ids[i]) != m_Ints[i].Value) return false;
+                return true;
+            }
+
+            bool MatchesFloats(Material m)
+            {
+                var ids = m.SheetNames(Material.SheetKind.Floats);
+                if (ids.Count != m_Floats.Length) return false;
+                for (int i = 0; i < ids.Count; i++)
+                    if (ids[i] != m_Floats[i].Id || !SameFloat(m.SheetFloat(ids[i]), m_Floats[i].Value)) return false;
+                return true;
+            }
+
+            bool MatchesColors(Material m)
+            {
+                var ids = m.SheetNames(Material.SheetKind.Colors);
+                if (ids.Count != m_Colors.Length) return false;
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    if (ids[i] != m_Colors[i].Id) return false;
+                    var actual = m.SheetColor(ids[i]);
+                    var expected = m_Colors[i].Value;
+                    if (!SameFloat(actual.x, expected.x) || !SameFloat(actual.y, expected.y)
+                        || !SameFloat(actual.z, expected.z) || !SameFloat(actual.w, expected.w))
+                        return false;
+                }
+                return true;
+            }
+
+            bool MatchesKeywords(Material m)
+            {
+                // Fast path: if shader, active keywords and extras are unchanged, SerializedKeywords()
+                // is guaranteed identical without querying native ShaderDeclarations.
+                if (ReferenceEquals(m.shader, m_Shader)
+                    && SameNonEmptyKeywordSet(m.m_Keywords, m_Keywords)
+                    && SameSortedStrings(m.m_KeywordExtras, m_KeywordExtras))
+                    return true;
+
+                // Slow fallback: compare exact SerializedKeywords() (handles extras filtered by declarations
+                // or shader changes when unresolved shader reference kept).
+                var beforeDecl = m_Shader != null ? ShaderDeclarations.Of(m_Shader) : null;
+                if (beforeDecl != null && !beforeDecl.KeywordsKnown) beforeDecl = null;
+                var beforeValid = new List<string>();
+                var beforeInvalid = new List<string>();
+                for (int i = 0; i < m_Keywords.Length; i++)
+                {
+                    var k = m_Keywords[i];
+                    (beforeDecl == null || beforeDecl.IndexOf(k) >= 0 ? beforeValid : beforeInvalid).Add(k);
+                }
+                if (beforeDecl != null)
+                {
+                    for (int i = 0; i < m_KeywordExtras.Length; i++)
+                        if (beforeDecl.IndexOf(m_KeywordExtras[i]) < 0) beforeInvalid.Add(m_KeywordExtras[i]);
+                }
+                beforeValid.Sort(StringComparer.Ordinal);
+                beforeInvalid.Sort(StringComparer.Ordinal);
+
+                var (afterValid, afterInvalid) = m.SerializedKeywords();
+                return SameStringList(beforeValid, afterValid) && SameStringList(beforeInvalid, afterInvalid);
+            }
+
+            static string[] CopyNonEmptySorted(HashSet<string> set)
+            {
+                if (set.Count == 0) return Array.Empty<string>();
+                int count = 0;
+                foreach (var k in set) if (k.Length > 0) count++;
+                if (count == 0) return Array.Empty<string>();
+                var arr = new string[count];
+                int i = 0;
+                foreach (var k in set) if (k.Length > 0) arr[i++] = k;
+                Array.Sort(arr, StringComparer.Ordinal);
+                return arr;
+            }
+
+            static string[] CopySorted(List<string> list)
+            {
+                if (list.Count == 0) return Array.Empty<string>();
+                var arr = list.ToArray();
+                Array.Sort(arr, StringComparer.Ordinal);
+                return arr;
+            }
+
+            static bool SameNonEmptyKeywordSet(HashSet<string> actual, string[] expectedSorted)
+            {
+                int nonEmpty = 0;
+                foreach (var k in actual)
+                {
+                    if (k.Length == 0) continue;
+                    nonEmpty++;
+                    if (Array.BinarySearch(expectedSorted, k, StringComparer.Ordinal) < 0) return false;
+                }
+                return nonEmpty == expectedSorted.Length;
+            }
+
+            static bool SameSortedStrings(List<string> actual, string[] expectedSorted)
+            {
+                if (actual.Count != expectedSorted.Length) return false;
+                if (actual.Count == 0) return true;
+                var sorted = actual.ToArray();
+                Array.Sort(sorted, StringComparer.Ordinal);
+                for (int i = 0; i < sorted.Length; i++)
+                    if (!string.Equals(sorted[i], expectedSorted[i], StringComparison.Ordinal)) return false;
+                return true;
+            }
+
+            static bool SameStringList(List<string> a, List<string> b)
+            {
+                if (a.Count != b.Count) return false;
+                for (int i = 0; i < a.Count; i++)
+                    if (!string.Equals(a[i], b[i], StringComparison.Ordinal)) return false;
+                return true;
+            }
+
+            static bool SameObjectRef(ObjectRef? a, ObjectRef? b)
+            {
+                if (!a.HasValue && !b.HasValue) return true;
+                if (!a.HasValue || !b.HasValue) return false;
+                var av = a.Value;
+                var bv = b.Value;
+                return av.FileId == bv.FileId && av.Type == bv.Type && string.Equals(av.Guid, bv.Guid, StringComparison.Ordinal);
+            }
+
+            static bool SameFloat(float a, float b) =>
+                BitConverter.SingleToInt32Bits(a) == BitConverter.SingleToInt32Bits(b)
+                || string.Equals(FloatText.Format(a), FloatText.Format(b), StringComparison.Ordinal);
+        }
+
+        // ------------------------------------------------------------------ persistent clean validation cache
+
+        sealed class ValidationBatch
+        {
+            readonly Dictionary<Shader, string> m_ShaderFingerprints = new Dictionary<Shader, string>(ReferenceEqualityComparer.Instance);
+            readonly Dictionary<string, string> m_FileHashes = new Dictionary<string, string>(StringComparer.Ordinal);
+            readonly Dictionary<string, string> m_ResolvedIncludes = new Dictionary<string, string>(StringComparer.Ordinal);
+            readonly Dictionary<string, AssetDatabaseRuntime.AssetInfo> m_AssetInfoByGuid = new Dictionary<string, AssetDatabaseRuntime.AssetInfo>(StringComparer.OrdinalIgnoreCase);
+            readonly string m_PipelineType;
+            readonly string m_GlobalRenderPipeline;
+            readonly string m_Family;
+            readonly bool m_DiskEnabled;
+
+            internal ValidationBatch()
+            {
+                m_PipelineType = GraphicsSettings.currentRenderPipeline?.GetType().FullName ?? "";
+                m_GlobalRenderPipeline = Shader.globalRenderPipeline ?? "";
+                m_Family = Compat.Family.ToString();
+                m_DiskEnabled = EnsureDiskCacheLoaded(m_Family);
+            }
+
+            internal bool IsCleanHit(string assetKey, string inputHash) =>
+                m_DiskEnabled && s_CleanCache != null
+                && s_CleanCache.TryGetValue(assetKey, out var cached)
+                && string.Equals(cached, inputHash, StringComparison.Ordinal);
+
+            internal void RecordClean(string assetKey, string inputHash)
+            {
+                if (!m_DiskEnabled || s_CleanCache == null) return;
+                if (s_CleanCache.TryGetValue(assetKey, out var existing) && string.Equals(existing, inputHash, StringComparison.Ordinal))
+                    return;
+                s_CleanCache[assetKey] = inputHash;
+                s_CleanCacheDirty = true;
+            }
+
+            internal void Invalidate(string assetKey)
+            {
+                if (!m_DiskEnabled || s_CleanCache == null) return;
+                if (s_CleanCache.Remove(assetKey)) s_CleanCacheDirty = true;
+            }
+
+            internal void Flush()
+            {
+                if (!m_DiskEnabled || !s_CleanCacheDirty || s_CleanCache == null || string.IsNullOrEmpty(s_CleanCachePath)) return;
+                var temp = s_CleanCachePath + "." + Environment.ProcessId + ".tmp";
+                try
+                {
+                    var dir = Path.GetDirectoryName(s_CleanCachePath);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    var payload = new CacheFile
+                    {
+                        Format = CacheFormatVersion,
+                        Family = s_CleanCacheFamily,
+                        UnityDataPath = s_CleanCacheUnityDataPath,
+                        Clean = s_CleanCache,
+                    };
+                    File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(payload, s_Json));
+                    File.Move(temp, s_CleanCachePath, overwrite: true);
+                    s_CleanCacheDirty = false;
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); }
+                    catch (Exception) { }
+                }
+            }
+
+            internal bool TryBuildKey(Material material, EditorEntry entry, out string assetKey, out string inputHash)
+            {
+                assetKey = null;
+                inputHash = null;
+                if (!m_DiskEnabled || material == null || !material.IsPersistentAsset) return false;
+                if (material.shader == null || material.UnresolvedShaderReference.HasValue) return false;
+                if (!TryGetUnmodifiedMatFile(material, out var guid, out var fileId, out var matHash)) return false;
+
+                var sb = new StringBuilder(512);
+                sb.Append("v=").Append(CacheFormatVersion)
+                  .Append("\nfamily=").Append(m_Family)
+                  .Append("\npipeline=").Append(m_PipelineType)
+                  .Append("\nglobalPipeline=").Append(m_GlobalRenderPipeline)
+                  .Append("\neditor=").Append(entry.Type.FullName)
+                  .Append("\nasm=").Append(entry.AssemblyFingerprint)
+                  .Append("\nmat=").Append(guid).Append(':').Append(fileId).Append(':').Append(matHash);
+
+                // Material variants inherit state from their parent chain: every ancestor must also be
+                // a clean unmodified .mat asset, and all ancestor file hashes enter the key.
+                if (material.parent != null)
+                {
+                    HashSet<Material> visited = null;
+                    var parent = material.parent;
+                    int depth = 0;
+                    while (parent != null)
+                    {
+                        if (++depth > MaxVariantChainDepth) return false;
+                        if (!(visited ??= new HashSet<Material>(ReferenceEqualityComparer.Instance)).Add(parent)) return false;
+                        if (!parent.IsPersistentAsset || EditorUtility.IsDirty(parent) || EditorUtility.GetDirtyCount(parent) != 0)
+                            return false;
+                        if (!TryGetUnmodifiedMatFile(parent, out var pGuid, out var pFileId, out var pHash))
+                            return false;
+                        sb.Append("\nparent=").Append(pGuid).Append(':').Append(pFileId).Append(':').Append(pHash);
+                        parent = parent.parent;
+                    }
+                }
+
+                var shaderFp = ShaderFingerprint(material.shader, null);
+                if (shaderFp == null) return false;
+                sb.Append("\nshader=").Append(shaderFp);
+
+                assetKey = guid + ":" + fileId.ToString(CultureInfo.InvariantCulture);
+                inputHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
+                return true;
+            }
+
+            bool TryGetUnmodifiedMatFile(Material material, out string guid, out long fileId, out string fileHash)
+            {
+                guid = null;
+                fileId = 0;
+                fileHash = null;
+                if (!s_LoadedStamps.TryGetValue(material, out var stamp)) return false;
+                if (material.m_Version != stamp.Version || material.m_ScriptSet.Count != 0) return false;
+                if (!string.Equals(material.name, stamp.Name, StringComparison.Ordinal)
+                    || material.hideFlags != stamp.HideFlags
+                    || !ReferenceEquals(material.shader, stamp.Shader)
+                    || !ReferenceEquals(material.parent, stamp.Parent))
+                    return false;
+
+                if (!AssetDatabaseRuntime.TryGetLocation(material, out guid, out fileId) || string.IsNullOrEmpty(guid))
+                    return false;
+                if (guid.StartsWith("0000000000000000", StringComparison.Ordinal) || guid.StartsWith("bundle:", StringComparison.Ordinal))
+                    return false;
+
+                string assetPath = stamp.AssetPath;
+                string physicalPath = null;
+                if (!string.IsNullOrEmpty(assetPath))
+                {
+                    if (!assetPath.EndsWith(".mat", StringComparison.OrdinalIgnoreCase)) return false;
+                    if (assetPath.StartsWith("Assets/", StringComparison.Ordinal))
+                        physicalPath = Path.Combine(ProjectInfo.ProjectPath, assetPath);
+                }
+
+                if (physicalPath == null)
+                {
+                    var info = GetAssetInfo(guid);
+                    if (info == null || string.IsNullOrEmpty(info.Path) || !info.Path.EndsWith(".mat", StringComparison.OrdinalIgnoreCase))
+                        return false;
+                    physicalPath = info.File;
+                }
+
+                if (string.IsNullOrEmpty(physicalPath)) return false;
+                fileHash = HashFile(physicalPath);
+                return fileHash != null;
+            }
+
+            string ShaderFingerprint(Shader shader, HashSet<Shader> visiting)
+            {
+                if (shader == null) return "";
+                if (m_ShaderFingerprints.TryGetValue(shader, out var cached)) return cached;
+                if (visiting != null && !visiting.Add(shader)) return "cycle:" + shader.name;
+
+                var sb = new StringBuilder(512);
+                sb.Append("name=").Append(shader.name ?? "")
+                  .Append("\nsourceKey=").Append(shader.m_SourceKey ?? "")
+                  .Append("\nqueue=").Append(shader.m_RenderQueue)
+                  .Append("\nlod=").Append(shader.maximumLOD)
+                  .Append("\ncustomEditor=").Append(shader.m_CustomEditor ?? "")
+                  .Append("\nfallback=").Append(shader.m_Fallback ?? "");
+
+                for (int i = 0; i < shader.m_PipelineEditors.Count; i++)
+                {
+                    var (ed, pl) = shader.m_PipelineEditors[i];
+                    sb.Append("\npe=").Append(pl ?? "").Append('=').Append(ed ?? "");
+                }
+
+                for (int i = 0; i < shader.m_Properties.Count; i++)
+                {
+                    var p = shader.m_Properties[i];
+                    sb.Append("\nprop=").Append(p.Name ?? "")
+                      .Append('|').Append((int)p.Type)
+                      .Append('|').Append((int)p.Flags)
+                      .Append('|').Append((int)p.Dimension)
+                      .Append('|').Append(BitConverter.SingleToInt32Bits(p.DefaultValue.x))
+                      .Append(',').Append(BitConverter.SingleToInt32Bits(p.DefaultValue.y))
+                      .Append(',').Append(BitConverter.SingleToInt32Bits(p.DefaultValue.z))
+                      .Append(',').Append(BitConverter.SingleToInt32Bits(p.DefaultValue.w));
+                }
+
+                string shaderAssetFile = shader.m_AssetFile;
+                string assetPathFile = null;
+                if (AssetDatabaseRuntime.TryGetLocation(shader, out var shaderGuid, out var shaderFileId)
+                    && !string.IsNullOrEmpty(shaderGuid)
+                    && !shaderGuid.StartsWith("0000000000000000", StringComparison.Ordinal))
+                {
+                    sb.Append("\nloc=").Append(shaderGuid).Append(':').Append(shaderFileId);
+                    var info = GetAssetInfo(shaderGuid);
+                    if (info != null)
+                    {
+                        sb.Append("\npath=").Append(info.Path ?? "");
+                        assetPathFile = info.File;
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(shaderAssetFile))
+                {
+                    var fileHash = HashFile(shaderAssetFile);
+                    if (fileHash == null) return null;
+                    sb.Append("\nfile=").Append(fileHash);
+                    var metaHash = HashOptionalFile(shaderAssetFile + ".meta");
+                    if (metaHash != null) sb.Append("\nmeta=").Append(metaHash);
+                    AppendIncludeHashes(shaderAssetFile, sb, new HashSet<string>(StringComparer.Ordinal));
+                }
+
+                if (!string.IsNullOrEmpty(assetPathFile) && !string.Equals(assetPathFile, shaderAssetFile, StringComparison.Ordinal))
+                {
+                    var srcHash = HashFile(assetPathFile);
+                    if (srcHash == null) return null;
+                    sb.Append("\nsrc=").Append(srcHash);
+                    var srcMetaHash = HashOptionalFile(assetPathFile + ".meta");
+                    if (srcMetaHash != null) sb.Append("\nsrcMeta=").Append(srcMetaHash);
+                }
+
+                if (!string.IsNullOrEmpty(shader.m_Fallback))
+                {
+                    var fallback = Shader.Find(shader.m_Fallback);
+                    if (fallback != null && !ReferenceEquals(fallback, shader))
+                    {
+                        visiting ??= new HashSet<Shader>(ReferenceEqualityComparer.Instance) { shader };
+                        var fbFp = ShaderFingerprint(fallback, visiting);
+                        if (fbFp == null) return null;
+                        sb.Append("\nfb=").Append(fbFp);
+                    }
+                }
+
+                var fp = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
+                if (visiting == null || visiting.Count <= 1) m_ShaderFingerprints[shader] = fp;
+                return fp;
+            }
+
+            void AppendIncludeHashes(string sourceFile, StringBuilder sb, HashSet<string> visitedFiles)
+            {
+                if (string.IsNullOrEmpty(sourceFile) || !visitedFiles.Add(sourceFile)) return;
+                string text;
+                try { text = File.ReadAllText(sourceFile); }
+                catch (Exception) { return; }
+                string dir = Path.GetDirectoryName(sourceFile);
+                int pos = 0;
+                while (pos < text.Length)
+                {
+                    int lineEnd = text.IndexOf('\n', pos);
+                    if (lineEnd < 0) lineEnd = text.Length;
+                    var span = text.AsSpan(pos, lineEnd - pos).TrimStart();
+                    pos = lineEnd + 1;
+                    if (span.Length < 10 || span[0] != '#') continue;
+                    var rest = span.Slice(1).TrimStart();
+                    if (!rest.StartsWith("include", StringComparison.Ordinal)) continue;
+                    int openQuote = rest.IndexOf('"');
+                    if (openQuote < 0) continue;
+                    int closeQuote = rest.Slice(openQuote + 1).IndexOf('"');
+                    if (closeQuote <= 0) continue;
+                    string includePath = rest.Slice(openQuote + 1, closeQuote).ToString();
+                    string resolved = ResolveIncludePath(dir, includePath);
+                    if (resolved != null)
+                    {
+                        var incHash = HashOptionalFile(resolved);
+                        sb.Append("\ninc=").Append(includePath).Append(':').Append(incHash ?? "missing");
+                        if (incHash != null) AppendIncludeHashes(resolved, sb, visitedFiles);
+                    }
+                    else
+                    {
+                        sb.Append("\ninc=").Append(includePath).Append(":unresolved");
+                    }
+                }
+            }
+
+            string ResolveIncludePath(string currentDir, string includePath)
+            {
+                if (string.IsNullOrEmpty(includePath)) return null;
+                string normalized = includePath.Replace('\\', '/');
+                if (normalized.StartsWith("Assets/", StringComparison.Ordinal))
+                {
+                    string candidate = Path.Combine(ProjectInfo.ProjectPath, normalized);
+                    return File.Exists(candidate) ? Path.GetFullPath(candidate) : null;
+                }
+                if (normalized.StartsWith("Packages/", StringComparison.Ordinal))
+                {
+                    if (m_ResolvedIncludes.TryGetValue(normalized, out var cached)) return cached;
+                    string found = null;
+                    if (Native.IsReady)
+                    {
+                        try
+                        {
+                            var info = AssetDatabaseRuntime.InfoByPath(normalized);
+                            if (info != null && !string.IsNullOrEmpty(info.File) && File.Exists(info.File))
+                                found = Path.GetFullPath(info.File);
+                        }
+                        catch (Exception) { }
+                    }
+                    m_ResolvedIncludes[normalized] = found;
+                    return found;
+                }
+                if (!string.IsNullOrEmpty(currentDir))
+                {
+                    string relative = Path.Combine(currentDir, includePath);
+                    if (File.Exists(relative)) return Path.GetFullPath(relative);
+                }
+                return null;
+            }
+
+            AssetDatabaseRuntime.AssetInfo GetAssetInfo(string guid)
+            {
+                if (m_AssetInfoByGuid.TryGetValue(guid, out var cached)) return cached;
+                AssetDatabaseRuntime.AssetInfo info = null;
+                if (AssetDatabaseRuntime.InfoOverride != null || Native.IsReady)
+                {
+                    try { info = AssetDatabaseRuntime.Info(guid); }
+                    catch (Exception) { }
+                }
+                m_AssetInfoByGuid[guid] = info;
+                return info;
+            }
+
+            string HashFile(string path)
+            {
+                if (m_FileHashes.TryGetValue(path, out var cached)) return cached;
+                string hash = null;
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
+                        hash = Convert.ToHexString(SHA256.HashData(stream));
+                    }
+                }
+                catch (Exception) { hash = null; }
+                m_FileHashes[path] = hash;
+                return hash;
+            }
+
+            string HashOptionalFile(string path) => File.Exists(path) ? HashFile(path) : null;
+        }
+
+        static bool EnsureDiskCacheLoaded(string family)
+        {
+            if (string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return false;
+            var unboundDir = ProjectInfo.UnboundDirectory(ProjectInfo.ProjectPath);
+            if (string.IsNullOrEmpty(unboundDir)) return false;
+            var path = Path.Combine(unboundDir, CacheFileName);
+            var unityDataPath = UnityInstallInfo.DataPath ?? "";
+            if (s_CleanCache != null
+                && string.Equals(s_CleanCachePath, path, StringComparison.Ordinal)
+                && string.Equals(s_CleanCacheFamily, family, StringComparison.Ordinal)
+                && string.Equals(s_CleanCacheUnityDataPath, unityDataPath, StringComparison.Ordinal))
+                return true;
+
+            s_CleanCachePath = path;
+            s_CleanCacheFamily = family;
+            s_CleanCacheUnityDataPath = unityDataPath;
+            s_CleanCacheDirty = false;
+            s_CleanCache = new Dictionary<string, string>(StringComparer.Ordinal);
+            try
+            {
+                if (File.Exists(path))
+                {
+                    var loaded = JsonSerializer.Deserialize<CacheFile>(File.ReadAllBytes(path), s_Json);
+                    if (loaded != null
+                        && loaded.Format == CacheFormatVersion
+                        && string.Equals(loaded.Family, family, StringComparison.Ordinal)
+                        && string.Equals(loaded.UnityDataPath ?? "", unityDataPath, StringComparison.Ordinal)
+                        && loaded.Clean != null)
+                    {
+                        s_CleanCache = new Dictionary<string, string>(loaded.Clean, StringComparer.Ordinal);
+                    }
+                }
+            }
+            catch (Exception e) when (e is JsonException || e is IOException || e is UnauthorizedAccessException)
+            {
+                s_CleanCache = new Dictionary<string, string>(StringComparer.Ordinal);
+            }
+            return true;
         }
     }
 

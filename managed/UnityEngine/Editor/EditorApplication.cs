@@ -256,7 +256,7 @@ namespace UnityEditor
         {
             var ticks = tick;
             if (ticks == null) return;
-            foreach (CallbackFunction call in ticks.GetInvocationList())
+            foreach (var call in Delegate.EnumerateInvocationList(ticks))
             {
                 try { call(); }
                 catch (Exception e) { Debug.LogException(e); }
@@ -265,13 +265,15 @@ namespace UnityEditor
 
         static void RunUpdateCallbacks()
         {
-            if (update == null) return;
-            foreach (CallbackFunction call in update.GetInvocationList())
+            var updates = update;
+            if (updates == null) return;
+            bool tracePerf = Trace.PerfOn;
+            foreach (var call in Delegate.EnumerateInvocationList(updates))
             {
-                long start = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                long start = tracePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 try { call(); }
                 catch (Exception e) { Debug.LogException(e); }
-                if (Trace.PerfOn) Trace.Perf("EditorApplication.update " + call.Method.DeclaringType?.FullName + "." + call.Method.Name, start);
+                if (tracePerf) Trace.Perf("EditorApplication.update " + call.Method.DeclaringType?.FullName + "." + call.Method.Name, start);
             }
         }
 
@@ -280,7 +282,7 @@ namespace UnityEditor
             var calls = delayCall;
             delayCall = null;
             if (calls == null) return;
-            foreach (CallbackFunction call in calls.GetInvocationList())
+            foreach (var call in Delegate.EnumerateInvocationList(calls))
             {
                 try { call(); }
                 catch (Exception e) { Debug.LogException(e); }
