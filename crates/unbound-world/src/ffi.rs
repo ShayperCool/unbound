@@ -1,10 +1,11 @@
 //! The native world C API table (`WorldApi`), mirrored in `managed/UnityEngine/Core/TransformWorld.cs`.
 
 use crate::hierarchy::{self, TransformHierarchyHeader};
+use crate::particles::{self, ParticleApi};
 use crate::world;
 
 /// Version of [`WorldApi`]; both Rust and managed sides verify this before installing.
-pub const WORLD_API_VERSION: u32 = 1;
+pub const WORLD_API_VERSION: u32 = 2;
 
 #[repr(C)]
 pub struct WorldApi {
@@ -53,6 +54,8 @@ pub struct WorldApi {
         extern "C" fn(*const TransformHierarchyHeader, u32, *const f32, *mut f32),
     /// Frees all registered hierarchies (clean teardown/reset).
     pub reset_all: extern "C" fn(),
+    /// Native particle simulation and noise API (`ParticleApi`).
+    pub particle_api: extern "C" fn() -> *const ParticleApi,
 }
 
 static API: WorldApi = WorldApi {
@@ -73,6 +76,7 @@ static API: WorldApi = WorldApi {
     inverse_transform_point,
     inverse_hierarchy_rotation,
     reset_all,
+    particle_api,
 };
 
 /// Returns the static `WorldApi` table for `unbound-runtime`.
@@ -282,4 +286,8 @@ extern "C" fn inverse_hierarchy_rotation(
 extern "C" fn reset_all() {
     // SAFETY: caller ensures no active references remain.
     unsafe { world::reset_all() };
+}
+
+extern "C" fn particle_api() -> *const ParticleApi {
+    particles::api()
 }

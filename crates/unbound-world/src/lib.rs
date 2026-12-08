@@ -7,6 +7,7 @@
 pub mod ffi;
 pub mod hierarchy;
 pub mod math;
+pub mod particles;
 pub mod world;
 
 #[cfg(test)]
