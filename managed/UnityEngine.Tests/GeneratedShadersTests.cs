@@ -265,6 +265,25 @@ namespace UnityEngine.Tests
             Assert.DoesNotContain("DEADBEEF", nestedText);
             Assert.DoesNotContain("CAFEBABE", nestedText);
 
+            // Primary CustomHLSL helper calling a _Wrapper helper must also be deterministic, and
+            // #pragma entry points ending in _<hex> must never be renamed.
+            static string WrapperCallAndEntryPoint(string innerHex, string outerHex) =>
+                $"#pragma kernel CSMain_0\n" +
+                $"void InnerFn_{innerHex}_VFX(inout float v)\n{{\n    v *= 2.0;\n}}\n" +
+                $"float InnerFn_{innerHex}_VFX_Wrapper(float v)\n{{\n    InnerFn_{innerHex}_VFX(v);\n    return v;\n}}\n" +
+                $"void OuterFn_{outerHex}_VFX(inout float v)\n{{\n    v = InnerFn_{innerHex}_VFX_Wrapper(v);\n}}\n" +
+                $"[numthreads(64,1,1)]\n" +
+                $"void CSMain_0(uint3 id : SV_DispatchThreadID)\n{{\n    float x = 1.0;\n    OuterFn_{outerHex}_VFX(x);\n}}\n";
+            var wrap1 = GeneratedShaders.Write("Assets/VFX/WrapperCall.vfx", WrapperCallAndEntryPoint("1122AABB", "3344CCDD"), ".compute");
+            var wrap2 = GeneratedShaders.Write("Assets/VFX/WrapperCall.vfx", WrapperCallAndEntryPoint("9988EEFF", "77660011"), ".compute");
+            Assert.Equal(wrap1, wrap2);
+            var wrapText = File.ReadAllText(wrap1);
+            Assert.DoesNotContain("1122AABB", wrapText);
+            Assert.DoesNotContain("3344CCDD", wrapText);
+            Assert.DoesNotContain("9988EEFF", wrapText);
+            Assert.DoesNotContain("77660011", wrapText);
+            Assert.Contains("void CSMain_0(", wrapText);
+
             // Non-VFX shaders keep their original function identifiers untouched.
             const string nonVfx = "void MyHelper_ABCDEF12(inout float x)\n{\n    x += 1;\n}\n";
             var nonVfxFile = GeneratedShaders.Write("Assets/Shaders/User.compute", nonVfx, ".compute");

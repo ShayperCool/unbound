@@ -351,7 +351,7 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) {
     };
     let seq = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
-    if std::fs::write(&temp, bytes).is_ok() && std::fs::rename(&temp, path).is_err() {
+    if std::fs::write(&temp, bytes).is_err() || std::fs::rename(&temp, path).is_err() {
         let _ = std::fs::remove_file(&temp);
     }
 }

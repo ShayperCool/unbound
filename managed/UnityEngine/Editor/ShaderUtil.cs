@@ -1054,6 +1054,10 @@ namespace Unbound.Runtime
         /// ZTest/ZWrite render-state lines).</summary>
         const string FormatVersion = "3";
 
+        static readonly Regex s_PragmaEntry = new Regex(
+            @"^[ \t]*#[ \t]*pragma[ \t]+(?:kernel|vertex|fragment|hull|domain|geometry)[ \t]+(?<name>[A-Za-z_][A-Za-z0-9_]*)",
+            RegexOptions.Multiline | RegexOptions.Compiled);
+
         static readonly Regex s_VfxCustomHlslFunc = new Regex(
             @"^[ \t]*(?<ret>[A-Za-z_][A-Za-z0-9_]*)[ \t]+(?<full>(?<prefix>[A-Za-z_][A-Za-z0-9_]*)_(?<hex>[0-9A-F]{1,8})_(?<suffix>[A-Za-z_][A-Za-z0-9_]*))[ \t]*\((?<params>[^()\r\n]*)\)(?<comment>[ \t]*/\*[\s\S]*?\*/)?[ \t]*(?:\r?\n[ \t]*)?\{",
             RegexOptions.Multiline | RegexOptions.Compiled);
@@ -1108,22 +1112,34 @@ namespace Unbound.Runtime
         {
             if (string.IsNullOrEmpty(source)) return source;
 
+            var entryPoints = CollectEntryPoints(source);
+
             // Pass 1: inline CustomHLSL helpers (<name>_<hex>_<suffix>) and their _Wrapper
             // functions. Running this first ensures any VFX block calling an inline CustomHLSL
             // helper already sees the deterministic callee name before its own body is hashed.
-            var hlslMap = BuildCustomHlslRenameMap(source);
+            var hlslMap = BuildCustomHlslRenameMap(source, entryPoints);
             if (hlslMap.Count > 0)
                 source = ReplaceIdentifiers(source, hlslMap);
 
             // Pass 2: VFX block helper functions (void <BlockType>_<hex>(...) /*...*/ { ... }).
-            var blockMap = BuildBlockRenameMap(source);
+            var blockMap = BuildBlockRenameMap(source, entryPoints);
             if (blockMap.Count > 0)
                 source = ReplaceIdentifiers(source, blockMap);
 
             return source;
         }
 
-        static Dictionary<string, string> BuildCustomHlslRenameMap(string source)
+        static HashSet<string> CollectEntryPoints(string source)
+        {
+            var matches = s_PragmaEntry.Matches(source);
+            if (matches.Count == 0) return null;
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < matches.Count; i++)
+                set.Add(matches[i].Groups["name"].Value);
+            return set;
+        }
+
+        static Dictionary<string, string> BuildCustomHlslRenameMap(string source, HashSet<string> entryPoints)
         {
             var matches = s_VfxCustomHlslFunc.Matches(source);
             var map = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -1138,6 +1154,7 @@ namespace Unbound.Runtime
             {
                 var m = matches[i];
                 var full = m.Groups["full"].Value;
+                if (entryPoints != null && entryPoints.Contains(full)) continue;
                 if (m.Groups["ret"].Value == "void" && s_VfxBlockFunc.IsMatch(source.Substring(m.Index, m.Length)))
                     continue;
                 int openBrace = m.Index + m.Length - 1;
@@ -1193,7 +1210,7 @@ namespace Unbound.Runtime
                 for (int i = 0; i < primaries.Count; i++)
                 {
                     var p = primaries[i];
-                    var canonicalBody = ReplaceIdentifiers(p.Body, map);
+                    var canonicalBody = ReplaceIdentifiers(ReplaceIdentifiers(p.Body, map), stripped);
                     var stable = StableHex8("hlsl\0" + p.Ret + "\0" + p.Prefix + "\0" + p.Suffix + "\0" + p.Params + "\0" + p.Comment + "\0" + canonicalBody);
                     refined[p.Full] = UniqueTarget(p.Prefix + "_" + stable + "_" + p.Suffix, used);
                 }
@@ -1216,7 +1233,7 @@ namespace Unbound.Runtime
             return map;
         }
 
-        static Dictionary<string, string> BuildBlockRenameMap(string source)
+        static Dictionary<string, string> BuildBlockRenameMap(string source, HashSet<string> entryPoints)
         {
             var matches = s_VfxBlockFunc.Matches(source);
             var map = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -1228,6 +1245,7 @@ namespace Unbound.Runtime
             {
                 var m = matches[i];
                 var full = m.Groups["full"].Value;
+                if (entryPoints != null && entryPoints.Contains(full)) continue;
                 if (!seen.Add(full)) continue;
                 int openBrace = m.Index + m.Length - 1;
                 int closeBrace = FindMatchingBrace(source, openBrace);
@@ -1350,7 +1368,7 @@ namespace Unbound.Runtime
         static string ReplaceIdentifiers(string source, Dictionary<string, string> map)
         {
             var lookup = map.GetAlternateLookup<ReadOnlySpan<char>>();
-            var sb = new StringBuilder(source.Length);
+            StringBuilder sb = null;
             int i = 0;
             int len = source.Length;
             int copyStart = 0;
@@ -1393,6 +1411,7 @@ namespace Unbound.Runtime
                     while (i < len && IsIdentPart(source[i])) i++;
                     if (lookup.TryGetValue(span.Slice(start, i - start), out var replacement))
                     {
+                        sb ??= new StringBuilder(source.Length);
                         if (start > copyStart) sb.Append(source, copyStart, start - copyStart);
                         sb.Append(replacement);
                         copyStart = i;
@@ -1401,7 +1420,7 @@ namespace Unbound.Runtime
                 }
                 i++;
             }
-            if (copyStart == 0) return source;
+            if (sb == null) return source;
             if (copyStart < len) sb.Append(source, copyStart, len - copyStart);
             return sb.ToString();
         }
