@@ -279,6 +279,16 @@ namespace Unbound.Runtime
             }
 
             // Component order as each GameObject lists it, the Transform first.
+            var componentsByOwner = new Dictionary<GameObject, List<Component>>(
+                gameObjects.Count, ReferenceEqualityComparer.Instance);
+            foreach (var (c, _) in components)
+            {
+                var ownerGo = c.m_GameObject;
+                if (ownerGo == null) continue;
+                if (!componentsByOwner.TryGetValue(ownerGo, out var owned))
+                    componentsByOwner[ownerGo] = owned = new List<Component>(4);
+                owned.Add(c);
+            }
             foreach (var (ownerId, (go, doc)) in gameObjects)
             {
                 if (orderedComponents != null && orderedComponents.TryGetValue(ownerId, out var resolvedOrder))
@@ -296,9 +306,15 @@ namespace Unbound.Runtime
                     }
                 }
                 // Components the list does not name (added by prefab overrides) keep document order.
-                foreach (var (c, _) in components)
-                    if (c.m_GameObject == go && !IdentityLists.Contains(go.m_Components, c))
-                        go.m_Components.Add(c);
+                if (componentsByOwner.TryGetValue(go, out var owned))
+                {
+                    for (int i = 0; i < owned.Count; i++)
+                    {
+                        var c = owned[i];
+                        if (!IdentityLists.Contains(go.m_Components, c))
+                            go.m_Components.Add(c);
+                    }
+                }
                 if (go.m_Transform == null)
                 {
                     go.AddTransform(typeof(Transform));
@@ -922,35 +938,44 @@ namespace Unbound.Runtime
                 var father = ParentOf(body);
                 t.m_Parent = !father.IsNull && file.Objects.TryGetValue(father.FileId, out var p) ? p as Transform : null;
             }
+            var attachedChildren = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
             foreach (var (t, body) in transforms)
             {
                 foreach (var r in ChildReferences(body))
                 {
-                    if (file.Objects.TryGetValue(r.FileId, out var o) && o is Transform child && child.m_Parent == t && !t.m_Children.Contains(child))
+                    if (file.Objects.TryGetValue(r.FileId, out var o) && o is Transform child && child.m_Parent == t && attachedChildren.Add(child))
                         t.m_Children.Add(child);
                 }
             }
             // Children whose parent does not list them.
             foreach (var (t, _) in transforms)
-                if (t.m_Parent != null && !t.m_Parent.m_Children.Contains(t))
+                if (t.m_Parent != null && attachedChildren.Add(t))
                     t.m_Parent.m_Children.Add(t);
 
             var roots = new List<Transform>();
+            var rootSet = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
             if (sceneRoots != null)
             {
                 foreach (var reference in RootReferences(sceneRoots.Body))
                     if (file.Objects.TryGetValue(reference.FileId, out var o) && o is Transform root && root.m_Parent == null)
+                    {
                         roots.Add(root);
+                        rootSet.Add(root);
+                    }
             }
             var unlisted = new List<(Transform T, int Order)>();
             foreach (var (t, body) in transforms)
-                if (t.m_Parent == null && !roots.Contains(t))
+                if (t.m_Parent == null && !rootSet.Contains(t))
                     unlisted.Add((t, RootOrder(body)));
             unlisted.Sort((a, b) => a.Order.CompareTo(b.Order));
-            foreach (var (t, _) in unlisted) roots.Add(t);
+            foreach (var (t, _) in unlisted)
+            {
+                roots.Add(t);
+                rootSet.Add(t);
+            }
             // GameObjects without a Transform document got one; they are roots.
             foreach (var (go, _) in gameObjects.Values)
-                if (go.m_Transform != null && go.m_Transform.m_Parent == null && !roots.Contains(go.m_Transform))
+                if (go.m_Transform != null && go.m_Transform.m_Parent == null && rootSet.Add(go.m_Transform))
                     roots.Add(go.m_Transform);
             foreach (var root in roots)
             {
