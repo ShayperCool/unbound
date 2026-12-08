@@ -405,39 +405,49 @@ namespace Unbound.Runtime
                     int newCount = (int)counts.NewlyVisibleCount;
                     if (newCount > 0)
                     {
-                        var snapVis = s_NativeShadowVisScratch;
-                        snapVis.Clear();
-                        for (int i = 0; i < visCount; i++)
+                        var snapVis = RenderWorldNative.RentShadowVisList();
+                        var snapNew = RenderWorldNative.RentRendererList();
+                        try
                         {
-                            var r = RenderRegistry.Renderers.SlotAt((int)(visBuf[i] & RenderWorldNative.SlotMask));
-                            if (r && BakedLighting.CastsRealtimeShadow(light, r))
-                                snapVis.Add(r);
-                        }
-                        var snapNew = s_NativeShadowNewScratch;
-                        snapNew.Clear();
-                        for (int i = 0; i < newCount; i++)
-                        {
-                            var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
-                            if (r && BakedLighting.CastsRealtimeShadow(light, r))
-                                snapNew.Add(r);
-                            else if (r && !r.isVisible)
+                            for (int i = 0; i < visCount; i++)
                             {
-                                // Light does not cast realtime shadow for this renderer; undo native visible bit.
-                                RenderWorldNative.UpdateRendererVisibility(r);
+                                uint entry = visBuf[i];
+                                var r = RenderRegistry.Renderers.SlotAt((int)(entry & RenderWorldNative.SlotMask));
+                                if (!r) continue;
+                                bool seen = (entry & RenderWorldNative.BuiltinInViewBit) != 0;
+                                if (BakedLighting.CastsRealtimeShadow(light, r))
+                                    snapVis.Add((r, seen));
+                                else if (seen)
+                                    RenderWorldNative.UpdateRendererVisibility(r);
+                            }
+                            for (int i = 0; i < newCount; i++)
+                            {
+                                var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                                if (!r) continue;
+                                if (BakedLighting.CastsRealtimeShadow(light, r))
+                                    snapNew.Add(r);
+                                else
+                                    RenderWorldNative.UpdateRendererVisibility(r);
+                            }
+                            for (int i = 0; i < snapNew.Count; i++)
+                            {
+                                var r = snapNew[i];
+                                if (r) r.DeliverVisibleFromNative(frameCount);
+                            }
+                            for (int i = 0; i < snapVis.Count; i++)
+                            {
+                                var (r, seen) = snapVis[i];
+                                if (!r) continue;
+                                if (seen) r.m_RenderedFrame = frameCount;
+                                try { r.CollectDraws(context, s_Casters); }
+                                catch (Exception e) { Debug.LogException(e, r); }
                             }
                         }
-                        for (int i = 0; i < snapNew.Count; i++)
-                            snapNew[i].DeliverVisibleFromNative(frameCount);
-                        snapNew.Clear();
-                        for (int i = 0; i < snapVis.Count; i++)
+                        finally
                         {
-                            var r = snapVis[i];
-                            if (!r) continue;
-                            r.m_RenderedFrame = frameCount;
-                            try { r.CollectDraws(context, s_Casters); }
-                            catch (Exception e) { Debug.LogException(e, r); }
+                            RenderWorldNative.ReturnRendererList(snapNew);
+                            RenderWorldNative.ReturnShadowVisList(snapVis);
                         }
-                        snapVis.Clear();
                     }
                     else
                     {
@@ -445,8 +455,14 @@ namespace Unbound.Runtime
                         {
                             uint entry = visBuf[i];
                             var r = RenderRegistry.Renderers.SlotAt((int)(entry & RenderWorldNative.SlotMask));
-                            if (!r || !BakedLighting.CastsRealtimeShadow(light, r)) continue;
-                            if ((entry & RenderWorldNative.BuiltinInViewBit) != 0) r.m_RenderedFrame = frameCount;
+                            if (!r) continue;
+                            bool seen = (entry & RenderWorldNative.BuiltinInViewBit) != 0;
+                            if (!BakedLighting.CastsRealtimeShadow(light, r))
+                            {
+                                if (seen) RenderWorldNative.UpdateRendererVisibility(r);
+                                continue;
+                            }
+                            if (seen) r.m_RenderedFrame = frameCount;
                             try { r.CollectDraws(context, s_Casters); }
                             catch (Exception e) { Debug.LogException(e, r); }
                         }

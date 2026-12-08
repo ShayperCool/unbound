@@ -566,7 +566,6 @@ namespace UnityEngine
                 previous.DetachNodeOnly();
                 m_Header = prevHeader;
                 m_Slot = prevSlot;
-                SyncRenderWorldLink();
                 if (prevSlot == 0) GC.ReRegisterForFinalize(this);
                 else GC.SuppressFinalize(this);
                 prevHeader->InstanceIds[prevSlot] = m_InstanceID;
@@ -575,6 +574,7 @@ namespace UnityEngine
                     prevHeader->NodeFlags[prevSlot] |= TransformHierarchyHeader.NodeFlagIsRect;
                     prevHeader->Flags |= TransformHierarchyHeader.HierarchyFlagHasRect;
                 }
+                SyncRenderWorldLink();
                 prevHeader->HierarchyVersion++;
                 if (newTempHeader != null && newTempHeader != prevHeader)
                     TransformWorldNative.DestroyHierarchy(newTempHeader);

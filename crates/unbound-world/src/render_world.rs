@@ -760,7 +760,6 @@ impl RendererTable {
             }
             if (f & RENDERER_FLAG_GPU_DRIVEN) != 0 {
                 self.gpu_driven_slots.push(s as u32);
-                continue;
             }
             if (f & RENDERER_FLAG_TRUSTS_BOUNDS) == 0 {
                 self.untrusted_camera_slots.push(s as u32);
@@ -786,8 +785,8 @@ impl RendererTable {
             if self.rendered_frames[s] == last_frame {
                 continue;
             }
-            self.flags[s] = f & !RENDERER_FLAG_VISIBLE;
             if written < cap {
+                self.flags[s] = f & !RENDERER_FLAG_VISIBLE;
                 out_slots[written] = s as u32;
                 written += 1;
             }

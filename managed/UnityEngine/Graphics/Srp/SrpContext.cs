@@ -1847,14 +1847,9 @@ namespace Unbound.Runtime
                         anchored.Add(anchorProbe);
                 }
 
-                bool lodChanged = false;
-                for (int i = 0; i < (int)counts.GpuDrivenNewlyVisibleCount; i++)
-                {
-                    var r = RenderRegistry.Renderers.SlotAt((int)gpuNewBuf[i]);
-                    if (r && r.DeliverVisibleFromNative(frameCount) && hasCamera)
-                        lodChanged = true;
-                }
-
+                // Populate data.Visible and snapshot all newly-visible lists before invoking any
+                // OnBecameVisible callback, which may trigger nested culling/rendering and reuse
+                // native scratch buffers.
                 int visCount = (int)counts.VisibleCount;
                 for (int i = 0; i < visCount; i++)
                 {
@@ -1867,12 +1862,37 @@ namespace Unbound.Runtime
                         Sprite.RetainVisibleGeometry(r);
                     }
                 }
+                RenderWorldNative.StampGpuDrivenRenderedFrame(frameCount);
 
-                for (int i = 0; i < (int)counts.NewlyVisibleCount; i++)
+                bool lodChanged = false;
+                int gpuNewCount = (int)counts.GpuDrivenNewlyVisibleCount;
+                int newCount = (int)counts.NewlyVisibleCount;
+                if (gpuNewCount > 0 || newCount > 0)
                 {
-                    var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
-                    if (r && r.DeliverVisibleFromNative(frameCount) && hasCamera)
-                        lodChanged = true;
+                    var snapNew = RenderWorldNative.RentRendererList();
+                    try
+                    {
+                        for (int i = 0; i < gpuNewCount; i++)
+                        {
+                            var r = RenderRegistry.Renderers.SlotAt((int)gpuNewBuf[i]);
+                            if (r) snapNew.Add(r);
+                        }
+                        for (int i = 0; i < newCount; i++)
+                        {
+                            var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                            if (r) snapNew.Add(r);
+                        }
+                        for (int i = 0; i < snapNew.Count; i++)
+                        {
+                            var r = snapNew[i];
+                            if (r && r.DeliverVisibleFromNative(frameCount) && hasCamera)
+                                lodChanged = true;
+                        }
+                    }
+                    finally
+                    {
+                        RenderWorldNative.ReturnRendererList(snapNew);
+                    }
                 }
 
                 // If an OnBecameVisible callback moved the camera or changed LOD bias, re-evaluate once.
@@ -1908,10 +1928,27 @@ namespace Unbound.Runtime
                                 Sprite.RetainVisibleGeometry(r);
                             }
                         }
-                        for (int i = 0; i < (int)counts.NewlyVisibleCount; i++)
+                        int reNewCount = (int)counts.NewlyVisibleCount;
+                        if (reNewCount > 0)
                         {
-                            var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
-                            if (r) r.DeliverVisibleFromNative(frameCount);
+                            var snapReNew = RenderWorldNative.RentRendererList();
+                            try
+                            {
+                                for (int i = 0; i < reNewCount; i++)
+                                {
+                                    var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                                    if (r) snapReNew.Add(r);
+                                }
+                                for (int i = 0; i < snapReNew.Count; i++)
+                                {
+                                    var r = snapReNew[i];
+                                    if (r) r.DeliverVisibleFromNative(frameCount);
+                                }
+                            }
+                            finally
+                            {
+                                RenderWorldNative.ReturnRendererList(snapReNew);
+                            }
                         }
                     }
                 }

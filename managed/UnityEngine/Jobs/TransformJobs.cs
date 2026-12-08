@@ -942,13 +942,18 @@ namespace Unbound.Runtime.Jobs
         {
             var transforms = SnapshotTransformsOf(jobData);
             if (transforms == null) return;
+            bool clearedAny = false;
             for (int i = 0; i < transforms.Length; i++)
             {
                 var t = transforms[i];
                 if ((object)t != null && !t.m_Destroyed && t.m_Header != null)
+                {
                     t.m_Header->Flags &= ~TransformHierarchyHeader.HierarchyFlagJobWritten;
-                    RenderWorldNative.BumpTransformEpoch();
+                    clearedAny = true;
+                }
             }
+            if (clearedAny)
+                RenderWorldNative.BumpTransformEpoch();
         }
 
         /// <summary>Ranges of sorted indices, whole hierarchies each, at most <paramref name="maxChunks"/>.</summary>

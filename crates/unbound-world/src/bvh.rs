@@ -204,8 +204,13 @@ impl Aabb {
     }
 }
 
+/// Upper magnitude bound for BVH coordinates/extents so `min`/`max` differences and
+/// `to_center_extents` padding (`* 1e-5`) can never overflow `f32::MAX` to `+Inf`/`NaN`.
+const BVH_MAX_COORD: f32 = 1e36;
+
 /// Classifies whether a renderer's world bounds belong in the BVH, the empty-extent side list,
-/// or the non-finite side list.
+/// or the non-finite side list. Extreme finite coordinates above `BVH_MAX_COORD` are routed to
+/// the non-finite side list so they are still tested via exact scalar IEEE-754 plane checks.
 #[inline]
 pub fn is_finite_bounds(cx: f32, cy: f32, cz: f32, ex: f32, ey: f32, ez: f32) -> bool {
     cx.is_finite()
@@ -214,12 +219,12 @@ pub fn is_finite_bounds(cx: f32, cy: f32, cz: f32, ex: f32, ey: f32, ez: f32) ->
         && ex.is_finite()
         && ey.is_finite()
         && ez.is_finite()
-        && (cx - ex.abs()).is_finite()
-        && (cx + ex.abs()).is_finite()
-        && (cy - ey.abs()).is_finite()
-        && (cy + ey.abs()).is_finite()
-        && (cz - ez.abs()).is_finite()
-        && (cz + ez.abs()).is_finite()
+        && cx.abs() <= BVH_MAX_COORD
+        && cy.abs() <= BVH_MAX_COORD
+        && cz.abs() <= BVH_MAX_COORD
+        && ex.abs() <= BVH_MAX_COORD
+        && ey.abs() <= BVH_MAX_COORD
+        && ez.abs() <= BVH_MAX_COORD
 }
 
 #[inline]

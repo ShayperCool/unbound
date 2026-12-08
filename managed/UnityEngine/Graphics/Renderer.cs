@@ -59,6 +59,7 @@ namespace UnityEngine
         internal bool m_NativeDynamicBounds;
         internal int m_DynamicListIndex = -1;
         internal int m_MeshListIndex = -1;
+        internal int m_GpuDrivenListIndex = -1;
         internal bool m_LastNativeNothingToDraw;
         internal bool m_LastNativeTrustsBounds;
 
@@ -2152,7 +2153,7 @@ namespace Unbound.Runtime
             m_NativeSlotCount = 0;
             if (m_Items.Count > 0) m_NativeDesynced = true;
             for (int i = 0; i < m_Items.Count; i++)
-                if (m_Items[i] is { } r) { r.m_NativeRenderSlot = -1; r.m_DynamicListIndex = -1; r.m_MeshListIndex = -1; }
+                if (m_Items[i] is { } r) { r.m_NativeRenderSlot = -1; r.m_DynamicListIndex = -1; r.m_MeshListIndex = -1; r.m_GpuDrivenListIndex = -1; }
         }
 
         internal bool EnsureNativeSynced()

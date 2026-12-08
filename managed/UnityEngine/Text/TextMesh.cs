@@ -118,7 +118,12 @@ namespace UnityEngine
         public Color color { get => m_Color; set { m_Color = value; m_Dirty = true; } }
 
         /// <summary>The TextMesh of a renderer's GameObject, or null (no lookup while none exists).</summary>
-        internal static TextMesh Of(GameObject go) => s_Live > 0 && go != null ? go.GetComponent<TextMesh>() : null;
+        internal static TextMesh Of(GameObject go)
+        {
+            if (s_Live <= 0 || go == null) return null;
+            var tm = go.GetComponent<TextMesh>();
+            return tm != null && tm.m_Attached ? tm : null;
+        }
 
         /// <summary>The generated mesh in the GameObject's local space, regenerated when stale;
         /// null without any font (no built-in font either).</summary>
@@ -139,6 +144,8 @@ namespace UnityEngine
         {
             base.OnAddedByScript();
             var renderer = GetComponent<MeshRenderer>();
+            if (renderer != null && renderer.m_NativeRenderSlot >= 0)
+                RenderWorldNative.UpdateRendererMeta(renderer);
             var material = font?.material;
             if (renderer == null || material == null || HasMaterial(renderer)) return;
             renderer.sharedMaterial = material;

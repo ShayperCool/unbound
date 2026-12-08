@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -288,7 +289,50 @@ namespace Unbound.Runtime
         // TerrainRenderer, StaticBatched, TextMesh) synced selectively before culling.
         static readonly List<Renderer> s_DynamicRenderers = new List<Renderer>();
         static readonly List<Renderer> s_MeshBoundRenderers = new List<Renderer>();
+        static readonly List<Renderer> s_GpuDrivenRenderers = new List<Renderer>();
+        static readonly Stack<List<Renderer>> s_RendererListPool = new Stack<List<Renderer>>();
+        static readonly Stack<List<(Renderer Renderer, bool Seen)>> s_ShadowVisListPool = new Stack<List<(Renderer, bool)>>();
         static int s_LastMeshBoundsRevision = -1;
+
+        internal static List<Renderer> RentRendererList()
+        {
+            if (s_RendererListPool.Count > 0)
+            {
+                var list = s_RendererListPool.Pop();
+                list.Clear();
+                return list;
+            }
+            return new List<Renderer>();
+        }
+
+        internal static void ReturnRendererList(List<Renderer> list)
+        {
+            if (list == null) return;
+            list.Clear();
+            s_RendererListPool.Push(list);
+        }
+
+        internal static List<(Renderer Renderer, bool Seen)> RentShadowVisList()
+        {
+            if (s_ShadowVisListPool.Count > 0)
+            {
+                var list = s_ShadowVisListPool.Pop();
+                list.Clear();
+                return list;
+            }
+            return new List<(Renderer, bool)>();
+        }
+
+        internal static void ReturnShadowVisList(List<(Renderer Renderer, bool Seen)> list)
+        {
+            if (list == null) return;
+            list.Clear();
+            s_ShadowVisListPool.Push(list);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool IsNativeHierarchyHeader(TransformHierarchyHeader* h) =>
+            h != null && (h->Flags & TransformHierarchyHeader.HierarchyFlagManagedFallback) == 0;
 
         internal static bool HasNative => s_Api != null;
 
@@ -307,13 +351,14 @@ namespace Unbound.Runtime
         {
             var ptr = s_TransformEpochPtr;
             if (ptr != null)
-                (*ptr)++;
+                Interlocked.Increment(ref *(long*)ptr);
         }
 
         internal static void ResetAll()
         {
             s_DynamicRenderers.Clear();
             s_MeshBoundRenderers.Clear();
+            s_GpuDrivenRenderers.Clear();
             s_LastMeshBoundsRevision = -1;
             RenderRegistry.Renderers.MarkNativeDesynced();
             for (int i = 0; i < LODGroup.s_Live.Count; i++)
@@ -355,7 +400,8 @@ namespace Unbound.Runtime
             if (renderer.m_StaticBatched) return true;
             var go = renderer.m_GameObject;
             var t = go?.m_Transform;
-            if (t != null && t.m_Header != null && (t.m_Header->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
+            if (t != null && t.m_Header != null
+                && (t.m_Header->Flags & (TransformHierarchyHeader.HierarchyFlagHasRect | TransformHierarchyHeader.HierarchyFlagManagedFallback)) != 0)
                 return true;
             if (renderer.GetType() == typeof(MeshRenderer))
                 return TextMesh.Of(go) != null;
@@ -392,7 +438,7 @@ namespace Unbound.Runtime
             TransformHierarchyHeader* header = null;
             uint tslot = 0;
             var t = go?.m_Transform;
-            if (t != null && t.m_Header != null && t.m_Slot >= 0)
+            if (t != null && IsNativeHierarchyHeader(t.m_Header) && t.m_Slot >= 0)
             {
                 header = t.m_Header;
                 tslot = (uint)t.m_Slot;
@@ -439,6 +485,11 @@ namespace Unbound.Runtime
                 renderer.m_MeshListIndex = s_MeshBoundRenderers.Count;
                 s_MeshBoundRenderers.Add(renderer);
             }
+            if (renderer.m_GpuDriven && renderer.m_GpuDrivenListIndex < 0)
+            {
+                renderer.m_GpuDrivenListIndex = s_GpuDrivenRenderers.Count;
+                s_GpuDrivenRenderers.Add(renderer);
+            }
             return (int)nativeSlot;
         }
 
@@ -470,11 +521,39 @@ namespace Unbound.Runtime
                 s_MeshBoundRenderers.RemoveAt(last);
                 renderer.m_MeshListIndex = -1;
             }
+            int gpuIdx = renderer.m_GpuDrivenListIndex;
+            if (gpuIdx >= 0)
+            {
+                int last = s_GpuDrivenRenderers.Count - 1;
+                if (gpuIdx < last)
+                {
+                    var moved = s_GpuDrivenRenderers[last];
+                    s_GpuDrivenRenderers[gpuIdx] = moved;
+                    moved.m_GpuDrivenListIndex = gpuIdx;
+                }
+                s_GpuDrivenRenderers.RemoveAt(last);
+                renderer.m_GpuDrivenListIndex = -1;
+            }
             int slot = renderer.m_NativeRenderSlot;
             renderer.m_NativeRenderSlot = -1;
             var api = s_Api;
             if (api != null && api->RendererRemove != null && slot >= 0)
                 api->RendererRemove((uint)slot);
+        }
+
+        /// <summary>Keeps managed <see cref="Renderer.m_RenderedFrame"/> aligned with native
+        /// <c>rendered_frames</c> for active GPU-driven renderers so a native table rebuild never
+        /// copies a stale frame count back into Rust.</summary>
+        internal static void StampGpuDrivenRenderedFrame(int frameCount)
+        {
+            for (int i = 0; i < s_GpuDrivenRenderers.Count; i++)
+            {
+                var r = s_GpuDrivenRenderers[i];
+                if (r == null || r.m_Destroyed || !r.m_Enabled || r.forceRenderingOff) continue;
+                var go = r.m_GameObject;
+                if (go == null || !go.ActiveInHierarchyNoThrow) continue;
+                r.m_RenderedFrame = frameCount;
+            }
         }
 
         internal static void CompactRenderers(List<Renderer> compacted)
@@ -494,12 +573,14 @@ namespace Unbound.Runtime
             var t = renderer.m_GameObject?.m_Transform;
             TransformHierarchyHeader* header = null;
             uint tslot = 0;
-            if (t != null && t.m_Header != null && t.m_Slot >= 0)
+            if (t != null && IsNativeHierarchyHeader(t.m_Header) && t.m_Slot >= 0)
             {
                 header = t.m_Header;
                 tslot = (uint)t.m_Slot;
             }
             api->RendererSetTransform((uint)slot, header, tslot);
+            if (IsDynamicBoundsRenderer(renderer) != renderer.m_NativeDynamicBounds)
+                UpdateRendererMeta(renderer);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -535,6 +616,7 @@ namespace Unbound.Runtime
             if (slot < 0 || api == null || api->RendererSetMeta == null) return;
 
             bool dynamicBounds = IsDynamicBoundsRenderer(renderer);
+            bool transitionedToStatic = false;
             if (dynamicBounds != renderer.m_NativeDynamicBounds)
             {
                 renderer.m_NativeDynamicBounds = dynamicBounds;
@@ -560,6 +642,7 @@ namespace Unbound.Runtime
                 }
                 else
                 {
+                    transitionedToStatic = true;
                     if (renderer.m_DynamicListIndex >= 0)
                     {
                         int last = s_DynamicRenderers.Count - 1;
@@ -572,12 +655,39 @@ namespace Unbound.Runtime
                         s_DynamicRenderers.RemoveAt(last);
                         renderer.m_DynamicListIndex = -1;
                     }
-                    if (renderer is MeshRenderer && renderer.m_MeshListIndex < 0)
+                    if (renderer is MeshRenderer mr)
                     {
-                        renderer.m_MeshListIndex = s_MeshBoundRenderers.Count;
-                        s_MeshBoundRenderers.Add(renderer);
+                        var mesh = mr.CachedFilterMesh();
+                        mr.m_NativeMeshRef = mesh;
+                        mr.m_NativeMeshBoundsVersion = mesh != null ? mesh.m_BoundsVersion : -1;
+                        if (renderer.m_MeshListIndex < 0)
+                        {
+                            renderer.m_MeshListIndex = s_MeshBoundRenderers.Count;
+                            s_MeshBoundRenderers.Add(renderer);
+                        }
                     }
                 }
+            }
+            if (renderer.m_GpuDriven)
+            {
+                if (renderer.m_GpuDrivenListIndex < 0)
+                {
+                    renderer.m_GpuDrivenListIndex = s_GpuDrivenRenderers.Count;
+                    s_GpuDrivenRenderers.Add(renderer);
+                }
+            }
+            else if (renderer.m_GpuDrivenListIndex >= 0)
+            {
+                int gpuIdx = renderer.m_GpuDrivenListIndex;
+                int last = s_GpuDrivenRenderers.Count - 1;
+                if (gpuIdx < last)
+                {
+                    var moved = s_GpuDrivenRenderers[last];
+                    s_GpuDrivenRenderers[gpuIdx] = moved;
+                    moved.m_GpuDrivenListIndex = gpuIdx;
+                }
+                s_GpuDrivenRenderers.RemoveAt(last);
+                renderer.m_GpuDrivenListIndex = -1;
             }
 
             bool trusts = FrameBuilder.Culler.TrustsBoundsFast(renderer);
@@ -598,6 +708,11 @@ namespace Unbound.Runtime
             }
 
             api->RendererSetMeta((uint)slot, flags, layer, shadow, renderer.renderingLayerMask, sortingVal, lodSlot, lodMask);
+            if (transitionedToStatic && !renderer.HasWorldBoundsOverride)
+            {
+                var lb = renderer.localBounds;
+                UpdateRendererLocalBounds(renderer, in lb);
+            }
         }
 
         internal static void UpdateRendererVisibility(Renderer renderer)
@@ -614,6 +729,7 @@ namespace Unbound.Runtime
             int slot = renderer.m_NativeRenderSlot;
             var api = s_Api;
             if (slot < 0 || api == null || api->RendererGetWorldBounds == null) return false;
+            Transform.SyncJobs();
             Vector3 c = default, e = default;
             if (api->RendererGetWorldBounds(
                     (uint)slot,
@@ -633,7 +749,7 @@ namespace Unbound.Runtime
             TransformHierarchyHeader* header = null;
             uint tslot = 0;
             var t = group.m_GameObject?.m_Transform;
-            if (t != null && t.m_Header != null && t.m_Slot >= 0)
+            if (t != null && IsNativeHierarchyHeader(t.m_Header) && t.m_Slot >= 0)
             {
                 header = t.m_Header;
                 tslot = (uint)t.m_Slot;
@@ -665,7 +781,7 @@ namespace Unbound.Runtime
             TransformHierarchyHeader* header = null;
             uint tslot = 0;
             var t = group.m_GameObject?.m_Transform;
-            if (t != null && t.m_Header != null && t.m_Slot >= 0)
+            if (t != null && IsNativeHierarchyHeader(t.m_Header) && t.m_Slot >= 0)
             {
                 header = t.m_Header;
                 tslot = (uint)t.m_Slot;
@@ -767,6 +883,7 @@ namespace Unbound.Runtime
                 probeAnchorBuf = s_ProbeAnchorScratch;
                 return default;
             }
+            Transform.SyncJobs();
             int totalSlots = RenderRegistry.Renderers.SlotCapacity;
             EnsureCapacity(ref s_VisibleScratch, Math.Max(totalSlots, 64));
             EnsureCapacity(ref s_NewlyVisibleScratch, Math.Max(totalSlots, 64));
@@ -807,6 +924,7 @@ namespace Unbound.Runtime
                 newlyVisibleBuf = s_NewlyVisibleScratch;
                 return default;
             }
+            Transform.SyncJobs();
             int totalSlots = RenderRegistry.Renderers.SlotCapacity;
             EnsureCapacity(ref s_VisibleScratch, Math.Max(totalSlots, 64));
             EnsureCapacity(ref s_NewlyVisibleScratch, Math.Max(totalSlots, 64));
@@ -839,6 +957,7 @@ namespace Unbound.Runtime
                 newlyVisibleBuf = s_NewlyVisibleScratch;
                 return default;
             }
+            Transform.SyncJobs();
             int totalSlots = RenderRegistry.Renderers.SlotCapacity;
             EnsureCapacity(ref s_VisibleScratch, Math.Max(totalSlots, 64));
             EnsureCapacity(ref s_NewlyVisibleScratch, Math.Max(totalSlots, 64));
@@ -864,6 +983,7 @@ namespace Unbound.Runtime
             bounds = default;
             var api = s_Api;
             if (api == null || api->ComputeShadowCasterBounds == null) return false;
+            Transform.SyncJobs();
             NativeShadowCasterBoundsParams p = parameters;
             Vector3 c = default, e = default;
             if (api->ComputeShadowCasterBounds(&p, &c.x, &e.x) == 0) return false;
@@ -883,6 +1003,7 @@ namespace Unbound.Runtime
                 newlyVisibleBuf = s_NewlyVisibleScratch;
                 return default;
             }
+            Transform.SyncJobs();
             int totalSlots = RenderRegistry.Renderers.SlotCapacity;
             EnsureCapacity(ref s_VisibleScratch, Math.Max(totalSlots, 64));
             EnsureCapacity(ref s_NewlyVisibleScratch, Math.Max(totalSlots, 64));

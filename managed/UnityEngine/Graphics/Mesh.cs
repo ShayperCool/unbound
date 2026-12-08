@@ -173,6 +173,7 @@ namespace UnityEngine
             m_BoneNameHashes = (uint[])source.m_BoneNameHashes?.Clone();
             m_RootBoneNameHash = source.m_RootBoneNameHash;
             m_Bounds = source.m_Bounds;
+            MarkBoundsChanged();
             m_IndexFormat = source.m_IndexFormat;
             CopyPackedChannels(source);
             CopyBlendShapesFrom(source);
@@ -494,6 +495,7 @@ namespace UnityEngine
                 m_Layout[m_Layout.Length - 1] = new VertexAttributeDescriptor(VertexAttribute.Position);
             }
             m_Bounds = bounds;
+            MarkBoundsChanged();
             InvalidatePackedChannel(VertexAttribute.Position);
             if (normals != null || m_PackedChannels?[(int)VertexAttribute.Normal] != null)
                 InvalidatePackedChannel(VertexAttribute.Normal);

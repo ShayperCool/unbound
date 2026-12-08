@@ -1362,13 +1362,14 @@ namespace Unbound.Runtime
                                     FilterRenderingLayerMask = renderingLayerMask,
                                     SortingLayerMin = layers.lowerBound,
                                     SortingLayerMax = layers.upperBound,
-                                    // When sorting-layer filtering is active, apply FilteredLayerId on the
-                                    // culled subset so ancestor SortingGroups are always honoured.
+                                    // When sorting-layer filtering is active, filter in managed code
+                                    // (to honour ancestor SortingGroups) and mark visibility only on
+                                    // surviving casters so rejected renderers never desync native state.
                                     AllSortingLayers = 1,
                                     ExcludeMotionObject = excludeMotionUnmeasured ? 1 : 0,
                                     Lod = NativeLodParams.From(data.HasCamera, in data.LodParams),
                                     FrameCount = frameCount,
-                                    MarkVisible = 1,
+                                    MarkVisible = allLayers ? 1 : 0,
                                     TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
                                     BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
                                     ForceBruteForce = 0,
@@ -1377,51 +1378,80 @@ namespace Unbound.Runtime
                                 var counts = RenderWorldNative.CullShadowSplit(in np, out var visBuf, out var newVisBuf);
                                 int visCount = (int)counts.VisibleCount;
                                 int newCount = (int)counts.NewlyVisibleCount;
-                                if (newCount > 0)
+                                if (!allLayers)
                                 {
-                                    // Snapshot surviving slots before delivering OnBecameVisible, which
-                                    // may trigger nested rendering and reuse native scratch buffers.
-                                    var snapVis = s_NativeShadowVisScratch;
-                                    snapVis.Clear();
-                                    for (int i = 0; i < visCount; i++)
+                                    var snapVis = RenderWorldNative.RentRendererList();
+                                    try
                                     {
-                                        var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
-                                        if (!r) continue;
-                                        if (!allLayers)
+                                        for (int i = 0; i < visCount; i++)
                                         {
+                                            var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
+                                            if (!r) continue;
                                             int value = SortingLayer.GetLayerValueFromID(FilteredLayerId(r));
                                             if (value < layers.lowerBound || value > layers.upperBound) continue;
+                                            snapVis.Add(r);
                                         }
-                                        snapVis.Add(r);
-                                    }
-                                    var snapNew = s_NativeShadowNewScratch;
-                                    snapNew.Clear();
-                                    for (int i = 0; i < newCount; i++)
-                                    {
-                                        var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
-                                        if (!r) continue;
-                                        if (!allLayers)
+                                        using (SuspendListFilter())
                                         {
-                                            int value = SortingLayer.GetLayerValueFromID(FilteredLayerId(r));
-                                            if (value < layers.lowerBound || value > layers.upperBound) continue;
+                                            for (int i = 0; i < snapVis.Count; i++)
+                                            {
+                                                var r = snapVis[i];
+                                                if (r) r.MarkRendered();
+                                            }
                                         }
-                                        snapNew.Add(r);
+                                        for (int i = 0; i < snapVis.Count; i++)
+                                        {
+                                            var r = snapVis[i];
+                                            if (!r) continue;
+                                            try { r.CollectDraws(context, listItems); }
+                                            catch (Exception e) { Debug.LogException(e, r); }
+                                        }
                                     }
-                                    using (SuspendListFilter())
+                                    finally
                                     {
-                                        for (int i = 0; i < snapNew.Count; i++)
-                                            snapNew[i].DeliverVisibleFromNative(frameCount);
+                                        RenderWorldNative.ReturnRendererList(snapVis);
                                     }
-                                    snapNew.Clear();
-                                    for (int i = 0; i < snapVis.Count; i++)
+                                }
+                                else if (newCount > 0)
+                                {
+                                    // Snapshot surviving slots into re-entrant pooled lists before
+                                    // delivering OnBecameVisible, which may trigger nested rendering.
+                                    var snapVis = RenderWorldNative.RentRendererList();
+                                    var snapNew = RenderWorldNative.RentRendererList();
+                                    try
                                     {
-                                        var r = snapVis[i];
-                                        if (!r) continue;
-                                        r.m_RenderedFrame = frameCount;
-                                        try { r.CollectDraws(context, listItems); }
-                                        catch (Exception e) { Debug.LogException(e, r); }
+                                        for (int i = 0; i < visCount; i++)
+                                        {
+                                            var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
+                                            if (r) snapVis.Add(r);
+                                        }
+                                        for (int i = 0; i < newCount; i++)
+                                        {
+                                            var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                                            if (r) snapNew.Add(r);
+                                        }
+                                        using (SuspendListFilter())
+                                        {
+                                            for (int i = 0; i < snapNew.Count; i++)
+                                            {
+                                                var r = snapNew[i];
+                                                if (r) r.DeliverVisibleFromNative(frameCount);
+                                            }
+                                        }
+                                        for (int i = 0; i < snapVis.Count; i++)
+                                        {
+                                            var r = snapVis[i];
+                                            if (!r) continue;
+                                            r.m_RenderedFrame = frameCount;
+                                            try { r.CollectDraws(context, listItems); }
+                                            catch (Exception e) { Debug.LogException(e, r); }
+                                        }
                                     }
-                                    snapVis.Clear();
+                                    finally
+                                    {
+                                        RenderWorldNative.ReturnRendererList(snapNew);
+                                        RenderWorldNative.ReturnRendererList(snapVis);
+                                    }
                                 }
                                 else
                                 {
@@ -1429,11 +1459,6 @@ namespace Unbound.Runtime
                                     {
                                         var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
                                         if (!r) continue;
-                                        if (!allLayers)
-                                        {
-                                            int value = SortingLayer.GetLayerValueFromID(FilteredLayerId(r));
-                                            if (value < layers.lowerBound || value > layers.upperBound) continue;
-                                        }
                                         r.m_RenderedFrame = frameCount;
                                         try { r.CollectDraws(context, listItems); }
                                         catch (Exception e) { Debug.LogException(e, r); }
@@ -2184,10 +2209,6 @@ namespace Unbound.Runtime
             finally { Destruction.ImmediateForbiddenDepth--; }
         }
 
-        static readonly List<Renderer> s_NativeShadowVisScratch = new List<Renderer>();
-        static readonly List<Renderer> s_NativeShadowNewScratch = new List<Renderer>();
-        static readonly List<Renderer> s_NativeBuiltinNewScratch = new List<Renderer>();
-
         static NativeBuiltinCullParams BuildBuiltinCullParams(CameraContext context, int mask, int frameCount, bool markVisible, bool includeUntrusted)
         {
             var np = new NativeBuiltinCullParams
@@ -2243,16 +2264,24 @@ namespace Unbound.Runtime
                 int newCount = (int)counts.NewlyVisibleCount;
                 if (newCount > 0)
                 {
-                    var snap = s_NativeBuiltinNewScratch;
-                    snap.Clear();
-                    for (int i = 0; i < newCount; i++)
+                    var snap = RenderWorldNative.RentRendererList();
+                    try
                     {
-                        var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
-                        if (r) snap.Add(r);
+                        for (int i = 0; i < newCount; i++)
+                        {
+                            var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                            if (r) snap.Add(r);
+                        }
+                        for (int i = 0; i < snap.Count; i++)
+                        {
+                            var r = snap[i];
+                            if (r) r.DeliverVisibleFromNative(frameCount);
+                        }
                     }
-                    for (int i = 0; i < snap.Count; i++)
-                        snap[i].DeliverVisibleFromNative(frameCount);
-                    snap.Clear();
+                    finally
+                    {
+                        RenderWorldNative.ReturnRendererList(snap);
+                    }
                 }
             }
             else

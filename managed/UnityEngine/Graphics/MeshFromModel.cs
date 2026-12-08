@@ -205,6 +205,7 @@ namespace UnityEngine
             m_BoneNameHashes = (uint[])saved.m_BoneNameHashes?.Clone();
             m_RootBoneNameHash = saved.m_RootBoneNameHash;
             m_Bounds = saved.m_Bounds;
+            MarkBoundsChanged();
             m_IndexFormat = saved.m_IndexFormat;
             ClearPackedChannels(false);
             m_BlendShapes.Clear();
