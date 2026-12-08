@@ -781,7 +781,6 @@ namespace UnityEngine
     public sealed partial class RectTransformUtility
     {
         static readonly Vector3[] s_Corners = new Vector3[4];
-        static readonly List<RectTransform> s_RectScratch = new List<RectTransform>();
 
         public static Vector2 PixelAdjustPoint(Vector2 point, Transform elementTransform, Canvas canvas)
         {
@@ -857,34 +856,39 @@ namespace UnityEngine
 
         public static Vector2 WorldToScreenPoint(Camera cam, Vector3 worldPoint) => cam == null ? new Vector2(worldPoint.x, worldPoint.y) : (Vector2)cam.WorldToScreenPoint(worldPoint);
 
+        static void AccumulateRelativeRectBounds(Transform t, in Matrix4x4 toLocal, ref Vector3 vMin, ref Vector3 vMax, ref bool any)
+        {
+            if (t is RectTransform r)
+            {
+                r.GetWorldCorners(s_Corners);
+                for (int k = 0; k < 4; k++)
+                {
+                    var v = toLocal.MultiplyPoint3x4(s_Corners[k]);
+                    vMin = Vector3.Min(v, vMin);
+                    vMax = Vector3.Max(v, vMax);
+                }
+                any = true;
+            }
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++)
+            {
+                var c = children[i];
+                if (c.m_GameObject.m_IsActive) AccumulateRelativeRectBounds(c, in toLocal, ref vMin, ref vMax, ref any);
+            }
+        }
+
         public static Bounds CalculateRelativeRectTransformBounds(Transform root, Transform child)
         {
-            s_RectScratch.Clear();
-            try
-            {
-                child.GetComponentsInChildren(false, s_RectScratch);
-                if (s_RectScratch.Count == 0) return new Bounds(Vector3.zero, Vector3.zero);
-                var vMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
-                var vMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
-                var toLocal = root.worldToLocalMatrix;
-                for (int i = 0; i < s_RectScratch.Count; i++)
-                {
-                    s_RectScratch[i].GetWorldCorners(s_Corners);
-                    for (int k = 0; k < 4; k++)
-                    {
-                        var v = toLocal.MultiplyPoint3x4(s_Corners[k]);
-                        vMin = Vector3.Min(v, vMin);
-                        vMax = Vector3.Max(v, vMax);
-                    }
-                }
-                var b = new Bounds(vMin, Vector3.zero);
-                b.Encapsulate(vMax);
-                return b;
-            }
-            finally
-            {
-                s_RectScratch.Clear();
-            }
+            if (!child.m_GameObject.activeInHierarchy) return new Bounds(Vector3.zero, Vector3.zero);
+            var vMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            var vMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+            var toLocal = root.worldToLocalMatrix;
+            bool any = false;
+            AccumulateRelativeRectBounds(child, in toLocal, ref vMin, ref vMax, ref any);
+            if (!any) return new Bounds(Vector3.zero, Vector3.zero);
+            var b = new Bounds(vMin, Vector3.zero);
+            b.Encapsulate(vMax);
+            return b;
         }
 
         public static Bounds CalculateRelativeRectTransformBounds(Transform trans) => CalculateRelativeRectTransformBounds(trans, trans);
