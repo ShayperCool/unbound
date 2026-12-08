@@ -5,6 +5,7 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -127,6 +128,13 @@ public sealed partial class CompilerService
                     case "cached": response.Cached++; break;
                     case "failed": response.Failed++; break;
                 }
+            }
+            if (response.Compiled >= 4)
+            {
+                // Multi-assembly cold build: reclaim Roslyn syntax/symbol/emit garbage before the
+                // host proceeds to assembly adaptation and scene load so Peak HWM does not stack.
+                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             }
             response.Milliseconds = watch.ElapsedMilliseconds;
             return response;
