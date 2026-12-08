@@ -227,6 +227,7 @@ namespace Unbound.Runtime
                 s_RetiredPublicContactPairs.Clear();
                 s_StructureDirty = false;
                 s_AttachmentDirty = false;
+                s_Space.HasGravity = false;
             }
             if (orphan)
             {
@@ -1420,7 +1421,7 @@ namespace Unbound.Runtime
                 if (rb.m_Body == 0) CreateBody(rb);
                 // New kinematic bodies become kinematic once their shapes are in (Unity creates the
                 // body, attaches the colliders, then applies isKinematic: PhysX orders the pairs by it).
-                if (hasInitiallyKinematic) ApplyPendingKinematic(rb);
+                if (rb.m_KinematicPending || hasInitiallyKinematic) ApplyPendingKinematic(rb);
                 if (rb.m_MassDirty) rb.ApplyMass();
             }
             UpdateArticulationMass();
@@ -1484,7 +1485,10 @@ namespace Unbound.Runtime
             SyncCurrent();
             UpdateArticulationSettings();
             UpdateContactRequests();
-            if (!s_Space.HasGravity || s_Space.LastGravity != Physics.s_Gravity)
+            if (!s_Space.HasGravity
+                || s_Space.LastGravity.x != Physics.s_Gravity.x
+                || s_Space.LastGravity.y != Physics.s_Gravity.y
+                || s_Space.LastGravity.z != Physics.s_Gravity.z)
             {
                 B3.ua3_world_set_gravity(s_World, Physics.s_Gravity);
                 s_Space.LastGravity = Physics.s_Gravity;
@@ -1678,22 +1682,32 @@ namespace Unbound.Runtime
                 }
                 else
                 {
-                    var body = collider.m_AttachedBody;
-                    if (body != null && body.m_Destroyed) body = null;
+                    var rb = collider.m_AttachedBody;
+                    var ab = rb == null ? collider.m_AttachedArticulation : null;
                     int bodyRequest = 0;
                     GameObject bodyGo = null;
-                    if (body != null)
+                    if (rb != null)
                     {
-                        bodyGo = body.m_GameObject;
-                        if (body.m_ContactRequestStamp != stamp)
+                        bodyGo = rb.m_GameObject;
+                        if (rb.m_ContactRequestStamp != stamp)
                         {
-                            body.m_CachedContactRequest = ScanReceiverRequest(bodyGo);
-                            body.m_ContactRequestStamp = stamp;
+                            rb.m_CachedContactRequest = ScanReceiverRequest(bodyGo);
+                            rb.m_ContactRequestStamp = stamp;
                         }
-                        bodyRequest = body.m_CachedContactRequest;
+                        bodyRequest = rb.m_CachedContactRequest;
+                    }
+                    else if (ab != null)
+                    {
+                        bodyGo = ab.m_GameObject;
+                        if (ab.m_ContactRequestStamp != stamp)
+                        {
+                            ab.m_CachedContactRequest = ScanReceiverRequest(bodyGo);
+                            ab.m_ContactRequestStamp = stamp;
+                        }
+                        bodyRequest = ab.m_CachedContactRequest;
                     }
                     var go = collider.m_GameObject;
-                    bool ownReceives = body == null || ReferenceEquals(bodyGo, go) || !selective;
+                    bool ownReceives = (rb == null && ab == null) || ReferenceEquals(bodyGo, go) || !selective;
                     int ownRequest = !ownReceives ? 0
                         : ReferenceEquals(go, bodyGo) ? bodyRequest
                         : ScanReceiverRequest(go);

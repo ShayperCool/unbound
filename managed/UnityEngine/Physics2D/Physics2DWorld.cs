@@ -1884,15 +1884,21 @@ namespace Unbound.Runtime
             if (phase == Phase.Exit) return collision;
             var points = s_ScratchContacts;
             points.Clear();
-            bool enabled = CollectContacts(self, other, points);
-            collision.m_CollisionContacts = points.Count > 0 ? points.ToArray() : Array.Empty<ContactPoint2D>();
-            collision.m_CollisionContactCount = points.Count;
-            collision.m_CollisionEnabled = enabled;
-            collision.m_CollisionRelativeVelocity = !s_MeasuredSimulation && phase == Phase.Enter && pair.VelocityCaptured
-                ? (flip ? -pair.EnterRelativeVelocity : pair.EnterRelativeVelocity)
-                : points.Count > 0 ? points[0].relativeVelocity : RelativeVelocity(self, other);
-            points.Clear();
-            return collision;
+            try
+            {
+                bool enabled = CollectContacts(self, other, points);
+                collision.m_CollisionContacts = points.Count > 0 ? points.ToArray() : Array.Empty<ContactPoint2D>();
+                collision.m_CollisionContactCount = points.Count;
+                collision.m_CollisionEnabled = enabled;
+                collision.m_CollisionRelativeVelocity = !s_MeasuredSimulation && phase == Phase.Enter && pair.VelocityCaptured
+                    ? (flip ? -pair.EnterRelativeVelocity : pair.EnterRelativeVelocity)
+                    : points.Count > 0 ? points[0].relativeVelocity : RelativeVelocity(self, other);
+                return collision;
+            }
+            finally
+            {
+                points.Clear();
+            }
         }
 
         /// <summary>The other collider's linear velocity relative to this one's.</summary>

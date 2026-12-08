@@ -1246,5 +1246,26 @@ namespace UnityEngine.Tests
             Assert.True(box.Raycast(new Ray(new Vector3(10f, 2f, 3f), Vector3.left), out var hit, 100f));
             Assert.Equal(8f, hit.distance, 3);
         }
+        sealed class ArticulationCollisionProbe : MonoBehaviour
+        {
+            public int Enters;
+            void OnCollisionEnter(Collision c) => Enters++;
+        }
+
+        [Fact]
+        public void ArticulationCompoundChildColliderDeliversCollisionToParentArticulationBody()
+        {
+            var ground = Ground();
+            var root = Make("art-root", new Vector3(0f, 1.5f, 0f));
+            var ab = root.AddComponent<ArticulationBody>();
+            var probe = root.AddComponent<ArticulationCollisionProbe>();
+            var child = Make("art-child", Vector3.zero);
+            child.transform.SetParent(root.transform, false);
+            child.AddComponent<BoxCollider>();
+
+            Run(60);
+            Assert.Same(ab, child.GetComponent<BoxCollider>().attachedArticulationBody);
+            Assert.True(probe.Enters > 0, $"expected OnCollisionEnter on ArticulationBody parent, got {probe.Enters}");
+        }
     }
 }

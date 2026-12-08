@@ -88,6 +88,7 @@ namespace Unbound.Runtime
         static readonly List<AudioListener> s_Listeners = new List<AudioListener>();
         static int s_FixedModeSources;
         static int s_FixedModeListeners;
+        static bool s_HasDynamicGlobalListenerSources;
         static readonly List<AudioListener> s_ListenerEffects = new List<AudioListener>();
         static readonly LinkedList<AudioListener> s_ListenerConnections = new LinkedList<AudioListener>();
         static bool s_ListenerConnectionsChanged;
@@ -311,6 +312,7 @@ namespace Unbound.Runtime
         internal static void OnReset()
         {
             unchecked { s_ResetGeneration++; }
+            s_HasDynamicGlobalListenerSources = false;
             s_HearingVelocity = Vector3.zero;
             RemoveNulls(s_Listeners);
             s_HearingPose = s_Listeners.Count > 0
@@ -534,7 +536,21 @@ namespace Unbound.Runtime
                 }
                 catch (Exception e) { Debug.LogException(e, listener); }
             }
-            if (submit) SubmitFrame(0, 0, fixedStep: true);
+            if (submit)
+            {
+                if (s_HasDynamicGlobalListenerSources)
+                {
+                    s_HasDynamicGlobalListenerSources = false;
+                    for (int i = 0; i < s_Sources.Count; i++)
+                    {
+                        var source = s_Sources[i];
+                        if (source != null && source.m_GameObject != null && source.m_Handle != 0
+                            && !source.m_MotionInFixedStep)
+                            source.Flush(always: true);
+                    }
+                }
+                SubmitFrame(0, 0, fixedStep: true);
+            }
         }
 
         // ------------------------------------------------------------------ the frame
@@ -630,7 +646,10 @@ namespace Unbound.Runtime
             int playing = 0;
             bool needPlayingCount = s_Listeners.Count == 0 && !s_WarnedNoListener;
             bool measuredSpatial = Compat.AudioSpatialStereoMeasured;
-            bool canUseGlobalListener = measuredSpatial && !hearingInFixedStep && backend.SupportsGlobalListener;
+            bool canUseGlobalListener = measuredSpatial && !hearingInFixedStep
+                && Rigidbody.s_LiveCount == 0 && s_FixedModeSources == 0 && s_FixedModeListeners == 0
+                && backend.SupportsGlobalListener;
+            s_HasDynamicGlobalListenerSources = canUseGlobalListener && n > 0;
             bool lazyHandle = backend.SupportsLazySourceHandle;
             bool noLiveFilterComponents = AudioFilterChain.s_LiveFilterCount == 0;
             for (int i = 0; i < n; i++)
@@ -654,13 +673,15 @@ namespace Unbound.Runtime
                     }
                     source.m_HasFilter = hasFilter;
                     if (lazyHandle && source.m_Handle == 0 && !hasFilter && noLiveFilterComponents
+                        && source.m_FilterScripts == null
                         && !source.m_Spatialize && !source.m_KeepOutput && !source.m_ResetComponents
                         && !source.IsContainerVoicePlaying)
                     {
                         if (source.m_OutputGroup != null && source.m_OutputGroup.m_Handle == 0)
                             _ = source.m_OutputGroup.Handle;
                         source.m_DeferredClipPresent = source.m_Clip != null && source.m_Clip.m_Handle != 0;
-                        source.m_ActivationPending = false;
+                        if (source.m_ActivationPending || source.m_ReconnectionPending)
+                            AudioFilterChain.UpdateActivationNoFilters(source);
                         source.m_ReconnectionPending = false;
                         source.UpdateContainerRuntime();
                         source.m_HasAudioFrame = true;
@@ -800,6 +821,7 @@ namespace Unbound.Runtime
             s_Listeners.Clear();
             s_FixedModeSources = 0;
             s_FixedModeListeners = 0;
+            s_HasDynamicGlobalListenerSources = false;
             s_ListenerEffects.Clear();
             s_ListenerConnections.Clear();
             s_ListenerConnectionsChanged = false;

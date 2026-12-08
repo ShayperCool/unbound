@@ -344,7 +344,7 @@ namespace UnityEngine
             get
             {
                 MainThreadCheck.Check("get_isVirtual");
-                if (m_Handle != 0) return State("get_isVirtual").IsVirtual != 0;
+                if (m_Handle != 0 && !m_DeferredClipPresent) return State("get_isVirtual").IsVirtual != 0;
                 if (!m_DeferredClipPresent) return false;
                 AudioSystem.CheckMainThread("get_isVirtual");
                 ThrowIfDestroyed();
@@ -994,15 +994,7 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ mixer link
 
-        internal ulong Handle
-        {
-            get
-            {
-                if (m_Handle != 0) return m_Handle;
-                m_DeferredClipPresent = false;
-                return m_Handle = AudioBackend.NextHandle();
-            }
-        }
+        internal ulong Handle => m_Handle != 0 ? m_Handle : (m_Handle = AudioBackend.NextHandle());
 
         AudioSourceState State(string api)
         {
@@ -1029,7 +1021,7 @@ namespace UnityEngine
         /// <summary>Sends the settings (and the transform) to the mixer when they changed.</summary>
         internal void Flush(bool always = false)
         {
-            if (!m_Dirty && !always && m_Handle != 0) return;
+            if (!m_Dirty && !always && m_Handle != 0 && !m_DeferredClipPresent && m_HasSentPacket) return;
             m_Dirty = false;
             SendPacket(Handle, m_Clip, m_Volume, m_Loop);
         }

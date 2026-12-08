@@ -51,6 +51,8 @@ namespace UnityEngine
         Vector3 m_BuiltParentAnchorPosition;
         Quaternion m_BuiltParentAnchorRotation;
         internal Vector3 m_PreStepVelocity;
+        internal ulong m_ContactRequestStamp;
+        internal int m_CachedContactRequest;
         internal bool m_Changed, m_SimulationSettingsDirty;
         bool m_JointFramesDirty;
         bool m_JointConfigDirty;

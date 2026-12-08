@@ -411,10 +411,15 @@ namespace UnityEngine.Tests
             Assert.Equal(0UL, src.m_Handle);
             Assert.False(src.isVirtual);
 
-            // Reassigning the clip and playing creates the native handle and transitions out of virtual.
+            // Reassigning the clip and materializing Handle before Flush() still preserves isVirtual
+            // until a packet is sent, and Play() flushes the clip and transitions out of virtual.
             src.clip = clip;
             AudioSystem.Update();
             Assert.Equal(0UL, src.m_Handle);
+            Assert.True(src.isVirtual);
+
+            src.GetAmbisonicDecoderFloat(0, out _);
+            Assert.NotEqual(0UL, src.m_Handle);
             Assert.True(src.isVirtual);
 
             src.Play();
