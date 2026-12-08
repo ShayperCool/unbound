@@ -202,12 +202,12 @@ namespace Unbound.Runtime
                 rect.m_Children.Add(child);
             }
             old.m_Children.Clear();
+            go.m_Components[0] = rect;
+            go.m_Transform = rect;
             rect.AdoptReplacedHierarchy(old);
             rect.m_LocalPosition = savedPos;
             rect.m_LocalRotation = savedRot;
             rect.m_LocalScale = savedScale;
-            go.m_Components[0] = rect;
-            go.m_Transform = rect;
             old.MarkDestroyed();
             TransformWorldNative.BumpTopologyVersion();
             rect.InitializePoseSnapshot();

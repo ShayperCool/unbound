@@ -739,6 +739,13 @@ namespace UnityEngine
             }
         }
 
+        internal void SyncRenderWorldLinkSubtree()
+        {
+            SyncRenderWorldLink();
+            for (int i = 0; i < m_Children.Count; i++)
+                m_Children[i].SyncRenderWorldLinkSubtree();
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         void NotifyLeafRenderWorldDirty()
         {

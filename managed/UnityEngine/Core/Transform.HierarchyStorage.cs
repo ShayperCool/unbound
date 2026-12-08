@@ -354,7 +354,7 @@ namespace UnityEngine
             ReleaseNativeSlotOnDestroy();
         }
 
-        void DetachNodeOnly()
+        void DetachNodeOnly(bool notifyRenderWorld = true)
         {
             var h = m_Header;
             if (h == null) return;
@@ -368,7 +368,7 @@ namespace UnityEngine
             bool wasRoot = m_Slot == 0;
             m_Header = null;
             m_Slot = -1;
-            SyncRenderWorldLink();
+            if (notifyRenderWorld) SyncRenderWorldLink();
             if (wasRoot) GC.SuppressFinalize(this);
         }
 
@@ -563,18 +563,21 @@ namespace UnityEngine
             int prevSlot = previous.m_Slot;
             if (prevHeader != null)
             {
-                previous.DetachNodeOnly();
+                previous.DetachNodeOnly(notifyRenderWorld: false);
                 m_Header = prevHeader;
                 m_Slot = prevSlot;
                 if (prevSlot == 0) GC.ReRegisterForFinalize(this);
                 else GC.SuppressFinalize(this);
                 prevHeader->InstanceIds[prevSlot] = m_InstanceID;
+                bool gainedRect = false;
                 if (this is RectTransform)
                 {
+                    gainedRect = (prevHeader->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) == 0;
                     prevHeader->NodeFlags[prevSlot] |= TransformHierarchyHeader.NodeFlagIsRect;
                     prevHeader->Flags |= TransformHierarchyHeader.HierarchyFlagHasRect;
                 }
-                SyncRenderWorldLink();
+                if (gainedRect) root.SyncRenderWorldLinkSubtree();
+                else SyncRenderWorldLink();
                 prevHeader->HierarchyVersion++;
                 if (newTempHeader != null && newTempHeader != prevHeader)
                     TransformWorldNative.DestroyHierarchy(newTempHeader);

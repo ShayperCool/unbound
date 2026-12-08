@@ -647,6 +647,39 @@ namespace UnityEngine.Tests
                 RenderWorldNative.SyncDirtyMeshBoundsIfNeeded();
                 Assert.True(RenderWorldNative.TryGetRendererWorldBounds(mr, out var wbAfterCopy));
                 Assert.Equal(new Vector3(100f, 0f, 6f), wbAfterCopy.center);
+
+                // 4. AddComponent<RectTransform>() (ReplaceTransform / AdoptReplacedHierarchy) on an
+                // existing GameObject with a MeshRenderer and a child MeshRenderer must transition both
+                // to dynamic bounds and keep native world bounds updated when the RectTransform moves.
+                var repGo = new GameObject("ReplaceWithRect");
+                var repChild = new GameObject("ReplaceChild");
+                created.Add(repChild);
+                created.Add(repGo);
+                repGo.layer = layer;
+                repChild.layer = layer;
+                repGo.transform.position = new Vector3(0f, 0f, 5f);
+                repChild.transform.SetParent(repGo.transform, false);
+                repChild.transform.localPosition = new Vector3(2f, 0f, 0f);
+                var unitMesh = new Mesh();
+                unitMesh.vertices = new[] { new Vector3(-0.5f, -0.5f, -0.5f), new Vector3(0.5f, 0.5f, 0.5f) };
+                unitMesh.RecalculateBounds();
+                created.Add(unitMesh);
+                repGo.AddComponent<MeshFilter>().sharedMesh = unitMesh;
+                var repMr = repGo.AddComponent<MeshRenderer>();
+                repChild.AddComponent<MeshFilter>().sharedMesh = unitMesh;
+                var repChildMr = repChild.AddComponent<MeshRenderer>();
+                Assert.False(repMr.m_NativeDynamicBounds);
+                Assert.False(repChildMr.m_NativeDynamicBounds);
+
+                var rect = repGo.AddComponent<RectTransform>();
+                Assert.True(repMr.m_NativeDynamicBounds);
+                Assert.True(repChildMr.m_NativeDynamicBounds);
+                rect.position = new Vector3(10f, 2f, 7f);
+                RenderWorldNative.SyncDynamicRenderers(1u << layer, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(repMr, out var repWb));
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(repChildMr, out var repChildWb));
+                Assert.Equal(new Vector3(10f, 2f, 7f), repWb.center);
+                Assert.Equal(new Vector3(12f, 2f, 7f), repChildWb.center);
             }
             finally
             {
