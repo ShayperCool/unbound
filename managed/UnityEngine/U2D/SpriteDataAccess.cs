@@ -529,13 +529,25 @@ namespace UnityEngine
         Bounds m_LocalAABB;
         Mesh m_DeformMesh;
         bool m_DeformMeshStale;
+        Sprite m_DeformSprite;
+        Vector2[] m_DeformSpriteUV;
+        ushort[] m_DeformSpriteTriangles;
+        Color32[] m_DeformSpriteColors;
+        Vector2[][] m_DeformSpriteTexCoords;
+        Vector3[] m_DeformPositions;
 
         internal unsafe void SetDeformed(byte* data, int bytes)
         {
+            m_DeformSource = (IntPtr)data;
+            if (m_Deformed != null && m_DeformedBytes == bytes && m_DeformMesh != null && !m_DeformMeshStale
+                && ReferenceEquals(m_DeformSprite, m_Sprite)
+                && new ReadOnlySpan<byte>(data, bytes).SequenceEqual(m_Deformed.AsSpan(0, bytes)))
+            {
+                return;
+            }
             if (m_Deformed == null || m_Deformed.Length < bytes) m_Deformed = new byte[bytes];
             fixed (byte* d = m_Deformed) UnsafeUtility.MemCpy(d, data, bytes);
             m_DeformedBytes = bytes;
-            m_DeformSource = (IntPtr)data;
             m_DeformMeshStale = true;
         }
 
@@ -560,13 +572,48 @@ namespace UnityEngine
             int count = m_Sprite.m_Vertices.Length;
             int stride = SpriteDataAccessExtensions.GetPrimaryVertexStreamSize(m_Sprite);
             if (count == 0 || m_DeformedBytes < count * stride) return null;
-            if (m_DeformMesh != null && !m_DeformMeshStale) return m_DeformMesh;
-            var positions = new Vector3[count];
+            bool sameSpriteStatic = m_DeformMesh != null
+                && ReferenceEquals(m_DeformSprite, m_Sprite)
+                && ReferenceEquals(m_DeformSpriteUV, m_Sprite.m_UV)
+                && ReferenceEquals(m_DeformSpriteTriangles, m_Sprite.m_Triangles)
+                && ReferenceEquals(m_DeformSpriteColors, m_Sprite.m_Colors)
+                && ReferenceEquals(m_DeformSpriteTexCoords, m_Sprite.m_TexCoords)
+                && m_DeformMesh.m_Vertices.Length == count;
+            if (sameSpriteStatic && !m_DeformMeshStale) return m_DeformMesh;
+
+            if (m_DeformPositions == null || m_DeformPositions.Length != count)
+                m_DeformPositions = new Vector3[count];
+            var positions = m_DeformPositions;
+            Vector3 min, max;
             fixed (byte* d = m_Deformed)
-                for (int i = 0; i < count; i++) positions[i] = *(Vector3*)(d + i * stride);
+            fixed (Vector3* dst = positions)
+            {
+                var p0 = *(Vector3*)d;
+                dst[0] = p0;
+                min = p0;
+                max = p0;
+                byte* src = d + stride;
+                for (int i = 1; i < count; i++, src += stride)
+                {
+                    var p = *(Vector3*)src;
+                    dst[i] = p;
+                    min = Vector3.Min(min, p);
+                    max = Vector3.Max(max, p);
+                }
+            }
+            var bounds = Mesh.BoundsOf(min, max);
+
+            if (sameSpriteStatic)
+            {
+                m_DeformMesh.AdoptDeformedGeometry(positions, m_DeformMesh.m_Normals, m_DeformMesh.m_Tangents, bounds);
+                m_DeformMeshStale = false;
+                return m_DeformMesh;
+            }
+
             m_DeformMesh ??= new Mesh { name = "Deformed " + m_Sprite.name, hideFlags = HideFlags.HideAndDontSave };
             m_DeformMesh.Clear();
-            m_DeformMesh.vertices = positions;
+            m_DeformMesh.AdoptVertices(positions);
+            m_DeformMesh.bounds = bounds;
             m_DeformMesh.uv = m_Sprite.m_UV;
             // The sprite's colours, as its undeformed mesh draws them (unmeasured for deformed sprites).
             if (m_Sprite.m_Colors != null && m_Sprite.m_Colors.Length == count) m_DeformMesh.colors32 = m_Sprite.m_Colors;
@@ -574,10 +621,13 @@ namespace UnityEngine
                 for (int channel = 1; channel < m_Sprite.m_TexCoords.Length; channel++)
                     if (m_Sprite.m_TexCoords[channel] != null && m_Sprite.m_TexCoords[channel].Length == count)
                         m_DeformMesh.SetUVs(channel, m_Sprite.m_TexCoords[channel]);
-            var triangles = new int[m_Sprite.m_Triangles.Length];
-            for (int i = 0; i < triangles.Length; i++) triangles[i] = m_Sprite.m_Triangles[i];
-            m_DeformMesh.triangles = triangles;
-            m_DeformMesh.UpdateBounds();
+            m_DeformMesh.subMeshCount = 1;
+            m_DeformMesh.SetTriangles(m_Sprite.m_Triangles, 0);
+            m_DeformSprite = m_Sprite;
+            m_DeformSpriteUV = m_Sprite.m_UV;
+            m_DeformSpriteTriangles = m_Sprite.m_Triangles;
+            m_DeformSpriteColors = m_Sprite.m_Colors;
+            m_DeformSpriteTexCoords = m_Sprite.m_TexCoords;
             m_DeformMeshStale = false;
             return m_DeformMesh;
         }

@@ -54,6 +54,7 @@ namespace UnityEngine
         {
             m_BlendShapes.Clear();
             InvalidateBlendShapeBuffers();
+            m_DeformVersion++;
             Changed(false, false);
         }
 
@@ -111,6 +112,7 @@ namespace UnityEngine
                 Tangents = (Vector3[])deltaTangents?.Clone(),
             });
             InvalidateBlendShapeBuffers();
+            m_DeformVersion++;
             Changed(false, false);
         }
 
@@ -124,18 +126,19 @@ namespace UnityEngine
                 m_BlendShapes.Add(copy);
             }
             InvalidateBlendShapeBuffers();
+            m_DeformVersion++;
         }
 
         /// <summary>Whether any blend shape can deform this mesh at <paramref name="weights"/>
         /// (a non-zero weight, or a multi-frame shape starting below 0 so even weight 0 produces
         /// a non-zero interpolation/extrapolation).</summary>
-        internal bool HasActiveBlendShapes(IReadOnlyList<float> weights)
+        internal bool HasActiveBlendShapes(ReadOnlySpan<float> weights)
         {
             for (int i = 0; i < m_BlendShapes.Count; i++)
             {
                 var frames = m_BlendShapes[i].Frames;
                 if (frames.Count == 0) continue;
-                if (i < weights.Count && weights[i] != 0f) return true;
+                if (i < weights.Length && weights[i] != 0f) return true;
                 if (frames.Count > 1 && frames[0].Weight < 0f) return true;
             }
             return false;
@@ -149,10 +152,12 @@ namespace UnityEngine
         /// <see cref="UnityEditor.PlayerSettings.legacyClampBlendShapeWeights"/> is enabled on the
         /// measured release, negative weights clamp to 0 and normalized frame scales clamp to [0, 1]
         /// (measured: tests/projects/blendshapebuffers).</summary>
-        internal void AddBlendShapes(IReadOnlyList<float> weights, Vector3[] vertices, Vector3[] normals, Vector4[] tangents)
+        internal void AddBlendShapes(ReadOnlySpan<float> weights, Vector3[] vertices, Vector3[] normals, Vector4[] tangents)
         {
+            int shapeCount = Math.Min(m_BlendShapes.Count, weights.Length);
+            if (shapeCount == 0 || vertices.Length == 0) return;
             bool clampWeights = Compat.BlendShapeBuffersMeasured && UnityEditor.PlayerSettings.LegacyClampBlendShapeWeightsFast;
-            for (int s = 0; s < m_BlendShapes.Count && s < weights.Count; s++)
+            for (int s = 0; s < shapeCount; s++)
             {
                 float w = clampWeights ? Mathf.Max(weights[s], 0f) : weights[s];
                 var frames = m_BlendShapes[s].Frames;
@@ -167,7 +172,7 @@ namespace UnityEngine
                     {
                         float t = w / first.Weight;
                         if (clampWeights) t = Mathf.Clamp01(t);
-                        Add(first, t, null, 0f);
+                        AddSingleFrame(first, t, vertices, normals, tangents);
                     }
                     continue;
                 }
@@ -176,26 +181,158 @@ namespace UnityEngine
                     float before = frames[frames.Count - 2].Weight;
                     float t = (w - before) / (last.Weight - before);
                     if (clampWeights) t = Mathf.Min(t, 1f);
-                    Add(last, t, null, 0f);
+                    AddSingleFrame(last, t, vertices, normals, tangents);
                     continue;
                 }
                 int j = 0;
                 while (frames[j + 1].Weight < w) j++;
                 float u = (w - frames[j].Weight) / (frames[j + 1].Weight - frames[j].Weight);
-                Add(frames[j], 1f - u, frames[j + 1], u);
+                AddTwoFrames(frames[j], 1f - u, frames[j + 1], u, vertices, normals, tangents);
             }
+        }
 
-            void Add(BlendShapeFrame a, float wa, BlendShapeFrame b, float wb)
+        static unsafe void AddSingleFrame(BlendShapeFrame a, float wa, Vector3[] vertices, Vector3[] normals, Vector4[] tangents)
+        {
+            int count = vertices.Length;
+            fixed (Vector3* dstV = vertices, srcV = a.Vertices)
             {
-                for (int i = 0; i < vertices.Length; i++)
+                for (int i = 0; i < count; i++)
                 {
-                    vertices[i] += a.Vertices[i] * wa + (b != null ? b.Vertices[i] * wb : Vector3.zero);
-                    if (normals != null)
-                        normals[i] += (a.Normals != null ? a.Normals[i] * wa : Vector3.zero) + (b?.Normals != null ? b.Normals[i] * wb : Vector3.zero);
-                    if (tangents != null)
+                    var d = srcV[i];
+                    dstV[i].x += d.x * wa;
+                    dstV[i].y += d.y * wa;
+                    dstV[i].z += d.z * wa;
+                }
+            }
+            if (normals != null && a.Normals != null)
+            {
+                fixed (Vector3* dstN = normals, srcN = a.Normals)
+                {
+                    for (int i = 0; i < count; i++)
                     {
-                        var d = (a.Tangents != null ? a.Tangents[i] * wa : Vector3.zero) + (b?.Tangents != null ? b.Tangents[i] * wb : Vector3.zero);
-                        tangents[i] = new Vector4(tangents[i].x + d.x, tangents[i].y + d.y, tangents[i].z + d.z, tangents[i].w);
+                        var d = srcN[i];
+                        dstN[i].x += d.x * wa;
+                        dstN[i].y += d.y * wa;
+                        dstN[i].z += d.z * wa;
+                    }
+                }
+            }
+            if (tangents != null && a.Tangents != null)
+            {
+                fixed (Vector4* dstT = tangents)
+                fixed (Vector3* srcT = a.Tangents)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        var d = srcT[i];
+                        dstT[i].x += d.x * wa;
+                        dstT[i].y += d.y * wa;
+                        dstT[i].z += d.z * wa;
+                    }
+                }
+            }
+        }
+
+        static unsafe void AddTwoFrames(BlendShapeFrame a, float wa, BlendShapeFrame b, float wb, Vector3[] vertices, Vector3[] normals, Vector4[] tangents)
+        {
+            int count = vertices.Length;
+            fixed (Vector3* dstV = vertices, srcVA = a.Vertices, srcVB = b.Vertices)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var da = srcVA[i];
+                    var db = srcVB[i];
+                    dstV[i].x += da.x * wa + db.x * wb;
+                    dstV[i].y += da.y * wa + db.y * wb;
+                    dstV[i].z += da.z * wa + db.z * wb;
+                }
+            }
+            if (normals != null)
+            {
+                if (a.Normals != null && b.Normals != null)
+                {
+                    fixed (Vector3* dstN = normals, srcNA = a.Normals, srcNB = b.Normals)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            var da = srcNA[i];
+                            var db = srcNB[i];
+                            dstN[i].x += da.x * wa + db.x * wb;
+                            dstN[i].y += da.y * wa + db.y * wb;
+                            dstN[i].z += da.z * wa + db.z * wb;
+                        }
+                    }
+                }
+                else if (a.Normals != null)
+                {
+                    fixed (Vector3* dstN = normals, srcNA = a.Normals)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            var da = srcNA[i];
+                            dstN[i].x += da.x * wa;
+                            dstN[i].y += da.y * wa;
+                            dstN[i].z += da.z * wa;
+                        }
+                    }
+                }
+                else if (b.Normals != null)
+                {
+                    fixed (Vector3* dstN = normals, srcNB = b.Normals)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            var db = srcNB[i];
+                            dstN[i].x += db.x * wb;
+                            dstN[i].y += db.y * wb;
+                            dstN[i].z += db.z * wb;
+                        }
+                    }
+                }
+            }
+            if (tangents != null)
+            {
+                if (a.Tangents != null && b.Tangents != null)
+                {
+                    fixed (Vector4* dstT = tangents)
+                    fixed (Vector3* srcTA = a.Tangents, srcTB = b.Tangents)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            var da = srcTA[i];
+                            var db = srcTB[i];
+                            dstT[i].x += da.x * wa + db.x * wb;
+                            dstT[i].y += da.y * wa + db.y * wb;
+                            dstT[i].z += da.z * wa + db.z * wb;
+                        }
+                    }
+                }
+                else if (a.Tangents != null)
+                {
+                    fixed (Vector4* dstT = tangents)
+                    fixed (Vector3* srcTA = a.Tangents)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            var da = srcTA[i];
+                            dstT[i].x += da.x * wa;
+                            dstT[i].y += da.y * wa;
+                            dstT[i].z += da.z * wa;
+                        }
+                    }
+                }
+                else if (b.Tangents != null)
+                {
+                    fixed (Vector4* dstT = tangents)
+                    fixed (Vector3* srcTB = b.Tangents)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            var db = srcTB[i];
+                            dstT[i].x += db.x * wb;
+                            dstT[i].y += db.y * wb;
+                            dstT[i].z += db.z * wb;
+                        }
                     }
                 }
             }
@@ -208,6 +345,7 @@ namespace UnityEngine
         {
             m_BlendShapes.Clear();
             InvalidateBlendShapeBuffers();
+            m_DeformVersion++;
             if (shapes == null) return;
             var deltas = new List<YNode>(shapes.Get("vertices")?.Seq() ?? Array.Empty<YNode>());
             var frames = new List<YNode>(shapes.Get("shapes")?.Seq() ?? Array.Empty<YNode>());

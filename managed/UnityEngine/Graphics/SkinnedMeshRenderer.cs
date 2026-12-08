@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 
 namespace UnityEngine
@@ -111,7 +113,28 @@ namespace UnityEngine
                 return cloth != null && cloth.enabled && cloth.m_Active && cloth.RenderMesh() != null;
             }
         }
-        Matrix4x4[] m_Matrices = Array.Empty<Matrix4x4>(), m_NormalMatrices = Array.Empty<Matrix4x4>();
+        struct SkinCacheState
+        {
+            internal bool Valid;
+            internal int DeformVersion;
+            internal int BindposeVersion;
+            internal int IndicesVersion;
+            internal int OutputPositionsVersion;
+            internal bool Rooted;
+            internal bool IsSkinned;
+            internal bool ClampWeights;
+            internal int MaxBones;
+            internal int BoneCount;
+            internal Matrix4x4 Fallback;
+            internal Matrix4x4 NormalFallback;
+            internal Matrix4x4[] Matrices;
+            internal Matrix4x4[] NormalMatrices;
+            internal float[] BlendWeights;
+            internal int BlendWeightCount;
+        }
+
+        SkinCacheState m_SkinCache;
+        SkinCacheState m_NowSkinCache;
 
         public SkinnedMeshRenderer()
         {
@@ -298,7 +321,7 @@ namespace UnityEngine
             m_BlendShapeWeights[index] = value;
         }
 
-        bool HasShapes => m_Mesh != null && m_Mesh.HasActiveBlendShapes(m_BlendShapeWeights);
+        bool HasShapes => m_Mesh != null && m_Mesh.HasActiveBlendShapes(CollectionsMarshal.AsSpan(m_BlendShapeWeights));
 
         bool IsSkinned => m_Mesh != null && m_Mesh.m_BoneWeights != null && m_Mesh.m_BoneWeights.Length == m_Mesh.vertexCount
             && m_Mesh.HasBindposes && (m_Bones.Length > 0 || SkeletonSkin() != null);
@@ -408,6 +431,145 @@ namespace UnityEngine
             (m_DeformedPositions, m_NowPositions) = (m_NowPositions, m_DeformedPositions);
             (m_DeformedNormals, m_NowNormals) = (m_NowNormals, m_DeformedNormals);
             (m_DeformedTangents, m_NowTangents) = (m_NowTangents, m_DeformedTangents);
+            (m_SkinCache, m_NowSkinCache) = (m_NowSkinCache, m_SkinCache);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static unsafe bool MatrixBitEquals(in Matrix4x4 a, in Matrix4x4 b)
+        {
+            fixed (Matrix4x4* pa = &a, pb = &b)
+            {
+                ulong* la = (ulong*)pa;
+                ulong* lb = (ulong*)pb;
+                return ((la[0] ^ lb[0]) | (la[1] ^ lb[1]) | (la[2] ^ lb[2]) | (la[3] ^ lb[3])
+                      | (la[4] ^ lb[4]) | (la[5] ^ lb[5]) | (la[6] ^ lb[6]) | (la[7] ^ lb[7])) == 0UL;
+            }
+        }
+
+        static bool UpdateBlendWeightsCache(ref SkinCacheState cache, ReadOnlySpan<float> weights)
+        {
+            int count = weights.Length;
+            bool changed = !cache.Valid || cache.BlendWeightCount != count;
+            if (count == 0)
+            {
+                cache.BlendWeightCount = 0;
+                return changed;
+            }
+            if (cache.BlendWeights == null || cache.BlendWeights.Length < count)
+            {
+                cache.BlendWeights = new float[count];
+                changed = true;
+            }
+            var cached = cache.BlendWeights;
+            if (!changed)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (BitConverter.SingleToInt32Bits(cached[i]) != BitConverter.SingleToInt32Bits(weights[i]))
+                    {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (changed)
+            {
+                weights.CopyTo(cached);
+                cache.BlendWeightCount = count;
+            }
+            return changed;
+        }
+
+        /// <summary>Computes bone skin matrices into <paramref name="cache"/> and reports whether
+        /// any matrix, fallback, or bone count differs bit-for-bit from the cached skin.</summary>
+        bool UpdateBoneMatrices(Mesh mesh, bool rooted, ref SkinCacheState cache)
+        {
+            var bindposes = mesh.BindposeData.AsSpan();
+            var skeleton = m_Bones.Length == 0 ? SkeletonSkin() : null;
+            int boneCount = Math.Min(skeleton != null ? m_SkinNodes.Length : m_Bones.Length, bindposes.Length);
+            bool changed = !cache.Valid || cache.BoneCount != boneCount;
+            if (cache.Matrices == null || cache.Matrices.Length < boneCount)
+            {
+                cache.Matrices = boneCount == 0 ? Array.Empty<Matrix4x4>() : new Matrix4x4[boneCount];
+                changed = true;
+            }
+            if (rooted && (cache.NormalMatrices == null || cache.NormalMatrices.Length < boneCount))
+            {
+                cache.NormalMatrices = boneCount == 0 ? Array.Empty<Matrix4x4>() : new Matrix4x4[boneCount];
+                changed = true;
+            }
+            var matrices = cache.Matrices;
+            var normalMatrices = cache.NormalMatrices;
+
+            // Into world space; rooted (the pass's skin once its buffer is asked for), into the root bone's space
+            // (tests/projects/vfx skinned/*/buffer): positions and tangents by the root's
+            // inverse, normals by its transpose, which keeps their lighting under a non-uniform
+            // scale (tests/projects/renderapi skinNormal.*). Each bone's world skin matrix is made
+            // first, then taken into the root's space.
+            var rendererToWorld = transform.localToWorldMatrix;
+            Matrix4x4 toRoot = default, normalToRoot = default;
+            Matrix4x4 fallback, normalFallback;
+            if (rooted)
+            {
+                var root = SkinRoot;
+                toRoot = root.worldToLocalMatrix;
+                normalToRoot = root.localToWorldMatrix.transpose;
+                normalFallback = normalToRoot * rendererToWorld;
+                fallback = toRoot * rendererToWorld;
+            }
+            else
+            {
+                fallback = rendererToWorld;
+                normalFallback = rendererToWorld;
+            }
+
+            if (!changed)
+            {
+                if (!MatrixBitEquals(cache.Fallback, fallback) || (rooted && !MatrixBitEquals(cache.NormalFallback, normalFallback)))
+                    changed = true;
+            }
+            cache.Fallback = fallback;
+            cache.NormalFallback = normalFallback;
+            cache.BoneCount = boneCount;
+
+            if (skeleton != null)
+            {
+                // Relative to the skin's root node, placed by this renderer's transform (which the
+                // Animator keeps at that node's pose when it is exposed).
+                var toWorld = m_SkinRoot > 0 ? rendererToWorld * skeleton.Global(m_SkinRoot).inverseDoublePrecision : rendererToWorld;
+                for (int b = 0; b < boneCount; b++)
+                {
+                    int node = m_SkinNodes[b];
+                    var world = (node >= 0 ? toWorld * skeleton.Global(node) : rendererToWorld) * bindposes[b];
+                    var next = rooted ? toRoot * world : world;
+                    if (!changed && !MatrixBitEquals(matrices[b], next)) changed = true;
+                    matrices[b] = next;
+                    if (rooted)
+                    {
+                        var nextNorm = normalToRoot * world;
+                        if (!changed && !MatrixBitEquals(normalMatrices[b], nextNorm)) changed = true;
+                        normalMatrices[b] = nextNorm;
+                    }
+                }
+            }
+            else
+            {
+                for (int b = 0; b < boneCount; b++)
+                {
+                    var bone = m_Bones[b];
+                    var world = (bone != null ? bone.localToWorldMatrix : rendererToWorld) * bindposes[b];
+                    var next = rooted ? toRoot * world : world;
+                    if (!changed && !MatrixBitEquals(matrices[b], next)) changed = true;
+                    matrices[b] = next;
+                    if (rooted)
+                    {
+                        var nextNorm = normalToRoot * world;
+                        if (!changed && !MatrixBitEquals(normalMatrices[b], nextNorm)) changed = true;
+                        normalMatrices[b] = nextNorm;
+                    }
+                }
+            }
+            return changed;
         }
 
         /// <summary>Deforms the mesh into <see cref="m_Skinned"/> (made for its source the first
@@ -418,7 +580,9 @@ namespace UnityEngine
         Mesh Skin(bool rooted)
         {
             var mesh = m_Mesh;
-            if (m_Skinned == null || m_SkinnedSource != mesh)
+            mesh.EnsureModelLoaded();
+            bool freshMesh = m_Skinned == null || m_SkinnedSource != mesh;
+            if (freshMesh)
             {
                 // The deformed copy shares everything but positions, normals and tangents with its source.
                 if (m_Skinned != null) DestroyImmediate(m_Skinned);
@@ -431,23 +595,95 @@ namespace UnityEngine
                 m_Skinned.vertexBufferTarget = m_VertexBufferTarget;
                 m_Skinned.name = mesh.name + " (Skinned)";
                 m_SkinnedSource = mesh;
+                m_SkinCache.Valid = false;
             }
-            // The deformed copy keeps its arrays from frame to frame: refilled here, then given
-            // back to it, so a frame's skinning allocates nothing.
-            var positions = Refill(ref m_DeformedPositions, mesh.m_Vertices);
-            var normals = mesh.m_Normals != null && mesh.m_Normals.Length == positions.Length ? Refill(ref m_DeformedNormals, mesh.m_Normals) : null;
-            var tangents = mesh.m_Tangents != null && mesh.m_Tangents.Length == positions.Length ? Refill(ref m_DeformedTangents, mesh.m_Tangents) : null;
             FitWeights();
-            mesh.AddBlendShapes(m_BlendShapeWeights, positions, normals, tangents);
-            if (IsSkinned)
+            var blendWeights = CollectionsMarshal.AsSpan(m_BlendShapeWeights);
+            bool isSkinned = IsSkinned;
+            bool clampWeights = mesh.blendShapeCount > 0 && Compat.BlendShapeBuffersMeasured && UnityEditor.PlayerSettings.LegacyClampBlendShapeWeightsFast;
+            int maxBones = isSkinned ? MaxBones : 0;
+
+            bool changed = freshMesh
+                || !m_SkinCache.Valid
+                || m_SkinCache.DeformVersion != mesh.m_DeformVersion
+                || m_SkinCache.BindposeVersion != mesh.BindposeVersion
+                || m_SkinCache.OutputPositionsVersion != m_Skinned.m_PositionsVersion
+                || m_SkinCache.Rooted != rooted
+                || m_SkinCache.IsSkinned != isSkinned
+                || m_SkinCache.MaxBones != maxBones
+                || m_SkinCache.ClampWeights != clampWeights;
+
+            if (UpdateBlendWeightsCache(ref m_SkinCache, blendWeights))
+                changed = true;
+            if (isSkinned && UpdateBoneMatrices(mesh, rooted, ref m_SkinCache))
+                changed = true;
+
+            if (!changed)
             {
-                Skin(positions, normals, tangents, rooted);
+                if (m_SkinCache.IndicesVersion != mesh.m_IndicesVersion)
+                {
+                    m_Skinned.ShareDrawIndices(mesh);
+                    m_Skinned.m_Dirty = true;
+                    m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
+                }
+                return m_Skinned;
             }
-            m_Skinned.ShareDrawIndices(mesh);
-            m_Skinned.AdoptVertices(positions);
-            if (normals != null) m_Skinned.AdoptNormals(normals);
-            if (tangents != null) m_Skinned.AdoptTangents(tangents);
-            m_Skinned.UpdateBounds();
+
+            // The deformed copy keeps its arrays from frame to frame, so steady-state skinning allocates nothing.
+            var srcPositions = mesh.m_Vertices;
+            var srcNormals = mesh.m_Normals != null && mesh.m_Normals.Length == srcPositions.Length ? mesh.m_Normals : null;
+            var srcTangents = mesh.m_Tangents != null && mesh.m_Tangents.Length == srcPositions.Length ? mesh.m_Tangents : null;
+            bool activeShapes = mesh.HasActiveBlendShapes(blendWeights);
+
+            Vector3[] positions;
+            Vector3[] normals;
+            Vector4[] tangents;
+            Bounds bounds;
+
+            if (isSkinned && !activeShapes)
+            {
+                // Skip pre-copying source arrays when no blend shapes run: skin directly from source into output.
+                positions = EnsureBuffer(ref m_DeformedPositions, srcPositions.Length);
+                normals = srcNormals != null ? EnsureBuffer(ref m_DeformedNormals, srcPositions.Length) : null;
+                tangents = srcTangents != null ? EnsureBuffer(ref m_DeformedTangents, srcPositions.Length) : null;
+                var normalMatrices = rooted ? m_SkinCache.NormalMatrices : m_SkinCache.Matrices;
+                bounds = SkinVertices(mesh, srcPositions, positions, srcNormals, normals, srcTangents, tangents,
+                    m_SkinCache.Matrices, normalMatrices, m_SkinCache.BoneCount, m_SkinCache.Fallback, m_SkinCache.NormalFallback, maxBones);
+            }
+            else
+            {
+                positions = Refill(ref m_DeformedPositions, srcPositions);
+                normals = srcNormals != null ? Refill(ref m_DeformedNormals, srcNormals) : null;
+                tangents = srcTangents != null ? Refill(ref m_DeformedTangents, srcTangents) : null;
+                if (activeShapes)
+                    mesh.AddBlendShapes(blendWeights, positions, normals, tangents);
+                if (isSkinned)
+                {
+                    var normalMatrices = rooted ? m_SkinCache.NormalMatrices : m_SkinCache.Matrices;
+                    bounds = SkinVertices(mesh, positions, positions, normals, normals, tangents, tangents,
+                        m_SkinCache.Matrices, normalMatrices, m_SkinCache.BoneCount, m_SkinCache.Fallback, m_SkinCache.NormalFallback, maxBones);
+                }
+                else
+                {
+                    bounds = ComputeBounds(positions);
+                }
+            }
+
+            bool layoutChanged = (m_Skinned.m_Normals == null) != (normals == null) || (m_Skinned.m_Tangents == null) != (tangents == null);
+            if (!m_SkinCache.Valid || m_SkinCache.IndicesVersion != mesh.m_IndicesVersion)
+                m_Skinned.ShareDrawIndices(mesh);
+            m_Skinned.AdoptDeformedGeometry(positions, normals, tangents, bounds);
+            if (layoutChanged) m_Skinned.SetSkinOutputLayout();
+
+            m_SkinCache.Valid = true;
+            m_SkinCache.DeformVersion = mesh.m_DeformVersion;
+            m_SkinCache.BindposeVersion = mesh.BindposeVersion;
+            m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
+            m_SkinCache.OutputPositionsVersion = m_Skinned.m_PositionsVersion;
+            m_SkinCache.Rooted = rooted;
+            m_SkinCache.IsSkinned = isSkinned;
+            m_SkinCache.MaxBones = maxBones;
+            m_SkinCache.ClampWeights = clampWeights;
             return m_Skinned;
         }
 
@@ -465,6 +701,8 @@ namespace UnityEngine
             (m_DeformedNormals, m_PreviousNormals) = (m_PreviousNormals, m_DeformedNormals);
             (m_DeformedTangents, m_PreviousTangents) = (m_PreviousTangents, m_DeformedTangents);
             m_PreviousEpoch = SkinPass;
+            // The newly active buffer holds the older skin, so the next pass must re-skin into it.
+            m_SkinCache.Valid = false;
         }
 
         void DropPreviousSkin()
@@ -474,121 +712,336 @@ namespace UnityEngine
             m_PreviousPositions = m_PreviousNormals = null;
             m_PreviousTangents = null;
             m_PreviousEpoch = -1;
+            m_SkinCache.Valid = false;
         }
 
         Vector3[] m_DeformedPositions, m_DeformedNormals;
         Vector4[] m_DeformedTangents;
 
+        static T[] EnsureBuffer<T>(ref T[] buffer, int length)
+        {
+            if (length == 0) return Array.Empty<T>();
+            if (buffer == null || buffer.Length != length) buffer = new T[length];
+            return buffer;
+        }
+
         /// <summary>A copy of <paramref name="source"/> in <paramref name="buffer"/>, made anew
         /// only when the length changes.</summary>
         static T[] Refill<T>(ref T[] buffer, T[] source)
         {
+            if (source.Length == 0) return Array.Empty<T>();
             if (buffer == null || buffer.Length != source.Length) buffer = new T[source.Length];
             Array.Copy(source, buffer, source.Length);
             return buffer;
         }
 
-        /// <summary>The vertices, normals and tangents (in the mesh's space) into world space by the
-        /// bones (normals and tangents keep the matrices' scale, as Unity's do).</summary>
-        void Skin(Vector3[] positions, Vector3[] normals, Vector4[] tangents, bool rooted)
+        static Bounds ComputeBounds(Vector3[] positions)
         {
-            var mesh = m_Mesh;
-            var weights = mesh.FixedSkinningWeights;
-            var runtimeWeights = mesh.VariableSkinningWeights;
-            var bindposes = mesh.BindposeData.AsSpan();
-            var skeleton = m_Bones.Length == 0 ? SkeletonSkin() : null;
-            int boneCount = Math.Min(skeleton != null ? m_SkinNodes.Length : m_Bones.Length, bindposes.Length);
-            if (m_Matrices.Length != boneCount) m_Matrices = new Matrix4x4[boneCount];
-            // Into world space; rooted (the pass's skin once its buffer is asked for), into the root bone's space
-            // (tests/projects/vfx skinned/*/buffer): positions and tangents by the root's
-            // inverse, normals by its transpose, which keeps their lighting under a non-uniform
-            // scale (tests/projects/renderapi skinNormal.*). Each bone's world skin matrix is made
-            // first, then taken into the root's space.
-            var toRoot = rooted ? SkinRoot.worldToLocalMatrix : Matrix4x4.identity;
-            var normalToRoot = rooted ? SkinRoot.localToWorldMatrix.transpose : Matrix4x4.identity;
-            if (rooted && m_NormalMatrices.Length != boneCount) m_NormalMatrices = new Matrix4x4[boneCount];
-            var normalMatrices = rooted ? m_NormalMatrices : m_Matrices;
-            var fallback = transform.localToWorldMatrix;
-            var normalFallback = rooted ? normalToRoot * fallback : fallback;
-            if (rooted) fallback = toRoot * fallback;
-            if (skeleton != null)
+            int count = positions.Length;
+            if (count == 0) return default;
+            var min = positions[0];
+            var max = positions[0];
+            for (int i = 1; i < count; i++)
             {
-                // Relative to the skin's root node, placed by this renderer's transform (which the
-                // Animator keeps at that node's pose when it is exposed).
-                var rendererToWorld = transform.localToWorldMatrix;
-                var toWorld = m_SkinRoot > 0 ? rendererToWorld * skeleton.Global(m_SkinRoot).inverseDoublePrecision : rendererToWorld;
-                for (int b = 0; b < boneCount; b++)
-                {
-                    int node = m_SkinNodes[b];
-                    var world = (node >= 0 ? toWorld * skeleton.Global(node) : rendererToWorld) * bindposes[b];
-                    m_Matrices[b] = rooted ? toRoot * world : world;
-                    if (rooted) m_NormalMatrices[b] = normalToRoot * world;
-                }
-            }
-            else
-                for (int b = 0; b < boneCount; b++)
-                {
-                    var bone = m_Bones[b];
-                    var world = (bone != null ? bone.localToWorldMatrix : transform.localToWorldMatrix) * bindposes[b];
-                    m_Matrices[b] = rooted ? toRoot * world : world;
-                    if (rooted) m_NormalMatrices[b] = normalToRoot * world;
-                }
-            int maxBones = MaxBones;
-            for (int i = 0; i < positions.Length; i++)
-            {
-                var w = weights[i];
                 var v = positions[i];
-                var sn = normals != null ? normals[i] : default;
-                var st = tangents != null ? (Vector3)tangents[i] : default;
-                Vector3 p = default, n = default, t = default;
-                float total = 0f;
-                var influences = runtimeWeights == null ? default : runtimeWeights.ForVertex(i);
-                int limit = Math.Min(maxBones, runtimeWeights == null ? 4 : influences.Length);
-                for (int k = 0; k < limit; k++)
+                min = Vector3.Min(min, v);
+                max = Vector3.Max(max, v);
+            }
+            return Mesh.BoundsOf(min, max);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static unsafe Vector3 MulPoint3x4(Matrix4x4* m, in Vector3 v) => new Vector3(
+            m->m00 * v.x + m->m01 * v.y + m->m02 * v.z + m->m03,
+            m->m10 * v.x + m->m11 * v.y + m->m12 * v.z + m->m13,
+            m->m20 * v.x + m->m21 * v.y + m->m22 * v.z + m->m23);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static unsafe Vector3 MulVec(Matrix4x4* m, in Vector3 v) => new Vector3(
+            m->m00 * v.x + m->m01 * v.y + m->m02 * v.z,
+            m->m10 * v.x + m->m11 * v.y + m->m12 * v.z,
+            m->m20 * v.x + m->m21 * v.y + m->m22 * v.z);
+
+        /// <summary>Skins positions, optional normals and tangents into destination arrays using
+        /// precomputed bone matrices (normals and tangents keep the matrices' scale, as Unity's do),
+        /// returning the deformed positions' bounding box.</summary>
+        static unsafe Bounds SkinVertices(
+            Mesh mesh,
+            Vector3[] srcPositions, Vector3[] dstPositions,
+            Vector3[] srcNormals, Vector3[] dstNormals,
+            Vector4[] srcTangents, Vector4[] dstTangents,
+            Matrix4x4[] matrices, Matrix4x4[] normalMatrices,
+            int boneCount, Matrix4x4 fallback, Matrix4x4 normalFallback, int maxBones)
+        {
+            int count = dstPositions.Length;
+            if (count == 0) return default;
+
+            var runtimeWeights = mesh.VariableSkinningWeights;
+            bool hasNormals = dstNormals != null;
+            bool hasTangents = dstTangents != null;
+            uint uBoneCount = (uint)boneCount;
+            Vector3 min = default, max = default;
+
+            fixed (Vector3* pSrcPos = srcPositions, pDstPos = dstPositions)
+            fixed (Vector3* pSrcNorm = srcNormals, pDstNorm = dstNormals)
+            fixed (Vector4* pSrcTan = srcTangents, pDstTan = dstTangents)
+            fixed (Matrix4x4* pMat = matrices, pNormMat = normalMatrices)
+            {
+                if (runtimeWeights != null)
                 {
-                    float weight;
-                    int index;
-                    if (runtimeWeights != null)
+                    int countsLen = runtimeWeights.Counts.Length;
+                    fixed (byte* pCounts = runtimeWeights.Counts)
+                    fixed (int* pOffsets = runtimeWeights.Offsets)
+                    fixed (BoneWeight1* pInfluences = runtimeWeights.Weights)
                     {
-                        var influence = influences[k];
-                        weight = influence.weight;
-                        index = influence.boneIndex;
+                        for (int i = 0; i < count; i++)
+                        {
+                            var v = pSrcPos[i];
+                            Vector3 sn = hasNormals ? pSrcNorm[i] : default;
+                            Vector3 st = hasTangents ? new Vector3(pSrcTan[i].x, pSrcTan[i].y, pSrcTan[i].z) : default;
+                            float tw = hasTangents ? pSrcTan[i].w : 0f;
+                            Vector3 p = default, n = default, t = default;
+                            float total = 0f;
+                            int infCount = i < countsLen ? pCounts[i] : 0;
+                            int limit = Math.Min(maxBones, infCount);
+                            if (limit > 0)
+                            {
+                                BoneWeight1* row = pInfluences + pOffsets[i];
+                                for (int k = 0; k < limit; k++)
+                                {
+                                    float weight = row[k].weight;
+                                    int index = row[k].boneIndex;
+                                    if (weight <= 0f || (uint)index >= uBoneCount) continue;
+                                    if (maxBones == 1) weight = 1f;
+                                    Matrix4x4* m = pMat + index;
+                                    p += MulPoint3x4(m, v) * weight;
+                                    if (hasNormals) n += MulVec(pNormMat + index, sn) * weight;
+                                    if (hasTangents) t += MulVec(m, st) * weight;
+                                    total += weight;
+                                }
+                            }
+                            if (total <= 0f)
+                            {
+                                p = MulPoint3x4(&fallback, v);
+                                if (hasNormals) n = MulVec(&normalFallback, sn);
+                                if (hasTangents) t = MulVec(&fallback, st);
+                            }
+                            else if (total < 0.999f)
+                            {
+                                p /= total;
+                                if (hasNormals) n /= total;
+                                if (hasTangents) t /= total;
+                            }
+                            pDstPos[i] = p;
+                            if (i == 0) { min = p; max = p; }
+                            else { min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
+                            if (hasNormals) pDstNorm[i] = n;
+                            if (hasTangents) pDstTan[i] = new Vector4(t.x, t.y, t.z, tw);
+                        }
+                    }
+                    return Mesh.BoundsOf(min, max);
+                }
+
+                var weights = mesh.FixedSkinningWeights;
+                fixed (BoneWeight* pWeights = weights)
+                {
+                    if (maxBones == 1)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            var v = pSrcPos[i];
+                            BoneWeight* w = pWeights + i;
+                            int i0 = w->boneIndex0;
+                            Vector3 p;
+                            if (w->weight0 > 0f && (uint)i0 < uBoneCount)
+                            {
+                                Matrix4x4* m = pMat + i0;
+                                p = MulPoint3x4(m, v);
+                                if (hasNormals) pDstNorm[i] = MulVec(pNormMat + i0, pSrcNorm[i]);
+                                if (hasTangents)
+                                {
+                                    var st4 = pSrcTan[i];
+                                    var t = MulVec(m, new Vector3(st4.x, st4.y, st4.z));
+                                    pDstTan[i] = new Vector4(t.x, t.y, t.z, st4.w);
+                                }
+                            }
+                            else
+                            {
+                                p = MulPoint3x4(&fallback, v);
+                                if (hasNormals) pDstNorm[i] = MulVec(&normalFallback, pSrcNorm[i]);
+                                if (hasTangents)
+                                {
+                                    var st4 = pSrcTan[i];
+                                    var t = MulVec(&fallback, new Vector3(st4.x, st4.y, st4.z));
+                                    pDstTan[i] = new Vector4(t.x, t.y, t.z, st4.w);
+                                }
+                            }
+                            pDstPos[i] = p;
+                            if (i == 0) { min = p; max = p; }
+                            else { min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
+                        }
+                    }
+                    else if (maxBones == 2)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            var v = pSrcPos[i];
+                            BoneWeight* w = pWeights + i;
+                            float w0 = w->weight0, w1 = w->weight1;
+                            int i0 = w->boneIndex0, i1 = w->boneIndex1;
+                            Vector3 p;
+                            if (w0 == 1f && (uint)i0 < uBoneCount && w1 <= 0f)
+                            {
+                                Matrix4x4* m = pMat + i0;
+                                p = MulPoint3x4(m, v);
+                                if (hasNormals) pDstNorm[i] = MulVec(pNormMat + i0, pSrcNorm[i]);
+                                if (hasTangents)
+                                {
+                                    var st4 = pSrcTan[i];
+                                    var t = MulVec(m, new Vector3(st4.x, st4.y, st4.z));
+                                    pDstTan[i] = new Vector4(t.x, t.y, t.z, st4.w);
+                                }
+                            }
+                            else
+                            {
+                                Vector3 sn = hasNormals ? pSrcNorm[i] : default;
+                                Vector3 st = hasTangents ? new Vector3(pSrcTan[i].x, pSrcTan[i].y, pSrcTan[i].z) : default;
+                                float tw = hasTangents ? pSrcTan[i].w : 0f;
+                                p = default;
+                                Vector3 n = default, t = default;
+                                float total = 0f;
+                                if (w0 > 0f && (uint)i0 < uBoneCount)
+                                {
+                                    Matrix4x4* m = pMat + i0;
+                                    p += MulPoint3x4(m, v) * w0;
+                                    if (hasNormals) n += MulVec(pNormMat + i0, sn) * w0;
+                                    if (hasTangents) t += MulVec(m, st) * w0;
+                                    total += w0;
+                                }
+                                if (w1 > 0f && (uint)i1 < uBoneCount)
+                                {
+                                    Matrix4x4* m = pMat + i1;
+                                    p += MulPoint3x4(m, v) * w1;
+                                    if (hasNormals) n += MulVec(pNormMat + i1, sn) * w1;
+                                    if (hasTangents) t += MulVec(m, st) * w1;
+                                    total += w1;
+                                }
+                                if (total <= 0f)
+                                {
+                                    p = MulPoint3x4(&fallback, v);
+                                    if (hasNormals) n = MulVec(&normalFallback, sn);
+                                    if (hasTangents) t = MulVec(&fallback, st);
+                                }
+                                else if (total < 0.999f)
+                                {
+                                    p /= total;
+                                    if (hasNormals) n /= total;
+                                    if (hasTangents) t /= total;
+                                }
+                                if (hasNormals) pDstNorm[i] = n;
+                                if (hasTangents) pDstTan[i] = new Vector4(t.x, t.y, t.z, tw);
+                            }
+                            pDstPos[i] = p;
+                            if (i == 0) { min = p; max = p; }
+                            else { min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
+                        }
                     }
                     else
                     {
-                        switch (k)
+                        for (int i = 0; i < count; i++)
                         {
-                            case 0: weight = w.weight0; index = w.boneIndex0; break;
-                            case 1: weight = w.weight1; index = w.boneIndex1; break;
-                            case 2: weight = w.weight2; index = w.boneIndex2; break;
-                            default: weight = w.weight3; index = w.boneIndex3; break;
+                            var v = pSrcPos[i];
+                            BoneWeight* w = pWeights + i;
+                            float w0 = w->weight0, w1 = w->weight1, w2 = w->weight2, w3 = w->weight3;
+                            int i0 = w->boneIndex0;
+                            Vector3 p;
+                            if (w0 == 1f && (uint)i0 < uBoneCount && w1 <= 0f && w2 <= 0f && w3 <= 0f)
+                            {
+                                Matrix4x4* m = pMat + i0;
+                                p = MulPoint3x4(m, v);
+                                if (hasNormals) pDstNorm[i] = MulVec(pNormMat + i0, pSrcNorm[i]);
+                                if (hasTangents)
+                                {
+                                    var st4 = pSrcTan[i];
+                                    var t = MulVec(m, new Vector3(st4.x, st4.y, st4.z));
+                                    pDstTan[i] = new Vector4(t.x, t.y, t.z, st4.w);
+                                }
+                            }
+                            else
+                            {
+                                Vector3 sn = hasNormals ? pSrcNorm[i] : default;
+                                Vector3 st = hasTangents ? new Vector3(pSrcTan[i].x, pSrcTan[i].y, pSrcTan[i].z) : default;
+                                float tw = hasTangents ? pSrcTan[i].w : 0f;
+                                p = default;
+                                Vector3 n = default, t = default;
+                                float total = 0f;
+                                if (w0 > 0f && (uint)i0 < uBoneCount)
+                                {
+                                    Matrix4x4* m = pMat + i0;
+                                    p += MulPoint3x4(m, v) * w0;
+                                    if (hasNormals) n += MulVec(pNormMat + i0, sn) * w0;
+                                    if (hasTangents) t += MulVec(m, st) * w0;
+                                    total += w0;
+                                }
+                                if (w1 > 0f)
+                                {
+                                    int i1 = w->boneIndex1;
+                                    if ((uint)i1 < uBoneCount)
+                                    {
+                                        Matrix4x4* m = pMat + i1;
+                                        p += MulPoint3x4(m, v) * w1;
+                                        if (hasNormals) n += MulVec(pNormMat + i1, sn) * w1;
+                                        if (hasTangents) t += MulVec(m, st) * w1;
+                                        total += w1;
+                                    }
+                                }
+                                if (w2 > 0f)
+                                {
+                                    int i2 = w->boneIndex2;
+                                    if ((uint)i2 < uBoneCount)
+                                    {
+                                        Matrix4x4* m = pMat + i2;
+                                        p += MulPoint3x4(m, v) * w2;
+                                        if (hasNormals) n += MulVec(pNormMat + i2, sn) * w2;
+                                        if (hasTangents) t += MulVec(m, st) * w2;
+                                        total += w2;
+                                    }
+                                }
+                                if (w3 > 0f)
+                                {
+                                    int i3 = w->boneIndex3;
+                                    if ((uint)i3 < uBoneCount)
+                                    {
+                                        Matrix4x4* m = pMat + i3;
+                                        p += MulPoint3x4(m, v) * w3;
+                                        if (hasNormals) n += MulVec(pNormMat + i3, sn) * w3;
+                                        if (hasTangents) t += MulVec(m, st) * w3;
+                                        total += w3;
+                                    }
+                                }
+                                if (total <= 0f)
+                                {
+                                    p = MulPoint3x4(&fallback, v);
+                                    if (hasNormals) n = MulVec(&normalFallback, sn);
+                                    if (hasTangents) t = MulVec(&fallback, st);
+                                }
+                                else if (total < 0.999f)
+                                {
+                                    p /= total;
+                                    if (hasNormals) n /= total;
+                                    if (hasTangents) t /= total;
+                                }
+                                if (hasNormals) pDstNorm[i] = n;
+                                if (hasTangents) pDstTan[i] = new Vector4(t.x, t.y, t.z, tw);
+                            }
+                            pDstPos[i] = p;
+                            if (i == 0) { min = p; max = p; }
+                            else { min = Vector3.Min(min, p); max = Vector3.Max(max, p); }
                         }
                     }
-                    if (weight <= 0f || index < 0 || index >= boneCount) continue;
-                    if (maxBones == 1) weight = 1f;
-                    var m = m_Matrices[index];
-                    p += m.MultiplyPoint3x4(v) * weight;
-                    n += normalMatrices[index].MultiplyVector(sn) * weight;
-                    t += m.MultiplyVector(st) * weight;
-                    total += weight;
                 }
-                if (total <= 0f)
-                {
-                    p = fallback.MultiplyPoint3x4(v);
-                    n = normalFallback.MultiplyVector(sn);
-                    t = fallback.MultiplyVector(st);
-                }
-                else if (total < 0.999f)
-                {
-                    // Fewer bones than the vertex has (quality): renormalize what is left.
-                    p /= total;
-                    n /= total;
-                    t /= total;
-                }
-                positions[i] = p;
-                if (normals != null) normals[i] = n;
-                if (tangents != null) tangents[i] = new Vector4(t.x, t.y, t.z, tangents[i].w);
             }
+            return Mesh.BoundsOf(min, max);
         }
 
         /// <summary>The object matrix of a bone-skinned mesh, which its object motion follows: its
@@ -805,7 +1258,7 @@ namespace UnityEngine
         public void BakeMesh(Mesh mesh) => BakeMesh(mesh, false);
 
         /// <summary>The current pose in the renderer's space (with its scale only when asked).</summary>
-        public void BakeMesh(Mesh mesh, bool useScale)
+        public unsafe void BakeMesh(Mesh mesh, bool useScale)
         {
             using var engineReads = Mesh.EngineReads();
             if (mesh == null) throw new ArgumentNullException(nameof(mesh), "The mesh to bake into is null");
@@ -814,20 +1267,72 @@ namespace UnityEngine
             var toLocal = useScale ? t.worldToLocalMatrix : Matrix4x4.TRS(t.position, t.rotation, Vector3.one).inverseDoublePrecision;
             bool skinned = IsSkinned;
             var source = skinned || HasShapes ? Deform(now: true) : m_Mesh;
-            mesh.Clear();
             source.EnsureModelLoaded();
-            var vertices = (Vector3[])source.m_Vertices.Clone();
+            m_Mesh.EnsureModelLoaded();
             var fromSource = skinned ? toLocal : (useScale ? Matrix4x4.identity : Matrix4x4.Scale(t.lossyScale));
-            for (int i = 0; i < vertices.Length; i++) vertices[i] = fromSource.MultiplyPoint3x4(vertices[i]);
-            mesh.vertices = vertices;
+
+            if (ReferenceEquals(mesh, m_Mesh) || ReferenceEquals(mesh, source))
+            {
+                BakeMeshAliased(mesh, source, fromSource);
+                return;
+            }
+
+            mesh.Clear();
+            int count = source.m_Vertices.Length;
+            var dstVerts = mesh.PrepareBakeVertices(count);
+            if (count > 0)
+            {
+                fixed (Vector3* src = source.m_Vertices, dst = dstVerts)
+                {
+                    for (int i = 0; i < count; i++) dst[i] = MulPoint3x4(&fromSource, src[i]);
+                }
+            }
+            mesh.AdoptVertices(dstVerts);
+
             // Normals and tangents as the matrices take them, not renormalized (as Unity's).
+            if (source.m_Normals != null && source.m_Normals.Length == count)
+            {
+                var dstNorms = mesh.PrepareBakeNormals(count);
+                if (count > 0)
+                {
+                    fixed (Vector3* src = source.m_Normals, dst = dstNorms)
+                    {
+                        for (int i = 0; i < count; i++) dst[i] = MulVec(&fromSource, src[i]);
+                    }
+                }
+                mesh.AdoptNormals(dstNorms);
+            }
+            if (source.m_Tangents != null && source.m_Tangents.Length == count)
+            {
+                var dstTans = mesh.PrepareBakeTangents(count);
+                if (count > 0)
+                {
+                    fixed (Vector4* src = source.m_Tangents, dst = dstTans)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            var st = src[i];
+                            var d = MulVec(&fromSource, new Vector3(st.x, st.y, st.z));
+                            dst[i] = new Vector4(d.x, d.y, d.z, st.w);
+                        }
+                    }
+                }
+                mesh.AdoptTangents(dstTans);
+            }
+            mesh.CopyUV0ForBake(m_Mesh);
+            mesh.CopyColorsForBake(m_Mesh);
+            mesh.CopyTriangleSubMeshesForBake(m_Mesh);
+        }
+
+        void BakeMeshAliased(Mesh mesh, Mesh source, Matrix4x4 fromSource)
+        {
+            var vertices = (Vector3[])source.m_Vertices.Clone();
+            for (int i = 0; i < vertices.Length; i++) vertices[i] = fromSource.MultiplyPoint3x4(vertices[i]);
             var normals = source.normals;
             if (normals != null && normals.Length == vertices.Length)
-            {
-                var normalFromSource = fromSource;
-                for (int i = 0; i < normals.Length; i++) normals[i] = normalFromSource.MultiplyVector(normals[i]);
-                mesh.normals = normals;
-            }
+                for (int i = 0; i < normals.Length; i++) normals[i] = fromSource.MultiplyVector(normals[i]);
+            else
+                normals = null;
             var tangents = source.tangents;
             if (tangents != null && tangents.Length == vertices.Length)
             {
@@ -836,14 +1341,25 @@ namespace UnityEngine
                     var d = fromSource.MultiplyVector(tangents[i]);
                     tangents[i] = new Vector4(d.x, d.y, d.z, tangents[i].w);
                 }
-                mesh.tangents = tangents;
             }
-            mesh.uv = m_Mesh.uv;
-            mesh.colors = m_Mesh.colors;
-            mesh.subMeshCount = m_Mesh.subMeshCount;
-            // A sub-mesh of lines or points bakes empty, as before, without GetTriangles' error.
-            for (int s = 0; s < m_Mesh.subMeshCount; s++)
-                mesh.SetTriangles(m_Mesh.GetTopology(s) == MeshTopology.Triangles ? m_Mesh.GetTriangles(s) : System.Array.Empty<int>(), s);
+            else
+            {
+                tangents = null;
+            }
+            var uv = m_Mesh.uv;
+            var colors = m_Mesh.colors;
+            int subCount = m_Mesh.subMeshCount;
+            var tris = new int[subCount][];
+            for (int s = 0; s < subCount; s++)
+                tris[s] = m_Mesh.GetTopology(s) == MeshTopology.Triangles ? m_Mesh.GetTriangles(s) : Array.Empty<int>();
+            mesh.Clear();
+            mesh.vertices = vertices;
+            if (normals != null) mesh.normals = normals;
+            if (tangents != null) mesh.tangents = tangents;
+            mesh.uv = uv;
+            mesh.colors = colors;
+            mesh.subMeshCount = subCount;
+            for (int s = 0; s < subCount; s++) mesh.SetTriangles(tris[s], s);
             mesh.UpdateBounds();
         }
 
@@ -853,6 +1369,8 @@ namespace UnityEngine
             if (m_Skinned != null) DestroyImmediate(m_Skinned);
             if (m_SkinnedNow != null) DestroyImmediate(m_SkinnedNow);
             m_Skinned = m_SkinnedNow = null;
+            m_SkinCache = default;
+            m_NowSkinCache = default;
             DropPreviousSkin();
             RemoveBufferUser(this);
         }

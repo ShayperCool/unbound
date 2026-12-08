@@ -8,8 +8,8 @@ namespace UnityEngine
         internal readonly byte[] Counts;
         internal readonly BoneWeight1[] Weights;
         internal readonly bool IsPacked;
-        readonly int[] m_Offsets;
-        internal int WeightCount => m_Offsets[^1];
+        internal readonly int[] Offsets;
+        internal int WeightCount => Offsets[^1];
         internal int PackedWordCount => checked(Counts.Length + 1 + WeightCount);
         internal const float PackedWeightUnit = 1f / ushort.MaxValue;
 
@@ -17,12 +17,12 @@ namespace UnityEngine
         {
             Counts = new byte[vertexCount];
             Weights = new BoneWeight1[weightCapacity];
-            m_Offsets = new int[vertexCount + 1];
+            Offsets = new int[vertexCount + 1];
             IsPacked = packed;
         }
 
         internal ReadOnlySpan<BoneWeight1> ForVertex(int vertex) => vertex < Counts.Length
-            ? Weights.AsSpan(m_Offsets[vertex], Counts[vertex]) : default;
+            ? Weights.AsSpan(Offsets[vertex], Counts[vertex]) : default;
 
         internal static MeshSkinWeightData FromNative(ReadOnlySpan<byte> counts, ReadOnlySpan<BoneWeight1> weights, SkinWeights layout)
         {
@@ -52,7 +52,7 @@ namespace UnityEngine
                         destination = first + Quantize(data.Weights.AsSpan(first, destination - first));
                 }
                 data.Counts[vertex] = (byte)(destination - first);
-                data.m_Offsets[vertex + 1] = destination;
+                data.Offsets[vertex + 1] = destination;
             }
             return data;
         }
@@ -124,7 +124,7 @@ namespace UnityEngine
                 Add(value.boneIndex2, value.weight2);
                 Add(value.boneIndex3, value.weight3);
                 data.Counts[i] = (byte)(written - first);
-                data.m_Offsets[i + 1] = written;
+                data.Offsets[i + 1] = written;
             }
             return data;
         }
@@ -134,7 +134,7 @@ namespace UnityEngine
         {
             int header = Counts.Length + 1;
             for (int vertex = 0; vertex < header; vertex++)
-                words[vertex] = (uint)(header + m_Offsets[vertex]);
+                words[vertex] = (uint)(header + Offsets[vertex]);
             for (int i = 0; i < WeightCount; i++)
             {
                 var influence = Weights[i];
@@ -159,7 +159,7 @@ namespace UnityEngine
             var data = new MeshSkinWeightData(header - 1, words.Length - header, packed: true);
             for (int vertex = 0; vertex < data.Counts.Length; vertex++)
             {
-                data.m_Offsets[vertex + 1] = (int)words[vertex + 1] - header;
+                data.Offsets[vertex + 1] = (int)words[vertex + 1] - header;
                 data.Counts[vertex] = (byte)(words[vertex + 1] - words[vertex]);
             }
             for (int i = 0; i < data.WeightCount; i++)

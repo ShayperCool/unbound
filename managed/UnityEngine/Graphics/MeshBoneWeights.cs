@@ -300,6 +300,7 @@ namespace UnityEngine
                 m_BoneWeights = weights.LegacyProjection();
                 if (m_BoneWeights.Length != vertexCount) Array.Resize(ref m_BoneWeights, vertexCount);
             }
+            m_DeformVersion++;
         }
 
         BoneWeight[] RawSkinWriteTarget()
@@ -392,6 +393,7 @@ namespace UnityEngine
             RuntimeSkinWeights = null;
             m_RawFixedBoneWeights = null;
             if (!keepLayout) m_RuntimeSkinLayout = null;
+            m_DeformVersion++;
         }
 
         void CopyRuntimeBoneWeights(Mesh source)
