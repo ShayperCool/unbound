@@ -564,7 +564,7 @@ namespace Unbound.Runtime
             return m;
         }
 
-        static bool TryGetScriptedDepStamp(string depGuid, out bool isScripted, out string stamp)
+        internal static bool TryGetScriptedDepStamp(string depGuid, out bool isScripted, out string stamp)
         {
             isScripted = false;
             stamp = null;
@@ -745,7 +745,7 @@ namespace Unbound.Runtime
             return true;
         }
 
-        static bool ValidateTransitiveScriptedDep(string depGuid, string expectedStamp, Dictionary<string, string> hashMemo, HashSet<string> visited)
+        internal static bool ValidateTransitiveScriptedDep(string depGuid, string expectedStamp, Dictionary<string, string> hashMemo, HashSet<string> visited)
         {
             if (string.IsNullOrEmpty(expectedStamp) || !Native.IsReady) return false;
             if (s_ValidatedStamps.TryGetValue(depGuid, out var memoStamp) && string.Equals(memoStamp, expectedStamp, StringComparison.Ordinal))
@@ -826,7 +826,7 @@ namespace Unbound.Runtime
 
         static string NormalizeAssetPath(string path) => (path ?? "").Replace('\\', '/').Trim();
 
-        static string ResolveGuidByPath(string assetPath)
+        internal static string ResolveGuidByPath(string assetPath)
         {
             if (string.IsNullOrEmpty(assetPath)) return null;
             if (!Native.IsReady) return null;
@@ -838,7 +838,7 @@ namespace Unbound.Runtime
             catch (Exception) { return null; }
         }
 
-        static string ResolveAssetPathByGuid(string guid)
+        internal static string ResolveAssetPathByGuid(string guid)
         {
             if (string.IsNullOrEmpty(guid)) return null;
             if (AssetDatabaseRuntime.PathOf(guid) is { Length: > 0 } known) return known;
@@ -851,7 +851,7 @@ namespace Unbound.Runtime
             catch (Exception) { return null; }
         }
 
-        static string ResolvePhysicalFileByPath(string assetPath)
+        internal static string ResolvePhysicalFileByPath(string assetPath)
         {
             if (string.IsNullOrEmpty(assetPath)) return null;
             if (Path.IsPathRooted(assetPath)) return assetPath;
@@ -886,7 +886,7 @@ namespace Unbound.Runtime
             return null;
         }
 
-        static string ResolvePhysicalFileByGuid(string guid, out string assetPath)
+        internal static string ResolvePhysicalFileByGuid(string guid, out string assetPath)
         {
             assetPath = ResolveAssetPathByGuid(guid);
             if (string.IsNullOrEmpty(guid)) return null;
