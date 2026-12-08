@@ -10,12 +10,14 @@ namespace UnityEditor
 {
     [global::UnityEngine.@ExcludeFromObjectFactoryAttribute] public partial class AssetImporter
     {
-        /// <summary>Cached importers by normalized path. Values are <c>null</c> (known missing),
-        /// an <see cref="AssetImporter"/> (strongly retained while clean before post-boot demotion
-        /// or while carrying unsaved edits), or a <see cref="WeakReference{AssetImporter}"/> (clean
-        /// importer demoted after boot so unreferenced startup importers and their YAML trees can
-        /// be collected while preserving reference identity for live callers).</summary>
-        static readonly Dictionary<string, object> s_ByPath = new Dictionary<string, object>(StringComparer.Ordinal);
+        /// <summary>Strongly cached importers by normalized path (active or carrying unsaved edits,
+        /// plus <c>null</c> negative entries for known-missing paths).</summary>
+        static readonly Dictionary<string, AssetImporter> s_ByPath = new Dictionary<string, AssetImporter>(StringComparer.Ordinal);
+
+        /// <summary>Clean built-in importers demoted to weak references after Play-mode startup so
+        /// unreferenced startup importers and their YAML trees can be collected while preserving
+        /// reference identity for live callers.</summary>
+        static readonly Dictionary<string, WeakReference<AssetImporter>> s_WeakByPath = new Dictionary<string, WeakReference<AssetImporter>>(StringComparer.Ordinal);
 
         /// <summary>The importers importing their assets now, by path.</summary>
         static readonly Dictionary<string, AssetImporter> s_Importing = new Dictionary<string, AssetImporter>(StringComparer.Ordinal);
@@ -61,11 +63,11 @@ namespace UnityEditor
             if (string.IsNullOrEmpty(path)) return null;
             path = path.Replace('\\', '/');
             if (s_Importing.TryGetValue(path, out var importing)) return importing;
-            if (s_ByPath.TryGetValue(path, out var entry))
+            if (s_ByPath.TryGetValue(path, out var cached)) return cached;
+            if (s_WeakByPath.TryGetValue(path, out var weak))
             {
-                if (entry is null) return null;
-                if (entry is AssetImporter strong) return strong;
-                if (entry is WeakReference<AssetImporter> weak && weak.TryGetTarget(out var live)) return live;
+                if (weak.TryGetTarget(out var live)) return live;
+                s_WeakByPath.Remove(path);
             }
             if (!Native.IsReady) return null;
             var guid = AssetDatabase.AssetPathToGUID(path);
@@ -84,15 +86,16 @@ namespace UnityEditor
             if (string.IsNullOrEmpty(path)) return null;
             path = path.Replace('\\', '/');
             if (s_Importing.TryGetValue(path, out var importing)) return importing;
-            if (!s_ByPath.TryGetValue(path, out var entry) || entry is null) return null;
-            if (entry is AssetImporter strong) return strong;
-            return entry is WeakReference<AssetImporter> weak && weak.TryGetTarget(out var live) ? live : null;
+            if (s_ByPath.TryGetValue(path, out var cached)) return cached;
+            return s_WeakByPath.TryGetValue(path, out var weak) && weak.TryGetTarget(out var live) ? live : null;
         }
 
         internal static void Evict(string path)
         {
             if (string.IsNullOrEmpty(path)) return;
-            s_ByPath.Remove(path.Replace('\\', '/'));
+            var key = path.Replace('\\', '/');
+            s_ByPath.Remove(key);
+            s_WeakByPath.Remove(key);
         }
 
         /// <summary>Promotes a weak-cached importer back to a strong entry when it is mutated, so
@@ -101,9 +104,9 @@ namespace UnityEditor
         {
             if (string.IsNullOrEmpty(m_AssetPath)) return;
             var key = m_AssetPath.Replace('\\', '/');
-            if (s_ByPath.TryGetValue(key, out var entry) && entry is WeakReference<AssetImporter> weak
-                && weak.TryGetTarget(out var live) && ReferenceEquals(live, this))
+            if (s_WeakByPath.TryGetValue(key, out var weak) && weak.TryGetTarget(out var live) && ReferenceEquals(live, this))
             {
+                s_WeakByPath.Remove(key);
                 s_ByPath[key] = this;
             }
         }
@@ -112,45 +115,55 @@ namespace UnityEditor
         internal virtual bool HasPendingInMemoryEdits =>
             m_SettingsChanged || m_UserDataChanged || m_BundleFieldsChanged || EditorUtility.IsDirty(this);
 
-        /// <summary>Demotes clean, unmodified built-in importers in <see cref="s_ByPath"/> to weak
-        /// references and removes dead weak entries so startup-only importers and their YAML trees
-        /// can be collected while preserving dirty/edited importers, <see cref="ScriptedImporter"/>
-        /// subclasses, and reference identity for live handles.</summary>
+        /// <summary>Demotes clean, unmodified built-in importers from <see cref="s_ByPath"/> to
+        /// <see cref="s_WeakByPath"/> and sweeps dead weak entries so startup-only importers and
+        /// their YAML trees can be collected while preserving dirty/edited importers,
+        /// <see cref="ScriptedImporter"/> subclasses, and reference identity for live handles.</summary>
         internal static int DemoteCleanCached()
         {
-            if (s_ByPath.Count == 0) return 0;
             int demoted = 0;
-            var toDemote = new List<(string Key, AssetImporter Importer)>();
-            var toRemove = new List<string>();
+            if (s_WeakByPath.Count > 0)
+            {
+                List<string> dead = null;
+                foreach (var pair in s_WeakByPath)
+                {
+                    if (!pair.Value.TryGetTarget(out _)) (dead ??= new List<string>()).Add(pair.Key);
+                }
+                if (dead != null)
+                    foreach (var key in dead) s_WeakByPath.Remove(key);
+            }
+            if (s_ByPath.Count == 0) return 0;
+            List<(string Key, AssetImporter Importer)> toDemote = null;
             foreach (var pair in s_ByPath)
             {
-                if (pair.Value is WeakReference<AssetImporter> weak)
-                {
-                    if (!weak.TryGetTarget(out _)) toRemove.Add(pair.Key);
-                    continue;
-                }
-                if (pair.Value is not AssetImporter importer) continue;
+                var importer = pair.Value;
+                if (importer is null) continue;
                 if (s_Importing.ContainsKey(pair.Key)) continue;
                 if (importer is AssetImporters.ScriptedImporter) continue;
                 if (importer.HasPendingInMemoryEdits) continue;
-                toDemote.Add((pair.Key, importer));
+                (toDemote ??= new List<(string, AssetImporter)>()).Add((pair.Key, importer));
             }
-            foreach (var key in toRemove) s_ByPath.Remove(key);
-            foreach (var (key, importer) in toDemote)
+            if (toDemote != null)
             {
-                s_ByPath[key] = new WeakReference<AssetImporter>(importer);
-                demoted++;
+                foreach (var (key, importer) in toDemote)
+                {
+                    s_ByPath.Remove(key);
+                    s_WeakByPath[key] = new WeakReference<AssetImporter>(importer);
+                    demoted++;
+                }
             }
             return demoted;
         }
 
         internal static void CacheForTests(string path, AssetImporter importer)
         {
-            s_ByPath[path.Replace('\\', '/')] = importer;
+            var key = path.Replace('\\', '/');
+            s_WeakByPath.Remove(key);
+            s_ByPath[key] = importer;
         }
 
         internal static bool IsStronglyCachedForTests(string path) =>
-            s_ByPath.TryGetValue(path.Replace('\\', '/'), out var entry) && entry is AssetImporter;
+            s_ByPath.TryGetValue(path.Replace('\\', '/'), out var entry) && entry is not null;
 
         internal static void EvictDomainImporters(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
@@ -158,21 +171,23 @@ namespace UnityEditor
             var remove = new List<string>();
             foreach (var pair in s_ByPath)
             {
-                AssetImporter importer;
-                if (pair.Value is AssetImporter strong) importer = strong;
-                else if (pair.Value is WeakReference<AssetImporter> weak)
+                if (pair.Value is null) continue;
+                if (GameDomain.BelongsTo(pair.Value.GetType(), oldContext)) remove.Add(pair.Key);
+                else if (pair.Value is PluginImporter pi) pi.ClearDomainIncludeInBuildDelegate(oldContext);
+            }
+            foreach (var key in remove) s_ByPath.Remove(key);
+            remove.Clear();
+            foreach (var pair in s_WeakByPath)
+            {
+                if (!pair.Value.TryGetTarget(out var importer))
                 {
-                    if (!weak.TryGetTarget(out importer))
-                    {
-                        remove.Add(pair.Key);
-                        continue;
-                    }
+                    remove.Add(pair.Key);
+                    continue;
                 }
-                else continue;
                 if (GameDomain.BelongsTo(importer.GetType(), oldContext)) remove.Add(pair.Key);
                 else if (importer is PluginImporter pi) pi.ClearDomainIncludeInBuildDelegate(oldContext);
             }
-            foreach (var key in remove) s_ByPath.Remove(key);
+            foreach (var key in remove) s_WeakByPath.Remove(key);
             remove.Clear();
             foreach (var pair in s_Importing)
             {
