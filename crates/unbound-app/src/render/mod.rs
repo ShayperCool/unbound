@@ -10,6 +10,8 @@ mod gl_backend_tests;
 pub mod gl_interop;
 #[cfg(test)]
 mod layout_gpu_tests;
+#[cfg(test)]
+mod metal_cb_tests;
 #[cfg(target_os = "macos")]
 pub mod metal_pso_cache;
 pub mod pipelines;
