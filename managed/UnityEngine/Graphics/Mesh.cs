@@ -36,6 +36,9 @@ namespace UnityEngine
         /// <summary>Changes whenever submesh indices or topology change, including in-place writes
         /// into reused index arrays.</summary>
         internal int m_IndicesVersion;
+        /// <summary>Changes whenever vertex data, bone weights, or blend shapes change so cached
+        /// deformed meshes (e.g. SkinnedMeshRenderer) know when the source mesh was edited.</summary>
+        internal int m_DeformVersion;
         /// <summary>Whether scripts may read the data (the renderer and the engine's own systems
         /// always can).</summary>
         bool m_IsReadable = true;
@@ -222,6 +225,7 @@ namespace UnityEngine
             }
             m_Dirty = true; m_GraphicsBuffersDirty = true;
             m_GraphicsVerticesDirty |= vertices; m_GraphicsDirtyIndices |= indices;
+            if (vertices) m_DeformVersion++;
             if (!m_LoadingModel) ObjectDispatch.Changed(this);
             // An edit of an asset is an Editor change, saved by SaveAssets: of one made this session,
             // of one read from its file and of a model's mesh (matches the Unity 6000.0.71f1 Editor,
@@ -446,6 +450,118 @@ namespace UnityEngine
             InvalidatePackedChannel(VertexAttribute.Position);
             ResizePackedChannels(count);
             Changed(indices: false);
+        }
+
+        /// <summary>Updates deformed positions, optional normals/tangents, and precomputed bounds in
+        /// a single pass without repeating bounds computation or triggering multiple change notifications.</summary>
+        internal void AdoptDeformedGeometry(Vector3[] positions, Vector3[] normals, Vector4[] tangents, Bounds bounds)
+        {
+            EnsureModelLoaded();
+            bool resized = m_Vertices.Length != positions.Length;
+            m_Vertices = positions;
+            m_Normals = normals;
+            m_Tangents = tangents;
+            if (resized)
+            {
+                InvalidateBlendShapeBuffers();
+                int count = positions.Length;
+                ResizeVertexChannel(ref m_Colors, count, ref m_CachedColors);
+                ChangeBoneWeightVertexCount(count);
+                ResizeVertexChannel(ref m_BoneWeights, count);
+                for (int channel = 0; channel < m_UVs.Length; channel++)
+                {
+                    if (m_CachedUVs != null) ResizeVertexChannel(ref m_UVs[channel], count, ref m_CachedUVs[channel]);
+                    else ResizeVertexChannel(ref m_UVs[channel], count);
+                }
+                ResizePackedChannels(count);
+            }
+            m_HasPositionChannel = true;
+            m_PositionsVersion++;
+            if (m_Layout != null && !LayoutHas(VertexAttribute.Position))
+            {
+                Array.Resize(ref m_Layout, m_Layout.Length + 1);
+                m_Layout[m_Layout.Length - 1] = new VertexAttributeDescriptor(VertexAttribute.Position);
+            }
+            m_Bounds = bounds;
+            InvalidatePackedChannel(VertexAttribute.Position);
+            if (normals != null || m_PackedChannels?[(int)VertexAttribute.Normal] != null)
+                InvalidatePackedChannel(VertexAttribute.Normal);
+            if (tangents != null || m_PackedChannels?[(int)VertexAttribute.Tangent] != null)
+                InvalidatePackedChannel(VertexAttribute.Tangent);
+            Changed(indices: false);
+        }
+
+        /// <summary>Reuses or allocates this mesh's position, normal, or tangent backing arrays for
+        /// <see cref="SkinnedMeshRenderer.BakeMesh(Mesh, bool)"/> without per-call clones.</summary>
+        internal Vector3[] PrepareBakeVertices(int length) => ReuseOrAllocate(m_Vertices, ref m_CachedVertices, length);
+        internal Vector3[] PrepareBakeNormals(int length) => ReuseOrAllocate(m_Normals, ref m_CachedNormals, length);
+        internal Vector4[] PrepareBakeTangents(int length) => ReuseOrAllocate(m_Tangents, ref m_CachedTangents, length);
+
+        /// <summary>Copies UV0 from <paramref name="source"/> as 2D coordinates (matching <c>mesh.uv = source.uv</c>)
+        /// without allocating a temporary <see cref="Vector2"/> array.</summary>
+        internal void CopyUV0ForBake(Mesh source)
+        {
+            var src = source.m_UVs[0];
+            if (src == null || src.Length == 0)
+            {
+                SetUVsSpan(0, ReadOnlySpan<Vector2>.Empty);
+                return;
+            }
+            if (!PrepareUVChannel(0, src.Length, 2, out var dst)) return;
+            for (int i = 0; i < src.Length; i++)
+            {
+                var v = src[i];
+                dst[i] = new Vector4(v.x, v.y, 0f, 0f);
+            }
+            Changed(indices: false);
+        }
+
+        /// <summary>Copies colors from <paramref name="source"/> as float colors (matching <c>mesh.colors = source.colors</c>,
+        /// including HDR values) without allocating a temporary <see cref="Color"/> array.</summary>
+        internal void CopyColorsForBake(Mesh source)
+        {
+            if (source.m_Colors == null || source.m_Colors.Length == 0)
+            {
+                SetColorsFloatSpan(ReadOnlySpan<Color>.Empty);
+                return;
+            }
+            var render = source.RenderColors();
+            SetColorsFloatSpan(MemoryMarshal.Cast<Vector4, Color>(render.AsSpan(0, source.m_Colors.Length)));
+        }
+
+        /// <summary>Copies triangle submeshes from <paramref name="source"/> (applying each submesh's baseVertex,
+        /// leaving non-triangle submeshes empty) without allocating temporary index arrays.</summary>
+        internal void CopyTriangleSubMeshesForBake(Mesh source)
+        {
+            int count = source.m_SubMeshes.Count;
+            subMeshCount = count;
+            for (int s = 0; s < count; s++)
+            {
+                var srcSub = source.m_SubMeshes[s];
+                if (srcSub.Topology != MeshTopology.Triangles || srcSub.Indices.Length == 0)
+                {
+                    SetIndicesSpan(s, ReadOnlySpan<int>.Empty, MeshTopology.Triangles, calculateBounds: true, baseVertex: 0);
+                    continue;
+                }
+                if (srcSub.BaseVertex == 0)
+                {
+                    SetIndicesSpan(s, srcSub.Indices.AsSpan(), MeshTopology.Triangles, calculateBounds: true, baseVertex: 0);
+                    continue;
+                }
+                SetIndicesWithOffset(s, srcSub.Indices.AsSpan(), srcSub.BaseVertex);
+            }
+        }
+
+        void SetIndicesWithOffset(int submesh, ReadOnlySpan<int> indices, int sourceBaseVertex)
+        {
+            EnsureModelLoaded();
+            if (!AcceptsIndices(indices, MeshTopology.Triangles, sourceBaseVertex)) return;
+            var s = m_SubMeshes[submesh];
+            s.DeferredIndexCount = 0;
+            s.StreamIndexCount = -1;
+            var dst = ReuseOrAllocate(s.Indices, ref s.CachedIndices, indices.Length);
+            for (int i = 0; i < indices.Length; i++) dst[i] = indices[i] + sourceBaseVertex;
+            FinishSetIndices(s, dst, MeshTopology.Triangles, calculateBounds: true, baseVertex: 0);
         }
 
         static void ResizeVertexChannel<T>(ref T[] channel, int count)

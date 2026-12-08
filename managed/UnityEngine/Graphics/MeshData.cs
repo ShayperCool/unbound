@@ -123,38 +123,191 @@ namespace UnityEngine
 
             /// <summary>Reuses the packed layout and native allocations when a mesh's shape is
             /// unchanged. Both mesh-data snapshots and GPU buffer uploads use this packer.</summary>
-            internal void Update(Mesh mesh)
+            internal void Update(Mesh mesh, bool updateVertices = true, bool updateIndices = true)
             {
                 mesh.EnsureModelLoaded();
                 Span<VertexAttributeDescriptor> attributes = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
                 int count = mesh.FillLayout(attributes);
-                if (!attributes.Slice(0, count).SequenceEqual(Layout)) Layout = attributes.Slice(0, count).ToArray();
-                VertexCount = mesh.vertexCount;
+                bool layoutChanged = !attributes.Slice(0, count).SequenceEqual(Layout);
+                if (layoutChanged) Layout = attributes.Slice(0, count).ToArray();
+                int newVertexCount = mesh.vertexCount;
+                bool countChanged = VertexCount != newVertexCount;
+                VertexCount = newVertexCount;
+
+                Span<int> streamStrides = stackalloc int[4];
+                Span<int> attrOffsets = stackalloc int[MaxVertexAttributes];
+                for (int a = 0; a < Layout.Length; a++)
+                {
+                    var d = Layout[a];
+                    attrOffsets[a] = streamStrides[d.stream];
+                    streamStrides[d.stream] += FormatSize(d.format) * d.dimension;
+                }
+
+                bool reallocatedStreams = false;
                 for (int stream = 0; stream < 4; stream++)
                 {
-                    int bytes = Stride(stream) * VertexCount;
+                    int bytes = streamStrides[stream] * VertexCount;
                     if (bytes == StreamBytes[stream]) continue;
                     FreeStream(stream);
+                    reallocatedStreams = true;
                     if (bytes == 0) continue;
                     Streams[stream] = (byte*)UnsafeUtility.Malloc(bytes, 16, Allocator.Persistent);
                     StreamBytes[stream] = bytes;
                 }
-                for (int v = 0; v < VertexCount; v++)
-                    foreach (var d in Layout)
-                    {
-                        byte* at = Streams[d.stream] + v * Stride(d.stream) + Offset(d.attribute);
-                        mesh.PackAttribute(d, v, new Span<byte>(at, FormatSize(d.format) * d.dimension));
-                    }
-                var buffer = mesh.IndexBuffer();
-                if (Indices == null || IndexCount != buffer.Length || IndexFormat != mesh.indexFormat)
-                    SetIndexBufferParams(buffer.Length, mesh.indexFormat);
-                for (int i = 0; i < buffer.Length; i++)
+
+                if ((updateVertices || layoutChanged || countChanged || reallocatedStreams) && VertexCount > 0)
                 {
-                    if (IndexFormat == IndexFormat.UInt32) ((int*)Indices)[i] = buffer[i];
-                    else ((ushort*)Indices)[i] = (ushort)buffer[i];
+                    for (int a = 0; a < Layout.Length; a++)
+                    {
+                        var d = Layout[a];
+                        int stride = streamStrides[d.stream];
+                        int width = FormatSize(d.format) * d.dimension;
+                        byte* dstBase = Streams[d.stream] + attrOffsets[a];
+                        var raw = mesh.GetPackedChannel(d.attribute);
+                        if (raw != null && raw.Descriptor.format == d.format && raw.Descriptor.dimension == d.dimension && raw.Count >= VertexCount)
+                        {
+                            fixed (byte* srcBase = raw.Bytes)
+                            {
+                                if (stride == width)
+                                {
+                                    long totalBytes = (long)VertexCount * width;
+                                    Buffer.MemoryCopy(srcBase, dstBase, totalBytes, totalBytes);
+                                }
+                                else
+                                {
+                                    byte* src = srcBase;
+                                    byte* dst = dstBase;
+                                    for (int v = 0; v < VertexCount; v++, src += width, dst += stride)
+                                        Buffer.MemoryCopy(src, dst, width, width);
+                                }
+                            }
+                            continue;
+                        }
+
+                        if (IsLosslessDirectAttribute(d))
+                        {
+                            switch (d.attribute)
+                            {
+                                case VertexAttribute.Position:
+                                    fixed (Vector3* src = mesh.m_Vertices)
+                                    {
+                                        if (stride == 12)
+                                            Buffer.MemoryCopy(src, dstBase, (long)VertexCount * 12, (long)VertexCount * 12);
+                                        else
+                                        {
+                                            byte* dst = dstBase;
+                                            for (int v = 0; v < VertexCount; v++, dst += stride) *(Vector3*)dst = src[v];
+                                        }
+                                    }
+                                    continue;
+                                case VertexAttribute.Normal:
+                                    fixed (Vector3* src = mesh.m_Normals)
+                                    {
+                                        if (stride == 12)
+                                            Buffer.MemoryCopy(src, dstBase, (long)VertexCount * 12, (long)VertexCount * 12);
+                                        else
+                                        {
+                                            byte* dst = dstBase;
+                                            for (int v = 0; v < VertexCount; v++, dst += stride) *(Vector3*)dst = src[v];
+                                        }
+                                    }
+                                    continue;
+                                case VertexAttribute.Tangent:
+                                    fixed (Vector4* src = mesh.m_Tangents)
+                                    {
+                                        if (stride == 16)
+                                            Buffer.MemoryCopy(src, dstBase, (long)VertexCount * 16, (long)VertexCount * 16);
+                                        else
+                                        {
+                                            byte* dst = dstBase;
+                                            for (int v = 0; v < VertexCount; v++, dst += stride) *(Vector4*)dst = src[v];
+                                        }
+                                    }
+                                    continue;
+                                case VertexAttribute.Color:
+                                    fixed (Color32* src = mesh.m_Colors)
+                                    {
+                                        if (stride == 4)
+                                            Buffer.MemoryCopy(src, dstBase, (long)VertexCount * 4, (long)VertexCount * 4);
+                                        else
+                                        {
+                                            byte* dst = dstBase;
+                                            for (int v = 0; v < VertexCount; v++, dst += stride) *(Color32*)dst = src[v];
+                                        }
+                                    }
+                                    continue;
+                                default:
+                                {
+                                    int uvCh = (int)d.attribute - (int)VertexAttribute.TexCoord0;
+                                    fixed (Vector4* src = mesh.m_UVs[uvCh])
+                                    {
+                                        if (d.dimension == 4 && stride == 16)
+                                        {
+                                            Buffer.MemoryCopy(src, dstBase, (long)VertexCount * 16, (long)VertexCount * 16);
+                                        }
+                                        else
+                                        {
+                                            byte* dst = dstBase;
+                                            switch (d.dimension)
+                                            {
+                                                case 2:
+                                                    for (int v = 0; v < VertexCount; v++, dst += stride)
+                                                    {
+                                                        var u = src[v];
+                                                        *(Vector2*)dst = new Vector2(u.x, u.y);
+                                                    }
+                                                    break;
+                                                case 3:
+                                                    for (int v = 0; v < VertexCount; v++, dst += stride)
+                                                    {
+                                                        var u = src[v];
+                                                        *(Vector3*)dst = new Vector3(u.x, u.y, u.z);
+                                                    }
+                                                    break;
+                                                case 4:
+                                                    for (int v = 0; v < VertexCount; v++, dst += stride) *(Vector4*)dst = src[v];
+                                                    break;
+                                                default:
+                                                    for (int v = 0; v < VertexCount; v++, dst += stride) *(float*)dst = src[v].x;
+                                                    break;
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+
+                        byte* fallbackDst = dstBase;
+                        for (int v = 0; v < VertexCount; v++, fallbackDst += stride)
+                            mesh.PackAttribute(d, v, new Span<byte>(fallbackDst, width));
+                    }
                 }
-                SubMeshes.Clear();
-                for (int submesh = 0; submesh < mesh.subMeshCount; submesh++) SubMeshes.Add(mesh.GetSubMesh(submesh));
+
+                if (updateIndices || Indices == null || IndexFormat != mesh.indexFormat)
+                {
+                    var buffer = mesh.IndexBuffer();
+                    if (Indices == null || IndexCount != buffer.Length || IndexFormat != mesh.indexFormat)
+                        SetIndexBufferParams(buffer.Length, mesh.indexFormat);
+                    if (buffer.Length > 0)
+                    {
+                        fixed (int* src = buffer)
+                        {
+                            if (IndexFormat == IndexFormat.UInt32)
+                            {
+                                long totalBytes = (long)buffer.Length * 4;
+                                Buffer.MemoryCopy(src, Indices, totalBytes, totalBytes);
+                            }
+                            else
+                            {
+                                ushort* dst = (ushort*)Indices;
+                                for (int i = 0; i < buffer.Length; i++) dst[i] = (ushort)src[i];
+                            }
+                        }
+                    }
+                    SubMeshes.Clear();
+                    for (int submesh = 0; submesh < mesh.subMeshCount; submesh++) SubMeshes.Add(mesh.GetSubMesh(submesh));
+                }
             }
 
             /// <summary>Writes the data into a mesh.</summary>
@@ -268,37 +421,42 @@ namespace UnityEngine
             public int GetVertexAttributeOffset(VertexAttribute attr) => Store.Offset(attr);
 
             /// <summary>An attribute of every vertex, each component read as a float.</summary>
-            void Read<T>(VertexAttribute attr, NativeArray<T> output, int dimension, Func<float[], T> make) where T : struct
+            void Read<T>(VertexAttribute attr, NativeArray<T> output, Func<Vector4, T> make) where T : struct
             {
                 var store = Store;
                 if (output.Length < store.VertexCount)
                     throw new InvalidOperationException($"Not enough space in output buffer (need {store.VertexCount}, has {output.Length})");
                 if (!store.Find(attr, out var d))
                 {
-                    for (int v = 0; v < store.VertexCount; v++) output[v] = make(new float[] { 0f, 0f, 0f, attr == VertexAttribute.Color ? 1f : 0f });
+                    var fallback = make(new Vector4(0f, 0f, 0f, attr == VertexAttribute.Color ? 1f : 0f));
+                    for (int v = 0; v < store.VertexCount; v++) output[v] = fallback;
                     return;
                 }
                 int size = FormatSize(d.format), stride = store.Stride(d.stream), offset = store.Offset(attr);
-                var f = new float[4];
+                int dim = d.dimension;
+                var fmt = d.format;
+                float defaultW = attr == VertexAttribute.Color ? 1f : 0f;
+                byte* streamBase = store.Streams[d.stream] + offset;
                 for (int v = 0; v < store.VertexCount; v++)
                 {
-                    f[0] = f[1] = f[2] = 0f;
-                    f[3] = attr == VertexAttribute.Color ? 1f : 0f;
-                    byte* at = store.Streams[d.stream] + v * stride + offset;
-                    for (int c = 0; c < d.dimension; c++)
-                        f[c] = Mesh.Read(new ReadOnlySpan<byte>(at + c * size, size), d.format).Item1;
-                    output[v] = make(f);
+                    float f0 = 0f, f1 = 0f, f2 = 0f, f3 = defaultW;
+                    byte* at = streamBase + (long)v * stride;
+                    if (dim > 0) f0 = Mesh.Read(new ReadOnlySpan<byte>(at, size), fmt).Item1;
+                    if (dim > 1) f1 = Mesh.Read(new ReadOnlySpan<byte>(at + size, size), fmt).Item1;
+                    if (dim > 2) f2 = Mesh.Read(new ReadOnlySpan<byte>(at + 2 * size, size), fmt).Item1;
+                    if (dim > 3) f3 = Mesh.Read(new ReadOnlySpan<byte>(at + 3 * size, size), fmt).Item1;
+                    output[v] = make(new Vector4(f0, f1, f2, f3));
                 }
             }
 
-            public void GetVertices(NativeArray<Vector3> outVertices) => Read(VertexAttribute.Position, outVertices, 3, f => new Vector3(f[0], f[1], f[2]));
-            public void GetNormals(NativeArray<Vector3> outNormals) => Read(VertexAttribute.Normal, outNormals, 3, f => new Vector3(f[0], f[1], f[2]));
-            public void GetTangents(NativeArray<Vector4> outTangents) => Read(VertexAttribute.Tangent, outTangents, 4, f => new Vector4(f[0], f[1], f[2], f[3]));
-            public void GetColors(NativeArray<Color> outColors) => Read(VertexAttribute.Color, outColors, 4, f => new Color(f[0], f[1], f[2], f[3]));
-            public void GetColors(NativeArray<Color32> outColors) => Read(VertexAttribute.Color, outColors, 4, f => (Color32)new Color(f[0], f[1], f[2], f[3]));
-            public void GetUVs(int channel, NativeArray<Vector2> outUVs) => Read(UV(channel), outUVs, 2, f => new Vector2(f[0], f[1]));
-            public void GetUVs(int channel, NativeArray<Vector3> outUVs) => Read(UV(channel), outUVs, 3, f => new Vector3(f[0], f[1], f[2]));
-            public void GetUVs(int channel, NativeArray<Vector4> outUVs) => Read(UV(channel), outUVs, 4, f => new Vector4(f[0], f[1], f[2], f[3]));
+            public void GetVertices(NativeArray<Vector3> outVertices) => Read(VertexAttribute.Position, outVertices, static f => new Vector3(f.x, f.y, f.z));
+            public void GetNormals(NativeArray<Vector3> outNormals) => Read(VertexAttribute.Normal, outNormals, static f => new Vector3(f.x, f.y, f.z));
+            public void GetTangents(NativeArray<Vector4> outTangents) => Read(VertexAttribute.Tangent, outTangents, static f => f);
+            public void GetColors(NativeArray<Color> outColors) => Read(VertexAttribute.Color, outColors, static f => new Color(f.x, f.y, f.z, f.w));
+            public void GetColors(NativeArray<Color32> outColors) => Read(VertexAttribute.Color, outColors, static f => (Color32)new Color(f.x, f.y, f.z, f.w));
+            public void GetUVs(int channel, NativeArray<Vector2> outUVs) => Read(UV(channel), outUVs, static f => new Vector2(f.x, f.y));
+            public void GetUVs(int channel, NativeArray<Vector3> outUVs) => Read(UV(channel), outUVs, static f => new Vector3(f.x, f.y, f.z));
+            public void GetUVs(int channel, NativeArray<Vector4> outUVs) => Read(UV(channel), outUVs, static f => f);
 
             static VertexAttribute UV(int channel)
             {

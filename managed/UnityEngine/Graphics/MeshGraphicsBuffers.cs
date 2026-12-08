@@ -103,8 +103,10 @@ namespace UnityEngine
         {
             if (!create && m_GraphicsVertexBuffers == null) return;
             if (!m_GraphicsBuffersDirty) return;
+            bool firstData = m_GraphicsData == null;
             var data = m_GraphicsData ??= new MeshDataStore(true);
-            data.Update(this);
+            bool needIndices = firstData || m_GraphicsDirtyIndices || m_GraphicsIndexBuffer == null;
+            data.Update(this, updateVertices: firstData || m_GraphicsVerticesDirty || m_GraphicsVertexCount != vertexCount, updateIndices: needIndices);
             m_GraphicsVertexBuffers ??= new GpuBufferStorage[4];
             bool sameLayout = m_GraphicsVertexCount == data.VertexCount && m_GraphicsLayout != null && m_GraphicsLayout.AsSpan().SequenceEqual(data.Layout);
             for (int stream = 0; stream < 4; stream++)

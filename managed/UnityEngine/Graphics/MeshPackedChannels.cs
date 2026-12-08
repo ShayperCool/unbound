@@ -251,17 +251,32 @@ namespace UnityEngine
             if (m_RenderColors == null || (streaming ? m_RenderColors.Length < count : m_RenderColors.Length != count))
                 m_RenderColors = new Vector4[streaming ? Math.Max(count, m_Colors.Length) : count];
             KeepRenderColorsSource(raw, count, streaming);
-            for (int vertex = 0; vertex < count; vertex++)
+            if (raw == null)
             {
-                Vector4 color = (Color)m_Colors[vertex];
-                if (raw != null && vertex < raw.Count)
+                for (int vertex = 0; vertex < count; vertex++)
+                    m_RenderColors[vertex] = (Color)m_Colors[vertex];
+            }
+            else if (raw.Descriptor.format == VertexAttributeFormat.Float32 && raw.Descriptor.dimension == 4 && raw.Count >= count)
+            {
+                System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Vector4>(raw.Bytes.AsSpan(0, count * 16))
+                    .CopyTo(m_RenderColors);
+            }
+            else
+            {
+                int size = FormatSize(raw.Descriptor.format), width = size * raw.Descriptor.dimension;
+                int dim = raw.Descriptor.dimension;
+                var format = raw.Descriptor.format;
+                for (int vertex = 0; vertex < count; vertex++)
                 {
-                    int size = FormatSize(raw.Descriptor.format), width = size * raw.Descriptor.dimension;
-                    color = new Vector4(0,0,0,1);
-                    for (int c = 0; c < raw.Descriptor.dimension; c++)
-                        color[c] = Read(raw.Bytes.AsSpan(vertex * width + c * size, size), raw.Descriptor.format).Item1;
+                    Vector4 color = (Color)m_Colors[vertex];
+                    if (vertex < raw.Count)
+                    {
+                        color = new Vector4(0, 0, 0, 1);
+                        for (int c = 0; c < dim; c++)
+                            color[c] = Read(raw.Bytes.AsSpan(vertex * width + c * size, size), format).Item1;
+                    }
+                    m_RenderColors[vertex] = color;
                 }
-                m_RenderColors[vertex] = color;
             }
             return m_RenderColors;
         }
@@ -290,17 +305,40 @@ namespace UnityEngine
             m_RenderColorsRawCount = raw.Count;
         }
 
-        PackedChannel WritablePackedChannel(VertexAttributeDescriptor d)
+        PackedChannel WritablePackedChannel(VertexAttributeDescriptor d, bool skipInitialPack = false)
         {
             m_PackedChannels ??= new PackedChannel[MaxVertexAttributes];
             var raw = m_PackedChannels[(int)d.attribute];
             if (raw != null && raw.Count == vertexCount && raw.Descriptor.format == d.format && raw.Descriptor.dimension == d.dimension)
                 return raw;
             int width = FormatSize(d.format) * d.dimension;
-            var bytes = new byte[vertexCount * width];
-            for (int vertex = 0; vertex < vertexCount; vertex++)
-                PackAttribute(d, vertex, bytes.AsSpan(vertex * width, width));
-            return m_PackedChannels[(int)d.attribute] = new PackedChannel {Descriptor = d, Count = vertexCount, Bytes = bytes};
+            int byteCount = vertexCount * width;
+            byte[] bytes;
+            if (d.attribute == VertexAttribute.Color && d.format == VertexAttributeFormat.Float32 && d.dimension == 4
+                && m_CachedFloatColorBytes != null && m_CachedFloatColorBytes.Length == byteCount)
+            {
+                bytes = m_CachedFloatColorBytes;
+                m_CachedFloatColorBytes = null;
+            }
+            else
+            {
+                bytes = byteCount == 0 ? Array.Empty<byte>() : new byte[byteCount];
+            }
+            if (!skipInitialPack)
+            {
+                for (int vertex = 0; vertex < vertexCount; vertex++)
+                    PackAttribute(d, vertex, bytes.AsSpan(vertex * width, width));
+            }
+            if (raw != null)
+            {
+                raw.Descriptor = d;
+                raw.Count = vertexCount;
+                raw.Bytes = bytes;
+                return raw;
+            }
+            return m_PackedChannels[(int)d.attribute] = new PackedChannel { Descriptor = d, Count = vertexCount, Bytes = bytes };
         }
+
+        PackedChannel GetPackedChannel(VertexAttribute attribute) => m_PackedChannels?[(int)attribute];
     }
 }

@@ -136,7 +136,14 @@ namespace UnityEngine
             return count;
         }
 
-        public int vertexAttributeCount => Layout().Length;
+        public int vertexAttributeCount
+        {
+            get
+            {
+                Span<VertexAttributeDescriptor> attributes = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+                return FillLayout(attributes);
+            }
+        }
 
         public int vertexBufferCount
         {
@@ -155,25 +162,30 @@ namespace UnityEngine
         public int GetVertexAttributes(VertexAttributeDescriptor[] attributes)
         {
             if (attributes == null) throw new ArgumentNullException(nameof(attributes));
-            var layout = Layout();
-            int n = Math.Min(layout.Length, attributes.Length);
-            Array.Copy(layout, attributes, n);
+            Span<VertexAttributeDescriptor> layout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            int length = FillLayout(layout);
+            int n = Math.Min(length, attributes.Length);
+            layout.Slice(0, n).CopyTo(attributes);
             return n;
         }
 
         public int GetVertexAttributes(List<VertexAttributeDescriptor> attributes)
         {
             if (attributes == null) throw new ArgumentNullException(nameof(attributes));
+            Span<VertexAttributeDescriptor> layout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            int length = FillLayout(layout);
             attributes.Clear();
-            attributes.AddRange(Layout());
-            return attributes.Count;
+            if (attributes.Capacity < length) attributes.Capacity = length;
+            for (int i = 0; i < length; i++) attributes.Add(layout[i]);
+            return length;
         }
 
         public VertexAttributeDescriptor GetVertexAttribute(int index)
         {
-            var layout = Layout();
-            if (index < 0 || index >= layout.Length)
-                throw new IndexOutOfRangeException($"Invalid vertex attribute index {index}, valid range is 0 to {layout.Length - 1}");
+            Span<VertexAttributeDescriptor> layout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            int length = FillLayout(layout);
+            if (index < 0 || index >= length)
+                throw new IndexOutOfRangeException($"Invalid vertex attribute index {index}, valid range is 0 to {length - 1}");
             return layout[index];
         }
 
@@ -181,43 +193,51 @@ namespace UnityEngine
 
         public int GetVertexAttributeDimension(VertexAttribute attr)
         {
-            foreach (var d in Layout()) if (d.attribute == attr) return d.dimension;
+            Span<VertexAttributeDescriptor> layout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            int length = FillLayout(layout);
+            for (int i = 0; i < length; i++) if (layout[i].attribute == attr) return layout[i].dimension;
             return 0;
         }
 
         public VertexAttributeFormat GetVertexAttributeFormat(VertexAttribute attr)
         {
-            foreach (var d in Layout()) if (d.attribute == attr) return d.format;
+            Span<VertexAttributeDescriptor> layout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            int length = FillLayout(layout);
+            for (int i = 0; i < length; i++) if (layout[i].attribute == attr) return layout[i].format;
             return VertexAttributeFormat.Float32;
         }
 
         public int GetVertexAttributeStream(VertexAttribute attr)
         {
-            foreach (var d in Layout()) if (d.attribute == attr) return d.stream;
+            Span<VertexAttributeDescriptor> layout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            int length = FillLayout(layout);
+            for (int i = 0; i < length; i++) if (layout[i].attribute == attr) return layout[i].stream;
             return -1;
         }
 
         /// <summary>The attribute's byte offset in its stream's vertices; -1 when the mesh has none.</summary>
         public int GetVertexAttributeOffset(VertexAttribute attr)
         {
-            var layout = Layout();
-            foreach (var d in layout)
+            Span<VertexAttributeDescriptor> layout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            int length = FillLayout(layout);
+            for (int i = 0; i < length; i++)
             {
-                if (d.attribute != attr) continue;
+                if (layout[i].attribute != attr) continue;
+                int stream = layout[i].stream;
                 int offset = 0;
-                foreach (var e in layout)
-                {
-                    if (e.attribute == attr) return offset;
-                    if (e.stream == d.stream) offset += FormatSize(e.format) * e.dimension;
-                }
+                for (int j = 0; j < i; j++)
+                    if (layout[j].stream == stream) offset += FormatSize(layout[j].format) * layout[j].dimension;
+                return offset;
             }
             return -1;
         }
 
         public int GetVertexBufferStride(int stream)
         {
+            Span<VertexAttributeDescriptor> layout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            int length = FillLayout(layout);
             int stride = 0;
-            foreach (var d in Layout()) if (d.stream == stream) stride += FormatSize(d.format) * d.dimension;
+            for (int i = 0; i < length; i++) if (layout[i].stream == stream) stride += FormatSize(layout[i].format) * layout[i].dimension;
             return stride;
         }
 
@@ -226,42 +246,94 @@ namespace UnityEngine
         public void SetVertexBufferParams(int vertexCount, params VertexAttributeDescriptor[] attributes)
         {
             if (attributes == null) throw new ArgumentNullException(nameof(attributes));
-            SetVertexBufferParamsInternal(vertexCount, attributes);
+            SetVertexBufferParamsInternal(vertexCount, attributes.AsSpan());
         }
 
         public void SetVertexBufferParams(int vertexCount, NativeArray<VertexAttributeDescriptor> attributes) =>
-            SetVertexBufferParamsInternal(vertexCount, attributes.ToArray());
+            SetVertexBufferParamsInternal(vertexCount, attributes.AsReadOnlySpan());
 
-        internal void SetVertexBufferParamsInternal(int vertexCount, VertexAttributeDescriptor[] attributes, bool keepBoneWeightBuffers = false)
+        static bool SpanHasAttribute(ReadOnlySpan<VertexAttributeDescriptor> layout, VertexAttribute attr)
+        {
+            for (int i = 0; i < layout.Length; i++)
+                if (layout[i].attribute == attr) return true;
+            return false;
+        }
+
+        static int SpanAttributeDimension(ReadOnlySpan<VertexAttributeDescriptor> layout, VertexAttribute attr)
+        {
+            for (int i = 0; i < layout.Length; i++)
+                if (layout[i].attribute == attr) return layout[i].dimension;
+            return 0;
+        }
+
+        static T[] ResizeOrReuseChannel<T>(T[] old, ref T[] cached, bool present, int vertexCount) where T : struct
+        {
+            if (!present) return null;
+            if (old != null && old.Length == vertexCount) return old;
+            if (vertexCount == 0) return Array.Empty<T>();
+            if (old == null && cached != null && cached.Length == vertexCount)
+            {
+                var reused = cached;
+                cached = null;
+                Array.Clear(reused, 0, vertexCount);
+                return reused;
+            }
+            var fresh = new T[vertexCount];
+            if (old != null) Array.Copy(old, fresh, Math.Min(old.Length, vertexCount));
+            return fresh;
+        }
+
+        static T[] ResizeOrReuseChannel<T>(T[] old, bool present, int vertexCount) where T : struct
+        {
+            if (!present) return null;
+            if (old != null && old.Length == vertexCount) return old;
+            if (vertexCount == 0) return Array.Empty<T>();
+            var fresh = new T[vertexCount];
+            if (old != null) Array.Copy(old, fresh, Math.Min(old.Length, vertexCount));
+            return fresh;
+        }
+
+        internal void SetVertexBufferParamsInternal(int vertexCount, ReadOnlySpan<VertexAttributeDescriptor> attributes, bool keepBoneWeightBuffers = false)
         {
             if (vertexCount < 0) throw new ArgumentException("Vertex count can not be negative", nameof(vertexCount));
             EnsureModelLoaded();
-            var layout = CheckLayout(attributes);
-            bool Has(VertexAttribute a) => Array.Exists(layout, d => d.attribute == a);
-            T[] Resize<T>(T[] old, bool present) where T : struct
+            Span<VertexAttributeDescriptor> stackLayout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
+            ReadOnlySpan<VertexAttributeDescriptor> sorted;
+            VertexAttributeDescriptor[] allocatedLayout = null;
+            if (attributes.Length <= MaxVertexAttributes)
             {
-                if (!present) return null;
-                var fresh = new T[vertexCount];
-                if (old != null) Array.Copy(old, fresh, Math.Min(old.Length, vertexCount));
-                return fresh;
+                attributes.CopyTo(stackLayout);
+                var slice = stackLayout.Slice(0, attributes.Length);
+                ValidateAndSortLayout(slice);
+                sorted = slice;
+            }
+            else
+            {
+                allocatedLayout = CheckLayout(attributes.ToArray());
+                sorted = allocatedLayout;
             }
             bool resized = m_Vertices.Length != vertexCount;
-            m_Vertices = Resize(m_Vertices, true);
+            m_Vertices = ResizeOrReuseChannel(m_Vertices, ref m_CachedVertices, true, vertexCount);
             if (resized) InvalidateBlendShapeBuffers();
-            m_Normals = Resize(m_Normals, Has(VertexAttribute.Normal));
-            m_Tangents = Resize(m_Tangents, Has(VertexAttribute.Tangent));
-            m_Colors = Resize(m_Colors, Has(VertexAttribute.Color));
+            m_Normals = ResizeOrReuseChannel(m_Normals, ref m_CachedNormals, SpanHasAttribute(sorted, VertexAttribute.Normal), vertexCount);
+            m_Tangents = ResizeOrReuseChannel(m_Tangents, ref m_CachedTangents, SpanHasAttribute(sorted, VertexAttribute.Tangent), vertexCount);
+            m_Colors = ResizeOrReuseChannel(m_Colors, ref m_CachedColors, SpanHasAttribute(sorted, VertexAttribute.Color), vertexCount);
             for (int c = 0; c < 8; c++)
             {
                 var attr = VertexAttribute.TexCoord0 + c;
-                m_UVs[c] = Resize(m_UVs[c], Has(attr));
-                m_UVDimensions[c] = Has(attr) ? Array.Find(layout, d => d.attribute == attr).dimension : 0;
+                int dim = SpanAttributeDimension(sorted, attr);
+                bool present = dim != 0;
+                if (m_CachedUVs != null) m_UVs[c] = ResizeOrReuseChannel(m_UVs[c], ref m_CachedUVs[c], present, vertexCount);
+                else m_UVs[c] = ResizeOrReuseChannel(m_UVs[c], present, vertexCount);
+                m_UVDimensions[c] = dim;
             }
-            bool hasSkin = AdoptRawSkinWeightLayout(layout, vertexCount, keepBoneWeightBuffers);
-            m_BoneWeights = Resize(m_BoneWeights, hasSkin);
-            m_Layout = layout;
-            m_HasPositionChannel = Has(VertexAttribute.Position);
-            ResizePackedChannels(vertexCount, layout);
+            bool hasSkin = AdoptRawSkinWeightLayout(sorted, vertexCount, keepBoneWeightBuffers);
+            m_BoneWeights = ResizeOrReuseChannel(m_BoneWeights, hasSkin, vertexCount);
+            if (m_Layout == null || !m_Layout.AsSpan().SequenceEqual(sorted))
+                m_Layout = allocatedLayout ?? sorted.ToArray();
+            m_HasPositionChannel = SpanHasAttribute(sorted, VertexAttribute.Position);
+            m_PositionsVersion++;
+            ResizePackedChannels(vertexCount, m_Layout);
             Changed();
         }
 
@@ -270,7 +342,24 @@ namespace UnityEngine
         internal static VertexAttributeDescriptor[] CheckLayout(VertexAttributeDescriptor[] attributes)
         {
             var layout = (VertexAttributeDescriptor[])attributes.Clone();
-            Array.Sort(layout, (a, b) => a.attribute.CompareTo(b.attribute));
+            ValidateAndSortLayout(layout);
+            return layout;
+        }
+
+        static void ValidateAndSortLayout(Span<VertexAttributeDescriptor> layout)
+        {
+            for (int i = 1; i < layout.Length; i++)
+            {
+                var key = layout[i];
+                int j = i - 1;
+                while (j >= 0 && layout[j].attribute > key.attribute)
+                {
+                    layout[j + 1] = layout[j];
+                    j--;
+                }
+                layout[j + 1] = key;
+            }
+            int streamMask = 0;
             for (int i = 0; i < layout.Length; i++)
             {
                 var d = layout[i];
@@ -282,13 +371,11 @@ namespace UnityEngine
                     throw new ArgumentException($"Vertex attribute {d.attribute} stream must be 0 to 3 (was {d.stream})");
                 if (FormatSize(d.format) * d.dimension % 4 != 0)
                     throw new ArgumentException($"Vertex attribute {d.attribute} with format {d.format} and dimension {d.dimension} is not a multiple of 4 bytes");
+                streamMask |= 1 << d.stream;
             }
-            int streamMask = 0;
-            foreach (var d in layout) streamMask |= 1 << d.stream;
             // Each stream up to the highest stream must be present.
             if ((streamMask & (streamMask + 1)) != 0)
-                throw new ArgumentException("Vertex streams must be contiguous, starting at stream 0", nameof(attributes));
-            return layout;
+                throw new ArgumentException("Vertex streams must be contiguous, starting at stream 0", "attributes");
         }
 
         public void SetVertexBufferData<T>(NativeArray<T> data, int dataStart, int meshBufferStart, int count, int stream = 0, MeshUpdateFlags flags = MeshUpdateFlags.Default) where T : struct
@@ -298,7 +385,7 @@ namespace UnityEngine
             {
                 byte* p = (byte*)NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(data);
                 int size = UnsafeUtility.SizeOf<T>();
-                WriteVertices(new ReadOnlySpan<byte>(p + (long)dataStart * size, count * size), meshBufferStart * size, stream);
+                WriteVertices(new ReadOnlySpan<byte>(p + (long)dataStart * size, checked(count * size)), (long)meshBufferStart * size, stream);
             }
         }
 
@@ -307,7 +394,7 @@ namespace UnityEngine
             if (data == null) throw new ArgumentNullException(nameof(data));
             CheckRange(data.Length, dataStart, count);
             int size = UnsafeUtility.SizeOf<T>();
-            WriteVertices(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(data, dataStart, count)), meshBufferStart * size, stream);
+            WriteVertices(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(data, dataStart, count)), (long)meshBufferStart * size, stream);
         }
 
         public void SetVertexBufferData<T>(List<T> data, int dataStart, int meshBufferStart, int count, int stream = 0, MeshUpdateFlags flags = MeshUpdateFlags.Default) where T : struct
@@ -315,12 +402,12 @@ namespace UnityEngine
             if (data == null) throw new ArgumentNullException(nameof(data));
             CheckRange(data.Count, dataStart, count);
             int size = UnsafeUtility.SizeOf<T>();
-            WriteVertices(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(data).Slice(dataStart, count)), meshBufferStart * size, stream);
+            WriteVertices(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(data).Slice(dataStart, count)), (long)meshBufferStart * size, stream);
         }
 
         static void CheckRange(int length, int start, int count)
         {
-            if (start < 0 || count < 0 || start + count > length)
+            if (start < 0 || count < 0 || (long)start + count > length)
                 throw new ArgumentOutOfRangeException(nameof(start), $"Bad start/count arguments (start:{start} count:{count} length:{length})");
         }
 
@@ -328,56 +415,292 @@ namespace UnityEngine
         // Automatic skin bounds for that mutation path need their own Unity measurements.
         internal bool m_UnmeasuredSkinBoundsMutation;
 
+        readonly struct StreamAttribute
+        {
+            internal readonly VertexAttributeDescriptor Descriptor;
+            internal readonly int StreamOffset;
+            internal readonly int FormatSize;
+            internal readonly int Width;
+
+            internal StreamAttribute(VertexAttributeDescriptor descriptor, int streamOffset, int formatSize, int width)
+            {
+                Descriptor = descriptor;
+                StreamOffset = streamOffset;
+                FormatSize = formatSize;
+                Width = width;
+            }
+        }
+
+        static bool IsLosslessDirectAttribute(VertexAttributeDescriptor d) => d.attribute switch
+        {
+            VertexAttribute.Position or VertexAttribute.Normal => d.format == VertexAttributeFormat.Float32 && d.dimension == 3,
+            VertexAttribute.Tangent => d.format == VertexAttributeFormat.Float32 && d.dimension == 4,
+            VertexAttribute.Color => d.format == VertexAttributeFormat.UNorm8 && d.dimension == 4,
+            >= VertexAttribute.TexCoord0 and <= VertexAttribute.TexCoord7 => d.format == VertexAttributeFormat.Float32 && d.dimension is >= 1 and <= 4,
+            _ => false,
+        };
+
         /// <summary>Retains exact bytes written at a stream offset and updates the decoded
         /// channels for every touched attribute, including partial component writes.</summary>
-        internal void WriteVertices(ReadOnlySpan<byte> bytes, int offset, int stream)
+        internal void WriteVertices(ReadOnlySpan<byte> bytes, long offset, int stream)
         {
             EnsureModelLoaded();
             Span<VertexAttributeDescriptor> descriptors = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
             var layout = descriptors.Slice(0, FillLayout(descriptors));
+            Span<StreamAttribute> streamAttrs = stackalloc StreamAttribute[MaxVertexAttributes];
+            int streamAttrCount = 0;
             int stride = 0;
-            foreach (var d in layout) if (d.stream == stream) stride += FormatSize(d.format) * d.dimension;
+            for (int i = 0; i < layout.Length; i++)
+            {
+                var d = layout[i];
+                if (d.stream != stream) continue;
+                int fSize = FormatSize(d.format);
+                int width = fSize * d.dimension;
+                streamAttrs[streamAttrCount++] = new StreamAttribute(d, stride, fSize, width);
+                stride += width;
+            }
             if (stride == 0) throw new ArgumentException($"The mesh has no vertex attributes in stream {stream}", nameof(stream));
-            if (offset + bytes.Length > m_Vertices.Length * stride)
-                throw new ArgumentException($"Writing {bytes.Length} bytes at {offset} overflows the vertex buffer's {m_Vertices.Length * stride} bytes (stream {stream}); call SetVertexBufferParams first");
-            int first = offset / stride;
-            int last = (offset + bytes.Length + stride - 1) / stride;
-            Span<float> f = stackalloc float[4];
-            Span<int> n = stackalloc int[4];
+            long bufferBytes = (long)m_Vertices.Length * stride;
+            if (offset < 0 || offset + bytes.Length > bufferBytes)
+                throw new ArgumentException($"Writing {bytes.Length} bytes at {offset} overflows the vertex buffer's {bufferBytes} bytes (stream {stream}); call SetVertexBufferParams first");
             // A borrowed bone array can be this write's source. Finish its readers while
             // retaining the pin through the last read of the input span.
             m_BoneCountsView?.CompleteReaders();
             m_BoneWeightsView?.CompleteReaders();
+            if (bytes.Length > 0)
+            {
+                int first = (int)(offset / stride);
+                int last = (int)((offset + bytes.Length + stride - 1) / stride);
+                if (offset % stride == 0 && bytes.Length % stride == 0)
+                    WriteAlignedVertices(bytes, first, last, stride, streamAttrs.Slice(0, streamAttrCount));
+                else
+                    WriteUnalignedVertices(bytes, offset, first, last, stride, streamAttrs.Slice(0, streamAttrCount));
+            }
+            ReleaseBoneWeightViews();
+            Changed(indices: false);
+        }
+
+        unsafe void WriteAlignedVertices(ReadOnlySpan<byte> bytes, int first, int last, int stride, ReadOnlySpan<StreamAttribute> streamAttrs)
+        {
+            int count = last - first;
+            bool fullOverwrite = first == 0 && last == m_Vertices.Length;
+            bool positionsBumped = false;
+            BoneWeight[] skinTarget = null;
+            bool skinPrepared = false;
+            bool implicitWeight = false;
+            Span<float> f = stackalloc float[4];
+            Span<int> n = stackalloc int[4];
+
+            fixed (byte* srcBase = bytes)
+            {
+                for (int a = 0; a < streamAttrs.Length; a++)
+                {
+                    var sa = streamAttrs[a];
+                    var d = sa.Descriptor;
+                    var attr = d.attribute;
+                    int attrOff = sa.StreamOffset;
+                    int width = sa.Width;
+                    bool contiguous = streamAttrs.Length == 1 && stride == width;
+
+                    if (attr is VertexAttribute.Position or VertexAttribute.BlendWeight or VertexAttribute.BlendIndices)
+                        m_UnmeasuredSkinBoundsMutation = true;
+                    if (!positionsBumped && attr is VertexAttribute.Position or VertexAttribute.Normal or VertexAttribute.Color)
+                    {
+                        m_PositionsVersion++;
+                        positionsBumped = true;
+                    }
+
+                    // Standard lossless formats decode straight into channel arrays without allocating a PackedChannel.
+                    if (IsLosslessDirectAttribute(d))
+                    {
+                        var existingRaw = GetPackedChannel(attr);
+                        if (existingRaw != null)
+                        {
+                            if (fullOverwrite || existingRaw.Descriptor.format != d.format || existingRaw.Descriptor.dimension != d.dimension)
+                                InvalidatePackedChannel(attr);
+                            else
+                                CopyStridedToPacked(srcBase + attrOff, stride, existingRaw.Bytes, first, count, width, contiguous);
+                        }
+
+                        switch (attr)
+                        {
+                            case VertexAttribute.Position:
+                                if (contiguous)
+                                    MemoryMarshal.Cast<byte, Vector3>(bytes).CopyTo(m_Vertices.AsSpan(first, count));
+                                else
+                                    fixed (Vector3* dst = &m_Vertices[first])
+                                    {
+                                        byte* p = srcBase + attrOff;
+                                        for (int i = 0; i < count; i++, p += stride) dst[i] = *(Vector3*)p;
+                                    }
+                                continue;
+                            case VertexAttribute.Normal:
+                                if (contiguous)
+                                    MemoryMarshal.Cast<byte, Vector3>(bytes).CopyTo(m_Normals.AsSpan(first, count));
+                                else
+                                    fixed (Vector3* dst = &m_Normals[first])
+                                    {
+                                        byte* p = srcBase + attrOff;
+                                        for (int i = 0; i < count; i++, p += stride) dst[i] = *(Vector3*)p;
+                                    }
+                                continue;
+                            case VertexAttribute.Tangent:
+                                if (contiguous)
+                                    MemoryMarshal.Cast<byte, Vector4>(bytes).CopyTo(m_Tangents.AsSpan(first, count));
+                                else
+                                    fixed (Vector4* dst = &m_Tangents[first])
+                                    {
+                                        byte* p = srcBase + attrOff;
+                                        for (int i = 0; i < count; i++, p += stride) dst[i] = *(Vector4*)p;
+                                    }
+                                continue;
+                            case VertexAttribute.Color:
+                                if (contiguous)
+                                    MemoryMarshal.Cast<byte, Color32>(bytes).CopyTo(m_Colors.AsSpan(first, count));
+                                else
+                                    fixed (Color32* dst = &m_Colors[first])
+                                    {
+                                        byte* p = srcBase + attrOff;
+                                        for (int i = 0; i < count; i++, p += stride) dst[i] = *(Color32*)p;
+                                    }
+                                continue;
+                            default:
+                            {
+                                int uvCh = (int)attr - (int)VertexAttribute.TexCoord0;
+                                var uvArr = m_UVs[uvCh];
+                                if (d.dimension == 4 && contiguous)
+                                {
+                                    MemoryMarshal.Cast<byte, Vector4>(bytes).CopyTo(uvArr.AsSpan(first, count));
+                                }
+                                else
+                                {
+                                    fixed (Vector4* dst = &uvArr[first])
+                                    {
+                                        byte* p = srcBase + attrOff;
+                                        switch (d.dimension)
+                                        {
+                                            case 2:
+                                                for (int i = 0; i < count; i++, p += stride)
+                                                {
+                                                    var u = *(Vector2*)p;
+                                                    dst[i] = new Vector4(u.x, u.y, 0f, 0f);
+                                                }
+                                                break;
+                                            case 3:
+                                                for (int i = 0; i < count; i++, p += stride)
+                                                {
+                                                    var u = *(Vector3*)p;
+                                                    dst[i] = new Vector4(u.x, u.y, u.z, 0f);
+                                                }
+                                                break;
+                                            case 4:
+                                                for (int i = 0; i < count; i++, p += stride) dst[i] = *(Vector4*)p;
+                                                break;
+                                            default:
+                                                for (int i = 0; i < count; i++, p += stride) dst[i] = new Vector4(*(float*)p, 0f, 0f, 0f);
+                                                break;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Non-standard formats (e.g. Float32 HDR Color, Float16, UInt32 UVs, BlendWeight/Indices)
+                    // preserve exact raw bytes in a PackedChannel and update the decoded channel.
+                    var channel = WritablePackedChannel(d, skipInitialPack: fullOverwrite);
+                    CopyStridedToPacked(srcBase + attrOff, stride, channel.Bytes, first, count, width, contiguous);
+
+                    if (attr == VertexAttribute.Color && d.format == VertexAttributeFormat.Float32 && d.dimension == 4)
+                    {
+                        fixed (Color32* dst = &m_Colors[first])
+                        {
+                            byte* p = srcBase + attrOff;
+                            for (int i = 0; i < count; i++, p += stride) dst[i] = *(Color*)p;
+                        }
+                        continue;
+                    }
+
+                    if (!skinPrepared && attr is (VertexAttribute.BlendWeight or VertexAttribute.BlendIndices))
+                    {
+                        skinTarget = RawSkinWriteTarget();
+                        implicitWeight = !ChannelPresent(VertexAttribute.BlendWeight);
+                        skinPrepared = true;
+                    }
+
+                    int size = sa.FormatSize;
+                    int dim = d.dimension;
+                    var fmt = d.format;
+                    fixed (byte* packedBase = channel.Bytes)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            int v = first + i;
+                            var attribute = new ReadOnlySpan<byte>(packedBase + v * width, width);
+                            f[0] = f[1] = f[2] = 0f; f[3] = 1f;
+                            n[0] = n[1] = n[2] = n[3] = 0;
+                            for (int c = 0; c < dim; c++)
+                                (f[c], n[c]) = Read(attribute.Slice(c * size, size), fmt);
+                            Store(d, v, f, n, attribute, skinTarget, implicitWeight);
+                        }
+                    }
+                }
+            }
+        }
+
+        static unsafe void CopyStridedToPacked(byte* src, int stride, byte[] packedBytes, int first, int count, int width, bool contiguous)
+        {
+            fixed (byte* dstBase = packedBytes)
+            {
+                byte* dst = dstBase + (long)first * width;
+                if (contiguous)
+                {
+                    Buffer.MemoryCopy(src, dst, (long)count * width, (long)count * width);
+                    return;
+                }
+                for (int i = 0; i < count; i++, src += stride, dst += width)
+                    Buffer.MemoryCopy(src, dst, width, width);
+            }
+        }
+
+        void WriteUnalignedVertices(ReadOnlySpan<byte> bytes, long offset, int first, int last, int stride, ReadOnlySpan<StreamAttribute> streamAttrs)
+        {
+            Span<float> f = stackalloc float[4];
+            Span<int> n = stackalloc int[4];
             BoneWeight[] skinTarget = null;
             bool skinPrepared = false;
             bool implicitWeight = !ChannelPresent(VertexAttribute.BlendWeight);
+            bool positionsBumped = false;
             for (int v = first; v < last; v++)
             {
-                int at = 0;
-                foreach (var d in layout)
+                for (int a = 0; a < streamAttrs.Length; a++)
                 {
-                    if (d.stream != stream) continue;
-                    int size = FormatSize(d.format);
-                    int start = v * stride + at - offset;
-                    at += size * d.dimension;
-                    int begin = Math.Max(start, 0), end = Math.Min(start + size * d.dimension, bytes.Length);
+                    var sa = streamAttrs[a];
+                    var d = sa.Descriptor;
+                    int size = sa.FormatSize;
+                    int width = sa.Width;
+                    long startLong = (long)v * stride + sa.StreamOffset - offset;
+                    int begin = (int)Math.Max(startLong, 0L);
+                    int end = (int)Math.Min(startLong + width, bytes.Length);
                     if (end <= begin) continue;
                     var channel = WritablePackedChannel(d);
-                    int width = size * d.dimension;
                     var attribute = channel.Bytes.AsSpan(v * width, width);
-                    bytes.Slice(begin, end - begin).CopyTo(attribute.Slice(begin - start));
+                    bytes.Slice(begin, end - begin).CopyTo(attribute.Slice((int)(begin - startLong)));
                     if (d.attribute is VertexAttribute.Position or VertexAttribute.BlendWeight or VertexAttribute.BlendIndices)
                         m_UnmeasuredSkinBoundsMutation = true;
+                    if (!positionsBumped && d.attribute is VertexAttribute.Position or VertexAttribute.Normal or VertexAttribute.Color)
+                    {
+                        m_PositionsVersion++;
+                        positionsBumped = true;
+                    }
                     if (!skinPrepared && d.attribute is (VertexAttribute.BlendWeight or VertexAttribute.BlendIndices))
                     {
                         skinTarget = RawSkinWriteTarget();
                         skinPrepared = true;
                     }
-                    for (int c = 0; c < 4; c++)
-                    {
-                        f[c] = c == 3 ? 1f : 0f;
-                        n[c] = 0;
-                    }
+                    f[0] = f[1] = f[2] = 0f; f[3] = 1f;
+                    n[0] = n[1] = n[2] = n[3] = 0;
                     for (int c = 0; c < d.dimension; c++)
                     {
                         var s = attribute.Slice(c * size, size);
@@ -386,8 +709,6 @@ namespace UnityEngine
                     Store(d, v, f, n, attribute, skinTarget, implicitWeight);
                 }
             }
-            ReleaseBoneWeightViews();
-            Changed(indices: false);
         }
 
         /// <summary>A component as a float (normalized formats to their range) and as an integer.</summary>
@@ -464,11 +785,15 @@ namespace UnityEngine
         public void SetIndexBufferParams(int indexCount, IndexFormat format)
         {
             if (indexCount < 0) throw new ArgumentException("Index count can not be negative", nameof(indexCount));
-            var fresh = new int[indexCount];
             var old = IndexBuffer();
             bool changed = indexCount != old.Length || format != m_IndexFormat;
-            Array.Copy(old, fresh, Math.Min(old.Length, indexCount));
-            m_IndexBuffer = fresh;
+            if (old.Length != indexCount)
+            {
+                var fresh = indexCount == 0 ? Array.Empty<int>() : new int[indexCount];
+                if (indexCount > 0 && old.Length > 0)
+                    Array.Copy(old, fresh, Math.Min(old.Length, indexCount));
+                m_IndexBuffer = fresh;
+            }
             m_IndexFormat = format;
             // A new size or format reverts subMeshCount to one and leaves the index data
             // uninitialized (documented, 6000.0 Mesh.SetIndexBufferParams); the caller sets ranges
@@ -490,7 +815,7 @@ namespace UnityEngine
             {
                 byte* p = (byte*)NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(data);
                 int size = UnsafeUtility.SizeOf<T>();
-                WriteIndices(new ReadOnlySpan<byte>(p + (long)dataStart * size, count * size), meshBufferStart * size, flags);
+                WriteIndices(new ReadOnlySpan<byte>(p + (long)dataStart * size, checked(count * size)), (long)meshBufferStart * size, flags);
             }
         }
 
@@ -498,36 +823,69 @@ namespace UnityEngine
         {
             if (data == null) throw new ArgumentNullException(nameof(data));
             CheckRange(data.Length, dataStart, count);
-            WriteIndices(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(data, dataStart, count)), meshBufferStart * UnsafeUtility.SizeOf<T>(), flags);
+            WriteIndices(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(data, dataStart, count)), (long)meshBufferStart * UnsafeUtility.SizeOf<T>(), flags);
         }
 
         public void SetIndexBufferData<T>(List<T> data, int dataStart, int meshBufferStart, int count, MeshUpdateFlags flags = MeshUpdateFlags.Default) where T : struct
         {
             if (data == null) throw new ArgumentNullException(nameof(data));
             CheckRange(data.Count, dataStart, count);
-            WriteIndices(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(data).Slice(dataStart, count)), meshBufferStart * UnsafeUtility.SizeOf<T>(), flags);
+            WriteIndices(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(data).Slice(dataStart, count)), (long)meshBufferStart * UnsafeUtility.SizeOf<T>(), flags);
         }
 
         /// <summary>Indices (of the buffer's format) written at byte <paramref name="offset"/>.</summary>
-        internal void WriteIndices(ReadOnlySpan<byte> bytes, int offset, MeshUpdateFlags flags)
+        internal void WriteIndices(ReadOnlySpan<byte> bytes, long offset, MeshUpdateFlags flags)
         {
             var buffer = IndexBuffer();
             int size = m_IndexFormat == IndexFormat.UInt32 ? 4 : 2;
-            int first = offset / size, count = bytes.Length / size;
-            if (first + count > buffer.Length)
-                throw new ArgumentException($"Writing {count} indices at {first} overflows the index buffer's {buffer.Length}; call SetIndexBufferParams first");
-            for (int i = 0; i < count; i++)
+            long firstLong = offset / size;
+            int count = bytes.Length / size;
+            if (offset < 0 || firstLong + count > buffer.Length || offset + bytes.Length > (long)buffer.Length * size)
+                throw new ArgumentException($"Writing {count} indices at {firstLong} overflows the index buffer's {buffer.Length}; call SetIndexBufferParams first");
+            int first = (int)firstLong;
+            if (count > 0)
             {
-                int index = size == 4 ? (int)MemoryMarshal.Read<uint>(bytes.Slice(i * size)) : MemoryMarshal.Read<ushort>(bytes.Slice(i * size));
-                if ((flags & MeshUpdateFlags.DontValidateIndices) == 0 && (index < 0 || index >= m_Vertices.Length))
-                    throw new ArgumentException($"Index buffer element #{first + i} ({index}) is out of bounds; mesh vertex count is {m_Vertices.Length}");
-                buffer[first + i] = index;
+                bool validate = (flags & MeshUpdateFlags.DontValidateIndices) == 0;
+                uint vertCount = (uint)m_Vertices.Length;
+                if (size == 4)
+                {
+                    var src = MemoryMarshal.Cast<byte, int>(bytes.Slice(0, count * 4));
+                    if (validate)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            int index = src[i];
+                            if ((uint)index >= vertCount)
+                                throw new ArgumentException($"Index buffer element #{first + i} ({index}) is out of bounds; mesh vertex count is {m_Vertices.Length}");
+                        }
+                    }
+                    src.CopyTo(buffer.AsSpan(first, count));
+                }
+                else
+                {
+                    var src = MemoryMarshal.Cast<byte, ushort>(bytes.Slice(0, count * 2));
+                    if (validate)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            int index = src[i];
+                            if ((uint)index >= vertCount)
+                                throw new ArgumentException($"Index buffer element #{first + i} ({index}) is out of bounds; mesh vertex count is {m_Vertices.Length}");
+                        }
+                    }
+                    for (int i = 0; i < count; i++) buffer[first + i] = src[i];
+                }
+                int writeEnd = first + count;
+                for (int i = 0; i < m_SubMeshes.Count; i++)
+                {
+                    var s = m_SubMeshes[i];
+                    int sStart = s.IndexStart;
+                    int sLen = s.Indices.Length;
+                    if (sStart >= 0 && sStart + sLen <= buffer.Length && sStart < writeEnd && sStart + sLen > first)
+                        Array.Copy(buffer, sStart, s.Indices, 0, sLen);
+                }
             }
             m_IndexBuffer = buffer;
-            // The submeshes see the new indices.
-            foreach (var s in m_SubMeshes)
-                if (s.IndexStart >= 0 && s.IndexStart + s.Indices.Length <= buffer.Length)
-                    Array.Copy(buffer, s.IndexStart, s.Indices, 0, s.Indices.Length);
             m_IndicesVersion++;
             Changed(false);
         }
@@ -543,13 +901,22 @@ namespace UnityEngine
         {
             EnsureModelLoaded();
             if (m_IndexBuffer != null) return m_IndexBuffer;
-            var all = new List<int>();
-            foreach (var s in m_SubMeshes)
+            int total = 0;
+            for (int i = 0; i < m_SubMeshes.Count; i++) total += m_SubMeshes[i].Indices.Length;
+            var all = total == 0 ? Array.Empty<int>() : new int[total];
+            int cursor = 0;
+            for (int i = 0; i < m_SubMeshes.Count; i++)
             {
-                s.IndexStart = all.Count;
-                all.AddRange(s.Indices);
+                var s = m_SubMeshes[i];
+                s.IndexStart = cursor;
+                int len = s.Indices.Length;
+                if (len > 0)
+                {
+                    Array.Copy(s.Indices, 0, all, cursor, len);
+                    cursor += len;
+                }
             }
-            return m_IndexBuffer = all.ToArray();
+            return m_IndexBuffer = all;
         }
 
         // ------------------------------------------------------------------ submeshes
@@ -569,9 +936,13 @@ namespace UnityEngine
             s.Topology = desc.topology;
             s.BaseVertex = desc.baseVertex;
             if ((flags & MeshUpdateFlags.DontValidateIndices) == 0)
-                foreach (var i in s.Indices)
-                    if (i + desc.baseVertex < 0 || i + desc.baseVertex >= m_Vertices.Length)
+            {
+                uint vertCount = (uint)m_Vertices.Length;
+                int baseVertex = desc.baseVertex;
+                for (int k = 0; k < dst.Length; k++)
+                    if ((uint)(dst[k] + baseVertex) >= vertCount)
                         throw new ArgumentException($"SubMesh {index} indices are out of bounds; mesh vertex count is {m_Vertices.Length}");
+            }
             // The submesh's bounds and vertex range, unless the descriptor's are to be taken; the
             // mesh's bounds stay (measured: tests/projects/graphics meshLayout).
             if ((flags & MeshUpdateFlags.DontRecalculateBounds) == 0) s.Measure(m_Vertices, BoundsFromPositions);
@@ -585,28 +956,45 @@ namespace UnityEngine
             Changed(false);
         }
 
+        void SetSubMeshesSpan(ReadOnlySpan<SubMeshDescriptor> desc, MeshUpdateFlags flags)
+        {
+            subMeshCount = desc.Length;
+            for (int i = 0; i < desc.Length; i++) SetSubMesh(i, desc[i], flags);
+        }
+
         public void SetSubMeshes(SubMeshDescriptor[] desc, int start, int count, MeshUpdateFlags flags = MeshUpdateFlags.Default)
         {
             if (desc == null) throw new ArgumentNullException(nameof(desc));
             CheckRange(desc.Length, start, count);
-            subMeshCount = count;
-            for (int i = 0; i < count; i++) SetSubMesh(i, desc[start + i], flags);
+            SetSubMeshesSpan(desc.AsSpan(start, count), flags);
         }
 
         public void SetSubMeshes(SubMeshDescriptor[] desc, MeshUpdateFlags flags = MeshUpdateFlags.Default) =>
             SetSubMeshes(desc, 0, desc?.Length ?? 0, flags);
 
-        public void SetSubMeshes(List<SubMeshDescriptor> desc, int start, int count, MeshUpdateFlags flags = MeshUpdateFlags.Default) =>
-            SetSubMeshes(desc?.ToArray(), start, count, flags);
+        public void SetSubMeshes(List<SubMeshDescriptor> desc, int start, int count, MeshUpdateFlags flags = MeshUpdateFlags.Default)
+        {
+            if (desc == null) throw new ArgumentNullException(nameof(desc));
+            CheckRange(desc.Count, start, count);
+            SetSubMeshesSpan(CollectionsMarshal.AsSpan(desc).Slice(start, count), flags);
+        }
 
-        public void SetSubMeshes(List<SubMeshDescriptor> desc, MeshUpdateFlags flags = MeshUpdateFlags.Default) =>
-            SetSubMeshes(desc?.ToArray(), flags);
+        public void SetSubMeshes(List<SubMeshDescriptor> desc, MeshUpdateFlags flags = MeshUpdateFlags.Default)
+        {
+            if (desc == null) throw new ArgumentNullException(nameof(desc));
+            SetSubMeshesSpan(CollectionsMarshal.AsSpan(desc), flags);
+        }
 
         public void SetSubMeshes<T>(NativeArray<T> desc, int start, int count, MeshUpdateFlags flags = MeshUpdateFlags.Default) where T : struct
         {
             if (UnsafeUtility.SizeOf<T>() != UnsafeUtility.SizeOf<SubMeshDescriptor>())
                 throw new ArgumentException($"{typeof(T)} is not the size of a SubMeshDescriptor");
-            SetSubMeshes(desc.Reinterpret<SubMeshDescriptor>().ToArray(), start, count, flags);
+            CheckRange(desc.Length, start, count);
+            unsafe
+            {
+                var p = (SubMeshDescriptor*)NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(desc) + start;
+                SetSubMeshesSpan(new ReadOnlySpan<SubMeshDescriptor>(p, count), flags);
+            }
         }
 
         public void SetSubMeshes<T>(NativeArray<T> desc, MeshUpdateFlags flags = MeshUpdateFlags.Default) where T : struct =>
