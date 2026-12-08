@@ -438,6 +438,7 @@ namespace UnityEngine
         internal int m_PopMaterialCount;
         internal Texture m_Texture;
         internal Texture m_AlphaTexture;
+        internal static int s_AlphaTextureCount;
         internal Color m_Color = Color.white;
         internal bool m_Cull;
         internal bool m_HasRectClipping;
@@ -543,7 +544,13 @@ namespace UnityEngine
         /// (6000.0 Scripting API); null passes none; the last call wins (tests/projects/uialphaborders
         /// canvas etc1.replaced). A renderer batched after another draws with that one's
         /// (CanvasSystem.AlphaRun).</summary>
-        public void SetAlphaTexture(Texture texture) => m_AlphaTexture = texture;
+        public void SetAlphaTexture(Texture texture)
+        {
+            bool had = !ReferenceEquals(m_AlphaTexture, null);
+            bool has = !ReferenceEquals(texture, null);
+            if (had != has) s_AlphaTextureCount += has ? 1 : -1;
+            m_AlphaTexture = texture;
+        }
 
         /// <summary>The geometry is copied, as in Unity: uGUI fills one shared worker mesh for
         /// every graphic.</summary>
@@ -579,6 +586,11 @@ namespace UnityEngine
         internal override void OnEngineDestroy()
         {
             ReleaseClipMaterials();
+            if (!ReferenceEquals(m_AlphaTexture, null))
+            {
+                s_AlphaTextureCount--;
+                m_AlphaTexture = null;
+            }
             if (m_Own != null) DestroyImmediate(m_Own, true);
             if (m_PreparedMesh != null) DestroyImmediate(m_PreparedMesh, true);
             m_PreparedMesh = null;
@@ -589,12 +601,17 @@ namespace UnityEngine
         public void Clear()
         {
             ReleaseClipMaterials();
+            m_MeshVersion++;
             m_Mesh = null;
             m_Texture = null;
             // The API says only "Remove all cached vertices"; the alpha texture goes with the
             // texture, until it is set again (matches the Unity 6000.0.71f1 Editor,
             // tests/projects/uialphaborders canvas etc1.cleared).
-            m_AlphaTexture = null;
+            if (!ReferenceEquals(m_AlphaTexture, null))
+            {
+                s_AlphaTextureCount--;
+                m_AlphaTexture = null;
+            }
             m_MaterialCount = 0;
         }
 
@@ -620,44 +637,56 @@ namespace UnityEngine
             return alpha;
         }
 
-        public static void SplitUIVertexStreams(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector4> uv2S, List<Vector4> uv3S, List<Vector3> normals, List<Vector4> tangents, List<int> indices)
+        static void SplitUIVertexStreamsCore(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector4> uv2S, List<Vector4> uv3S, List<Vector3> normals, List<Vector4> tangents, List<int> indices)
         {
-            positions.Clear(); colors.Clear(); uv0S.Clear(); uv1S.Clear(); uv2S.Clear(); uv3S.Clear(); normals.Clear(); tangents.Clear(); indices.Clear();
-            for (int i = 0; i < verts.Count; i++)
+            positions.Clear(); colors.Clear(); uv0S.Clear(); uv1S.Clear(); uv2S?.Clear(); uv3S?.Clear(); normals.Clear(); tangents.Clear(); indices?.Clear();
+            int count = verts.Count;
+            for (int i = 0; i < count; i++)
             {
                 var v = verts[i];
-                positions.Add(v.position); colors.Add(v.color); uv0S.Add(v.uv0); uv1S.Add(v.uv1); uv2S.Add(v.uv2); uv3S.Add(v.uv3); normals.Add(v.normal); tangents.Add(v.tangent);
+                positions.Add(v.position); colors.Add(v.color); uv0S.Add(v.uv0); uv1S.Add(v.uv1);
+                uv2S?.Add(v.uv2); uv3S?.Add(v.uv3);
+                normals.Add(v.normal); tangents.Add(v.tangent);
             }
             // The stream is a triangle list: each vertex once, in order (measured, 6000.0). Text
             // with an Outline or Shadow comes back through here (VertexHelper.AddUIVertexTriangleStream).
-            for (int i = 0; i < verts.Count; i++) indices.Add(i);
+            if (indices != null)
+                for (int i = 0; i < count; i++) indices.Add(i);
         }
 
-        public static void SplitUIVertexStreams(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector3> normals, List<Vector4> tangents, List<int> indices) =>
-            SplitUIVertexStreams(verts, positions, colors, uv0S, uv1S, new List<Vector4>(), new List<Vector4>(), normals, tangents, indices);
+        public static void SplitUIVertexStreams(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector4> uv2S, List<Vector4> uv3S, List<Vector3> normals, List<Vector4> tangents, List<int> indices) =>
+            SplitUIVertexStreamsCore(verts, positions, colors, uv0S, uv1S, uv2S, uv3S, normals, tangents, indices);
 
-        public static void CreateUIVertexStream(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector4> uv2S, List<Vector4> uv3S, List<Vector3> normals, List<Vector4> tangents, List<int> indices)
+        public static void SplitUIVertexStreams(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector3> normals, List<Vector4> tangents, List<int> indices) =>
+            SplitUIVertexStreamsCore(verts, positions, colors, uv0S, uv1S, null, null, normals, tangents, indices);
+
+        static void CreateUIVertexStreamCore(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector4> uv2S, List<Vector4> uv3S, List<Vector3> normals, List<Vector4> tangents, List<int> indices)
         {
             verts.Clear();
-            foreach (var i in indices)
+            int count = indices.Count;
+            for (int idx = 0; idx < count; idx++)
             {
+                int i = indices[idx];
                 verts.Add(new UIVertex
                 {
                     position = positions[i], color = colors[i], uv0 = uv0S[i], uv1 = i < uv1S.Count ? uv1S[i] : default,
-                    uv2 = i < uv2S.Count ? uv2S[i] : default, uv3 = i < uv3S.Count ? uv3S[i] : default,
+                    uv2 = uv2S != null && i < uv2S.Count ? uv2S[i] : default, uv3 = uv3S != null && i < uv3S.Count ? uv3S[i] : default,
                     normal = i < normals.Count ? normals[i] : Vector3.back, tangent = i < tangents.Count ? tangents[i] : new Vector4(1, 0, 0, -1),
                 });
             }
         }
 
+        public static void CreateUIVertexStream(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector4> uv2S, List<Vector4> uv3S, List<Vector3> normals, List<Vector4> tangents, List<int> indices) =>
+            CreateUIVertexStreamCore(verts, positions, colors, uv0S, uv1S, uv2S, uv3S, normals, tangents, indices);
+
         public static void CreateUIVertexStream(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector3> normals, List<Vector4> tangents, List<int> indices) =>
-            CreateUIVertexStream(verts, positions, colors, uv0S, uv1S, new List<Vector4>(), new List<Vector4>(), normals, tangents, indices);
+            CreateUIVertexStreamCore(verts, positions, colors, uv0S, uv1S, null, null, normals, tangents, indices);
 
         public static void AddUIVertexStream(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector3> normals, List<Vector4> tangents) =>
-            SplitUIVertexStreams(verts, positions, colors, uv0S, uv1S, new List<Vector4>(), new List<Vector4>(), normals, tangents, new List<int>());
+            SplitUIVertexStreamsCore(verts, positions, colors, uv0S, uv1S, null, null, normals, tangents, null);
 
         public static void AddUIVertexStream(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector4> uv2S, List<Vector4> uv3S, List<Vector3> normals, List<Vector4> tangents) =>
-            SplitUIVertexStreams(verts, positions, colors, uv0S, uv1S, uv2S, uv3S, normals, tangents, new List<int>());
+            SplitUIVertexStreamsCore(verts, positions, colors, uv0S, uv1S, uv2S, uv3S, normals, tangents, null);
 
         [Obsolete("UI System now uses meshes.Generate a mesh and use 'SetMesh' instead", false)]
         public void SetVertices(List<UIVertex> vertices) => SetVertices(vertices.ToArray(), vertices.Count);
@@ -752,6 +781,7 @@ namespace UnityEngine
     public sealed partial class RectTransformUtility
     {
         static readonly Vector3[] s_Corners = new Vector3[4];
+        static readonly List<RectTransform> s_RectScratch = new List<RectTransform>();
 
         public static Vector2 PixelAdjustPoint(Vector2 point, Transform elementTransform, Canvas canvas)
         {
@@ -829,24 +859,32 @@ namespace UnityEngine
 
         public static Bounds CalculateRelativeRectTransformBounds(Transform root, Transform child)
         {
-            var rects = child.GetComponentsInChildren<RectTransform>(false);
-            if (rects.Length == 0) return new Bounds(Vector3.zero, Vector3.zero);
-            var vMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
-            var vMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
-            var toLocal = root.worldToLocalMatrix;
-            foreach (var r in rects)
+            s_RectScratch.Clear();
+            try
             {
-                r.GetWorldCorners(s_Corners);
-                foreach (var c in s_Corners)
+                child.GetComponentsInChildren(false, s_RectScratch);
+                if (s_RectScratch.Count == 0) return new Bounds(Vector3.zero, Vector3.zero);
+                var vMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+                var vMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+                var toLocal = root.worldToLocalMatrix;
+                for (int i = 0; i < s_RectScratch.Count; i++)
                 {
-                    var v = toLocal.MultiplyPoint3x4(c);
-                    vMin = Vector3.Min(v, vMin);
-                    vMax = Vector3.Max(v, vMax);
+                    s_RectScratch[i].GetWorldCorners(s_Corners);
+                    for (int k = 0; k < 4; k++)
+                    {
+                        var v = toLocal.MultiplyPoint3x4(s_Corners[k]);
+                        vMin = Vector3.Min(v, vMin);
+                        vMax = Vector3.Max(v, vMax);
+                    }
                 }
+                var b = new Bounds(vMin, Vector3.zero);
+                b.Encapsulate(vMax);
+                return b;
             }
-            var b = new Bounds(vMin, Vector3.zero);
-            b.Encapsulate(vMax);
-            return b;
+            finally
+            {
+                s_RectScratch.Clear();
+            }
         }
 
         public static Bounds CalculateRelativeRectTransformBounds(Transform trans) => CalculateRelativeRectTransformBounds(trans, trans);

@@ -179,14 +179,45 @@ namespace Unbound.Runtime
             UpdateDepths();
         }
 
+        static readonly List<Canvas> s_DriveScratch = new List<Canvas>();
+        static readonly List<Canvas> s_CameraCanvasesScratch = new List<Canvas>();
+        static readonly List<Canvas> s_OverlayFallbackScratch = new List<Canvas>();
+        static readonly Comparison<Canvas> s_CompareCanvases = CompareCanvases;
+
+        static int CompareCanvases(Canvas a, Canvas b)
+        {
+            int c = a.cachedSortingLayerValue.CompareTo(b.cachedSortingLayerValue);
+            if (c != 0) return c;
+            c = a.sortingOrder.CompareTo(b.sortingOrder);
+            if (c != 0) return c;
+            // Nested canvases draw after their root at equal order.
+            c = Depth(a).CompareTo(Depth(b));
+            if (c != 0) return c;
+            // Then the farther canvas first (games order their overlay screens by z).
+            c = b.transform.position.z.CompareTo(a.transform.position.z);
+            return c != 0 ? c : s_Order[a].CompareTo(s_Order[b]);
+        }
+
         internal static void DriveRootRects()
         {
-            foreach (var canvas in s_Canvases.ToArray())
+            int count = s_Canvases.Count;
+            if (count == 0) return;
+            s_DriveScratch.Clear();
+            s_DriveScratch.AddRange(s_Canvases);
+            try
             {
-                if (!canvas || !canvas.isActiveAndEnabled) continue;
-                DriveRootRect(canvas);
-                if (Compat.CanvasRenderOrderMeasured && canvas.renderMode == RenderMode.ScreenSpaceCamera)
-                    s_RenderOrderDirty = true;
+                for (int i = 0; i < s_DriveScratch.Count; i++)
+                {
+                    var canvas = s_DriveScratch[i];
+                    if (!canvas || !canvas.isActiveAndEnabled) continue;
+                    DriveRootRect(canvas);
+                    if (Compat.CanvasRenderOrderMeasured && canvas.renderMode == RenderMode.ScreenSpaceCamera)
+                        s_RenderOrderDirty = true;
+                }
+            }
+            finally
+            {
+                s_DriveScratch.Clear();
             }
         }
 
@@ -241,8 +272,14 @@ namespace Unbound.Runtime
                 rect.MarkChanged(layoutChanged: true, deferDirty: false);
             }
             // A root update also releases the driver of canvases which have become nested.
-            foreach (var nested in s_Canvases.ToArray())
-                if (nested != canvas && nested.rootCanvas == canvas) ReleaseNestedDriver(nested);
+            if (s_Canvases.Count > 1)
+            {
+                for (int i = 0; i < s_Canvases.Count; i++)
+                {
+                    var nested = s_Canvases[i];
+                    if (nested != canvas && nested.rootCanvas == canvas) ReleaseNestedDriver(nested);
+                }
+            }
         }
 
         static void SetDriven(RectTransform rect, ref Vector2 field, Vector2 value)
@@ -286,32 +323,43 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Canvases drawn on their own: roots and nested canvases that override sorting.</summary>
-        static List<Canvas> DrawnCanvases(Func<Canvas, bool> mode)
+        static List<Canvas> DrawnOverlayCanvasesFallback()
         {
-            var list = new List<Canvas>();
+            var list = s_OverlayFallbackScratch;
+            list.Clear();
             bool measured = Compat.CanvasRenderOrderMeasured;
-            foreach (var canvas in s_Canvases)
+            for (int i = 0; i < s_Canvases.Count; i++)
             {
+                var canvas = s_Canvases[i];
                 if (!canvas || !canvas.isActiveAndEnabled) continue;
                 if ((!measured || !canvas.m_OverrideSorting) && UnderDisabledCanvas(canvas)) continue;
                 var root = canvas.rootCanvas;
                 if (canvas != root && !canvas.m_OverrideSorting) continue;
-                if (!mode(root)) continue;
+                if (root.m_RenderMode != RenderMode.ScreenSpaceOverlay &&
+                    !(root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera == null)) continue;
                 list.Add(canvas);
             }
-            list.Sort((a, b) =>
+            if (list.Count > 1) list.Sort(s_CompareCanvases);
+            return list;
+        }
+
+        static List<Canvas> DrawnCameraCanvases(Camera targetCamera)
+        {
+            var list = s_CameraCanvasesScratch;
+            list.Clear();
+            bool measured = Compat.CanvasRenderOrderMeasured;
+            for (int i = 0; i < s_Canvases.Count; i++)
             {
-                int c = a.cachedSortingLayerValue.CompareTo(b.cachedSortingLayerValue);
-                if (c != 0) return c;
-                c = a.sortingOrder.CompareTo(b.sortingOrder);
-                if (c != 0) return c;
-                // Nested canvases draw after their root at equal order.
-                c = Depth(a).CompareTo(Depth(b));
-                if (c != 0) return c;
-                // Then the farther canvas first (games order their overlay screens by z).
-                c = b.transform.position.z.CompareTo(a.transform.position.z);
-                return c != 0 ? c : s_Order[a].CompareTo(s_Order[b]);
-            });
+                var canvas = s_Canvases[i];
+                if (!canvas || !canvas.isActiveAndEnabled) continue;
+                if ((!measured || !canvas.m_OverrideSorting) && UnderDisabledCanvas(canvas)) continue;
+                var root = canvas.rootCanvas;
+                if (canvas != root && !canvas.m_OverrideSorting) continue;
+                if (root.m_RenderMode != RenderMode.WorldSpace &&
+                    !(root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera == targetCamera)) continue;
+                list.Add(canvas);
+            }
+            if (list.Count > 1) list.Sort(s_CompareCanvases);
             return list;
         }
 
@@ -331,8 +379,7 @@ namespace Unbound.Runtime
                 }
                 return s_OverlayBuffer;
             }
-            var overlay = DrawnCanvases(root => root.m_RenderMode == RenderMode.ScreenSpaceOverlay ||
-                                                (root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera == null));
+            var overlay = DrawnOverlayCanvasesFallback();
             for (int i = 0; i < overlay.Count; i++) s_RenderOrder[overlay[i]] = i;
             return overlay;
         }
@@ -365,10 +412,10 @@ namespace Unbound.Runtime
             // emitted for it; each emission draws them once more (Unbound.Runtime.Culling.EmitUI).
             if (camera.CanvasCopies <= 0) return;
             int first = into.Count;
-            foreach (var canvas in DrawnCanvases(root =>
-                         (root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera == camera.Camera) ||
-                         root.m_RenderMode == RenderMode.WorldSpace))
+            var cameraCanvases = DrawnCameraCanvases(camera.Camera);
+            for (int ci = 0; ci < cameraCanvases.Count; ci++)
             {
+                var canvas = cameraCanvases[ci];
                 if ((camera.Camera.cullingMask & (1 << canvas.m_GameObject.m_Layer)) == 0)
                 {
                     if (Trace.RenderDetailOn && Time.frameCount % 60 == 1)
@@ -407,8 +454,11 @@ namespace Unbound.Runtime
             s_HasDrawnBounds = false;
             // Nothing the walk does moves the root: its matrices once for the whole canvas.
             var placement = new RootPlacement(root.transform);
-            m_Batches.Clear();
-            Walk(canvas.transform, canvas, placement, camera, into, layer, order, isCanvasRoot: true);
+            if (m_Batches.HasEntries) m_Batches.Clear();
+            float parentAlpha = InheritedAlphaAbove(canvas.transform.m_Parent);
+            bool linearColorSpace = QualitySettings.activeColorSpace == ColorSpace.Linear;
+            bool useAlphaBatches = CanvasRenderer.s_AlphaTextureCount > 0;
+            Walk(canvas.transform, canvas, placement, camera, into, layer, order, isCanvasRoot: true, parentAlpha, linearColorSpace, useAlphaBatches);
             if (camera == null || first == into.Count) return;
             // Among the camera's draws a canvas sorts as one unit, at the centre of the bounds of
             // what it draws (not at its own transform): a canvas whose content lies behind its root
@@ -464,16 +514,42 @@ namespace Unbound.Runtime
             }
         }
 
+        static float InheritedAlphaAbove(Transform parent)
+        {
+            float alpha = 1f;
+            for (var t = parent; t != null; t = t.m_Parent)
+            {
+                var comps = t.m_GameObject.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    if (comps[i] is CanvasGroup g && g.m_Enabled && !g.m_Destroyed)
+                    {
+                        alpha *= g.m_Alpha;
+                        if (g.m_IgnoreParentGroups) return alpha;
+                    }
+                }
+            }
+            return alpha;
+        }
+
         void Walk(Transform t, Canvas canvas, in RootPlacement root, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into,
-            int layer, int order, bool isCanvasRoot)
+            int layer, int order, bool isCanvasRoot, float parentAlpha, bool linearColorSpace, bool useAlphaBatches)
         {
             var go = t.m_GameObject;
             if (!go.m_IsActive) return;
-            if (!isCanvasRoot)
+            var comps = go.m_Components;
+            int compCount = comps.Count;
+            CanvasRenderer singleCr = null;
+            bool multiCr = false;
+            bool hasPop = false;
+            float localGroupAlpha = 1f;
+            bool ignoreParentGroups = false;
+            bool stopGroups = false;
+            for (int ci = 0; ci < compCount; ci++)
             {
-                foreach (var c in go.m_Components)
+                var c = comps[ci];
+                if (!isCanvasRoot && c is Canvas nested && !nested.m_Destroyed)
                 {
-                    if (!(c is Canvas nested) || nested.m_Destroyed) continue;
                     // A disabled nested canvas hides everything under it (measured, 6000.0).
                     if (!nested.m_Enabled) return;
                     // A nested canvas that sorts on its own is drawn separately.
@@ -481,100 +557,152 @@ namespace Unbound.Runtime
                     // Color batching follows the nearest Canvas, independently of sorting.
                     canvas = nested;
                 }
-            }
-            foreach (var c in go.m_Components)
-            {
-                if (!(c is CanvasRenderer cr) || cr.m_Destroyed) continue;
-                if (cr.m_Cull || cr.m_Mesh == null || cr.m_MaterialCount == 0) continue;
-                // A renderer whose alpha (its own times its groups') is zero or less is never drawn,
-                // cullTransparentMesh or not; the flag adds the test for all-transparent vertices
-                // (6000.0.71f1, tests/projects/uitransparentcull).
-                float alpha = cr.m_Color.a * cr.GetInheritedAlpha();
-                if (alpha <= 0f) continue;
-                if (cr.m_CullTransparentMesh && Transparent(cr.m_Mesh)) continue;
-                var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, alpha);
-                bool alwaysGamma = canvas.m_VertexColorAlwaysGammaSpace;
-                var model = root.ToWorld;
-                var preparedMesh = cr.PrepareCanvasMesh(color, QualitySettings.activeColorSpace == ColorSpace.Linear && !alwaysGamma,
-                    root.FromWorld * t.localToWorldMatrix);
-                ulong mesh = preparedMesh.Sync();
-                ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
-                int submeshes = Math.Max(1, cr.m_Mesh.subMeshCount);
-                if (camera != null) AddDrawnBounds(cr.m_Mesh.bounds, t.localToWorldMatrix);
-                // Each material slot of each renderer is a draw of its own. A renderer with the same
-                // single material and texture as an earlier one of the canvas takes that one's alpha
-                // texture (see AlphaBatches).
-                for (int i = 0; i < cr.m_MaterialCount; i++)
+                else if (!stopGroups && c is CanvasGroup g && g.m_Enabled && !g.m_Destroyed)
                 {
-                    // A destroyed material, which a renderer keeps until its Graphic gives it
-                    // another, draws nothing (6000.0.71f1, tests/projects/uitransparentcull
-                    // destroyed.*, modifier.*: a StencilMaterial entry removed by its only user);
-                    // destroyed pop materials are skipped alike below (unmeasured). An unset slot
-                    // draws the default UI material (unmeasured).
-                    var held = i < cr.m_Materials.Length ? cr.m_Materials[i] : null;
-                    if (!ReferenceEquals(held, null) && held == null) continue;
-                    var material = held ?? DefaultMaterial;
-                    var alphaTexture = m_Batches.AlphaFor(canvas, material, cr, cr.m_MaterialCount);
-                    int submesh = Math.Min(i, submeshes - 1);
-                    Unbound.Runtime.Profiling.RenderStats.MeasureMesh(preparedMesh, submesh, 1, out long tris, out long verts);
-                    into.Add(new FrameBuilder.DrawItem
+                    localGroupAlpha *= g.m_Alpha;
+                    if (g.m_IgnoreParentGroups)
                     {
-                        Mesh = mesh,
-                        CanvasDraw = true,
-                        Submesh = submesh,
-                        Triangles = tris,
-                        Vertices = verts,
-                        Material = cr.CanvasMaterial(material),
-                        Model = model,
-                        Color = Color.white,
-                        Properties = DrawProperties(cr, alwaysGamma, alphaTexture, cr.m_Texture != null ? cr.m_Texture : material.mainTexture, i),
-                        MainTexture = texture,
-                        Queue = material.renderQueue,
-                        SortingLayer = layer,
-                        SortingOrder = order,
-                        Sequence = FrameBuilder.NextSequence(),
-                    });
+                        ignoreParentGroups = true;
+                        stopGroups = true;
+                    }
+                }
+                else if (c is CanvasRenderer cr && !cr.m_Destroyed)
+                {
+                    if (singleCr == null) singleCr = cr;
+                    else multiCr = true;
+                    if (cr.m_PopMaterialCount != 0) hasPop = true;
                 }
             }
-            foreach (var child in t.m_Children)
-                Walk(child, canvas, root, camera, into, layer, order, isCanvasRoot: false);
+            float groupAlpha = ignoreParentGroups ? localGroupAlpha : (localGroupAlpha == 1f ? parentAlpha : parentAlpha * localGroupAlpha);
+            if (singleCr != null)
+            {
+                if (!multiCr)
+                {
+                    EmitRendererDraws(singleCr, t, canvas, in root, camera, into, layer, order, groupAlpha, linearColorSpace, useAlphaBatches);
+                }
+                else
+                {
+                    for (int ci = 0; ci < compCount; ci++)
+                        if (comps[ci] is CanvasRenderer cr && !cr.m_Destroyed)
+                            EmitRendererDraws(cr, t, canvas, in root, camera, into, layer, order, groupAlpha, linearColorSpace, useAlphaBatches);
+                }
+            }
+            var children = t.m_Children;
+            int childCount = children.Count;
+            for (int i = 0; i < childCount; i++)
+                Walk(children[i], canvas, in root, camera, into, layer, order, isCanvasRoot: false, groupAlpha, linearColorSpace, useAlphaBatches);
             // A mask's pop instructions after its children: its mesh again with the materials that
             // undo its stencil (uGUI's Mask sets them; they write no colour). Without them a mask's
             // stencil stays for everything drawn after it.
-            foreach (var c in go.m_Components)
+            if (hasPop)
             {
-                if (!(c is CanvasRenderer cr) || cr.m_Destroyed || cr.m_PopMaterialCount == 0) continue;
-                if (cr.m_Cull || cr.m_Mesh == null || cr.m_MaterialCount == 0) continue;
-                bool alwaysGamma = canvas.m_VertexColorAlwaysGammaSpace;
-                var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, cr.m_Color.a * cr.GetInheritedAlpha());
-                var model = root.ToWorld;
-                var popMesh = cr.PrepareCanvasMesh(color, QualitySettings.activeColorSpace == ColorSpace.Linear && !alwaysGamma,
-                    root.FromWorld * t.localToWorldMatrix);
-                ulong mesh = popMesh.Sync();
-                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(popMesh, 0, 1, out long popTris, out long popVerts);
-                ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
-                for (int i = 0; i < cr.m_PopMaterialCount && i < cr.m_PopMaterials.Length; i++)
+                if (!multiCr)
                 {
-                    var material = cr.m_PopMaterials[i];
-                    if (material == null) continue;
-                    into.Add(new FrameBuilder.DrawItem
-                    {
-                        Mesh = mesh,
-                        CanvasDraw = true,
-                        Submesh = 0,
-                        Triangles = popTris,
-                        Vertices = popVerts,
-                        Material = cr.CanvasMaterial(material),
-                        Model = model,
-                        Color = Color.white,
-                        Properties = DrawProperties(cr, alwaysGamma, cr.m_AlphaTexture, cr.m_Texture != null ? cr.m_Texture : material.mainTexture, cr.m_MaterialCount + i),
-                        MainTexture = texture,
-                        Queue = material.renderQueue,
-                        SortingLayer = layer,
-                        SortingOrder = order,
-                        Sequence = FrameBuilder.NextSequence(),
-                    });
+                    EmitRendererPopDraws(singleCr, t, canvas, in root, into, layer, order, groupAlpha, linearColorSpace);
                 }
+                else
+                {
+                    for (int ci = 0; ci < compCount; ci++)
+                        if (comps[ci] is CanvasRenderer cr && !cr.m_Destroyed && cr.m_PopMaterialCount != 0)
+                            EmitRendererPopDraws(cr, t, canvas, in root, into, layer, order, groupAlpha, linearColorSpace);
+                }
+            }
+        }
+
+        void EmitRendererDraws(CanvasRenderer cr, Transform t, Canvas canvas, in RootPlacement root, FrameBuilder.CameraContext camera,
+            List<FrameBuilder.DrawItem> into, int layer, int order, float groupAlpha, bool linearColorSpace, bool useAlphaBatches)
+        {
+            if (cr.m_Cull || cr.m_Mesh == null || cr.m_MaterialCount == 0) return;
+            // A renderer whose alpha (its own times its groups') is zero or less is never drawn,
+            // cullTransparentMesh or not; the flag adds the test for all-transparent vertices
+            // (6000.0.71f1, tests/projects/uitransparentcull).
+            float alpha = cr.m_Color.a * groupAlpha;
+            if (alpha <= 0f) return;
+            if (cr.m_CullTransparentMesh && cr.IsMeshAllTransparent()) return;
+            var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, alpha);
+            bool alwaysGamma = canvas.m_VertexColorAlwaysGammaSpace;
+            var model = root.ToWorld;
+            var localToWorld = t.localToWorldMatrix;
+            var canvasFromRenderer = root.FromWorld * localToWorld;
+            var preparedMesh = cr.PrepareCanvasMesh(color, linearColorSpace && !alwaysGamma, in canvasFromRenderer);
+            ulong mesh = preparedMesh.Sync();
+            ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
+            int submeshes = Math.Max(1, cr.m_Mesh.subMeshCount);
+            if (camera != null) AddDrawnBounds(cr.m_Mesh.bounds, localToWorld);
+            // Each material slot of each renderer is a draw of its own. A renderer with the same
+            // single material and texture as an earlier one of the canvas takes that one's alpha
+            // texture (see AlphaBatches).
+            int matCount = cr.m_MaterialCount;
+            for (int i = 0; i < matCount; i++)
+            {
+                // A destroyed material, which a renderer keeps until its Graphic gives it
+                // another, draws nothing (6000.0.71f1, tests/projects/uitransparentcull
+                // destroyed.*, modifier.*: a StencilMaterial entry removed by its only user);
+                // destroyed pop materials are skipped alike below (unmeasured). An unset slot
+                // draws the default UI material (unmeasured).
+                var held = i < cr.m_Materials.Length ? cr.m_Materials[i] : null;
+                if (!ReferenceEquals(held, null) && held == null) continue;
+                var material = held ?? DefaultMaterial;
+                var drawMaterial = cr.CanvasMaterial(material);
+                var alphaTexture = useAlphaBatches ? m_Batches.AlphaFor(canvas, material, cr, matCount) : null;
+                int submesh = Math.Min(i, submeshes - 1);
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(preparedMesh, submesh, 1, out long tris, out long verts);
+                var mainTex = cr.m_Texture != null ? cr.m_Texture : (material.m_Textures.Count > 0 ? material.mainTexture : null);
+                into.Add(new FrameBuilder.DrawItem
+                {
+                    Mesh = mesh,
+                    CanvasDraw = true,
+                    Submesh = submesh,
+                    Triangles = tris,
+                    Vertices = verts,
+                    Material = drawMaterial,
+                    Model = model,
+                    Color = Color.white,
+                    Properties = DrawProperties(cr, alwaysGamma, alphaTexture, mainTex, i),
+                    MainTexture = texture,
+                    Queue = material.renderQueue,
+                    SortingLayer = layer,
+                    SortingOrder = order,
+                    Sequence = FrameBuilder.NextSequence(),
+                });
+            }
+        }
+
+        void EmitRendererPopDraws(CanvasRenderer cr, Transform t, Canvas canvas, in RootPlacement root,
+            List<FrameBuilder.DrawItem> into, int layer, int order, float groupAlpha, bool linearColorSpace)
+        {
+            if (cr.m_Cull || cr.m_Mesh == null || cr.m_MaterialCount == 0) return;
+            bool alwaysGamma = canvas.m_VertexColorAlwaysGammaSpace;
+            var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, cr.m_Color.a * groupAlpha);
+            var model = root.ToWorld;
+            var canvasFromRenderer = root.FromWorld * t.localToWorldMatrix;
+            var popMesh = cr.PrepareCanvasMesh(color, linearColorSpace && !alwaysGamma, in canvasFromRenderer);
+            ulong mesh = popMesh.Sync();
+            Unbound.Runtime.Profiling.RenderStats.MeasureMesh(popMesh, 0, 1, out long popTris, out long popVerts);
+            ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
+            for (int i = 0; i < cr.m_PopMaterialCount && i < cr.m_PopMaterials.Length; i++)
+            {
+                var material = cr.m_PopMaterials[i];
+                if (material == null) continue;
+                var drawMaterial = cr.CanvasMaterial(material);
+                var mainTex = cr.m_Texture != null ? cr.m_Texture : (material.m_Textures.Count > 0 ? material.mainTexture : null);
+                into.Add(new FrameBuilder.DrawItem
+                {
+                    Mesh = mesh,
+                    CanvasDraw = true,
+                    Submesh = 0,
+                    Triangles = popTris,
+                    Vertices = popVerts,
+                    Material = drawMaterial,
+                    Model = model,
+                    Color = Color.white,
+                    Properties = DrawProperties(cr, alwaysGamma, cr.m_AlphaTexture, mainTex, cr.m_MaterialCount + i),
+                    MainTexture = texture,
+                    Queue = material.renderQueue,
+                    SortingLayer = layer,
+                    SortingOrder = order,
+                    Sequence = FrameBuilder.NextSequence(),
+                });
             }
         }
 
@@ -590,12 +718,40 @@ namespace Unbound.Runtime
         static Dictionary<int, object> DrawProperties(CanvasRenderer cr, bool alwaysGamma, Texture alphaTexture, Texture mainTexture, int drawSlot)
         {
             var properties = cr.CanvasProperties(alwaysGamma, drawSlot);
-            if (alphaTexture != null) properties[s_AlphaTexProperty] = alphaTexture;
-            else properties.Remove(s_AlphaTexProperty);
-            if (mainTexture is Texture2D t2 && t2.format == TextureFormat.Alpha8)
-                properties[s_TextureSampleAddProperty] = s_AlphaSampleAdd;
+            bool alpha8 = mainTexture is Texture2D t2 && t2.format == TextureFormat.Alpha8;
+            if (drawSlot == 0)
+            {
+                if (alphaTexture != null)
+                {
+                    properties[s_AlphaTexProperty] = alphaTexture;
+                    cr.m_Slot0HasAlphaTex = true;
+                }
+                else if (cr.m_Slot0HasAlphaTex)
+                {
+                    properties.Remove(s_AlphaTexProperty);
+                    cr.m_Slot0HasAlphaTex = false;
+                }
+                if (alpha8)
+                {
+                    if (!cr.m_Slot0HasSampleAdd)
+                    {
+                        properties[s_TextureSampleAddProperty] = s_AlphaSampleAdd;
+                        cr.m_Slot0HasSampleAdd = true;
+                    }
+                }
+                else if (cr.m_Slot0HasSampleAdd)
+                {
+                    properties.Remove(s_TextureSampleAddProperty);
+                    cr.m_Slot0HasSampleAdd = false;
+                }
+            }
             else
-                properties.Remove(s_TextureSampleAddProperty);
+            {
+                if (alphaTexture != null) properties[s_AlphaTexProperty] = alphaTexture;
+                else properties.Remove(s_AlphaTexProperty);
+                if (alpha8) properties[s_TextureSampleAddProperty] = s_AlphaSampleAdd;
+                else properties.Remove(s_TextureSampleAddProperty);
+            }
             return properties;
         }
 
@@ -642,6 +798,8 @@ namespace Unbound.Runtime
             }
 
             readonly Dictionary<Key, Texture> m_First = new Dictionary<Key, Texture>();
+
+            internal bool HasEntries => m_First.Count > 0;
 
             internal void Clear() => m_First.Clear();
 

@@ -11,12 +11,14 @@ namespace UnityEngine
         static readonly int s_SoftnessYProperty = Shader.PropertyToID("_UIMaskSoftnessY");
         readonly Dictionary<int, object> m_CanvasProperties = new Dictionary<int, object>();
         List<Dictionary<int, object>> m_ExtraCanvasProperties;
-        readonly Dictionary<Material, ClipMaterial> m_ClipMaterials = new Dictionary<Material, ClipMaterial>();
+        Dictionary<Material, ClipMaterial> m_ClipMaterials;
 
         sealed class ClipMaterial
         {
             internal Material Material;
             internal int Version = -1;
+            internal bool ClipEnabled;
+            internal bool ClipSynced;
         }
 
         // Renderer data wins over material properties, including when clipping is disabled.
@@ -25,16 +27,19 @@ namespace UnityEngine
         // overrides never clobber an earlier draw's properties in the same frame's draw list.
         internal Dictionary<int, object> CanvasProperties(bool alwaysGamma, int drawSlot = 0)
         {
+            if (drawSlot <= 0 && m_CanvasPropertiesSet && !m_HasRectClipping && !m_CanvasHasClip && m_CanvasGamma == alwaysGamma)
+                return m_CanvasProperties;
             var rect = m_ClipRect;
             var clip = m_HasRectClipping
                 ? new Vector4(rect.xMin, rect.yMin, rect.xMax, rect.yMax)
                 : new Vector4(float.NegativeInfinity, float.NegativeInfinity, float.PositiveInfinity, float.PositiveInfinity);
             var softness = m_HasRectClipping ? m_ClippingSoftness : Vector2.zero;
             // Boxed anew only when a value changed (the draws read them every frame).
-            bool unchanged = m_CanvasPropertiesSet && m_CanvasGamma == alwaysGamma && FloatBits.Same(m_CanvasClip, clip) && FloatBits.Same(m_CanvasSoftness, softness);
+            bool unchanged = m_CanvasPropertiesSet && m_CanvasGamma == alwaysGamma && m_CanvasHasClip == m_HasRectClipping && FloatBits.Same(m_CanvasClip, clip) && FloatBits.Same(m_CanvasSoftness, softness);
             if (!unchanged)
             {
                 m_CanvasPropertiesSet = true;
+                m_CanvasHasClip = m_HasRectClipping;
                 (m_CanvasGamma, m_CanvasClip, m_CanvasSoftness) = (alwaysGamma, clip, softness);
                 m_BoxedGamma = alwaysGamma ? 1 : 0;
                 m_BoxedClip = clip;
@@ -68,16 +73,21 @@ namespace UnityEngine
         }
 
         // The values m_CanvasProperties hold (cached boxed values reused across extra draw slots).
-        bool m_CanvasPropertiesSet, m_CanvasGamma;
+        bool m_CanvasPropertiesSet, m_CanvasGamma, m_CanvasHasClip;
+        internal bool m_Slot0HasAlphaTex, m_Slot0HasSampleAdd;
         Vector4 m_CanvasClip;
         Vector2 m_CanvasSoftness;
         object m_BoxedGamma, m_BoxedClip, m_BoxedSoftnessX, m_BoxedSoftnessY;
 
         // A private draw material overrides the local keyword without changing the assigned
         // material, its users outside Canvas, or Material.Get*/shaderKeywords readback.
+        // When the assigned material already has the required clip-keyword state, draw it directly.
         internal Material CanvasMaterial(Material source)
         {
             source.Inherit();
+            bool sourceHasClip = source.m_Keywords.Count > 0 && source.m_Keywords.Contains(ClipKeyword);
+            if (sourceHasClip == m_HasRectClipping) return source;
+            m_ClipMaterials ??= new Dictionary<Material, ClipMaterial>();
             if (!m_ClipMaterials.TryGetValue(source, out var prepared))
             {
                 using (ObjectRegistry.AsAssets())
@@ -89,14 +99,21 @@ namespace UnityEngine
                 prepared.Material.shader = source.shader;
                 prepared.Material.CopyPropertiesFromMaterial(source);
                 prepared.Version = source.m_Version;
+                prepared.ClipSynced = false;
             }
-            if (m_HasRectClipping) prepared.Material.EnableKeyword(ClipKeyword);
-            else prepared.Material.DisableKeyword(ClipKeyword);
+            if (!prepared.ClipSynced || prepared.ClipEnabled != m_HasRectClipping)
+            {
+                if (m_HasRectClipping) prepared.Material.EnableKeyword(ClipKeyword);
+                else prepared.Material.DisableKeyword(ClipKeyword);
+                prepared.ClipEnabled = m_HasRectClipping;
+                prepared.ClipSynced = true;
+            }
             return prepared.Material;
         }
 
         void ReleaseClipMaterials()
         {
+            if (m_ClipMaterials == null || m_ClipMaterials.Count == 0) return;
             foreach (var prepared in m_ClipMaterials.Values) DestroyImmediate(prepared.Material, true);
             m_ClipMaterials.Clear();
         }

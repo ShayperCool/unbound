@@ -40,14 +40,18 @@ namespace Unbound.Runtime
             s_DepthPass++;
             (s_Numbered, s_NumberedBefore) = (s_NumberedBefore, s_Numbered);
             s_Numbered.Clear();
-            for (int i = 0; i < s_Canvases.Count; i++)
+            int canvasCount = s_Canvases.Count;
+            for (int i = 0; i < canvasCount; i++)
             {
                 var canvas = s_Canvases[i];
                 if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) continue;
                 if (canvas.m_OverrideSorting || !HasCanvasAbove(canvas.transform)) NumberSortingCanvas(canvas);
             }
-            foreach (var cr in s_NumberedBefore)
+            for (int i = 0; i < s_NumberedBefore.Count; i++)
+            {
+                var cr = s_NumberedBefore[i];
                 if (cr.m_DepthPass != s_DepthPass) ClearDepth(cr);
+            }
             s_NumberedBefore.Clear();
         }
 
@@ -66,33 +70,70 @@ namespace Unbound.Runtime
         static bool NumberObject(Transform t, Canvas root, Canvas canvas, ref int absolute)
         {
             int relative = 0;
-            return NumberContent(t, root, canvas, ref absolute, ref relative);
+            return NumberContent(t, root, canvas, ref absolute, ref relative, checkNestedCanvas: false);
         }
 
-        static bool NumberContent(Transform t, Canvas root, Canvas canvas, ref int absolute, ref int relative)
+        static bool NumberContent(Transform t, Canvas root, Canvas canvas, ref int absolute, ref int relative, bool checkNestedCanvas)
         {
-            bool any = false;
-            foreach (var c in t.m_GameObject.m_Components)
+            var comps = t.m_GameObject.m_Components;
+            int compCount = comps.Count;
+            Canvas nested = null;
+            CanvasRenderer singleCr = null;
+            bool multiCr = false;
+            for (int i = 0; i < compCount; i++)
             {
-                if (!(c is CanvasRenderer cr) || cr.m_Destroyed) continue;
-                if (cr.m_DepthPass != s_DepthPass) s_Numbered.Add(cr);
-                cr.m_DepthPass = s_DepthPass;
-                cr.m_AbsoluteDepth = absolute++;
-                cr.m_RelativeDepth = relative++;
-                cr.m_DepthRoot = root;
-                cr.m_DepthCanvas = canvas;
-                any = true;
+                var c = comps[i];
+                if (checkNestedCanvas && nested == null && c is Canvas nc && !nc.m_Destroyed) nested = nc;
+                else if (c is CanvasRenderer cr && !cr.m_Destroyed)
+                {
+                    if (singleCr == null) singleCr = cr;
+                    else multiCr = true;
+                }
             }
-            foreach (var child in t.m_Children)
+            if (nested != null)
             {
-                if (!child.m_GameObject.m_IsActive) continue;
-                var nested = CanvasOf(child);
-                if (nested == null) { any |= NumberContent(child, root, canvas, ref absolute, ref relative); continue; }
                 // A disabled canvas numbers nothing; overriding canvases below it number themselves.
-                if (!nested.m_Enabled) continue;
-                if (nested.m_OverrideSorting) { any |= NumberSortingCanvas(nested); continue; }
+                if (!nested.m_Enabled) return false;
+                if (nested.m_OverrideSorting) return NumberSortingCanvas(nested);
                 // A nested canvas drawn with this one: one number here when it numbers anything.
-                if (NumberObject(child, root, nested, ref absolute)) { relative++; any = true; }
+                if (NumberObject(t, root, nested, ref absolute)) { relative++; return true; }
+                return false;
+            }
+            bool any = false;
+            if (singleCr != null)
+            {
+                if (!multiCr)
+                {
+                    if (singleCr.m_DepthPass != s_DepthPass) s_Numbered.Add(singleCr);
+                    singleCr.m_DepthPass = s_DepthPass;
+                    singleCr.m_AbsoluteDepth = absolute++;
+                    singleCr.m_RelativeDepth = relative++;
+                    singleCr.m_DepthRoot = root;
+                    singleCr.m_DepthCanvas = canvas;
+                    any = true;
+                }
+                else
+                {
+                    for (int i = 0; i < compCount; i++)
+                    {
+                        if (!(comps[i] is CanvasRenderer cr) || cr.m_Destroyed) continue;
+                        if (cr.m_DepthPass != s_DepthPass) s_Numbered.Add(cr);
+                        cr.m_DepthPass = s_DepthPass;
+                        cr.m_AbsoluteDepth = absolute++;
+                        cr.m_RelativeDepth = relative++;
+                        cr.m_DepthRoot = root;
+                        cr.m_DepthCanvas = canvas;
+                        any = true;
+                    }
+                }
+            }
+            var children = t.m_Children;
+            int childCount = children.Count;
+            for (int i = 0; i < childCount; i++)
+            {
+                var child = children[i];
+                if (!child.m_GameObject.m_IsActive) continue;
+                any |= NumberContent(child, root, canvas, ref absolute, ref relative, checkNestedCanvas: true);
             }
             return any;
         }

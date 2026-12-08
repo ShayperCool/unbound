@@ -536,6 +536,8 @@ namespace Unbound.Runtime
         /// <paramref name="verts"/> receives four vertices per quad (top left, top right, bottom
         /// right, bottom left); <paramref name="rect"/> is the block.
         /// </summary>
+        [ThreadStatic] static List<(int Start, int End, int Size, float Width)> s_MeshLines;
+
         internal static void GenerateTextMesh(string text, Font font, Color color, int fontSize, FontStyle style, float lineSpacing,
             bool richText, TextAnchor anchor, TextAlignment alignment, float tabSize, List<UIVertex> verts, out Rect rect)
         {
@@ -568,7 +570,8 @@ namespace Unbound.Runtime
 
             // Lines: their sizes, metrics and widths (tabs resolved).
             int wholeTab = (int)tabSize;
-            var lines = new List<(int Start, int End, int Size, float Width)>();
+            var lines = s_MeshLines ??= new List<(int Start, int End, int Size, float Width)>();
+            lines.Clear();
             int start = 0;
             for (int i = 0; i <= items.Length; i++)
             {

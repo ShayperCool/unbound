@@ -6,15 +6,47 @@ namespace UnityEngine
     public sealed partial class CanvasRenderer
     {
         Mesh m_PreparedMesh;
-        int m_MeshVersion, m_PreparedVersion = -1;
+        int m_MeshVersion, m_PreparedVersion = -1, m_TransparentVersion = -1;
+        bool m_MeshAllTransparent;
         Color m_PreparedTint;
         bool m_PreparedLinear;
         static readonly int s_GammaProperty = Shader.PropertyToID("_UIVertexColorAlwaysGammaSpace");
         Matrix4x4 m_PreparedCanvasFromRenderer;
 
+        /// <summary>Whether every vertex of the renderer's own mesh copy is fully transparent,
+        /// cached per mesh version (the copy is only replaced in SetMesh / Clear).</summary>
+        internal bool IsMeshAllTransparent()
+        {
+            if (m_TransparentVersion == m_MeshVersion) return m_MeshAllTransparent;
+            m_TransparentVersion = m_MeshVersion;
+            var mesh = m_Mesh;
+            if (mesh.m_DeferredModel && !mesh.HasVertexAttribute(UnityEngine.Rendering.VertexAttribute.Color))
+            {
+                m_MeshAllTransparent = false;
+                return false;
+            }
+            mesh.EnsureModelLoaded();
+            var colors = mesh.m_Colors;
+            if (colors == null || colors.Length == 0)
+            {
+                m_MeshAllTransparent = false;
+                return false;
+            }
+            for (int i = 0; i < colors.Length; i++)
+            {
+                if (colors[i].a != 0)
+                {
+                    m_MeshAllTransparent = false;
+                    return false;
+                }
+            }
+            m_MeshAllTransparent = true;
+            return true;
+        }
+
         // Unity batches the renderer/group tint into byte vertex colors. Keeping the source
         // geometry intact lets flag, tint and alpha changes rebuild without repeated conversion.
-        internal Mesh PrepareCanvasMesh(Color tint, bool convertToLinear, Matrix4x4 canvasFromRenderer)
+        internal Mesh PrepareCanvasMesh(Color tint, bool convertToLinear, in Matrix4x4 canvasFromRenderer)
         {
             m_Mesh.EnsureModelLoaded();
             bool geometryChanged = m_PreparedMesh == null || m_PreparedVersion != m_MeshVersion || !m_PreparedCanvasFromRenderer.Equals(canvasFromRenderer);
