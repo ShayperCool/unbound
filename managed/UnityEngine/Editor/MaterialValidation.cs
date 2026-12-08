@@ -30,7 +30,7 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class MaterialValidation
     {
-        internal const int CacheFormatVersion = 2;
+        internal const int CacheFormatVersion = 3;
         const string CacheFileName = "material-validation-cache.json";
         const int MaxVariantChainDepth = 16;
         const int MaxPipelineAssetDepth = 8;
@@ -1034,15 +1034,14 @@ namespace Unbound.Runtime
             static void AppendMaterialTextures(Material m, StringBuilder sb)
             {
                 if (m.m_Textures.Count == 0) return;
-                var ids = new int[m.m_Textures.Count];
-                int idx = 0;
-                foreach (var id in m.m_Textures.Keys) ids[idx++] = id;
-                Array.Sort(ids);
-                for (int i = 0; i < ids.Length; i++)
+                var entries = new List<(string Name, Material.TextureSlot Slot)>(m.m_Textures.Count);
+                foreach (var pair in m.m_Textures)
+                    entries.Add((Shader.IdToName(pair.Key) ?? "", pair.Value));
+                entries.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+                for (int i = 0; i < entries.Count; i++)
                 {
-                    int id = ids[i];
-                    var slot = m.m_Textures[id];
-                    sb.Append("\ntex=").Append(id).Append(':');
+                    var (name, slot) = entries[i];
+                    sb.Append("\ntex=").Append(name).Append(':');
                     if (slot.Texture != null)
                     {
                         sb.Append('1').Append(':').Append(slot.Texture.GetType().FullName);
@@ -1163,7 +1162,7 @@ namespace Unbound.Runtime
                     sb.Append("\nfile=").Append(fileHash);
                     var metaHash = HashOptionalFile(shaderAssetFile + ".meta");
                     if (metaHash != null) sb.Append("\nmeta=").Append(metaHash);
-                    if (!AppendShaderSourceDependencies(shaderAssetFile, sb, new HashSet<string>(StringComparer.Ordinal), visiting))
+                    if (!AppendShaderSourceDependencies(shaderAssetFile, Path.GetDirectoryName(shaderAssetFile), sb, new HashSet<string>(StringComparer.Ordinal), visiting))
                         return null;
                 }
                 else if (TryExtractSourceKeyHashPrefix(shader.m_SourceKey, out var generatedPrefix))
@@ -1174,7 +1173,7 @@ namespace Unbound.Runtime
                     var genHash = HashFile(generatedFile);
                     if (genHash == null) return null;
                     sb.Append("\ngen=").Append(genHash);
-                    if (!AppendShaderSourceDependencies(generatedFile, sb, new HashSet<string>(StringComparer.Ordinal), visiting))
+                    if (!AppendShaderSourceDependencies(generatedFile, Path.GetDirectoryName(generatedFile), sb, new HashSet<string>(StringComparer.Ordinal), visiting))
                         return null;
                 }
 
@@ -1294,7 +1293,7 @@ namespace Unbound.Runtime
                 return found;
             }
 
-            bool AppendShaderSourceDependencies(string sourceFile, StringBuilder sb, HashSet<string> visitedFiles, HashSet<Shader> visitingShaders)
+            bool AppendShaderSourceDependencies(string sourceFile, string rootDir, StringBuilder sb, HashSet<string> visitedFiles, HashSet<Shader> visitingShaders)
             {
                 if (string.IsNullOrEmpty(sourceFile) || !visitedFiles.Add(sourceFile)) return true;
                 string text;
@@ -1343,19 +1342,15 @@ namespace Unbound.Runtime
                             if (ifDepth > 0) ifDepth--;
                             continue;
                         }
-                        if (!rest.StartsWith("include", StringComparison.Ordinal)) continue;
-                        int openQuote = rest.IndexOf('"');
-                        if (openQuote < 0) continue;
-                        int closeQuote = rest.Slice(openQuote + 1).IndexOf('"');
-                        if (closeQuote <= 0) continue;
-                        string includePath = rest.Slice(openQuote + 1, closeQuote).ToString();
-                        string resolved = ResolveIncludePath(dir, includePath, out bool authoritativeAbsent);
+                        if (!TryConsumeIncludeDirective(rest, out var includeArgs)) continue;
+                        if (!TryParseIncludePath(includeArgs, out var includePath)) return false;
+                        string resolved = ResolveIncludePath(dir, rootDir, includePath, out bool authoritativeAbsent);
                         if (resolved != null)
                         {
                             var incHash = HashFile(resolved);
                             if (incHash == null) return false;
                             sb.Append("\ninc=").Append(includePath).Append(':').Append(incHash);
-                            if (!AppendShaderSourceDependencies(resolved, sb, visitedFiles, visitingShaders))
+                            if (!AppendShaderSourceDependencies(resolved, rootDir, sb, visitedFiles, visitingShaders))
                                 return false;
                         }
                         else if (ifDepth > 0 && authoritativeAbsent)
@@ -1398,7 +1393,37 @@ namespace Unbound.Runtime
                 return true;
             }
 
-            string ResolveIncludePath(string currentDir, string includePath, out bool authoritativeAbsent)
+            static bool TryConsumeIncludeDirective(ReadOnlySpan<char> directive, out ReadOnlySpan<char> args)
+            {
+                args = default;
+                int len;
+                if (directive.StartsWith("include_with_pragmas", StringComparison.Ordinal)) len = "include_with_pragmas".Length;
+                else if (directive.StartsWith("include", StringComparison.Ordinal)) len = "include".Length;
+                else return false;
+                if (directive.Length > len)
+                {
+                    char next = directive[len];
+                    if (next != ' ' && next != '\t' && next != '"' && next != '<' && next != '\r') return false;
+                }
+                args = directive.Slice(len).TrimStart();
+                return true;
+            }
+
+            static bool TryParseIncludePath(ReadOnlySpan<char> args, out string includePath)
+            {
+                includePath = null;
+                if (args.Length < 3) return false;
+                char close;
+                if (args[0] == '"') close = '"';
+                else if (args[0] == '<') close = '>';
+                else return false;
+                int end = args.Slice(1).IndexOf(close);
+                if (end <= 0) return false;
+                includePath = args.Slice(1, end).ToString();
+                return true;
+            }
+
+            string ResolveIncludePath(string currentDir, string rootDir, string includePath, out bool authoritativeAbsent)
             {
                 authoritativeAbsent = false;
                 if (string.IsNullOrEmpty(includePath)) return null;
@@ -1440,6 +1465,11 @@ namespace Unbound.Runtime
                 {
                     string relative = Path.Combine(currentDir, includePath);
                     if (File.Exists(relative)) return Path.GetFullPath(relative);
+                }
+                if (!string.IsNullOrEmpty(rootDir) && !string.Equals(rootDir, currentDir, StringComparison.Ordinal))
+                {
+                    string fromRoot = Path.Combine(rootDir, includePath);
+                    if (File.Exists(fromRoot)) return Path.GetFullPath(fromRoot);
                 }
                 var dataPath = UnityInstallInfo.DataPath;
                 if (!string.IsNullOrEmpty(dataPath))

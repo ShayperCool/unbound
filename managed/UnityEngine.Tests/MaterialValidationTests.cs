@@ -717,14 +717,17 @@ namespace UnityEngine.Tests
             string sideEffectMatPhysical = Path.Combine(assetsDir, "SideEffect.mat");
             string shaderPhysical = Path.Combine(assetsDir, "CustomStandard.shader");
             string unresolvedShaderPhysical = Path.Combine(assetsDir, "UnresolvedInclude.shader");
+            string macroIncludeShaderPhysical = Path.Combine(assetsDir, "MacroInclude.shader");
             string includePhysical = Path.Combine(incDir, "Helper.hlsl");
+            string rootHelperPhysical = Path.Combine(assetsDir, "RootHelper.hlsl");
 
             File.WriteAllText(matPhysical, "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Clean\n");
             File.WriteAllText(variantMatPhysical, "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: CleanVariant\n");
             File.WriteAllText(staleMatPhysical, "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Stale\n");
             File.WriteAllText(staleTagMatPhysical, "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: StaleTagOnly\n");
             File.WriteAllText(sideEffectMatPhysical, "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: SideEffect\n");
-            File.WriteAllText(includePhysical, "// helper v1\n");
+            File.WriteAllText(rootHelperPhysical, "// root helper v1\n");
+            File.WriteAllText(includePhysical, "// helper v1\n#if 1\n#include \"RootHelper.hlsl\"\n#endif\n");
             string shaderSource = "Shader \"Tests/CachedStandard " + Guid.NewGuid().ToString("N") + "\"\n{\n    Properties\n    {\n"
                 + "        _Mode (\"Mode\", Float) = 0\n        _SrcBlend (\"Src\", Float) = 1\n        _DstBlend (\"Dst\", Float) = 0\n"
                 + "        _ZWrite (\"ZWrite\", Float) = 1\n        _EmissionColor (\"Emission\", Color) = (0,0,0,1)\n"
@@ -736,6 +739,8 @@ namespace UnityEngine.Tests
             File.WriteAllText(shaderPhysical, shaderSource);
             string unresolvedShaderSource = shaderSource.Replace("Includes/Helper.hlsl", "Includes/DoesNotExist.hlsl", StringComparison.Ordinal);
             File.WriteAllText(unresolvedShaderPhysical, unresolvedShaderSource);
+            string macroIncludeShaderSource = shaderSource.Replace("#include \"Includes/Helper.hlsl\"", "#include MY_DYNAMIC_INCLUDE", StringComparison.Ordinal);
+            File.WriteAllText(macroIncludeShaderPhysical, macroIncludeShaderSource);
 
             string cleanGuid = Guid.NewGuid().ToString("N");
             string variantGuid = Guid.NewGuid().ToString("N");
@@ -814,11 +819,19 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, MaterialValidation.LastCacheHits);
                 Assert.Equal(1, MaterialValidation.LastCacheMisses);
 
-                // 5. Modifying an #include'd shader dependency invalidates the cached entry.
-                File.WriteAllText(includePhysical, "// helper v2\n");
+                // 5. Modifying an #include'd shader dependency (including nested #if-gated rootDir include) invalidates the cached entry.
+                File.WriteAllText(includePhysical, "// helper v2\n#if 1\n#include \"RootHelper.hlsl\"\n#endif\n");
                 MaterialValidation.ResetDiskCacheForTests();
                 var clean5 = MakeCleanMat();
                 go.GetComponent<MeshRenderer>().sharedMaterial = clean5;
+                MaterialValidation.ValidateDrawnBeforePlay(scene);
+                Assert.Equal(0, MaterialValidation.LastCacheHits);
+                Assert.Equal(1, MaterialValidation.LastCacheMisses);
+
+                File.WriteAllText(rootHelperPhysical, "// root helper v2\n");
+                MaterialValidation.ResetDiskCacheForTests();
+                var clean5b = MakeCleanMat();
+                go.GetComponent<MeshRenderer>().sharedMaterial = clean5b;
                 MaterialValidation.ValidateDrawnBeforePlay(scene);
                 Assert.Equal(0, MaterialValidation.LastCacheHits);
                 Assert.Equal(1, MaterialValidation.LastCacheMisses);
@@ -969,23 +982,26 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, MaterialValidation.LastCacheHits);
                 Assert.Equal(0, MaterialValidation.LastCacheMisses);
 
-                // 12. Unconditional unresolved #include refuses persistent caching.
-                var unresolvedShader = ShaderUtil.CreateShaderAsset(unresolvedShaderSource);
-                unresolvedShader.m_AssetFile = unresolvedShaderPhysical;
-                created.Add(unresolvedShader);
-                var unresolvedMat = new Material(unresolvedShader) { name = "Unresolved" };
-                created.Add(unresolvedMat);
-                unresolvedMat.SetFloat("_Mode", 0);
-                unresolvedMat.renderQueue = 2000;
-                MaterialValidation.Validate(unresolvedMat);
-                unresolvedMat.m_ScriptSet.Clear();
-                var uFile = AssetDatabaseRuntime.Adopt(staleGuid, staleMatAssetPath, unresolvedMat, 2100000);
-                EditorUtility.ClearDirty(unresolvedMat);
-                MaterialValidation.ValidateLoaded(uFile);
-                go.GetComponent<MeshRenderer>().sharedMaterial = unresolvedMat;
-                MaterialValidation.ValidateDrawnBeforePlay(scene);
-                Assert.Equal(0, MaterialValidation.LastCacheHits);
-                Assert.Equal(0, MaterialValidation.LastCacheMisses);
+                // 12. Unconditional unresolved #include and unquoted/macro #include refuse persistent caching.
+                foreach (var (badSource, badFile) in new[] { (unresolvedShaderSource, unresolvedShaderPhysical), (macroIncludeShaderSource, macroIncludeShaderPhysical) })
+                {
+                    var badShader = ShaderUtil.CreateShaderAsset(badSource);
+                    badShader.m_AssetFile = badFile;
+                    created.Add(badShader);
+                    var badMat = new Material(badShader) { name = "Unresolved" };
+                    created.Add(badMat);
+                    badMat.SetFloat("_Mode", 0);
+                    badMat.renderQueue = 2000;
+                    MaterialValidation.Validate(badMat);
+                    badMat.m_ScriptSet.Clear();
+                    var badLoaded = AssetDatabaseRuntime.Adopt(staleGuid, staleMatAssetPath, badMat, 2100000);
+                    EditorUtility.ClearDirty(badMat);
+                    MaterialValidation.ValidateLoaded(badLoaded);
+                    go.GetComponent<MeshRenderer>().sharedMaterial = badMat;
+                    MaterialValidation.ValidateDrawnBeforePlay(scene);
+                    Assert.Equal(0, MaterialValidation.LastCacheHits);
+                    Assert.Equal(0, MaterialValidation.LastCacheMisses);
+                }
 
                 // 13. Stale material is never cached as clean and always gets validated & dirtied.
                 Material MakeStaleMat()
