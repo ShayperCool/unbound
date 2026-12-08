@@ -261,15 +261,13 @@ impl BindingCache {
                 && aligned <= super::MAX_COALESCED_UPLOAD_BYTES
                 && staging_uploads.len() + aligned <= super::MAX_STAGING_BATCH_BYTES
             {
-                let staging_offset = staging_uploads.len() as u64;
-                staging_uploads.extend_from_slice(&uniform.data);
-                staging_uploads.resize(staging_uploads.len() + (aligned - uniform.data.len()), 0);
-                pre_stage_copies.push(super::StageCopy {
-                    staging_offset,
-                    destination: uniform.buffer.clone(),
-                    destination_offset: 0,
-                    size: aligned as u64,
-                });
+                pre_stage_copies.push(super::StageCopy::append(
+                    staging_uploads,
+                    &uniform.buffer,
+                    0,
+                    &uniform.data,
+                    aligned,
+                ));
             } else {
                 queue.write_buffer(&uniform.buffer, 0, &uniform.data);
             }
@@ -846,18 +844,13 @@ fn main() {
                 self.flush_ops(passes, open, depth_mark);
             }
             let hazard = self.pending_buffer_handles.contains(&handle);
-            let staging_offset = self.staging_uploads.len() as u64;
-            self.staging_uploads.extend_from_slice(slice);
-            if padded_len > raw_len {
-                self.staging_uploads
-                    .resize(self.staging_uploads.len() + (padded_len - raw_len), 0);
-            }
-            let copy = super::StageCopy {
-                staging_offset,
-                destination: dst,
-                destination_offset: offset,
-                size: padded_len as u64,
-            };
+            let copy = super::StageCopy::append(
+                &mut self.staging_uploads,
+                &dst,
+                offset,
+                slice,
+                padded_len,
+            );
             if hazard {
                 passes.push(Op::StageCopy(copy));
                 *open = false;

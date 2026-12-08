@@ -1094,6 +1094,26 @@ struct StageCopy {
 }
 
 impl StageCopy {
+    fn append(
+        staging: &mut Vec<u8>,
+        destination: &wgpu::Buffer,
+        destination_offset: u64,
+        data: &[u8],
+        padded_len: usize,
+    ) -> Self {
+        let staging_offset = staging.len() as u64;
+        staging.extend_from_slice(data);
+        if padded_len > data.len() {
+            staging.resize(staging.len() + (padded_len - data.len()), 0);
+        }
+        Self {
+            staging_offset,
+            destination: destination.clone(),
+            destination_offset,
+            size: padded_len as u64,
+        }
+    }
+
     fn encode(&self, encoder: &mut wgpu::CommandEncoder, staging: &wgpu::Buffer) {
         encoder.copy_buffer_to_buffer(
             staging,
@@ -1431,6 +1451,9 @@ pub struct UnityRenderer {
     pending_mesh_handles: rustc_hash::FxHashSet<u64>,
     /// Texture handles referenced by unsubmitted ops in `deferred_passes`.
     pending_texture_handles: rustc_hash::FxHashSet<u64>,
+    /// Underlying GPU texture storages referenced by deferred `Op::Mips` / `Op::Copy` /
+    /// `auto_mips` passes (covers cross-batch `pending_mips` and MSAA resolve drains).
+    pending_texture_storage: rustc_hash::FxHashSet<wgpu::Texture>,
     /// Buffer handles referenced by unsubmitted ops in `deferred_passes`.
     pending_buffer_handles: rustc_hash::FxHashSet<u64>,
     /// Extra MRT color handles currently bound alongside `target_handles`.
@@ -1674,6 +1697,7 @@ impl UnityRenderer {
             staging_high_water_frame: 0,
             pending_mesh_handles: Default::default(),
             pending_texture_handles: Default::default(),
+            pending_texture_storage: Default::default(),
             pending_buffer_handles: Default::default(),
             target_extra_handles: Vec::new(),
             submit_count: 0,
@@ -1998,7 +2022,7 @@ impl UnityRenderer {
     }
 
     fn exceeds_pending_budget(&self, passes: &[Op]) -> bool {
-        passes.len() >= MAX_DEFERRED_OPS
+        passes.len() + self.pre_stage_copies.len() >= MAX_DEFERRED_OPS
             || self.uniforms.len() >= MAX_DEFERRED_UNIFORMS
             || self.staging_uploads.len() >= MAX_STAGING_BATCH_BYTES
     }
@@ -2011,7 +2035,18 @@ impl UnityRenderer {
         self.pre_stage_copies.clear();
         self.pending_mesh_handles.clear();
         self.pending_texture_handles.clear();
+        self.pending_texture_storage.clear();
         self.pending_buffer_handles.clear();
+    }
+
+    fn texture_storage_pending(&self, handle: u64) -> bool {
+        self.textures
+            .get(&handle)
+            .is_some_and(|t| self.pending_texture_storage.contains(&t.texture))
+            || self
+                .full_resolution
+                .get(&handle)
+                .is_some_and(|f| self.pending_texture_storage.contains(&f.gpu.texture))
     }
 
     /// Appends 4-byte-aligned `data` to `self.staging_uploads` when it fits within the coalesced
@@ -2029,16 +2064,13 @@ impl UnityRenderer {
         {
             return None;
         }
-        let staging_offset = self.staging_uploads.len() as u64;
-        self.staging_uploads.extend_from_slice(data);
-        self.staging_uploads
-            .resize(self.staging_uploads.len() + (aligned - data.len()), 0);
-        Some(StageCopy {
-            staging_offset,
-            destination: destination.clone(),
+        Some(StageCopy::append(
+            &mut self.staging_uploads,
+            destination,
             destination_offset,
-            size: aligned as u64,
-        })
+            data,
+            aligned,
+        ))
     }
 
     /// Grows or reuses a mesh vertex/index buffer and stages its bytes into `self.pre_stage_copies`
@@ -2122,6 +2154,7 @@ impl UnityRenderer {
             Upload::UploadMesh(handle, _) => self.pending_mesh_handles.contains(handle),
             Upload::UploadTexture(handle, _) => {
                 self.pending_texture_handles.contains(handle)
+                    || self.texture_storage_pending(*handle)
                     || self.target_handles.0 == *handle
                     || self.target_handles.1 == *handle
                     || self.target_extra_handles.contains(handle)
@@ -2129,7 +2162,9 @@ impl UnityRenderer {
                     || self.plugins.has_shared(*handle)
             }
             Upload::ReleaseTexture(handle) => {
-                let target_bound = self.target_handles.0 == *handle
+                let referenced = self.pending_texture_handles.contains(handle)
+                    || self.texture_storage_pending(*handle)
+                    || self.target_handles.0 == *handle
                     || self.target_handles.1 == *handle
                     || self.target_extra_handles.contains(handle)
                     || self.depth_target == Some(*handle)
@@ -2141,7 +2176,7 @@ impl UnityRenderer {
                     .is_some_and(|p| p.has_external(*handle));
                 #[cfg(not(target_os = "linux"))]
                 let external_vulkan = false;
-                target_bound || external_vulkan
+                referenced || external_vulkan
             }
         }
     }
@@ -3006,15 +3041,6 @@ impl UnityRenderer {
                 )
             });
         }
-        for slot in &self.buffer_slot_scratch {
-            if slot.handle != 0 {
-                if slot.texture {
-                    self.pending_texture_handles.insert(slot.handle);
-                } else {
-                    self.pending_buffer_handles.insert(slot.handle);
-                }
-            }
-        }
 
         if !any_missing {
             self.program_buffer_groups.insert(
@@ -3503,12 +3529,6 @@ impl UnityRenderer {
             layout: self.compiled.texture_layout(id),
             entries: &entries,
         });
-        for slot in &self.texture_slot_scratch {
-            let plain = handle::split(slot.raw).0;
-            if plain != 0 {
-                self.pending_texture_handles.insert(plain);
-            }
-        }
 
         if cached {
             self.program_texture_groups.insert(
@@ -4789,14 +4809,11 @@ impl UnityRenderer {
     /// Pending automatic updates become visible when drawing prepares new attachments,
     /// including a new slice of a volume (renderapi volumeMore.* and volumeAuto.*).
     fn process_mips(&mut self, operations: &mut Vec<Op>) {
-        operations.extend(
-            self.pending_mips
-                .drain()
-                .map(|(texture, (format, packed))| {
-                    let layers = texture.depth_or_array_layers();
-                    Op::Mips(texture, format, packed, layers)
-                }),
-        );
+        for (texture, (format, packed)) in self.pending_mips.drain() {
+            self.pending_texture_storage.insert(texture.clone());
+            let layers = texture.depth_or_array_layers();
+            operations.push(Op::Mips(texture, format, packed, layers));
+        }
     }
 
     fn defer_target_mips(&mut self) {
@@ -4897,6 +4914,18 @@ impl UnityRenderer {
 
     fn new_pass(&mut self, target: Target) -> Pass {
         self.mark_packed(&target);
+        if target.auto_mips
+            && let Some((texture, _, _)) = &target.texture
+        {
+            self.pending_texture_storage.insert(texture.clone());
+        }
+        for extra in &target.extra {
+            if extra.auto_mips
+                && let Some((texture, _, _)) = &extra.texture
+            {
+                self.pending_texture_storage.insert(texture.clone());
+            }
+        }
         // Vulkan publishes both aspects after ordinary attachment writes. OpenGL retains its
         // published image until a clear, shader read or explicit self-resolve.
         #[cfg(target_os = "linux")]
@@ -5012,6 +5041,9 @@ impl UnityRenderer {
                         color_space,
                         fixed_game_view,
                     } => {
+                        // Flush any prior offscreen deferred batch before resetting frame state,
+                        // depth_target, and idle staging buffers.
+                        self.flush_ops(&mut passes, &mut open, &mut depth_mark);
                         self.screen_size =
                             (screen_width.max(1) as u32, screen_height.max(1) as u32);
                         self.color_space = color_space.clamp(0, 1);
@@ -5029,6 +5061,12 @@ impl UnityRenderer {
                                     >= STAGING_HIGH_WATER_IDLE_FRAMES
                         }) {
                             self.staging_buffer = None;
+                            if self.staging_uploads.is_empty()
+                                && self.staging_uploads.capacity()
+                                    > STAGING_HIGH_WATER_BYTES as usize
+                            {
+                                self.staging_uploads.shrink_to(64 * 1024);
+                            }
                         }
                         let cutoff = self
                             .frame_number
@@ -5129,6 +5167,7 @@ impl UnityRenderer {
                             if resources::is_integer(t.texture.format()) {
                                 self.warn_once(format!("mips{texture}"), || format!("GenerateMips cannot filter the integer render texture {texture}: skipped"));
                             } else if t.render_target {
+                                self.pending_texture_storage.insert(t.texture.clone());
                                 passes.push(Op::Mips(
                                     t.texture.clone(),
                                     t.target_format(self.color_space),
@@ -5499,6 +5538,13 @@ impl UnityRenderer {
                         let next = self.msaa_targets(Some(&target));
                         self.switch_msaa_targets(next, &mut passes);
                         self.prepare_framebuffer(&mut passes);
+                        // Emulated packed 16-bit targets (`native_packed == None`) quantize drawn
+                        // texels between draws inside the same encoder so additive/alpha blends
+                        // read quantized channel precision (tests/projects/samplerstates).
+                        if !self.pending_packed.is_empty() {
+                            self.process_packed(&mut passes);
+                            open = false;
+                        }
                         if !open {
                             let pass = self.new_pass(target.clone());
                             passes.push(Op::Pass(pass));
@@ -5654,6 +5700,13 @@ impl UnityRenderer {
                         let next = self.msaa_targets(Some(&target));
                         self.switch_msaa_targets(next, &mut passes);
                         self.prepare_framebuffer(&mut passes);
+                        // Emulated packed 16-bit targets (`native_packed == None`) quantize drawn
+                        // texels between draws inside the same encoder so additive/alpha blends
+                        // read quantized channel precision (tests/projects/samplerstates).
+                        if !self.pending_packed.is_empty() {
+                            self.process_packed(&mut passes);
+                            open = false;
+                        }
                         if !open {
                             let pass = self.new_pass(target.clone());
                             passes.push(Op::Pass(pass));
@@ -10503,5 +10556,195 @@ mod tests {
         // Uploading referenced mesh 1 MUST flush before overwriting its vertex/index buffers.
         renderer.apply(Upload::UploadMesh(1, quad));
         assert_eq!(renderer.submit_count(), before + 1);
+    }
+
+    #[test]
+    fn release_texture_flushes_pending_mips_without_panicking() {
+        let Some(mut renderer) = test_renderer() else {
+            return;
+        };
+        let rt_mip = |defer_mips| owned::Texture {
+            width: 8,
+            height: 8,
+            layers: 1,
+            mip_count: 4,
+            render_target: true,
+            auto_generate_mips: true,
+            defer_mips,
+            samples: 1,
+            ..Default::default()
+        };
+        renderer.apply(Upload::UploadTexture(10, rt_mip(false)));
+        renderer.apply(Upload::UploadTexture(11, rt_mip(false)));
+
+        // Draw/clear into mipmapped target 10, switch away to 11, then release 10 mid-frame.
+        // ReleaseTexture must flush before tearing down `self.mipmaps` levels for target 10.
+        let before = renderer.submit_count();
+        renderer.execute(vec![
+            Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            Command::SetTarget {
+                color: 10,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: vec![],
+            },
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [1.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::GenerateMips { texture: 10 },
+            Command::SetTarget {
+                color: 11,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: vec![],
+            },
+        ]);
+        assert_eq!(renderer.submit_count(), before);
+
+        renderer.apply(Upload::ReleaseTexture(10));
+        assert_eq!(
+            renderer.submit_count(),
+            before + 1,
+            "ReleaseTexture must flush pending Op::Mips / auto_mips referencing handle 10"
+        );
+        renderer.execute(vec![Command::EndFrame]);
+    }
+
+    #[test]
+    fn cross_batch_deferred_mips_flushes_on_upload_or_release() {
+        let Some(mut renderer) = test_renderer() else {
+            return;
+        };
+        let rt_deferred = owned::Texture {
+            width: 8,
+            height: 8,
+            layers: 1,
+            mip_count: 4,
+            render_target: true,
+            auto_generate_mips: true,
+            defer_mips: true,
+            samples: 1,
+            ..Default::default()
+        };
+        renderer.apply(Upload::UploadTexture(20, rt_deferred.clone()));
+        renderer.apply(Upload::UploadTexture(21, rt_deferred.clone()));
+
+        // Batch 1 renders into deferred-mip target 20 and flushes via SignalFence, clearing
+        // `pending_texture_handles` while `pending_mips` still retains target 20's storage.
+        renderer.execute(vec![
+            Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            Command::SetTarget {
+                color: 20,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: vec![],
+            },
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.0, 1.0, 0.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::SignalFence(1),
+        ]);
+
+        // Batch 2 switches to 21 and clears it, draining 20's `Op::Mips` into `deferred_passes`.
+        let before = renderer.submit_count();
+        renderer.execute(vec![
+            Command::SetTarget {
+                color: 21,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: vec![],
+            },
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.0, 0.0, 1.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+        ]);
+        assert_eq!(renderer.submit_count(), before);
+
+        // Releasing 20 must see its storage in `pending_texture_storage` and flush first.
+        renderer.apply(Upload::ReleaseTexture(20));
+        assert_eq!(
+            renderer.submit_count(),
+            before + 1,
+            "ReleaseTexture must flush cross-batch Op::Mips drained from pending_mips"
+        );
+        renderer.execute(vec![Command::EndFrame]);
+    }
+
+    #[test]
+    fn begin_frame_flushes_deferred_offscreen_work_and_depth_target() {
+        let Some(mut renderer) = test_renderer() else {
+            return;
+        };
+        let depth_rt = owned::Texture {
+            width: 8,
+            height: 8,
+            layers: 1,
+            mip_count: 1,
+            format: 5,
+            render_target: true,
+            depth_bits: 24,
+            samples: 1,
+            ..Default::default()
+        };
+        renderer.apply(Upload::UploadTexture(30, depth_rt));
+
+        let before = renderer.submit_count();
+        // Offscreen batch without EndFrame writes into depth-only target 30.
+        renderer.execute(vec![
+            Command::SetTarget {
+                color: 30,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: vec![],
+            },
+            Command::Clear {
+                flags: commands::clear::DEPTH,
+                color: [0.0; 4],
+                depth: 0.5,
+                stencil: 0,
+            },
+        ]);
+        assert_eq!(renderer.submit_count(), before);
+
+        // Next frame's BeginFrame must flush the deferred offscreen batch before resetting
+        // `depth_target`, then defer the new frame until EndFrame.
+        renderer.execute(vec![
+            Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            Command::EndFrame,
+        ]);
+        assert_eq!(
+            renderer.submit_count(),
+            before + 2,
+            "BeginFrame must flush prior deferred offscreen work before starting the new frame"
+        );
     }
 }

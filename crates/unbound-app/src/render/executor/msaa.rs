@@ -197,7 +197,12 @@ impl UnityRenderer {
                 .any(|texture| *texture == source);
             if !remains {
                 if let Some(copies) = self.resolve_msaa_source(&source, false) {
-                    operations.extend(copies.map(Op::Copy));
+                    for copy in copies {
+                        self.pending_texture_storage.insert(copy.source.clone());
+                        self.pending_texture_storage
+                            .insert(copy.destination.clone());
+                        operations.push(Op::Copy(copy));
+                    }
                 }
             }
         }
