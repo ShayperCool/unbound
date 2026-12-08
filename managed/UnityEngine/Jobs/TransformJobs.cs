@@ -527,7 +527,7 @@ namespace Unbound.Runtime.Jobs
             public int Count;
             public int RefCount;
             public int UniqueHeaderCount;
-            public IntPtr OwnerHandle; // GCHandle of TransformAccessArrayData while cached
+            public IntPtr TransformsHandle; // GCHandle of snapshotted Transform[] kept alive until RefCount == 0
             public int SortedToUserOffset;
             public int AccessOffset;
             public int UniqueHeadersOffset;
@@ -584,6 +584,18 @@ namespace Unbound.Runtime.Jobs
             data.m_Self.Free();
         }
 
+        static void FreeSnapshot(SnapshotHeader* header)
+        {
+            header->Magic = 0;
+            if (header->TransformsHandle != IntPtr.Zero)
+            {
+                var handle = GCHandle.FromIntPtr(header->TransformsHandle);
+                header->TransformsHandle = IntPtr.Zero;
+                if (handle.IsAllocated) handle.Free();
+            }
+            NativeMemory.AlignedFree((byte*)header - JobDataPairSize);
+        }
+
         void ReleaseCachedSnapshot()
         {
             var snap = m_CachedSnapshot;
@@ -593,12 +605,8 @@ namespace Unbound.Runtime.Jobs
             m_CachedTopologyVersion = -1;
             m_Dirty = true;
             var header = (SnapshotHeader*)(snap + JobDataPairSize);
-            header->OwnerHandle = IntPtr.Zero;
             if (Interlocked.Decrement(ref header->RefCount) == 0)
-            {
-                header->Magic = 0;
-                NativeMemory.AlignedFree(snap);
-            }
+                FreeSnapshot(header);
         }
 
         internal int Count => m_Transforms.Count;
@@ -734,7 +742,8 @@ namespace Unbound.Runtime.Jobs
             header->Count = count;
             header->RefCount = 1; // owned by TransformAccessArrayData
             header->UniqueHeaderCount = uniqueCount;
-            header->OwnerHandle = GCHandle.ToIntPtr(m_Self);
+            var snapTransforms = count > 0 ? m_Transforms.ToArray() : Array.Empty<UnityEngine.Transform>();
+            header->TransformsHandle = count > 0 ? GCHandle.ToIntPtr(GCHandle.Alloc(snapTransforms)) : IntPtr.Zero;
             header->SortedToUserOffset = sortedToUserOffset;
             header->AccessOffset = accessOffset;
             header->UniqueHeadersOffset = uniqueHeadersOffset;
@@ -803,7 +812,7 @@ namespace Unbound.Runtime.Jobs
             for (int i = 0; i < count; i++)
             {
                 var h = (TransformHierarchyHeader*)uniqueHeaders[i];
-                if (h != null && (h->Flags & TransformHierarchyHeader.HierarchyFlagDirty) != 0)
+                if (h != null && (Volatile.Read(ref h->Flags) & (TransformHierarchyHeader.HierarchyFlagDirty | TransformHierarchyHeader.HierarchyFlagPropagating)) != 0)
                     TransformWorldNative.PropagateHierarchy(h, measured);
             }
         }
@@ -817,50 +826,37 @@ namespace Unbound.Runtime.Jobs
             if (header == null || header->Magic != Magic) return;
 
             int isReadOnly = *(int*)((byte*)jobData + IntPtr.Size);
-            if (isReadOnly == 0 && header->OwnerHandle != IntPtr.Zero)
+            if (isReadOnly == 0 && header->TransformsHandle != IntPtr.Zero)
             {
-                var handle = GCHandle.FromIntPtr(header->OwnerHandle);
-                if (handle.IsAllocated && handle.Target is TransformAccessArrayData owner)
-                    owner.NotifyPostJobListeners();
+                var handle = GCHandle.FromIntPtr(header->TransformsHandle);
+                if (handle.IsAllocated && handle.Target is UnityEngine.Transform[] snapTransforms)
+                    NotifyPostJobListeners(snapTransforms);
             }
 
             if (Interlocked.Decrement(ref header->RefCount) == 0)
-            {
-                header->Magic = 0;
-                NativeMemory.AlignedFree((byte*)header - JobDataPairSize);
-            }
+                FreeSnapshot(header);
         }
 
-        void NotifyPostJobListeners()
+        static void NotifyPostJobListeners(UnityEngine.Transform[] transforms)
         {
             bool dispatch = ObjectDispatch.HasTransformTracking;
             bool motion = FrameBuilder.IsMotionSeeded;
-            for (int i = 0; i < m_Transforms.Count; i++)
+            for (int i = 0; i < transforms.Length; i++)
             {
-                var t = m_Transforms[i];
+                var t = transforms[i];
                 if ((object)t == null || t.m_Destroyed || t.m_Header == null) continue;
                 var h = t.m_Header;
-                if ((h->Flags & TransformHierarchyHeader.HierarchyFlagJobWritten) == 0) continue;
+                if ((Volatile.Read(ref h->Flags) & TransformHierarchyHeader.HierarchyFlagJobWritten) == 0) continue;
                 int slot = t.m_Slot;
-                if ((h->NodeFlags[slot] & TransformHierarchyHeader.NodeFlagJobWritten) == 0) continue;
-                h->NodeFlags[slot] &= ~TransformHierarchyHeader.NodeFlagJobWritten;
-                if (!t.m_PendingDirty) t.QueuePendingDirty();
-                if (t is UnityEngine.RectTransform rt)
-                {
-                    var lp = h->LocalPos[slot];
-                    var reference = rt.AnchorReference();
-                    rt.m_AnchoredPosition = new UnityEngine.Vector2(lp.x - reference.x, lp.y - reference.y);
-                    rt.m_LocalPosition = lp;
-                    rt.OnLocalChanged();
-                }
-                if (dispatch) ObjectDispatch.TransformChanged(t);
-                if (motion) FrameBuilder.MarkMotionTransformDirty(t);
+                if ((Volatile.Read(ref h->NodeFlags[slot]) & TransformHierarchyHeader.NodeFlagJobWritten) == 0) continue;
+                Interlocked.And(ref h->NodeFlags[slot], ~TransformHierarchyHeader.NodeFlagJobWritten);
+                t.OnJobWriteComplete(dispatch, motion);
             }
-            for (int i = 0; i < m_Transforms.Count; i++)
+            for (int i = 0; i < transforms.Length; i++)
             {
-                var t = m_Transforms[i];
+                var t = transforms[i];
                 if ((object)t != null && !t.m_Destroyed && t.m_Header != null)
-                    t.m_Header->Flags &= ~TransformHierarchyHeader.HierarchyFlagJobWritten;
+                    Interlocked.And(ref t.m_Header->Flags, ~TransformHierarchyHeader.HierarchyFlagJobWritten);
             }
         }
 

@@ -197,8 +197,9 @@ extern "C" fn propagate_hierarchy(header: *mut TransformHierarchyHeader, measure
     if header.is_null() {
         return;
     }
-    // SAFETY: caller has exclusive write access to `header`.
-    unsafe { hierarchy::propagate_hierarchy(&mut *header, measured != 0) };
+    // SAFETY: `header` is live and structurally immutable; concurrent callers serialize via
+    // `HIERARCHY_FLAG_PROPAGATING` with acquire/release ordering.
+    unsafe { hierarchy::propagate_hierarchy_concurrent(header, measured != 0) };
 }
 
 extern "C" fn propagate_all(measured: i32, include_rect: i32) -> u32 {

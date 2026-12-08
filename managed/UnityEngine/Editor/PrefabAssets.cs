@@ -1708,10 +1708,10 @@ namespace Unbound.Runtime
                 target.m_Transform.m_Children.AddRange(children);
             }
             Structure(from, asset);
+            asset.transform.root.RebuildNativeHierarchyWithUnkept(allBefore, keptGos);
             foreach (var oldGo in allBefore)
                 if (oldGo != null && !oldGo.m_Destroyed && !keptGos.Contains(oldGo))
                     Object.DestroyImmediate(oldGo, true);
-            asset.transform.root.RebuildNativeHierarchy();
 
             Object ToAsset(Object x)
             {

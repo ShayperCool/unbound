@@ -406,3 +406,54 @@ fn large_hierarchy_partial_read_then_full_propagation() {
         hierarchy::destroy_header(h);
     }
 }
+
+#[test]
+fn concurrent_read_only_propagation_serializes_cleanly() {
+    use std::sync::{Arc, Barrier};
+
+    unsafe {
+        let h = hierarchy::create_root(false, 1, 256);
+        for i in 1..256 {
+            hierarchy::append_node(
+                &mut *h,
+                (i - 1) / 2,
+                [1.0, 0.5, -0.25],
+                math::QUAT_IDENTITY,
+                [1.0; 3],
+                0,
+                0,
+                0,
+                i + 1,
+            );
+        }
+
+        let raw = h as usize;
+        for round in 0..16 {
+            let offset = round as f32 * 3.0;
+            *(*h).local_pos = [offset, 0.0, 0.0];
+            hierarchy::mark_subtree_dirty(&mut *h, 0, true);
+
+            let barrier = Arc::new(Barrier::new(8));
+            let mut handles = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let ptr = raw as *mut hierarchy::TransformHierarchyHeader;
+                    b.wait();
+                    hierarchy::propagate_hierarchy_concurrent(ptr, true);
+                    assert_eq!((*ptr).flags & HIERARCHY_FLAG_DIRTY, 0);
+                    assert_eq!(*(*ptr).node_flags.add(255) & NODE_FLAG_WORLD_DIRTY, 0);
+                    // Depth of node 255 in binary heap `(i-1)/2`: 255->127->63->31->15->7->3->1->0 (depth 8).
+                    let wp = *(*ptr).world_pos.add(255);
+                    assert!((wp[0] - (offset + 8.0)).abs() < 1e-5);
+                    assert!((wp[1] - 4.0).abs() < 1e-5);
+                    assert!((wp[2] - (-2.0)).abs() < 1e-5);
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        }
+        hierarchy::destroy_header(h);
+    }
+}

@@ -142,13 +142,19 @@ namespace UnityEngine
             int oldCount = (int)h->Count;
             if (oldCount <= 0) return;
             int[] rented = null;
-            Span<int> map = oldCount <= 256 ? stackalloc int[oldCount] : (rented = System.Buffers.ArrayPool<int>.Shared.Rent(oldCount)).AsSpan(0, oldCount);
-            fixed (int* mapPtr = map)
+            try
             {
-                TransformWorldNative.CompactAndReserve(h, targetCapacity, mapPtr);
+                Span<int> map = oldCount <= 256 ? stackalloc int[oldCount] : (rented = System.Buffers.ArrayPool<int>.Shared.Rent(oldCount)).AsSpan(0, oldCount);
+                fixed (int* mapPtr = map)
+                {
+                    TransformWorldNative.CompactAndReserve(h, targetCapacity, mapPtr);
+                }
+                ApplySlotRemap(h, map);
             }
-            ApplySlotRemap(h, map);
-            if (rented != null) System.Buffers.ArrayPool<int>.Shared.Return(rented);
+            finally
+            {
+                if (rented != null) System.Buffers.ArrayPool<int>.Shared.Return(rented);
+            }
         }
 
         void ApplySlotRemap(TransformHierarchyHeader* expectedHeader, ReadOnlySpan<int> map)
@@ -164,18 +170,26 @@ namespace UnityEngine
 
         /// <summary>Rebuilds this root's native SoA hierarchy from its current managed tree in
         /// topological pre-order DFS (used by scene loading, cloning, and bulk editor edits).</summary>
-        internal void RebuildNativeHierarchy(int explicitCapacity = -1)
+        internal void RebuildNativeHierarchy(int explicitCapacity = -1) =>
+            RebuildNativeHierarchyCore(explicitCapacity, unkeptCandidates: null, keptSet: null);
+
+        /// <summary>Rebuilds this root's native SoA hierarchy while atomically detaching unkept
+        /// GameObjects from a prefab structural sync before those unkept objects are destroyed.</summary>
+        internal void RebuildNativeHierarchyWithUnkept(
+            System.Collections.Generic.List<GameObject> unkeptCandidates,
+            System.Collections.Generic.HashSet<GameObject> keptSet) =>
+            RebuildNativeHierarchyCore(-1, unkeptCandidates, keptSet);
+
+        void RebuildNativeHierarchyCore(
+            int explicitCapacity,
+            System.Collections.Generic.List<GameObject> unkeptCandidates,
+            System.Collections.Generic.HashSet<GameObject> keptSet)
         {
             SyncJobs();
             int total = CountSubtree();
             uint targetCap = (uint)Math.Max(1, explicitCapacity > 0 ? Math.Max(explicitCapacity, total) : total);
-            var rootHeader = m_Header;
-            if (rootHeader == null)
-            {
-                rootHeader = TransformWorldNative.CreateRoot(this is RectTransform, m_InstanceID, targetCap);
-                m_Header = rootHeader;
-                m_Slot = 0;
-            }
+
+            // Snapshot root local fields BEFORE allocating a new header if this root was deferred/detached.
             var rootPos = m_LocalPosition;
             var rootRot = m_LocalRotation;
             var rootScale = m_LocalScale;
@@ -184,11 +198,44 @@ namespace UnityEngine
             uint rootFlags = (m_HasChanged ? TransformHierarchyHeader.NodeFlagHasChanged : 0u)
                 | (this is RectTransform ? TransformHierarchyHeader.NodeFlagIsRect : 0u);
 
-            // Two-pass detachment: snapshot every child's local fields while all foreign headers
-            // are still live, then release foreign headers once (preventing UAF or double-free).
+            var rootHeader = m_Header;
+            if (rootHeader == null)
+            {
+                rootHeader = TransformWorldNative.CreateRoot(this is RectTransform, m_InstanceID, targetCap);
+                m_Header = rootHeader;
+                m_Slot = 0;
+                GC.ReRegisterForFinalize(this);
+            }
+
+            // Two-pass detachment: snapshot every child's local fields (and any unkept transforms from
+            // structural edits) while all foreign headers are still live, then release foreign headers
+            // once (preventing UAF, double-free, or stale-parent tombstoning).
             System.Collections.Generic.List<(nint Header, int Slot)> foreign = null;
             for (int i = 0; i < m_Children.Count; i++)
                 m_Children[i].SnapshotAndCollectForeignHeaders(rootHeader, ref foreign);
+
+            if (unkeptCandidates != null)
+            {
+                for (int i = 0; i < unkeptCandidates.Count; i++)
+                {
+                    var oldGo = unkeptCandidates[i];
+                    if (oldGo == null || oldGo.m_Destroyed || (keptSet != null && keptSet.Contains(oldGo)))
+                        continue;
+                    var oldT = oldGo.m_Transform;
+                    if (oldT == null) continue;
+                    var oldH = oldT.m_Header;
+                    if (oldH != null)
+                    {
+                        int oldSlot = oldT.m_Slot;
+                        oldT.DetachNodeOnly();
+                        if (oldH != rootHeader)
+                        {
+                            foreign ??= new System.Collections.Generic.List<(nint, int)>();
+                            foreign.Add(((nint)oldH, oldSlot));
+                        }
+                    }
+                }
+            }
 
             if (foreign != null)
             {
@@ -244,6 +291,7 @@ namespace UnityEngine
                 int oldSlot = m_Slot;
                 m_Header = null;
                 m_Slot = -1;
+                if (oldSlot == 0) GC.SuppressFinalize(this);
                 if (oldH != keepHeader)
                 {
                     foreign ??= new System.Collections.Generic.List<(nint, int)>();
@@ -296,7 +344,7 @@ namespace UnityEngine
             m_HierarchyStorageReleased = true;
             m_HierarchyCapacity = 0;
             m_AllocatedHierarchy = false;
-            DetachNodeOnly();
+            ReleaseNativeSlotOnDestroy();
         }
 
         void DetachNodeOnly()
@@ -310,8 +358,10 @@ namespace UnityEngine
             m_DetachedVersion = h->Versions[m_Slot];
             m_DetachedPoseVersion = h->PoseVersions[m_Slot];
             m_DetachedHasChanged = (h->NodeFlags[m_Slot] & TransformHierarchyHeader.NodeFlagHasChanged) != 0;
+            bool wasRoot = m_Slot == 0;
             m_Header = null;
             m_Slot = -1;
+            if (wasRoot) GC.SuppressFinalize(this);
         }
 
         void SnapshotAndClearSubtreePointers()
@@ -400,6 +450,7 @@ namespace UnityEngine
                 var newH = TransformWorldNative.CreateRoot(this is RectTransform, m_InstanceID, (uint)subCount);
                 TransformWorldNative.ResetForRebuild(newH, (uint)subCount);
                 AppendLiveSubtreeTo(newH, -1);
+                GC.ReRegisterForFinalize(this);
 
                 if (oldH != null)
                 {
@@ -435,6 +486,7 @@ namespace UnityEngine
                     destH->ParentIdx[oldSlot] = parentSlot;
                     destH->NodeFlags[parentSlot] |= TransformHierarchyHeader.NodeFlagHasChildren;
                     destH->HierarchyVersion++;
+                    TransformWorldNative.BumpTopologyVersion();
                     return;
                 }
                 // `parentSlot > oldSlot`: rebuild `destRoot` cleanly in pre-order preserving exact capacity.
@@ -456,7 +508,8 @@ namespace UnityEngine
                 }
                 else
                 {
-                    uint nextCap = neededLive * 2;
+                    ulong doubled = Math.Min((ulong)neededLive * 2UL, (ulong)int.MaxValue);
+                    uint nextCap = (uint)Math.Max((ulong)neededLive, doubled);
                     if (destH->Count > destH->LiveCount)
                     {
                         destRoot.CompactNativeHierarchy(nextCap);
@@ -475,7 +528,10 @@ namespace UnityEngine
             if (oldH != null)
             {
                 if (oldSlot == 0)
+                {
+                    GC.SuppressFinalize(this);
                     TransformWorldNative.DestroyHierarchy(oldH);
+                }
                 else
                 {
                     TransformWorldNative.TombstoneSubtree(oldH, (uint)oldSlot);
@@ -502,6 +558,8 @@ namespace UnityEngine
                 previous.DetachNodeOnly();
                 m_Header = prevHeader;
                 m_Slot = prevSlot;
+                if (prevSlot == 0) GC.ReRegisterForFinalize(this);
+                else GC.SuppressFinalize(this);
                 prevHeader->InstanceIds[prevSlot] = m_InstanceID;
                 if (this is RectTransform)
                 {

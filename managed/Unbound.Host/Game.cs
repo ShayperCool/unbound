@@ -560,6 +560,8 @@ public static unsafe class Game
         try
         {
             PlayerLoopDriver.Quit();
+            UnityEngine.Transform.SyncJobs();
+            TransformWorldNative.DrainLeakedHeaders();
         }
         catch (Exception e)
         {

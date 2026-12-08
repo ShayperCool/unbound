@@ -59,10 +59,11 @@ namespace UnityEngine
 
         public Vector2 anchoredPosition
         {
-            get { MainThreadCheck.Check("get_anchoredPosition"); return m_AnchoredPosition; }
+            get { MainThreadCheck.Check("get_anchoredPosition"); SyncJobs(); return m_AnchoredPosition; }
             set
             {
                 MainThreadCheck.Check("set_anchoredPosition");
+                SyncJobs();
                 if (m_AnchoredPosition != value)
                 {
                     m_AnchoredPosition = value;
@@ -243,6 +244,7 @@ namespace UnityEngine
         /// <summary>The rect may have changed: move dependents and tell the scripts whose rect did.</summary>
         internal void DimensionsChanged(bool layoutChanged = true)
         {
+            SyncJobs();
             MarkChanged(layoutChanged, deferDirty: false);
         }
 

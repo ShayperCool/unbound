@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using UnityEngine;
 
 namespace Unbound.Runtime
@@ -26,6 +28,7 @@ namespace Unbound.Runtime
         internal const uint HierarchyFlagManagedFallback = 1u << 3;
         internal const uint HierarchyFlagPartialRead = 1u << 4;
         internal const uint HierarchyFlagJobWritten = 1u << 5;
+        internal const uint HierarchyFlagPropagating = 1u << 6;
 
         internal uint Count;
         internal uint Capacity;
@@ -64,14 +67,14 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, uint> TombstoneSubtree;
         internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, int*, void> CompactAndReserve;
         internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, void> ResetForRebuild;
-        internal delegate* unmanaged[Cdecl, SuppressGCTransition]<TransformHierarchyHeader*, uint, int, void> MarkSubtreeDirty;
-        internal delegate* unmanaged[Cdecl, SuppressGCTransition]<TransformHierarchyHeader*, uint, int, void> EnsureWorld;
-        internal delegate* unmanaged[Cdecl, SuppressGCTransition]<TransformHierarchyHeader*, int, void> PropagateHierarchy;
+        internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, int, void> MarkSubtreeDirty;
+        internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, int, void> EnsureWorld;
+        internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, int, void> PropagateHierarchy;
         internal delegate* unmanaged[Cdecl]<int, int, uint> PropagateAll;
-        internal delegate* unmanaged[Cdecl, SuppressGCTransition]<TransformHierarchyHeader*, uint, float*, void> WorldToLocalMatrix;
-        internal delegate* unmanaged[Cdecl, SuppressGCTransition]<TransformHierarchyHeader*, uint, float*, float*, void> TransformPoint;
-        internal delegate* unmanaged[Cdecl, SuppressGCTransition]<TransformHierarchyHeader*, uint, float*, float*, void> InverseTransformPoint;
-        internal delegate* unmanaged[Cdecl, SuppressGCTransition]<TransformHierarchyHeader*, uint, float*, float*, void> InverseHierarchyRotation;
+        internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, float*, void> WorldToLocalMatrix;
+        internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, float*, float*, void> TransformPoint;
+        internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, float*, float*, void> InverseTransformPoint;
+        internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, float*, float*, void> InverseHierarchyRotation;
         internal delegate* unmanaged[Cdecl]<void> ResetAll;
     }
 
@@ -87,6 +90,10 @@ namespace Unbound.Runtime
         // Tracked fallback headers for standalone disconnected processes (`!HasNative`).
         static readonly object s_FallbackLock = new object();
         static readonly List<nint> s_FallbackHeaders = new List<nint>();
+        static volatile bool s_HasFallbackHeaders;
+        // Root headers enqueued by GC finalizers of abandoned Transforms, drained safely on the main thread.
+        static readonly ConcurrentQueue<nint> s_LeakedHeaders = new ConcurrentQueue<nint>();
+        static volatile bool s_HasLeakedHeaders;
         [ThreadStatic] static byte[] t_SubtreeMarks;
         [ThreadStatic] static Matrix4x4[] t_LocalTrs;
 
@@ -109,8 +116,55 @@ namespace Unbound.Runtime
         static bool IsNativeHeader(TransformHierarchyHeader* header) =>
             s_Api != null && (header->Flags & TransformHierarchyHeader.HierarchyFlagManagedFallback) == 0;
 
+        internal static void EnqueueLeakedHeader(TransformHierarchyHeader* header)
+        {
+            if (header == null) return;
+            s_LeakedHeaders.Enqueue((nint)header);
+            s_HasLeakedHeaders = true;
+        }
+
+        /// <summary>Frees any leaked root headers queued by GC finalizers when no transform jobs are pending.</summary>
+        internal static void DrainLeakedHeaders()
+        {
+            if (!s_HasLeakedHeaders) return;
+            if (Unbound.Runtime.Jobs.JobSystem.TransformJobsPending) return;
+            s_HasLeakedHeaders = false;
+            while (s_LeakedHeaders.TryDequeue(out nint ptr))
+            {
+                if (ptr != 0)
+                    DestroyHierarchy((TransformHierarchyHeader*)ptr);
+            }
+        }
+
+        /// <summary>Frees every registered native and fallback hierarchy. Caller must ensure no live
+        /// managed <see cref="Transform"/> or in-flight job will dereference previously created headers.</summary>
+        internal static void ResetAll()
+        {
+            s_HasLeakedHeaders = false;
+            while (s_LeakedHeaders.TryDequeue(out _)) { }
+            BumpTopologyVersion();
+            var api = s_Api;
+            if (api != null)
+                api->ResetAll();
+            if (s_HasFallbackHeaders)
+            {
+                lock (s_FallbackLock)
+                {
+                    for (int i = 0; i < s_FallbackHeaders.Count; i++)
+                    {
+                        var h = (TransformHierarchyHeader*)s_FallbackHeaders[i];
+                        FreeFallbackSlab(h);
+                        NativeMemory.AlignedFree(h);
+                    }
+                    s_FallbackHeaders.Clear();
+                    s_HasFallbackHeaders = false;
+                }
+            }
+        }
+
         internal static TransformHierarchyHeader* CreateRoot(bool isRect, int instanceId, uint capacity = 1)
         {
+            if (s_HasLeakedHeaders) DrainLeakedHeaders();
             BumpTopologyVersion();
             var api = s_Api;
             if (api != null)
@@ -220,19 +274,20 @@ namespace Unbound.Runtime
 
         internal static uint PropagateAll(bool measured, bool includeRect = false)
         {
+            if (s_HasLeakedHeaders) DrainLeakedHeaders();
             uint total = 0;
             var api = s_Api;
             if (api != null)
                 total += api->PropagateAll(measured ? 1 : 0, includeRect ? 1 : 0);
-            if (s_FallbackHeaders.Count > 0)
+            if (s_HasFallbackHeaders)
             {
                 lock (s_FallbackLock)
                 {
                     for (int i = 0; i < s_FallbackHeaders.Count; i++)
                     {
                         var h = (TransformHierarchyHeader*)s_FallbackHeaders[i];
-                        if ((h->Flags & TransformHierarchyHeader.HierarchyFlagDirty) == 0) continue;
-                        if (!includeRect && (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0) continue;
+                        if ((Volatile.Read(ref h->Flags) & TransformHierarchyHeader.HierarchyFlagDirty) == 0) continue;
+                        if (!includeRect && (Volatile.Read(ref h->Flags) & TransformHierarchyHeader.HierarchyFlagHasRect) != 0) continue;
                         FallbackPropagateHierarchy(h, measured);
                         total++;
                     }
@@ -394,6 +449,7 @@ namespace Unbound.Runtime
             {
                 h->WorldIndex = (uint)s_FallbackHeaders.Count;
                 s_FallbackHeaders.Add((nint)h);
+                s_HasFallbackHeaders = true;
             }
             return h;
         }
@@ -413,6 +469,7 @@ namespace Unbound.Runtime
                         moved->WorldIndex = (uint)idx;
                     }
                     s_FallbackHeaders.RemoveAt(last);
+                    s_HasFallbackHeaders = s_FallbackHeaders.Count > 0;
                 }
             }
             FreeFallbackSlab(header);
@@ -459,7 +516,10 @@ namespace Unbound.Runtime
         {
             if (header->Count == header->Capacity)
             {
-                uint nextCap = Math.Max(header->Count + 1, (header->LiveCount + 1) * 2);
+                ulong livePlusOne = (ulong)header->LiveCount + 1UL;
+                ulong doubled = Math.Min(livePlusOne * 2UL, (ulong)int.MaxValue);
+                ulong minNeeded = (ulong)header->Count + 1UL;
+                uint nextCap = (uint)Math.Min(Math.Max(minNeeded, doubled), (ulong)int.MaxValue);
                 FallbackReserve(header, nextCap);
             }
             uint slot = header->Count;
@@ -668,52 +728,80 @@ namespace Unbound.Runtime
         static void FallbackPropagateHierarchy(TransformHierarchyHeader* header, bool measured)
         {
             int count = (int)header->Count;
-            if (count == 0 || (header->Flags & TransformHierarchyHeader.HierarchyFlagDirty) == 0) return;
+            if (count == 0) return;
 
-            var localTrs = t_LocalTrs;
-            if (localTrs == null || localTrs.Length < count)
-                t_LocalTrs = localTrs = new Matrix4x4[Math.Max(count, 64)];
-
-            for (int i = 0; i < count; i++)
+            while (true)
             {
-                uint nf = header->NodeFlags[i];
-                if ((nf & TransformHierarchyHeader.NodeFlagAlive) == 0) continue;
-                int p = header->ParentIdx[i];
-                bool dirty = (nf & TransformHierarchyHeader.NodeFlagWorldDirty) != 0;
-
-                if (dirty || (nf & TransformHierarchyHeader.NodeFlagHasChildren) != 0)
+                uint cur = Volatile.Read(ref header->Flags);
+                if ((cur & TransformHierarchyHeader.HierarchyFlagPropagating) != 0)
                 {
-                    localTrs[i] = !dirty && p < 0
-                        ? header->LocalToWorld[i]
-                        : Matrix4x4.TRS(header->LocalPos[i], header->LocalRot[i], header->LocalScale[i], measured);
+                    Thread.SpinWait(1);
+                    continue;
                 }
-                if (!dirty) continue;
-
-                if (p < 0)
-                {
-                    header->LocalToWorld[i] = localTrs[i];
-                    header->WorldPos[i] = header->LocalPos[i];
-                    header->WorldRot[i] = header->LocalRot[i];
-                }
-                else
-                {
-                    Matrix4x4 mat = localTrs[i];
-                    Quaternion rot = header->LocalRot[i];
-                    Vector3 pos = header->LocalPos[i];
-                    for (int anc = p; anc >= 0; anc = header->ParentIdx[anc])
-                    {
-                        mat = Transform.MultiplyAffine(localTrs[anc], mat);
-                        rot = Transform.MultiplyHierarchyRotation(header->LocalRot[anc], Transform.ReflectRotation(rot, header->LocalScale[anc]));
-                        pos = Transform.RotateHierarchyPoint(header->LocalRot[anc], Vector3.Scale(pos, header->LocalScale[anc])) + header->LocalPos[anc];
-                    }
-                    header->LocalToWorld[i] = mat;
-                    header->WorldRot[i] = rot;
-                    header->WorldPos[i] = pos;
-                }
-                header->WorldLossyScale[i] = Transform.LossyScaleFromWorld(header->WorldRot[i], header->LocalToWorld[i]);
-                header->NodeFlags[i] = nf & ~TransformHierarchyHeader.NodeFlagWorldDirty;
+                if ((cur & TransformHierarchyHeader.HierarchyFlagDirty) == 0)
+                    return;
+                if (Interlocked.CompareExchange(
+                    ref header->Flags,
+                    cur | TransformHierarchyHeader.HierarchyFlagPropagating,
+                    cur) == cur)
+                    break;
             }
-            header->Flags &= ~(TransformHierarchyHeader.HierarchyFlagDirty | TransformHierarchyHeader.HierarchyFlagPartialRead);
+
+            bool completed = false;
+            try
+            {
+                var localTrs = t_LocalTrs;
+                if (localTrs == null || localTrs.Length < count)
+                    t_LocalTrs = localTrs = new Matrix4x4[Math.Max(count, 64)];
+
+                for (int i = 0; i < count; i++)
+                {
+                    uint nf = header->NodeFlags[i];
+                    if ((nf & TransformHierarchyHeader.NodeFlagAlive) == 0) continue;
+                    int p = header->ParentIdx[i];
+                    bool dirty = (nf & TransformHierarchyHeader.NodeFlagWorldDirty) != 0;
+
+                    if (dirty || (nf & TransformHierarchyHeader.NodeFlagHasChildren) != 0)
+                    {
+                        localTrs[i] = !dirty && p < 0
+                            ? header->LocalToWorld[i]
+                            : Matrix4x4.TRS(header->LocalPos[i], header->LocalRot[i], header->LocalScale[i], measured);
+                    }
+                    if (!dirty) continue;
+
+                    if (p < 0)
+                    {
+                        header->LocalToWorld[i] = localTrs[i];
+                        header->WorldPos[i] = header->LocalPos[i];
+                        header->WorldRot[i] = header->LocalRot[i];
+                    }
+                    else
+                    {
+                        Matrix4x4 mat = localTrs[i];
+                        Quaternion rot = header->LocalRot[i];
+                        Vector3 pos = header->LocalPos[i];
+                        for (int anc = p; anc >= 0; anc = header->ParentIdx[anc])
+                        {
+                            mat = Transform.MultiplyAffine(localTrs[anc], mat);
+                            rot = Transform.MultiplyHierarchyRotation(header->LocalRot[anc], Transform.ReflectRotation(rot, header->LocalScale[anc]));
+                            pos = Transform.RotateHierarchyPoint(header->LocalRot[anc], Vector3.Scale(pos, header->LocalScale[anc])) + header->LocalPos[anc];
+                        }
+                        header->LocalToWorld[i] = mat;
+                        header->WorldRot[i] = rot;
+                        header->WorldPos[i] = pos;
+                    }
+                    header->WorldLossyScale[i] = Transform.LossyScaleFromWorld(header->WorldRot[i], header->LocalToWorld[i]);
+                    header->NodeFlags[i] = nf & ~TransformHierarchyHeader.NodeFlagWorldDirty;
+                }
+                completed = true;
+            }
+            finally
+            {
+                uint clearMask = completed
+                    ? ~(TransformHierarchyHeader.HierarchyFlagDirty | TransformHierarchyHeader.HierarchyFlagPartialRead | TransformHierarchyHeader.HierarchyFlagPropagating)
+                    : ~TransformHierarchyHeader.HierarchyFlagPropagating;
+                Interlocked.And(ref header->Flags, clearMask);
+            }
         }
 
         static void FallbackEnsureWorld(TransformHierarchyHeader* header, uint slot, bool measured)

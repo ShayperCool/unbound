@@ -4,6 +4,7 @@ use crate::math;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::RefCell;
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 // Per-node flags stored in `TransformHierarchyHeader::node_flags`.
 pub const NODE_FLAG_WORLD_DIRTY: u32 = 1 << 0;
@@ -19,6 +20,7 @@ pub const HIERARCHY_FLAG_RELEASED: u32 = 1 << 2;
 pub const HIERARCHY_FLAG_MANAGED_FALLBACK: u32 = 1 << 3;
 pub const HIERARCHY_FLAG_PARTIAL_READ: u32 = 1 << 4;
 pub const HIERARCHY_FLAG_JOB_WRITTEN: u32 = 1 << 5;
+pub const HIERARCHY_FLAG_PROPAGATING: u32 = 1 << 6;
 
 const SLAB_ALIGN: usize = 16;
 
@@ -624,24 +626,100 @@ pub unsafe fn mark_subtree_dirty(
 /// Propagates world transforms for every dirty live node in `header` in a single topologically
 /// ordered pass, reusing local TRS matrices across descendants with bit-exact Unity 6000.0 rounding.
 ///
+/// Safe to call concurrently from multiple read-only transform job workers targeting the same
+/// hierarchy: serializes via `HIERARCHY_FLAG_PROPAGATING` with acquire/release ordering before
+/// mutating any column and never forms an aliased `&mut TransformHierarchyHeader`.
+///
+/// # Safety
+/// `header` must point to a live `TransformHierarchyHeader` whose structure (slab pointers and
+/// `count`) is immutable for the duration of the call, and no writer job may concurrently mutate
+/// its local/world columns.
+pub unsafe fn propagate_hierarchy_concurrent(
+    header: *mut TransformHierarchyHeader,
+    measured: bool,
+) {
+    if header.is_null() {
+        return;
+    }
+    // SAFETY: `header` is valid and `flags` is a 4-byte-aligned `u32`.
+    let flags_atomic = unsafe { &*ptr::addr_of!((*header).flags).cast::<AtomicU32>() };
+    loop {
+        let cur = flags_atomic.load(Ordering::Acquire);
+        if (cur & HIERARCHY_FLAG_PROPAGATING) != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        if (cur & HIERARCHY_FLAG_DIRTY) == 0 {
+            return;
+        }
+        if flags_atomic
+            .compare_exchange_weak(
+                cur,
+                cur | HIERARCHY_FLAG_PROPAGATING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            break;
+        }
+    }
+
+    struct PropagateGuard<'a> {
+        flags: &'a AtomicU32,
+        completed: bool,
+    }
+    impl Drop for PropagateGuard<'_> {
+        fn drop(&mut self) {
+            let mask = if self.completed {
+                !(HIERARCHY_FLAG_DIRTY | HIERARCHY_FLAG_PARTIAL_READ | HIERARCHY_FLAG_PROPAGATING)
+            } else {
+                !HIERARCHY_FLAG_PROPAGATING
+            };
+            self.flags.fetch_and(mask, Ordering::Release);
+        }
+    }
+
+    let mut guard = PropagateGuard {
+        flags: flags_atomic,
+        completed: false,
+    };
+    unsafe { propagate_hierarchy_locked(header, measured) };
+    guard.completed = true;
+}
+
+/// Propagates world transforms for every dirty live node in `header` in a single topologically
+/// ordered pass, reusing local TRS matrices across descendants with bit-exact Unity 6000.0 rounding.
+///
 /// # Safety
 /// Caller has exclusive write access to `header`.
 pub unsafe fn propagate_hierarchy(header: &mut TransformHierarchyHeader, measured: bool) {
-    let count = header.count as usize;
-    if count == 0 || (header.flags & HIERARCHY_FLAG_DIRTY) == 0 {
+    if header.count == 0 || (header.flags & HIERARCHY_FLAG_DIRTY) == 0 {
+        return;
+    }
+    unsafe { propagate_hierarchy_locked(header as *mut TransformHierarchyHeader, measured) };
+    header.flags &= !(HIERARCHY_FLAG_DIRTY | HIERARCHY_FLAG_PARTIAL_READ);
+}
+
+/// Performs the topological propagation pass while the caller holds exclusive access to `header`'s
+/// columns (either exclusively or via `HIERARCHY_FLAG_PROPAGATING`). Never forms `&mut` to `header`
+/// itself so concurrent atomic loads on `header.flags` do not alias.
+unsafe fn propagate_hierarchy_locked(header: *mut TransformHierarchyHeader, measured: bool) {
+    let count = unsafe { (*header).count } as usize;
+    if count == 0 {
         return;
     }
 
-    let local_pos = unsafe { std::slice::from_raw_parts(header.local_pos, count) };
-    let local_rot = unsafe { std::slice::from_raw_parts(header.local_rot, count) };
-    let local_scale = unsafe { std::slice::from_raw_parts(header.local_scale, count) };
-    let parents = unsafe { std::slice::from_raw_parts(header.parent_idx, count) };
-    let world_pos = unsafe { std::slice::from_raw_parts_mut(header.world_pos, count) };
-    let world_rot = unsafe { std::slice::from_raw_parts_mut(header.world_rot, count) };
+    let local_pos = unsafe { std::slice::from_raw_parts((*header).local_pos, count) };
+    let local_rot = unsafe { std::slice::from_raw_parts((*header).local_rot, count) };
+    let local_scale = unsafe { std::slice::from_raw_parts((*header).local_scale, count) };
+    let parents = unsafe { std::slice::from_raw_parts((*header).parent_idx, count) };
+    let world_pos = unsafe { std::slice::from_raw_parts_mut((*header).world_pos, count) };
+    let world_rot = unsafe { std::slice::from_raw_parts_mut((*header).world_rot, count) };
     let world_lossy_scale =
-        unsafe { std::slice::from_raw_parts_mut(header.world_lossy_scale, count) };
-    let local_to_world = unsafe { std::slice::from_raw_parts_mut(header.local_to_world, count) };
-    let flags = unsafe { std::slice::from_raw_parts_mut(header.node_flags, count) };
+        unsafe { std::slice::from_raw_parts_mut((*header).world_lossy_scale, count) };
+    let local_to_world = unsafe { std::slice::from_raw_parts_mut((*header).local_to_world, count) };
+    let flags = unsafe { std::slice::from_raw_parts_mut((*header).node_flags, count) };
 
     LOCAL_TRS_SCRATCH.with(|cell| {
         let mut local_trs = cell.borrow_mut();
@@ -718,8 +796,6 @@ pub unsafe fn propagate_hierarchy(header: &mut TransformHierarchyHeader, measure
             flags[i] = nf & !NODE_FLAG_WORLD_DIRTY;
         }
     });
-
-    header.flags &= !(HIERARCHY_FLAG_DIRTY | HIERARCHY_FLAG_PARTIAL_READ);
 }
 
 /// Ensures `slot` has up-to-date cached world state (`world_pos`, `world_rot`, `world_lossy_scale`,

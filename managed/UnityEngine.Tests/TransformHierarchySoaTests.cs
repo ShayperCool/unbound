@@ -312,5 +312,116 @@ namespace UnityEngine.Tests
                     if (gos[i]) Object.DestroyImmediate(gos[i]);
             }
         }
+
+        struct NoOpJob : IJob
+        {
+            public void Execute() { }
+        }
+
+        [Fact]
+        public void ConcurrentFanOutReadOnlyJobsAndDisposedWriteArrayDeliverListenersAndPoseUpdates()
+        {
+            var rootGo = new GameObject("fanRoot");
+            var childGo = new GameObject("fanChild");
+            var rectGo = new GameObject("fanRect");
+            var unrelatedGo = new GameObject("unrelated");
+            try
+            {
+                var root = rootGo.transform;
+                var child = childGo.transform;
+                var rect = rectGo.AddComponent<RectTransform>();
+                child.SetParent(root, false);
+                rect.SetParent(root, false);
+                root.localPosition = new Vector3(1f, 0f, 0f);
+                child.localPosition = new Vector3(2f, 0f, 0f);
+                rect.anchoredPosition = new Vector2(3f, 4f);
+
+                // 1. Dispose TransformAccessArray while write job is in flight; fan out two concurrent
+                //    ScheduleReadOnly jobs sharing the same dirty hierarchy via dependsOn.
+                var writeArr = new TransformAccessArray(new Transform[] { root, rect });
+                using var readArr = new TransformAccessArray(new Transform[] { root, child, rect });
+                using var outA = new NativeArray<Vector3>(3, Allocator.TempJob);
+                using var outB = new NativeArray<Vector3>(3, Allocator.TempJob);
+
+                var writeHandle = new WriteJob { Offset = 5f }.Schedule(writeArr);
+                // Mutate & dispose writeArr while writeHandle is still in flight.
+                writeArr.RemoveAtSwapBack(0);
+                writeArr.Dispose();
+
+                var readA = new ReadJob { Positions = outA }.ScheduleReadOnly(readArr, 1, writeHandle);
+                var readB = new ReadJob { Positions = outB }.ScheduleReadOnly(readArr, 1, writeHandle);
+                JobHandle.CombineDependencies(readA, readB).Complete();
+
+                // Both concurrent readers must observe exact propagated world poses.
+                Assert.Equal(new Vector3(6f, 0f, 0f), outA[0]);
+                Assert.Equal(new Vector3(8f, 0f, 0f), outA[1]);
+                Assert.Equal(new Vector3(14f, 4f, 0f), outA[2]);
+                for (int i = 0; i < 3; i++)
+                    Assert.Equal(outA[i], outB[i]);
+
+                // Post-job listener ran despite RemoveAtSwapBack + Dispose: RectTransform synced,
+                // job-written flags cleared, and reverting localPosition bumps PoseVersion.
+                Assert.Equal(8f, rect.anchoredPosition.x, 4);
+                Assert.Equal(0u, root.m_Header->Flags & TransformHierarchyHeader.HierarchyFlagJobWritten);
+                Assert.Equal(0u, root.m_Header->NodeFlags[root.m_Slot] & TransformHierarchyHeader.NodeFlagJobWritten);
+                int poseVerAfterJob = root.m_PoseVersion;
+                root.localPosition = new Vector3(1f, 0f, 0f);
+                Assert.True(root.m_PoseVersion > poseVerAfterJob);
+
+                // 2. Unrelated pending transform job + non-transform IJob dependency must NOT skip
+                //    RectTransform SoA sync on another TransformAccessArray.
+                rect.anchoredPosition = new Vector2(20f, -5f);
+                using var unrelatedArr = new TransformAccessArray(new Transform[] { unrelatedGo.transform });
+                var unrelatedJob = new WriteJob { Offset = 1f }.Schedule(unrelatedArr);
+                var noop = new NoOpJob().Schedule();
+                var readAfterNoop = new ReadJob { Positions = outA }.ScheduleReadOnly(readArr, 1, noop);
+                readAfterNoop.Complete();
+                unrelatedJob.Complete();
+                Assert.Equal(21f, outA[2].x, 4);
+                Assert.Equal(-5f, outA[2].y, 4);
+            }
+            finally
+            {
+                if (rootGo) Object.DestroyImmediate(rootGo);
+                if (unrelatedGo) Object.DestroyImmediate(unrelatedGo);
+            }
+        }
+
+        sealed class ReparentOnDestroy : MonoBehaviour
+        {
+            public Transform TargetParent;
+            void OnDestroy()
+            {
+                if (TargetParent != null) transform.SetParent(TargetParent, false);
+            }
+        }
+
+        [Fact]
+        public void ReparentingDescendantDuringOnDestroyLeavesNoGhostNativeSlot()
+        {
+            var victimRoot = new GameObject("victimRoot");
+            var child = new GameObject("victimChild");
+            var otherRoot = new GameObject("otherRoot");
+            try
+            {
+                child.transform.SetParent(victimRoot.transform, false);
+                var hook = child.AddComponent<ReparentOnDestroy>();
+                hook.TargetParent = otherRoot.transform;
+
+                var otherHeader = otherRoot.transform.m_Header;
+                Assert.Equal(1u, otherHeader->LiveCount);
+
+                Object.DestroyImmediate(victimRoot);
+
+                // `child` was reparented to `otherRoot` in OnDestroy, then destroyed by DestroyGameObject.
+                // `ReleaseHierarchyStorage` must have tombstoned its slot so `otherRoot` has LiveCount == 1.
+                Assert.Equal(1u, otherRoot.transform.m_Header->LiveCount);
+            }
+            finally
+            {
+                if (victimRoot) Object.DestroyImmediate(victimRoot);
+                if (otherRoot) Object.DestroyImmediate(otherRoot);
+            }
+        }
     }
 }

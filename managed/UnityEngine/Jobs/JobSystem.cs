@@ -487,11 +487,27 @@ namespace Unbound.Runtime.Jobs
         /// <summary>The participants' ranges PrepareRanges computes, reused by the thread.</summary>
         [ThreadStatic] static List<(int Begin, int End)> t_Chunks;
 
+        static bool HasPendingTransformWriteDependency(JobRecord[] dependencies)
+        {
+            for (int i = 0; i < dependencies.Length; i++)
+                if (HasPendingTransformWriteDependency(dependencies[i])) return true;
+            return false;
+        }
+
+        static bool HasPendingTransformWriteDependency(JobRecord record)
+        {
+            if (record == null || record.Synced) return false;
+            if (record.Transform && !record.TransformReadOnly) return true;
+            for (int i = 0; i < record.Dependencies.Length; i++)
+                if (HasPendingTransformWriteDependency(record.Dependencies[i])) return true;
+            return false;
+        }
+
         static void PrepareRanges(JobRecord record, Kind kind, ScheduleMode mode, int arrayLength, int batchSize, IntPtr transforms)
         {
             record.Transform = kind == Kind.Transform || kind == Kind.TransformReadOnly;
             record.TransformReadOnly = kind == Kind.TransformReadOnly;
-            bool hasPendingTransformDep = record.Dependencies.Length > 0 && TransformJobsPending;
+            bool hasPendingTransformDep = record.Dependencies.Length > 0 && HasPendingTransformWriteDependency(record.Dependencies);
             List<(int Begin, int End)> chunks;
             int total;
             if (kind == Kind.Single)

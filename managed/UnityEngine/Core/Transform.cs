@@ -136,8 +136,24 @@ namespace UnityEngine
 
         protected Transform()
         {
+            if (ComponentFactory.IsDeserializing)
+            {
+                m_Slot = -1;
+                GC.SuppressFinalize(this);
+                return;
+            }
             m_Header = TransformWorldNative.CreateRoot(this is RectTransform, m_InstanceID, 1);
             m_Slot = 0;
+        }
+
+        ~Transform()
+        {
+            var h = m_Header;
+            if (h != null && m_Slot == 0)
+            {
+                m_Header = null;
+                TransformWorldNative.EnqueueLeakedHeader(h);
+            }
         }
 
         internal override void OnHideFlagsChanged(HideFlags previous)
@@ -230,7 +246,7 @@ namespace UnityEngine
 
         public Vector3 localEulerAngles
         {
-            get => m_LocalRotation.eulerAngles;
+            get { SyncJobs(); return m_LocalRotation.eulerAngles; }
             set => localRotation = Quaternion.Euler(value);
         }
 
@@ -264,6 +280,7 @@ namespace UnityEngine
         /// tests/projects/runtimeapis transform.*euler_order*).</summary>
         internal Vector3 GetLocalEulerAngles(RotationOrder order)
         {
+            SyncJobs();
             const float gimbalLock = 0.999998f;
             var (i, j, k) = RotationAxes(order);
             Quaternion r = m_LocalRotation;
@@ -475,8 +492,8 @@ namespace UnityEngine
 
         public bool hasChanged
         {
-            get => m_HasChanged;
-            set => m_HasChanged = value;
+            get { SyncJobs(); return m_HasChanged; }
+            set { SyncJobs(); m_HasChanged = value; }
         }
 
         public void SetPositionAndRotation(Vector3 position, Quaternion rotation)
@@ -489,6 +506,7 @@ namespace UnityEngine
         public void SetLocalPositionAndRotation(Vector3 localPosition, Quaternion localRotation)
         {
             MainThreadCheck.Check("SetLocalPositionAndRotation");
+            SyncJobs();
             m_LocalRotation = Compat.TransformLocalPoseMatrixMeasured
                 ? NormalizeParentingRotation(localRotation)
                 : QuaternionMath.Normalize(localRotation);
@@ -850,6 +868,52 @@ namespace UnityEngine
             for (int i = 0; i < m_Children.Count; i++)
                 m_Children[i].MarkParentChangedDetached(poseChanged);
             // Dimension listeners can read world matrices on this branch's descendants.
+            OnParentChanged();
+        }
+
+        internal void OnJobWriteComplete(bool dispatch, bool motion)
+        {
+            var h = m_Header;
+            if (h == null) return;
+            if (this is RectTransform rt)
+            {
+                var lp = h->LocalPos[m_Slot];
+                var reference = rt.AnchorReference();
+                rt.m_AnchoredPosition = new Vector2(lp.x - reference.x, lp.y - reference.y);
+                rt.m_LocalPosition = lp;
+            }
+            if (Unbound.Runtime.PrefabRecordTiming.Quiet == 0)
+            {
+                if (m_ChangeStamp == 0) m_HasTakenPose = false;
+                else if (m_ChangeStamp < Unbound.Runtime.PrefabRecordTiming.TransformsTaken)
+                {
+                    m_TakenPose = m_PoseAfterChange;
+                    m_HasTakenPose = true;
+                }
+                m_ChangeStamp = Unbound.Runtime.PrefabRecordTiming.Stamp;
+            }
+            m_PoseParent = m_Parent;
+            m_PoseAfterChange = CurrentPose();
+            if (!m_PendingDirty) QueuePendingDirty();
+            if (dispatch) ObjectDispatch.TransformChanged(this);
+            if (motion) FrameBuilder.MarkMotionTransformDirty(this);
+            bool hasRect = (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0;
+            if (m_Children.Count > 0)
+            {
+                if (dispatch)
+                    for (int i = 0; i < m_Children.Count; i++) m_Children[i].NotifyObjectDispatchSubtree();
+                if (motion)
+                    for (int i = 0; i < m_Children.Count; i++) m_Children[i].NotifyMotionSubtree();
+                if (hasRect)
+                    for (int i = 0; i < m_Children.Count; i++) m_Children[i].NotifyRectParentChangedSubtree();
+            }
+            OnLocalChanged();
+        }
+
+        void NotifyRectParentChangedSubtree()
+        {
+            for (int i = 0; i < m_Children.Count; i++)
+                m_Children[i].NotifyRectParentChangedSubtree();
             OnParentChanged();
         }
 

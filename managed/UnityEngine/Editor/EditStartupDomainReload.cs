@@ -404,6 +404,8 @@ namespace UnityEditor
             Unity.CodeEditor.CodeEditor.ClearDomainState(oldContext);
             UnityEditor.Remote.GenericRemote.ClearDomainState(oldContext);
             UnityEditor.PackageManager.UI.PackageManagerExtensions.ClearDomainState(oldContext);
+            UnityEngine.Transform.SyncJobs();
+            Unbound.Runtime.TransformWorldNative.DrainLeakedHeaders();
             Unbound.Runtime.Jobs.JobSystem.ClearDomainState(oldContext);
             UnityEngine.UIElements.ConverterGroups.ClearDomainCaches(oldContext);
             Unity.Properties.TypeConversion.ClearDomainCaches(oldContext);
