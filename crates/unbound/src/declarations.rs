@@ -732,7 +732,8 @@ impl State {
         name: &str,
         tracker: &mut EvalTracker,
     ) -> Option<ShaderLab> {
-        self.project_get_tracked_at(inputs, name, tracker, 0)
+        let mut expanded_donors = HashMap::new();
+        self.project_get_tracked_at(inputs, name, tracker, 0, &mut expanded_donors)
     }
 
     fn project_get_tracked_at(
@@ -741,6 +742,7 @@ impl State {
         name: &str,
         tracker: &mut EvalTracker,
         use_pass_depth: u32,
+        expanded_donors: &mut HashMap<String, u32>,
     ) -> Option<ShaderLab> {
         let lab = self.project(inputs).get(name).cloned();
         let path = lab.as_ref().map(|l| l.path.clone());
@@ -749,23 +751,36 @@ impl State {
             tracker.record_file(&p, &mut self.file_hashes);
         }
         // `ShaderIndex::get` runs `filter_use_pass_siblings` on mixed SubShaders (moving matching
-        // `UsePass` entries into `sub.dropped`) and resolves `UsePass` donors up to depth 5.
-        // Track those donor shaders here so an early fixed error on another pass cannot leave a
-        // sibling-dropped `UsePass` donor unrecorded in `deps` / `project_lookups`.
+        // `UsePass` entries into `sub.dropped`) and resolves chained `UsePass` donors across all
+        // SubShaders (including non-mixed intermediates and self-`UsePass`) up to depth 5. Track
+        // those donor shaders here so an early fixed error on another pass cannot leave a donor
+        // unrecorded in `deps` / `project_lookups`.
         if use_pass_depth < 5
             && let Some(ref parsed) = lab
         {
             for sub in &parsed.subshaders {
-                if sub.dropped.is_empty() {
+                if use_pass_depth == 0 && sub.dropped.is_empty() {
                     continue;
                 }
                 for pass in sub.dropped.iter().chain(sub.declared.iter()) {
                     if let Some(target) = &pass.use_pass
                         && let Some((donor, _)) = target.rsplit_once('/')
-                        && !tracker.project_lookups.contains_key(donor)
                     {
-                        let _ =
-                            self.project_get_tracked_at(inputs, donor, tracker, use_pass_depth + 1);
+                        let next_depth = use_pass_depth + 1;
+                        let should_visit = match expanded_donors.get(donor) {
+                            Some(&prev_depth) => next_depth < prev_depth,
+                            None => true,
+                        };
+                        if should_visit {
+                            expanded_donors.insert(donor.to_string(), next_depth);
+                            let _ = self.project_get_tracked_at(
+                                inputs,
+                                donor,
+                                tracker,
+                                next_depth,
+                                expanded_donors,
+                            );
+                        }
                     }
                 }
             }
@@ -1157,7 +1172,7 @@ impl State {
         let fallback_suffix = selection.fallback_suffix();
 
         // Collect every shader name consulted by `Resolver::describe`: the shader itself, its
-        // Fallback chain (up to depth 8), every UsePass target (up to depth 4), and the error
+        // Fallback chain (up to depth 8), every UsePass target (up to depth 5), and the error
         // shader when used.
         let mut lookups = BTreeMap::<String, Option<PathBuf>>::new();
         let mut seen = HashSet::<(String, u32, u32)>::new();

@@ -3127,8 +3127,9 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
     assert!(cg_p4.preprocess_runs() > 0);
     assert!(names(&cg_a4).contains(&"CG_INSTALL_V2".to_string()));
 
-    // 6. Sibling-dropped UsePass donor edit invalidates BOTH shader-declarations (even when an
-    // earlier GLSLPROGRAM pass fails keyword extraction) AND shader-passes.
+    // 6. Sibling-dropped UsePass donor edit invalidates BOTH shader-declarations (with GLSLPROGRAM
+    // declared BEFORE UsePass so keyword extraction exits early) AND shader-passes, including
+    // through a non-mixed intermediate chained donor.
     scratch.write(
         "Assets/SiblingDonor.shader",
         r#"Shader "Tests/SiblingDonor" {
@@ -3149,7 +3150,6 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
                     #pragma fragment frag
                     ENDHLSL
                 }
-                UsePass "Tests/SiblingDonor/DONOR"
                 Pass {
                     Name "GLSL"
                     Tags { "LightMode"="CustomSrp" }
@@ -3157,11 +3157,13 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
                     void main() {}
                     ENDGLSL
                 }
+                UsePass "Tests/SiblingDonor/DONOR"
             }
         }"#,
     );
     let sd1 = make_with_sources("cache-a");
     let decl1 = ask(&sd1, "Tests/SiblingConsumer");
+    assert_eq!(decl1["keywords_known"], false);
     assert_eq!(
         decl1["subshaders"][0]["passes"].as_array().unwrap().len(),
         1
@@ -3188,6 +3190,82 @@ fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
     let sp2: Value =
         serde_json::from_str(&sd2.shader_passes("Tests/SiblingConsumer", "").unwrap()).unwrap();
     assert_eq!(sp2["passes"].as_array().unwrap().len(), 2);
+
+    // Chained 2-hop donor where the intermediate shader has NO excluded passes (`sub.dropped` empty).
+    scratch.write(
+        "Assets/ChainLeaf.shader",
+        r#"Shader "Tests/ChainLeaf" {
+            SubShader {
+                Pass { Name "DONOR" Tags { "LightMode"="ForwardAdd" } }
+            }
+        }"#,
+    );
+    scratch.write(
+        "Assets/ChainMid.shader",
+        r#"Shader "Tests/ChainMid" {
+            SubShader {
+                UsePass "Tests/ChainLeaf/DONOR"
+            }
+        }"#,
+    );
+    scratch.write(
+        "Packages/PkgA/ChainConsumer.shader",
+        r#"Shader "Tests/ChainConsumer" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+                Pass {
+                    Name "GLSL"
+                    Tags { "LightMode"="CustomSrp" }
+                    GLSLPROGRAM
+                    void main() {}
+                    ENDGLSL
+                }
+                UsePass "Tests/ChainMid/DONOR"
+            }
+        }"#,
+    );
+    let ch1 = make_with_sources("cache-a");
+    let ch_decl1 = ask(&ch1, "Tests/ChainConsumer");
+    assert_eq!(ch_decl1["keywords_known"], false);
+    assert_eq!(
+        ch_decl1["subshaders"][0]["passes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let ch_sp1: Value =
+        serde_json::from_str(&ch1.shader_passes("Tests/ChainConsumer", "").unwrap()).unwrap();
+    assert_eq!(ch_sp1["passes"].as_array().unwrap().len(), 1);
+
+    // Editing ChainLeaf invalidates BOTH cached declarations and cached shader-passes.
+    scratch.write(
+        "Assets/ChainLeaf.shader",
+        r#"Shader "Tests/ChainLeaf" {
+            SubShader {
+                Pass { Name "DONOR" Tags { "LightMode"="CustomLeaf" } }
+            }
+        }"#,
+    );
+    let ch2 = make_with_sources("cache-a");
+    let ch_decl2 = ask(&ch2, "Tests/ChainConsumer");
+    assert_eq!(
+        ch_decl2["subshaders"][0]["passes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let ch_sp2: Value =
+        serde_json::from_str(&ch2.shader_passes("Tests/ChainConsumer", "").unwrap()).unwrap();
+    assert_eq!(ch_sp2["passes"].as_array().unwrap().len(), 2);
 
     // 7. shader-passes invalidates on Fallback edit, shadowing shader creation/deletion, and
     // corrupt `sp-*.json` recovery.
