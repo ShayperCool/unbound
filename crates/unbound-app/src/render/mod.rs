@@ -204,9 +204,9 @@ pub struct Presenter {
     params: [Option<wgpu::Buffer>; 2],
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Presenter {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
         metal_pso_cache::flush_device(&self.device);
     }
 }

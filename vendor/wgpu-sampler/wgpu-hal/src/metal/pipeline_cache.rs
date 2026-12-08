@@ -323,8 +323,8 @@ fn prune_excess_shards(dir: &Path) {
             shards.push((modified, meta.len(), path));
         }
     }
-    // Keep newest shards first; remove oldest once count or byte cap is exceeded.
-    shards.sort_by(|a, b| b.0.cmp(&a.0));
+    // Keep newest shards first (tie-broken by path descending); remove oldest once cap is exceeded.
+    shards.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
     let mut kept_bytes: u64 = 0;
     for (idx, (_, size, path)) in shards.into_iter().enumerate() {
         if idx >= MAX_SHARD_FILES || kept_bytes.saturating_add(size) > MAX_SHARD_BYTES {
@@ -414,90 +414,93 @@ impl MetalPipelineCacheInner {
         Arc::clone(&self.read_archives.read())
     }
 
-    fn append_read_archive(&self, archive: SendSyncBinaryArchive) {
+    fn prepend_read_archive(&self, archive: SendSyncBinaryArchive) {
         let mut guard = self.read_archives.write();
         let mut next = (**guard).clone();
-        next.push(archive);
-        if next.len() > MAX_SHARD_FILES {
-            let drain = next.len() - MAX_SHARD_FILES;
-            next.drain(0..drain);
-        }
+        next.insert(0, archive);
+        next.truncate(MAX_SHARD_FILES);
         *guard = Arc::new(next);
     }
 
     /// Atomically swaps out the current dirty write archive (holding the write lock for only
     /// microseconds) and serializes it to a brand-new shard file completely outside any PSO lock.
     fn flush_if_dirty(&self) -> Result<bool, String> {
-        let _flush_guard = self.flush_mutex.lock();
+        let flush_guard = self.flush_mutex.lock();
+        self.flush_if_dirty_locked(&flush_guard)
+    }
 
-        // Check quickly if there is anything to flush before creating a replacement archive.
-        let (device_clone, dir_clone) = {
-            let guard = self.write_archive.read();
-            let Some(ref active) = *guard else {
-                return Ok(false);
+    fn flush_if_dirty_locked(
+        &self,
+        _flush_guard: &parking_lot::MutexGuard<'_, ()>,
+    ) -> Result<bool, String> {
+        autoreleasepool(|_| {
+            // Check quickly if there is anything to flush before creating a replacement archive.
+            let (device_clone, dir_clone) = {
+                let guard = self.write_archive.read();
+                let Some(ref active) = *guard else {
+                    return Ok(false);
+                };
+                if active.entries_added == 0 {
+                    return Ok(false);
+                }
+                (active.device.clone(), active.dir.clone())
             };
-            if active.entries_added == 0 {
-                return Ok(false);
-            }
-            (active.device.clone(), active.dir.clone())
-        };
 
-        // Pre-allocate the fresh replacement archive outside any lock.
-        let replacement = new_empty_archive(&device_clone.0)?;
+            // Pre-allocate the fresh replacement archive outside any lock.
+            let replacement = new_empty_archive(&device_clone.0)?;
 
-        // Swap out the dirty write archive under a brief write lock.
-        let old_archive = {
-            let mut guard = self.write_archive.write();
-            let Some(ref mut active) = *guard else {
-                return Ok(false);
+            // Swap out the dirty write archive under a brief write lock.
+            let old_archive = {
+                let mut guard = self.write_archive.write();
+                let Some(ref mut active) = *guard else {
+                    return Ok(false);
+                };
+                if active.entries_added == 0 {
+                    return Ok(false);
+                }
+                active.entries_added = 0;
+                core::mem::replace(&mut active.archive, replacement)
             };
-            if active.entries_added == 0 {
-                return Ok(false);
-            }
-            active.entries_added = 0;
-            core::mem::replace(&mut active.archive, replacement)
-        };
 
-        // Serialize the exclusively-owned archive completely outside `write_archive` / `read_archives`!
-        std::fs::create_dir_all(&dir_clone).map_err(|e| {
-            format!(
-                "creating Metal binary archive directory {}: {e}",
-                dir_clone.display()
-            )
-        })?;
-        let (tmp_path, final_path) = next_shard_paths(&dir_clone);
-        let serialize_res: Result<(), String> = autoreleasepool(|_| {
+            // Serialize the exclusively-owned archive completely outside `write_archive` / `read_archives`!
+            std::fs::create_dir_all(&dir_clone).map_err(|e| {
+                format!(
+                    "creating Metal binary archive directory {}: {e}",
+                    dir_clone.display()
+                )
+            })?;
+            let (tmp_path, final_path) = next_shard_paths(&dir_clone);
             let tmp_str = tmp_path.to_string_lossy();
             let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&tmp_str), false);
-            old_archive
+            let serialize_res: Result<(), String> = old_archive
                 .0
                 .serializeToURL_error(&url)
-                .map_err(|err| format!("{err}"))
-        });
-        if let Err(err) = serialize_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            log::warn!(
-                "failed to serialize Metal binary archive shard to {}: {err}",
-                tmp_path.display()
-            );
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            log::warn!(
-                "failed to atomically replace Metal binary archive shard at {}: {err}",
-                final_path.display()
-            );
-            return Err(format!("{err}"));
-        }
+                .map_err(|err| format!("{err}"));
+            if let Err(err) = serialize_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                log::warn!(
+                    "failed to serialize Metal binary archive shard to {}: {err}",
+                    tmp_path.display()
+                );
+                return Err(err);
+            }
+            if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                log::warn!(
+                    "failed to atomically replace Metal binary archive shard at {}: {err}",
+                    final_path.display()
+                );
+                return Err(format!("{err}"));
+            }
 
-        // Reopen the newly persisted shard as a read-only archive for subsequent lookups in this run.
-        if let Ok(reopened) = open_readonly_archive(&device_clone.0, &final_path) {
-            self.append_read_archive(reopened);
-        }
-        prune_excess_shards(&dir_clone);
-        self.stats.archive_flushes.fetch_add(1, Ordering::Relaxed);
-        Ok(true)
+            // Reopen the newly persisted shard as a read-only archive for subsequent lookups in this run.
+            if let Ok(reopened) = open_readonly_archive(&device_clone.0, &final_path) {
+                self.prepend_read_archive(reopened);
+            }
+            prune_excess_shards(&dir_clone);
+            self.stats.archive_flushes.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        })
     }
 
     fn run_flusher_loop(self: Arc<Self>) {
@@ -634,8 +637,10 @@ impl MetalPipelineCache {
             return Ok(0);
         }
 
-        // Flush any previously configured archive before switching directories.
-        let _ = self.inner.flush_if_dirty();
+        // Hold `flush_mutex` across the pre-switch flush and directory swap so the background
+        // flusher cannot race and prepend an old directory's shard into the new `read_archives`.
+        let flush_guard = self.inner.flush_mutex.lock();
+        let _ = self.inner.flush_if_dirty_locked(&flush_guard);
 
         std::fs::create_dir_all(&dir).map_err(|err| {
             format!(
@@ -660,7 +665,7 @@ impl MetalPipelineCache {
                 }
             }
         }
-        shard_paths.sort_by(|a, b| b.0.cmp(&a.0));
+        shard_paths.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
         let mut loaded: Vec<SendSyncBinaryArchive> = Vec::new();
         for (_, path) in shard_paths.into_iter().take(MAX_SHARD_FILES) {
@@ -678,13 +683,16 @@ impl MetalPipelineCache {
         let loaded_count = loaded.len();
 
         let write = new_empty_archive(device)?;
-        *self.inner.read_archives.write() = Arc::new(loaded);
-        *self.inner.write_archive.write() = Some(WriteArchive {
-            device: SendSyncDevice(device.clone()),
-            dir,
-            archive: write,
-            entries_added: 0,
+        autoreleasepool(|_| {
+            *self.inner.read_archives.write() = Arc::new(loaded);
+            *self.inner.write_archive.write() = Some(WriteArchive {
+                device: SendSyncDevice(device.clone()),
+                dir,
+                archive: write,
+                entries_added: 0,
+            });
         });
+        drop(flush_guard);
 
         self.inner
             .stats
@@ -843,14 +851,14 @@ impl MetalPipelineCache {
 
         // Phase 3: Compile normally with NO locks held.
         let pso = device.newRenderPipelineStateWithDescriptor_error(descriptor)?;
+        self.inner
+            .stats
+            .render_pso_misses
+            .fetch_add(1, Ordering::Relaxed);
 
         if archive_enabled {
             let mut guard = self.inner.write_archive.write();
             if let Some(ref mut active) = *guard {
-                self.inner
-                    .stats
-                    .render_pso_misses
-                    .fetch_add(1, Ordering::Relaxed);
                 match active
                     .archive
                     .0
@@ -952,14 +960,14 @@ impl MetalPipelineCache {
             MTLPipelineOption::empty(),
             None,
         )?;
+        self.inner
+            .stats
+            .render_pso_misses
+            .fetch_add(1, Ordering::Relaxed);
 
         if archive_enabled {
             let mut guard = self.inner.write_archive.write();
             if let Some(ref mut active) = *guard {
-                self.inner
-                    .stats
-                    .render_pso_misses
-                    .fetch_add(1, Ordering::Relaxed);
                 match active
                     .archive
                     .0
@@ -1062,14 +1070,14 @@ impl MetalPipelineCache {
             MTLPipelineOption::empty(),
             None,
         )?;
+        self.inner
+            .stats
+            .compute_pso_misses
+            .fetch_add(1, Ordering::Relaxed);
 
         if archive_enabled {
             let mut guard = self.inner.write_archive.write();
             if let Some(ref mut active) = *guard {
-                self.inner
-                    .stats
-                    .compute_pso_misses
-                    .fetch_add(1, Ordering::Relaxed);
                 match active
                     .archive
                     .0

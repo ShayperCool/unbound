@@ -28,9 +28,10 @@ pub struct CacheKey {
 impl CacheKey {
     /// Reads the live hardware/OS/MSL key from a `wgpu` Metal HAL device.
     pub fn from_hal_device(hal: &wgpu::hal::metal::Device) -> Self {
+        let device_name = objc2::rc::autoreleasepool(|_| hal.raw_device().name().to_string());
         Self {
             format_version: FORMAT_VERSION,
-            device_name: hal.raw_device().name().to_string(),
+            device_name,
             os_build: wgpu::hal::metal::Device::os_version_string(),
             msl_version: hal.msl_language_version_raw(),
             arch: std::env::consts::ARCH,
@@ -74,7 +75,7 @@ fn sanitize_segment(input: &str, max_len: usize) -> String {
     out
 }
 
-/// Deterministic 128-bit dual-lane FNV-1a digest with explicit length-prefixed field framing.
+/// Deterministic 128-bit dual-lane FNV-1a / FNV-1 digest with explicit length-prefixed framing.
 fn key_digest_hex(key: &CacheKey) -> String {
     const OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME_A: u64 = 0x0000_0100_0000_01b3;
@@ -402,7 +403,7 @@ mod tests {
                 .configure_binary_archive(archive_dir.clone())
                 .expect("configure fresh archive");
             assert_eq!(loaded, 0, "fresh archive dir should have 0 shards");
-            let lib_misses_before = hal.pipeline_cache_stats().library_misses;
+            let before = hal.pipeline_cache_stats();
 
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("pso-cache-test-render"),
@@ -448,14 +449,14 @@ mod tests {
             let stats = hal.pipeline_cache_stats();
             assert!(stats.binary_archive_enabled);
             assert_eq!(stats.binary_archive_loaded_shards, 0);
-            assert_eq!(stats.render_pso_hits, 0);
-            assert_eq!(stats.render_pso_misses, 2);
-            assert_eq!(stats.compute_pso_hits, 0);
-            assert_eq!(stats.compute_pso_misses, 1);
+            assert_eq!(stats.render_pso_hits - before.render_pso_hits, 0);
+            assert_eq!(stats.render_pso_misses - before.render_pso_misses, 2);
+            assert_eq!(stats.compute_pso_hits - before.compute_pso_hits, 0);
+            assert_eq!(stats.compute_pso_misses - before.compute_pso_misses, 1);
             assert_eq!(stats.archive_additions, 3);
             assert_eq!(stats.archive_flushes, 1);
-            assert_eq!(stats.library_hits, 2);
-            assert_eq!(stats.library_misses - lib_misses_before, 3);
+            assert_eq!(stats.library_hits - before.library_hits, 2);
+            assert_eq!(stats.library_misses - before.library_misses, 3);
         }
 
         // Device 2 (warm + incremental miss): hits all 3 PSOs from shard 1, adds 1 new render
@@ -467,6 +468,7 @@ mod tests {
                 .configure_binary_archive(archive_dir.clone())
                 .expect("load shard 1");
             assert_eq!(loaded, 1);
+            let before = hal.pipeline_cache_stats();
 
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("pso-cache-test-render"),
@@ -506,10 +508,10 @@ mod tests {
 
             let stats = hal.pipeline_cache_stats();
             assert_eq!(stats.binary_archive_loaded_shards, 1);
-            assert_eq!(stats.render_pso_hits, 2);
-            assert_eq!(stats.render_pso_misses, 1);
-            assert_eq!(stats.compute_pso_hits, 1);
-            assert_eq!(stats.compute_pso_misses, 0);
+            assert_eq!(stats.render_pso_hits - before.render_pso_hits, 2);
+            assert_eq!(stats.render_pso_misses - before.render_pso_misses, 1);
+            assert_eq!(stats.compute_pso_hits - before.compute_pso_hits, 1);
+            assert_eq!(stats.compute_pso_misses - before.compute_pso_misses, 0);
             assert_eq!(stats.archive_additions, 1);
             assert_eq!(stats.archive_flushes, 1);
         }
@@ -522,6 +524,7 @@ mod tests {
                 .configure_binary_archive(archive_dir.clone())
                 .expect("load shards 1 and 2");
             assert_eq!(loaded, 2);
+            let before = hal.pipeline_cache_stats();
 
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("pso-cache-test-render"),
@@ -556,10 +559,10 @@ mod tests {
             let _cp = create_test_compute_pipeline(&device);
 
             let stats = hal.pipeline_cache_stats();
-            assert_eq!(stats.render_pso_hits, 3);
-            assert_eq!(stats.render_pso_misses, 0);
-            assert_eq!(stats.compute_pso_hits, 1);
-            assert_eq!(stats.compute_pso_misses, 0);
+            assert_eq!(stats.render_pso_hits - before.render_pso_hits, 3);
+            assert_eq!(stats.render_pso_misses - before.render_pso_misses, 0);
+            assert_eq!(stats.compute_pso_hits - before.compute_pso_hits, 1);
+            assert_eq!(stats.compute_pso_misses - before.compute_pso_misses, 0);
             assert!(!hal.flush_binary_archive().expect("clean device 3 flush"));
         }
     }
@@ -594,11 +597,12 @@ mod tests {
                 .configure_binary_archive(archive_dir.clone())
                 .expect("load rebuilt shard");
             assert_eq!(loaded, 1);
+            let before = hal.pipeline_cache_stats();
 
             let _cp = create_test_compute_pipeline(&device);
             let stats = hal.pipeline_cache_stats();
-            assert_eq!(stats.compute_pso_hits, 1);
-            assert_eq!(stats.compute_pso_misses, 0);
+            assert_eq!(stats.compute_pso_hits - before.compute_pso_hits, 1);
+            assert_eq!(stats.compute_pso_misses - before.compute_pso_misses, 0);
         }
     }
 }
