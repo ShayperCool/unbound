@@ -60,6 +60,43 @@ namespace Unbound.UIElements
                     if (Textures[i] == t) return i;
                 return -1;
             }
+
+            internal void Reset()
+            {
+                IndexStart = 0;
+                IndexCount = 0;
+                Scissor = null;
+                StencilRef = 0;
+                Stencil = StencilKind.Draw;
+                for (int i = 0; i < TextureCount; i++) Textures[i] = null;
+                TextureCount = 0;
+                Immediate = null;
+                ImmediateOwner = null;
+                ImmediateCull = false;
+                ImmediateScissor = null;
+            }
+
+            internal void CopyFrom(Batch other)
+            {
+                IndexStart = other.IndexStart;
+                IndexCount = other.IndexCount;
+                Scissor = other.Scissor;
+                StencilRef = other.StencilRef;
+                Stencil = other.Stencil;
+                for (int i = 0; i < other.TextureCount; i++)
+                {
+                    Textures[i] = other.Textures[i];
+                    Ids[i] = other.Ids[i];
+                    SdfScales[i] = other.SdfScales[i];
+                    Sharpness[i] = other.Sharpness[i];
+                }
+                for (int i = other.TextureCount; i < TextureCount; i++) Textures[i] = null;
+                TextureCount = other.TextureCount;
+                Immediate = other.Immediate;
+                ImmediateOwner = other.ImmediateOwner;
+                ImmediateCull = other.ImmediateCull;
+                ImmediateScissor = other.ImmediateScissor;
+            }
         }
 
         internal readonly List<Vector3> Positions = new List<Vector3>();
@@ -67,6 +104,16 @@ namespace Unbound.UIElements
         internal readonly List<Vector4>[] Uvs = new List<Vector4>[8];
         internal readonly List<int> Indices = new List<int>();
         internal readonly List<Batch> Batches = new List<Batch>();
+        readonly List<Batch> m_BatchPool = new List<Batch>();
+        int m_BatchPoolUsed;
+
+        internal struct SampledTexture
+        {
+            internal Texture Texture;
+            internal bool IsAtlasEntry;
+        }
+        internal readonly List<SampledTexture> SampledTextures = new List<SampledTexture>();
+        readonly HashSet<Texture> m_SampledTextureSet = new HashSet<Texture>();
 
         // Shader info: opacity entries (id → opacity) and text settings (id → settings).
         internal readonly List<float> Opacities = new List<float>();
@@ -154,7 +201,11 @@ namespace Unbound.UIElements
             Colors.Clear();
             foreach (var uv in Uvs) uv.Clear();
             Indices.Clear();
+            for (int i = 0; i < Batches.Count; i++) Batches[i].Reset();
             Batches.Clear();
+            m_BatchPoolUsed = 0;
+            SampledTextures.Clear();
+            m_SampledTextureSet.Clear();
             Opacities.Clear();
             TextSettings.Clear();
             m_TextureIds.Clear();
@@ -370,18 +421,38 @@ namespace Unbound.UIElements
             if (b != null) b.IndexCount = Indices.Count - b.IndexStart;
         }
 
+        Batch RentBatch()
+        {
+            if (m_BatchPoolUsed == m_BatchPool.Count) m_BatchPool.Add(new Batch());
+            var b = m_BatchPool[m_BatchPoolUsed++];
+            b.Reset();
+            return b;
+        }
+
+        internal void TrackSampledTexture(Texture texture, bool isAtlasEntry)
+        {
+            if (texture == null) return;
+            if (m_SampledTextureSet.Add(texture))
+                SampledTextures.Add(new SampledTexture { Texture = texture, IsAtlasEntry = isAtlasEntry });
+        }
+
         /// <summary>Starts a primitive: the batch it goes into (a new one when the scissor changed
         /// or the texture slots are full) and its texture's id there (0 without one).</summary>
-        float Begin(Texture texture, float sdfScale = 0f, float sharpness = 0f, bool atlasEligible = true)
+        float Begin(Texture texture, float sdfScale = 0f, float sharpness = 0f, bool atlasEligible = true, bool isAtlasToken = false)
         {
             if (m_Recording != null) return BeginRecorded(texture, sdfScale, sharpness, null, atlasEligible);
+            if (texture != null && !isAtlasToken) TrackSampledTexture(texture, isAtlasEntry: false);
             var b = Current;
             bool scissorChanged = b != null && (!SameScissor(b.Scissor, m_Scissor) || b.StencilRef != m_StencilRef || b.Stencil != m_StencilKind);
             bool full = b != null && texture != null && b.SlotOf(texture) < 0 && b.TextureCount == TextureSlots;
             if (b == null || b.Immediate != null || scissorChanged || full)
             {
                 CloseBatch();
-                b = new Batch { IndexStart = Indices.Count, Scissor = m_Scissor, StencilRef = m_StencilRef, Stencil = m_StencilKind };
+                b = RentBatch();
+                b.IndexStart = Indices.Count;
+                b.Scissor = m_Scissor;
+                b.StencilRef = m_StencilRef;
+                b.Stencil = m_StencilKind;
                 Batches.Add(b);
             }
             if (texture == null) return 0f;
@@ -403,14 +474,13 @@ namespace Unbound.UIElements
         void Immediate(VisualElement owner, Action callback, bool cull)
         {
             CloseBatch();
-            Batches.Add(new Batch
-            {
-                IndexStart = Indices.Count,
-                Immediate = callback,
-                ImmediateOwner = owner,
-                ImmediateCull = cull,
-                ImmediateScissor = m_Clip.HasValue ? ToScissor(m_Clip.Value) : (RectInt?)null,
-            });
+            var b = RentBatch();
+            b.IndexStart = Indices.Count;
+            b.Immediate = callback;
+            b.ImmediateOwner = owner;
+            b.ImmediateCull = cull;
+            b.ImmediateScissor = m_Clip.HasValue ? ToScissor(m_Clip.Value) : (RectInt?)null;
+            Batches.Add(b);
         }
 
         static bool SameScissor(RectInt? a, RectInt? b) =>

@@ -24,14 +24,63 @@ namespace Unbound.UIElements
         static readonly int s_ShaderInfoId = Shader.PropertyToID("_ShaderInfoTex");
         static readonly int s_GradientSettingsId = Shader.PropertyToID("_GradientSettingsTex");
         static bool s_IntoCurrentTarget;
+        static (int Start, int Count)[] s_BatchRanges = Array.Empty<(int, int)>();
 
-        sealed class PanelGpu
+        internal static int s_PaintCount;
+        internal static int s_MeshUploadCount;
+        internal static int s_ShaderInfoUploadCount;
+
+        internal struct TrackedTexture
+        {
+            internal Texture Texture;
+            internal int Width, Height;
+            internal bool IsAtlasEntry;
+        }
+
+        internal struct TrackedVectorImage
+        {
+            internal VectorImage Image;
+            internal Texture2D Atlas;
+            internal int SettingsCount;
+            internal int Version;
+        }
+
+        internal sealed class PanelGpu
         {
             internal Mesh Mesh;
             internal Texture2D ShaderInfo;
+            internal Color[] ShaderInfoPixels;
+            internal int ShaderInfoOpacityCount;
+            internal int ShaderInfoTextCount;
             /// <summary>UIR's gradient settings atlas (three texels per row), made on first use.</summary>
             internal Texture2D GradientSettings;
             internal Color32[] GradientPixels;
+
+            internal bool HasCachedPaint;
+            internal uint CachedVersion;
+            internal int CachedWidth, CachedHeight;
+            internal float CachedPixelsPerPoint;
+            internal float CachedReferenceSpritePpu;
+            internal ColorSpace CachedColorSpace;
+            internal bool CachedDynamicAtlasEnabled;
+            internal bool CachedRetainedStencil;
+            internal UaDynamicAtlas CachedAtlas;
+            internal int CachedAtlasGeneration;
+            internal bool UsesStencil;
+            internal readonly List<UaPainter.Batch> Batches = new List<UaPainter.Batch>();
+            internal int BatchCount;
+            internal readonly List<TrackedTexture> TrackedTextures = new List<TrackedTexture>();
+            internal readonly List<TrackedVectorImage> TrackedVectorImages = new List<TrackedVectorImage>();
+
+            internal void ClearTracked()
+            {
+                for (int i = 0; i < Batches.Count; i++) Batches[i].Reset();
+                BatchCount = 0;
+                TrackedTextures.Clear();
+                TrackedVectorImages.Clear();
+                HasCachedPaint = false;
+                CachedAtlas = null;
+            }
         }
 
         static PanelRendering()
@@ -124,6 +173,122 @@ namespace Unbound.UIElements
             return m;
         }
 
+        internal static PanelGpu PreparePanel(BaseRuntimePanel panel, int width, int height, out UaDynamicAtlas atlas)
+        {
+            if (!s_Gpu.TryGetValue(panel, out var gpu))
+            {
+                gpu = new PanelGpu();
+                s_Gpu[panel] = gpu;
+                ReleaseDisposed();
+            }
+
+            atlas = null;
+            bool dynamicAtlasEnabled = Compat.DynamicPanelAtlasMeasured;
+            if (dynamicAtlasEnabled)
+            {
+                atlas = panel.uaAtlas ??= new UaDynamicAtlas(panel);
+                atlas.Configure((panel.ownerObject as PanelSettings)?.dynamicAtlasSettings ?? UaDynamicAtlas.DefaultSettings);
+            }
+
+            if (CanReusePainted(panel, gpu, width, height, dynamicAtlasEnabled, atlas))
+            {
+                atlas?.Commit();
+                return gpu;
+            }
+
+            s_PaintCount++;
+            s_Painter.Paint(panel, height);
+            atlas = s_Painter.Atlas;
+            atlas?.Commit();
+            CachePaintedState(gpu, s_Painter, panel, width, height, dynamicAtlasEnabled, atlas);
+            UploadMesh(gpu);
+            UploadShaderInfo(gpu);
+            UploadGradientSettings(gpu);
+            return gpu;
+        }
+
+        static bool CanReusePainted(BaseRuntimePanel panel, PanelGpu gpu, int width, int height, bool dynamicAtlasEnabled, UaDynamicAtlas atlas)
+        {
+            if (!gpu.HasCachedPaint) return false;
+            if (gpu.CachedVersion != panel.uaVersion) return false;
+            if (gpu.CachedWidth != width || gpu.CachedHeight != height) return false;
+            if (gpu.CachedPixelsPerPoint != panel.scaledPixelsPerPoint) return false;
+            if (gpu.CachedReferenceSpritePpu != panel.referenceSpritePixelsPerUnit) return false;
+            if (gpu.CachedColorSpace != QualitySettings.activeColorSpace) return false;
+            if (gpu.CachedDynamicAtlasEnabled != dynamicAtlasEnabled) return false;
+            if (gpu.CachedRetainedStencil != Compat.RetainedStencilShapesMeasured) return false;
+            if (!ReferenceEquals(gpu.CachedAtlas, atlas) || gpu.CachedAtlasGeneration != (atlas?.Generation ?? 0)) return false;
+
+            var textures = gpu.TrackedTextures;
+            for (int i = 0; i < textures.Count; i++)
+            {
+                var t = textures[i];
+                if (t.Texture == null) return false;
+                if (!t.IsAtlasEntry && (t.Texture.width != t.Width || t.Texture.height != t.Height)) return false;
+            }
+            var vectors = gpu.TrackedVectorImages;
+            for (int i = 0; i < vectors.Count; i++)
+            {
+                var v = vectors[i];
+                if (v.Image == null) return false;
+                if (!ReferenceEquals(v.Image.atlas, v.Atlas) || (v.Image.settings?.Length ?? 0) != v.SettingsCount || v.Image.version != v.Version)
+                    return false;
+            }
+            return true;
+        }
+
+        static void CachePaintedState(PanelGpu gpu, UaPainter painter, BaseRuntimePanel panel, int width, int height, bool dynamicAtlasEnabled, UaDynamicAtlas atlas)
+        {
+            int count = painter.Batches.Count;
+            while (gpu.Batches.Count < count) gpu.Batches.Add(new UaPainter.Batch());
+            for (int i = 0; i < count; i++) gpu.Batches[i].CopyFrom(painter.Batches[i]);
+            for (int i = count; i < gpu.BatchCount; i++) gpu.Batches[i].Reset();
+            gpu.BatchCount = count;
+            gpu.UsesStencil = painter.UsesStencil;
+
+            gpu.TrackedTextures.Clear();
+            var sampled = painter.SampledTextures;
+            for (int i = 0; i < sampled.Count; i++)
+            {
+                var s = sampled[i];
+                if (s.Texture == null) continue;
+                gpu.TrackedTextures.Add(new TrackedTexture
+                {
+                    Texture = s.Texture,
+                    Width = s.Texture.width,
+                    Height = s.Texture.height,
+                    IsAtlasEntry = s.IsAtlasEntry,
+                });
+            }
+
+            gpu.TrackedVectorImages.Clear();
+            var gradients = painter.GradientImages;
+            for (int i = 0; i < gradients.Count; i++)
+            {
+                var img = gradients[i];
+                if (img == null) continue;
+                gpu.TrackedVectorImages.Add(new TrackedVectorImage
+                {
+                    Image = img,
+                    Atlas = img.atlas,
+                    SettingsCount = img.settings?.Length ?? 0,
+                    Version = img.version,
+                });
+            }
+
+            gpu.CachedVersion = panel.uaVersion;
+            gpu.CachedWidth = width;
+            gpu.CachedHeight = height;
+            gpu.CachedPixelsPerPoint = panel.scaledPixelsPerPoint;
+            gpu.CachedReferenceSpritePpu = panel.referenceSpritePixelsPerUnit;
+            gpu.CachedColorSpace = QualitySettings.activeColorSpace;
+            gpu.CachedDynamicAtlasEnabled = dynamicAtlasEnabled;
+            gpu.CachedRetainedStencil = Compat.RetainedStencilShapesMeasured;
+            gpu.CachedAtlas = atlas;
+            gpu.CachedAtlasGeneration = atlas?.Generation ?? 0;
+            gpu.HasCachedPaint = true;
+        }
+
         static void RenderPanel(BaseRuntimePanel panel)
         {
             if (panel.disposed || panel.drawsInCameras) return;
@@ -133,17 +298,7 @@ namespace Unbound.UIElements
             int width = rt != null ? rt.width : Screen.width;
             int height = rt != null ? rt.height : Screen.height;
 
-            s_Painter.Paint(panel, height);
-            if (!s_Gpu.TryGetValue(panel, out var gpu))
-            {
-                gpu = new PanelGpu();
-                s_Gpu[panel] = gpu;
-                ReleaseDisposed();
-            }
-            s_Painter.Atlas?.Commit();
-            UploadMesh(gpu);
-            UploadShaderInfo(gpu);
-            UploadGradientSettings(gpu);
+            var gpu = PreparePanel(panel, width, height, out var atlas);
 
             var saved = GfxStream.Current;
             ulong target = rt != null ? rt.EnsureCreated() : (s_IntoCurrentTarget ? saved.Color : 0);
@@ -166,28 +321,28 @@ namespace Unbound.UIElements
                 if (clear.clearDepthStencil) flags |= GfxStream.ClearDepth | GfxStream.ClearStencil;
                 if (flags != 0) GfxStream.Clear(flags, clear.color);
                 GfxStream.Camera(Matrix4x4.identity, Matrix4x4.Ortho(0f, width, height, 0f, -0.001f, 1.001f));
-                if (s_Painter.Batches.Count > 0)
+                if (gpu.BatchCount > 0)
                 {
-                    ulong mesh = gpu.Mesh.Sync();
+                    ulong mesh = gpu.Mesh != null ? gpu.Mesh.Sync() : 0;
                     ulong materialHandle = material.Sync();
                     bool forceGamma = panel.uaForceGamma;
                     float ppp = panel.scaledPixelsPerPoint;
                     var model = Matrix4x4.Scale(new Vector3(ppp, ppp, 1f));
-                    for (int i = 0; i < s_Painter.Batches.Count; i++)
+                    for (int i = 0; i < gpu.BatchCount; i++)
                     {
-                        var batch = s_Painter.Batches[i];
+                        var batch = gpu.Batches[i];
                         if (batch.Immediate != null)
                         {
                             if (immediateException == null) RunImmediate(batch, rt, width, height, ppp, ref immediateException);
                             continue;
                         }
                         if (batch.IndexCount == 0) continue;
-                        BatchProperties(batch, gpu.ShaderInfo, gpu.GradientSettings, s_Painter.Atlas);
+                        BatchProperties(batch, gpu.ShaderInfo, gpu.GradientSettings, atlas);
                         Rect? scissor = batch.Scissor.HasValue
                             ? new Rect(batch.Scissor.Value.x, batch.Scissor.Value.y, batch.Scissor.Value.width, batch.Scissor.Value.height)
                             : (Rect?)null;
                         ulong handle = materialHandle;
-                        if (s_Painter.UsesStencil)
+                        if (gpu.UsesStencil)
                         {
                             var masked = MaskedMaterial(forceGamma, batch.Stencil, batch.StencilRef);
                             if (masked != null) handle = masked.Sync();
@@ -248,6 +403,14 @@ namespace Unbound.UIElements
 
         static readonly List<BaseVisualElementPanel> s_Disposed = new List<BaseVisualElementPanel>();
 
+        /// <summary>Frees the cached GPU resources of a disposed panel immediately.</summary>
+        internal static void Release(BaseVisualElementPanel panel)
+        {
+            if (panel == null || !s_Gpu.TryGetValue(panel, out var gpu)) return;
+            s_Gpu.Remove(panel);
+            DisposeGpu(gpu);
+        }
+
         /// <summary>Frees the meshes and textures of panels disposed since.</summary>
         static void ReleaseDisposed()
         {
@@ -258,50 +421,64 @@ namespace Unbound.UIElements
             {
                 var gpu = s_Gpu[p];
                 s_Gpu.Remove(p);
-                if (gpu.Mesh != null) UnityEngine.Object.Destroy(gpu.Mesh);
-                if (gpu.ShaderInfo != null) UnityEngine.Object.Destroy(gpu.ShaderInfo);
-                if (gpu.GradientSettings != null) UnityEngine.Object.Destroy(gpu.GradientSettings);
+                DisposeGpu(gpu);
             }
+        }
+
+        static void DisposeGpu(PanelGpu gpu)
+        {
+            gpu.ClearTracked();
+            if (gpu.Mesh != null) UnityEngine.Object.Destroy(gpu.Mesh);
+            if (gpu.ShaderInfo != null) UnityEngine.Object.Destroy(gpu.ShaderInfo);
+            if (gpu.GradientSettings != null) UnityEngine.Object.Destroy(gpu.GradientSettings);
         }
 
         static void UploadMesh(PanelGpu gpu)
         {
             var p = s_Painter;
+            int batchCount = p.Batches.Count;
+            if (p.Positions.Count == 0 && batchCount == 0 && gpu.Mesh == null) return;
             if (gpu.Mesh == null)
             {
                 using (ObjectRegistry.AsAssets()) gpu.Mesh = new Mesh { name = "UI Toolkit panel" };
                 gpu.Mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
                 gpu.Mesh.MarkDynamic();
             }
-            var mesh = gpu.Mesh;
-            mesh.Clear();
-            mesh.SetVertices(p.Positions);
-            mesh.SetColors(p.Colors);
-            for (int i = 0; i < 8; i++) mesh.SetUVs(i, p.Uvs[i]);
-            mesh.subMeshCount = Math.Max(1, p.Batches.Count);
-            var indices = p.Indices;
-            for (int i = 0; i < p.Batches.Count; i++)
+            if (s_BatchRanges.Length < batchCount) s_BatchRanges = new (int, int)[Math.Max(batchCount, Math.Max(8, s_BatchRanges.Length * 2))];
+            for (int i = 0; i < batchCount; i++)
             {
                 var b = p.Batches[i];
-                var range = indices.GetRange(b.IndexStart, b.IndexCount);
-                mesh.SetIndices(range, MeshTopology.Triangles, i, true);
+                s_BatchRanges[i] = (b.IndexStart, b.IndexCount);
             }
-            mesh.UpdateBounds();
+            s_MeshUploadCount++;
+            gpu.Mesh.WriteStreamedPanel(p.Positions, p.Colors, p.Uvs, p.Indices, batchCount, s_BatchRanges.AsSpan(0, batchCount));
         }
 
         static void UploadShaderInfo(PanelGpu gpu)
         {
             var p = s_Painter;
+            if (p.Positions.Count == 0 && gpu.ShaderInfo == null) return;
             int pages = Math.Max(UaShaderInfo.OpacityPage(Math.Max(0, p.Opacities.Count - 1)), UaShaderInfo.TextPage(Math.Max(0, p.TextSettings.Count - 1))) + 1;
             int width = pages * UaShaderInfo.PageWidth, height = UaShaderInfo.TextureHeight;
+            bool changed = false;
             if (gpu.ShaderInfo == null || gpu.ShaderInfo.width != width)
             {
                 if (gpu.ShaderInfo != null) UnityEngine.Object.Destroy(gpu.ShaderInfo);
                 using (ObjectRegistry.AsAssets())
                     gpu.ShaderInfo = new Texture2D(width, height, TextureFormat.RGBAFloat, false) { name = "UIR shader info", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp };
+                gpu.ShaderInfoPixels = new Color[width * height];
+                gpu.ShaderInfoOpacityCount = 0;
+                gpu.ShaderInfoTextCount = 0;
+                changed = true;
             }
-            var pixels = new Color[width * height];
-            void Set(int x, int y, Color c) => pixels[y * width + x] = c;
+            var pixels = gpu.ShaderInfoPixels;
+            void Set(int x, int y, Color c)
+            {
+                ref var texel = ref pixels[y * width + x];
+                if (texel.r == c.r && texel.g == c.g && texel.b == c.b && texel.a == c.a) return;
+                texel = c;
+                changed = true;
+            }
             // The one transform (identity: vertices are in panel space) and the infinite clip rect.
             Set(UaShaderInfo.TransformPage * UaShaderInfo.PageWidth, 0, new Color(1, 0, 0, 0));
             Set(UaShaderInfo.TransformPage * UaShaderInfo.PageWidth, 1, new Color(0, 1, 0, 0));
@@ -312,6 +489,12 @@ namespace Unbound.UIElements
                 var (x, y) = UaShaderInfo.Texel(UaShaderInfo.OpacityPage(id), UaShaderInfo.InPage(id), 1);
                 Set(x, y, new Color(1, 1, 1, p.Opacities[id]));
             }
+            for (int id = p.Opacities.Count; id < gpu.ShaderInfoOpacityCount; id++)
+            {
+                var (x, y) = UaShaderInfo.Texel(UaShaderInfo.OpacityPage(id), UaShaderInfo.InPage(id), 1);
+                Set(x, y, default);
+            }
+            gpu.ShaderInfoOpacityCount = p.Opacities.Count;
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             for (int id = 0; id < p.TextSettings.Count; id++)
             {
@@ -322,6 +505,17 @@ namespace Unbound.UIElements
                 Set(x, y + 2, linear ? s.underlayColor.linear : s.underlayColor);
                 Set(x, y + 3, new Color(-s.underlayOffset.x, s.underlayOffset.y, s.underlaySoftness, s.outlineWidth));
             }
+            for (int id = p.TextSettings.Count; id < gpu.ShaderInfoTextCount; id++)
+            {
+                var (x, y) = UaShaderInfo.Texel(UaShaderInfo.TextPage(id), UaShaderInfo.InPage(id), 4);
+                Set(x, y, default);
+                Set(x, y + 1, default);
+                Set(x, y + 2, default);
+                Set(x, y + 3, default);
+            }
+            gpu.ShaderInfoTextCount = p.TextSettings.Count;
+            if (!changed) return;
+            s_ShaderInfoUploadCount++;
             gpu.ShaderInfo.SetPixels(pixels);
             gpu.ShaderInfo.Apply(false, false);
         }

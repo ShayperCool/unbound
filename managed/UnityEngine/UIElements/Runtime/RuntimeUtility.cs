@@ -115,11 +115,16 @@ namespace UnityEngine.UIElements
             s_PotentiallyEmptyPanelSettings.Clear();
         }
 
+        static readonly List<Panel> s_UpdateScratch = new List<Panel>();
+
         public static void UpdatePanels()
         {
             RemoveUnusedPanels();
-            foreach (var p in GetSortedPlayerPanels().ToArray())
-                if (p is BaseRuntimePanel runtime && !runtime.disposed) runtime.Update();
+            s_UpdateScratch.Clear();
+            s_UpdateScratch.AddRange(GetSortedPlayerPanels());
+            for (int i = 0; i < s_UpdateScratch.Count; i++)
+                if (s_UpdateScratch[i] is BaseRuntimePanel runtime && !runtime.disposed) runtime.Update();
+            s_UpdateScratch.Clear();
             if (useDefaultEventSystem)
             {
                 defaultEventSystem.isInputReady = true;

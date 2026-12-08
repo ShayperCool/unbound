@@ -198,6 +198,7 @@ namespace UnityEngine.UIElements
                 m_UaBindingTemporaryCache?.Clear();
                 m_UaDataBinding?.Dispose();
                 uaAtlas?.Dispose();
+                PanelRendering.Release(this);
                 PointerDeviceState.RemovePanelData(this);
             }
             disposed = true;

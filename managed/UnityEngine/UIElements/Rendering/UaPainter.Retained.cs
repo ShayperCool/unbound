@@ -288,7 +288,8 @@ namespace Unbound.UIElements
                     continue;
                 }
                 var binding = s.AtlasEntry;
-                float id = Begin(binding != null ? binding.Page.Token : s.texture, s.sdfScale, s.sharpness);
+                if (s.hasTexture) TrackSampledTexture(s.texture, binding != null);
+                float id = Begin(binding != null ? binding.Page.Token : s.texture, s.sdfScale, s.sharpness, isAtlasToken: binding != null);
                 int textSettings = 0;
                 if (s.hasSettings)
                 {
