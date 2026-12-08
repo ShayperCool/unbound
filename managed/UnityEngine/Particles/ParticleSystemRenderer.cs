@@ -723,10 +723,13 @@ namespace UnityEngine
                     distance = d * d;
                 }
             }
+            Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, 0, 1, out long tris, out long verts);
             into.Add(new FrameBuilder.DrawItem
             {
                 Mesh = mesh.Sync(),
                 Submesh = 0,
+                Triangles = tris,
+                Vertices = verts,
                 Material = material,
                 Model = Matrix4x4.identity,
                 Color = Color.white,
@@ -767,10 +770,13 @@ namespace UnityEngine
                 if (key != null) m_TrailMeshes[key] = mesh;
             }
             m_TrailGeometry.WriteTo(mesh, Matrix4x4.identity, streaming: true);
+            Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, 0, 1, out long trailTris, out long trailVerts);
             into.Add(new FrameBuilder.DrawItem
             {
                 Mesh = mesh.Sync(),
                 Submesh = 0,
+                Triangles = trailTris,
+                Vertices = trailVerts,
                 Material = material,
                 Model = Matrix4x4.identity,
                 Color = Color.white,

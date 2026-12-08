@@ -495,8 +495,9 @@ namespace Unbound.Runtime
                 var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, alpha);
                 bool alwaysGamma = canvas.m_VertexColorAlwaysGammaSpace;
                 var model = root.ToWorld;
-                ulong mesh = cr.PrepareCanvasMesh(color, QualitySettings.activeColorSpace == ColorSpace.Linear && !alwaysGamma,
-                    root.FromWorld * t.localToWorldMatrix).Sync();
+                var preparedMesh = cr.PrepareCanvasMesh(color, QualitySettings.activeColorSpace == ColorSpace.Linear && !alwaysGamma,
+                    root.FromWorld * t.localToWorldMatrix);
+                ulong mesh = preparedMesh.Sync();
                 ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
                 int submeshes = Math.Max(1, cr.m_Mesh.subMeshCount);
                 if (camera != null) AddDrawnBounds(cr.m_Mesh.bounds, t.localToWorldMatrix);
@@ -514,11 +515,15 @@ namespace Unbound.Runtime
                     if (!ReferenceEquals(held, null) && held == null) continue;
                     var material = held ?? DefaultMaterial;
                     var alphaTexture = m_Batches.AlphaFor(canvas, material, cr, cr.m_MaterialCount);
+                    int submesh = Math.Min(i, submeshes - 1);
+                    Unbound.Runtime.Profiling.RenderStats.MeasureMesh(preparedMesh, submesh, 1, out long tris, out long verts);
                     into.Add(new FrameBuilder.DrawItem
                     {
                         Mesh = mesh,
                         CanvasDraw = true,
-                        Submesh = Math.Min(i, submeshes - 1),
+                        Submesh = submesh,
+                        Triangles = tris,
+                        Vertices = verts,
                         Material = cr.CanvasMaterial(material),
                         Model = model,
                         Color = Color.white,
@@ -543,8 +548,10 @@ namespace Unbound.Runtime
                 bool alwaysGamma = canvas.m_VertexColorAlwaysGammaSpace;
                 var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, cr.m_Color.a * cr.GetInheritedAlpha());
                 var model = root.ToWorld;
-                ulong mesh = cr.PrepareCanvasMesh(color, QualitySettings.activeColorSpace == ColorSpace.Linear && !alwaysGamma,
-                    root.FromWorld * t.localToWorldMatrix).Sync();
+                var popMesh = cr.PrepareCanvasMesh(color, QualitySettings.activeColorSpace == ColorSpace.Linear && !alwaysGamma,
+                    root.FromWorld * t.localToWorldMatrix);
+                ulong mesh = popMesh.Sync();
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(popMesh, 0, 1, out long popTris, out long popVerts);
                 ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
                 for (int i = 0; i < cr.m_PopMaterialCount && i < cr.m_PopMaterials.Length; i++)
                 {
@@ -555,6 +562,8 @@ namespace Unbound.Runtime
                         Mesh = mesh,
                         CanvasDraw = true,
                         Submesh = 0,
+                        Triangles = popTris,
+                        Vertices = popVerts,
                         Material = cr.CanvasMaterial(material),
                         Model = model,
                         Color = Color.white,

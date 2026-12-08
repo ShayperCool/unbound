@@ -933,10 +933,16 @@ namespace Unbound.Runtime
                 Extent = bounds.extents,
             };
             var group = output.Group;
+            int clampedSubmesh = Math.Min(submesh, Math.Max(0, mesh.subMeshCount - 1));
+            long tris = 0, verts = 0;
+            if (kind == CommandKind.Direct)
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, clampedSubmesh, 1, out tris, out verts);
             return new FrameBuilder.DrawItem
             {
                 Mesh = mesh.Sync(),
-                Submesh = Math.Min(submesh, Math.Max(0, mesh.subMeshCount - 1)),
+                Submesh = clampedSubmesh,
+                Triangles = tris,
+                Vertices = verts,
                 Material = material,
                 Model = Matrix4x4.identity,
                 Color = Color.white,
@@ -1030,8 +1036,9 @@ namespace Unbound.Runtime
                     // stand-in's first vertex ids, the base vertex left out (tests/projects/brg
                     // procedural.c1).
                     bool indexed = setup.Indices != 0;
+                    Unbound.Runtime.Profiling.RenderStats.MeasurePrimitives(command.topology, command.elementCount, command.elementCount, 1, out long procTris, out long procVerts);
                     DrawInstances(item, dots, batch, d.visibleInstances + command.visibleOffset, command.visibleCount, setup,
-                        indexed ? (int)command.baseVertex : 0, indexed ? 0u : command.elementCount, material, pass, properties, passes);
+                        indexed ? (int)command.baseVertex : 0, indexed ? 0u : command.elementCount, procTris, procVerts, material, pass, properties, passes);
                     return;
                 }
                 default:
@@ -1039,7 +1046,7 @@ namespace Unbound.Runtime
                     var command = d.drawCommands[dots.Command];
                     var batch = group?.GetBatch(command.batchID);
                     if (batch == null) return;
-                    DrawInstances(item, dots, batch, d.visibleInstances + command.visibleOffset, command.visibleCount, default, 0, 0, material, pass, properties, passes);
+                    DrawInstances(item, dots, batch, d.visibleInstances + command.visibleOffset, command.visibleCount, default, 0, 0, item.Triangles, item.Vertices, material, pass, properties, passes);
                     return;
                 }
             }
@@ -1050,7 +1057,7 @@ namespace Unbound.Runtime
         /// each reading <paramref name="indices"/>' indices plus <paramref name="baseVertex"/> when it
         /// has a buffer, else the first <paramref name="count"/> of its mesh's (0: all).</summary>
         static void DrawInstances(in FrameBuilder.DrawItem item, DrawRef dots, BatchRendererGroup.Batch batch, int* visible, uint visibleCount, DrawSetup indices, int baseVertex,
-            uint count, ulong material, int pass, Dictionary<int, object> properties, int passes)
+            uint count, long trisPerInstance, long vertsPerInstance, ulong material, int pass, Dictionary<int, object> properties, int passes)
         {
             uint begin = dots.Instance >= 0 ? (uint)dots.Instance : 0u;
             uint end = dots.Instance >= 0 ? Math.Min(begin + 1, visibleCount) : visibleCount;
@@ -1065,6 +1072,7 @@ namespace Unbound.Runtime
                     GfxStream.DrawSetup(indices);
                 }
                 Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(trisPerInstance * instances, vertsPerInstance * instances);
                 GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, 0, null, properties);
             }
         }

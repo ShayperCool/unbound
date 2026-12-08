@@ -775,7 +775,7 @@ namespace Unbound.Runtime
                 guiMesh.SetTriangles(s_Batches[i].Indices, i, true);
             guiMesh.UpdateBounds();
             ulong mesh = guiMesh.Sync();
-            CollectItems(mesh, height, into);
+            CollectItems(mesh, height, into, guiMesh);
         }
 
         static readonly Material[] s_Materials = new Material[4];
@@ -820,7 +820,7 @@ namespace Unbound.Runtime
         /// <summary>One draw per batch, in batch (call) order, of submesh i of the frame's mesh, with
         /// the IMGUI shader of its kind (<see cref="GuiMaterial"/>); a rounded draw with its own
         /// parameters and its GUI-to-screen matrix (the mesh's screen runs from the bottom left).</summary>
-        internal static void CollectItems(ulong mesh, float height, List<FrameBuilder.DrawItem> into)
+        internal static void CollectItems(ulong mesh, float height, List<FrameBuilder.DrawItem> into, Mesh guiMesh = null)
         {
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             var flip = Matrix4x4.identity;
@@ -832,10 +832,13 @@ namespace Unbound.Runtime
                 // A material of its own that was destroyed after the draw: nothing to draw with.
                 if (b.Kind is Kind.Material or Kind.DistanceFieldText && b.Material == null) continue;
                 var material = b.Material != null ? b.Material : GuiMaterial(b.Kind);
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(guiMesh, i, 1, out long tris, out long verts);
                 into.Add(new FrameBuilder.DrawItem
                 {
                     Mesh = mesh,
                     Submesh = i,
+                    Triangles = tris,
+                    Vertices = verts,
                     Material = material,
                     Model = b.Kind == Kind.Rounded ? flip * b.ToScreen : Matrix4x4.identity,
                     Color = Color.white,

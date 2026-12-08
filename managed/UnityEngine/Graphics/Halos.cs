@@ -251,6 +251,7 @@ namespace Unbound.Runtime
             s_HaloProperties[s_FalloffStId] = new Vector4(1f, 1f, 0f, 0f);
             var saved = GfxStream.Current;
             GfxStream.Camera(Matrix4x4.identity, projection, saved.Flags);
+            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(s_HaloMesh, 0);
             GfxStream.Draw(s_HaloMesh.Sync(), 0, haloMaterial.Sync(), 0, Matrix4x4.identity, Color.white, properties: s_HaloProperties);
             GfxStream.RestoreCamera(saved);
             return true;
@@ -450,6 +451,7 @@ namespace Unbound.Runtime
                 s_FlareProperties.Clear();
                 s_FlareProperties[s_FlareTextureId] = source.Asset.m_FlareTexture;
                 s_FlareProperties[s_FlareTextureStId] = new Vector4(1f, 1f, 0f, 0f);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(s_FlareMesh, 0);
                 GfxStream.Draw(s_FlareMesh.Sync(), 0, flareMaterial.Sync(), 0, Matrix4x4.identity, Color.white, properties: s_FlareProperties);
             }
             if (matrices) GfxStream.RestoreCamera(saved);

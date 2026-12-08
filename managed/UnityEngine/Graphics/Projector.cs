@@ -161,6 +161,8 @@ namespace Unbound.Runtime
                             {
                                 Mesh = draw.Mesh,
                                 Submesh = draw.Submesh,
+                                Triangles = draw.Triangles,
+                                Vertices = draw.Vertices,
                                 Material = material,
                                 Model = draw.Model,
                                 Color = Color.white,

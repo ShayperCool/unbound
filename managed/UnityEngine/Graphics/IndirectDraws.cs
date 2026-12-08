@@ -106,6 +106,7 @@ namespace Unbound.Runtime
             var mesh = StandIn(topology);
             GfxStream.DrawSetup(setup);
             if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+            if (setup.Args == 0) Unbound.Runtime.Profiling.RenderStats.NextDrawPrimitives(topology, setup.IndexCount, setup.IndexCount, setup.Instances);
             GfxStream.Draw(mesh.Sync(), 0, material.Sync(), shaderPass < 0 ? GfxStream.AllPasses : shaderPass, matrix, Color.white, properties: properties);
         }
 
@@ -128,6 +129,7 @@ namespace Unbound.Runtime
             int submesh = Math.Min(Math.Max(0, submeshIndex), Math.Max(0, mesh.subMeshCount - 1));
             GfxStream.DrawSetup(setup);
             if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, submesh, setup);
             GfxStream.Draw(mesh.Sync(), submesh, material.Sync(), shaderPass < 0 ? GfxStream.AllPasses : shaderPass, Matrix4x4.identity, Color.white, properties: values);
         }
     }
@@ -252,10 +254,12 @@ namespace UnityEngine.Rendering
                 ulong meshHandle = mesh.Sync(), materialHandle = material.Sync();
                 int pass = shaderPass < 0 ? GfxStream.AllPasses : shaderPass;
                 uint call = Unbound.Runtime.Profiling.RenderStats.NewInstancingCall();
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, submeshIndex, 1, out long tris, out long verts);
                 for (int i = 0; i < count; i++)
                 {
                     GfxStream.MeshInstance((uint)i, (uint)count, call);
                     if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+                    Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(tris, verts);
                     GfxStream.Draw(meshHandle, submeshIndex, materialHandle, pass, copies[i], Color.white, properties: values);
                 }
             }, 20);

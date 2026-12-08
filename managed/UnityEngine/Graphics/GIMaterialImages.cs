@@ -113,6 +113,7 @@ namespace UnityEngine
                     warn("meta:" + material.name, $"GI: setting up material '{material.name}' failed: its shader has no Meta pass. '{renderer.name}' does not affect {purpose}.");
                     continue;
                 }
+                Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, i);
                 GfxStream.Draw(mesh.Sync(), i, material.Sync(), pass, renderer.localToWorldMatrix, Color.white, properties: s_Properties);
             }
         }

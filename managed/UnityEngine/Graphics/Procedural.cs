@@ -91,6 +91,7 @@ namespace Unbound.Runtime
             var mesh = Get(topology, vertexCount);
             if (setup is DrawSetup s) GfxStream.DrawSetup(s);
             if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+            Unbound.Runtime.Profiling.RenderStats.NextDrawPrimitives(topology, vertexCount, vertexCount, setup is DrawSetup ds ? ds.Instances : 1);
             GfxStream.Draw(mesh.Sync(), 0, material.Sync(), shaderPass < 0 ? GfxStream.AllPasses : shaderPass, matrix, UnityEngine.Color.white, properties: properties);
         }
 

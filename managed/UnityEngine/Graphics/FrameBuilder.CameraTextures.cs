@@ -180,6 +180,7 @@ namespace Unbound.Runtime
             // The camera's motion over the whole view, from the depth texture.
             if (s_CameraDepth != null) GfxStream.GlobalTexture("_CameraDepthTexture", TextureHandles.Of(s_CameraDepth));
             var quad = MotionQuad(context);
+            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(quad, 0);
             GfxStream.Draw(quad.Sync(), 0, motionVectors.Sync(), 1, (context.Projection * context.View).inverseDoublePrecision, Color.white);
             // The moving objects test against the camera's depth texture, bound as their depth
             // buffer (as Unity binds the camera's own).

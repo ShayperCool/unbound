@@ -414,10 +414,13 @@ namespace UnityEngine.U2D
                 int index = Math.Min(part.Material, m_Materials.Length - 1);
                 var material = DrawnMaterial(index, m_Materials[index]);
                 if (material == null || part.Texture == null) continue;
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(m_Mesh, part.Submesh, 1, out long tris, out long verts);
                 into.Add(new FrameBuilder.DrawItem
                 {
                     Mesh = mesh,
                     Submesh = part.Submesh,
+                    Triangles = tris,
+                    Vertices = verts,
                     Material = material,
                     Model = model,
                     Color = tint,

@@ -666,6 +666,7 @@ namespace UnityEngine.Rendering
                 ulong materialHandle = material.Sync(profileDraw: false);
                 c.ObserveMaterialDraw(material);
                 if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, submeshIndex);
                 GfxStream.Draw(meshHandle, submeshIndex, materialHandle, shaderPass < 0 ? GfxStream.AllPasses : shaderPass, matrix, Color.white, properties: values, rawWinding: Unbound.Runtime.Compat.ImmediateMeshKeepsWinding);
             }, size);
         }
@@ -716,6 +717,7 @@ namespace UnityEngine.Rendering
                 if (mesh != null)
                 {
                     if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+                    Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, submeshIndex);
                     ulong materialHandle = material.Sync(profileDraw: false);
                     c.ObserveMaterialDraw(material);
                     GfxStream.Draw(mesh.Sync(), submeshIndex, materialHandle, pass, model, Color.white,
@@ -736,6 +738,7 @@ namespace UnityEngine.Rendering
                     if (items.Count > 1 && i != submeshIndex) continue;
                     material.MarkProfilerDrawEmitted();
                     if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+                    Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(item.Triangles, item.Vertices);
                     GfxStream.Draw(item.Mesh, item.Submesh, handle, pass, item.Model, item.Color, item.MainTexture, item.ClipEnabled ? item.Clip : (Rect?)null,
                         Unbound.Runtime.FrameBuilder.WithRenderingLayer(renderer.renderingLayerMask, item.Properties, srp), tint: item.Tint);
                 }

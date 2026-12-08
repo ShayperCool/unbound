@@ -128,6 +128,10 @@ namespace Unbound.Runtime
         {
             internal ulong Mesh;
             internal int Submesh;
+            /// <summary>Per-pass triangle and vertex counts for <see cref="Unbound.Runtime.Profiling.RenderStats"/>
+            /// (per instance for <see cref="Dots"/> draws).</summary>
+            internal long Triangles;
+            internal long Vertices;
             internal Material Material;
             internal Matrix4x4 Model;
             internal Color Color;
@@ -338,10 +342,14 @@ namespace Unbound.Runtime
                 // and line renderers and a TextMesh's text: tests/projects/missingmaterial).
                 var material = renderer.DrawnMaterial(i, i < materials.Length ? materials[i] : null);
                 if (material == null) material = Material.Error;
+                int submesh = Math.Min(i - firstMaterial, submeshes - 1);
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, submesh, setup, out long tris, out long verts);
                 into.Add(new DrawItem
                 {
                     Mesh = meshHandle,
-                    Submesh = Math.Min(i - firstMaterial, submeshes - 1),
+                    Submesh = submesh,
+                    Triangles = tris,
+                    Vertices = verts,
                     Material = material,
                     Model = model,
                     Color = color,
@@ -388,10 +396,13 @@ namespace Unbound.Runtime
         static void AddRendererDraw(Renderer renderer, Mesh mesh, int subMesh, Material material, Matrix4x4 model, DrawSetup setup,
             Dictionary<int, object> properties, CameraContext camera, List<DrawItem> into)
         {
+            Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, subMesh, setup, out long tris, out long verts);
             into.Add(new DrawItem
             {
                 Mesh = mesh.Sync(),
                 Submesh = subMesh,
+                Triangles = tris,
+                Vertices = verts,
                 Material = material,
                 Model = model,
                 Color = Color.white,
@@ -882,6 +893,7 @@ namespace Unbound.Runtime
             var mesh = s_SkyboxMesh ??= SkyboxMesh();
             float radius = camera.farClipPlane * 0.9f;
             var model = Matrix4x4.TRS(camera.transform.position, Quaternion.identity, new Vector3(radius, radius, radius));
+            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, 0);
             GfxStream.Draw(mesh.Sync(), 0, material.Sync(), 0, model, Color.white,
                 properties: SkyboxLightProperties(camera, material));
         }
@@ -1530,6 +1542,7 @@ namespace Unbound.Runtime
             else
             {
                 Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(item.Triangles, item.Vertices);
                 GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, item.MainTexture,
                 item.ClipEnabled ? item.Clip : (Rect?)null, properties, flipWinding: item.Renderer?.DrawFlipWinding(item.Model) ?? false, tint: item.Tint);
             }
@@ -2529,10 +2542,14 @@ namespace Unbound.Runtime
         internal static DrawItem QueuedItem(CameraContext camera, in Immediate.QueuedMesh q)
         {
             var bounds = WorldBounds(q.Mesh.bounds, q.Matrix);
+            int submesh = Math.Min(q.Submesh, Math.Max(0, q.Mesh.subMeshCount - 1));
+            Unbound.Runtime.Profiling.RenderStats.MeasureMesh(q.Mesh, submesh, q.Setup, out long tris, out long verts);
             return new DrawItem
             {
                 Mesh = q.Mesh.Sync(),
-                Submesh = Math.Min(q.Submesh, Math.Max(0, q.Mesh.subMeshCount - 1)),
+                Submesh = submesh,
+                Triangles = tris,
+                Vertices = verts,
                 Material = q.Material,
                 Model = q.Matrix,
                 Color = Color.white,

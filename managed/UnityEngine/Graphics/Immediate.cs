@@ -251,6 +251,7 @@ namespace Unbound.Runtime
             if (viewport is { } pixels) GfxStream.Viewport(pixels);
             GfxStream.Camera(UnityEngine.Matrix4x4.identity, Ortho);
             if (pass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+            Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
             GfxStream.Draw(mesh, 0, handle, pass < 0 ? (Compat.RenderingMeasured ? GfxStream.BlitPasses : GfxStream.AllPasses) : pass, UnityEngine.Matrix4x4.identity, UnityEngine.Color.white,
                 properties: properties != null && properties.Count > 0 ? properties : null);
             GfxStream.RestoreCamera(saved);
@@ -306,6 +307,7 @@ namespace Unbound.Runtime
             var saved = GfxStream.Current;
             GfxStream.Camera(ModelView, Projection, saved.Flags);
             if (setup is { } drawSetup) GfxStream.DrawSetup(drawSetup);
+            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, submesh, setup);
             GfxStream.Draw(meshHandle, submesh, material, PassIndex, model, UnityEngine.Color.white, rawWinding: Compat.ImmediateMeshKeepsWinding);
             GfxStream.RestoreCamera(saved);
         }
@@ -434,6 +436,7 @@ namespace Unbound.Runtime
             GfxStream.SetTarget(target, 0, 0, destDepthSlice, layers);
             GfxStream.Camera(UnityEngine.Matrix4x4.identity, Ortho);
             Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+            Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
             GfxStream.Draw(mesh, 0, handle, Compat.RenderingMeasured ? GfxStream.BlitPasses : GfxStream.AllPasses, UnityEngine.Matrix4x4.identity, UnityEngine.Color.white);
             GfxStream.RestoreCamera(saved);
         }

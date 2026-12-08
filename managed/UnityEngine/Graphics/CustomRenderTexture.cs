@@ -414,6 +414,7 @@ namespace UnityEngine
             ulong handle = material.Sync();
             GfxStream.SetTarget(target, 0, 0, face);
             GfxStream.Camera(Matrix4x4.identity, Immediate.Ortho);
+            Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
             GfxStream.Draw(mesh, 0, handle, pass, Matrix4x4.identity, Color.white, properties: properties);
         }
 
@@ -598,6 +599,7 @@ namespace UnityEngine
                 if (selfBound) properties[SelfTexture] = (Texture)this;
                 GfxStream.SetTarget(target, 0, 0, face);
                 GfxStream.Camera(Matrix4x4.identity, Matrix4x4.identity);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawPrimitives(MeshTopology.Triangles, n * VerticesPerZone, n * VerticesPerZone);
                 GfxStream.Draw(mesh, 0, material, pass, Matrix4x4.identity, Color.white, properties: properties);
             }
         }

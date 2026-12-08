@@ -289,6 +289,7 @@ namespace Unbound.Runtime
             var model = (context.Projection * context.View).inverseDoublePrecision;
             // Its shader declares _ShadowMapTexture, so the map is the draw's, not a global.
             s_CollectorProperties[s_ShadowMapTextureId] = shadowMap;
+            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(quad, 0);
             GfxStream.Draw(quad.Sync(), 0, collector.Sync(), CollectorPass(collector.shader, soft), model, Color.white, properties: s_CollectorProperties);
             s_CollectorProperties.Clear();
             RunLightEvent(camera, light, LightEvent.AfterScreenspaceMask, mask);

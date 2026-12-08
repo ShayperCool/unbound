@@ -292,6 +292,7 @@ namespace UnityEngine
                     for (int pass = 0; pass < material.passCount; pass++)
                     {
                         material.MarkProfilerDrawEmitted();
+                        Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(p.Mesh, i);
                         GfxStream.Draw(mesh, i, handle, pass, Matrix4x4.identity, Color.white);
                     }
                 }

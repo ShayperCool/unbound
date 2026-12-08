@@ -152,6 +152,7 @@ namespace UnityEngine
                 GfxStream.Camera(Matrix4x4.identity, Immediate.Ortho);
                 s_Properties.Clear();
                 s_Properties[MainTexST] = new Vector4((float)width / copyWidth, (float)height / copyHeight, 0, 0);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
                 GfxStream.Draw(Immediate.BlitQuad.Sync(), 0, material.Sync(), 0, Matrix4x4.identity, Color.white, properties: s_Properties);
             }
             finally

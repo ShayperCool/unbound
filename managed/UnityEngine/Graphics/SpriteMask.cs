@@ -407,6 +407,7 @@ namespace Unbound.Runtime
             });
             s_MaskProperties.Clear();
             s_MaskProperties[s_CutoffId] = mask.m_MaskAlphaCutoff;
+            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, 0);
             GfxStream.Draw(meshHandle, 0, materialHandle, 0, model, Color.white, textureHandle, null, s_MaskProperties);
             return true;
         }

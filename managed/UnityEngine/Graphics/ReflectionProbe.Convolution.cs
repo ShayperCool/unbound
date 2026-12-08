@@ -110,6 +110,7 @@ namespace UnityEngine
                 properties[s_MainTexId] = cube;
                 properties[s_LevelId] = WholeLevel(0);
                 GfxStream.SetTarget(target.EnsureCreated(), 0, 0, 0);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
                 GfxStream.Draw(s_FaceQuads.Sync(), face, s_CubeCopy.Sync(), 0, Matrix4x4.identity, Color.white, properties: properties);
             }
             finally
@@ -154,6 +155,7 @@ namespace UnityEngine
             for (int face = 0; face < 6; face++)
             {
                 GfxStream.SetTarget(target, 0, mip, face);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
                 GfxStream.Draw(mesh, face, material, 0, Matrix4x4.identity, Color.white, properties: properties);
             }
         }

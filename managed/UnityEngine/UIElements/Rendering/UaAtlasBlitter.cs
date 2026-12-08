@@ -41,6 +41,7 @@ namespace Unbound.UIElements
                 GfxStream.SetTarget(destination.EnsureCreated());
                 GfxStream.Viewport(new Rect(0, 0, destination.width, destination.height));
                 GfxStream.Camera(Matrix4x4.identity, Matrix4x4.Ortho(0, destination.width, 0, destination.height, -1, 1));
+                Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
                 GfxStream.Draw(Immediate.BlitQuad.Sync(), 0, s_Material.Sync(), 0, model, Color.white, properties: s_Properties);
             }
             finally { GfxStream.Restore(saved); }

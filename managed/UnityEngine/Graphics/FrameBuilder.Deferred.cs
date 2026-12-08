@@ -241,6 +241,7 @@ namespace Unbound.Runtime
             if (reflectionsShading != null)
             {
                 var add = hdr ? BlendCopy(ref s_ReflectionsAddHdr, reflectionsShading, src, dst) : BlendCopy(ref s_ReflectionsAddLdr, reflectionsShading, src, dst);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
                 GfxStream.Draw(quadMesh, 0, add.Sync(), 1, quadModel, Color.white);
             }
             RunEvent(camera, CameraEvent.AfterReflections, light);
@@ -304,6 +305,7 @@ namespace Unbound.Runtime
                 if (kind == VolumeKind.View)
                 {
                     GfxStream.StateOverride(s_LightStencil);
+                    Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
                     GfxStream.Draw(quadMesh, 0, shadingMaterial, 0, quadModel, Color.white, properties: properties);
                 }
                 else
@@ -312,10 +314,12 @@ namespace Unbound.Runtime
                     if (kind == VolumeKind.Marked)
                     {
                         GfxStream.StateOverride(s_VolumeMark);
+                        Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(volume, 0);
                         GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, properties: properties);
                         GfxStream.StateOverride(s_VolumeMarked);
                     }
                     else GfxStream.StateOverride(VolumeState(kind, LightmapModeForRender(l)));
+                    Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(volume, 0);
                     GfxStream.Draw(volumeMesh, 0, shadingMaterial, 0, volumeModel, Color.white, properties: properties);
                 }
                 if (shadowKeyword != null) GfxStream.Keyword(shadowKeyword, false);
@@ -350,6 +354,7 @@ namespace Unbound.Runtime
                 // answers (Unity's is a global).
                 var final = BlendCopy(ref s_ShadingLdr, shading, src, dst);
                 if (final.GetFloat(s_StencilNonBackground) != LightMarkBit) final.SetFloat(s_StencilNonBackground, LightMarkBit);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
                 GfxStream.Draw(Immediate.BlitQuad.Sync(), 0, final.Sync(), 1, Matrix4x4.identity, Color.white);
                 // The event after it draws with the camera's matrices.
                 GfxStream.Camera(context.View, context.Projection, GfxStream.CameraProperties | Camera.CubeFaceInvertFlag(camera, context.View),
@@ -409,6 +414,7 @@ namespace Unbound.Runtime
             Vector3 position, bool boxProjection, float blendDistance)
         {
             GfxStream.Keyword("UNITY_SPECCUBE_BOX_PROJECTION", boxProjection);
+            Unbound.Runtime.Profiling.RenderStats.NextDrawQuad();
             GfxStream.Draw(mesh, 0, material, 0, model, Color.white, properties: new Dictionary<int, object>
             {
                 [s_LightAsQuad] = 1f,

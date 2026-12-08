@@ -121,6 +121,7 @@ namespace UnityEngine
                 for (int sub = Math.Max(0, submesh); sub < end; sub++)
                 {
                     Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+                    Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, sub);
                     GfxStream.Draw(geometry, sub, shader, GfxStream.AllPasses, s_Matrix * model, (Color)s_Color);
                 }
             }

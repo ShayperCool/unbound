@@ -185,6 +185,7 @@ namespace UnityEngine.Tilemaps
             foreach (var batch in m_Batches)
             {
                 ulong mesh = batch.Mesh.Sync();
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(batch.Mesh, 0, 1, out long tris, out long verts);
                 ulong texture = TextureHandles.Of(batch.Texture);
                 float distance = m_Mode == Mode.Individual ? FrameBuilder.Distance(camera, model.MultiplyPoint3x4(batch.Center)) : chunkDistance;
                 for (int i = 0; i < m_Materials.Length; i++)
@@ -195,6 +196,8 @@ namespace UnityEngine.Tilemaps
                     {
                         Mesh = mesh,
                         Submesh = 0,
+                        Triangles = tris,
+                        Vertices = verts,
                         Material = material,
                         Model = model,
                         Color = batch.Tint,

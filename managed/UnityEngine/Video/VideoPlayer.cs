@@ -945,6 +945,8 @@ namespace UnityEngine.Video
                 {
                     Mesh = meshHandle,
                     Submesh = 0,
+                    Triangles = 2,
+                    Vertices = 4,
                     Material = mat,
                     Model = model,
                     Color = Color.white,
@@ -966,6 +968,7 @@ namespace UnityEngine.Video
             if (mat == null) return;
             var quad = EnsureQuad();
             var model = ComputeCameraPlaneModel(camera, near, out _, out _);
+            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(quad, 0);
             GfxStream.Draw(quad.Sync(), 0, mat.Sync(), 0, model, Color.white);
         }
 
