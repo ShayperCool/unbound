@@ -973,7 +973,11 @@ namespace Unbound.Runtime
 
         static readonly ConcurrentDictionary<Type, MethodInfo> s_DidApply = new ConcurrentDictionary<Type, MethodInfo>();
 
-        internal static void ClearDomainCaches() => s_DidApply.Clear();
+        internal static void ClearDomainCaches()
+        {
+            s_DidApply.Clear();
+            FieldGroup.ClearDomainCaches();
+        }
 
         /// <summary>Scripts whose fields animation changed get OnDidApplyAnimationProperties, as in
         /// Unity (uGUI graphics mark themselves dirty there).</summary>

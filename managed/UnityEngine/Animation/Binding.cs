@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -107,6 +109,572 @@ namespace Unbound.Runtime
         {
             if (ReferenceEquals(m_Get(), value)) return false;
             m_Set(value);
+            return true;
+        }
+    }
+
+    internal sealed class TransformPositionGroup : PropertyGroup
+    {
+        readonly Transform m_Transform;
+
+        internal TransformPositionGroup(Transform t)
+        {
+            Target = t;
+            Transform = t;
+            m_Transform = t;
+            Width = 3;
+            IsTransformTrs = true;
+        }
+
+        internal override void Read(float[] values, int offset)
+        {
+            var p = m_Transform.localPosition;
+            values[offset] = p.x;
+            values[offset + 1] = p.y;
+            values[offset + 2] = p.z;
+        }
+
+        internal override bool Write(float[] values, int offset)
+        {
+            var cur = m_Transform.localPosition;
+            float x = values[offset], y = values[offset + 1], z = values[offset + 2];
+            if (x == cur.x && y == cur.y && z == cur.z) return false;
+            m_Transform.localPosition = new Vector3(x, y, z);
+            return true;
+        }
+    }
+
+    internal sealed class TransformRotationGroup : PropertyGroup
+    {
+        readonly Transform m_Transform;
+
+        internal TransformRotationGroup(Transform t)
+        {
+            Target = t;
+            Transform = t;
+            m_Transform = t;
+            Width = 4;
+            IsQuaternion = true;
+            IsTransformTrs = true;
+        }
+
+        internal override void Read(float[] values, int offset)
+        {
+            var q = m_Transform.localRotation;
+            values[offset] = q.x;
+            values[offset + 1] = q.y;
+            values[offset + 2] = q.z;
+            values[offset + 3] = q.w;
+        }
+
+        internal override bool Write(float[] values, int offset)
+        {
+            var cur = m_Transform.localRotation;
+            float x = values[offset], y = values[offset + 1], z = values[offset + 2], w = values[offset + 3];
+            if (x == cur.x && y == cur.y && z == cur.z && w == cur.w) return false;
+            float m = MathF.Sqrt(x * x + y * y + z * z + w * w);
+            if (m < 1e-6f) return true;
+            m_Transform.localRotation = new Quaternion(x / m, y / m, z / m, w / m);
+            return true;
+        }
+    }
+
+    internal sealed class TransformEulerGroup : PropertyGroup
+    {
+        readonly Transform m_Transform;
+
+        internal TransformEulerGroup(Transform t)
+        {
+            Target = t;
+            Transform = t;
+            m_Transform = t;
+            Width = 3;
+            IsTransformTrs = true;
+        }
+
+        internal override void Read(float[] values, int offset)
+        {
+            var e = m_Transform.localEulerAngles;
+            values[offset] = e.x;
+            values[offset + 1] = e.y;
+            values[offset + 2] = e.z;
+        }
+
+        internal override bool Write(float[] values, int offset)
+        {
+            var cur = m_Transform.localEulerAngles;
+            float x = values[offset], y = values[offset + 1], z = values[offset + 2];
+            if (x == cur.x && y == cur.y && z == cur.z) return false;
+            m_Transform.localRotation = Quaternion.Euler(x, y, z);
+            return true;
+        }
+    }
+
+    internal sealed class TransformScaleGroup : PropertyGroup
+    {
+        readonly Transform m_Transform;
+
+        internal TransformScaleGroup(Transform t)
+        {
+            Target = t;
+            Transform = t;
+            m_Transform = t;
+            Width = 3;
+            IsScale = true;
+            IsTransformTrs = true;
+        }
+
+        internal override void Read(float[] values, int offset)
+        {
+            var s = m_Transform.localScale;
+            values[offset] = s.x;
+            values[offset + 1] = s.y;
+            values[offset + 2] = s.z;
+        }
+
+        internal override bool Write(float[] values, int offset)
+        {
+            var cur = m_Transform.localScale;
+            float x = values[offset], y = values[offset + 1], z = values[offset + 2];
+            if (x == cur.x && y == cur.y && z == cur.z) return false;
+            m_Transform.localScale = new Vector3(x, y, z);
+            return true;
+        }
+    }
+
+    internal enum RectTransformVec2Kind : byte { AnchoredPosition, SizeDelta, AnchorMin, AnchorMax, Pivot }
+
+    internal sealed class RectTransformVec2Group : PropertyGroup
+    {
+        readonly RectTransform m_Rect;
+        readonly RectTransformVec2Kind m_Kind;
+
+        internal RectTransformVec2Group(RectTransform rt, RectTransformVec2Kind kind)
+        {
+            Target = rt;
+            Transform = rt;
+            m_Rect = rt;
+            m_Kind = kind;
+            Width = 2;
+        }
+
+        Vector2 Get() => m_Kind switch
+        {
+            RectTransformVec2Kind.AnchoredPosition => m_Rect.anchoredPosition,
+            RectTransformVec2Kind.SizeDelta => m_Rect.sizeDelta,
+            RectTransformVec2Kind.AnchorMin => m_Rect.anchorMin,
+            RectTransformVec2Kind.AnchorMax => m_Rect.anchorMax,
+            _ => m_Rect.pivot,
+        };
+
+        void Set(Vector2 v)
+        {
+            switch (m_Kind)
+            {
+                case RectTransformVec2Kind.AnchoredPosition: m_Rect.anchoredPosition = v; break;
+                case RectTransformVec2Kind.SizeDelta: m_Rect.sizeDelta = v; break;
+                case RectTransformVec2Kind.AnchorMin: m_Rect.anchorMin = v; break;
+                case RectTransformVec2Kind.AnchorMax: m_Rect.anchorMax = v; break;
+                default: m_Rect.pivot = v; break;
+            }
+        }
+
+        internal override void Read(float[] values, int offset)
+        {
+            var v = Get();
+            values[offset] = v.x;
+            values[offset + 1] = v.y;
+        }
+
+        internal override bool Write(float[] values, int offset)
+        {
+            var cur = Get();
+            float x = values[offset], y = values[offset + 1];
+            if (x == cur.x && y == cur.y) return false;
+            Set(new Vector2(x, y));
+            return true;
+        }
+    }
+
+    internal sealed class HumanCurveGroup : PropertyGroup
+    {
+        readonly Animator m_Animator;
+        readonly float m_Default;
+
+        internal HumanCurveGroup(Animator animator, int humanCurve)
+        {
+            Target = animator;
+            m_Animator = animator;
+            Width = 1;
+            HumanCurve = humanCurve;
+            HumanBody = humanCurve >= Unbound.Runtime.Humanoid.HumanClipImport.RootFirst
+                && humanCurve < Unbound.Runtime.Humanoid.HumanClipImport.GoalFirst;
+            m_Default = Unbound.Runtime.Humanoid.AnimatorHuman.DefaultValue(humanCurve);
+        }
+
+        internal override void Read(float[] values, int offset) => values[offset] = m_Default;
+
+        internal override bool Write(float[] values, int offset)
+        {
+            m_Animator.Human.Set(HumanCurve, values[offset]);
+            return true;
+        }
+    }
+
+    internal sealed class GameObjectActiveGroup : PropertyGroup
+    {
+        readonly GameObject m_GameObject;
+
+        internal GameObjectActiveGroup(GameObject go)
+        {
+            Target = go;
+            m_GameObject = go;
+            Width = 1;
+        }
+
+        internal override void Read(float[] values, int offset) => values[offset] = m_GameObject.m_IsActive ? 1f : 0f;
+
+        internal override bool Write(float[] values, int offset)
+        {
+            float cur = m_GameObject.m_IsActive ? 1f : 0f;
+            float next = values[offset];
+            if (next == cur) return false;
+            m_GameObject.SetActive(AnimationBindings.AnimatedBool(next));
+            return true;
+        }
+    }
+
+    internal sealed class BehaviourEnabledGroup : PropertyGroup
+    {
+        readonly Behaviour m_Behaviour;
+
+        internal BehaviourEnabledGroup(Behaviour b) { Target = b; m_Behaviour = b; Width = 1; }
+
+        internal override void Read(float[] values, int offset) => values[offset] = m_Behaviour.enabled ? 1f : 0f;
+
+        internal override bool Write(float[] values, int offset)
+        {
+            float cur = m_Behaviour.enabled ? 1f : 0f;
+            float next = values[offset];
+            if (next == cur) return false;
+            m_Behaviour.enabled = AnimationBindings.AnimatedBool(next);
+            return true;
+        }
+    }
+
+    internal sealed class RendererEnabledGroup : PropertyGroup
+    {
+        readonly Renderer m_Renderer;
+
+        internal RendererEnabledGroup(Renderer r) { Target = r; m_Renderer = r; Width = 1; }
+
+        internal override void Read(float[] values, int offset) => values[offset] = m_Renderer.enabled ? 1f : 0f;
+
+        internal override bool Write(float[] values, int offset)
+        {
+            float cur = m_Renderer.enabled ? 1f : 0f;
+            float next = values[offset];
+            if (next == cur) return false;
+            m_Renderer.enabled = AnimationBindings.AnimatedBool(next);
+            return true;
+        }
+    }
+
+    internal sealed class ColliderEnabledGroup : PropertyGroup
+    {
+        readonly Collider m_Collider;
+
+        internal ColliderEnabledGroup(Collider c) { Target = c; m_Collider = c; Width = 1; }
+
+        internal override void Read(float[] values, int offset) => values[offset] = m_Collider.enabled ? 1f : 0f;
+
+        internal override bool Write(float[] values, int offset)
+        {
+            float cur = m_Collider.enabled ? 1f : 0f;
+            float next = values[offset];
+            if (next == cur) return false;
+            m_Collider.enabled = AnimationBindings.AnimatedBool(next);
+            return true;
+        }
+    }
+
+    internal sealed class SpriteRendererColorGroup : PropertyGroup
+    {
+        readonly SpriteRenderer m_Renderer;
+
+        internal SpriteRendererColorGroup(SpriteRenderer sr) { Target = sr; m_Renderer = sr; Width = 4; }
+
+        internal override void Read(float[] values, int offset)
+        {
+            var c = m_Renderer.color;
+            values[offset] = c.r; values[offset + 1] = c.g; values[offset + 2] = c.b; values[offset + 3] = c.a;
+        }
+
+        internal override bool Write(float[] values, int offset)
+        {
+            var c = m_Renderer.color;
+            float r = values[offset], g = values[offset + 1], b = values[offset + 2], a = values[offset + 3];
+            if (r == c.r && g == c.g && b == c.b && a == c.a) return false;
+            m_Renderer.color = new Color(r, g, b, a);
+            return true;
+        }
+    }
+
+    internal sealed class SpriteRendererSizeGroup : PropertyGroup
+    {
+        readonly SpriteRenderer m_Renderer;
+
+        internal SpriteRendererSizeGroup(SpriteRenderer sr) { Target = sr; m_Renderer = sr; Width = 2; }
+
+        internal override void Read(float[] values, int offset)
+        {
+            var s = m_Renderer.size;
+            values[offset] = s.x; values[offset + 1] = s.y;
+        }
+
+        internal override bool Write(float[] values, int offset)
+        {
+            var s = m_Renderer.size;
+            float x = values[offset], y = values[offset + 1];
+            if (x == s.x && y == s.y) return false;
+            m_Renderer.size = new Vector2(x, y);
+            return true;
+        }
+    }
+
+    internal sealed class SpriteRendererFlipGroup : PropertyGroup
+    {
+        readonly SpriteRenderer m_Renderer;
+        readonly bool m_FlipY;
+
+        internal SpriteRendererFlipGroup(SpriteRenderer sr, bool flipY) { Target = sr; m_Renderer = sr; m_FlipY = flipY; Width = 1; }
+
+        internal override void Read(float[] values, int offset) =>
+            values[offset] = (m_FlipY ? m_Renderer.flipY : m_Renderer.flipX) ? 1f : 0f;
+
+        internal override bool Write(float[] values, int offset)
+        {
+            float cur = (m_FlipY ? m_Renderer.flipY : m_Renderer.flipX) ? 1f : 0f;
+            float next = values[offset];
+            if (next == cur) return false;
+            if (m_FlipY) m_Renderer.flipY = AnimationBindings.AnimatedBool(next);
+            else m_Renderer.flipX = AnimationBindings.AnimatedBool(next);
+            return true;
+        }
+    }
+
+    internal sealed class SpriteRendererSpriteGroup : PropertyGroup
+    {
+        readonly SpriteRenderer m_Renderer;
+
+        internal SpriteRendererSpriteGroup(SpriteRenderer sr) { Target = sr; m_Renderer = sr; IsObject = true; }
+
+        internal override Object ReadObject() => m_Renderer.sprite;
+
+        internal override bool WriteObject(Object value)
+        {
+            if (ReferenceEquals(m_Renderer.sprite, value)) return false;
+            m_Renderer.sprite = value as Sprite;
+            return true;
+        }
+    }
+
+    internal sealed class CanvasGroupPropGroup : PropertyGroup
+    {
+        internal enum Kind : byte { Alpha, Interactable, BlocksRaycasts }
+
+        readonly CanvasGroup m_Group;
+        readonly Kind m_Kind;
+
+        internal CanvasGroupPropGroup(CanvasGroup cg, Kind kind) { Target = cg; m_Group = cg; m_Kind = kind; Width = 1; }
+
+        float ReadVal() => m_Kind switch
+        {
+            Kind.Alpha => m_Group.alpha,
+            Kind.Interactable => m_Group.interactable ? 1f : 0f,
+            _ => m_Group.blocksRaycasts ? 1f : 0f,
+        };
+
+        internal override void Read(float[] values, int offset) => values[offset] = ReadVal();
+
+        internal override bool Write(float[] values, int offset)
+        {
+            float cur = ReadVal();
+            float next = values[offset];
+            if (next == cur) return false;
+            switch (m_Kind)
+            {
+                case Kind.Alpha: m_Group.alpha = next; break;
+                case Kind.Interactable: m_Group.interactable = AnimationBindings.AnimatedBool(next); break;
+                default: m_Group.blocksRaycasts = AnimationBindings.AnimatedBool(next); break;
+            }
+            return true;
+        }
+    }
+
+    internal sealed class BlendShapeGroup : PropertyGroup
+    {
+        readonly SkinnedMeshRenderer m_Skinned;
+        readonly string m_Shape;
+        Mesh m_CachedMesh;
+        int m_CachedShapeCount = -1;
+        int m_CachedIndex = -1;
+
+        internal BlendShapeGroup(SkinnedMeshRenderer skinned, string shape)
+        {
+            Target = skinned;
+            m_Skinned = skinned;
+            m_Shape = shape;
+            Width = 1;
+        }
+
+        int Index()
+        {
+            var mesh = m_Skinned.sharedMesh;
+            if (mesh == null) return -1;
+            int count = mesh.blendShapeCount;
+            if (ReferenceEquals(m_CachedMesh, mesh) && m_CachedShapeCount == count
+                && (m_CachedIndex < 0 || (m_CachedIndex < count && string.Equals(mesh.GetBlendShapeName(m_CachedIndex), m_Shape, StringComparison.Ordinal))))
+                return m_CachedIndex;
+            m_CachedMesh = mesh;
+            m_CachedShapeCount = count;
+            m_CachedIndex = mesh.GetBlendShapeIndex(m_Shape);
+            return m_CachedIndex;
+        }
+
+        internal override void Read(float[] values, int offset)
+        {
+            int i = Index();
+            values[offset] = i >= 0 ? m_Skinned.GetBlendShapeWeight(i) : 0f;
+        }
+
+        internal override bool Write(float[] values, int offset)
+        {
+            int i = Index();
+            float cur = i >= 0 ? m_Skinned.GetBlendShapeWeight(i) : 0f;
+            float next = values[offset];
+            if (next == cur) return false;
+            if (i >= 0) m_Skinned.SetBlendShapeWeight(i, next);
+            return true;
+        }
+    }
+
+    internal sealed class SortingOrderGroup : PropertyGroup
+    {
+        readonly Renderer m_Renderer;
+
+        internal SortingOrderGroup(Renderer r) { Target = r; m_Renderer = r; Width = 1; }
+
+        internal override void Read(float[] values, int offset) => values[offset] = m_Renderer.sortingOrder;
+
+        internal override bool Write(float[] values, int offset)
+        {
+            float cur = m_Renderer.sortingOrder;
+            float next = values[offset];
+            if (next == cur) return false;
+            m_Renderer.sortingOrder = (int)Math.Floor(next + 0.5f);
+            return true;
+        }
+    }
+
+    internal sealed class ConstraintPropGroup : PropertyGroup
+    {
+        readonly UnityEngine.Animations.IConstraint m_Constraint;
+        readonly bool m_IsActive;
+
+        internal ConstraintPropGroup(Component component, UnityEngine.Animations.IConstraint constraint, bool isActive)
+        {
+            Target = component;
+            m_Constraint = constraint;
+            m_IsActive = isActive;
+            Width = 1;
+        }
+
+        internal override void Read(float[] values, int offset) =>
+            values[offset] = m_IsActive ? (m_Constraint.constraintActive ? 1f : 0f) : m_Constraint.weight;
+
+        internal override bool Write(float[] values, int offset)
+        {
+            float cur = m_IsActive ? (m_Constraint.constraintActive ? 1f : 0f) : m_Constraint.weight;
+            float next = values[offset];
+            if (next == cur) return false;
+            if (m_IsActive) m_Constraint.constraintActive = AnimationBindings.AnimatedBool(next);
+            else m_Constraint.weight = next;
+            return true;
+        }
+    }
+
+    /// <summary>Material property animated through the renderer's own MaterialPropertyBlock in place
+    /// (zero per-frame MaterialPropertyBlock allocation or dictionary copy).</summary>
+    internal sealed class MaterialPropertyGroup : PropertyGroup
+    {
+        readonly Renderer m_Renderer;
+        readonly int m_PropertyId;
+        readonly int m_Channel; // -1 for float, 0..3 for vector channel
+
+        internal MaterialPropertyGroup(Renderer renderer, int propertyId, int channel)
+        {
+            Target = renderer;
+            m_Renderer = renderer;
+            m_PropertyId = propertyId;
+            m_Channel = channel;
+            Width = 1;
+        }
+
+        Material Holder()
+        {
+            var materials = m_Renderer.m_Materials;
+            for (int i = 0; i < materials.Length; i++)
+            {
+                var m = materials[i];
+                if (m != null && m.HasProperty(m_PropertyId)) return m;
+            }
+            return null;
+        }
+
+        static MaterialPropertyBlock EnsureBlock(Renderer renderer, out bool attached)
+        {
+            var block = renderer.m_PropertyBlock;
+            if (block != null && ReferenceEquals(block, renderer.m_OwnBlock))
+            {
+                attached = false;
+                return block;
+            }
+            var own = renderer.m_OwnBlock ??= new MaterialPropertyBlock();
+            if (block != null) own.Assign(block);
+            else own.Clear();
+            renderer.m_PropertyBlock = own;
+            attached = true;
+            return own;
+        }
+
+        internal override void Read(float[] values, int offset)
+        {
+            var m = Holder();
+            if (m == null) { values[offset] = 0f; return; }
+            values[offset] = m_Channel < 0 ? m.GetFloat(m_PropertyId) : m.GetVector(m_PropertyId)[m_Channel];
+        }
+
+        internal override bool Write(float[] values, int offset)
+        {
+            float v = values[offset];
+            var block = EnsureBlock(m_Renderer, out bool attached);
+            if (m_Channel < 0)
+            {
+                if (!attached && block.m_Values.TryGetValue(m_PropertyId, out var existing) && existing is float f
+                    && BitConverter.SingleToInt32Bits(f) == BitConverter.SingleToInt32Bits(v))
+                    return true;
+                block.SetFloat(m_PropertyId, v);
+                m_Renderer.Dirty();
+                return true;
+            }
+            var cur = block.GetVector(m_PropertyId);
+            if (!attached && block.m_Values.TryGetValue(m_PropertyId, out var existingVec) && existingVec is Vector4
+                && BitConverter.SingleToInt32Bits(cur[m_Channel]) == BitConverter.SingleToInt32Bits(v))
+                return true;
+            cur[m_Channel] = v;
+            block.SetVector(m_PropertyId, cur);
+            m_Renderer.Dirty();
             return true;
         }
     }
@@ -418,6 +986,190 @@ namespace Unbound.Runtime
         readonly Type m_Leaf;
         /// <summary>The field holds its integer's bits (a script's discrete field).</summary>
         internal readonly bool Discrete;
+        readonly CompiledAccessor m_Compiled;
+
+        enum CompiledKind : byte { None, Float, Double, Bool, Int32, UInt32Enum, Object }
+
+        sealed class CompiledAccessor
+        {
+            internal readonly CompiledKind Kind;
+            internal readonly Func<object, float> GetFloat;
+            internal readonly Action<object, float> SetFloat;
+            internal readonly Func<object, double> GetDouble;
+            internal readonly Action<object, double> SetDouble;
+            internal readonly Func<object, bool> GetBool;
+            internal readonly Action<object, bool> SetBool;
+            internal readonly Func<object, int> GetInt;
+            internal readonly Action<object, int> SetInt;
+            internal readonly Func<object, Object> GetObject;
+            internal readonly Action<object, Object> SetObject;
+
+            internal CompiledAccessor(CompiledKind kind,
+                Func<object, float> gf = null, Action<object, float> sf = null,
+                Func<object, double> gd = null, Action<object, double> sd = null,
+                Func<object, bool> gb = null, Action<object, bool> sb = null,
+                Func<object, int> gi = null, Action<object, int> si = null,
+                Func<object, Object> go = null, Action<object, Object> so = null)
+            {
+                Kind = kind;
+                GetFloat = gf; SetFloat = sf;
+                GetDouble = gd; SetDouble = sd;
+                GetBool = gb; SetBool = sb;
+                GetInt = gi; SetInt = si;
+                GetObject = go; SetObject = so;
+            }
+        }
+
+        readonly struct FieldChainKey : IEquatable<FieldChainKey>
+        {
+            readonly FieldInfo[] m_Fields;
+            readonly int m_Hash;
+
+            internal FieldChainKey(FieldInfo[] fields)
+            {
+                m_Fields = fields;
+                int h = fields.Length;
+                for (int i = 0; i < fields.Length; i++)
+                    h = unchecked(h * 31 + fields[i].GetHashCode());
+                m_Hash = h;
+            }
+
+            public bool Equals(FieldChainKey other)
+            {
+                if (m_Hash != other.m_Hash || m_Fields.Length != other.m_Fields.Length) return false;
+                for (int i = 0; i < m_Fields.Length; i++)
+                    if (!ReferenceEquals(m_Fields[i], other.m_Fields[i])) return false;
+                return true;
+            }
+
+            public override bool Equals(object obj) => obj is FieldChainKey k && Equals(k);
+            public override int GetHashCode() => m_Hash;
+        }
+
+        static readonly ConcurrentDictionary<FieldChainKey, CompiledAccessor> s_Compiled =
+            new ConcurrentDictionary<FieldChainKey, CompiledAccessor>();
+
+        internal static void ClearDomainCaches() => s_Compiled.Clear();
+
+        static CompiledAccessor GetOrCompile(FieldInfo[] chain)
+        {
+            var key = new FieldChainKey(chain);
+            if (s_Compiled.TryGetValue(key, out var cached)) return cached;
+            var compiled = TryCompile(chain);
+            return s_Compiled.GetOrAdd(key, compiled);
+        }
+
+        static CompiledAccessor TryCompile(FieldInfo[] chain)
+        {
+            if (chain == null || chain.Length == 0) return null;
+            var rootType = chain[0].DeclaringType;
+            if (rootType == null || rootType.IsValueType) return null;
+            for (int i = 0; i < chain.Length; i++)
+            {
+                var f = chain[i];
+                if (f.IsStatic || f.DeclaringType == null) return null;
+                if (i < chain.Length - 1 && f.FieldType.IsValueType && f.IsInitOnly) return null;
+            }
+            var leaf = chain[chain.Length - 1].FieldType;
+            CompiledKind kind;
+            Type ilType;
+            if (leaf == typeof(float)) { kind = CompiledKind.Float; ilType = typeof(float); }
+            else if (leaf == typeof(double)) { kind = CompiledKind.Double; ilType = typeof(double); }
+            else if (leaf == typeof(bool)) { kind = CompiledKind.Bool; ilType = typeof(bool); }
+            else if (leaf == typeof(int)) { kind = CompiledKind.Int32; ilType = typeof(int); }
+            else if (leaf.IsEnum && Enum.GetUnderlyingType(leaf) == typeof(int)) { kind = CompiledKind.Int32; ilType = typeof(int); }
+            else if (leaf.IsEnum && Enum.GetUnderlyingType(leaf) == typeof(uint)) { kind = CompiledKind.UInt32Enum; ilType = typeof(int); }
+            else if (typeof(Object).IsAssignableFrom(leaf)) { kind = CompiledKind.Object; ilType = typeof(Object); }
+            else return null;
+
+            try
+            {
+                var getter = new DynamicMethod("AnimFieldGet", ilType, new[] { typeof(object) }, rootType, skipVisibility: true);
+                var gil = getter.GetILGenerator();
+                var nullGet = gil.DefineLabel();
+                bool hasNullCheck = false;
+                gil.Emit(OpCodes.Ldarg_0);
+                gil.Emit(OpCodes.Castclass, rootType);
+                for (int i = 0; i < chain.Length - 1; i++)
+                {
+                    var f = chain[i];
+                    if (f.FieldType.IsValueType)
+                    {
+                        gil.Emit(OpCodes.Ldflda, f);
+                    }
+                    else
+                    {
+                        gil.Emit(OpCodes.Ldfld, f);
+                        gil.Emit(OpCodes.Dup);
+                        gil.Emit(OpCodes.Brfalse, nullGet);
+                        hasNullCheck = true;
+                        var nextDecl = chain[i + 1].DeclaringType;
+                        if (nextDecl != f.FieldType) gil.Emit(OpCodes.Castclass, nextDecl);
+                    }
+                }
+                gil.Emit(OpCodes.Ldfld, chain[chain.Length - 1]);
+                gil.Emit(OpCodes.Ret);
+                if (hasNullCheck)
+                {
+                    gil.MarkLabel(nullGet);
+                    gil.Emit(OpCodes.Pop);
+                    if (ilType == typeof(float)) gil.Emit(OpCodes.Ldc_R4, 0f);
+                    else if (ilType == typeof(double)) gil.Emit(OpCodes.Ldc_R8, 0.0);
+                    else if (ilType == typeof(Object)) gil.Emit(OpCodes.Ldnull);
+                    else gil.Emit(OpCodes.Ldc_I4_0);
+                    gil.Emit(OpCodes.Ret);
+                }
+
+                var setter = new DynamicMethod("AnimFieldSet", typeof(void), new[] { typeof(object), ilType }, rootType, skipVisibility: true);
+                var sil = setter.GetILGenerator();
+                var nullSet = sil.DefineLabel();
+                bool hasNullSet = false;
+                sil.Emit(OpCodes.Ldarg_0);
+                sil.Emit(OpCodes.Castclass, rootType);
+                for (int i = 0; i < chain.Length - 1; i++)
+                {
+                    var f = chain[i];
+                    if (f.FieldType.IsValueType)
+                    {
+                        sil.Emit(OpCodes.Ldflda, f);
+                    }
+                    else
+                    {
+                        sil.Emit(OpCodes.Ldfld, f);
+                        sil.Emit(OpCodes.Dup);
+                        sil.Emit(OpCodes.Brfalse, nullSet);
+                        hasNullSet = true;
+                        var nextDecl = chain[i + 1].DeclaringType;
+                        if (nextDecl != f.FieldType) sil.Emit(OpCodes.Castclass, nextDecl);
+                    }
+                }
+                sil.Emit(OpCodes.Ldarg_1);
+                if (kind == CompiledKind.Object && leaf != typeof(Object))
+                    sil.Emit(OpCodes.Castclass, leaf);
+                sil.Emit(OpCodes.Stfld, chain[chain.Length - 1]);
+                sil.Emit(OpCodes.Ret);
+                if (hasNullSet)
+                {
+                    sil.MarkLabel(nullSet);
+                    sil.Emit(OpCodes.Pop);
+                    sil.Emit(OpCodes.Ret);
+                }
+
+                return kind switch
+                {
+                    CompiledKind.Float => new CompiledAccessor(kind, gf: (Func<object, float>)getter.CreateDelegate(typeof(Func<object, float>)), sf: (Action<object, float>)setter.CreateDelegate(typeof(Action<object, float>))),
+                    CompiledKind.Double => new CompiledAccessor(kind, gd: (Func<object, double>)getter.CreateDelegate(typeof(Func<object, double>)), sd: (Action<object, double>)setter.CreateDelegate(typeof(Action<object, double>))),
+                    CompiledKind.Bool => new CompiledAccessor(kind, gb: (Func<object, bool>)getter.CreateDelegate(typeof(Func<object, bool>)), sb: (Action<object, bool>)setter.CreateDelegate(typeof(Action<object, bool>))),
+                    CompiledKind.Int32 or CompiledKind.UInt32Enum => new CompiledAccessor(kind, gi: (Func<object, int>)getter.CreateDelegate(typeof(Func<object, int>)), si: (Action<object, int>)setter.CreateDelegate(typeof(Action<object, int>))),
+                    CompiledKind.Object => new CompiledAccessor(kind, go: (Func<object, Object>)getter.CreateDelegate(typeof(Func<object, Object>)), so: (Action<object, Object>)setter.CreateDelegate(typeof(Action<object, Object>))),
+                    _ => null,
+                };
+            }
+            catch
+            {
+                return null;
+            }
+        }
 
         internal FieldGroup(Object target, FieldInfo[] chain)
         {
@@ -427,6 +1179,7 @@ namespace Unbound.Runtime
             IsObject = typeof(Object).IsAssignableFrom(m_Leaf);
             Width = IsObject ? 0 : 1;
             Discrete = target is MonoBehaviour && IsDiscrete(chain[chain.Length - 1]);
+            m_Compiled = GetOrCompile(chain);
         }
 
         /// <summary>A field whose curves are discrete integer curves: an enum, or an int with
@@ -474,10 +1227,80 @@ namespace Unbound.Runtime
             if (field.FieldType.IsValueType) field.SetValue(owner, child); // write the modified copy back
         }
 
-        internal override void Read(float[] values, int offset) => values[offset] = ToFloat(GetLeaf());
+        internal override void Read(float[] values, int offset)
+        {
+            var c = m_Compiled;
+            if (c != null)
+            {
+                switch (c.Kind)
+                {
+                    case CompiledKind.Float: values[offset] = c.GetFloat(Target); return;
+                    case CompiledKind.Bool: values[offset] = c.GetBool(Target) ? 1f : 0f; return;
+                    case CompiledKind.Double: values[offset] = (float)c.GetDouble(Target); return;
+                    case CompiledKind.Int32:
+                    {
+                        int n = c.GetInt(Target);
+                        values[offset] = Discrete ? BitConverter.Int32BitsToSingle(n) : (float)n;
+                        return;
+                    }
+                    case CompiledKind.UInt32Enum:
+                    {
+                        int n = c.GetInt(Target);
+                        values[offset] = Discrete ? BitConverter.Int32BitsToSingle(n) : (float)unchecked((uint)n);
+                        return;
+                    }
+                }
+            }
+            values[offset] = ToFloat(GetLeaf());
+        }
 
         internal override bool Write(float[] values, int offset)
         {
+            var c = m_Compiled;
+            if (c != null)
+            {
+                float v = values[offset];
+                switch (c.Kind)
+                {
+                    case CompiledKind.Float:
+                    {
+                        float cur = c.GetFloat(Target);
+                        if (cur.Equals(v)) return false;
+                        c.SetFloat(Target, v);
+                        return true;
+                    }
+                    case CompiledKind.Bool:
+                    {
+                        bool next = AnimationBindings.AnimatedBool(v);
+                        if (c.GetBool(Target) == next) return false;
+                        c.SetBool(Target, next);
+                        return true;
+                    }
+                    case CompiledKind.Double:
+                    {
+                        double next = (double)v;
+                        if (c.GetDouble(Target).Equals(next)) return false;
+                        c.SetDouble(Target, next);
+                        return true;
+                    }
+                    case CompiledKind.Int32:
+                    {
+                        int next = Discrete ? BitConverter.SingleToInt32Bits(v)
+                            : m_Leaf.IsEnum ? unchecked((int)(long)Math.Floor(v + 0.5f))
+                            : Convert.ToInt32((long)Math.Floor(v + 0.5f));
+                        if (c.GetInt(Target) == next) return false;
+                        c.SetInt(Target, next);
+                        return true;
+                    }
+                    case CompiledKind.UInt32Enum:
+                    {
+                        int next = Discrete ? BitConverter.SingleToInt32Bits(v) : unchecked((int)(long)Math.Floor(v + 0.5f));
+                        if (c.GetInt(Target) == next) return false;
+                        c.SetInt(Target, next);
+                        return true;
+                    }
+                }
+            }
             var current = GetLeaf();
             var value = FromFloat(values[offset]);
             if (Equals(current, value)) return false;
@@ -485,11 +1308,19 @@ namespace Unbound.Runtime
             return true;
         }
 
-        internal override Object ReadObject() => GetLeaf() as Object;
+        internal override Object ReadObject() =>
+            m_Compiled != null && m_Compiled.Kind == CompiledKind.Object ? m_Compiled.GetObject(Target) : GetLeaf() as Object;
 
         internal override bool WriteObject(Object value)
         {
             if (value != null && !m_Leaf.IsInstanceOfType(value)) return false;
+            var c = m_Compiled;
+            if (c != null && c.Kind == CompiledKind.Object)
+            {
+                if (ReferenceEquals(c.GetObject(Target), value)) return false;
+                c.SetObject(Target, value);
+                return true;
+            }
             if (ReferenceEquals(GetLeaf(), value)) return false;
             SetLeaf(value);
             return true;
@@ -775,6 +1606,59 @@ namespace Unbound.Runtime
         /// of a Transform, ...), or -1.</summary>
         internal int ChannelOf(Object target, string key) =>
             m_Index.TryGetValue((target, key), out var g) && !g.IsObject ? g.First : -1;
+
+        Transform m_RootChannelsTransform;
+        int m_RootChannelsEpoch = -1;
+        int m_RootChannelsGroupCount = -1;
+        int m_RootPos = -1, m_RootRot = -1, m_RootEuler = -1;
+
+        /// <summary>Cached (position, rotation, euler) channel indices for a root Transform,
+        /// invalidated whenever groups are added or replaced.</summary>
+        internal void RootChannels(Transform root, out int pos, out int rot, out int euler)
+        {
+            if (ReferenceEquals(m_RootChannelsTransform, root) && m_RootChannelsEpoch == ClipEpoch && m_RootChannelsGroupCount == Groups.Count)
+            {
+                pos = m_RootPos;
+                rot = m_RootRot;
+                euler = m_RootEuler;
+                return;
+            }
+            m_RootChannelsTransform = root;
+            m_RootChannelsEpoch = ClipEpoch;
+            m_RootChannelsGroupCount = Groups.Count;
+            pos = m_RootPos = ChannelOf(root, "position");
+            rot = m_RootRot = ChannelOf(root, "rotation");
+            euler = m_RootEuler = ChannelOf(root, "euler");
+        }
+
+        Object m_TargetGroupsFor;
+        int m_TargetGroupsEpoch = -1;
+        int m_TargetGroupsCount = -1;
+        PropertyGroup[] m_TargetGroups = Array.Empty<PropertyGroup>();
+
+        /// <summary>Cached groups whose <see cref="PropertyGroup.Target"/> is <paramref name="target"/>
+        /// (used for fast root-only writes without scanning every bound group).</summary>
+        internal PropertyGroup[] GroupsForTarget(Object target)
+        {
+            if (ReferenceEquals(m_TargetGroupsFor, target) && m_TargetGroupsEpoch == ClipEpoch && m_TargetGroupsCount == Groups.Count)
+                return m_TargetGroups;
+            m_TargetGroupsFor = target;
+            m_TargetGroupsEpoch = ClipEpoch;
+            m_TargetGroupsCount = Groups.Count;
+            int found = 0;
+            for (int i = 0; i < Groups.Count; i++)
+                if (ReferenceEquals(Groups[i].Target, target)) found++;
+            if (found == 0)
+            {
+                m_TargetGroups = Array.Empty<PropertyGroup>();
+                return m_TargetGroups;
+            }
+            var result = new PropertyGroup[found];
+            int k = 0;
+            for (int i = 0; i < Groups.Count; i++)
+                if (ReferenceEquals(Groups[i].Target, target)) result[k++] = Groups[i];
+            return m_TargetGroups = result;
+        }
 
         /// <summary>A custom stream property (no object behind it), by name.</summary>
         internal int BindCustom(Object owner, string name)
@@ -1230,9 +2114,7 @@ namespace Unbound.Runtime
             if (type == typeof(GameObject))
             {
                 if (attribute == "m_IsActive" && !objectValued)
-                    return Make(go, "active", 0, () => new AccessorGroup(go, 1,
-                        () => new Vector4(go.m_IsActive ? 1f : 0f, 0, 0, 0),
-                        v => go.SetActive(AnimationBindings.AnimatedBool(v.x))));
+                    return Make(go, "active", 0, () => new GameObjectActiveGroup(go));
                 Unsupported(clip, binding);
                 return spec;
             }
@@ -1258,23 +2140,23 @@ namespace Unbound.Runtime
                 case SpriteRenderer sr:
                 {
                     if (TryComponent(attribute, "m_Color", out int c))
-                        return Make(sr, "color", c, () => new AccessorGroup(sr, 4, () => (Vector4)sr.color, v => sr.color = v));
+                        return Make(sr, "color", c, () => new SpriteRendererColorGroup(sr));
                     if (TryComponent(attribute, "m_Size", out c))
-                        return Make(sr, "size", c, () => new AccessorGroup(sr, 2, () => sr.size, v => sr.size = v));
+                        return Make(sr, "size", c, () => new SpriteRendererSizeGroup(sr));
                     if (attribute == "m_FlipX")
-                        return Make(sr, "flipX", 0, () => new AccessorGroup(sr, 1, () => new Vector4(sr.flipX ? 1 : 0, 0), v => sr.flipX = AnimationBindings.AnimatedBool(v.x)));
+                        return Make(sr, "flipX", 0, () => new SpriteRendererFlipGroup(sr, flipY: false));
                     if (attribute == "m_FlipY")
-                        return Make(sr, "flipY", 0, () => new AccessorGroup(sr, 1, () => new Vector4(sr.flipY ? 1 : 0, 0), v => sr.flipY = AnimationBindings.AnimatedBool(v.x)));
+                        return Make(sr, "flipY", 0, () => new SpriteRendererFlipGroup(sr, flipY: true));
                     break;
                 }
                 case CanvasGroup cg:
                 {
                     if (attribute == "m_Alpha")
-                        return Make(cg, "alpha", 0, () => new AccessorGroup(cg, 1, () => new Vector4(cg.alpha, 0), v => cg.alpha = v.x));
+                        return Make(cg, "alpha", 0, () => new CanvasGroupPropGroup(cg, CanvasGroupPropGroup.Kind.Alpha));
                     if (attribute == "m_Interactable")
-                        return Make(cg, "interactable", 0, () => new AccessorGroup(cg, 1, () => new Vector4(cg.interactable ? 1 : 0, 0), v => cg.interactable = AnimationBindings.AnimatedBool(v.x)));
+                        return Make(cg, "interactable", 0, () => new CanvasGroupPropGroup(cg, CanvasGroupPropGroup.Kind.Interactable));
                     if (attribute == "m_BlocksRaycasts")
-                        return Make(cg, "blocksRaycasts", 0, () => new AccessorGroup(cg, 1, () => new Vector4(cg.blocksRaycasts ? 1 : 0, 0), v => cg.blocksRaycasts = AnimationBindings.AnimatedBool(v.x)));
+                        return Make(cg, "blocksRaycasts", 0, () => new CanvasGroupPropGroup(cg, CanvasGroupPropGroup.Kind.BlocksRaycasts));
                     break;
                 }
                 case Animator animator:
@@ -1291,14 +2173,7 @@ namespace Unbound.Runtime
                             && human >= Unbound.Runtime.Humanoid.HumanClipImport.RootFirst && human < Unbound.Runtime.Humanoid.HumanClipImport.GoalFirst)
                             return spec;
                         if (!animator.isHuman) break;
-                        return Make(animator, "human:" + name, 0, () => new AccessorGroup(animator, 1,
-                            () => new Vector4(Unbound.Runtime.Humanoid.AnimatorHuman.DefaultValue(human), 0),
-                            v => animator.Human.Set(human, v.x))
-                        {
-                            AlwaysWrite = true,
-                            HumanCurve = human,
-                            HumanBody = human >= Unbound.Runtime.Humanoid.HumanClipImport.RootFirst && human < Unbound.Runtime.Humanoid.HumanClipImport.GoalFirst,
-                        });
+                        return Make(animator, "human:" + name, 0, () => new HumanCurveGroup(animator, human));
                     }
                     // Clip curves drive float parameters only; int and bool ones keep their
                     // values (measured, tests/projects/modelclips).
@@ -1320,23 +2195,16 @@ namespace Unbound.Runtime
             {
                 // A blend shape's weight, by the shape's name in the renderer's current mesh.
                 var shape = attribute.Substring("blendShape.".Length);
-                int Index() => skinned.sharedMesh != null ? skinned.sharedMesh.GetBlendShapeIndex(shape) : -1;
-                return Make(skinned, "blendShape:" + shape, 0, () => new AccessorGroup(skinned, 1,
-                    () => new Vector4(Index() is int i && i >= 0 ? skinned.GetBlendShapeWeight(i) : 0f, 0),
-                    v =>
-                    {
-                        int i = Index();
-                        if (i >= 0) skinned.SetBlendShapeWeight(i, v.x);
-                    }));
+                return Make(skinned, "blendShape:" + shape, 0, () => new BlendShapeGroup(skinned, shape));
             }
             if (component is Renderer r2 && attribute == "m_SortingOrder")
-                return Make(r2, "sortingOrder", 0, () => new AccessorGroup(r2, 1, () => new Vector4(r2.sortingOrder, 0), v => r2.sortingOrder = (int)Math.Floor(v.x + 0.5f)));
+                return Make(r2, "sortingOrder", 0, () => new SortingOrderGroup(r2));
             if (component is not MonoBehaviour && component is UnityEngine.Animations.IConstraint constraint)
             {
                 if (attribute == "m_Weight")
-                    return Make(component, "weight", 0, () => new AccessorGroup(component, 1, () => new Vector4(constraint.weight, 0), v => constraint.weight = v.x));
+                    return Make(component, "weight", 0, () => new ConstraintPropGroup(component, constraint, isActive: false));
                 if (attribute == "m_Active")
-                    return Make(component, "active", 0, () => new AccessorGroup(component, 1, () => new Vector4(constraint.constraintActive ? 1f : 0f, 0), v => constraint.constraintActive = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(component, "active", 0, () => new ConstraintPropGroup(component, constraint, isActive: true));
             }
 
             // On the Animator and playables, an engine component's scalar field the Editor does not
@@ -1367,7 +2235,7 @@ namespace Unbound.Runtime
         {
             var attribute = binding.Attribute;
             if (component is SpriteRenderer sr && attribute == "m_Sprite")
-                return Make(sr, "sprite", 0, () => new ObjectAccessorGroup(sr, () => sr.sprite, o => sr.sprite = o as Sprite));
+                return Make(sr, "sprite", 0, () => new SpriteRendererSpriteGroup(sr));
             if (component is Renderer renderer && attribute.StartsWith("m_Materials.Array.data[", StringComparison.Ordinal))
             {
                 int close = attribute.IndexOf(']');
@@ -1399,11 +2267,11 @@ namespace Unbound.Runtime
             switch (component)
             {
                 case Behaviour b:
-                    return Make(b, "enabled", 0, () => new AccessorGroup(b, 1, () => new Vector4(b.enabled ? 1 : 0, 0), v => b.enabled = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(b, "enabled", 0, () => new BehaviourEnabledGroup(b));
                 case Renderer r:
-                    return Make(r, "enabled", 0, () => new AccessorGroup(r, 1, () => new Vector4(r.enabled ? 1 : 0, 0), v => r.enabled = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(r, "enabled", 0, () => new RendererEnabledGroup(r));
                 case Collider c:
-                    return Make(c, "enabled", 0, () => new AccessorGroup(c, 1, () => new Vector4(c.enabled ? 1 : 0, 0), v => c.enabled = AnimationBindings.AnimatedBool(v.x)));
+                    return Make(c, "enabled", 0, () => new ColliderEnabledGroup(c));
             }
             Unsupported(clip, binding);
             return default;
@@ -1450,26 +2318,12 @@ namespace Unbound.Runtime
         /// <summary>The binding key of a skeleton node's property (keyed on the Animator).</summary>
         internal static string SkeletonKey(int node, TransformProperty property) => "skeleton:" + node + ":" + TransformKey(property);
 
-        internal static PropertyGroup TransformGroup(Transform t, TransformProperty property)
+        internal static PropertyGroup TransformGroup(Transform t, TransformProperty property) => property switch
         {
-            var group = NewTransformGroup(t, property);
-            group.IsTransformTrs = true;
-            return group;
-        }
-
-        static PropertyGroup NewTransformGroup(Transform t, TransformProperty property) => property switch
-        {
-            TransformProperty.Position => new AccessorGroup(t, 3, () => t.localPosition, v => t.localPosition = v),
-            TransformProperty.Rotation => new AccessorGroup(t, 4,
-                () => { var q = t.localRotation; return new Vector4(q.x, q.y, q.z, q.w); },
-                v =>
-                {
-                    float m = Mathf.Sqrt(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
-                    if (m < 1e-6f) return;
-                    t.localRotation = new Quaternion(v.x / m, v.y / m, v.z / m, v.w / m);
-                }) { IsQuaternion = true },
-            TransformProperty.Euler => new AccessorGroup(t, 3, () => t.localEulerAngles, v => t.localRotation = Quaternion.Euler(v.x, v.y, v.z)),
-            _ => new AccessorGroup(t, 3, () => t.localScale, v => t.localScale = v) { IsScale = true },
+            TransformProperty.Position => new TransformPositionGroup(t),
+            TransformProperty.Rotation => new TransformRotationGroup(t),
+            TransformProperty.Euler => new TransformEulerGroup(t),
+            _ => new TransformScaleGroup(t),
         };
 
         /// <summary>A Transform curve of a path the root's Animator animates as a skeleton node
@@ -1501,29 +2355,21 @@ namespace Unbound.Runtime
             if (t is RectTransform rt)
             {
                 if (TryComponent(attribute, "m_AnchoredPosition", out c))
-                    return Make(rt, "anchoredPosition", c, () => new AccessorGroup(rt, 2, () => rt.anchoredPosition, v => rt.anchoredPosition = v));
+                    return Make(rt, "anchoredPosition", c, () => new RectTransformVec2Group(rt, RectTransformVec2Kind.AnchoredPosition));
                 if (TryComponent(attribute, "m_SizeDelta", out c))
-                    return Make(rt, "sizeDelta", c, () => new AccessorGroup(rt, 2, () => rt.sizeDelta, v => rt.sizeDelta = v));
+                    return Make(rt, "sizeDelta", c, () => new RectTransformVec2Group(rt, RectTransformVec2Kind.SizeDelta));
                 if (TryComponent(attribute, "m_AnchorMin", out c))
-                    return Make(rt, "anchorMin", c, () => new AccessorGroup(rt, 2, () => rt.anchorMin, v => rt.anchorMin = v));
+                    return Make(rt, "anchorMin", c, () => new RectTransformVec2Group(rt, RectTransformVec2Kind.AnchorMin));
                 if (TryComponent(attribute, "m_AnchorMax", out c))
-                    return Make(rt, "anchorMax", c, () => new AccessorGroup(rt, 2, () => rt.anchorMax, v => rt.anchorMax = v));
+                    return Make(rt, "anchorMax", c, () => new RectTransformVec2Group(rt, RectTransformVec2Kind.AnchorMax));
                 if (TryComponent(attribute, "m_Pivot", out c))
-                    return Make(rt, "pivot", c, () => new AccessorGroup(rt, 2, () => rt.pivot, v => rt.pivot = v));
+                    return Make(rt, "pivot", c, () => new RectTransformVec2Group(rt, RectTransformVec2Kind.Pivot));
             }
             return default;
         }
 
         /// <summary>`material._Color.r`, `material._Offset.x`, `material._Glossiness`: a material
-        /// property of the renderer. Written to the renderer's own material instance (Unity uses a
-        /// property block; Unbound's renderer draws its material, so the instance is what shows).</summary>
-        static MaterialPropertyBlock Block(Renderer renderer)
-        {
-            var block = new MaterialPropertyBlock();
-            renderer.GetPropertyBlock(block);
-            return block;
-        }
-
+        /// property of the renderer, written into the renderer's own property block.</summary>
         static Spec ResolveMaterial(Renderer renderer, string attribute)
         {
             var rest = attribute.Substring("material.".Length);
@@ -1539,43 +2385,13 @@ namespace Unbound.Runtime
             if (property.EndsWith("_TexelSize", StringComparison.Ordinal) || property.EndsWith("_HDR", StringComparison.Ordinal))
                 Stubs.Ignored("Material property binding texel size and HDR channels",
                     "read as the material holds them, 0 without a value (what the Editor reads for a texture's _TexelSize and _HDR is not measured)");
-            // A material property binding names a property, not a slot: its value is the first
-            // material's that has it (the bindings list a name once, at its first material). The
-            // renderer's own array, without the copy sharedMaterials makes: this runs per frame.
-            Material Holder()
-            {
-                foreach (var m in renderer.m_Materials)
-                    if (m != null && m.HasProperty(id)) return m;
-                return null;
-            }
             // Each channel on its own, into the renderer's property block, as Unity animates
             // materials: a channel's default is the material's value, the block gets only the
             // channels curves drive (the others read as the block has them: 0 when unset; measured).
-            Func<PropertyGroup> factory;
             if (c < 0)
-            {
-                factory = () => new AccessorGroup(renderer, 1,
-                    () => new Vector4(Holder() is Material m ? m.GetFloat(id) : 0f, 0),
-                    v =>
-                    {
-                        var block = Block(renderer);
-                        block.SetFloat(id, v.x);
-                        renderer.SetPropertyBlock(block);
-                    }) { AlwaysWrite = true };
-                return Make(renderer, "material:" + property, 0, factory);
-            }
+                return Make(renderer, "material:" + property, 0, () => new MaterialPropertyGroup(renderer, id, -1));
             int channel = c;
-            factory = () => new AccessorGroup(renderer, 1,
-                () => new Vector4(Holder() is Material m ? m.GetVector(id)[channel] : 0f, 0),
-                v =>
-                {
-                    var block = Block(renderer);
-                    var value = block.GetVector(id);
-                    value[channel] = v.x;
-                    block.SetVector(id, value);
-                    renderer.SetPropertyBlock(block);
-                }) { AlwaysWrite = true };
-            return Make(renderer, "material:" + property + "." + channel, 0, factory);
+            return Make(renderer, "material:" + property + "." + channel, 0, () => new MaterialPropertyGroup(renderer, id, channel));
         }
 
         static Spec Make(Object target, string key, int component, Func<PropertyGroup> factory) =>

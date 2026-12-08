@@ -131,8 +131,8 @@ namespace Unbound.Runtime
             var human = animator.Human;
             if (human != null && HumanRootMotion(animator, human, count)) return;
             var t = animator.transform;
-            int pos = Bindings.ChannelOf(t, "position"), rot = Bindings.ChannelOf(t, "rotation");
-            int euler = Compat.AnimationStreamVelocityWrites ? Bindings.ChannelOf(t, "euler") : -1;
+            Bindings.RootChannels(t, out int pos, out int rot, out int rawEuler);
+            int euler = Compat.AnimationStreamVelocityWrites ? rawEuler : -1;
             if (!animator.m_ApplyRootMotion && !m_HasMonoMove && !m_HasStateMove)
             {
                 KeepRootSteps(pos, rot, euler);
@@ -306,8 +306,8 @@ namespace Unbound.Runtime
                 foreach (var (_, _, _, clip, _, _) in m_Contributions)
                     if (clip.HasHumanCurves && !clip.BodyMovesRoot(animator)) return false;
             }
-            int pos = Bindings.ChannelOf(t, "position"), rot = Bindings.ChannelOf(t, "rotation");
-            int euler = Compat.AnimationStreamVelocityWrites ? Bindings.ChannelOf(t, "euler") : -1;
+            Bindings.RootChannels(t, out int pos, out int rot, out int rawEuler);
+            int euler = Compat.AnimationStreamVelocityWrites ? rawEuler : -1;
             if (!animator.m_ApplyRootMotion && !MoveCallbacks.Any(animator))
             {
                 KeepRootSteps(pos, rot, euler);
