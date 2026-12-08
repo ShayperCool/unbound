@@ -374,5 +374,53 @@ namespace UnityEngine.Tests
                 Application.logMessageReceived -= handler;
             }
         }
+
+        [Fact]
+        public void LazySourceHandle_PreservesIsVirtualStateForUnplayedClipSources()
+        {
+            m_Backend.EnableLazySourceHandle = true;
+            var listenerGo = new GameObject("Listener");
+            listenerGo.AddComponent<AudioListener>();
+            var clip = AudioClip.Create("Tone", 48000, 1, 48000, false);
+
+            var srcGo = new GameObject("IdleSource");
+            var src = srcGo.AddComponent<AudioSource>();
+            src.playOnAwake = false;
+            src.clip = clip;
+
+            // Before the first audio frame, no native source exists yet.
+            Assert.Equal(0UL, src.m_Handle);
+            Assert.False(src.isVirtual);
+
+            // After Update(), the lazy path still defers handle creation while matching Unity's
+            // isVirtual == true for an unplayed source with a loaded clip (tests/projects/mixersuspend).
+            AudioSystem.Update();
+            Assert.Equal(0UL, src.m_Handle);
+            Assert.True(src.isVirtual);
+            Assert.False(src.isPlaying);
+
+            // Disabling keeps the last flushed clip's isVirtual state, matching an eager handle.
+            src.enabled = false;
+            Assert.True(src.isVirtual);
+            src.enabled = true;
+
+            // Clearing the clip updates isVirtual on the next audio frame.
+            src.clip = null;
+            Assert.True(src.isVirtual);
+            AudioSystem.Update();
+            Assert.Equal(0UL, src.m_Handle);
+            Assert.False(src.isVirtual);
+
+            // Reassigning the clip and playing creates the native handle and transitions out of virtual.
+            src.clip = clip;
+            AudioSystem.Update();
+            Assert.Equal(0UL, src.m_Handle);
+            Assert.True(src.isVirtual);
+
+            src.Play();
+            Assert.NotEqual(0UL, src.m_Handle);
+            Assert.True(src.isPlaying);
+            Assert.False(src.isVirtual);
+        }
     }
 }

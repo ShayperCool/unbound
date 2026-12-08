@@ -558,6 +558,9 @@ namespace Unbound.Runtime
     /// </summary>
     internal sealed class VirtualAudioBackend : AudioBackend
     {
+        internal bool EnableLazySourceHandle;
+        internal override bool SupportsLazySourceHandle => EnableLazySourceHandle;
+
         // Unity 6000.0.71f1, tests/projects/audiopitch configuration controls.
         const int MaximumMeasuredDspBuffer = 8192;
         sealed class Clip

@@ -659,6 +659,7 @@ namespace Unbound.Runtime
                     {
                         if (source.m_OutputGroup != null && source.m_OutputGroup.m_Handle == 0)
                             _ = source.m_OutputGroup.Handle;
+                        source.m_DeferredClipPresent = source.m_Clip != null && source.m_Clip.m_Handle != 0;
                         source.m_ActivationPending = false;
                         source.m_ReconnectionPending = false;
                         source.UpdateContainerRuntime();

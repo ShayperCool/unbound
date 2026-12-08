@@ -7161,6 +7161,7 @@ fn render_voice(
         return move_unheard_voice(voice, clip, n, t0, step, looping, measured_matrix, entries);
     }
     if measured_matrix
+        && n > 0
         && voice.stream.is_none()
         && zone_send.is_none()
         && extra.is_none()

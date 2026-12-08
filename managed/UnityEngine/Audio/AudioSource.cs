@@ -102,6 +102,7 @@ namespace UnityEngine
         int m_LastRolloffBits;
         bool m_LastHasRolloffScalar;
         internal bool m_HasSentPacket;
+        internal bool m_DeferredClipPresent;
         int m_LastReverbMixBits;
         float m_CachedReverbSend;
         bool m_HasCachedReverbSend;
@@ -338,7 +339,18 @@ namespace UnityEngine
                 m_ContainerRuntime.Skip();
         }
 
-        public bool isVirtual { get { MainThreadCheck.Check("get_isVirtual"); return m_Handle != 0 && State("get_isVirtual").IsVirtual != 0; } }
+        public bool isVirtual
+        {
+            get
+            {
+                MainThreadCheck.Check("get_isVirtual");
+                if (m_Handle != 0) return State("get_isVirtual").IsVirtual != 0;
+                if (!m_DeferredClipPresent) return false;
+                AudioSystem.CheckMainThread("get_isVirtual");
+                ThrowIfDestroyed();
+                return true;
+            }
+        }
 
         public bool loop
         {
@@ -982,7 +994,15 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ mixer link
 
-        internal ulong Handle => m_Handle != 0 ? m_Handle : (m_Handle = AudioBackend.NextHandle());
+        internal ulong Handle
+        {
+            get
+            {
+                if (m_Handle != 0) return m_Handle;
+                m_DeferredClipPresent = false;
+                return m_Handle = AudioBackend.NextHandle();
+            }
+        }
 
         AudioSourceState State(string api)
         {
@@ -1164,6 +1184,7 @@ namespace UnityEngine
                     m_LastHasRolloffScalar = hasRolloffScalar;
                     m_LastRolloffBits = rolloffBits;
                     m_HasSentPacket = true;
+                    m_DeferredClipPresent = false;
                 }
                 unsafe
                 {
@@ -1294,6 +1315,7 @@ namespace UnityEngine
             }
             ReleaseStreamBuffers();
             m_HasSentPacket = false;
+            m_DeferredClipPresent = false;
             AudioSystem.Remove(this);
             if (m_Handle == 0) return;
             AudioBackend.Current.ReleaseSource(m_Handle);
