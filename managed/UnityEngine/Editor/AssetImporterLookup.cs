@@ -66,8 +66,14 @@ namespace UnityEditor
             if (s_ByPath.TryGetValue(path, out var cached)) return cached;
             if (s_WeakByPath.TryGetValue(path, out var weak))
             {
-                if (weak.TryGetTarget(out var live)) return live;
                 s_WeakByPath.Remove(path);
+                if (weak.TryGetTarget(out var live))
+                {
+                    // Re-promote on explicit GetAtPath so subsequent edits (including userData on
+                    // built-in importers that do not call SetDirty) stay strongly retained.
+                    s_ByPath[path] = live;
+                    return live;
+                }
             }
             if (!Native.IsReady) return null;
             var guid = AssetDatabase.AssetPathToGUID(path);
@@ -111,9 +117,16 @@ namespace UnityEditor
             }
         }
 
+        /// <summary>The <c>userData</c> value loaded from (or last saved to) the asset's .meta,
+        /// used so unsaved <see cref="userData"/> edits on built-in importers are preserved across
+        /// both measured and unmeasured releases.</summary>
+        internal string m_LoadedUserData = "";
+
         /// <summary>Whether this importer holds unsaved or runtime-only edits that must stay pinned.</summary>
         internal virtual bool HasPendingInMemoryEdits =>
-            m_SettingsChanged || m_UserDataChanged || m_BundleFieldsChanged || EditorUtility.IsDirty(this);
+            m_SettingsChanged || m_UserDataChanged || m_BundleFieldsChanged
+            || !string.Equals(m_UserData ?? "", m_LoadedUserData ?? "", StringComparison.Ordinal)
+            || EditorUtility.IsDirty(this);
 
         /// <summary>Demotes clean, unmodified built-in importers from <see cref="s_ByPath"/> to
         /// <see cref="s_WeakByPath"/> and sweeps dead weak entries so startup-only importers and
@@ -260,6 +273,7 @@ namespace UnityEditor
             importer.m_AssetPath = path;
             importer.m_Guid = guid;
             importer.userData = body.Str("userData");
+            importer.m_LoadedUserData = importer.m_UserData ?? "";
             // As the .meta holds them, in lower case: reading writes nothing.
             importer.ReadBundle(body);
             importer.ReadSettings(body);
@@ -296,6 +310,7 @@ namespace UnityEditor
             m_Settings = MetaSettings.Clone(body);
             m_ImportedSettings = MetaSettings.ToJson(m_Settings);
             m_UserData = body.Str("userData") ?? "";
+            m_LoadedUserData = m_UserData;
             ReadBundle(body);
             ReadExternalObjects(body);
             ReadSettings(body);
@@ -318,6 +333,7 @@ namespace UnityEditor
             m_SettingsChanged = false;
             m_UserDataChanged = false;
             m_BundleFieldsChanged = false;
+            m_LoadedUserData = m_UserData ?? "";
             EditorUtility.ClearDirty(this);
         }
     }

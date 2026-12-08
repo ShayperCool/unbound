@@ -134,4 +134,47 @@ public class CompilerRetentionTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void MidChainApiEditAndPurgedRefDllRecoverCleanlyAfterReleaseStartupCaches()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var request = MakeDependencyChainRequest(root, 4);
+            var service = new CompilerService();
+            var initial = service.Compile(request);
+            Assert.Equal(4, initial.Compiled);
+            Assert.Equal(0, initial.Failed);
+
+            service.ReleaseStartupCaches();
+
+            // Edit Asm1's public surface: Asm0 stays unchanged, Asm1 recompiles (loading Asm0's
+            // .ref.dll lazily), and Asm2+Asm3 recompile against Asm1's updated public surface.
+            File.WriteAllText(request.Assemblies[1].Sources[0],
+                "public static class C1 { public static int Value() => C0.Value() + 1; public static int Extra() => 99; }");
+            var apiChange = service.Compile(request);
+            Assert.Equal(0, apiChange.Failed);
+            Assert.Equal("unchanged", apiChange.Assemblies[0].Status);
+            Assert.Equal("compiled", apiChange.Assemblies[1].Status);
+            Assert.Equal("compiled", apiChange.Assemblies[2].Status);
+            Assert.Equal(0, service.GetRetentionStats().Compilations);
+            Assert.Equal(0, service.GetRetentionStats().Interfaces);
+
+            // Control: if Asm0's .ref.dll is manually deleted on disk, the unchanged fast path
+            // detects the missing .ref.dll and rebuilds Asm0 cleanly instead of failing later.
+            var asm0RefDll = Path.ChangeExtension(apiChange.Assemblies[0].Dll!, null) + ".ref.dll";
+            Assert.True(File.Exists(asm0RefDll));
+            File.Delete(asm0RefDll);
+            var recovered = service.Compile(request);
+            Assert.Equal(0, recovered.Failed);
+            Assert.Equal("compiled", recovered.Assemblies[0].Status);
+            Assert.True(File.Exists(asm0RefDll));
+            Assert.Equal(0, service.GetRetentionStats().Compilations);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }

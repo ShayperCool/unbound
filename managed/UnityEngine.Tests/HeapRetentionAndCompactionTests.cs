@@ -225,8 +225,85 @@ namespace UnityEngine.Tests
             }
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference<AssetImporter> CacheUserDataEditedTextureImporter(string path, string newUserData)
+        {
+            var imp = (TextureImporter)ObjectConstruction.CreateWithBacking(typeof(TextureImporter));
+            imp.m_AssetPath = path;
+            imp.m_Settings = new YNode { Kind = YKind.Map, Keys = new[] { "isReadable" }, Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = "0" } } };
+            imp.m_LoadedUserData = "";
+            imp.m_Loaded = true;
+            AssetImporter.CacheForTests(path, imp);
+            imp.userData = newUserData;
+            return new WeakReference<AssetImporter>(imp);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference<AssetImporter> CacheDemoteThenGetAtPathAndEditUserData(string path, string newUserData)
+        {
+            var imp = (TextureImporter)ObjectConstruction.CreateWithBacking(typeof(TextureImporter));
+            imp.m_AssetPath = path;
+            imp.m_Settings = new YNode { Kind = YKind.Map, Keys = new[] { "isReadable" }, Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = "0" } } };
+            imp.m_LoadedUserData = "";
+            imp.m_Loaded = true;
+            AssetImporter.CacheForTests(path, imp);
+
+            AssetImporter.DemoteCleanCached();
+            Assert.False(AssetImporter.IsStronglyCachedForTests(path));
+
+            // Re-fetching via GetAtPath promotes the live weak entry back to strong so userData
+            // edits on built-in importers (which do not call SetDirty) survive GC.
+            var fetched = AssetImporter.GetAtPath(path);
+            Assert.Same(imp, fetched);
+            Assert.True(AssetImporter.IsStronglyCachedForTests(path));
+            fetched.userData = newUserData;
+            return new WeakReference<AssetImporter>(imp);
+        }
+
         [Fact]
-        public void StartupCleanupPreservesLiveSceneObjectsAndOnlyDemotesImportersInPlayMode()
+        public void AssetImporterUserDataEditsSurviveDemotionOnMeasuredAndUnmeasuredReleases()
+        {
+            const string measuredPath = "Assets/__O044_UserDataMeasured.png";
+            const string unmeasuredPath = "Assets/__O044_UserDataUnmeasured.png";
+            const string repromotedPath = "Assets/__O044_UserDataRepromoted.png";
+            try
+            {
+                var measuredWeak = CacheUserDataEditedTextureImporter(measuredPath, "edited-measured");
+                WeakReference<AssetImporter> unmeasuredWeak;
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    unmeasuredWeak = CacheUserDataEditedTextureImporter(unmeasuredPath, "edited-unmeasured");
+                    AssetImporter.DemoteCleanCached();
+                    Assert.True(AssetImporter.IsStronglyCachedForTests(unmeasuredPath));
+                }
+                var repromotedWeak = CacheDemoteThenGetAtPathAndEditUserData(repromotedPath, "edited-after-get");
+
+                AssetImporter.DemoteCleanCached();
+                Assert.True(AssetImporter.IsStronglyCachedForTests(measuredPath));
+                Assert.True(AssetImporter.IsStronglyCachedForTests(unmeasuredPath));
+                Assert.True(AssetImporter.IsStronglyCachedForTests(repromotedPath));
+
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
+
+                Assert.True(measuredWeak.TryGetTarget(out var liveMeasured));
+                Assert.Equal("edited-measured", liveMeasured.userData);
+                Assert.True(unmeasuredWeak.TryGetTarget(out var liveUnmeasured));
+                Assert.Equal("edited-unmeasured", liveUnmeasured.userData);
+                Assert.True(repromotedWeak.TryGetTarget(out var liveRepromoted));
+                Assert.Equal("edited-after-get", liveRepromoted.userData);
+            }
+            finally
+            {
+                AssetImporter.Evict(measuredPath);
+                AssetImporter.Evict(unmeasuredPath);
+                AssetImporter.Evict(repromotedPath);
+            }
+        }
+
+        [Fact]
+        public void StartupCleanupPreservesLiveSceneObjectsAndRespectsPausedAndExitedFrames()
         {
             const string editModeImporterPath = "Assets/__O044_EditModeControl.png";
             const string playModeImporterPath = "Assets/__O044_PlayModeControl.png";
@@ -234,28 +311,45 @@ namespace UnityEngine.Tests
             try
             {
                 var editWeak = CacheCleanTextureImporter(editModeImporterPath);
-                // Control: EditMode startup cleanup must not demote cached importers.
+                // Control: EditMode startup cleanup must not demote cached importers or arm Play-mode cleanup.
                 Unbound.Host.Game.FinishStartupMemoryCleanup(editMode: true);
                 Assert.True(AssetImporter.IsStronglyCachedForTests(editModeImporterPath));
+                Assert.False(Unbound.Host.Game.PendingPostFirstFrameCleanupForTests);
                 Assert.True(editWeak.TryGetTarget(out _));
 
-                // PlayMode startup cleanup demotes clean importers, compacts heap, and preserves live objects.
+                // PlayMode startup cleanup demotes clean importers, compacts heap, arms post-Frame-1,
+                // and preserves live objects.
                 var playWeak = CacheCleanTextureImporter(playModeImporterPath);
                 Unbound.Host.Game.FinishStartupMemoryCleanup(editMode: false);
                 Assert.False(AssetImporter.IsStronglyCachedForTests(playModeImporterPath));
+                Assert.True(Unbound.Host.Game.PendingPostFirstFrameCleanupForTests);
                 Assert.NotNull(go);
                 Assert.Equal("__O044_LiveSceneObject", go.name);
                 Assert.Contains(go, Resources.FindObjectsOfTypeAll<GameObject>());
 
-                // Post-first-frame cleanup trims an oversized command buffer and returns true.
+                // Paused Frame 1 must keep post-first-frame cleanup armed until an active frame runs.
+                Unbound.Host.Game.OnFrameCompletedForPostFirstFrameCleanup(quitRequested: false, isPlaying: true, isPaused: true);
+                Assert.True(Unbound.Host.Game.PendingPostFirstFrameCleanupForTests);
+
+                // Active unpaused Frame 1 trims oversized buffer and disarms the one-time flag.
                 var bigPayload = new byte[2 * 1024 * 1024];
                 GfxStream.BufferData(1, 0, bigPayload);
                 GfxStream.Flush();
                 Assert.True(GfxStream.BufferCapacityForTests > 1 * 1024 * 1024);
-                Assert.True(Unbound.Host.Game.RunPostFirstFrameCleanupIfNeeded());
+                Unbound.Host.Game.OnFrameCompletedForPostFirstFrameCleanup(quitRequested: false, isPlaying: true, isPaused: false);
+                Assert.False(Unbound.Host.Game.PendingPostFirstFrameCleanupForTests);
                 Assert.True(GfxStream.BufferCapacityForTests <= 1 * 1024 * 1024);
 
+                // Exiting Play mode before Frame 1 disarms without demoting Edit-mode importers.
+                Unbound.Host.Game.FinishStartupMemoryCleanup(editMode: false);
+                Assert.True(Unbound.Host.Game.PendingPostFirstFrameCleanupForTests);
+                var afterExitWeak = CacheCleanTextureImporter(editModeImporterPath);
+                Unbound.Host.Game.OnFrameCompletedForPostFirstFrameCleanup(quitRequested: false, isPlaying: false, isPaused: false);
+                Assert.False(Unbound.Host.Game.PendingPostFirstFrameCleanupForTests);
+                Assert.True(AssetImporter.IsStronglyCachedForTests(editModeImporterPath));
+
                 GC.KeepAlive(playWeak);
+                GC.KeepAlive(afterExitWeak);
             }
             finally
             {

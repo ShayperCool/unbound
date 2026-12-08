@@ -76,7 +76,7 @@ namespace Unbound.Runtime
             {
                 using var input = new MemoryStream(data, writable: false);
                 using var deflate = new DeflateStream(input, CompressionMode.Decompress);
-                using var output = new MemoryStream(data.Length * 4);
+                using var output = new MemoryStream((int)Math.Min((long)data.Length * 4, int.MaxValue));
                 deflate.CopyTo(output);
                 return Encoding.UTF8.GetString(output.GetBuffer(), 0, (int)output.Length);
             }
