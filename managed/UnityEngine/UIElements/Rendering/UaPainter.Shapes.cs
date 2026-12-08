@@ -477,12 +477,13 @@ namespace Unbound.UIElements
         }
 
         const int EdgeLeft = 1, EdgeTop = 2, EdgeRight = 4, EdgeBottom = 8, AllEdges = 15;
-        const float EdgeRadius = 4096f, EdgeSegment = 32f;
+        const float EdgeRadius = 4096f;
 
         /// <summary>Up to two straight edges a piece of geometry is anti-aliased against: each the
         /// line <c>x = pos</c> (vertical) or <c>y = pos</c>, covering the side its direction points
-        /// to. The shader evaluates them as circles too large to bend over a piece (the first as the
-        /// outer arc, inside of which is covered, the second as the inner arc, outside of which is).</summary>
+        /// to. Setting the along-edge coordinate to zero makes the UIR circle distance strictly
+        /// linear perpendicular to the edge across any quad span (zero curvature, no edge subdivision
+        /// needed).</summary>
         struct EdgeCover
         {
             public int count;
@@ -503,20 +504,34 @@ namespace Unbound.UIElements
                 else if (distance < dist1) { v1 = vertical; p1 = pos; d1 = dir; dist1 = distance; }
             }
 
-            public Vector4 Circle(Vector2 p, Vector2 mid)
+            public Vector4 Circle(Vector2 p)
             {
                 var c = new Vector4(UnusedArc, UnusedArc, UnusedArc, UnusedArc);
                 if (count > 0)
                 {
-                    var center = v0 ? new Vector2(p0 + d0 * EdgeRadius, mid.y) : new Vector2(mid.x, p0 + d0 * EdgeRadius);
-                    c.x = (p.x - center.x) / EdgeRadius;
-                    c.y = (p.y - center.y) / EdgeRadius;
+                    if (v0)
+                    {
+                        c.x = (p.x - (p0 + d0 * EdgeRadius)) / EdgeRadius;
+                        c.y = 0f;
+                    }
+                    else
+                    {
+                        c.x = 0f;
+                        c.y = (p.y - (p0 + d0 * EdgeRadius)) / EdgeRadius;
+                    }
                 }
                 if (count > 1)
                 {
-                    var center = v1 ? new Vector2(p1 - d1 * EdgeRadius, mid.y) : new Vector2(mid.x, p1 - d1 * EdgeRadius);
-                    c.z = (p.x - center.x) / EdgeRadius;
-                    c.w = (p.y - center.y) / EdgeRadius;
+                    if (v1)
+                    {
+                        c.z = (p.x - (p1 - d1 * EdgeRadius)) / EdgeRadius;
+                        c.w = 0f;
+                    }
+                    else
+                    {
+                        c.z = 0f;
+                        c.w = (p.y - (p1 - d1 * EdgeRadius)) / EdgeRadius;
+                    }
                 }
                 return c;
             }
@@ -575,25 +590,25 @@ namespace Unbound.UIElements
                     {
                         var cov = default(EdgeCover);
                         cov.Add(false, region.yMin, 1f, 0f);
-                        EmitHorizontalAaStrip(ix0, ix1, minY, iy0, color, textureId, in cov);
+                        EmitSolidQuad(ix0, minY, ix1, iy0, color, textureId, in cov);
                     }
                     if (aaB)
                     {
                         var cov = default(EdgeCover);
                         cov.Add(false, region.yMax, -1f, 0f);
-                        EmitHorizontalAaStrip(ix0, ix1, iy1, maxY, color, textureId, in cov);
+                        EmitSolidQuad(ix0, iy1, ix1, maxY, color, textureId, in cov);
                     }
                     if (aaL)
                     {
                         var cov = default(EdgeCover);
                         cov.Add(true, region.xMin, 1f, 0f);
-                        EmitVerticalAaStrip(minX, ix0, iy0, iy1, color, textureId, in cov);
+                        EmitSolidQuad(minX, iy0, ix0, iy1, color, textureId, in cov);
                     }
                     if (aaR)
                     {
                         var cov = default(EdgeCover);
                         cov.Add(true, region.xMax, -1f, 0f);
-                        EmitVerticalAaStrip(ix1, maxX, iy0, iy1, color, textureId, in cov);
+                        EmitSolidQuad(ix1, iy0, maxX, iy1, color, textureId, in cov);
                     }
                     if (aaL && aaT) { var cov = default(EdgeCover); cov.Add(true, region.xMin, 1f, 0f); cov.Add(false, region.yMin, 1f, 0f); EmitSolidQuad(minX, minY, ix0, iy0, color, textureId, in cov); }
                     if (aaR && aaT) { var cov = default(EdgeCover); cov.Add(true, region.xMax, -1f, 0f); cov.Add(false, region.yMin, 1f, 0f); EmitSolidQuad(ix1, minY, maxX, iy0, color, textureId, in cov); }
@@ -621,11 +636,6 @@ namespace Unbound.UIElements
             if (aaR) { AddSplit(s_Xs, region.xMax, minX, maxX); AddSplit(s_Xs, region.xMax - ex, minX, maxX); }
             if (aaT) { AddSplit(s_Ys, region.yMin, minY, maxY); AddSplit(s_Ys, region.yMin + ey, minY, maxY); }
             if (aaB) { AddSplit(s_Ys, region.yMax, minY, maxY); AddSplit(s_Ys, region.yMax - ey, minY, maxY); }
-            // Short pieces along anti-aliased edges keep the large circles flat.
-            if (aaT || aaB)
-                for (float x = minX + EdgeSegment; x < maxX; x += EdgeSegment) s_Xs.Add(x);
-            if (aaL || aaR)
-                for (float y = minY + EdgeSegment; y < maxY; y += EdgeSegment) s_Ys.Add(y);
             SortSplits(s_Xs);
             SortSplits(s_Ys);
 
@@ -700,30 +710,6 @@ namespace Unbound.UIElements
             }
         }
 
-        void EmitHorizontalAaStrip(float x0, float x1, float y0, float y1, Color32 color, float textureId, in EdgeCover cover)
-        {
-            float x = x0;
-            while (x < x1)
-            {
-                float next = x + EdgeSegment;
-                if (next > x1) next = x1;
-                EmitSolidQuad(x, y0, next, y1, color, textureId, in cover);
-                x = next;
-            }
-        }
-
-        void EmitVerticalAaStrip(float x0, float x1, float y0, float y1, Color32 color, float textureId, in EdgeCover cover)
-        {
-            float y = y0;
-            while (y < y1)
-            {
-                float next = y + EdgeSegment;
-                if (next > y1) next = y1;
-                EmitSolidQuad(x0, y, x1, next, color, textureId, in cover);
-                y = next;
-            }
-        }
-
         void EmitSolidQuad(float x0, float y0, float x1, float y1, Color32 color, float textureId, in EdgeCover cover)
         {
             bool hasArc = cover.count > 0;
@@ -734,11 +720,10 @@ namespace Unbound.UIElements
             }
             else
             {
-                var mid = new Vector2((x0 + x1) * 0.5f, (y0 + y1) * 0.5f);
-                c0 = cover.Circle(new Vector2(x0, y0), mid);
-                c1 = cover.Circle(new Vector2(x1, y0), mid);
-                c2 = cover.Circle(new Vector2(x1, y1), mid);
-                c3 = cover.Circle(new Vector2(x0, y1), mid);
+                c0 = cover.Circle(new Vector2(x0, y0));
+                c1 = cover.Circle(new Vector2(x1, y0));
+                c2 = cover.Circle(new Vector2(x1, y1));
+                c3 = cover.Circle(new Vector2(x0, y1));
             }
             int a = Vertex(new Vector2(x0, y0), color, Vector2.zero, VertSolid, textureId, c0, hasArc);
             int b = Vertex(new Vector2(x1, y0), color, Vector2.zero, VertSolid, textureId, c1, hasArc);
@@ -752,7 +737,7 @@ namespace Unbound.UIElements
         {
             Vector4 circle;
             if (arc) circle = new Vector4((x - center.x) / radii.x, (y - center.y) / radii.y, UnusedArc, UnusedArc);
-            else circle = cover.Circle(new Vector2(x, y), mid);
+            else circle = cover.Circle(new Vector2(x, y));
             var t = Vector2.zero;
             if (type != VertSolid)
             {
@@ -808,13 +793,11 @@ namespace Unbound.UIElements
             {
                 AddX(rect.xMin + ex); AddX(rect.xMax - ex);
                 if (hasInner) { AddX(inner.xMin - ex); AddX(inner.xMin + ex); AddX(inner.xMax - ex); AddX(inner.xMax + ex); }
-                for (float x = minX + EdgeSegment; x < maxX; x += EdgeSegment) xs.Add(x);
             }
             if (ey > 0f)
             {
                 AddY(rect.yMin + ey); AddY(rect.yMax - ey);
                 if (hasInner) { AddY(inner.yMin - ey); AddY(inner.yMin + ey); AddY(inner.yMax - ey); AddY(inner.yMax + ey); }
-                for (float y = minY + EdgeSegment; y < maxY; y += EdgeSegment) ys.Add(y);
             }
             AddX(rect.xMin + wl); AddX(rect.xMax - wr);
             AddX(rect.xMin + radii.topLeft.x); AddX(rect.xMin + radii.bottomLeft.x);
@@ -918,6 +901,11 @@ namespace Unbound.UIElements
                             EmitPolygon(s_Poly, d.y == 0f ? vertical : horizontal, none, outerArc, center, outerRadii, innerArc, innerRadii, cover, mid);
                             continue;
                         }
+                        if (horizontal.r == vertical.r && horizontal.g == vertical.g && horizontal.b == vertical.b && horizontal.a == vertical.a)
+                        {
+                            EmitPolygon(s_Poly, horizontal, none, outerArc, center, outerRadii, innerArc, innerRadii, cover, mid);
+                            continue;
+                        }
                         // Toward the inner corner; on a corner rounded inside too, toward the
                         // corner's center (measured in Unity 6).
                         var cornerRadii = corner switch { 0 => radii.topLeft, 1 => radii.topRight, 2 => radii.bottomRight, _ => radii.bottomLeft };
@@ -994,7 +982,7 @@ namespace Unbound.UIElements
                     outerArc ? (p.x - center.x) / outerRadii.x : UnusedArc,
                     outerArc ? (p.y - center.y) / outerRadii.y : UnusedArc,
                     innerArc ? (p.x - center.x) / innerRadii.x : UnusedArc,
-                    innerArc ? (p.y - center.y) / innerRadii.y : UnusedArc) : cover.Circle(p, mid);
+                    innerArc ? (p.y - center.y) / innerRadii.y : UnusedArc) : cover.Circle(p);
                 int v = Vertex(p, color, Vector2.zero, VertSolid, textureId, circle, arcs || cover.count > 0);
                 if (first < 0) first = v;
             }
