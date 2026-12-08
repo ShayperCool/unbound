@@ -83,15 +83,15 @@ namespace Unbound.UIElements
 
         /// <summary>Half a point less of background under each opaque border at least a point wide
         /// (MeshGenerator.AdjustBackgroundSizeForBorders).</summary>
-        static Vector4 BorderInset(VisualElement ve)
+        static Vector4 BorderInset(VisualElement ve, ComputedValues s)
         {
             // The layout's border widths (on the pixel grid), as Unity reads them from the resolved style.
-            var s = ve.resolvedStyle;
+            var n = ve.yogaNode;
             var inset = Vector4.zero;
-            if (s.borderLeftWidth >= 1f && s.borderLeftColor.a >= 1f) inset.x = 0.5f;
-            if (s.borderTopWidth >= 1f && s.borderTopColor.a >= 1f) inset.y = 0.5f;
-            if (s.borderRightWidth >= 1f && s.borderRightColor.a >= 1f) inset.z = 0.5f;
-            if (s.borderBottomWidth >= 1f && s.borderBottomColor.a >= 1f) inset.w = 0.5f;
+            if (n.LayoutBorderLeft >= 1f && s.borderLeftColor.a >= 1f) inset.x = 0.5f;
+            if (n.LayoutBorderTop >= 1f && s.borderTopColor.a >= 1f) inset.y = 0.5f;
+            if (n.LayoutBorderRight >= 1f && s.borderRightColor.a >= 1f) inset.z = 0.5f;
+            if (n.LayoutBorderBottom >= 1f && s.borderBottomColor.a >= 1f) inset.w = 0.5f;
             return inset;
         }
 
@@ -105,7 +105,7 @@ namespace Unbound.UIElements
             var radii = RadiiOf(ve, s);
             if (s.backgroundColor.a > 1e-30f)
             {
-                var p = new RectParams { rect = rect, color = s.backgroundColor, uv = new Rect(0, 0, 1, 1), radii = radii, rectInset = BorderInset(ve) };
+                var p = new RectParams { rect = rect, color = s.backgroundColor, uv = new Rect(0, 0, 1, 1), radii = radii, rectInset = BorderInset(ve, s) };
                 DrawRectangle(p);
             }
             var image = s.backgroundImage;
@@ -167,7 +167,7 @@ namespace Unbound.UIElements
                 bg.size = s.backgroundSize;
             }
             bg.color = s.unityBackgroundImageTintColor;
-            bg.rectInset = BorderInset(ve);
+            bg.rectInset = BorderInset(ve, s);
             DrawRectangleRepeat(bg, rect, ve.scaledPixelsPerPoint);
         }
 
@@ -558,16 +558,65 @@ namespace Unbound.UIElements
             bool aaT = (aaEdges & EdgeTop) != 0 && ey > 0f, aaB = (aaEdges & EdgeBottom) != 0 && ey > 0f;
             float minX = region.xMin - (aaL ? ex : 0f), maxX = region.xMax + (aaR ? ex : 0f);
             float minY = region.yMin - (aaT ? ey : 0f), maxY = region.yMax + (aaB ? ey : 0f);
+
+            // Fast path for unrounded solid rectangles with a non-empty interior: emit one solid
+            // interior quad and split only the 1px anti-aliased edge strips along their own axis.
+            if (type == VertSolid && !radii.Any(0f))
+            {
+                float ix0 = aaL ? region.xMin + ex : minX;
+                float ix1 = aaR ? region.xMax - ex : maxX;
+                float iy0 = aaT ? region.yMin + ey : minY;
+                float iy1 = aaB ? region.yMax - ey : maxY;
+                if (ix0 < ix1 - 1e-6f && iy0 < iy1 - 1e-6f)
+                {
+                    var noCover = default(EdgeCover);
+                    EmitSolidQuad(ix0, iy0, ix1, iy1, color, textureId, in noCover);
+                    if (aaT)
+                    {
+                        var cov = default(EdgeCover);
+                        cov.Add(false, region.yMin, 1f, 0f);
+                        EmitHorizontalAaStrip(ix0, ix1, minY, iy0, color, textureId, in cov);
+                    }
+                    if (aaB)
+                    {
+                        var cov = default(EdgeCover);
+                        cov.Add(false, region.yMax, -1f, 0f);
+                        EmitHorizontalAaStrip(ix0, ix1, iy1, maxY, color, textureId, in cov);
+                    }
+                    if (aaL)
+                    {
+                        var cov = default(EdgeCover);
+                        cov.Add(true, region.xMin, 1f, 0f);
+                        EmitVerticalAaStrip(minX, ix0, iy0, iy1, color, textureId, in cov);
+                    }
+                    if (aaR)
+                    {
+                        var cov = default(EdgeCover);
+                        cov.Add(true, region.xMax, -1f, 0f);
+                        EmitVerticalAaStrip(ix1, maxX, iy0, iy1, color, textureId, in cov);
+                    }
+                    if (aaL && aaT) { var cov = default(EdgeCover); cov.Add(true, region.xMin, 1f, 0f); cov.Add(false, region.yMin, 1f, 0f); EmitSolidQuad(minX, minY, ix0, iy0, color, textureId, in cov); }
+                    if (aaR && aaT) { var cov = default(EdgeCover); cov.Add(true, region.xMax, -1f, 0f); cov.Add(false, region.yMin, 1f, 0f); EmitSolidQuad(ix1, minY, maxX, iy0, color, textureId, in cov); }
+                    if (aaR && aaB) { var cov = default(EdgeCover); cov.Add(true, region.xMax, -1f, 0f); cov.Add(false, region.yMax, -1f, 0f); EmitSolidQuad(ix1, iy1, maxX, maxY, color, textureId, in cov); }
+                    if (aaL && aaB) { var cov = default(EdgeCover); cov.Add(true, region.xMin, 1f, 0f); cov.Add(false, region.yMax, -1f, 0f); EmitSolidQuad(minX, iy1, ix0, maxY, color, textureId, in cov); }
+                    return;
+                }
+            }
+
             s_Xs.Clear();
             s_Xs.Add(minX);
             s_Xs.Add(maxX);
-            foreach (var v in new[] { total.xMin + radii.topLeft.x, total.xMin + radii.bottomLeft.x, total.xMax - radii.topRight.x, total.xMax - radii.bottomRight.x })
-                AddSplit(s_Xs, v, minX, maxX);
+            AddSplit(s_Xs, total.xMin + radii.topLeft.x, minX, maxX);
+            AddSplit(s_Xs, total.xMin + radii.bottomLeft.x, minX, maxX);
+            AddSplit(s_Xs, total.xMax - radii.topRight.x, minX, maxX);
+            AddSplit(s_Xs, total.xMax - radii.bottomRight.x, minX, maxX);
             s_Ys.Clear();
             s_Ys.Add(minY);
             s_Ys.Add(maxY);
-            foreach (var v in new[] { total.yMin + radii.topLeft.y, total.yMin + radii.topRight.y, total.yMax - radii.bottomLeft.y, total.yMax - radii.bottomRight.y })
-                AddSplit(s_Ys, v, minY, maxY);
+            AddSplit(s_Ys, total.yMin + radii.topLeft.y, minY, maxY);
+            AddSplit(s_Ys, total.yMin + radii.topRight.y, minY, maxY);
+            AddSplit(s_Ys, total.yMax - radii.bottomLeft.y, minY, maxY);
+            AddSplit(s_Ys, total.yMax - radii.bottomRight.y, minY, maxY);
             if (aaL) { AddSplit(s_Xs, region.xMin, minX, maxX); AddSplit(s_Xs, region.xMin + ex, minX, maxX); }
             if (aaR) { AddSplit(s_Xs, region.xMax, minX, maxX); AddSplit(s_Xs, region.xMax - ex, minX, maxX); }
             if (aaT) { AddSplit(s_Ys, region.yMin, minY, maxY); AddSplit(s_Ys, region.yMin + ey, minY, maxY); }
@@ -579,13 +628,53 @@ namespace Unbound.UIElements
                 for (float y = minY + EdgeSegment; y < maxY; y += EdgeSegment) s_Ys.Add(y);
             SortSplits(s_Xs);
             SortSplits(s_Ys);
-            var xs = s_Xs.ToArray();
-            var ys = s_Ys.ToArray();
-            for (int j = 0; j + 1 < ys.Length; j++)
+
+            // Collapse the guaranteed-interior block (strictly inside AA bands and corner radii)
+            // into a single quad rather than emitting an O(W*H) grid of redundant interior quads.
+            float safeX0 = Mathf.Max(aaL ? region.xMin + ex : minX, total.xMin + Mathf.Max(radii.topLeft.x, radii.bottomLeft.x));
+            float safeX1 = Mathf.Min(aaR ? region.xMax - ex : maxX, total.xMax - Mathf.Max(radii.topRight.x, radii.bottomRight.x));
+            float safeY0 = Mathf.Max(aaT ? region.yMin + ey : minY, total.yMin + Mathf.Max(radii.topLeft.y, radii.topRight.y));
+            float safeY1 = Mathf.Min(aaB ? region.yMax - ey : maxY, total.yMax - Mathf.Max(radii.bottomLeft.y, radii.bottomRight.y));
+            int ixStart = -1, ixEnd = -1, iyStart = -1, iyEnd = -1;
+            if (safeX0 < safeX1 - 1e-5f && safeY0 < safeY1 - 1e-5f)
             {
-                for (int i = 0; i + 1 < xs.Length; i++)
+                for (int i = 0; i < s_Xs.Count; i++)
                 {
-                    float x0 = xs[i], x1 = xs[i + 1], y0 = ys[j], y1 = ys[j + 1];
+                    if (ixStart < 0 && s_Xs[i] >= safeX0 - 1e-5f) ixStart = i;
+                    if (s_Xs[i] <= safeX1 + 1e-5f) ixEnd = i;
+                }
+                for (int j = 0; j < s_Ys.Count; j++)
+                {
+                    if (iyStart < 0 && s_Ys[j] >= safeY0 - 1e-5f) iyStart = j;
+                    if (s_Ys[j] <= safeY1 + 1e-5f) iyEnd = j;
+                }
+                if (ixStart >= 0 && ixEnd > ixStart && iyStart >= 0 && iyEnd > iyStart)
+                {
+                    float bx0 = s_Xs[ixStart], bx1 = s_Xs[ixEnd], by0 = s_Ys[iyStart], by1 = s_Ys[iyEnd];
+                    var emptyCover = default(EdgeCover);
+                    var mid = new Vector2((bx0 + bx1) * 0.5f, (by0 + by1) * 0.5f);
+                    int qa = FillVertex(bx0, by0, false, default, default, emptyCover, mid, color, type, textureId, image, uv, region);
+                    int qb = FillVertex(bx1, by0, false, default, default, emptyCover, mid, color, type, textureId, image, uv, region);
+                    int qc = FillVertex(bx1, by1, false, default, default, emptyCover, mid, color, type, textureId, image, uv, region);
+                    int qd = FillVertex(bx0, by1, false, default, default, emptyCover, mid, color, type, textureId, image, uv, region);
+                    Triangle(qa, qb, qc);
+                    Triangle(qc, qd, qa);
+                }
+                else
+                {
+                    ixStart = ixEnd = iyStart = iyEnd = -1;
+                }
+            }
+
+            int yCount = s_Ys.Count - 1, xCount = s_Xs.Count - 1;
+            for (int j = 0; j < yCount; j++)
+            {
+                float y0 = s_Ys[j], y1 = s_Ys[j + 1];
+                bool inSafeY = j >= iyStart && j < iyEnd;
+                for (int i = 0; i < xCount; i++)
+                {
+                    if (inSafeY && i >= ixStart && i < ixEnd) continue;
+                    float x0 = s_Xs[i], x1 = s_Xs[i + 1];
                     var mid = new Vector2((x0 + x1) * 0.5f, (y0 + y1) * 0.5f);
                     bool arc = CornerOf(total, radii, mid.x, mid.y, out var c, out var r);
                     // Past an edge inset from the rectangle's (the background under a border), a
@@ -611,6 +700,54 @@ namespace Unbound.UIElements
             }
         }
 
+        void EmitHorizontalAaStrip(float x0, float x1, float y0, float y1, Color32 color, float textureId, in EdgeCover cover)
+        {
+            float x = x0;
+            while (x < x1)
+            {
+                float next = x + EdgeSegment;
+                if (next > x1) next = x1;
+                EmitSolidQuad(x, y0, next, y1, color, textureId, in cover);
+                x = next;
+            }
+        }
+
+        void EmitVerticalAaStrip(float x0, float x1, float y0, float y1, Color32 color, float textureId, in EdgeCover cover)
+        {
+            float y = y0;
+            while (y < y1)
+            {
+                float next = y + EdgeSegment;
+                if (next > y1) next = y1;
+                EmitSolidQuad(x0, y, x1, next, color, textureId, in cover);
+                y = next;
+            }
+        }
+
+        void EmitSolidQuad(float x0, float y0, float x1, float y1, Color32 color, float textureId, in EdgeCover cover)
+        {
+            bool hasArc = cover.count > 0;
+            Vector4 c0, c1, c2, c3;
+            if (!hasArc)
+            {
+                c0 = c1 = c2 = c3 = new Vector4(UnusedArc, UnusedArc, UnusedArc, UnusedArc);
+            }
+            else
+            {
+                var mid = new Vector2((x0 + x1) * 0.5f, (y0 + y1) * 0.5f);
+                c0 = cover.Circle(new Vector2(x0, y0), mid);
+                c1 = cover.Circle(new Vector2(x1, y0), mid);
+                c2 = cover.Circle(new Vector2(x1, y1), mid);
+                c3 = cover.Circle(new Vector2(x0, y1), mid);
+            }
+            int a = Vertex(new Vector2(x0, y0), color, Vector2.zero, VertSolid, textureId, c0, hasArc);
+            int b = Vertex(new Vector2(x1, y0), color, Vector2.zero, VertSolid, textureId, c1, hasArc);
+            int c = Vertex(new Vector2(x1, y1), color, Vector2.zero, VertSolid, textureId, c2, hasArc);
+            int d = Vertex(new Vector2(x0, y1), color, Vector2.zero, VertSolid, textureId, c3, hasArc);
+            Triangle(a, b, c);
+            Triangle(c, d, a);
+        }
+
         int FillVertex(float x, float y, bool arc, Vector2 center, Vector2 radii, in EdgeCover cover, Vector2 mid, Color32 color, byte type, float textureId, Rect image, Rect uv, Rect region)
         {
             Vector4 circle;
@@ -630,18 +767,19 @@ namespace Unbound.UIElements
 
         // ------------------------------------------------------------------ borders
 
+        static readonly List<float> s_BorderXs = new List<float>(), s_BorderYs = new List<float>();
+
         void DrawBorder(VisualElement ve, ComputedValues s)
         {
             var layout = ve.layout;
             if (layout.width < 1e-30f || layout.height < 1e-30f) return;
-            var colors = new Color32[] { s.borderLeftColor, s.borderTopColor, s.borderRightColor, s.borderBottomColor };
-            var rs = ve.resolvedStyle;
-            var widths = new[] { rs.borderLeftWidth, rs.borderTopWidth, rs.borderRightWidth, rs.borderBottomWidth };
-            bool any = false;
-            for (int i = 0; i < 4; i++) any |= widths[i] > 0f && colors[i].a > 0;
+            var n = ve.yogaNode;
+            float wl = n.LayoutBorderLeft, wt = n.LayoutBorderTop, wr = n.LayoutBorderRight, wb = n.LayoutBorderBottom;
+            Color32 cl = s.borderLeftColor, ct = s.borderTopColor, cr = s.borderRightColor, cb = s.borderBottomColor;
+            bool any = (wl > 0f && cl.a > 0) || (wt > 0f && ct.a > 0) || (wr > 0f && cr.a > 0) || (wb > 0f && cb.a > 0);
             if (!any) return;
             var rect = new Rect(0f, 0f, layout.width, layout.height);
-            Border(rect, widths, colors, RadiiOf(ve, s).Fit(rect));
+            Border(rect, wl, wt, wr, wb, cl, ct, cr, cb, RadiiOf(ve, s).Fit(rect));
         }
 
         static readonly List<Vector2> s_Poly = new List<Vector2>(), s_PolyA = new List<Vector2>(), s_PolyB = new List<Vector2>();
@@ -649,9 +787,8 @@ namespace Unbound.UIElements
         /// <summary>A border: the ring between the rounded rectangle and the same inset by the widths
         /// (inner radii the outer ones less the widths), each side its color, corners split along
         /// the line from the outer corner to the inner one.</summary>
-        void Border(Rect rect, float[] w, Color32[] colors, Radii radii)
+        void Border(Rect rect, float wl, float wt, float wr, float wb, Color32 cl, Color32 ct, Color32 cr, Color32 cb, Radii radii)
         {
-            float wl = w[0], wt = w[1], wr = w[2], wb = w[3];
             var inner = Rect.MinMaxRect(rect.xMin + wl, rect.yMin + wt, rect.xMax - wr, rect.yMax - wb);
             bool hasInner = inner.width > 0f && inner.height > 0f;
             float none = Begin(null);
@@ -660,8 +797,10 @@ namespace Unbound.UIElements
             var half = HalfPixel();
             float ex = half.x, ey = half.y;
             float minX = rect.xMin - ex, maxX = rect.xMax + ex, minY = rect.yMin - ey, maxY = rect.yMax + ey;
-            var xs = new List<float> { minX, maxX };
-            var ys = new List<float> { minY, maxY };
+            var xs = s_BorderXs;
+            var ys = s_BorderYs;
+            xs.Clear(); xs.Add(minX); xs.Add(maxX);
+            ys.Clear(); ys.Add(minY); ys.Add(maxY);
             void AddX(float v) { if (v > minX && v < maxX) xs.Add(v); }
             void AddY(float v) { if (v > minY && v < maxY) ys.Add(v); }
             AddX(rect.xMin); AddX(rect.xMax); AddY(rect.yMin); AddY(rect.yMax);
@@ -685,15 +824,21 @@ namespace Unbound.UIElements
             AddY(rect.yMax - radii.bottomLeft.y); AddY(rect.yMax - radii.bottomRight.y);
             SortSplits(xs);
             SortSplits(ys);
+            float emptyX0 = inner.xMin + ex, emptyX1 = inner.xMax - ex;
+            float emptyY0 = inner.yMin + ey, emptyY1 = inner.yMax - ey;
+            bool hasEmptyHole = hasInner && emptyX0 < emptyX1 && emptyY0 < emptyY1 && !radii.Any(0f);
             for (int j = 0; j + 1 < ys.Count; j++)
             {
                 float y0 = ys[j], y1 = ys[j + 1];
                 if (y1 - y0 <= 1e-6f) continue;
+                float cy = (y0 + y1) * 0.5f;
+                bool inHoleY = hasEmptyHole && cy > emptyY0 && cy < emptyY1;
                 for (int i = 0; i + 1 < xs.Count; i++)
                 {
                     float x0 = xs[i], x1 = xs[i + 1];
                     if (x1 - x0 <= 1e-6f) continue;
-                    float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+                    float cx = (x0 + x1) * 0.5f;
+                    if (inHoleY && cx > emptyX0 && cx < emptyX1) continue;
                     bool inInner = hasInner && cx > inner.xMin && cx < inner.xMax && cy > inner.yMin && cy < inner.yMax;
                     bool outerArc = CornerOf(rect, radii, cx, cy, out var center, out var outerRadii);
                     // The straight edges a piece is near: the outer ones, and the inner ones along
@@ -719,7 +864,7 @@ namespace Unbound.UIElements
                     var mid = new Vector2(cx, cy);
                     bool innerArc = false;
                     var innerRadii = Vector2.zero;
-                    int corner = Corner(rect, radii, w, cx, cy);
+                    int corner = Corner(rect, radii, wl, wt, wr, wb, cx, cy);
                     if (outerArc)
                     {
                         // Evaluate the inner arc throughout the corner. Pixels centered outside
@@ -739,7 +884,7 @@ namespace Unbound.UIElements
                         if (outerArc || cover.count == 0) continue;
                         float dl = cx - inner.xMin, dr = inner.xMax - cx, dt = cy - inner.yMin, db = inner.yMax - cy;
                         float nearest = Mathf.Min(Mathf.Min(dl, dr), Mathf.Min(dt, db));
-                        var side = nearest == dl ? colors[0] : nearest == dr ? colors[2] : nearest == dt ? colors[1] : colors[3];
+                        var side = nearest == dl ? cl : nearest == dr ? cr : nearest == dt ? ct : cb;
                         s_Poly.Clear();
                         s_Poly.Add(new Vector2(x0, y0));
                         s_Poly.Add(new Vector2(x1, y0));
@@ -761,10 +906,10 @@ namespace Unbound.UIElements
                         float inward;
                         switch (corner)
                         {
-                            case 0: o = new Vector2(rect.xMin, rect.yMin); d = new Vector2(wl, wt); horizontal = colors[1]; vertical = colors[0]; inward = 1f; break;
-                            case 1: o = new Vector2(rect.xMax, rect.yMin); d = new Vector2(-wr, wt); horizontal = colors[1]; vertical = colors[2]; inward = -1f; break;
-                            case 2: o = new Vector2(rect.xMax, rect.yMax); d = new Vector2(-wr, -wb); horizontal = colors[3]; vertical = colors[2]; inward = -1f; break;
-                            default: o = new Vector2(rect.xMin, rect.yMax); d = new Vector2(wl, -wb); horizontal = colors[3]; vertical = colors[0]; inward = 1f; break;
+                            case 0: o = new Vector2(rect.xMin, rect.yMin); d = new Vector2(wl, wt); horizontal = ct; vertical = cl; inward = 1f; break;
+                            case 1: o = new Vector2(rect.xMax, rect.yMin); d = new Vector2(-wr, wt); horizontal = ct; vertical = cr; inward = -1f; break;
+                            case 2: o = new Vector2(rect.xMax, rect.yMax); d = new Vector2(-wr, -wb); horizontal = cb; vertical = cr; inward = -1f; break;
+                            default: o = new Vector2(rect.xMin, rect.yMax); d = new Vector2(wl, -wb); horizontal = cb; vertical = cl; inward = 1f; break;
                         }
                         if (d.x == 0f && d.y == 0f) continue;
                         if (d.y == 0f || d.x == 0f)
@@ -787,16 +932,16 @@ namespace Unbound.UIElements
                         EmitPolygon(s_PolyB, vertical, none, outerArc, center, outerRadii, innerArc, innerRadii, cover, mid);
                         continue;
                     }
-                    Color32 color = cx < inner.xMin ? colors[0] : cx > inner.xMax ? colors[2] : cy < inner.yMin ? colors[1] : colors[3];
+                    Color32 color = cx < inner.xMin ? cl : cx > inner.xMax ? cr : cy < inner.yMin ? ct : cb;
                     if (outside)
                     {
                         // Past the outer edge (half a pixel): the side it is beyond.
-                        color = cx < rect.xMin ? colors[0] : cx > rect.xMax ? colors[2] : cy < rect.yMin ? colors[1] : colors[3];
+                        color = cx < rect.xMin ? cl : cx > rect.xMax ? cr : cy < rect.yMin ? ct : cb;
                     }
                     else if (!hasInner)
                     {
                         // Borders wider than the element: the nearest side.
-                        color = cx < rect.xMin + wl ? colors[0] : cx > rect.xMax - wr ? colors[2] : cy < rect.yMin + wt ? colors[1] : colors[3];
+                        color = cx < rect.xMin + wl ? cl : cx > rect.xMax - wr ? cr : cy < rect.yMin + wt ? ct : cb;
                     }
                     EmitPolygon(s_Poly, color, none, outerArc, center, outerRadii, innerArc, innerRadii, cover, mid);
                 }
@@ -806,12 +951,12 @@ namespace Unbound.UIElements
         /// <summary>The corner quadrant (0 top-left, 1 top-right, 2 bottom-right, 3 bottom-left) a
         /// point of the border lies in: within the larger of the corner's radius and the adjacent
         /// widths from both of its sides; -1 on a side.</summary>
-        static int Corner(Rect rect, in Radii r, float[] w, float cx, float cy)
+        static int Corner(Rect rect, in Radii r, float wl, float wt, float wr, float wb, float cx, float cy)
         {
-            if (cx < rect.xMin + Mathf.Max(r.topLeft.x, w[0]) && cy < rect.yMin + Mathf.Max(r.topLeft.y, w[1])) return 0;
-            if (cx > rect.xMax - Mathf.Max(r.topRight.x, w[2]) && cy < rect.yMin + Mathf.Max(r.topRight.y, w[1])) return 1;
-            if (cx > rect.xMax - Mathf.Max(r.bottomRight.x, w[2]) && cy > rect.yMax - Mathf.Max(r.bottomRight.y, w[3])) return 2;
-            if (cx < rect.xMin + Mathf.Max(r.bottomLeft.x, w[0]) && cy > rect.yMax - Mathf.Max(r.bottomLeft.y, w[3])) return 3;
+            if (cx < rect.xMin + Mathf.Max(r.topLeft.x, wl) && cy < rect.yMin + Mathf.Max(r.topLeft.y, wt)) return 0;
+            if (cx > rect.xMax - Mathf.Max(r.topRight.x, wr) && cy < rect.yMin + Mathf.Max(r.topRight.y, wt)) return 1;
+            if (cx > rect.xMax - Mathf.Max(r.bottomRight.x, wr) && cy > rect.yMax - Mathf.Max(r.bottomRight.y, wb)) return 2;
+            if (cx < rect.xMin + Mathf.Max(r.bottomLeft.x, wl) && cy > rect.yMax - Mathf.Max(r.bottomLeft.y, wb)) return 3;
             return -1;
         }
 

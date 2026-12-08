@@ -237,8 +237,10 @@ namespace Unbound.UIElements
             bool callbacksOnly = opacity <= 0f;
 
             var savedScissor = m_Scissor;
-            m_Matrix = ve.worldTransform;
-            m_Identity = m_Matrix.isIdentity;
+            var worldMatrix = ve.worldTransform;
+            bool worldIdentity = worldMatrix.isIdentity;
+            m_Matrix = worldMatrix;
+            m_Identity = worldIdentity;
             m_OpacityId = callbacksOnly ? 0 : OpacityId(opacity);
 
             var geometry = Geometry(ve, style);
@@ -269,8 +271,8 @@ namespace Unbound.UIElements
                 }
             }
 
-            m_Matrix = ve.worldTransform;
-            m_Identity = m_Matrix.isIdentity;
+            m_Matrix = worldMatrix;
+            m_Identity = worldIdentity;
             m_Clip = clip;
             if (callbacksOnly) ReplayImmediate(geometry.Content);
             else Replay(geometry.Content);
@@ -283,8 +285,8 @@ namespace Unbound.UIElements
             if (masked)
             {
                 // The mask again, taking its stencil back for what follows.
-                m_Matrix = ve.worldTransform;
-                m_Identity = m_Matrix.isIdentity;
+                m_Matrix = worldMatrix;
+                m_Identity = worldIdentity;
                 m_StencilKind = StencilKind.PopMask;
                 DrawElementMask(ve, style, geometry);
                 m_StencilKind = StencilKind.Draw;
@@ -378,11 +380,12 @@ namespace Unbound.UIElements
             world.height -= (border.borderTopWidth + border.borderBottomWidth) * sy;
             if (s.unityOverflowClipBox == OverflowClipBox.ContentBox)
             {
-                var r = ve.resolvedStyle;
-                world.x += r.paddingLeft * sx;
-                world.y += r.paddingTop * sy;
-                world.width -= (r.paddingLeft + r.paddingRight) * sx;
-                world.height -= (r.paddingTop + r.paddingBottom) * sy;
+                float pl = ve.yogaNode.LayoutPaddingLeft, pr = ve.yogaNode.LayoutPaddingRight;
+                float pt = ve.yogaNode.LayoutPaddingTop, pb = ve.yogaNode.LayoutPaddingBottom;
+                world.x += pl * sx;
+                world.y += pt * sy;
+                world.width -= (pl + pr) * sx;
+                world.height -= (pt + pb) * sy;
             }
             return world;
         }

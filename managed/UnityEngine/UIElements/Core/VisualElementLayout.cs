@@ -95,9 +95,10 @@ namespace UnityEngine.UIElements
         {
             get
             {
-                var r = resolvedStyle;
+                var n = yogaNode;
                 var p = paddingRect;
-                return new Rect(p.x + r.paddingLeft, p.y + r.paddingTop, p.width - r.paddingLeft - r.paddingRight, p.height - r.paddingTop - r.paddingBottom);
+                return new Rect(p.x + n.LayoutPaddingLeft, p.y + n.LayoutPaddingTop,
+                    p.width - n.LayoutPaddingLeft - n.LayoutPaddingRight, p.height - n.LayoutPaddingTop - n.LayoutPaddingBottom);
             }
         }
 
@@ -105,9 +106,10 @@ namespace UnityEngine.UIElements
         {
             get
             {
-                var r = resolvedStyle;
+                var n = yogaNode;
                 var b = rect;
-                return new Rect(b.x + r.borderLeftWidth, b.y + r.borderTopWidth, b.width - r.borderLeftWidth - r.borderRightWidth, b.height - r.borderTopWidth - r.borderBottomWidth);
+                return new Rect(b.x + n.LayoutBorderLeft, b.y + n.LayoutBorderTop,
+                    b.width - n.LayoutBorderLeft - n.LayoutBorderRight, b.height - n.LayoutBorderTop - n.LayoutBorderBottom);
             }
         }
 

@@ -961,12 +961,13 @@ namespace UnityEngine.UIElements
 
         internal void UaInlinePropertyChanged(StylePropertyId id)
         {
+            bool isInherited = Unbound.UIElements.StyleProperties.Inherited.Contains(id);
             // If the element is already styled and clean, and the property is non-inherited and
             // not a transition-property change, UaApplyInlineNow updates computedValues/layout/
             // transitions immediately — no need to trigger a redundant style pass next frame.
             bool canApplyDirectly = !uaStyleDirty && styleInitialized
                 && id != StylePropertyId.TransitionProperty
-                && !Unbound.UIElements.StyleProperties.Inherited.Contains(id);
+                && !isInherited;
             if (canApplyDirectly)
             {
                 if (UaApplyInlineNow(id))
@@ -975,6 +976,7 @@ namespace UnityEngine.UIElements
                     return;
                 }
             }
+            if (isInherited) uaStyleCascadeDirty = true;
             UaStyleChanged();
             UaApplyInlineNow(id);
         }

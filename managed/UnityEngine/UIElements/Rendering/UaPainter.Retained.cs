@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.UIElements;
 
@@ -280,8 +281,21 @@ namespace Unbound.UIElements
         {
             if (mesh.Indices.Count == 0 && !mesh.HasImmediate) return;
             int first = Positions.Count;
-            foreach (var s in mesh.Segments)
+            var segments = CollectionsMarshal.AsSpan(mesh.Segments);
+            var srcVerts = CollectionsMarshal.AsSpan(mesh.Vertices);
+            var srcIndices = CollectionsMarshal.AsSpan(mesh.Indices);
+            int opacityPage = UaShaderInfo.OpacityPage(m_OpacityId);
+            int opacityId = UaShaderInfo.InPage(m_OpacityId);
+            float opacityIdByte = opacityId * Byte;
+            float opacityPageByte = opacityPage * Byte;
+            var xformClipPages = new Vector4(UaShaderInfo.TransformPage * Byte, 0f, UaShaderInfo.ClipPage * Byte, 0f);
+            bool identity = m_Identity;
+            var m = m_Matrix;
+            float nearZ = UnityEngine.UIElements.Vertex.nearZ;
+
+            for (int si = 0; si < segments.Length; si++)
             {
+                ref readonly var s = ref segments[si];
                 if (s.immediate != null)
                 {
                     Immediate(s.immediateOwner, s.immediate, s.immediateCull);
@@ -296,21 +310,76 @@ namespace Unbound.UIElements
                     TextSettings.Add(s.settings);
                     textSettings = TextSettings.Count - 1;
                 }
-                m_SettingOffset = s.gradients != null ? GradientOffset(s.gradients) : 0;
-                for (int i = s.vertexStart; i < s.vertexEnd; i++)
+                int settingOffset = s.gradients != null ? GradientOffset(s.gradients) : 0;
+                int vCount = s.vertexEnd - s.vertexStart;
+                if (vCount > 0)
                 {
-                    var v = mesh.Vertices[i];
-                    var uv = v.uv;
-                    byte type = v.type;
-                    if (binding != null && type == VertTexture)
+                    int dstStart = Positions.Count;
+                    int dstNewCount = dstStart + vCount;
+                    CollectionsMarshal.SetCount(Positions, dstNewCount);
+                    CollectionsMarshal.SetCount(Colors, dstNewCount);
+                    for (int ch = 0; ch < 8; ch++) CollectionsMarshal.SetCount(Uvs[ch], dstNewCount);
+
+                    var dstPos = CollectionsMarshal.AsSpan(Positions).Slice(dstStart, vCount);
+                    var dstCol = CollectionsMarshal.AsSpan(Colors).Slice(dstStart, vCount);
+                    var dstUv0 = CollectionsMarshal.AsSpan(Uvs[0]).Slice(dstStart, vCount);
+                    var dstUv1 = CollectionsMarshal.AsSpan(Uvs[1]).Slice(dstStart, vCount);
+                    var dstUv2 = CollectionsMarshal.AsSpan(Uvs[2]).Slice(dstStart, vCount);
+                    var dstUv3 = CollectionsMarshal.AsSpan(Uvs[3]).Slice(dstStart, vCount);
+                    var dstUv4 = CollectionsMarshal.AsSpan(Uvs[4]).Slice(dstStart, vCount);
+                    var dstUv5 = CollectionsMarshal.AsSpan(Uvs[5]).Slice(dstStart, vCount);
+                    var dstUv6 = CollectionsMarshal.AsSpan(Uvs[6]).Slice(dstStart, vCount);
+                    var dstUv7 = CollectionsMarshal.AsSpan(Uvs[7]).Slice(dstStart, vCount);
+
+                    int textPage = UaShaderInfo.TextPage(textSettings);
+                    int textId = UaShaderInfo.InPage(textSettings);
+                    var idsVec = new Vector4(0f, 0f, opacityIdByte, textId * Byte);
+                    var pagesVec = new Vector4(opacityPageByte, 0f, textPage * Byte, 0f);
+                    var texIdVec = new Vector4(id, 0f, 0f, 0f);
+                    bool hasAtlasRect = binding != null;
+                    RectInt atlasRect = hasAtlasRect ? binding.Rect : default;
+
+                    for (int k = 0; k < vCount; k++)
                     {
-                        uv = new Vector2(binding.Rect.x + uv.x * binding.Rect.width, binding.Rect.y + uv.y * binding.Rect.height);
-                        type = VertDynamicTexture;
+                        ref readonly var v = ref srcVerts[s.vertexStart + k];
+                        float lx = v.position.x, ly = v.position.y;
+                        dstPos[k] = identity
+                            ? new Vector3(lx, ly, nearZ)
+                            : new Vector3(m.m00 * lx + m.m01 * ly + m.m03, m.m10 * lx + m.m11 * ly + m.m13, nearZ);
+                        dstCol[k] = v.color;
+                        var uv = v.uv;
+                        byte type = v.type;
+                        if (hasAtlasRect && type == VertTexture)
+                        {
+                            uv = new Vector2(atlasRect.x + uv.x * atlasRect.width, atlasRect.y + uv.y * atlasRect.height);
+                            type = VertDynamicTexture;
+                        }
+                        dstUv0[k] = new Vector4(uv.x, uv.y, 0f, 0f);
+                        dstUv1[k] = xformClipPages;
+                        dstUv2[k] = idsVec;
+                        dstUv3[k] = new Vector4(type * Byte, v.dilate * Byte, v.arc ? Byte : 0f, v.dynamicColor * Byte);
+                        dstUv4[k] = pagesVec;
+                        if (type == VertSvgGradient)
+                        {
+                            int row = (v.setting + settingOffset) & 0xFFFF;
+                            dstUv5[k] = new Vector4((row >> 8) * Byte, (row & 0xFF) * Byte, 0f, 0f);
+                        }
+                        else
+                        {
+                            dstUv5[k] = Vector4.zero;
+                        }
+                        dstUv6[k] = v.circle;
+                        dstUv7[k] = texIdVec;
                     }
-                    Vertex(v.position, v.color, uv, type, id, v.circle, v.arc, v.dilate, textSettings, v.setting, v.dynamicColor);
                 }
-                m_SettingOffset = 0;
-                for (int i = s.indexStart; i < s.indexEnd; i++) Indices.Add(first + mesh.Indices[i]);
+                int iCount = s.indexEnd - s.indexStart;
+                if (iCount > 0)
+                {
+                    int idxStart = Indices.Count;
+                    CollectionsMarshal.SetCount(Indices, idxStart + iCount);
+                    var dstIdx = CollectionsMarshal.AsSpan(Indices).Slice(idxStart, iCount);
+                    for (int k = 0; k < iCount; k++) dstIdx[k] = first + srcIndices[s.indexStart + k];
+                }
             }
         }
     }

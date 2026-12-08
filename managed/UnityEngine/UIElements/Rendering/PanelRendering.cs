@@ -467,6 +467,7 @@ namespace Unbound.UIElements
             int pages = Math.Max(UaShaderInfo.OpacityPage(Math.Max(0, p.Opacities.Count - 1)), UaShaderInfo.TextPage(Math.Max(0, p.TextSettings.Count - 1))) + 1;
             int width = pages * UaShaderInfo.PageWidth, height = UaShaderInfo.TextureHeight;
             bool changed = false;
+            bool fullUpload = false;
             if (gpu.ShaderInfo == null || gpu.ShaderInfo.width != width)
             {
                 if (gpu.ShaderInfo != null) UnityEngine.Object.Destroy(gpu.ShaderInfo);
@@ -476,13 +477,16 @@ namespace Unbound.UIElements
                 gpu.ShaderInfoOpacityCount = 0;
                 gpu.ShaderInfoTextCount = 0;
                 changed = true;
+                fullUpload = true;
             }
             var pixels = gpu.ShaderInfoPixels;
+            var shaderInfo = gpu.ShaderInfo;
             void Set(int x, int y, Color c)
             {
                 ref var texel = ref pixels[y * width + x];
                 if (texel.r == c.r && texel.g == c.g && texel.b == c.b && texel.a == c.a) return;
                 texel = c;
+                if (!fullUpload) shaderInfo.SetPixel(x, y, c);
                 changed = true;
             }
             // The one transform (identity: vertices are in panel space) and the infinite clip rect.
@@ -522,8 +526,8 @@ namespace Unbound.UIElements
             gpu.ShaderInfoTextCount = p.TextSettings.Count;
             if (!changed) return;
             s_ShaderInfoUploadCount++;
-            gpu.ShaderInfo.SetPixels(pixels);
-            gpu.ShaderInfo.Apply(false, false);
+            if (fullUpload) shaderInfo.SetPixels(pixels);
+            shaderInfo.Apply(false, false);
         }
 
         /// <summary>Writes the gradient settings rows of this frame's vector images (UIR's
