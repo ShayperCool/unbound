@@ -24,7 +24,7 @@ mod inout_parameters;
 mod matrix_casts;
 mod matrix_swizzles;
 mod opaque_members;
-mod precache;
+pub mod precache;
 mod samplers;
 mod scopes;
 mod surface;
@@ -41,7 +41,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 84;
+pub const FORMAT_VERSION: u32 = 85;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -832,7 +832,11 @@ pub struct ShaderCompiler {
     /// Compiled variants by program, keywords, linear space, and UAV storage texture formats.
     memory: HashMap<(Program, Vec<String>, bool, Vec<(u32, String)>), Arc<Compiled>>,
     pragmas: HashMap<(Program, bool), Pragmas>,
-    compute_pragmas: HashMap<compute::ComputeProgram, compute::ComputePragmas>,
+    pragma_lines: HashMap<Program, (Vec<preprocess::Pragma>, precache::Deps)>,
+    compute_pragmas: HashMap<compute::ComputeProgram, (compute::ComputePragmas, precache::Deps)>,
+    compute_keywords: HashMap<compute::ComputeProgram, (Vec<keywords::Declared>, precache::Deps)>,
+    compute_workgroup_sizes:
+        HashMap<(compute::ComputeProgram, String, Vec<String>), ([u32; 3], precache::Deps)>,
     compute_memory: HashMap<
         (
             compute::ComputeProgram,
@@ -877,7 +881,10 @@ impl ShaderCompiler {
             compiler: shaderc::Compiler::new().context("starting glslang (shaderc)")?,
             memory: HashMap::new(),
             pragmas: HashMap::new(),
+            pragma_lines: HashMap::new(),
             compute_pragmas: HashMap::new(),
+            compute_keywords: HashMap::new(),
+            compute_workgroup_sizes: HashMap::new(),
             compute_memory: HashMap::new(),
             file_hashes: precache::FileHashCache::default(),
             preprocess_runs: std::sync::atomic::AtomicUsize::new(0),
@@ -886,8 +893,8 @@ impl ShaderCompiler {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn preprocess_runs(&self) -> usize {
+    /// Number of HLSL preprocessing runs performed by this compiler instance.
+    pub fn preprocess_runs(&self) -> usize {
         self.preprocess_runs
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -983,20 +990,55 @@ impl ShaderCompiler {
     }
 
     /// A program's `#pragma` lines after preprocessing (active branches, `#include_with_pragmas`
-    /// files), for its keyword declarations ([`keywords`]). Nothing is compiled or cached: a
-    /// missing include or a preprocessing error is an error (the space is then unknown).
-    pub fn pragma_lines(&self, program: &Program) -> Result<Vec<preprocess::Pragma>> {
-        self.discover(program, true)
+    /// files), for its keyword declarations ([`keywords`]). Cached in memory and, when
+    /// `settings.cache_dir` is set, on disk with full `#include` dependency validation; a missing
+    /// include or preprocessing error is never cached.
+    pub fn pragma_lines(&mut self, program: &Program) -> Result<Vec<preprocess::Pragma>> {
+        self.pragma_lines_with_deps(program).map(|(p, _)| p)
+    }
+
+    /// Like [`ShaderCompiler::pragma_lines`], also returning the resolved `#include` dependency
+    /// closure and absent higher-priority candidates for callers that build higher-level caches.
+    pub fn pragma_lines_with_deps(
+        &mut self,
+        program: &Program,
+    ) -> Result<(Vec<preprocess::Pragma>, precache::Deps)> {
+        if let Some(hit) = self.pragma_lines.get(program) {
+            return Ok(hit.clone());
+        }
+        let pre_path = self.cache_dir().map(|dir| {
+            let pre_key = precache::pragma_lines_key(&self.settings, program);
+            dir.join(format!("pl-{pre_key}.json"))
+        });
+        if let Some(path) = &pre_path
+            && let Some(cached) = precache::read_json::<precache::CachedPragmaLines>(path)
+            && self.file_hashes.deps_valid(&cached.deps)
+        {
+            let entry = (cached.pragmas, cached.deps);
+            self.pragma_lines.insert(program.clone(), entry.clone());
+            return Ok(entry);
+        }
+        let mut deps = precache::DepRecorder::default();
+        let pragmas = self.discover_tracked(program, true, Some(&mut deps))?;
+        let deps = deps.into_deps();
+        if let Some(path) = &pre_path {
+            precache::write_json(
+                path,
+                &precache::CachedPragmaLines {
+                    deps: deps.clone(),
+                    pragmas: pragmas.clone(),
+                },
+            );
+        }
+        let entry = (pragmas, deps);
+        self.pragma_lines.insert(program.clone(), entry.clone());
+        Ok(entry)
     }
 
     /// A program's active `#pragma` lines under its own `#pragma target`: read with the default
     /// target, then again with the target they name. An `#error` in code that tests
     /// `SHADER_TARGET` before the pragma (URP's FSR include under `#pragma target 4.5`) does
     /// not stop the reading; compiling the variant still fails on an active one.
-    fn discover(&self, program: &Program, linear: bool) -> Result<Vec<preprocess::Pragma>> {
-        self.discover_tracked(program, linear, None)
-    }
-
     fn discover_tracked(
         &self,
         program: &Program,
@@ -7298,6 +7340,186 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             .unwrap();
         assert!(c4.preprocess_runs() > 0);
         assert_eq!(k4.keywords, vec!["DOUBLE_ON"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pragma_lines_compute_keywords_and_workgroup_size_cache_hit_and_invalidate() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-precache-decl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shaders_dir = dir.join("project/Assets/Shaders");
+        let cg_dir = dir.join("cg");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&shaders_dir).unwrap();
+        std::fs::create_dir_all(&cg_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let leaf_path = shaders_dir.join("DeclLeaf.hlsl");
+        let mid_path = shaders_dir.join("DeclMid.hlsl");
+        let cg_fallback = cg_dir.join("DeclFallback.hlsl");
+        std::fs::write(&leaf_path, "#pragma multi_compile _ LEAF_A\n").unwrap();
+        std::fs::write(
+            &mid_path,
+            "#include_with_pragmas \"DeclLeaf.hlsl\"\n#include_with_pragmas \"DeclFallback.hlsl\"\n",
+        )
+        .unwrap();
+        std::fs::write(&cg_fallback, "#pragma multi_compile _ FROM_CG\n").unwrap();
+
+        let make_settings = |defines: Vec<String>| Settings {
+            includes: Includes {
+                project: dir.join("project"),
+                packages: Vec::new(),
+                cg_includes: Some(cg_dir.clone()),
+            },
+            unity_version: 6000071,
+            cache_dir: Some(cache_dir.clone()),
+            platform_defines: defines,
+            ..Settings::default()
+        };
+
+        let prog = Program {
+            file: shaders_dir.join("Decl.shader"),
+            source: r#"
+#pragma vertex vert
+#pragma fragment frag
+#include_with_pragmas "DeclMid.hlsl"
+#ifdef EXTRA_DEF
+#pragma multi_compile _ EXTRA_KW
+#endif
+"#
+            .into(),
+            cg: false,
+            light_mode: None,
+        };
+
+        // 1. Cold pragma_lines populates pl-*.json.
+        let mut c1 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let p1 = c1.pragma_lines(&prog).unwrap();
+        assert!(c1.preprocess_runs() > 0);
+        assert!(p1.iter().any(|p| p.words.contains(&"LEAF_A".to_string())));
+        assert!(p1.iter().any(|p| p.words.contains(&"FROM_CG".to_string())));
+
+        // 2. Warm pragma_lines on fresh compiler hits disk with 0 preprocess runs.
+        let mut c2 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let p2 = c2.pragma_lines(&prog).unwrap();
+        assert_eq!(c2.preprocess_runs(), 0);
+        assert_eq!(p1, p2);
+
+        // 3. Transitive include edit invalidates cleanly.
+        std::fs::write(&leaf_path, "#pragma multi_compile _ LEAF_B\n").unwrap();
+        let mut c3 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let p3 = c3.pragma_lines(&prog).unwrap();
+        assert!(c3.preprocess_runs() > 0);
+        assert!(p3.iter().any(|p| p.words.contains(&"LEAF_B".to_string())));
+        assert!(!p3.iter().any(|p| p.words.contains(&"LEAF_A".to_string())));
+
+        // 4. Higher-priority shadowing include creation and deletion invalidate cleanly.
+        let shadow_path = shaders_dir.join("DeclFallback.hlsl");
+        std::fs::write(&shadow_path, "#pragma multi_compile _ FROM_SHADOW\n").unwrap();
+        let mut c4 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let p4 = c4.pragma_lines(&prog).unwrap();
+        assert!(c4.preprocess_runs() > 0);
+        assert!(
+            p4.iter()
+                .any(|p| p.words.contains(&"FROM_SHADOW".to_string()))
+        );
+        assert!(!p4.iter().any(|p| p.words.contains(&"FROM_CG".to_string())));
+
+        std::fs::remove_file(&shadow_path).unwrap();
+        let mut c5 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let p5 = c5.pragma_lines(&prog).unwrap();
+        assert!(c5.preprocess_runs() > 0);
+        assert!(p5.iter().any(|p| p.words.contains(&"FROM_CG".to_string())));
+
+        // 5. Define change misses cleanly.
+        let mut c6 = ShaderCompiler::new(make_settings(vec!["EXTRA_DEF".into()])).unwrap();
+        let p6 = c6.pragma_lines(&prog).unwrap();
+        assert!(c6.preprocess_runs() > 0);
+        assert!(p6.iter().any(|p| p.words.contains(&"EXTRA_KW".to_string())));
+
+        // 6. Corrupt cache file recovers cleanly.
+        let keyed = unbound_source_identity::keyed_dir(&cache_dir, FORMAT_VERSION, COMPILER);
+        for entry in std::fs::read_dir(&keyed).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("pl-") {
+                std::fs::write(entry.path(), "{corrupt").unwrap();
+            }
+        }
+        let mut c7 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let p7 = c7.pragma_lines(&prog).unwrap();
+        assert!(c7.preprocess_runs() > 0);
+        assert_eq!(p7, p5);
+
+        // 7. compute_keywords and kernel_workgroup_size warm disk hit (0 preprocess) + invalidation.
+        let threads_inc = shaders_dir.join("Threads.hlsl");
+        std::fs::write(&threads_inc, "#define WG_X 8\n").unwrap();
+        let comp = compute::ComputeProgram {
+            file: shaders_dir.join("Work.compute"),
+            source: r#"
+#pragma kernel CSMain
+#pragma multi_compile _ WIDE_WG
+#include "Threads.hlsl"
+#include_with_pragmas "DeclMid.hlsl"
+RWStructuredBuffer<float> _Out;
+#ifdef WIDE_WG
+[numthreads(16, 2, 1)]
+#else
+[numthreads(WG_X, 2, 1)]
+#endif
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    _Out[id.x] = 1.0;
+}
+"#
+            .into(),
+        };
+
+        let mut k1 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let kw1 = k1.compute_keywords(&comp).unwrap();
+        let wg1 = k1.kernel_workgroup_size(&comp, "CSMain", &[]).unwrap();
+        assert!(k1.preprocess_runs() > 0);
+        assert_eq!(wg1, [8, 2, 1]);
+        assert!(kw1.iter().any(|k| k.name == "LEAF_B"));
+
+        let mut k2 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let kw2 = k2.compute_keywords(&comp).unwrap();
+        let wg2 = k2.kernel_workgroup_size(&comp, "CSMain", &[]).unwrap();
+        assert_eq!(
+            k2.preprocess_runs(),
+            0,
+            "warm compute_keywords and kernel_workgroup_size must skip preprocessing"
+        );
+        assert_eq!(kw1, kw2);
+        assert_eq!(wg1, wg2);
+
+        // Editing Threads.hlsl invalidates kernel_workgroup_size.
+        std::fs::write(&threads_inc, "#define WG_X 32\n").unwrap();
+        let mut k3 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let wg3 = k3.kernel_workgroup_size(&comp, "CSMain", &[]).unwrap();
+        assert!(k3.preprocess_runs() > 0);
+        assert_eq!(wg3, [32, 2, 1]);
+
+        // Keyword change selects the alternate workgroup size.
+        let mut k4 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        let wg4 = k4
+            .kernel_workgroup_size(&comp, "CSMain", &["WIDE_WG".into()])
+            .unwrap();
+        assert!(k4.preprocess_runs() > 0);
+        assert_eq!(wg4, [16, 2, 1]);
+
+        // Compile failure still returns Err and does not poison the cache.
+        let bad_comp = compute::ComputeProgram {
+            file: shaders_dir.join("Bad.compute"),
+            source: "#pragma kernel CSMain\nvoid CSMain() { unknown_fn(); }\n".into(),
+        };
+        let mut k5 = ShaderCompiler::new(make_settings(vec![])).unwrap();
+        assert!(k5.kernel_workgroup_size(&bad_comp, "CSMain", &[]).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

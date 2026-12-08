@@ -24,37 +24,50 @@ use std::{
 const STABLE_AGE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct FileDep {
-    pub(crate) path: PathBuf,
-    pub(crate) hash: String,
+pub struct FileDep {
+    pub path: PathBuf,
+    pub hash: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Deps {
-    pub(crate) files: Vec<FileDep>,
-    pub(crate) absent: Vec<PathBuf>,
+pub struct Deps {
+    pub files: Vec<FileDep>,
+    pub absent: Vec<PathBuf>,
 }
 
 /// Collects every resolved include file (with its BLAKE3 content hash) and every higher-priority
 /// candidate path that was probed and not found during one or more preprocessing passes.
 #[derive(Default)]
-pub(crate) struct DepRecorder {
+pub struct DepRecorder {
     resolved: BTreeMap<PathBuf, String>,
     absent: BTreeSet<PathBuf>,
 }
 
 impl DepRecorder {
-    pub(crate) fn record_resolved(&mut self, path: PathBuf, content_bytes: &[u8]) {
+    pub fn record_resolved(&mut self, path: PathBuf, content_bytes: &[u8]) {
         self.resolved
             .entry(path)
             .or_insert_with(|| blake3::hash(content_bytes).to_hex().to_string());
     }
 
-    pub(crate) fn record_absent(&mut self, path: PathBuf) {
+    pub fn record_resolved_hash(&mut self, path: PathBuf, hash: String) {
+        self.resolved.entry(path).or_insert(hash);
+    }
+
+    pub fn record_absent(&mut self, path: PathBuf) {
         self.absent.insert(path);
     }
 
-    pub(crate) fn into_deps(self) -> Deps {
+    pub fn merge(&mut self, deps: &Deps) {
+        for dep in &deps.files {
+            self.record_resolved_hash(dep.path.clone(), dep.hash.clone());
+        }
+        for path in &deps.absent {
+            self.absent.insert(path.clone());
+        }
+    }
+
+    pub fn into_deps(self) -> Deps {
         Deps {
             files: self
                 .resolved
@@ -73,6 +86,12 @@ pub(crate) struct CachedPragmas {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CachedPragmaLines {
+    pub(crate) deps: Deps,
+    pub(crate) pragmas: Vec<crate::preprocess::Pragma>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CachedGraphicsIndex {
     pub(crate) deps: Deps,
     pub(crate) compiled_hash: String,
@@ -86,9 +105,16 @@ pub(crate) struct CachedComputePragmas {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CachedComputeKeywords {
+    pub(crate) deps: Deps,
+    pub(crate) keywords: Vec<crate::keywords::Declared>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CachedComputeIndex {
     pub(crate) deps: Deps,
     pub(crate) compiled_hash: String,
+    pub(crate) workgroup_size: [u32; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -105,12 +131,12 @@ struct CachedFileHash {
 /// Per-compiler-session cache of include-file BLAKE3 hashes keyed by file metadata, guarded by the
 /// racy-clean age threshold ([`STABLE_AGE`]).
 #[derive(Default)]
-pub(crate) struct FileHashCache {
+pub struct FileHashCache {
     entries: HashMap<PathBuf, CachedFileHash>,
 }
 
 impl FileHashCache {
-    pub(crate) fn deps_valid(&mut self, deps: &Deps) -> bool {
+    pub fn deps_valid(&mut self, deps: &Deps) -> bool {
         for path in &deps.absent {
             if std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
                 return false;
@@ -122,6 +148,59 @@ impl FileHashCache {
             }
         }
         true
+    }
+
+    /// Computes (or reuses, when older than [`STABLE_AGE`] with matching metadata) the BLAKE3 hex
+    /// hash of `path`, returning `None` if `path` is missing, not a regular file, or unreadable.
+    pub fn hash_file(&mut self, path: &Path) -> Option<String> {
+        let Ok(meta) = std::fs::metadata(path) else {
+            self.entries.remove(path);
+            return None;
+        };
+        if !meta.is_file() {
+            self.entries.remove(path);
+            return None;
+        }
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        #[cfg(unix)]
+        let (ino, dev) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ino(), meta.dev())
+        };
+        let stable = modified
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age >= STABLE_AGE);
+        if stable && let Some(cached) = self.entries.get(path) {
+            let same_meta = cached.len == len && Some(cached.modified) == modified;
+            #[cfg(unix)]
+            let same_meta = same_meta && cached.ino == ino && cached.dev == dev;
+            if same_meta {
+                return Some(cached.hash.clone());
+            }
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            self.entries.remove(path);
+            return None;
+        };
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        if stable && let Some(modified) = modified {
+            self.entries.insert(
+                path.to_path_buf(),
+                CachedFileHash {
+                    len,
+                    modified,
+                    #[cfg(unix)]
+                    ino,
+                    #[cfg(unix)]
+                    dev,
+                    hash: hash.clone(),
+                },
+            );
+        } else {
+            self.entries.remove(path);
+        }
+        Some(hash)
     }
 
     fn matches(&mut self, dep: &FileDep) -> bool {
@@ -174,6 +253,51 @@ impl FileHashCache {
             self.entries.remove(&dep.path);
         }
         ok
+    }
+}
+
+/// Source identity of the built-in shader declaration/source producer.
+pub const BUILTIN_SHADERS_IDENTITY: &str = unbound_source_identity::BUILTIN_SHADERS;
+
+/// Content-addressed subdirectory keyed by format version and producer identity.
+pub fn keyed_dir(parent: &Path, format: u32, identity: &str) -> PathBuf {
+    unbound_source_identity::keyed_dir(parent, format, identity)
+}
+
+/// Length-prefixed BLAKE3 key builder for disk cache entries that share the shader compiler's
+/// versioning and settings encoding.
+pub struct KeyHasher(blake3::Hasher);
+
+impl KeyHasher {
+    pub fn new(tag: &[u8]) -> Self {
+        let mut h = cache_key_hasher();
+        hash_bytes(&mut h, tag);
+        Self(h)
+    }
+
+    pub fn u8(&mut self, v: u8) {
+        self.0.update(&[v]);
+    }
+
+    pub fn u32(&mut self, v: u32) {
+        self.0.update(&v.to_le_bytes());
+    }
+
+    pub fn str(&mut self, s: &str) {
+        hash_str(&mut self.0, s);
+    }
+
+    pub fn path(&mut self, p: &Path) {
+        hash_path(&mut self.0, p);
+    }
+
+    pub fn settings(&mut self, settings: &Settings) {
+        hash_common_settings(&mut self.0, settings);
+        self.u8(settings.opengl_shading_language as u8);
+    }
+
+    pub fn finish_hex(self) -> String {
+        self.0.finalize().to_hex().to_string()
     }
 }
 
@@ -246,6 +370,14 @@ pub(crate) fn pragmas_key(settings: &Settings, program: &Program, linear: bool) 
     h.finalize().to_hex().to_string()
 }
 
+pub(crate) fn pragma_lines_key(settings: &Settings, program: &Program) -> String {
+    let mut h = cache_key_hasher();
+    h.update(b"pre-pragma-lines-v1");
+    hash_common_settings(&mut h, settings);
+    hash_program(&mut h, program);
+    h.finalize().to_hex().to_string()
+}
+
 pub(crate) fn graphics_key(
     settings: &Settings,
     program: &Program,
@@ -304,6 +436,18 @@ pub(crate) fn compute_pragmas_key(
     h.finalize().to_hex().to_string()
 }
 
+pub(crate) fn compute_keywords_key(
+    settings: &Settings,
+    program: &compute::ComputeProgram,
+) -> String {
+    let mut h = cache_key_hasher();
+    h.update(b"pre-compute-keywords-v1");
+    hash_common_settings(&mut h, settings);
+    hash_path(&mut h, &program.file);
+    hash_str(&mut h, &program.source);
+    h.finalize().to_hex().to_string()
+}
+
 pub(crate) fn compute_kernel_key(
     settings: &Settings,
     program: &compute::ComputeProgram,
@@ -336,22 +480,24 @@ pub(crate) fn compute_kernel_key(
     h.finalize().to_hex().to_string()
 }
 
-pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
-pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) {
+pub fn write_json<T: Serialize>(path: &Path, value: &T) -> bool {
     static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let Ok(bytes) = serde_json::to_vec(value) else {
-        return;
+        return false;
     };
     let seq = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
     if std::fs::write(&temp, bytes).is_err() || std::fs::rename(&temp, path).is_err() {
         let _ = std::fs::remove_file(&temp);
+        return false;
     }
+    true
 }

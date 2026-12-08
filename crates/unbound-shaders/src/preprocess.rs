@@ -62,7 +62,7 @@ struct Macro {
 }
 
 /// A `#pragma` line of the program (not of the files it includes).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Pragma {
     pub words: Vec<String>,
 }

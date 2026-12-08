@@ -165,8 +165,15 @@ impl ComputePragmas {
 impl ShaderCompiler {
     /// The kernels and keyword sets of a compute file.
     pub fn compute_pragmas(&mut self, program: &ComputeProgram) -> Result<ComputePragmas> {
-        if let Some(p) = self.compute_pragmas.get(program) {
-            return Ok(p.clone());
+        self.compute_pragmas_with_deps(program).map(|(p, _)| p)
+    }
+
+    pub(crate) fn compute_pragmas_with_deps(
+        &mut self,
+        program: &ComputeProgram,
+    ) -> Result<(ComputePragmas, crate::precache::Deps)> {
+        if let Some(hit) = self.compute_pragmas.get(program) {
+            return Ok(hit.clone());
         }
         let pre_path = self.cache_dir().map(|dir| {
             let pre_key = crate::precache::compute_pragmas_key(&self.settings, program);
@@ -177,40 +184,143 @@ impl ShaderCompiler {
                 crate::precache::read_json::<crate::precache::CachedComputePragmas>(path)
             && self.file_hashes.deps_valid(&cached.deps)
         {
-            self.compute_pragmas
-                .insert(program.clone(), cached.pragmas.clone());
-            return Ok(cached.pragmas);
+            let entry = (cached.pragmas, cached.deps);
+            self.compute_pragmas.insert(program.clone(), entry.clone());
+            return Ok(entry);
         }
         let p = program.as_program();
         let defines = self.defines(&p, &[], &Variant::COMPUTE, true, "SHADER_STAGE_COMPUTE");
         let mut deps = crate::precache::DepRecorder::default();
         let out = self.preprocess_tracked(&p, &defines, Some(&mut deps))?;
         let pragmas = ComputePragmas::read(&out.pragmas);
+        let deps = deps.into_deps();
         if let Some(path) = &pre_path {
             crate::precache::write_json(
                 path,
                 &crate::precache::CachedComputePragmas {
-                    deps: deps.into_deps(),
+                    deps: deps.clone(),
                     pragmas: pragmas.clone(),
                 },
             );
         }
-        self.compute_pragmas
-            .insert(program.clone(), pragmas.clone());
-        Ok(pragmas)
+        let entry = (pragmas, deps);
+        self.compute_pragmas.insert(program.clone(), entry.clone());
+        Ok(entry)
     }
 
     /// A compute file's declared keywords (`ComputeShader.keywordSpace`) under the given rules
     /// ([`crate::keywords`]): an error when the file cannot be preprocessed or declares a form the
-    /// rules do not know (the space is then unknown, not empty). Nothing is compiled or cached.
+    /// rules do not know (the space is then unknown, not empty). Cached in memory and, when
+    /// `settings.cache_dir` is set, on disk with full `#include` dependency validation; errors are
+    /// never cached.
     pub fn compute_keywords(
-        &self,
+        &mut self,
         program: &ComputeProgram,
     ) -> Result<Vec<crate::keywords::Declared>> {
+        self.compute_keywords_with_deps(program).map(|(k, _)| k)
+    }
+
+    /// Like [`ShaderCompiler::compute_keywords`], also returning the `#include` dependency closure.
+    pub fn compute_keywords_with_deps(
+        &mut self,
+        program: &ComputeProgram,
+    ) -> Result<(Vec<crate::keywords::Declared>, crate::precache::Deps)> {
+        if let Some(hit) = self.compute_keywords.get(program) {
+            return Ok(hit.clone());
+        }
+        let pre_path = self.cache_dir().map(|dir| {
+            let pre_key = crate::precache::compute_keywords_key(&self.settings, program);
+            dir.join(format!("ckw-{pre_key}.json"))
+        });
+        if let Some(path) = &pre_path
+            && let Some(cached) =
+                crate::precache::read_json::<crate::precache::CachedComputeKeywords>(path)
+            && self.file_hashes.deps_valid(&cached.deps)
+        {
+            let entry = (cached.keywords, cached.deps);
+            self.compute_keywords.insert(program.clone(), entry.clone());
+            return Ok(entry);
+        }
         let p = program.as_program();
         let defines = self.defines(&p, &[], &Variant::COMPUTE, true, "SHADER_STAGE_COMPUTE");
-        let out = self.preprocess(&p, &defines)?;
-        crate::keywords::compute_space(&out.pragmas)
+        let mut deps = crate::precache::DepRecorder::default();
+        let out = self.preprocess_tracked(&p, &defines, Some(&mut deps))?;
+        let keywords = crate::keywords::compute_space(&out.pragmas)?;
+        let deps = deps.into_deps();
+        if let Some(path) = &pre_path {
+            crate::precache::write_json(
+                path,
+                &crate::precache::CachedComputeKeywords {
+                    deps: deps.clone(),
+                    keywords: keywords.clone(),
+                },
+            );
+        }
+        let entry = (keywords, deps);
+        self.compute_keywords.insert(program.clone(), entry.clone());
+        Ok(entry)
+    }
+
+    /// A kernel's `[numthreads(x, y, z)]` workgroup size after verifying compilation. On a warm
+    /// disk-cache hit, validates dependencies and reads the cached workgroup size directly from
+    /// the pre-preprocess compute index without preprocessing, compiling, or reading WGSL. On a
+    /// miss, runs [`ShaderCompiler::compile_kernel`] so compile errors are reported identically.
+    pub fn kernel_workgroup_size(
+        &mut self,
+        program: &ComputeProgram,
+        kernel: &str,
+        keywords: &[String],
+    ) -> Result<[u32; 3]> {
+        self.kernel_workgroup_size_with_deps(program, kernel, keywords)
+            .map(|(size, _)| size)
+    }
+
+    /// Like [`ShaderCompiler::kernel_workgroup_size`], also returning the merged `#include`
+    /// dependency closure from pragma discovery and kernel compilation.
+    pub fn kernel_workgroup_size_with_deps(
+        &mut self,
+        program: &ComputeProgram,
+        kernel: &str,
+        keywords: &[String],
+    ) -> Result<([u32; 3], crate::precache::Deps)> {
+        let (pragmas, pragma_deps) = self.compute_pragmas_with_deps(program)?;
+        let declared = pragmas
+            .kernels
+            .iter()
+            .find(|k| k.name == kernel)
+            .ok_or_else(|| anyhow!("no kernel `{kernel}` (#pragma kernel)"))?;
+        let selected = pragmas.select(keywords);
+        let wg_key = (program.clone(), kernel.to_string(), selected.clone());
+        if let Some(hit) = self.compute_workgroup_sizes.get(&wg_key) {
+            return Ok(hit.clone());
+        }
+        if let Some(dir) = self.cache_dir() {
+            let pre_key = crate::precache::compute_kernel_key(
+                &self.settings,
+                program,
+                kernel,
+                &declared.defines,
+                &selected,
+                &[],
+            );
+            let pre_path = dir.join(format!("ck-{pre_key}.json"));
+            if let Some(index) =
+                crate::precache::read_json::<crate::precache::CachedComputeIndex>(&pre_path)
+                && self.file_hashes.deps_valid(&index.deps)
+            {
+                let mut merged = crate::precache::DepRecorder::default();
+                merged.merge(&pragma_deps);
+                merged.merge(&index.deps);
+                let entry = (index.workgroup_size, merged.into_deps());
+                self.compute_workgroup_sizes.insert(wg_key, entry.clone());
+                return Ok(entry);
+            }
+        }
+        let compiled = self.compile_kernel(program, kernel, keywords, &[])?;
+        if let Some(hit) = self.compute_workgroup_sizes.get(&wg_key) {
+            return Ok(hit.clone());
+        }
+        Ok((compiled.workgroup_size, pragma_deps))
     }
 
     /// A kernel's variant for the enabled keywords, its RW textures in the given formats (naga
@@ -222,7 +332,7 @@ impl ShaderCompiler {
         keywords: &[String],
         storage_formats: &[(String, String)],
     ) -> Result<Arc<CompiledKernel>> {
-        let pragmas = self.compute_pragmas(program)?;
+        let (pragmas, pragma_deps) = self.compute_pragmas_with_deps(program)?;
         let declared = pragmas
             .kernels
             .iter()
@@ -258,6 +368,15 @@ impl ShaderCompiler {
                 &dir.join(format!("k-{}.json", index.compiled_hash)),
             )
         {
+            if storage_formats.is_empty() {
+                let mut merged = crate::precache::DepRecorder::default();
+                merged.merge(&pragma_deps);
+                merged.merge(&index.deps);
+                self.compute_workgroup_sizes.insert(
+                    (program.clone(), kernel.to_string(), selected.clone()),
+                    (compiled.workgroup_size, merged.into_deps()),
+                );
+            }
             let compiled = Arc::new(compiled);
             self.compute_memory.insert(mem_key, compiled.clone());
             return Ok(compiled);
@@ -282,13 +401,24 @@ impl ShaderCompiler {
             && let Ok(text) = std::fs::read_to_string(path)
             && let Ok(compiled) = serde_json::from_str::<CompiledKernel>(&text)
         {
+            let kernel_deps = deps.into_deps();
             if let Some(pre) = &pre_path {
                 crate::precache::write_json(
                     pre,
                     &crate::precache::CachedComputeIndex {
-                        deps: deps.into_deps(),
+                        deps: kernel_deps.clone(),
                         compiled_hash: hash,
+                        workgroup_size: compiled.workgroup_size,
                     },
+                );
+            }
+            if storage_formats.is_empty() {
+                let mut merged = crate::precache::DepRecorder::default();
+                merged.merge(&pragma_deps);
+                merged.merge(&kernel_deps);
+                self.compute_workgroup_sizes.insert(
+                    (program.clone(), kernel.to_string(), selected.clone()),
+                    (compiled.workgroup_size, merged.into_deps()),
                 );
             }
             let compiled = Arc::new(compiled);
@@ -298,24 +428,29 @@ impl ShaderCompiler {
         let spv = self.glslang(&source, shaderc::ShaderKind::Compute, kernel, &program.file)?;
         let mut compiled = fit_kernel(&spv, storage_formats, opengl)
             .with_context(|| format!("kernel `{kernel}` of {}", program.file.display()))?;
-        compiled.keywords = selected;
-        if let Some(path) = &cached {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-            if std::fs::write(&temp, serde_json::to_vec(&compiled)?).is_ok() {
-                let _ = std::fs::rename(&temp, path);
-                if let Some(pre) = &pre_path {
-                    crate::precache::write_json(
-                        pre,
-                        &crate::precache::CachedComputeIndex {
-                            deps: deps.into_deps(),
-                            compiled_hash: hash,
-                        },
-                    );
-                }
-            }
+        compiled.keywords = selected.clone();
+        let kernel_deps = deps.into_deps();
+        if let Some(path) = &cached
+            && crate::precache::write_json(path, &compiled)
+            && let Some(pre) = &pre_path
+        {
+            crate::precache::write_json(
+                pre,
+                &crate::precache::CachedComputeIndex {
+                    deps: kernel_deps.clone(),
+                    compiled_hash: hash,
+                    workgroup_size: compiled.workgroup_size,
+                },
+            );
+        }
+        if storage_formats.is_empty() {
+            let mut merged = crate::precache::DepRecorder::default();
+            merged.merge(&pragma_deps);
+            merged.merge(&kernel_deps);
+            self.compute_workgroup_sizes.insert(
+                (program.clone(), kernel.to_string(), selected),
+                (compiled.workgroup_size, merged.into_deps()),
+            );
         }
         let compiled = Arc::new(compiled);
         self.compute_memory.insert(mem_key, compiled.clone());
