@@ -66,6 +66,10 @@ pub struct RuntimeState {
     /// Compact source/import headers of cached textures by their `AssetCache` entry key, so
     /// repeated `texture-source` queries avoid re-opening or decompressing texture entries.
     texture_sources: RwLock<HashMap<String, unbound_assets::texture::TextureSourceHeader>>,
+    /// Parsed `.meta` summaries keyed by `.meta` path and validated by `(mtime_ns, size, ino)`.
+    meta_summaries: RwLock<HashMap<PathBuf, (u128, u64, u64, unbound_assets::meta::MetaSummary)>>,
+    /// Cached YAML fallback main object file IDs keyed by asset path and `(mtime_ns, size, ino)`.
+    yaml_main_ids: RwLock<HashMap<PathBuf, (u128, u64, u64, i64)>>,
     texture_mip_biases: RwLock<HashMap<u64, f32>>,
     /// Project shaders by declared name, built on first use.
     shaders: RwLock<Option<HashMap<String, Guid>>>,
@@ -157,6 +161,8 @@ impl RuntimeState {
         if resources {
             *self.resources.write().unwrap() = resources_of(&db);
         }
+        self.meta_summaries.write().unwrap().clear();
+        self.yaml_main_ids.write().unwrap().clear();
     }
 
     /// The asset path (`Assets/...`, `Packages/<name>/...`) of a file or folder of the project's
@@ -718,6 +724,8 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
             .with_installation(&project.install.data),
         textures: RwLock::new(HashMap::new()),
         texture_sources: RwLock::new(HashMap::new()),
+        meta_summaries: RwLock::new(HashMap::new()),
+        yaml_main_ids: RwLock::new(HashMap::new()),
         generated: RwLock::new(HashMap::new()),
         shaders: RwLock::new(None),
         builtin_shader_roots: builtin_shader_roots(
@@ -1210,18 +1218,17 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                     r.guid.as_deref().or(r.path.as_deref()).unwrap_or("")
                 )
             })?;
-            let (kind, importer) = effective_kind(s, asset);
+            let summary = (!asset.is_folder).then(|| meta_summary(s, &asset.file));
+            let (kind, importer) = effective_kind_with_summary(s, asset, summary.as_ref());
             let main = if kind == "yaml" {
-                unbound_assets::meta::main_object_file_id(&asset.file)
-                    .or_else(|| {
-                        let text = std::fs::read_to_string(&asset.file).ok()?;
-                        unbound_assets::meta::conventional_main_file_id(&text)
-                            .or_else(|| first_file_id_in(&text))
-                    })
-                    .unwrap_or(0)
+                summary
+                    .as_ref()
+                    .and_then(|m| m.main_object_file_id)
+                    .unwrap_or_else(|| yaml_fallback_main_file_id(s, &asset.file))
             } else {
                 0
             };
+            let importer_override = summary.as_ref().is_some_and(|m| m.has_importer_override);
             Ok(json!({
                 "guid": asset.guid.to_string(),
                 "path": asset.path,
@@ -1233,7 +1240,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 // What the asset is without its ScriptedImporter, and whether its .meta sets an
                 // importer override (the managed side decides whether that importer imports it).
                 "listedKind": listed_kind(asset),
-                "importerOverride": importer_override_set(asset),
+                "importerOverride": importer_override,
                 "managed": kind == "plugin" && unbound_project::plugins::is_managed_assembly(&asset.file),
             })
             .to_string())
@@ -2733,15 +2740,101 @@ fn model_documents(guid: Guid) -> Result<Vec<unbound_yaml::Document>> {
     Ok(crate::models::documents(guid, path, &model, &s.db()))
 }
 
+fn file_stamp(path: &Path) -> Option<(u128, u64, u64)> {
+    let stat = std::fs::metadata(path).ok()?;
+    let mtime_ns = stat
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&stat);
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some((mtime_ns, stat.len(), ino))
+}
+
+fn meta_summary(s: &RuntimeState, file: &Path) -> unbound_assets::meta::MetaSummary {
+    let mut meta_path = file.as_os_str().to_owned();
+    meta_path.push(".meta");
+    let meta_path = PathBuf::from(meta_path);
+    let Some((mtime_ns, size, ino)) = file_stamp(&meta_path) else {
+        return unbound_assets::meta::MetaSummary::default();
+    };
+    if mtime_ns != 0
+        && let Some((cached_mtime, cached_size, cached_ino, summary)) =
+            s.meta_summaries.read().unwrap().get(&meta_path)
+        && *cached_mtime == mtime_ns
+        && *cached_size == size
+        && *cached_ino == ino
+    {
+        return summary.clone();
+    }
+    let summary = std::fs::read_to_string(&meta_path)
+        .map(|text| unbound_assets::meta::parse_summary(&text))
+        .unwrap_or_default();
+    if mtime_ns != 0 {
+        s.meta_summaries
+            .write()
+            .unwrap()
+            .insert(meta_path, (mtime_ns, size, ino, summary.clone()));
+    }
+    summary
+}
+
+fn yaml_fallback_main_file_id(s: &RuntimeState, file: &Path) -> i64 {
+    let Some((mtime_ns, size, ino)) = file_stamp(file) else {
+        return 0;
+    };
+    if mtime_ns != 0
+        && let Some((cached_mtime, cached_size, cached_ino, id)) =
+            s.yaml_main_ids.read().unwrap().get(file)
+        && *cached_mtime == mtime_ns
+        && *cached_size == size
+        && *cached_ino == ino
+    {
+        return *id;
+    }
+    let id = (|| -> Option<i64> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(file).ok()?;
+        let mut head = [0u8; 64];
+        let n = f.read(&mut head).ok()?;
+        if unbound_assets::serialized::is_binary(&head[..n]) {
+            return Some(0);
+        }
+        let text = std::fs::read_to_string(file).ok()?;
+        unbound_assets::meta::conventional_main_file_id(&text).or_else(|| first_file_id_in(&text))
+    })()
+    .unwrap_or(0);
+    if mtime_ns != 0 {
+        s.yaml_main_ids
+            .write()
+            .unwrap()
+            .insert(file.to_path_buf(), (mtime_ns, size, ino, id));
+    }
+    id
+}
+
 /// How an asset loads (`asset-info`'s kind): "scripted" when a ScriptedImporter imports it
 /// (with that importer), else [`listed_kind`] ("unknown": Unbound loads it as a DefaultAsset).
 fn effective_kind(
     s: &RuntimeState,
     asset: &unbound_project::assetdb::Asset,
 ) -> (&'static str, Option<(String, i64)>) {
-    let importer = (!asset.is_folder)
-        .then(|| effective_scripted_importer(s, Some(&asset.path), &asset.file))
-        .flatten();
+    let summary = (!asset.is_folder).then(|| meta_summary(s, &asset.file));
+    effective_kind_with_summary(s, asset, summary.as_ref())
+}
+
+fn effective_kind_with_summary(
+    s: &RuntimeState,
+    asset: &unbound_project::assetdb::Asset,
+    summary: Option<&unbound_assets::meta::MetaSummary>,
+) -> (&'static str, Option<(String, i64)>) {
+    let importer = summary.and_then(|summary| {
+        effective_scripted_importer_with_summary(s, Some(&asset.path), &asset.file, summary)
+    });
     match importer {
         Some(importer) => ("scripted", Some(importer)),
         None => {
@@ -2787,18 +2880,24 @@ fn effective_scripted_importer(
     asset_path: Option<&str>,
     file: &Path,
 ) -> Option<(String, i64)> {
+    let summary = meta_summary(s, file);
+    effective_scripted_importer_with_summary(s, asset_path, file, &summary)
+}
+
+fn effective_scripted_importer_with_summary(
+    s: &RuntimeState,
+    asset_path: Option<&str>,
+    file: &Path,
+    summary: &unbound_assets::meta::MetaSummary,
+) -> Option<(String, i64)> {
     let registry = s.scripted_extensions.read().unwrap();
-    // An override naming a project ScriptedImporter by its type hash (what SetImporterOverride
-    // writes beside the importer's section) imports with that importer (matches the Unity
-    // 6000.0.71f1 Editor, tests/projects/importselfload asset.Preset.ovr2, set_override.*).
-    let named = unbound_assets::meta::scripted_importer_of(file);
-    // (The `.meta` is read for it only when some importer can be named so.)
+    let named = summary.scripted_importer.clone();
     let override_hash = registry
         .as_ref()
         .filter(|r| !r.overrides.is_empty())
-        .and_then(|_| unbound_assets::meta::importer_override_hash(file));
+        .and_then(|_| summary.importer_override_hash.clone());
     let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let overridden = named.is_some() && unbound_assets::meta::has_importer_override(file);
+    let overridden = named.is_some() && summary.has_importer_override;
     resolve_effective_scripted(
         registry.as_ref(),
         asset_path,
@@ -3748,6 +3847,7 @@ fn is_plain_folder(asset: &unbound_project::assetdb::Asset) -> bool {
 
 /// Whether the asset's `.meta` sets an importer override, of any importer it names: a project
 /// script's, or a precompiled one's that Unbound does not run as a scripted import itself.
+#[cfg(test)]
 fn importer_override_set(asset: &unbound_project::assetdb::Asset) -> bool {
     !asset.is_folder && unbound_assets::meta::has_importer_override(&asset.file)
 }
@@ -5912,6 +6012,8 @@ mod tests {
             model_importer: unbound_assets::ModelImporter::default(),
             textures: RwLock::new(HashMap::new()),
             texture_sources: RwLock::new(HashMap::new()),
+            meta_summaries: RwLock::new(HashMap::new()),
+            yaml_main_ids: RwLock::new(HashMap::new()),
             generated: RwLock::new(HashMap::new()),
             shaders: RwLock::new(None),
             builtin_shader_roots: Vec::new(),
@@ -6174,5 +6276,77 @@ mod tests {
             r#"{"from":"provider","shader":"Standard","pipeline":""}"#
         );
         crate::shader_declarations::set_provider(None);
+    }
+
+    #[test]
+    fn meta_summary_and_yaml_main_id_cache_invalidate_and_skip_binary_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-meta-summary-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let mat = assets.join("Test.mat");
+        let mat_meta = assets.join("Test.mat.meta");
+        std::fs::write(
+            &mat,
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Test\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &mat_meta,
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nNativeFormatImporter:\n  mainObjectFileID: 2100000\n",
+        )
+        .unwrap();
+
+        // Binary serialized asset header: must return 0 without failing or reading YAML.
+        let bin = assets.join("Terrain.asset");
+        let mut bin_bytes = vec![0u8; 64];
+        bin_bytes[8..12].copy_from_slice(&22u32.to_be_bytes()); // format version 22 (v22 header)
+        bin_bytes[16..24].copy_from_slice(&64u64.to_be_bytes());
+        std::fs::write(&bin, &bin_bytes).unwrap();
+        std::fs::write(
+            assets.join("Terrain.asset.meta"),
+            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nNativeFormatImporter:\n  mainObjectFileID: 0\n",
+        )
+        .unwrap();
+
+        let state = test_runtime_state(&dir, false);
+        assert_eq!(
+            super::meta_summary(&state, &mat).main_object_file_id,
+            Some(2100000)
+        );
+        assert_eq!(super::yaml_fallback_main_file_id(&state, &mat), 2100000);
+        assert_eq!(super::yaml_fallback_main_file_id(&state, &bin), 0);
+
+        // Editing .meta invalidates cached summary after size change / update_db.
+        std::fs::write(
+            &mat_meta,
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nNativeFormatImporter:\n  mainObjectFileID: 11400000\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::meta_summary(&state, &mat).main_object_file_id,
+            Some(11400000)
+        );
+
+        // Same-size update cleared by update_db.
+        std::fs::write(
+            &mat_meta,
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nNativeFormatImporter:\n  mainObjectFileID: 11400001\n",
+        )
+        .unwrap();
+        state.update_db(false, |_| {});
+        assert_eq!(
+            super::meta_summary(&state, &mat).main_object_file_id,
+            Some(11400001)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

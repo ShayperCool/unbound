@@ -67,6 +67,28 @@ pub fn runs_as_scripted_importer(guid: &str, file_id: i64) -> bool {
     }
 }
 
+/// Summary of the metadata fields `asset-info` reads from an asset's `.meta` file in a single pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetaSummary {
+    pub scripted_importer: Option<(String, i64)>,
+    pub has_importer_override: bool,
+    pub importer_override_hash: Option<String>,
+    pub main_object_file_id: Option<i64>,
+}
+
+/// Parses [`MetaSummary`] from a `.meta` file's text in one pass over the string.
+pub fn parse_summary(meta: &str) -> MetaSummary {
+    let has_importer_override = has_importer_override_in(meta);
+    MetaSummary {
+        scripted_importer: scripted_importer_in(meta),
+        has_importer_override,
+        importer_override_hash: has_importer_override
+            .then(|| override_hash_in(meta))
+            .flatten(),
+        main_object_file_id: main_object_file_id_in(meta),
+    }
+}
+
 /// The ScriptedImporter script `(guid, file id)` an asset file's `.meta` names, when Unity runs
 /// that importer and Unbound does too ([`runs_as_scripted_importer`]); `None` without a readable
 /// `.meta` or for other importers.
@@ -74,6 +96,10 @@ pub fn scripted_importer_of(file: &std::path::Path) -> Option<(String, i64)> {
     let mut path = file.as_os_str().to_owned();
     path.push(".meta");
     let meta = std::fs::read_to_string(path).ok()?;
+    scripted_importer_in(&meta)
+}
+
+fn scripted_importer_in(meta: &str) -> Option<(String, i64)> {
     if !meta.lines().any(|l| l == "ScriptedImporter:") {
         return None;
     }
@@ -95,8 +121,11 @@ pub fn scripted_importer_of(file: &std::path::Path) -> Option<(String, i64)> {
 pub fn has_importer_override(file: &std::path::Path) -> bool {
     let mut path = file.as_os_str().to_owned();
     path.push(".meta");
-    std::fs::read_to_string(path)
-        .is_ok_and(|meta| meta.lines().any(|l| l.trim_end() == "importerOverride:"))
+    std::fs::read_to_string(path).is_ok_and(|meta| has_importer_override_in(&meta))
+}
+
+fn has_importer_override_in(meta: &str) -> bool {
+    meta.lines().any(|l| l.trim_end() == "importerOverride:")
 }
 
 /// `nativeImporterType` of an importer override naming a ScriptedImporter (the ScriptedImporter
@@ -1351,5 +1380,45 @@ mod tests {
                 script_file_id: 11500000,
             })
         );
+    }
+
+    #[test]
+    fn parse_summary_matches_individual_meta_readers() {
+        let dir = std::env::temp_dir().join(format!("unbound-meta-summary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let scripted = dir.join("Graph.shadergraph");
+        let scripted_meta = "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nimporterOverride:\n  nativeImporterType: 2089858483\n  scriptedImporterType:\n    Hash: aabbccddeeff00112233445566778899\nScriptedImporter:\n  script: {fileID: 11500000, guid: 99887766554433221100ffeeddccbbaa, type: 3}\n";
+        std::fs::write(&scripted, "").unwrap();
+        std::fs::write(format!("{}.meta", scripted.display()), scripted_meta).unwrap();
+        let summary = parse_summary(scripted_meta);
+        assert_eq!(summary.scripted_importer, scripted_importer_of(&scripted));
+        assert_eq!(
+            summary.has_importer_override,
+            has_importer_override(&scripted)
+        );
+        assert_eq!(
+            summary.importer_override_hash,
+            importer_override_hash(&scripted)
+        );
+        assert_eq!(summary.main_object_file_id, main_object_file_id(&scripted));
+        assert!(summary.has_importer_override);
+        assert_eq!(
+            summary.importer_override_hash.as_deref(),
+            Some("aabbccddeeff00112233445566778899")
+        );
+
+        let native = dir.join("Mat.mat");
+        let native_meta = "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nNativeFormatImporter:\n  mainObjectFileID: 2100000\n";
+        std::fs::write(&native, "").unwrap();
+        std::fs::write(format!("{}.meta", native.display()), native_meta).unwrap();
+        let summary = parse_summary(native_meta);
+        assert_eq!(summary.scripted_importer, None);
+        assert!(!summary.has_importer_override);
+        assert_eq!(summary.importer_override_hash, None);
+        assert_eq!(summary.main_object_file_id, Some(2100000));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
