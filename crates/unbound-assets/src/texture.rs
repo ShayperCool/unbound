@@ -692,9 +692,14 @@ pub struct ImportedTexture {
     /// in the main entry and `mips` are omitted on disk for fast GPU-only warm loads.
     #[serde(default)]
     pub mips_blob: Option<String>,
-    /// Cached mip count per layer when `mips` are offloaded to [`Self::mips_blob`].
+    /// Cached mip count per layer when `mips` are offloaded to [`Self::mips_blob`] or decoded
+    /// lazily from [`Self::blocks`].
     #[serde(default)]
     pub stored_mip_count: u32,
+    /// Whether [`Self::blocks`] stores rows top-down (imported cubemap faces) so on-demand CPU
+    /// mip decoding flips rows back to Unity's bottom-up order.
+    #[serde(default)]
+    pub blocks_top_down: bool,
 }
 
 /// Cache blob kind and format version for offloaded CPU texture mip chains.
@@ -1136,10 +1141,70 @@ pub fn storage(
 
 /// Compresses `texture` to `format` and replaces its pixels by what the blocks decode to (BC6H
 /// and ASTC HDR to floats, BC6H with alpha 1).
+fn decode_block_level(
+    format: BlockFormat,
+    blocks: &[u8],
+    width: u32,
+    height: u32,
+    flip_top_down: bool,
+) -> Vec<u8> {
+    let mut data = if format == BlockFormat::Bc6h {
+        bcn::decode_bc6h_f32(blocks, width, height)
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect()
+    } else if format.is_astc_hdr() {
+        astc::decode_f32(blocks, width, height, format)
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect()
+    } else {
+        bcn::decode_level(format, blocks, width, height)
+    };
+    if flip_top_down {
+        let row = data.len() / height.max(1) as usize;
+        flip_rows(&mut data, row);
+    }
+    data
+}
+
+fn decode_block_mips(
+    blocks: &Blocks,
+    width: u32,
+    height: u32,
+    layers: u32,
+    mip_count: usize,
+    flip_top_down: bool,
+) -> Vec<MipLevel> {
+    let layers = layers.max(1) as usize;
+    let mut mips = Vec::with_capacity(blocks.mips.len());
+    let mut idx = 0;
+    for _ in 0..layers {
+        let mut w = width.max(1);
+        let mut h = height.max(1);
+        for _ in 0..mip_count {
+            let Some(level_blocks) = blocks.mips.get(idx) else {
+                break;
+            };
+            idx += 1;
+            let data = decode_block_level(blocks.format, level_blocks, w, h, flip_top_down);
+            mips.push(MipLevel {
+                width: w,
+                height: h,
+                data,
+            });
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+    }
+    mips
+}
+
 fn compress_blocks(
     texture: &mut ImportedTexture,
     format: BlockFormat,
     project: &ProjectCompression,
+    decode_mips: bool,
 ) {
     let astc = format.is_astc().then(|| {
         let channel = if texture.settings.texture_type == TextureType::SingleChannel {
@@ -1190,24 +1255,15 @@ fn compress_blocks(
             })
         })
         .collect();
-    for (mip, blocks) in texture.mips.iter_mut().zip(&mips) {
-        mip.data = if format == BlockFormat::Bc6h {
-            bcn::decode_bc6h_f32(blocks, mip.width, mip.height)
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect()
-        } else if format.is_astc_hdr() {
-            astc::decode_f32(blocks, mip.width, mip.height, format)
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect()
-        } else {
-            bcn::decode_level(format, blocks, mip.width, mip.height)
-        };
-        if cube {
-            let row = row_bytes(mip);
-            flip_rows(&mut mip.data, row);
+    texture.blocks_top_down = cube;
+    if decode_mips {
+        for (mip, blocks) in texture.mips.iter_mut().zip(&mips) {
+            mip.data = decode_block_level(format, blocks, mip.width, mip.height, cube);
         }
+    } else {
+        texture.stored_mip_count = texture.mip_count() as u32;
+        texture.mips.clear();
+        texture.mips.shrink_to_fit();
     }
     if format.approximates_editor() {
         texture.approximation = Some(format!(
@@ -1422,12 +1478,40 @@ impl ImportedTexture {
         gpu_blocks || (self.blocks.is_none() && self.bc7.is_some())
     }
 
-    /// Loads CPU `mips` from [`Self::mips_blob`] if they were offloaded for shallow GPU loading.
+    /// Whether CPU `mips` can be reconstructed deterministically from [`Self::blocks`] on demand,
+    /// avoiding eager CPU decode and redundant `texture-mips` disk blobs during shallow imports.
+    pub fn can_decode_mips_from_blocks(&self) -> bool {
+        let Some(blocks) = &self.blocks else {
+            return false;
+        };
+        if !self.can_offload_mips() {
+            return false;
+        }
+        matches!(
+            self.settings.shape,
+            TextureShape::Texture2D | TextureShape::Cube
+        ) && self.layers.max(1) as usize * self.mip_count() == blocks.mips.len()
+    }
+
+    /// Loads CPU `mips` from [`Self::mips_blob`] or decodes them on demand from [`Self::blocks`]
+    /// if they were omitted for shallow GPU loading.
     pub fn ensure_mips(&mut self, cache: &crate::AssetCache) -> Result<()> {
-        if self.mips.is_empty()
-            && let Some(key) = self.mips_blob.as_deref()
-        {
+        if !self.mips.is_empty() {
+            return Ok(());
+        }
+        if let Some(key) = self.mips_blob.as_deref() {
             self.mips = cache.get_blob(TEXTURE_MIPS_BLOB_KIND, key)?;
+        } else if self.can_decode_mips_from_blocks()
+            && let Some(blocks) = &self.blocks
+        {
+            self.mips = decode_block_mips(
+                blocks,
+                self.width,
+                self.height,
+                self.layers,
+                self.mip_count(),
+                self.blocks_top_down,
+            );
         }
         Ok(())
     }
@@ -1601,6 +1685,10 @@ impl TextureImporter {
     /// Stores an imported texture as the build target stores it: compressed to the target's
     /// format (its mips then hold the decoded blocks), or kept uncompressed.
     pub fn store(&self, texture: &mut ImportedTexture) -> Result<()> {
+        self.store_with_hydrate(texture, true)
+    }
+
+    fn store_with_hydrate(&self, texture: &mut ImportedTexture, hydrate: bool) -> Result<()> {
         encode_lighting(texture);
         let selected = storage(texture, &self.build_target, &self.project, self.gamma);
         if texture.format == TextureFormat::Rgba32F
@@ -1653,10 +1741,31 @@ impl TextureImporter {
                         && transcoded.blocks.mips.len() == texture.mips.len(),
                     "Crunch output does not match the source texture"
                 );
-                for (mip, bytes) in texture.mips.iter_mut().zip(&transcoded.blocks.mips) {
-                    mip.data =
-                        bcn::decode_level(transcoded.blocks.format, bytes, mip.width, mip.height);
+                let defer_decode = !hydrate
+                    && matches!(
+                        texture.settings.shape,
+                        TextureShape::Texture2D | TextureShape::Cube
+                    )
+                    && (transcoded.blocks.format.is_bc()
+                        || transcoded.blocks.format.is_astc()
+                        || (transcoded.blocks.format.is_etc()
+                            && !transcoded.blocks.format.is_eac()
+                            && transcoded.blocks.format != BlockFormat::Etc2Rgba1));
+                if defer_decode {
+                    texture.stored_mip_count = texture.mip_count() as u32;
+                    texture.mips.clear();
+                    texture.mips.shrink_to_fit();
+                } else {
+                    for (mip, bytes) in texture.mips.iter_mut().zip(&transcoded.blocks.mips) {
+                        mip.data = bcn::decode_level(
+                            transcoded.blocks.format,
+                            bytes,
+                            mip.width,
+                            mip.height,
+                        );
+                    }
                 }
+                texture.blocks_top_down = false;
                 texture.blocks = Some(transcoded.blocks);
                 texture.crunched = Some(Crunched {
                     format,
@@ -1664,16 +1773,32 @@ impl TextureImporter {
                 });
             }
             Storage::Blocks(format) => {
-                compress_blocks(texture, format, &self.project);
+                let needs_bc7 = format.is_etc()
+                    && !format.is_eac()
+                    && format != BlockFormat::Etc2Rgba1
+                    && self.compress;
+                let defer_decode = !hydrate
+                    && !needs_bc7
+                    && matches!(
+                        texture.settings.shape,
+                        TextureShape::Texture2D | TextureShape::Cube
+                    )
+                    && (format.is_bc()
+                        || format.is_astc()
+                        || (format.is_etc()
+                            && !format.is_eac()
+                            && format != BlockFormat::Etc2Rgba1));
+                compress_blocks(texture, format, &self.project, !defer_decode);
                 // ETC1/ETC2_RGB/ETC2_RGBA8 use the existing BC7 fallback. EAC uploads normalized
                 // 16-bit channels; ETC2_RGBA1 uploads decoded RGBA8; ASTC retains blocks for
                 // capable devices and decodes unsupported footprints without another lossy encoding.
-                if format.is_etc()
-                    && !format.is_eac()
-                    && format != BlockFormat::Etc2Rgba1
-                    && self.compress
-                {
+                if needs_bc7 {
                     texture.bc7 = compress_bc7(texture);
+                    if !hydrate && texture.can_decode_mips_from_blocks() {
+                        texture.stored_mip_count = texture.mip_count() as u32;
+                        texture.mips.clear();
+                        texture.mips.shrink_to_fit();
+                    }
                 }
             }
             Storage::Unsupported(why) => {
@@ -1750,7 +1875,9 @@ impl Importer for TextureImporter {
     //     bcdec_rs, and invalid LDR ASTC blocks decode to opaque white.
     // 64: block-compressed texture cache entries carry a fast TextureSourceHeader and offload CPU
     //     mips into a lazy auxiliary blob.
-    const VERSION: u32 = 64;
+    // 65: block-compressed texture entries reconstruct CPU mips on demand from stored GPU blocks
+    //     instead of writing redundant `texture-mips` blobs; `blocks_top_down` records cube orientation.
+    const VERSION: u32 = 65;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()
@@ -1762,6 +1889,22 @@ impl Importer for TextureImporter {
         cache: &crate::AssetCache,
         keep_in_memory: bool,
     ) -> Result<Vec<u8>> {
+        if output.can_decode_mips_from_blocks() {
+            output.stored_mip_count = output.mip_count() as u32;
+            output.mips_blob = None;
+            let saved = if keep_in_memory {
+                std::mem::take(&mut output.mips)
+            } else {
+                output.mips.clear();
+                output.mips.shrink_to_fit();
+                Vec::new()
+            };
+            let encoded = postcard::to_allocvec(output);
+            if keep_in_memory {
+                output.mips = saved;
+            }
+            return Ok(encoded?);
+        }
         if !output.mips.is_empty() && output.can_offload_mips() {
             let key = cache.put_blob(
                 TEXTURE_MIPS_BLOB_KIND,
@@ -1770,9 +1913,15 @@ impl Importer for TextureImporter {
             )?;
             output.stored_mip_count = output.mip_count() as u32;
             output.mips_blob = Some(key);
-            let saved = std::mem::take(&mut output.mips);
+            let saved = if keep_in_memory {
+                std::mem::take(&mut output.mips)
+            } else {
+                output.mips.clear();
+                output.mips.shrink_to_fit();
+                Vec::new()
+            };
             let encoded = postcard::to_allocvec(output);
-            if keep_in_memory || encoded.is_err() {
+            if keep_in_memory {
                 output.mips = saved;
             }
             return Ok(encoded?);
@@ -1792,6 +1941,16 @@ impl Importer for TextureImporter {
     }
 
     fn import(&self, source: &Path, bytes: &[u8], meta: &Value) -> Result<ImportedTexture> {
+        self.import_with_hydrate(source, bytes, meta, true)
+    }
+
+    fn import_with_hydrate(
+        &self,
+        source: &Path,
+        bytes: &[u8],
+        meta: &Value,
+        hydrate: bool,
+    ) -> Result<ImportedTexture> {
         // A DDS, KTX or ASTC file keeps its own data (the IHVImageFormatImporter's).
         if ihv::is_source(source) {
             return ihv::import(source, bytes, meta);
@@ -1803,7 +1962,7 @@ impl Importer for TextureImporter {
         let meta = tree_meta.as_ref().unwrap_or(meta);
         let settings = self.settings(meta);
         let mut texture = import_texture(source, bytes, meta, settings)?;
-        self.store(&mut texture)?;
+        self.store_with_hydrate(&mut texture, hydrate)?;
         Ok(texture)
     }
 
@@ -2241,6 +2400,7 @@ fn import_image(
         source_format: None,
         mips_blob: None,
         stored_mip_count: 0,
+        blocks_top_down: false,
     })
 }
 
@@ -2327,6 +2487,7 @@ pub fn import_pixels(
         source_format: None,
         mips_blob: None,
         stored_mip_count: 0,
+        blocks_top_down: false,
     }
 }
 
@@ -2548,6 +2709,7 @@ fn import_flipbook(
         source_format: None,
         mips_blob: None,
         stored_mip_count: 0,
+        blocks_top_down: false,
     })
 }
 
@@ -2834,6 +2996,7 @@ fn import_cubemap(
         source_format: None,
         mips_blob: None,
         stored_mip_count: 0,
+        blocks_top_down: false,
     })
 }
 

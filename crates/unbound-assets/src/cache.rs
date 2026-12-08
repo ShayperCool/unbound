@@ -279,7 +279,7 @@ impl AssetCache {
         let path = self.entry_path(I::KIND, &key);
 
         if let Ok(bytes) = fs::read(&path) {
-            match decode_entry::<I::Output>(&bytes) {
+            match decode_entry::<I::Output>(bytes) {
                 Ok(mut output) if importer.is_cache_valid_in(&output, self) => {
                     if hydrate {
                         match importer.hydrate(&mut output, self) {
@@ -301,26 +301,33 @@ impl AssetCache {
             }
         }
 
-        let source_bytes = match source_bytes.take() {
-            Some(bytes) => bytes,
-            None => fs::read(source).with_context(|| format!("reading {}", source.display()))?,
+        // Release raw source bytes and parsed `.meta` YAML before cache encoding/compression so
+        // large images (e.g. 64–133 MB TIFF/TGA) do not overlap with serialized/LZ4 cache buffers.
+        let mut output = {
+            let source_bytes = match source_bytes.take() {
+                Some(bytes) => bytes,
+                None => {
+                    fs::read(source).with_context(|| format!("reading {}", source.display()))?
+                }
+            };
+            let parsed;
+            let meta_value: &Value = match &settings {
+                Some((value, _)) => value,
+                None => {
+                    let meta_bytes = match meta_bytes {
+                        Some(bytes) => bytes,
+                        None => {
+                            fs::read(meta).with_context(|| format!("reading {}", meta.display()))?
+                        }
+                    };
+                    parsed = parse_meta(&meta_bytes)
+                        .with_context(|| format!("parsing {}", meta.display()))?;
+                    &parsed
+                }
+            };
+            importer.import_with_hydrate(source, &source_bytes, meta_value, hydrate)?
         };
-        let parsed;
-        let meta_value: &Value = match &settings {
-            Some((value, _)) => value,
-            None => {
-                let meta_bytes = match meta_bytes {
-                    Some(bytes) => bytes,
-                    None => {
-                        fs::read(meta).with_context(|| format!("reading {}", meta.display()))?
-                    }
-                };
-                parsed = parse_meta(&meta_bytes)
-                    .with_context(|| format!("parsing {}", meta.display()))?;
-                &parsed
-            }
-        };
-        let mut output = importer.import(source, &source_bytes, meta_value)?;
+        drop(settings);
         let header = importer.cache_header(&output);
         match importer.encode_for_cache(&mut output, self, hydrate) {
             Ok(payload) => {
@@ -398,7 +405,7 @@ impl AssetCache {
         let path = self.blob_path(kind, key)?;
         let bytes =
             fs::read(&path).with_context(|| format!("reading cache blob {}", path.display()))?;
-        decode_entry(&bytes).with_context(|| format!("decoding cache blob {}", path.display()))
+        decode_entry(bytes).with_context(|| format!("decoding cache blob {}", path.display()))
     }
 
     /// Returns whether an auxiliary blob for `kind` and `key` exists on disk.
@@ -494,19 +501,23 @@ fn encode_payload(header_bytes: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_entry<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
-    let Some(rest) = bytes.strip_prefix(ENTRY_MAGIC.as_slice()) else {
-        bail!("not a cache entry");
+fn decode_entry<T: for<'de> Deserialize<'de>>(bytes: Vec<u8>) -> Result<T> {
+    let payload = {
+        let Some(rest) = bytes.strip_prefix(ENTRY_MAGIC.as_slice()) else {
+            bail!("not a cache entry");
+        };
+        if rest.len() < 4 {
+            bail!("truncated cache entry header");
+        }
+        let header_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        if header_len > MAX_HEADER_BYTES || rest.len() < 4 + header_len {
+            bail!("invalid cache entry header length");
+        }
+        let compressed = &rest[4 + header_len..];
+        lz4_flex::decompress_size_prepended(compressed)?
     };
-    if rest.len() < 4 {
-        bail!("truncated cache entry header");
-    }
-    let header_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-    if header_len > MAX_HEADER_BYTES || rest.len() < 4 + header_len {
-        bail!("invalid cache entry header length");
-    }
-    let compressed = &rest[4 + header_len..];
-    let payload = lz4_flex::decompress_size_prepended(compressed)?;
+    // Free the compressed file buffer before deserializing the output struct.
+    drop(bytes);
     Ok(postcard::from_bytes(&payload)?)
 }
 

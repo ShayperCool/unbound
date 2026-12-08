@@ -3192,13 +3192,16 @@ fn texture_cache_header_and_lazy_mips_blob_roundtrip() {
     let cache = crate::AssetCache::new(dir.join("cache"));
     let importer = TextureImporter::default();
 
-    // Cold shallow import offloads CPU mips to the auxiliary blob and writes the fast header.
+    // Cold shallow import of a block-compressed texture skips eager CPU decode and redundant
+    // `texture-mips` disk blobs, reconstructing CPU mips from `blocks` on demand while writing
+    // the fast header.
     let (shallow, outcome) = cache
         .get_or_import_shallow_traced(&importer, &source, &meta)
         .unwrap();
     assert_eq!(outcome, crate::Outcome::Imported);
     assert!(shallow.blocks.is_some());
-    assert!(shallow.mips_blob.is_some());
+    assert!(shallow.mips_blob.is_none());
+    assert!(!dir.join("cache").join(TEXTURE_MIPS_BLOB_KIND).exists());
     assert!(shallow.mips.is_empty());
     assert_eq!(shallow.mip_count(), 5);
     assert!(shallow.level(0, 0).is_none());
@@ -3217,12 +3220,20 @@ fn texture_cache_header_and_lazy_mips_blob_roundtrip() {
     assert!(!header.has_alpha);
     assert!(header.compressed_format.is_some());
 
-    // Hydrated read restores all CPU mips and matches explicit ensure_mips on the shallow entry.
+    // Hydrated read restores all CPU mips identically to direct import and matches explicit ensure_mips.
     let (full, outcome) = cache
         .get_or_import_traced(&importer, &source, &meta)
         .unwrap();
     assert_eq!(outcome, crate::Outcome::Hit);
     assert_eq!(full.mips.len(), 5);
+    let direct = importer
+        .import(
+            &source,
+            &png_bytes,
+            &unbound_yaml::parse_value(&std::fs::read_to_string(&meta).unwrap()).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(full.mips, direct.mips);
     let mut hydrated = (*shallow).clone();
     hydrated.ensure_mips(&cache).unwrap();
     assert_eq!(hydrated.mips, full.mips);
@@ -3235,6 +3246,53 @@ fn texture_cache_header_and_lazy_mips_blob_roundtrip() {
         .get_header::<_, TextureSourceHeader>(&importer, &source, &meta)
         .unwrap();
     assert_eq!(fresh_header, Some(header));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cubemap_lazy_block_mips_match_direct_import() {
+    let dir =
+        std::env::temp_dir().join(format!("unbound-texture-cube-lazy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let source = dir.join("sky.png");
+    let meta = dir.join("sky.png.meta");
+    // 32x16 equirectangular panorama imports as 6-face 8x8 cubemap with BC1 blocks.
+    let png_bytes = png(32, 16, |x, y| {
+        [((x * 7) % 256) as u8, ((y * 15) % 256) as u8, 128, 255]
+    });
+    std::fs::write(&source, &png_bytes).unwrap();
+    std::fs::write(
+        &meta,
+        "fileFormatVersion: 2\nguid: abcdef1234567890abcdef1234567890\nTextureImporter:\n  textureType: 0\n  textureShape: 2\n  textureCompression: 1\n  mipmaps:\n    enableMipMap: 1\n",
+    )
+    .unwrap();
+
+    let cache = crate::AssetCache::new(dir.join("cache"));
+    let importer = TextureImporter::default();
+
+    let (shallow, _) = cache
+        .get_or_import_shallow_traced(&importer, &source, &meta)
+        .unwrap();
+    assert!(shallow.blocks.is_some());
+    assert!(shallow.blocks_top_down);
+    assert!(shallow.mips_blob.is_none());
+    assert!(shallow.mips.is_empty());
+
+    let (full, outcome) = cache
+        .get_or_import_traced(&importer, &source, &meta)
+        .unwrap();
+    assert_eq!(outcome, crate::Outcome::Hit);
+    let direct = importer
+        .import(
+            &source,
+            &png_bytes,
+            &unbound_yaml::parse_value(&std::fs::read_to_string(&meta).unwrap()).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(full.mips, direct.mips);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

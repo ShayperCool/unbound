@@ -133,6 +133,19 @@ pub trait Importer: Sync {
     fn hydrate(&self, _output: &mut Self::Output, _cache: &AssetCache) -> Result<()> {
         Ok(())
     }
+
+    /// Runs `import` with a hint indicating whether lazy CPU-only payloads are needed immediately
+    /// (`hydrate == true`) or may be deferred until [`Importer::hydrate`] (`hydrate == false`).
+    fn import_with_hydrate(
+        &self,
+        source: &Path,
+        bytes: &[u8],
+        meta: &Value,
+        hydrate: bool,
+    ) -> Result<Self::Output> {
+        let _ = hydrate;
+        self.import(source, bytes, meta)
+    }
 }
 
 /// What kind of asset a file is, by extension, as far as these importers are concerned.
