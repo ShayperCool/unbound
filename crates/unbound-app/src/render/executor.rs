@@ -425,13 +425,36 @@ fn scan_draw_properties(properties: &[(PropName, owned::PropertyValue)]) -> Draw
 /// texture overrides or renderer `_MainTex` overrides when every slot takes the pure color path.
 struct FastTextureBindGroup {
     space: i32,
-    globals_revision: u64,
+    global_textures_revision: u64,
     texture_group_epoch: u64,
     target_generation: u64,
+    /// True when at least one bound handle is a render target (may alias the active target).
+    any_render_target: bool,
     pending_batch: u64,
     last_frame: u64,
     bound_handles: Vec<u64>,
     bg: wgpu::BindGroup,
+}
+
+/// Fast-path cached group-3 storage-buffer bind group for read-only programs without per-draw or
+/// per-material buffer overrides or storage textures.
+struct FastBufferBindGroup {
+    global_buffers_revision: u64,
+    buffer_group_epoch: u64,
+    pending_batch: u64,
+    last_frame: u64,
+    bound_handles: Vec<u64>,
+    bg: wgpu::BindGroup,
+}
+
+#[inline]
+fn pack_variant_flags(linear: bool, mode: InstancingMode, multisampled: bool) -> u8 {
+    let mode_bits = match mode {
+        InstancingMode::None => 0u8,
+        InstancingMode::MeshReplay => 1u8,
+        InstancingMode::Dots => 2u8,
+    };
+    u8::from(linear) | (mode_bits << 1) | (u8::from(multisampled) << 3)
 }
 
 struct GpuMaterial {
@@ -441,6 +464,8 @@ struct GpuMaterial {
     main_tex_handle: u64,
     main_tex_default: Arc<str>,
     declares_main_tex: bool,
+    /// Whether `resolved.material` contains any `PropertyValue::Buffer` entry.
+    has_buffer_props: bool,
     /// Cached `resolved.all` pass indices matching `UnityRenderer::pass_tags` at `pass_tags_gen`.
     tagged_passes: Option<(u64, Vec<usize>)>,
     /// Precomputed per-slot texture plans per compiled program id.
@@ -448,11 +473,12 @@ struct GpuMaterial {
     /// Per-program fast texture bind group cache avoiding per-slot texture/global lookups on
     /// repeated material draws with identical global/texture/target state.
     fast_texture_bgs: rustc_hash::FxHashMap<u32, FastTextureBindGroup>,
-    /// The program variant (and whether it is the error shader's) per (pass, global keyword
-    /// set, linear colour space, standalone mesh replay).
-    /// By pass, keyword set, color space, instancing mode ([`InstancingMode`]), whether the
-    /// target is multisampled (a framebuffer-fetching program's variant reads samples), and
-    /// active random-write storage texture formats at UAV registers `0..8`.
+    /// 1-entry inline cache for the common no-UAV variant lookup `(pass_index, keyword_set, flags)`.
+    last_variant: Option<((usize, u32, u8), (Option<u32>, bool))>,
+    /// Compact variant map when no random-write UAV textures are bound (`uav_textures == [0; 8]`),
+    /// avoiding hashing/comparing `[Option<TextureFormat>; 8]` on every draw.
+    variants_no_uav: rustc_hash::FxHashMap<(usize, u32, u8), (Option<u32>, bool)>,
+    /// Variant map when active random-write storage texture formats are bound at UAV registers `0..8`.
     variants: rustc_hash::FxHashMap<
         (
             usize,
@@ -473,14 +499,22 @@ impl GpuMaterial {
         let (main_tex_handle, main_default) = resolved.texture_ref("_MainTex");
         let main_tex_default = Arc::from(main_default);
         let declares_main_tex = resolved.declares("_MainTex");
+        let has_buffer_props = resolved
+            .material
+            .properties
+            .iter()
+            .any(|(_, v)| matches!(v, owned::PropertyValue::Buffer(_)));
         Self {
             resolved: Arc::new(resolved),
             main_tex_handle,
             main_tex_default,
             declares_main_tex,
+            has_buffer_props,
             tagged_passes: None,
             texture_plans: Default::default(),
             fast_texture_bgs: Default::default(),
+            last_variant: None,
+            variants_no_uav: Default::default(),
             variants: Default::default(),
             blocks: Default::default(),
         }
@@ -614,6 +648,10 @@ struct Target {
     packed: u8,
     /// Native Metal 16-bit packed pixel format when active on the primary color attachment.
     native_packed: wgpu::MetalPackedFormat,
+    /// Precomputed pipeline-key attachment metadata (computed once per `SetTarget`).
+    cached_extra_formats: [Option<wgpu::TextureFormat>; 7],
+    cached_packed_formats: [wgpu::MetalPackedFormat; 8],
+    any_alpha_one: bool,
 }
 
 /// A further color of a target.
@@ -632,23 +670,31 @@ struct ExtraColor {
 }
 
 impl Target {
-    /// The further colors' formats, as pipeline keys carry them.
-    fn extra_formats(&self) -> [Option<wgpu::TextureFormat>; 7] {
+    fn refresh_cached_formats(&mut self) {
         let mut formats = [None; 7];
         for (slot, e) in formats.iter_mut().zip(&self.extra) {
             *slot = Some(e.format);
         }
-        formats
-    }
-
-    /// Native Metal 16-bit packed pixel formats for color slots `0..8`.
-    pub(super) fn packed_formats(&self) -> [wgpu::MetalPackedFormat; 8] {
         let mut packed = [wgpu::MetalPackedFormat::None; 8];
         packed[0] = self.native_packed;
         for (slot, e) in packed[1..].iter_mut().zip(&self.extra) {
             *slot = e.native_packed;
         }
-        packed
+        self.cached_extra_formats = formats;
+        self.cached_packed_formats = packed;
+        self.any_alpha_one = self.alpha_one || self.extra.iter().any(|e| e.alpha_one);
+    }
+
+    /// The further colors' formats, as pipeline keys carry them.
+    #[inline]
+    fn extra_formats(&self) -> [Option<wgpu::TextureFormat>; 7] {
+        self.cached_extra_formats
+    }
+
+    /// Native Metal 16-bit packed pixel formats for color slots `0..8`.
+    #[inline]
+    pub(super) fn packed_formats(&self) -> [wgpu::MetalPackedFormat; 8] {
+        self.cached_packed_formats
     }
 
     fn has_native_packed(&self) -> bool {
@@ -1328,7 +1374,7 @@ struct DepthBlit {
 /// A render pass being built: consecutive commands on one target.
 struct Pass {
     native_depth: Option<DepthBlit>,
-    target: Target,
+    target: Arc<Target>,
     /// The previous frame's screen, copied into the frame's screen before the pass when it loads
     /// its color (the frame's first use of the screen).
     seed: Option<wgpu::Texture>,
@@ -1347,10 +1393,13 @@ struct Pass {
 
 /// The state commands set for those after them.
 struct State {
-    target: Option<Target>,
+    target: Option<Arc<Target>>,
     viewport: [f32; 4],
     view: [f32; 16],
     projection: [f32; 16],
+    /// Cached `(flipped, gpu_projection)` for `projection` so consecutive draws skip recomputing
+    /// `conventions.gpu_projection`.
+    cached_gpu_projection: Option<(bool, [f32; 16])>,
     /// The matrices and optional explicit `[near, far]` clip planes of the last camera setup
     /// ([`commands::camera::PROPERTIES`]), for the camera built-ins; none yet: the current ones.
     camera: Option<([f32; 16], [f32; 16], Option<[f32; 2]>)>,
@@ -1641,6 +1690,12 @@ pub struct UnityRenderer {
     /// Cached program storage-buffer bind groups (group 3), keyed by program and resolved buffer
     /// handles; evicted on buffer release/recreation and retired after idle frames.
     program_buffer_groups: hashbrown::HashMap<BufferGroupKey, (u64, wgpu::BindGroup)>,
+    /// Per-program fast storage-buffer bind group cache for read-only programs without overrides.
+    fast_buffer_bgs: rustc_hash::FxHashMap<u32, FastBufferBindGroup>,
+    /// Monotonic epoch bumped whenever any buffer is released or recreated.
+    buffer_group_epoch: u64,
+    /// `(batch_id, target_generation)` already marked by [`Self::mark_active_target_textures`].
+    active_target_marked: (u64, u64),
     /// Reusable scratch buffers for zero-allocation bind group cache lookups and draw planning.
     texture_slot_scratch: Vec<TextureSlotKey>,
     texture_override_scratch: Vec<usize>,
@@ -1691,6 +1746,13 @@ pub struct UnityRenderer {
     globals_index: owned::NameIndex,
     /// Monotonic revision incremented whenever `globals` changes.
     globals_revision: u64,
+    /// Monotonic revision incremented only when a global `PropertyValue::Texture` changes.
+    global_textures_revision: u64,
+    /// Global `PropertyValue::Buffer` entries mirrored from `globals` for O(1) constant/storage
+    /// buffer lookups without scanning all globals.
+    global_buffers: rustc_hash::FxHashMap<PropName, u64>,
+    /// Monotonic revision incremented only when a global `PropertyValue::Buffer` changes.
+    global_buffers_revision: u64,
     /// Active random-write render texture handles bound at UAV registers `0..8` (0 when unbound
     /// or holding a buffer), mirrored from `globals` to keep per-draw checks allocation-free.
     uav_textures: [u64; 8],
@@ -1836,6 +1898,9 @@ impl UnityRenderer {
             compute_bindings: Default::default(),
             program_texture_groups: Default::default(),
             program_buffer_groups: Default::default(),
+            fast_buffer_bgs: Default::default(),
+            buffer_group_epoch: 1,
+            active_target_marked: (0, 0),
             texture_slot_scratch: Vec::new(),
             texture_override_scratch: Vec::new(),
             buffer_slot_scratch: Vec::new(),
@@ -1866,6 +1931,9 @@ impl UnityRenderer {
             globals: Arc::new(Vec::new()),
             globals_index: Default::default(),
             globals_revision: 0,
+            global_textures_revision: 0,
+            global_buffers: Default::default(),
+            global_buffers_revision: 0,
             uav_textures: [0; 8],
             keywords: Vec::new(),
             keyword_set: 0,
@@ -1877,6 +1945,7 @@ impl UnityRenderer {
                 viewport: [0.0; 4],
                 view: IDENTITY,
                 projection: IDENTITY,
+                cached_gpu_projection: None,
                 camera: None,
                 overlay: false,
                 invert_culling: false,
@@ -2105,12 +2174,33 @@ impl UnityRenderer {
     }
 
     fn mark_active_target_textures(&mut self) {
+        let key = (self.batch_id, self.target_generation);
+        if self.active_target_marked == key {
+            return;
+        }
+        self.active_target_marked = key;
         let (c, d) = self.target_handles;
         self.mark_pending_texture(c);
         self.mark_pending_texture(d);
         for i in 0..self.target_extra_handles.len() {
             let h = self.target_extra_handles[i];
             self.mark_pending_texture(h);
+        }
+    }
+
+    #[inline]
+    fn sync_msaa_targets(&mut self, target: Option<&Target>, passes: &mut Vec<Op>) {
+        if self.resolve_history.is_empty() && self.resolve_targets.iter().all(Option::is_none) {
+            return;
+        }
+        let next = self.msaa_targets(target);
+        self.switch_msaa_targets(next, passes);
+    }
+
+    #[inline]
+    fn mark_msaa_written_if_needed(&mut self, target: &Target) {
+        if !self.resolve_history.is_empty() {
+            self.mark_msaa_written(target);
         }
     }
 
@@ -2484,6 +2574,9 @@ impl UnityRenderer {
 
     /// Drops cached program storage-buffer bind groups referencing `handle`.
     pub(super) fn evict_buffer_groups(&mut self, handle: u64) {
+        self.buffer_group_epoch = self.buffer_group_epoch.wrapping_add(1).max(1);
+        self.fast_buffer_bgs
+            .retain(|_, entry| !entry.bound_handles.contains(&handle));
         self.program_buffer_groups.retain(|key, _| {
             !key.slots
                 .iter()
@@ -2860,21 +2953,38 @@ impl UnityRenderer {
     /// nothing set (`unread`, a buffer the draw does not read, without one). Err (warned once)
     /// when a hidden counter's buffer is not set or has no counter: the pass is not drawn, as
     /// such a dispatch is not run.
+    #[allow(clippy::too_many_arguments)]
     fn buffer_bind_group(
         &mut self,
         id: u32,
         shader: &str,
         overrides: &[(PropName, owned::PropertyValue)],
         has_buf_override: bool,
+        mat_has_buffer_props: bool,
         material: &owned::Material,
-        globals: &[(PropName, owned::PropertyValue)],
         unread: Option<&str>,
     ) -> Result<Option<wgpu::BindGroup>, ()> {
         if self.compiled.buffer_layout(id).is_none() {
             return Ok(None);
         }
+        if !has_buf_override
+            && !mat_has_buffer_props
+            && let Some(fast) = self.fast_buffer_bgs.get_mut(&id)
+            && fast.global_buffers_revision == self.global_buffers_revision
+            && fast.buffer_group_epoch == self.buffer_group_epoch
+        {
+            fast.last_frame = self.frame_number;
+            if fast.pending_batch != self.batch_id {
+                fast.pending_batch = self.batch_id;
+                for &h in &fast.bound_handles {
+                    self.pending_buffer_handles.insert(h);
+                }
+            }
+            return Ok(Some(fast.bg.clone()));
+        }
         let program = self.compiled.program(id).clone();
         let globals_index = &self.globals_index;
+        let global_buffers = &self.global_buffers;
         let rwt = self.known_props.random_write_targets;
         // The buffer bound to a slot: a random write target at its UAV register (a global the
         // managed Graphics.SetRandomWriteTarget sets; cleared to no buffer, 0) first, a released
@@ -2888,10 +2998,7 @@ impl UnityRenderer {
                         PropName::try_get(&key)?
                     }
                 };
-                match globals_index.find(globals, key) {
-                    Some(owned::PropertyValue::Buffer(h)) if *h != 0 => Some(*h),
-                    _ => None,
-                }
+                global_buffers.get(&key).copied().filter(|&h| h != 0)
             });
             target.or_else(|| {
                 if has_buf_override
@@ -2902,25 +3009,26 @@ impl UnityRenderer {
                 {
                     return Some(h);
                 }
-                if let Some(owned::PropertyValue::Buffer(h)) = material.get_prop(prop_name) {
+                if mat_has_buffer_props
+                    && let Some(owned::PropertyValue::Buffer(h)) = material.get_prop(prop_name)
+                {
                     return Some(*h);
                 }
-                match globals_index.find(globals, prop_name) {
-                    Some(owned::PropertyValue::Buffer(h)) => Some(*h),
-                    _ => None,
-                }
+                global_buffers.get(&prop_name).copied()
             })
         };
 
         self.buffer_slot_scratch.clear();
         let mut any_missing = false;
+        let mut any_writable = false;
         for (k, b) in program.buffers.iter().enumerate() {
             let prop_name = self.compiled.buffer_names(id)[k];
             let direct = handle_of(b, prop_name);
-            if !b.read_only
-                && let Some(buffer) = direct.and_then(|h| self.buffers.get_mut(&h))
-            {
-                buffer.revision = buffer.revision.wrapping_add(1);
+            if !b.read_only {
+                any_writable = true;
+                if let Some(buffer) = direct.and_then(|h| self.buffers.get_mut(&h)) {
+                    buffer.revision = buffer.revision.wrapping_add(1);
+                }
             }
             // glslang's hidden counter of an Append or Counter buffer (`<name>@count`) binds
             // that buffer's counter.
@@ -2970,11 +3078,13 @@ impl UnityRenderer {
                 Some(&h) => (h != 0).then_some(h),
                 None => {
                     let key = format!("{RANDOM_WRITE_TARGET}{}", st.register);
-                    PropName::try_get(&key).and_then(|k| match globals_index.find(globals, k) {
-                        Some(owned::PropertyValue::Texture { handle, .. }) if *handle != 0 => {
-                            Some(*handle)
+                    PropName::try_get(&key).and_then(|k| {
+                        match globals_index.find(&self.globals, k) {
+                            Some(owned::PropertyValue::Texture { handle, .. }) if *handle != 0 => {
+                                Some(*handle)
+                            }
+                            _ => None,
                         }
-                        _ => None,
                     })
                 }
             };
@@ -3019,6 +3129,11 @@ impl UnityRenderer {
             }
         }
 
+        let can_fast_cache = !any_missing
+            && !any_writable
+            && !has_buf_override
+            && !mat_has_buffer_props
+            && program.storage_textures.is_empty();
         if !any_missing {
             let lookup = BufferGroupLookup {
                 program: id,
@@ -3026,7 +3141,28 @@ impl UnityRenderer {
             };
             if let Some((last_frame, group)) = self.program_buffer_groups.get_mut(&lookup) {
                 *last_frame = self.frame_number;
-                return Ok(Some(group.clone()));
+                let group = group.clone();
+                if can_fast_cache {
+                    let mut bound_handles: Vec<u64> = self
+                        .buffer_slot_scratch
+                        .iter()
+                        .filter_map(|s| (s.handle != 0 && !s.texture).then_some(s.handle))
+                        .collect();
+                    bound_handles.sort_unstable();
+                    bound_handles.dedup();
+                    self.fast_buffer_bgs.insert(
+                        id,
+                        FastBufferBindGroup {
+                            global_buffers_revision: self.global_buffers_revision,
+                            buffer_group_epoch: self.buffer_group_epoch,
+                            pending_batch: self.batch_id,
+                            last_frame: self.frame_number,
+                            bound_handles,
+                            bg: group.clone(),
+                        },
+                    );
+                }
+                return Ok(Some(group));
             }
         }
 
@@ -3088,6 +3224,25 @@ impl UnityRenderer {
         }
 
         if !any_missing {
+            if can_fast_cache {
+                let mut bound_handles: Vec<u64> = slot_keys
+                    .iter()
+                    .filter_map(|s| (s.handle != 0 && !s.texture).then_some(s.handle))
+                    .collect();
+                bound_handles.sort_unstable();
+                bound_handles.dedup();
+                self.fast_buffer_bgs.insert(
+                    id,
+                    FastBufferBindGroup {
+                        global_buffers_revision: self.global_buffers_revision,
+                        buffer_group_epoch: self.buffer_group_epoch,
+                        pending_batch: self.batch_id,
+                        last_frame: self.frame_number,
+                        bound_handles,
+                        bg: group.clone(),
+                    },
+                );
+            }
             self.program_buffer_groups.insert(
                 BufferGroupKey {
                     program: id,
@@ -3107,9 +3262,6 @@ impl UnityRenderer {
         slots: &[TextureSlotKey],
         bg: wgpu::BindGroup,
     ) {
-        let Some(mat) = self.materials.get_mut(&handle) else {
-            return;
-        };
         let mut bound_handles: Vec<u64> = slots
             .iter()
             .filter_map(|s| {
@@ -3119,13 +3271,22 @@ impl UnityRenderer {
             .collect();
         bound_handles.sort_unstable();
         bound_handles.dedup();
+        let any_render_target = bound_handles.iter().any(|h| {
+            self.textures
+                .get(h)
+                .is_some_and(|t| t.render_target || t.depth_only)
+        });
+        let Some(mat) = self.materials.get_mut(&handle) else {
+            return;
+        };
         mat.fast_texture_bgs.insert(
             id,
             FastTextureBindGroup {
                 space,
-                globals_revision: self.globals_revision,
+                global_textures_revision: self.global_textures_revision,
                 texture_group_epoch: self.texture_group_epoch,
                 target_generation: self.target_generation,
+                any_render_target,
                 pending_batch: self.batch_id,
                 last_frame: self.frame_number,
                 bound_handles,
@@ -3139,7 +3300,6 @@ impl UnityRenderer {
         handle: u64,
         id: u32,
         space: i32,
-        globals: &[(PropName, owned::PropertyValue)],
         overrides: &[(PropName, owned::PropertyValue)],
         has_texture_override: bool,
         main_override: u64,
@@ -3149,9 +3309,9 @@ impl UnityRenderer {
             && let Some(mat) = self.materials.get_mut(&handle)
             && let Some(fast) = mat.fast_texture_bgs.get_mut(&id)
             && fast.space == space
-            && fast.globals_revision == self.globals_revision
+            && fast.global_textures_revision == self.global_textures_revision
             && fast.texture_group_epoch == self.texture_group_epoch
-            && fast.target_generation == self.target_generation
+            && (!fast.any_render_target || fast.target_generation == self.target_generation)
         {
             fast.last_frame = self.frame_number;
             if fast.pending_batch != self.batch_id {
@@ -3206,9 +3366,10 @@ impl UnityRenderer {
                 }
             }
             if raw_h == 0 && !entry.declares {
-                raw_h = entry
-                    .global_slot
-                    .find_handle(globals, &self.globals_index, entry.name);
+                raw_h =
+                    entry
+                        .global_slot
+                        .find_handle(&self.globals, &self.globals_index, entry.name);
             }
             // Typed 2D _MainTex slots use the program layout, but still receive a
             // renderer's main texture (a sprite's, for example).
@@ -4736,10 +4897,10 @@ impl UnityRenderer {
     }
 
     /// The screen as a target, its bytes written as `color_space` encodes them.
-    fn screen_target(&mut self, color_space: i32) -> Target {
+    fn screen_target(&mut self, color_space: i32) -> Arc<Target> {
         let s = self.ensure_screen(self.screen_slot);
         let (color, format) = s.view(color_space);
-        Target {
+        Arc::new(Target {
             color: Some(color.clone()),
             depth_slice: None,
             resolve: None,
@@ -4759,7 +4920,10 @@ impl UnityRenderer {
             defer_mips: None,
             packed: 0,
             native_packed: wgpu::MetalPackedFormat::None,
-        }
+            cached_extra_formats: [None; 7],
+            cached_packed_formats: [wgpu::MetalPackedFormat::None; 8],
+            any_alpha_one: false,
+        })
     }
 
     /// The target `SetTarget` names: the screen or a render texture.
@@ -4790,7 +4954,7 @@ impl UnityRenderer {
             } else {
                 space
             };
-            self.screen_target(screen_space)
+            (*self.screen_target(screen_space)).clone()
         } else {
             let Some(t) = self.textures.get(&color).filter(|t| t.render_target) else {
                 self.warn_once(format!("rt{color}"), || {
@@ -4852,6 +5016,9 @@ impl UnityRenderer {
                     defer_mips: None,
                     packed: 0,
                     native_packed: wgpu::MetalPackedFormat::None,
+                    cached_extra_formats: [None; 7],
+                    cached_packed_formats: [wgpu::MetalPackedFormat::None; 8],
+                    any_alpha_one: false,
                 }
             } else {
                 let view = if t.volume {
@@ -4909,6 +5076,13 @@ impl UnityRenderer {
                         .then_some((t.target_format(self.color_space), t.native_packed)),
                     packed: t.packed,
                     native_packed: t.native_packed,
+                    cached_extra_formats: [None; 7],
+                    cached_packed_formats: {
+                        let mut p = [wgpu::MetalPackedFormat::None; 8];
+                        p[0] = t.native_packed;
+                        p
+                    },
+                    any_alpha_one: t.format == texture_format::RGB16_SNORM,
                 }
             }
         };
@@ -5056,7 +5230,7 @@ impl UnityRenderer {
         }
     }
 
-    fn new_pass(&mut self, target: Target) -> Pass {
+    fn new_pass(&mut self, target: Arc<Target>) -> Pass {
         self.mark_packed(&target);
         if target.auto_mips
             && let Some((texture, _, _)) = &target.texture
@@ -5200,7 +5374,7 @@ impl UnityRenderer {
                         if self.screen_in_pending_batch || self.exceeds_pending_budget(&passes) {
                             self.flush_ops(&mut passes, &mut open, &mut depth_mark);
                         } else if !passes.is_empty() {
-                            self.switch_msaa_targets(Default::default(), &mut passes);
+                            self.sync_msaa_targets(None, &mut passes);
                             self.copy_depth(&mut passes, depth_mark);
                             self.process_packed(&mut passes);
                             depth_mark = self.op_position(&passes);
@@ -5238,6 +5412,8 @@ impl UnityRenderer {
                             .retain(|_, (last, _)| *last >= cutoff);
                         self.program_buffer_groups
                             .retain(|_, (last, _)| *last >= cutoff);
+                        self.fast_buffer_bgs
+                            .retain(|_, entry| entry.last_frame >= cutoff);
                         if self.frame_number % 60 == 0 {
                             for mat in self.materials.values_mut() {
                                 mat.fast_texture_bgs
@@ -5382,10 +5558,9 @@ impl UnityRenderer {
                         if std::mem::take(&mut self.plugins.drew_into_samples)
                             && let Some(target) = self.state.target.clone()
                         {
-                            let next = self.msaa_targets(Some(&target));
-                            self.switch_msaa_targets(next, &mut passes);
+                            self.sync_msaa_targets(Some(&target), &mut passes);
                             self.prepare_framebuffer(&mut passes);
-                            self.mark_msaa_written(&target);
+                            self.mark_msaa_written_if_needed(&target);
                             passes.push(Op::Pass(self.new_pass(target)));
                             open = true;
                         }
@@ -5400,7 +5575,7 @@ impl UnityRenderer {
                             // Nothing drew on the screen: keep the previous frame when one exists
                             // at this size, else transparent black (matches the Unity 6000.0.71f1
                             // Editor, tests/projects/onguiimmediate nocam.*, tests/projects/screenread).
-                            self.switch_msaa_targets(Default::default(), &mut passes);
+                            self.sync_msaa_targets(None, &mut passes);
                             let target = self.screen_target(self.color_space);
                             let pass = self.new_pass(target);
                             passes.push(Op::Pass(pass));
@@ -5445,7 +5620,7 @@ impl UnityRenderer {
                         self.target_extra_handles.extend_from_slice(extra);
                         self.mark_active_target_textures();
                         self.plugins.target = (mip, slice);
-                        self.state.target = self.resolve_target(color, depth, mip, slice);
+                        let mut resolved_target = self.resolve_target(color, depth, mip, slice);
                         self.target_generation = self.target_generation.wrapping_add(1).max(1);
                         // Further colors are drawn as the first is stored.
                         let stand_in = self.screen_stand_in;
@@ -5454,9 +5629,7 @@ impl UnityRenderer {
                                 "the screen camera's target is a further color of a target: it is drawn as the first color is stored (unmeasured)".into()
                             });
                         }
-                        let size = self
-                            .state
-                            .target
+                        let size = resolved_target
                             .as_ref()
                             .map(|t| (t.width, t.height, t.samples));
                         if let Some((width, height, samples)) = size.filter(|_| !extra.is_empty()) {
@@ -5490,11 +5663,17 @@ impl UnityRenderer {
                                     native_packed: t.native_packed,
                                 });
                             }
-                            let target = self.state.target.as_mut().unwrap();
+                            let target = resolved_target.as_mut().unwrap();
                             target.extra = further;
+                            target.refresh_cached_formats();
                         }
-                        let next = self.msaa_targets(self.state.target.as_ref());
-                        self.switch_msaa_targets(next, &mut passes);
+                        self.state.target = resolved_target.map(Arc::new);
+                        if !self.resolve_history.is_empty()
+                            || self.resolve_targets.iter().any(Option::is_some)
+                        {
+                            let next = self.msaa_targets(self.state.target.as_deref());
+                            self.switch_msaa_targets(next, &mut passes);
+                        }
                         if let Some(t) = &self.state.target {
                             self.state.viewport = [0.0, 0.0, t.width as f32, t.height as f32];
                         }
@@ -5552,6 +5731,7 @@ impl UnityRenderer {
                     } => {
                         self.state.view = view;
                         self.state.projection = projection;
+                        self.state.cached_gpu_projection = None;
                         // A scriptable pipeline sets the camera variables itself as it sets its
                         // matrices: there they follow every matrix change, as before.
                         if flags & commands::camera::PROPERTIES != 0
@@ -5585,16 +5765,49 @@ impl UnityRenderer {
                             };
                         }
                         let globals = Arc::make_mut(&mut self.globals);
+                        let new_is_tex = matches!(value, owned::PropertyValue::Texture { .. });
+                        let new_buf = match value {
+                            owned::PropertyValue::Buffer(h) => Some(*h),
+                            _ => None,
+                        };
                         match self.globals_index.position(globals, name) {
                             Some(i) => {
                                 if !same_property_value(&globals[i].1, value) {
+                                    let old_is_tex = matches!(
+                                        globals[i].1,
+                                        owned::PropertyValue::Texture { .. }
+                                    );
+                                    let old_is_buf =
+                                        matches!(globals[i].1, owned::PropertyValue::Buffer(_));
                                     globals[i].1 = value.clone();
                                     self.globals_revision = self.globals_revision.wrapping_add(1);
+                                    if old_is_tex || new_is_tex {
+                                        self.global_textures_revision =
+                                            self.global_textures_revision.wrapping_add(1);
+                                    }
+                                    if old_is_buf || new_buf.is_some() {
+                                        if let Some(h) = new_buf {
+                                            self.global_buffers.insert(name, h);
+                                        } else {
+                                            self.global_buffers.remove(&name);
+                                        }
+                                        self.global_buffers_revision =
+                                            self.global_buffers_revision.wrapping_add(1);
+                                    }
                                 }
                             }
                             None => {
                                 globals.push((name, value.clone()));
                                 self.globals_revision = self.globals_revision.wrapping_add(1);
+                                if new_is_tex {
+                                    self.global_textures_revision =
+                                        self.global_textures_revision.wrapping_add(1);
+                                }
+                                if let Some(h) = new_buf {
+                                    self.global_buffers.insert(name, h);
+                                    self.global_buffers_revision =
+                                        self.global_buffers_revision.wrapping_add(1);
+                                }
                             }
                         }
                     }
@@ -5726,9 +5939,10 @@ impl UnityRenderer {
                             continue;
                         };
                         self.mark_active_target_textures();
-                        let next = self.msaa_targets(Some(&target));
-                        self.switch_msaa_targets(next, &mut passes);
-                        self.prepare_framebuffer(&mut passes);
+                        self.sync_msaa_targets(Some(&target), &mut passes);
+                        if self.framebuffer_dirty {
+                            self.prepare_framebuffer(&mut passes);
+                        }
                         // Emulated packed 16-bit targets (`native_packed == None`) quantize drawn
                         // texels between draws inside the same encoder so additive/alpha blends
                         // read quantized channel precision (tests/projects/samplerstates).
@@ -5744,7 +5958,7 @@ impl UnityRenderer {
                         let clear_color =
                             target.color.is_some() && flags & commands::clear::COLOR != 0;
                         if clear_color {
-                            self.mark_msaa_written(&target);
+                            self.mark_msaa_written_if_needed(&target);
                         }
                         let color = match target.format {
                             Some(format)
@@ -5897,9 +6111,12 @@ impl UnityRenderer {
                             }
                             continue;
                         };
-                        let next = self.msaa_targets(Some(&target));
-                        self.switch_msaa_targets(next, &mut passes);
-                        self.prepare_framebuffer(&mut passes);
+                        if !open {
+                            self.sync_msaa_targets(Some(&target), &mut passes);
+                        }
+                        if self.framebuffer_dirty {
+                            self.prepare_framebuffer(&mut passes);
+                        }
                         // Emulated packed 16-bit targets (`native_packed == None`) quantize drawn
                         // texels between draws inside the same encoder so additive/alpha blends
                         // read quantized channel precision (tests/projects/samplerstates).
@@ -5948,20 +6165,22 @@ impl UnityRenderer {
                         }
                         // Depth elements the draw samples whose copies lag (made just now, or the
                         // current target's): copied here, between what was drawn and this draw.
-                        let mut reads = std::mem::take(&mut self.depth_reads);
-                        for (texture, now) in reads.drain() {
-                            if let Some(resolve) = self.native_depth_resolve(texture) {
-                                open = false;
-                                passes.push(Op::DepthBlit(resolve));
-                            }
-                            if now {
-                                if let Some(copy) = self.depth_copy_op(texture) {
+                        if !self.depth_reads.is_empty() {
+                            let mut reads = std::mem::take(&mut self.depth_reads);
+                            for (texture, now) in reads.drain() {
+                                if let Some(resolve) = self.native_depth_resolve(texture) {
                                     open = false;
-                                    passes.push(Op::DepthCopy(copy));
+                                    passes.push(Op::DepthBlit(resolve));
+                                }
+                                if now {
+                                    if let Some(copy) = self.depth_copy_op(texture) {
+                                        open = false;
+                                        passes.push(Op::DepthCopy(copy));
+                                    }
                                 }
                             }
+                            self.depth_reads = reads;
                         }
-                        self.depth_reads = reads;
                         if let Some((instances, args, offset, indexed)) =
                             self.state.draw_setup.take()
                         {
@@ -6149,7 +6368,7 @@ impl UnityRenderer {
                                             }
                                         }
                                     }
-                                    self.mark_msaa_written(&target);
+                                    self.mark_msaa_written_if_needed(&target);
                                     draws += 1;
                                     let writes = self
                                         .compiled
@@ -6610,6 +6829,7 @@ impl UnityRenderer {
         let resolved = material.resolved.clone();
         let mat_main_tex_handle = material.main_tex_handle;
         let mat_declares_main_tex = material.declares_main_tex;
+        let mat_has_buffer_props = material.has_buffer_props;
         let mut pass_indices = std::mem::take(&mut self.pass_indices_scratch);
         pass_indices.clear();
         let mut tagged_passes_hit = false;
@@ -6678,7 +6898,14 @@ impl UnityRenderer {
         // The projection as the device draws with it into this target (Unity's GPU projection:
         // flipped into render textures where UV starts at the top, depth in its range).
         let flipped = self.conventions.flips(target.screen_like);
-        let gpu_projection = self.conventions.gpu_projection(&projection, flipped);
+        let gpu_projection = match self.state.cached_gpu_projection {
+            Some((cached_flipped, cached_proj)) if cached_flipped == flipped => cached_proj,
+            _ => {
+                let proj = self.conventions.gpu_projection(&projection, flipped);
+                self.state.cached_gpu_projection = Some((flipped, proj));
+                proj
+            }
+        };
         // Rows stored top-down turn the winding (as a mirrored transform does).
         let top_down = self.conventions.top_down(target.screen_like);
         // The passes drawn: the forward ones (a renderer's), every one, or one by index.
@@ -6805,8 +7032,8 @@ impl UnityRenderer {
         let mut untinted_offset = None;
         let linear = space == 1;
         let mesh_replay = mesh_instance.is_some() || prop_summary.has_mesh_batch_limits;
-        let mut globals = self.globals.clone();
-        self.globals_index.refresh(&globals);
+        self.globals_index.refresh(&self.globals);
+        let no_uav = self.uav_textures == [0; 8];
         for &(raw_index, source) in &pass_indices {
             let (pass_index, pass, draw_lab) = match source {
                 0 => (raw_index, &resolved.passes[raw_index], &resolved.lab),
@@ -6834,8 +7061,7 @@ impl UnityRenderer {
                 ) {
                     planned.push(Planned::Grab(copy));
                 }
-                globals = self.globals.clone();
-                self.globals_index.refresh(&globals);
+                self.globals_index.refresh(&self.globals);
                 continue;
             }
             // The pass's variant for the material's and the global keywords, chosen once per
@@ -6848,41 +7074,54 @@ impl UnityRenderer {
                 InstancingMode::None
             };
             let multisampled = target.samples > 1;
-            let uav_key = self.active_uav_format_key();
-            let key = (
+            let fast_key = (
                 pass_index,
                 self.keyword_set,
-                linear,
-                mode,
-                multisampled,
-                uav_key,
+                pack_variant_flags(linear, mode, multisampled),
             );
-            let cached = self.materials.get(&draw.material).and_then(|m| {
-                m.variants.get(&key).copied().or_else(|| {
-                    if uav_key == [None; 8] {
-                        return None;
+            let cached = if no_uav {
+                self.materials.get_mut(&draw.material).and_then(|m| {
+                    if let Some((k, v)) = m.last_variant
+                        && k == fast_key
+                    {
+                        return Some(v);
                     }
-                    let base = (
-                        pass_index,
-                        self.keyword_set,
-                        linear,
-                        mode,
-                        multisampled,
-                        [None; 8],
-                    );
-                    let v @ (Some(id), false) = m.variants.get(&base).copied()? else {
-                        return None;
-                    };
-                    self.compiled
-                        .program(id)
-                        .storage_textures
-                        .is_empty()
-                        .then_some(v)
+                    let v = m.variants_no_uav.get(&fast_key).copied()?;
+                    m.last_variant = Some((fast_key, v));
+                    Some(v)
                 })
-            });
+            } else {
+                let uav_key = self.active_uav_format_key();
+                let key = (
+                    pass_index,
+                    self.keyword_set,
+                    linear,
+                    mode,
+                    multisampled,
+                    uav_key,
+                );
+                self.materials.get(&draw.material).and_then(|m| {
+                    m.variants.get(&key).copied().or_else(|| {
+                        let v @ (Some(id), false) = m.variants_no_uav.get(&fast_key).copied()?
+                        else {
+                            return None;
+                        };
+                        self.compiled
+                            .program(id)
+                            .storage_textures
+                            .is_empty()
+                            .then_some(v)
+                    })
+                })
+            };
             let (id, errored) = match cached {
                 Some(v) => v,
                 None => {
+                    let uav_key = if no_uav {
+                        [None; 8]
+                    } else {
+                        self.active_uav_format_key()
+                    };
                     let layout = self.pipelines.texture_layout.clone();
                     let mut keywords = resolved.material.keywords.clone();
                     keywords.extend(self.keywords.iter().map(|k| k.as_str().to_owned()));
@@ -6941,17 +7180,23 @@ impl UnityRenderer {
                             self.compiled.program(id).storage_textures.is_empty()
                         });
                     if let Some(m) = self.materials.get_mut(&draw.material) {
-                        m.variants.insert(key, (id, errored));
-                        if no_uav_tex && uav_key != [None; 8] {
-                            let base = (
+                        if uav_key == [None; 8] {
+                            m.variants_no_uav.insert(fast_key, (id, errored));
+                            m.last_variant = Some((fast_key, (id, errored)));
+                        } else {
+                            let key = (
                                 pass_index,
                                 self.keyword_set,
                                 linear,
                                 mode,
                                 multisampled,
-                                [None; 8],
+                                uav_key,
                             );
-                            m.variants.insert(base, (id, errored));
+                            m.variants.insert(key, (id, errored));
+                            if no_uav_tex {
+                                m.variants_no_uav.insert(fast_key, (id, errored));
+                                m.last_variant = Some((fast_key, (id, errored)));
+                            }
                         }
                     }
                     (id, errored)
@@ -6993,7 +7238,7 @@ impl UnityRenderer {
                 stencil_ref,
                 (((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down) != flip,
             );
-            if target.alpha_one || target.extra.iter().any(|e| e.alpha_one) {
+            if target.any_alpha_one {
                 let mut targets = state.targets.unwrap_or(
                     [crate::materials::TargetState {
                         blend: state.blend,
@@ -7115,14 +7360,12 @@ impl UnityRenderer {
                         }
                     }
                 }
-                globals = self.globals.clone();
-                self.globals_index.refresh(&globals);
+                self.globals_index.refresh(&self.globals);
             }
             let Some(material_bg) = self.program_bind_group(
                 draw.material,
                 id,
                 space,
-                &globals,
                 overrides,
                 prop_summary.has_texture_override,
                 draw.main_texture,
@@ -7165,12 +7408,27 @@ impl UnityRenderer {
                 &resolved.shader,
                 overrides,
                 prop_summary.has_buffer_override,
+                mat_has_buffer_props,
                 material_props,
-                &globals,
                 unread,
             ) else {
                 continue;
             };
+            if self
+                .materials
+                .get(&draw.material)
+                .is_none_or(|m| !m.blocks.contains_key(&id))
+            {
+                let b =
+                    Arc::new(
+                        self.compiled
+                            .material_block(id, material_props, draw_lab, linear),
+                    );
+                if let Some(m) = self.materials.get_mut(&draw.material) {
+                    m.blocks.insert(id, b);
+                }
+            }
+            let globals: &[(PropName, owned::PropertyValue)] = &self.globals;
             let textures = &self.textures;
             let globals_index = &self.globals_index;
             let main_tex_prop = self.known_props.main_tex;
@@ -7185,7 +7443,7 @@ impl UnityRenderer {
                 if handle == 0
                     && !resolved.declares(name.as_str())
                     && let Some(owned::PropertyValue::Texture { handle: h, .. }) =
-                        globals_index.find(&globals, name)
+                        globals_index.find(globals, name)
                 {
                     handle = *h;
                 }
@@ -7198,7 +7456,12 @@ impl UnityRenderer {
             // A buffer bound by a cbuffer's name: the draw's, the material's, else a global one.
             let draw_has_buffer = prop_summary.has_buffer_override;
             let buffers = &self.buffers;
+            let global_buffers = &self.global_buffers;
+            let has_any_cb = draw_has_buffer || mat_has_buffer_props || !global_buffers.is_empty();
             let constant_buffer = |name: PropName| -> Option<compiled::ConstantBufferRef<'_>> {
+                if !has_any_cb {
+                    return None;
+                }
                 let handle = if draw_has_buffer {
                     overrides.iter().rev().find_map(|(n, v)| match v {
                         owned::PropertyValue::Buffer(h) if *n == name => Some(*h),
@@ -7207,12 +7470,13 @@ impl UnityRenderer {
                 } else {
                     None
                 }
-                .or_else(|| match material_props.get_prop(name) {
-                    Some(owned::PropertyValue::Buffer(h)) => Some(*h),
-                    _ => match globals_index.find(&globals, name) {
-                        Some(owned::PropertyValue::Buffer(h)) => Some(*h),
-                        _ => None,
-                    },
+                .or_else(|| {
+                    if mat_has_buffer_props
+                        && let Some(owned::PropertyValue::Buffer(h)) = material_props.get_prop(name)
+                    {
+                        return Some(*h);
+                    }
+                    global_buffers.get(&name).copied()
                 })?;
                 let b = buffers.get(&handle)?;
                 let bytes = b.shadow.as_deref()?;
@@ -7254,7 +7518,7 @@ impl UnityRenderer {
                     && self.compiled.declares_sprite_color(id))
                 .then_some(self.known_props.renderer_color),
                 lab: draw_lab,
-                globals: &globals,
+                globals,
                 globals_index,
                 globals_revision: self.globals_revision,
                 textures_generation: self.generation,
@@ -7277,26 +7541,12 @@ impl UnityRenderer {
                     self.compiled.describe(id, &values)
                 );
             }
-            let block = match self
+            let block = self
                 .materials
                 .get(&draw.material)
                 .and_then(|m| m.blocks.get(&id))
-            {
-                Some(b) => b.clone(),
-                None => {
-                    let b = Arc::new(self.compiled.material_block(
-                        id,
-                        material_props,
-                        draw_lab,
-                        linear,
-                    ));
-                    if let Some(m) = self.materials.get_mut(&draw.material) {
-                        m.blocks.insert(id, b.clone());
-                    }
-                    b
-                }
-            };
-            let program_offsets = self.compiled.push(id, &values, Some(&block));
+                .map(|b| &**b);
+            let program_offsets = self.compiled.push(id, &values, block);
             let mut window = None;
             if let Some((dots, visible)) = dots {
                 let dots_data_prop = self.known_props.dots_instance_data;
@@ -7377,13 +7627,20 @@ impl UnityRenderer {
         match self.globals_index.position(globals, key) {
             Some(i) => {
                 if !same_property_value(&globals[i].1, &value) {
+                    let old_is_buf = matches!(globals[i].1, owned::PropertyValue::Buffer(_));
                     globals[i].1 = value;
                     self.globals_revision = self.globals_revision.wrapping_add(1);
+                    self.global_textures_revision = self.global_textures_revision.wrapping_add(1);
+                    if old_is_buf {
+                        self.global_buffers.remove(&key);
+                        self.global_buffers_revision = self.global_buffers_revision.wrapping_add(1);
+                    }
                 }
             }
             None => {
                 globals.push((key, value));
                 self.globals_revision = self.globals_revision.wrapping_add(1);
+                self.global_textures_revision = self.global_textures_revision.wrapping_add(1);
             }
         }
     }
@@ -7534,8 +7791,19 @@ impl UnityRenderer {
         match globals.iter_mut().find(|(n, _)| texel_size(*n)) {
             Some(slot) => {
                 if !same_property_value(&slot.1, &value) {
+                    let old_is_tex = matches!(slot.1, owned::PropertyValue::Texture { .. });
+                    let old_is_buf = matches!(slot.1, owned::PropertyValue::Buffer(_));
+                    let slot_name = slot.0;
                     slot.1 = value;
                     self.globals_revision = self.globals_revision.wrapping_add(1);
+                    if old_is_tex {
+                        self.global_textures_revision =
+                            self.global_textures_revision.wrapping_add(1);
+                    }
+                    if old_is_buf {
+                        self.global_buffers.remove(&slot_name);
+                        self.global_buffers_revision = self.global_buffers_revision.wrapping_add(1);
+                    }
                 }
             }
             None => {

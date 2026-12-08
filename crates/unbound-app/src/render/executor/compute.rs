@@ -2,10 +2,8 @@
 //! their `.compute` files (unbound-shaders), and each dispatch's bindings found by name among its
 //! own properties, then the global ones.
 use super::{Op, UnityRenderer};
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
+use rustc_hash::FxHashMap;
+use std::{collections::BTreeMap, sync::Arc};
 use unbound_runtime::render_protocol::{
     PropName,
     commands::{self, buffer},
@@ -148,7 +146,10 @@ struct DispatchSlot {
 pub(super) struct BindingCache {
     submission: u64,
     frame: u64,
-    groups: HashMap<wgpu::BindGroupLayout, HashMap<Vec<(u32, Bound)>, ReuseSlots<DispatchSlot>>>,
+    groups: FxHashMap<
+        wgpu::BindGroupLayout,
+        hashbrown::HashMap<Vec<(u32, Bound)>, ReuseSlots<DispatchSlot>, rustc_hash::FxBuildHasher>,
+    >,
     scratch: Vec<(u32, Bound)>,
     formats: Vec<(usize, &'static str)>,
 }
@@ -181,10 +182,10 @@ impl BindingCache {
         vulkan_strict_shadow_compare: bool,
     ) -> wgpu::BindGroup {
         let groups = self.groups.entry(gpu.layout.clone()).or_default();
-        if !groups.contains_key(bindings) {
-            groups.insert(bindings.to_vec(), ReuseSlots::default());
-        }
-        let slots = groups.get_mut(bindings).unwrap();
+        let slots = match groups.get_mut(bindings) {
+            Some(slots) => slots,
+            None => groups.entry(bindings.to_vec()).or_default(),
+        };
         let generated = |binding| !bindings.iter().any(|(index, _)| *index == binding);
         let distinct = gpu
             .kernel
@@ -1342,9 +1343,11 @@ fn main() {
                 formats.push((index, f));
             }
         }
-        formats.sort_unstable_by(|(a, af), (b, bf)| {
-            (properties[*a].0.as_str(), af).cmp(&(properties[*b].0.as_str(), bf))
-        });
+        if formats.len() > 1 {
+            formats.sort_unstable_by(|(a, af), (b, bf)| {
+                (properties[*a].0.as_str(), af).cmp(&(properties[*b].0.as_str(), bf))
+            });
+        }
         let gpu = self.kernel(
             d.file.as_str(),
             d.kernel.as_str(),
@@ -1783,7 +1786,7 @@ mod tests {
 
     #[test]
     fn dispatch_slots_reuse_resources_when_order_rotates() {
-        let mut pools: HashMap<usize, ReuseSlots<usize>> = HashMap::new();
+        let mut pools: FxHashMap<usize, ReuseSlots<usize>> = FxHashMap::default();
         let mut allocations = 0;
         for frame in 1..=256 {
             for position in 0..256 {
@@ -1820,7 +1823,7 @@ mod tests {
 
     #[test]
     fn dispatch_slots_bound_rotating_repetition_history() {
-        let mut pools: HashMap<usize, ReuseSlots<()>> = HashMap::new();
+        let mut pools: FxHashMap<usize, ReuseSlots<()>> = FxHashMap::default();
         for frame in 1u64..=256 {
             let resource = frame as usize % 64;
             for _ in 0..64 {

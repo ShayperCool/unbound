@@ -323,6 +323,9 @@ struct ProgramGpu {
     buffer_layout: Option<wgpu::BindGroupLayout>,
     layout: wgpu::PipelineLayout,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    /// Two-slot MRU cache covering normal and mirrored winding of the active pass without hashing
+    /// `PipelineKey` on consecutive draws.
+    last_pipelines: [Option<(PipelineKey, wgpu::RenderPipeline)>; 2],
     /// Whether the vertex program reads vertex inputs: one that reads none (built from its
     /// vertex and instance ids) draws without vertex buffers.
     vertex_inputs: bool,
@@ -1178,6 +1181,7 @@ impl CompiledPrograms {
             buffer_layout,
             layout,
             pipelines: HashMap::default(),
+            last_pipelines: [None, None],
         };
         let id = self.programs.len() as u32;
         self.programs.push(gpu);
@@ -1264,8 +1268,23 @@ impl CompiledPrograms {
         key: PipelineKey,
     ) -> Result<wgpu::RenderPipeline, String> {
         let gpu = &mut self.programs[id as usize];
-        if let Some(p) = gpu.pipelines.get(&key) {
+        if let Some((cached_key, p)) = &gpu.last_pipelines[0]
+            && *cached_key == key
+        {
             return Ok(p.clone());
+        }
+        if let Some((cached_key, p)) = &gpu.last_pipelines[1]
+            && *cached_key == key
+        {
+            let p = p.clone();
+            gpu.last_pipelines.swap(0, 1);
+            return Ok(p);
+        }
+        if let Some(p) = gpu.pipelines.get(&key) {
+            let p = p.clone();
+            gpu.last_pipelines[1] = gpu.last_pipelines[0].take();
+            gpu.last_pipelines[0] = Some((key, p.clone()));
+            return Ok(p);
         }
         let vertex_buffers = match (gpu.vertex_inputs, gpu.program.extra_vertex_inputs) {
             (false, _) => 0,
@@ -1296,6 +1315,8 @@ impl CompiledPrograms {
                     .to_string()
             })?;
             gpu.pipelines.insert(key, pipeline.clone());
+            gpu.last_pipelines[1] = gpu.last_pipelines[0].take();
+            gpu.last_pipelines[0] = Some((key, pipeline.clone()));
             return Ok(pipeline);
         }
         // A target without a depth buffer has nowhere to write a program's depth output: it is
@@ -1353,6 +1374,8 @@ impl CompiledPrograms {
             super::pipelines::fragment_outputs(wgsl),
         );
         gpu.pipelines.insert(key, pipeline.clone());
+        gpu.last_pipelines[1] = gpu.last_pipelines[0].take();
+        gpu.last_pipelines[0] = Some((key, pipeline.clone()));
         Ok(pipeline)
     }
 

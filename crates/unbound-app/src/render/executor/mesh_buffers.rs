@@ -286,6 +286,9 @@ impl UnityRenderer {
     }
 
     pub(super) fn sync_mesh_buffers(&mut self, mesh: u64, ops: &mut Vec<Op>) -> bool {
+        if self.mesh_buffers.is_empty() {
+            return false;
+        }
         let index_source = (0..4).rev().find(|slot| {
             self.mesh_buffers
                 .get(&(mesh, *slot))

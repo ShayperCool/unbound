@@ -2,7 +2,7 @@
 //! clear and the present blit. Unity's enums map to wgpu's here.
 use super::resources::{Topology, extra_vertex_layout, vertex_layout};
 use crate::materials::RenderState;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 /// One draw's uniform slot (dynamic offset alignment).
@@ -203,8 +203,8 @@ impl Pipelines {
             blit_layout,
             blit_pipeline_layout,
             blit_module,
-            clears: HashMap::new(),
-            blits: HashMap::new(),
+            clears: HashMap::default(),
+            blits: HashMap::default(),
         }
     }
 
