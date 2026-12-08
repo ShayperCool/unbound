@@ -55,6 +55,12 @@ namespace UnityEngine
         internal int m_RenderedFrame = -1;
         internal bool m_Registered;
         internal int m_StreamingRendererIndex = -1;
+        internal int m_NativeRenderSlot = -1;
+        internal bool m_NativeDynamicBounds;
+        internal int m_DynamicListIndex = -1;
+        internal int m_MeshListIndex = -1;
+        internal bool m_LastNativeNothingToDraw;
+        internal bool m_LastNativeTrustsBounds;
 
         internal virtual Mesh StreamingMesh => null;
 
@@ -90,6 +96,7 @@ namespace UnityEngine
         {
             if (!m_Enabled || m_Registered) return;
             m_Registered = true;
+            if (m_GameObject != null) m_GameObject.m_HasRenderWorldComponent = true;
             RenderRegistry.Renderers.Add(this);
             FrameBuilder.RegisterMotionRenderer(this);
             TextureStreamingManager.AddRenderer(this);
@@ -147,7 +154,11 @@ namespace UnityEngine
 
         /// <summary>Records a change of the renderer's state for the ObjectDispatchers tracking
         /// its type.</summary>
-        internal void Dirty() => ObjectDispatch.Changed(this);
+        internal void Dirty()
+        {
+            ObjectDispatch.Changed(this);
+            if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(this);
+        }
 
         bool m_AllowGPUDrivenRendering = true;
         /// <summary>Whether GPU-driven rendering may take the renderer (the render pipelines'
@@ -293,7 +304,7 @@ namespace UnityEngine
             get { MainThreadCheck.Check("GetLightmapST"); return m_RealtimeLightmapScaleOffset; }
             set { MainThreadCheck.Check("SetLightmapST"); m_RealtimeLightmapScaleOffset = value; Dirty(); }
         }
-        Transform m_ProbeAnchor;
+        internal Transform m_ProbeAnchor;
         public Transform probeAnchor
         {
             get { MainThreadCheck.Check("get_probeAnchor"); return m_ProbeAnchor; }
@@ -570,13 +581,27 @@ namespace UnityEngine
 
         public void GetClosestReflectionProbes(List<Rendering.ReflectionProbeBlendInfo> result) => ReflectionProbe.Closest(this, result);
 
-        public void ResetBounds() => m_BoundsOverride = null;
+        public void ResetBounds()
+        {
+            m_BoundsOverride = null;
+            if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(this);
+        }
         public void ResetLocalBounds() => ResetLocalBoundsCore();
-        internal virtual void ResetLocalBoundsCore() => m_LocalBoundsOverride = null;
+        internal virtual void ResetLocalBoundsCore()
+        {
+            m_LocalBoundsOverride = null;
+            if (m_NativeRenderSlot >= 0 && !m_NativeDynamicBounds)
+            {
+                var lb = GetLocalBounds();
+                RenderWorldNative.UpdateRendererLocalBounds(this, in lb);
+            }
+        }
 
         // Set through bounds / localBounds: used (for culling too) until reset, as in Unity.
         Bounds? m_BoundsOverride;
         Bounds? m_LocalBoundsOverride;
+        internal bool HasWorldBoundsOverride => m_BoundsOverride.HasValue;
+        internal Bounds WorldBoundsOverrideValue => m_BoundsOverride.GetValueOrDefault();
 
         // ------------------------------------------------------------------ bounds
 
@@ -588,7 +613,16 @@ namespace UnityEngine
                     return overridden;
                 return GetWorldBounds();
             }
-            set { MainThreadCheck.Check("set_bounds"); m_BoundsOverride = value; }
+            set
+            {
+                MainThreadCheck.Check("set_bounds");
+                m_BoundsOverride = value;
+                if (m_NativeRenderSlot >= 0)
+                {
+                    RenderWorldNative.UpdateRendererWorldBounds(this, in value);
+                    RenderWorldNative.UpdateRendererMeta(this);
+                }
+            }
         }
 
         public Bounds localBounds
@@ -597,7 +631,12 @@ namespace UnityEngine
             set { MainThreadCheck.Check("set_localBounds"); SetLocalBounds(value); }
         }
 
-        internal virtual void SetLocalBounds(Bounds value) => m_LocalBoundsOverride = value;
+        internal virtual void SetLocalBounds(Bounds value)
+        {
+            m_LocalBoundsOverride = value;
+            if (m_NativeRenderSlot >= 0 && !m_NativeDynamicBounds)
+                RenderWorldNative.UpdateRendererLocalBounds(this, in value);
+        }
 
         /// <summary>The local bounds set through bounds / localBounds, if any.</summary>
         internal Bounds? LocalBoundsOverride => m_LocalBoundsOverride;
@@ -711,6 +750,11 @@ namespace UnityEngine
                 // No script takes the message: only the bounds the pass gives every renderer it
                 // reaches (a particle system's first bounds come from a render,
                 // tests/projects/particlerender), without looking for scripts.
+                if (RenderRegistry.Renderers.EnsureNativeSynced())
+                {
+                    RenderWorldNative.PrepareDynamicRenderersForWillRender(cullingMask);
+                    return;
+                }
                 foreach (var renderer in RenderRegistry.Renderers)
                     if (Reaches(renderer, cullingMask)) renderer.PrepareCullingBounds();
                 return;
@@ -778,8 +822,29 @@ namespace UnityEngine
         {
             if (m_IsVisible == visible) return;
             m_IsVisible = visible;
+            if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererVisibility(this);
             Messaging.SendFast(m_GameObject, visible ? "OnBecameVisible" : "OnBecameInvisible");
             if (visible) Animator.RendererBecameVisible(m_GameObject);
+        }
+
+        /// <summary>Applies a visibility transition already recorded in native <c>RenderWorld</c>,
+        /// validating liveness before delivering managed callbacks.</summary>
+        internal bool DeliverVisibleFromNative(int frameCount)
+        {
+            if (m_Destroyed) return false;
+            m_RenderedFrame = frameCount;
+            if (m_IsVisible) return false;
+            m_IsVisible = true;
+            Messaging.SendFast(m_GameObject, "OnBecameVisible");
+            Animator.RendererBecameVisible(m_GameObject);
+            return true;
+        }
+
+        internal void DeliverInvisibleFromNative()
+        {
+            if (m_Destroyed || !m_IsVisible) return;
+            m_IsVisible = false;
+            Messaging.SendFast(m_GameObject, "OnBecameInvisible");
         }
 
         /// <summary>A camera's culling (or a light's shadow casters) took it this frame: it becomes
@@ -788,7 +853,11 @@ namespace UnityEngine
         internal bool MarkRendered()
         {
             m_RenderedFrame = Time.frameCount;
-            if (m_IsVisible) return false;
+            if (m_IsVisible)
+            {
+                if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererVisibility(this);
+                return false;
+            }
             SetVisible(true);
             return true;
         }
@@ -801,6 +870,21 @@ namespace UnityEngine
         internal static void NotifyInvisible()
         {
             int last = Time.frameCount - 1;
+            if (RenderRegistry.Renderers.EnsureNativeSynced())
+            {
+                int count = RenderWorldNative.CollectInvisible(last, out var slots);
+                if (count <= 0) return;
+                s_NotifyScratch.Clear();
+                for (int i = 0; i < count; i++)
+                {
+                    var renderer = RenderRegistry.Renderers.SlotAt((int)slots[i]);
+                    if (renderer && renderer.m_IsVisible) s_NotifyScratch.Add(renderer);
+                }
+                for (int i = 0; i < s_NotifyScratch.Count; i++)
+                    s_NotifyScratch[i].DeliverInvisibleFromNative();
+                s_NotifyScratch.Clear();
+                return;
+            }
             s_NotifyScratch.Clear();
             foreach (var renderer in RenderRegistry.Renderers)
                 if (renderer && renderer.m_IsVisible && renderer.m_RenderedFrame != last) s_NotifyScratch.Add(renderer);
@@ -905,7 +989,30 @@ namespace UnityEngine
         /// <summary>The renderer draws the filter's mesh: a change of the mesh is the renderer's.</summary>
         void RendererChanged()
         {
-            if (m_GameObject != null && m_GameObject.GetComponent<MeshRenderer>() is MeshRenderer renderer) renderer.Dirty();
+            if (m_Mesh != null) m_Mesh.m_UsedByMeshFilter = true;
+            if (m_GameObject != null && m_GameObject.GetComponent<MeshRenderer>() is MeshRenderer renderer)
+            {
+                renderer.InvalidateCachedMeshFilter();
+                if (renderer.m_NativeRenderSlot >= 0 && !renderer.m_NativeDynamicBounds && !renderer.LocalBoundsOverride.HasValue)
+                {
+                    var lb = renderer.GetLocalBounds();
+                    RenderWorldNative.UpdateRendererLocalBounds(renderer, in lb);
+                }
+                renderer.Dirty();
+            }
+        }
+
+        internal override void OnAttached()
+        {
+            base.OnAttached();
+            RendererChanged();
+        }
+
+        internal override void OnEngineDestroy()
+        {
+            base.OnEngineDestroy();
+            m_Mesh = null;
+            RendererChanged();
         }
 
         /// <summary>The mesh, instantiated for this filter on first access.</summary>
@@ -938,6 +1045,7 @@ namespace UnityEngine
         {
             var r = body.Ref("m_Mesh");
             m_Mesh = r.IsNull ? null : resolver.Resolve(r, typeof(Mesh)) as Mesh;
+            if (m_Mesh != null) m_Mesh.m_UsedByMeshFilter = true;
         }
 
         internal override void WriteSerialized(UnityYamlWriter.Writer w) => w.Ref("m_Mesh", m_Mesh);
@@ -946,6 +1054,7 @@ namespace UnityEngine
         {
             var s = (MeshFilter)source;
             m_Mesh = s.m_Mesh;
+            RendererChanged();
         }
     }
 
@@ -1051,9 +1160,38 @@ namespace UnityEngine
             {
                 if (m_GameObject == null) return null;
                 if (TextMesh.Of(m_GameObject) is TextMesh text && text.RenderMesh() is Mesh generated) return generated;
-                var filter = m_GameObject.GetComponent<MeshFilter>();
-                return filter != null ? filter.m_Mesh : null;
+                return CachedFilterMesh();
             }
+        }
+
+        MeshFilter m_CachedMeshFilter;
+        bool m_MeshFilterCached;
+        internal int m_NativeMeshBoundsVersion = -1;
+        internal Mesh m_NativeMeshRef;
+
+        internal void InvalidateCachedMeshFilter()
+        {
+            m_CachedMeshFilter = null;
+            m_MeshFilterCached = false;
+            m_NativeMeshRef = null;
+            m_NativeMeshBoundsVersion = -1;
+        }
+
+        internal Mesh CachedFilterMesh()
+        {
+            if (!m_MeshFilterCached)
+            {
+                m_CachedMeshFilter = m_GameObject?.GetComponent<MeshFilter>();
+                m_MeshFilterCached = true;
+            }
+            var filter = m_CachedMeshFilter;
+            if (filter != null && filter.m_Destroyed)
+            {
+                m_CachedMeshFilter = filter = m_GameObject?.GetComponent<MeshFilter>();
+            }
+            var mesh = filter != null ? filter.m_Mesh : null;
+            if (mesh != null) mesh.m_UsedByMeshFilter = true;
+            return mesh;
         }
 
         internal override Bounds GetLocalBounds()
@@ -1061,8 +1199,8 @@ namespace UnityEngine
             // A TextMesh's generated text replaces a MeshFilter's mesh (see TextMesh).
             if (TextMesh.Of(m_GameObject) is TextMesh text)
                 return text.RenderMesh() is Mesh generated ? generated.bounds : default;
-            var filter = m_GameObject.GetComponent<MeshFilter>();
-            return filter != null && filter.m_Mesh != null ? filter.m_Mesh.bounds : default;
+            var mesh = CachedFilterMesh();
+            return mesh != null ? mesh.bounds : default;
         }
 
         internal override void CollectDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
@@ -1076,7 +1214,7 @@ namespace UnityEngine
         {
             model = RenderMatrix;
             // A TextMesh's generated text, drawn with this renderer's materials; none without a font.
-            var mesh = TextMesh.Of(m_GameObject) is TextMesh text ? text.RenderMesh() : m_GameObject.GetComponent<MeshFilter>()?.m_Mesh;
+            var mesh = TextMesh.Of(m_GameObject) is TextMesh text ? text.RenderMesh() : CachedFilterMesh();
             return mesh != null ? Streamed(mesh) : null;
         }
 
@@ -1161,7 +1299,17 @@ namespace UnityEngine
                 // A first sprite sets the size to its own (measured: tests/projects/resources size.*).
                 if (m_Sprite == null && value != null) m_Size = SpriteSize(value);
                 m_Sprite = value;
+                SyncSpriteLocalBounds();
                 InvokeSpriteChanged();
+            }
+        }
+
+        internal void SyncSpriteLocalBounds()
+        {
+            if (m_NativeRenderSlot >= 0 && !m_NativeDynamicBounds && !LocalBoundsOverride.HasValue)
+            {
+                var lb = GetLocalBounds();
+                RenderWorldNative.UpdateRendererLocalBounds(this, in lb);
             }
         }
 
@@ -1178,8 +1326,8 @@ namespace UnityEngine
         }
 
         public Color color { get => m_Color; set => m_Color = value; }
-        public bool flipX { get => m_FlipX; set => m_FlipX = value; }
-        public bool flipY { get => m_FlipY; set => m_FlipY = value; }
+        public bool flipX { get => m_FlipX; set { if (m_FlipX != value) { m_FlipX = value; SyncSpriteLocalBounds(); } } }
+        public bool flipY { get => m_FlipY; set { if (m_FlipY != value) { m_FlipY = value; SyncSpriteLocalBounds(); } } }
         /// <summary>Leaving or entering Simple keeps the sprite's look: the transform's scale takes the
         /// ratio of the sprite's size to the renderer's size (measured: tests/projects/resources
         /// size.*).</summary>
@@ -1191,6 +1339,7 @@ namespace UnityEngine
                 if (value == m_DrawMode) return;
                 bool wasSimple = m_DrawMode == SpriteDrawMode.Simple, isSimple = value == SpriteDrawMode.Simple;
                 m_DrawMode = value;
+                SyncSpriteLocalBounds();
                 if (wasSimple == isSimple || m_Sprite == null || m_Size.x == 0f || m_Size.y == 0f) return;
                 var sprite = SpriteSize(m_Sprite);
                 var ratio = wasSimple ? new Vector2(sprite.x / m_Size.x, sprite.y / m_Size.y) : new Vector2(m_Size.x / sprite.x, m_Size.y / sprite.y);
@@ -1198,7 +1347,7 @@ namespace UnityEngine
                 transform.localScale = new Vector3(scale.x * ratio.x, scale.y * ratio.y, scale.z);
             }
         }
-        public Vector2 size { get => m_Size; set => m_Size = value; }
+        public Vector2 size { get => m_Size; set { if (m_Size != value) { m_Size = value; SyncSpriteLocalBounds(); } } }
         public SpriteMaskInteraction maskInteraction { get => m_MaskInteraction; set => m_MaskInteraction = value; }
         internal override SpriteMaskInteraction MaskInteraction => m_MaskInteraction;
         public SpriteTileMode tileMode { get => m_TileMode; set => m_TileMode = value; }
@@ -1989,8 +2138,57 @@ namespace Unbound.Runtime
         readonly List<UnityEngine.Renderer> m_Items = new List<UnityEngine.Renderer>();
         readonly Dictionary<UnityEngine.Renderer, int> m_Index = new Dictionary<UnityEngine.Renderer, int>();
         int m_Holes;
+        int m_NativeSlotCount;
+        bool m_NativeDesynced;
 
         internal int Count => m_Index.Count;
+        internal int SlotCapacity => m_Items.Count;
+
+        internal UnityEngine.Renderer SlotAt(int slot) =>
+            (uint)slot < (uint)m_Items.Count ? m_Items[slot] : null;
+
+        internal void MarkNativeDesynced()
+        {
+            m_NativeSlotCount = 0;
+            if (m_Items.Count > 0) m_NativeDesynced = true;
+            for (int i = 0; i < m_Items.Count; i++)
+                if (m_Items[i] is { } r) { r.m_NativeRenderSlot = -1; r.m_DynamicListIndex = -1; r.m_MeshListIndex = -1; }
+        }
+
+        internal bool EnsureNativeSynced()
+        {
+            if (!RenderWorldNative.HasNative) return false;
+            if (!m_NativeDesynced)
+            {
+                if (m_NativeSlotCount != m_Items.Count
+                    || (m_Items.Count > 0 && m_Items[m_Items.Count - 1] is { } tail && tail.m_NativeRenderSlot != m_Items.Count - 1))
+                {
+                    m_NativeDesynced = true;
+                }
+                else
+                {
+                    return true;
+                }
+            }
+            // Rebuild native table once if any renderers were added before native installation
+            // or if a test fixture mutated m_Items directly via reflection.
+            if (m_Enumerating == 0 && m_Holes > 0) CompactManagedOnly();
+            RenderWorldNative.ResetAll();
+            for (int i = 0; i < m_Items.Count; i++)
+            {
+                var r = m_Items[i];
+                if (r != null) RenderWorldNative.RegisterRenderer(r, i);
+                else
+                {
+                    // Preserve tombstone alignment if enumerating.
+                    uint slot = RenderWorldNative.RegisterTombstone();
+                    _ = slot;
+                }
+            }
+            m_NativeSlotCount = m_Items.Count;
+            m_NativeDesynced = false;
+            return true;
+        }
 
         internal bool Contains(UnityEngine.Renderer renderer) => m_Index.ContainsKey(renderer);
 
@@ -2000,8 +2198,20 @@ namespace Unbound.Runtime
         internal bool Add(UnityEngine.Renderer renderer)
         {
             if (m_Index.ContainsKey(renderer)) return false;
-            m_Index[renderer] = m_Items.Count;
+            int slot = m_Items.Count;
+            m_Index[renderer] = slot;
             m_Items.Add(renderer);
+            if (RenderWorldNative.HasNative && !m_NativeDesynced && m_NativeSlotCount == slot)
+            {
+                if (RenderWorldNative.RegisterRenderer(renderer, slot) == slot)
+                    m_NativeSlotCount = slot + 1;
+                else
+                    m_NativeDesynced = true;
+            }
+            else
+            {
+                m_NativeDesynced = true;
+            }
             return true;
         }
 
@@ -2009,13 +2219,22 @@ namespace Unbound.Runtime
         {
             if (!m_Index.Remove(renderer, out int at)) return false;
             m_Items[at] = null;
+            if (RenderWorldNative.HasNative && !m_NativeDesynced && m_NativeSlotCount == m_Items.Count && renderer.m_NativeRenderSlot == at)
+            {
+                RenderWorldNative.UnregisterRenderer(renderer);
+            }
+            else
+            {
+                renderer.m_NativeRenderSlot = -1;
+                m_NativeDesynced = true;
+            }
             if (++m_Holes > 64 && m_Holes > m_Items.Count / 2 && m_Enumerating == 0) Compact();
             return true;
         }
 
         int m_Enumerating;
 
-        void Compact()
+        void CompactManagedOnly()
         {
             int to = 0;
             for (int i = 0; i < m_Items.Count; i++)
@@ -2028,6 +2247,20 @@ namespace Unbound.Runtime
             }
             m_Items.RemoveRange(to, m_Items.Count - to);
             m_Holes = 0;
+        }
+
+        void Compact()
+        {
+            CompactManagedOnly();
+            if (RenderWorldNative.HasNative && !m_NativeDesynced)
+            {
+                RenderWorldNative.CompactRenderers(m_Items);
+                m_NativeSlotCount = m_Items.Count;
+            }
+            else
+            {
+                m_NativeDesynced = true;
+            }
         }
 
         public Enumerator GetEnumerator() => new Enumerator(this);

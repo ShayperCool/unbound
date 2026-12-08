@@ -41,7 +41,8 @@ namespace UnityEngine
         bool m_LastLODIsBillboard;
         bool m_Enabled = true;
         internal LOD[] m_LODs = Array.Empty<LOD>();
-        int m_Forced = -1;
+        internal int m_Forced = -1;
+        internal int m_NativeLodSlot = -1;
         static float s_CrossFadeAnimationDuration = 0.5f;
         /// <summary>The groups alive, attached to their GameObjects (ObjectDispatcher's transform
         /// tracking reads them).</summary>
@@ -53,8 +54,22 @@ namespace UnityEngine
                 m_LODs = new[] { new LOD(0.6f, Array.Empty<Renderer>()), new LOD(0.3f, Array.Empty<Renderer>()), new LOD(0.1f, Array.Empty<Renderer>()) };
         }
 
-        public Vector3 localReferencePoint { get => m_LocalReferencePoint; set { m_LocalReferencePoint = value; ObjectDispatch.Changed(this); } }
-        public float size { get => m_Size; set { m_Size = value; ObjectDispatch.Changed(this); } }
+        internal int EnsureNativeSlot()
+        {
+            if (m_NativeLodSlot >= 0) return m_NativeLodSlot;
+            if (!RenderWorldNative.HasNative) return -1;
+            uint slot = RenderWorldNative.CreateLodGroup(this);
+            m_NativeLodSlot = slot == uint.MaxValue ? -1 : (int)slot;
+            return m_NativeLodSlot;
+        }
+
+        internal void SyncNativeLod()
+        {
+            if (m_NativeLodSlot >= 0) RenderWorldNative.UpdateLodGroup(this);
+        }
+
+        public Vector3 localReferencePoint { get => m_LocalReferencePoint; set { m_LocalReferencePoint = value; SyncNativeLod(); ObjectDispatch.Changed(this); } }
+        public float size { get => m_Size; set { m_Size = value; SyncNativeLod(); ObjectDispatch.Changed(this); } }
         public int lodCount => m_LODs.Length;
         public bool lastLODBillboard { get => m_LastLODIsBillboard; set { m_LastLODIsBillboard = value; ObjectDispatch.Changed(this); } }
         public LODFadeMode fadeMode { get => m_FadeMode; set { m_FadeMode = value; ObjectDispatch.Changed(this); } }
@@ -66,6 +81,7 @@ namespace UnityEngine
             set
             {
                 m_Enabled = value;
+                SyncNativeLod();
                 ObjectDispatch.Changed(this);
             }
         }
@@ -167,23 +183,26 @@ namespace UnityEngine
         /// <summary>The forced level as a mask of one bit (0: no level forced).</summary>
         internal byte ForcedMask => m_Forced >= 0 && m_Forced < 8 ? (byte)(1 << m_Forced) : (byte)0;
 
-        /// <summary>The levels that list a renderer, one bit per level (of the first eight).</summary>
-        internal byte LevelMask(Renderer renderer)
+        /// <summary>The levels that list a renderer, one bit per level (of the first 32).</summary>
+        internal uint LevelMask32(Renderer renderer)
         {
-            int mask = 0;
-            for (int level = 0; level < m_LODs.Length && level < 8; level++)
+            uint mask = 0;
+            for (int level = 0; level < m_LODs.Length && level < 32; level++)
             {
                 var renderers = m_LODs[level].renderers;
                 if (renderers == null) continue;
                 foreach (var r in renderers)
                     if (ReferenceEquals(r, renderer))
                     {
-                        mask |= 1 << level;
+                        mask |= 1u << level;
                         break;
                     }
             }
-            return (byte)mask;
+            return mask;
         }
+
+        /// <summary>The levels that list a renderer, one bit per level (of the first eight).</summary>
+        internal byte LevelMask(Renderer renderer) => (byte)LevelMask32(renderer);
 
         public LOD[] GetLODs()
         {
@@ -220,6 +239,7 @@ namespace UnityEngine
             }
             for (int level = m_LODs.Length - 1; level >= 0; level--)
                 Attach(m_LODs[level].renderers, this, level == 0);
+            SyncNativeLod();
             ObjectDispatch.Changed(this);
         }
 
@@ -240,6 +260,7 @@ namespace UnityEngine
         public void ForceLOD(int index)
         {
             m_Forced = index;
+            SyncNativeLod();
             ObjectDispatch.Changed(this);
         }
 
@@ -309,6 +330,7 @@ namespace UnityEngine
                 }
             m_LocalReferencePoint = any ? center : Vector3.zero;
             m_Size = any ? 2f * Mathf.Max(extents.x, Mathf.Max(extents.y, extents.z)) : 1f;
+            SyncNativeLod();
             ObjectDispatch.Changed(this);
         }
 
@@ -477,18 +499,32 @@ namespace UnityEngine
 
         internal override void OnAttached()
         {
+            if (m_GameObject != null) m_GameObject.m_HasRenderWorldComponent = true;
             s_Live.Add(this);
             ObjectDispatch.ComponentAdded(this);
         }
 
-        internal override void OnEngineEnable() => ObjectDispatch.Changed(this);
+        internal override void OnEngineEnable()
+        {
+            SyncNativeLod();
+            ObjectDispatch.Changed(this);
+        }
 
-        internal override void OnEngineDisable() => ObjectDispatch.Changed(this);
+        internal override void OnEngineDisable()
+        {
+            SyncNativeLod();
+            ObjectDispatch.Changed(this);
+        }
 
         internal override void OnEngineDestroy()
         {
             s_Live.Remove(this);
             foreach (var lod in m_LODs) Attach(lod.renderers, null);
+            if (m_NativeLodSlot >= 0)
+            {
+                RenderWorldNative.DestroyLodGroup(m_NativeLodSlot);
+                m_NativeLodSlot = -1;
+            }
         }
     }
 }

@@ -244,6 +244,7 @@ namespace UnityEngine.Rendering
                 if (TakesAllMaterials(renderer, scratch.Invalid))
                 {
                     renderer.m_GpuDriven = true;
+                    if (renderer.m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(renderer);
                     scratch.Valid.Add(renderer);
                 }
                 else
@@ -256,6 +257,7 @@ namespace UnityEngine.Rendering
         static void Refuse(MeshRenderer renderer, RendererScratch scratch)
         {
             renderer.m_GpuDriven = false;
+            if (renderer.m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(renderer);
             scratch.Refused.Add(renderer.m_InstanceID);
         }
 
@@ -370,7 +372,11 @@ namespace UnityEngine.Rendering
         public void DisableGPUDrivenRendering(ReadOnlySpan<int> renderersID)
         {
             foreach (int id in renderersID)
-                if (ObjectRegistry.FindById(id) is MeshRenderer renderer) renderer.m_GpuDriven = false;
+                if (ObjectRegistry.FindById(id) is MeshRenderer renderer)
+                {
+                    renderer.m_GpuDriven = false;
+                    if (renderer.m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(renderer);
+                }
         }
 
         /// <summary>The supported materials (their packed data) and the unsupported ones; returns the

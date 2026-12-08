@@ -214,6 +214,8 @@ namespace UnityEngine
             if (m_Attached) return;
             m_Attached = true;
             s_Live++;
+            if (m_GameObject != null && m_GameObject.GetComponent<MeshRenderer>() is { m_NativeRenderSlot: >= 0 } mr)
+                RenderWorldNative.UpdateRendererMeta(mr);
         }
 
         internal override void OnEngineDestroy()
@@ -223,6 +225,8 @@ namespace UnityEngine
                 m_Attached = false;
                 s_Live--;
             }
+            if (m_GameObject != null && m_GameObject.GetComponent<MeshRenderer>() is { m_NativeRenderSlot: >= 0 } mr)
+                RenderWorldNative.UpdateRendererMeta(mr);
             var mesh = m_Mesh;
             m_Mesh = null;
             // The hidden mesh goes with its component (no destruction pipeline re-entered).

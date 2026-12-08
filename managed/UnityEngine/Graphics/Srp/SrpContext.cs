@@ -1369,9 +1369,36 @@ namespace Unbound.Runtime
     {
         internal Camera Camera;
         internal ScriptableCullingParameters Parameters;
+        readonly List<Renderer> m_Renderers = new List<Renderer>();
+        bool m_RenderersMaterialized;
+
         /// <summary>What the camera's mask lets through: shadow casters come from these (a caster
-        /// out of view can shade what is in view).</summary>
-        internal readonly List<Renderer> Renderers = new List<Renderer>();
+        /// out of view can shade what is in view). Materialized lazily when native culling was used,
+        /// since native shadow culling queries RenderWorld directly.</summary>
+        internal List<Renderer> Renderers
+        {
+            get
+            {
+                if (UsedNativeCull && !m_RenderersMaterialized)
+                {
+                    m_RenderersMaterialized = true;
+                    m_Renderers.Clear();
+                    uint mask = Parameters.cullingMask;
+                    int lodPass = HasCamera ? LODGroup.NextCullPass() : 0;
+                    foreach (var renderer in RenderRegistry.Renderers)
+                    {
+                        if (!renderer || renderer.forceRenderingOff || !renderer.m_Enabled) continue;
+                        var go = renderer.m_GameObject;
+                        if (go == null || !go.ActiveInHierarchyNoThrow) continue;
+                        if (renderer.m_GpuDriven) continue;
+                        if ((mask & (1u << go.m_Layer)) == 0) continue;
+                        if (HasCamera && renderer.m_LODGroup is { } lodGroup && lodGroup && !lodGroup.Draws(renderer, in LodParams, lodPass)) continue;
+                        m_Renderers.Add(renderer);
+                    }
+                }
+                return m_Renderers;
+            }
+        }
         /// <summary>Of those, the ones inside the culling planes: what the camera's lists draw.</summary>
         internal readonly List<Renderer> Visible = new List<Renderer>();
         /// <summary>The Graphics.DrawMesh / RenderMesh draws queued for the camera (or every
@@ -1454,6 +1481,9 @@ namespace Unbound.Runtime
         internal bool HasCameraLayerCullDistances;
         internal bool CameraLayerCullSpherical;
         internal float[] LayerCullDistancesSnapshot => HasCameraLayerCullDistances ? CameraLayerCullDistances : null;
+        internal LODGroup.CameraLodParams LodParams;
+        internal bool HasCamera;
+        internal bool UsedNativeCull;
         /// <summary>How many times the culling's lists draw the camera's canvases (see
         /// <see cref="Culling.EmitUI"/>).</summary>
         internal int CanvasCopies;
@@ -1476,8 +1506,12 @@ namespace Unbound.Runtime
             ShadowFrustumKnown = false;
             HasCameraLayerCullDistances = false;
             CameraLayerCullSpherical = false;
+            LodParams = default;
+            HasCamera = false;
+            UsedNativeCull = false;
+            m_RenderersMaterialized = false;
             CanvasCopies = 0;
-            Renderers.Clear();
+            m_Renderers.Clear();
             Visible.Clear();
             Queued.Clear();
             QueuedVisible.Clear();
@@ -1777,49 +1811,155 @@ namespace Unbound.Runtime
             }
             bool hasCamera = camera != null;
             var lodParams = hasCamera ? LODGroup.CameraLodParams.For(camera) : default;
-            int lodPass = hasCamera ? LODGroup.NextCullPass() : 0;
+            data.HasCamera = hasCamera;
+            data.LodParams = lodParams;
             var anchored = s_AnchoredProbes;
             anchored.Clear();
-            foreach (var renderer in RenderRegistry.Renderers)
+
+            if (RenderRegistry.Renderers.EnsureNativeSynced())
             {
-                // A live renderer's state read directly (the culling runs on the main thread).
-                if (!renderer || renderer.forceRenderingOff || !renderer.m_Enabled) continue;
-                var go = renderer.m_GameObject;
-                if (!go.ActiveInHierarchyNoThrow) continue;
-                // The reflection probe a renderer is anchored to is listed whether or not the
-                // renderer is seen (measured: tests/projects/reflprobecull anchor.*).
-                if (renderer.probeAnchor is { } anchor && anchor && anchor.TryGetComponent<ReflectionProbe>(out var anchorProbe)) anchored.Add(anchorProbe);
-                if (renderer.m_GpuDriven)
+                data.UsedNativeCull = true;
+                int frameCount = Time.frameCount;
+                RenderWorldNative.SyncDynamicRenderers(mask, useCullingBounds: false, prepare: true);
+                var cullParams = new NativeSrpCullParams
                 {
-                    // GPU-driven rendering draws it and decides what is seen: every culling marks
-                    // it visible, whatever its layer, its place and its LOD level (measured:
-                    // tests/projects/residentdrawer, every level of a drawer's LOD group, a
-                    // renderer on a layer the camera does not draw, and renderers behind the
-                    // camera casting no shadows are all visible).
-                    if (renderer.MarkRendered() && hasCamera)
-                    {
-                        // OnBecameVisible scripts may move the camera or change LOD state.
-                        lodParams = LODGroup.CameraLodParams.For(camera);
-                        lodPass = LODGroup.NextCullPass();
-                    }
-                    continue;
+                    CullingMask = mask,
+                    PlaneCount = (uint)planeCount,
+                    Lod = NativeLodParams.From(hasCamera, in lodParams),
+                    FrameCount = frameCount,
+                    MarkVisible = 1,
+                    TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
+                    BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
+                    ForceBruteForce = 0,
+                };
+                for (int i = 0; i < planeCount; i++) cullParams.Planes[i] = NativePlane.From(in planes[i]);
+                var counts = RenderWorldNative.CullCameraSrp(
+                    in cullParams,
+                    out var visBuf,
+                    out var newVisBuf,
+                    out var gpuNewBuf,
+                    out var anchorBuf);
+
+                for (int i = 0; i < (int)counts.ProbeAnchorCount; i++)
+                {
+                    var r = RenderRegistry.Renderers.SlotAt((int)anchorBuf[i]);
+                    if (r && r.m_ProbeAnchor is { } anchor && anchor && anchor.TryGetComponent<ReflectionProbe>(out var anchorProbe))
+                        anchored.Add(anchorProbe);
                 }
-                if ((mask & (1u << go.m_Layer)) == 0) continue;
-                if (hasCamera && renderer.m_LODGroup is { } lodGroup && lodGroup && !lodGroup.Draws(renderer, in lodParams, lodPass)) continue;
-                data.Renderers.Add(renderer);
-                renderer.PrepareCullingBounds();
-                if (InsidePlanes(planes, absNormals, renderer.bounds))
+
+                bool lodChanged = false;
+                for (int i = 0; i < (int)counts.GpuDrivenNewlyVisibleCount; i++)
                 {
-                    data.Visible.Add(renderer);
-                    if (renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
-                    // Visible from the culling on, as with the built-in pipeline.
-                    if (renderer.MarkRendered() && hasCamera)
+                    var r = RenderRegistry.Renderers.SlotAt((int)gpuNewBuf[i]);
+                    if (r && r.DeliverVisibleFromNative(frameCount) && hasCamera)
+                        lodChanged = true;
+                }
+
+                int visCount = (int)counts.VisibleCount;
+                for (int i = 0; i < visCount; i++)
+                {
+                    var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
+                    if (!r) continue;
+                    data.Visible.Add(r);
+                    if (r.shadowCastingMode != ShadowCastingMode.ShadowsOnly)
                     {
-                        // OnBecameVisible scripts may move the camera or change LOD state.
-                        lodParams = LODGroup.CameraLodParams.For(camera);
-                        lodPass = LODGroup.NextCullPass();
+                        r.m_RenderedFrame = frameCount;
+                        Sprite.RetainVisibleGeometry(r);
                     }
-                    Sprite.RetainVisibleGeometry(renderer);
+                }
+
+                for (int i = 0; i < (int)counts.NewlyVisibleCount; i++)
+                {
+                    var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                    if (r && r.DeliverVisibleFromNative(frameCount) && hasCamera)
+                        lodChanged = true;
+                }
+
+                // If an OnBecameVisible callback moved the camera or changed LOD bias, re-evaluate once.
+                if (lodChanged)
+                {
+                    var updatedLod = LODGroup.CameraLodParams.For(camera);
+                    if (updatedLod.CameraPosition != lodParams.CameraPosition
+                        || updatedLod.DistanceOrScaleSq != lodParams.DistanceOrScaleSq
+                        || updatedLod.MinLevel != lodParams.MinLevel
+                        || updatedLod.Orthographic != lodParams.Orthographic)
+                    {
+                        lodParams = updatedLod;
+                        data.LodParams = lodParams;
+                        cullParams.Lod = NativeLodParams.From(true, in lodParams);
+                        cullParams.MarkVisible = 1;
+                        RenderWorldNative.SyncDynamicRenderers(mask, useCullingBounds: false, prepare: true);
+                        counts = RenderWorldNative.CullCameraSrp(
+                            in cullParams,
+                            out visBuf,
+                            out newVisBuf,
+                            out _,
+                            out _);
+                        data.Visible.Clear();
+                        visCount = (int)counts.VisibleCount;
+                        for (int i = 0; i < visCount; i++)
+                        {
+                            var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
+                            if (!r) continue;
+                            data.Visible.Add(r);
+                            if (r.shadowCastingMode != ShadowCastingMode.ShadowsOnly)
+                            {
+                                r.m_RenderedFrame = frameCount;
+                                Sprite.RetainVisibleGeometry(r);
+                            }
+                        }
+                        for (int i = 0; i < (int)counts.NewlyVisibleCount; i++)
+                        {
+                            var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                            if (r) r.DeliverVisibleFromNative(frameCount);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                int lodPass = hasCamera ? LODGroup.NextCullPass() : 0;
+                foreach (var renderer in RenderRegistry.Renderers)
+                {
+                    // A live renderer's state read directly (the culling runs on the main thread).
+                    if (!renderer || renderer.forceRenderingOff || !renderer.m_Enabled) continue;
+                    var go = renderer.m_GameObject;
+                    if (!go.ActiveInHierarchyNoThrow) continue;
+                    // The reflection probe a renderer is anchored to is listed whether or not the
+                    // renderer is seen (measured: tests/projects/reflprobecull anchor.*).
+                    if (renderer.probeAnchor is { } anchor && anchor && anchor.TryGetComponent<ReflectionProbe>(out var anchorProbe)) anchored.Add(anchorProbe);
+                    if (renderer.m_GpuDriven)
+                    {
+                        // GPU-driven rendering draws it and decides what is seen: every culling marks
+                        // it visible, whatever its layer, its place and its LOD level (measured:
+                        // tests/projects/residentdrawer, every level of a drawer's LOD group, a
+                        // renderer on a layer the camera does not draw, and renderers behind the
+                        // camera casting no shadows are all visible).
+                        if (renderer.MarkRendered() && hasCamera)
+                        {
+                            // OnBecameVisible scripts may move the camera or change LOD state.
+                            lodParams = LODGroup.CameraLodParams.For(camera);
+                            lodPass = LODGroup.NextCullPass();
+                        }
+                        continue;
+                    }
+                    if ((mask & (1u << go.m_Layer)) == 0) continue;
+                    if (hasCamera && renderer.m_LODGroup is { } lodGroup && lodGroup && !lodGroup.Draws(renderer, in lodParams, lodPass)) continue;
+                    data.Renderers.Add(renderer);
+                    renderer.PrepareCullingBounds();
+                    if (InsidePlanes(planes, absNormals, renderer.bounds))
+                    {
+                        data.Visible.Add(renderer);
+                        if (renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
+                        // Visible from the culling on, as with the built-in pipeline.
+                        if (renderer.MarkRendered() && hasCamera)
+                        {
+                            // OnBecameVisible scripts may move the camera or change LOD state.
+                            lodParams = LODGroup.CameraLodParams.For(camera);
+                            lodPass = LODGroup.NextCullPass();
+                        }
+                        Sprite.RetainVisibleGeometry(renderer);
+                    }
                 }
             }
             // Meshes queued with Graphics.DrawMesh and its kin are culled as renderers are, by

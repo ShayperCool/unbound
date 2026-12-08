@@ -341,27 +341,140 @@ namespace Unbound.Runtime
         {
             s_Casters.Clear();
             using var stripShadows = new StripShadowScope(context, true, light);
-            var culling = Culler.ForContext(context);
-            foreach (var renderer in RenderRegistry.Renderers)
-            {
-                if (!renderer || !(IsMeshLike(renderer) || renderer is LineRenderer || renderer is TrailRenderer) || renderer.forceRenderingOff) continue;
-                if (!renderer.enabled || !renderer.m_GameObject.activeInHierarchy || renderer.shadowCastingMode == ShadowCastingMode.Off) continue;
-                if (!BakedLighting.CastsRealtimeShadow(light, renderer)) continue;
-                // Only what the camera's layers show casts shadows (measured:
-                // tests/projects/messages, a caster outside the culling mask is not visible).
-                int layer = 1 << renderer.m_GameObject.m_Layer;
-                if ((light.cullingMask & layer) == 0 || (context.CullingMask & layer) == 0) continue;
-                // A LOD group casts the shadows of the level the camera draws.
-                if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
-                bool seen = culling.SeesCaster(renderer, light);
-                if (seen) renderer.MarkRendered();
-                else if (Culler.TrustsBounds(renderer)) continue;
-                try { renderer.CollectDraws(context, s_Casters); }
-                catch (Exception e) { Debug.LogException(e, renderer); }
-            }
-            // Graphics.DrawMesh draws that cast shadows.
             var camDistances = Compat.RenderingMeasured ? context.LayerCullDistanceSpan : ReadOnlySpan<float>.Empty;
             bool spherical = Compat.RenderingMeasured && context.LayerCullSpherical;
+            if (RenderRegistry.Renderers.EnsureNativeSynced())
+            {
+                uint combinedMask = (uint)(light.cullingMask & context.CullingMask);
+                if (combinedMask != 0)
+                {
+                    RenderWorldNative.SyncDynamicRenderers(combinedMask, useCullingBounds: true, prepare: true);
+                    int frameCount = Time.frameCount;
+                    bool isDir = light.type == LightType.Directional;
+                    var np = new NativeBuiltinShadowCullParams
+                    {
+                        CameraCullingMask = (uint)context.CullingMask,
+                        LightCullingMask = (uint)light.cullingMask,
+                        Lod = NativeLodParams.From(context.Camera != null, in context.LodParams),
+                        IsDirectional = isDir ? 1 : 0,
+                        LightPos = isDir ? default : light.transform.position,
+                        RangeSq = isDir ? 0f : light.range * light.range,
+                        LayerCullSpherical = context.LayerCullSpherical ? 1 : 0,
+                        RenderingMeasured = Compat.RenderingMeasured ? 1 : 0,
+                        CamPos = context.Position,
+                        CamForward = context.Forward,
+                        FrameCount = frameCount,
+                        TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
+                        BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
+                    };
+                    if (isDir)
+                    {
+                        var d = light.transform.forward;
+                        var m = context.Projection * context.View;
+                        uint pc = 0;
+                        for (int i = 0; i < 6; i++)
+                        {
+                            int row = i / 2;
+                            float sign = (i & 1) == 0 ? 1f : -1f;
+                            var n = new Vector3(m.m30 + sign * m[row, 0], m.m31 + sign * m[row, 1], m.m32 + sign * m[row, 2]);
+                            if (Vector3.Dot(n, d) > 0f) continue;
+                            np.SweptPlanes[(int)pc++] = new NativePlane
+                            {
+                                Nx = n.x,
+                                Ny = n.y,
+                                Nz = n.z,
+                                Distance = m.m33 + sign * m[row, 3],
+                            };
+                        }
+                        np.PlaneCount = pc;
+                    }
+                    bool anyDist = false;
+                    var rawDists = context.LayerCullDistanceSpan;
+                    for (int layer = 0; layer < 32; layer++)
+                    {
+                        float dist = Compat.RenderingMeasured
+                            ? ShadowCasterCulling.EffectiveLayerDistance(rawDists, light, layer)
+                            : (layer < rawDists.Length ? rawDists[layer] : 0f);
+                        np.EffectiveLayerDistances[layer] = dist;
+                        if (dist != 0f) anyDist = true;
+                    }
+                    np.HasLayerDistances = anyDist ? 1 : 0;
+
+                    var counts = RenderWorldNative.CullBuiltinShadowCasters(in np, out var visBuf, out var newVisBuf);
+                    int visCount = (int)counts.VisibleCount;
+                    int newCount = (int)counts.NewlyVisibleCount;
+                    if (newCount > 0)
+                    {
+                        var snapVis = s_NativeShadowVisScratch;
+                        snapVis.Clear();
+                        for (int i = 0; i < visCount; i++)
+                        {
+                            var r = RenderRegistry.Renderers.SlotAt((int)(visBuf[i] & RenderWorldNative.SlotMask));
+                            if (r && BakedLighting.CastsRealtimeShadow(light, r))
+                                snapVis.Add(r);
+                        }
+                        var snapNew = s_NativeShadowNewScratch;
+                        snapNew.Clear();
+                        for (int i = 0; i < newCount; i++)
+                        {
+                            var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                            if (r && BakedLighting.CastsRealtimeShadow(light, r))
+                                snapNew.Add(r);
+                            else if (r && !r.isVisible)
+                            {
+                                // Light does not cast realtime shadow for this renderer; undo native visible bit.
+                                RenderWorldNative.UpdateRendererVisibility(r);
+                            }
+                        }
+                        for (int i = 0; i < snapNew.Count; i++)
+                            snapNew[i].DeliverVisibleFromNative(frameCount);
+                        snapNew.Clear();
+                        for (int i = 0; i < snapVis.Count; i++)
+                        {
+                            var r = snapVis[i];
+                            if (!r) continue;
+                            r.m_RenderedFrame = frameCount;
+                            try { r.CollectDraws(context, s_Casters); }
+                            catch (Exception e) { Debug.LogException(e, r); }
+                        }
+                        snapVis.Clear();
+                    }
+                    else
+                    {
+                        for (int i = 0; i < visCount; i++)
+                        {
+                            uint entry = visBuf[i];
+                            var r = RenderRegistry.Renderers.SlotAt((int)(entry & RenderWorldNative.SlotMask));
+                            if (!r || !BakedLighting.CastsRealtimeShadow(light, r)) continue;
+                            if ((entry & RenderWorldNative.BuiltinInViewBit) != 0) r.m_RenderedFrame = frameCount;
+                            try { r.CollectDraws(context, s_Casters); }
+                            catch (Exception e) { Debug.LogException(e, r); }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                var culling = Culler.ForContext(context);
+                foreach (var renderer in RenderRegistry.Renderers)
+                {
+                    if (!renderer || !(IsMeshLike(renderer) || renderer is LineRenderer || renderer is TrailRenderer) || renderer.forceRenderingOff) continue;
+                    if (!renderer.enabled || !renderer.m_GameObject.activeInHierarchy || renderer.shadowCastingMode == ShadowCastingMode.Off) continue;
+                    if (!BakedLighting.CastsRealtimeShadow(light, renderer)) continue;
+                    // Only what the camera's layers show casts shadows (measured:
+                    // tests/projects/messages, a caster outside the culling mask is not visible).
+                    int layer = 1 << renderer.m_GameObject.m_Layer;
+                    if ((light.cullingMask & layer) == 0 || (context.CullingMask & layer) == 0) continue;
+                    // A LOD group casts the shadows of the level the camera draws.
+                    if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
+                    bool seen = culling.SeesCaster(renderer, light);
+                    if (seen) renderer.MarkRendered();
+                    else if (Culler.TrustsBounds(renderer)) continue;
+                    try { renderer.CollectDraws(context, s_Casters); }
+                    catch (Exception e) { Debug.LogException(e, renderer); }
+                }
+            }
+            // Graphics.DrawMesh draws that cast shadows.
             foreach (var item in s_Queued)
             {
                 if (item.Lighting.Cast == ShadowCastingMode.Off || (light.cullingMask & (1 << item.Layer)) == 0) continue;

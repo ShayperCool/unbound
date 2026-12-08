@@ -47,8 +47,14 @@ namespace UnityEngine
     {
         /// <summary>The groups not disposed, in creation order (Dispose moves the last into the slot).</summary>
         static readonly List<CullingGroup> s_Groups = new List<CullingGroup>();
-        static readonly List<CullingGroupEvent> s_Events = new List<CullingGroupEvent>();
+        static readonly Stack<EvalScratch> s_ScratchPool = new Stack<EvalScratch>();
         static readonly Plane[] s_Planes = new Plane[6];
+
+        sealed class EvalScratch
+        {
+            internal readonly List<CullingGroupEvent> Events = new List<CullingGroupEvent>();
+            internal readonly List<(CullingGroup Group, int Start, int Count)> Sends = new List<(CullingGroup, int, int)>();
+        }
 
         const int kMaxDistances = 7;
         const byte kVisible = 1 << 7;
@@ -253,35 +259,48 @@ namespace UnityEngine
         {
             if (s_Groups.Count == 0 || camera == null) return;
             GeometryUtility.CalculateFrustumPlanes(camera, s_Planes);
-            s_Events.Clear();
-            List<(CullingGroup Group, int Start, int Count)> sends = null;
-            foreach (var group in s_Groups)
+            var scratch = s_ScratchPool.Count > 0 ? s_ScratchPool.Pop() : new EvalScratch();
+            var events = scratch.Events;
+            var sends = scratch.Sends;
+            events.Clear();
+            sends.Clear();
+            try
             {
-                if (!group.m_Enabled || group.m_Count == 0) continue;
-                if (group.m_TargetCamera == null) group.UpdateDistances();
-                else if (group.m_TargetCamera == camera)
+                for (int g = 0; g < s_Groups.Count; g++)
                 {
-                    int start = s_Events.Count;
-                    group.Evaluate();
-                    if (s_Events.Count > start) (sends ??= new List<(CullingGroup, int, int)>()).Add((group, start, s_Events.Count - start));
+                    var group = s_Groups[g];
+                    if (!group.m_Enabled || group.m_Count == 0) continue;
+                    if (group.m_TargetCamera == null) group.UpdateDistances();
+                    else if (group.m_TargetCamera == camera)
+                    {
+                        int start = events.Count;
+                        group.Evaluate(events);
+                        if (events.Count > start) sends.Add((group, start, events.Count - start));
+                    }
+                }
+                if (sends.Count == 0) return;
+                // Callbacks may render cameras (and evaluate groups) themselves; each nested call
+                // rents its own EvalScratch so this buffer stays valid without per-frame allocations.
+                for (int s = 0; s < sends.Count; s++)
+                {
+                    var (group, start, count) = sends[s];
+                    if (group.m_OnStateChanged == null) continue;
+                    // A callback that throws ends its group's callbacks for this evaluation.
+                    try
+                    {
+                        for (int i = 0; i < count; i++) group.m_OnStateChanged(events[start + i]);
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogException(e);
+                    }
                 }
             }
-            if (sends == null) return;
-            // Callbacks may render cameras (and evaluate groups) themselves.
-            var events = s_Events.ToArray();
-            s_Events.Clear();
-            foreach (var (group, start, count) in sends)
+            finally
             {
-                if (group.m_OnStateChanged == null) continue;
-                // A callback that throws ends its group's callbacks for this evaluation.
-                try
-                {
-                    for (int i = 0; i < count; i++) group.m_OnStateChanged(events[start + i]);
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e);
-                }
+                events.Clear();
+                sends.Clear();
+                s_ScratchPool.Push(scratch);
             }
         }
 
@@ -289,13 +308,33 @@ namespace UnityEngine
         void UpdateDistances()
         {
             var reference = ReferencePoint();
+            if (Unbound.Runtime.RenderWorldNative.HasNative
+                && Unbound.Runtime.RenderWorldNative.EvaluateCullingGroup(
+                    m_Spheres, m_Count, m_States, m_SentStates, s_Planes, m_Distances, reference,
+                    hasTargetCamera: false, out _) >= 0)
+                return;
             for (int i = 0; i < m_Count; i++)
                 m_States[i] = (byte)((m_States[i] & kVisible) | (Band(m_Spheres[i], reference) & kDistanceMask));
         }
 
-        void Evaluate()
+        void Evaluate(List<CullingGroupEvent> events)
         {
             var reference = ReferencePoint();
+            if (Unbound.Runtime.RenderWorldNative.HasNative)
+            {
+                int emitted = Unbound.Runtime.RenderWorldNative.EvaluateCullingGroup(
+                    m_Spheres, m_Count, m_States, m_SentStates, s_Planes, m_Distances, reference,
+                    hasTargetCamera: true, out var evBuf);
+                if (emitted >= 0)
+                {
+                    for (int i = 0; i < emitted; i++)
+                    {
+                        var ev = evBuf[i];
+                        events.Add(new CullingGroupEvent(ev.Index, ev.PrevState, ev.ThisState));
+                    }
+                    return;
+                }
+            }
             for (int i = 0; i < m_Count; i++)
             {
                 var sphere = m_Spheres[i];
@@ -304,7 +343,7 @@ namespace UnityEngine
                 byte state = (byte)((visible ? kVisible : 0) | (band & kDistanceMask));
                 m_States[i] = state;
                 if (state == m_SentStates[i]) continue;
-                s_Events.Add(new CullingGroupEvent(i, m_SentStates[i], state));
+                events.Add(new CullingGroupEvent(i, m_SentStates[i], state));
                 m_SentStates[i] = state;
             }
         }

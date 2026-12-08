@@ -556,12 +556,14 @@ namespace UnityEngine
             m_DeformSource = IntPtr.Zero;
             m_DeformedBytes = 0;
             m_HasLocalAABB = false;
+            SyncSpriteLocalBounds();
         }
 
         internal void SetDeformedLocalAABB(Bounds aabb)
         {
             m_LocalAABB = aabb;
             m_HasLocalAABB = true;
+            SyncSpriteLocalBounds();
         }
 
         /// <summary>The sprite's mesh with the deformed positions, when a deformable buffer is active

@@ -465,6 +465,8 @@ namespace UnityEngine
 
         internal override bool NothingToDraw => System is ParticleSystem ps && ps.m_DrawPending;
 
+        internal bool CachedCullingBoundsCoverDraw => m_CullingBoundsCoverDraw;
+
         /// <summary>Whether <see cref="CullingBounds"/> cover everything the renderer draws, so
         /// cameras may cull it by them (see <see cref="ParticleSystem.CullingFrameUpdate"/>).</summary>
         internal bool CullingBoundsCoverDraw

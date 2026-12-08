@@ -947,6 +947,7 @@ namespace Unbound.Runtime.Jobs
                 var t = transforms[i];
                 if ((object)t != null && !t.m_Destroyed && t.m_Header != null)
                     t.m_Header->Flags &= ~TransformHierarchyHeader.HierarchyFlagJobWritten;
+                    RenderWorldNative.BumpTransformEpoch();
             }
         }
 

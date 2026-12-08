@@ -162,7 +162,7 @@ namespace UnityEngine
             if (m_Header == expectedHeader && (uint)m_Slot < (uint)map.Length)
             {
                 int mapped = map[m_Slot];
-                if (mapped >= 0) m_Slot = mapped;
+                if (mapped >= 0) { m_Slot = mapped; SyncRenderWorldLink(); }
             }
             for (int i = 0; i < m_Children.Count; i++)
                 m_Children[i].ApplySlotRemap(expectedHeader, map);
@@ -204,6 +204,7 @@ namespace UnityEngine
                 rootHeader = TransformWorldNative.CreateRoot(this is RectTransform, m_InstanceID, targetCap);
                 m_Header = rootHeader;
                 m_Slot = 0;
+                SyncRenderWorldLink();
                 GC.ReRegisterForFinalize(this);
             }
 
@@ -269,6 +270,7 @@ namespace UnityEngine
                 rootHeader, -1, rootPos, rootRot, rootScale, rootVer, rootPoseVer, rootFlags, m_InstanceID);
             m_Header = rootHeader;
             m_Slot = rootSlot;
+            SyncRenderWorldLink();
 
             for (int i = 0; i < m_Children.Count; i++)
                 m_Children[i].AppendDetachedSubtreeTo(rootHeader, rootSlot);
@@ -293,6 +295,7 @@ namespace UnityEngine
                 int oldSlot = m_Slot;
                 m_Header = null;
                 m_Slot = -1;
+                SyncRenderWorldLink();
                 if (oldSlot == 0) GC.SuppressFinalize(this);
                 if (oldH != keepHeader)
                 {
@@ -320,6 +323,7 @@ namespace UnityEngine
                 m_InstanceID);
             m_Header = destHeader;
             m_Slot = mySlot;
+            SyncRenderWorldLink();
             for (int i = 0; i < m_Children.Count; i++)
                 m_Children[i].AppendDetachedSubtreeTo(destHeader, mySlot);
         }
@@ -337,6 +341,7 @@ namespace UnityEngine
                 destHeader, parentSlot, lp, lr, ls, ver, pver, flags, m_InstanceID);
             m_Header = destHeader;
             m_Slot = mySlot;
+            SyncRenderWorldLink();
             for (int i = 0; i < m_Children.Count; i++)
                 m_Children[i].AppendLiveSubtreeTo(destHeader, mySlot);
         }
@@ -363,6 +368,7 @@ namespace UnityEngine
             bool wasRoot = m_Slot == 0;
             m_Header = null;
             m_Slot = -1;
+            SyncRenderWorldLink();
             if (wasRoot) GC.SuppressFinalize(this);
         }
 
@@ -560,6 +566,7 @@ namespace UnityEngine
                 previous.DetachNodeOnly();
                 m_Header = prevHeader;
                 m_Slot = prevSlot;
+                SyncRenderWorldLink();
                 if (prevSlot == 0) GC.ReRegisterForFinalize(this);
                 else GC.SuppressFinalize(this);
                 prevHeader->InstanceIds[prevSlot] = m_InstanceID;

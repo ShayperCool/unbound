@@ -21,6 +21,8 @@ namespace UnityEngine
         internal readonly List<SubMesh> m_SubMeshes = new List<SubMesh> { new SubMesh() };
         internal BoneWeight[] m_BoneWeights;
         Bounds m_Bounds;
+        internal int m_BoundsVersion;
+        internal bool m_UsedByMeshFilter;
         internal ulong m_Handle;
         internal bool m_Dirty = true;
         /// <summary>How many times changes were sent: what a mesh made from this one checks.</summary>
@@ -331,10 +333,19 @@ namespace UnityEngine
             }
         }
 
+        internal static int s_BoundsRevision;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        void MarkBoundsChanged()
+        {
+            m_BoundsVersion++;
+            if (m_UsedByMeshFilter) s_BoundsRevision++;
+        }
+
         public Bounds bounds
         {
             get => m_Bounds;
-            set => m_Bounds = value;
+            set { m_Bounds = value; MarkBoundsChanged(); }
         }
 
         // ------------------------------------------------------------------ vertices
@@ -1449,6 +1460,7 @@ namespace UnityEngine
             if (!BoundsFromPositions)
             {
                 m_Bounds = default;
+                MarkBoundsChanged();
                 foreach (var s in m_SubMeshes) s.Measure(m_Vertices, false);
                 return;
             }
@@ -1470,6 +1482,7 @@ namespace UnityEngine
                         max = Vector3.Max(max, p);
                     }
             m_Bounds = BoundsOf(min, max);
+            MarkBoundsChanged();
         }
 
         /// <summary>Whether bounds are computed from the positions: only from Float32 ones (Mesh.
@@ -1498,6 +1511,7 @@ namespace UnityEngine
             if (count <= 0)
             {
                 m_Bounds = default;
+                MarkBoundsChanged();
                 return;
             }
             var min = m_Vertices[0];
@@ -1509,6 +1523,7 @@ namespace UnityEngine
                 max = Vector3.Max(max, v);
             }
             m_Bounds = BoundsOf(min, max);
+            MarkBoundsChanged();
         }
 
         /// <summary>A mesh's (or sub-mesh's) box around the corners it spans: the centre is the

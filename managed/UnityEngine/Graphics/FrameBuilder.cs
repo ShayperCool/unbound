@@ -628,6 +628,14 @@ namespace Unbound.Runtime
                 renderer is SkinnedMeshRenderer skin && skin.HasMeasuredCullingBounds ||
                 renderer is ParticleSystemRenderer particles && (particles.NothingToDraw || particles.CullingBoundsCoverDraw);
 
+            /// <summary>Non-mutating variant of <see cref="TrustsBounds"/> used when registering
+            /// renderers before any camera has reached them.</summary>
+            internal static bool TrustsBoundsFast(Renderer renderer) =>
+                renderer.GetType() == typeof(MeshRenderer) || renderer is SpriteRenderer || renderer is UnityEngine.VFX.VFXRenderer ||
+                renderer is LineRenderer ||
+                renderer is SkinnedMeshRenderer skin && skin.CachedHasMeasuredCullingBounds ||
+                renderer is ParticleSystemRenderer particles && (particles.NothingToDraw || particles.CachedCullingBoundsCoverDraw);
+
             internal bool Sees(Renderer renderer)
             {
                 if (renderer.NothingToDraw) return false;
@@ -1336,41 +1344,137 @@ namespace Unbound.Runtime
                 {
                     if (!shadows.HasValue || !splitCull.Excluded)
                     {
-                        var renderers = shadows.HasValue ? data.Renderers : data.Visible;
                         bool excludeMotionUnmeasured = !Compat.RenderingMeasured && filtering.excludeMotionVectorObjects;
                         int layerMask = filtering.layerMask;
                         uint renderingLayerMask = filtering.renderingLayerMask;
                         bool isShadows = shadows.HasValue;
-                        for (int rIdx = 0; rIdx < renderers.Count; rIdx++)
+                        if (isShadows && data.UsedNativeCull && RenderRegistry.Renderers.EnsureNativeSynced())
                         {
-                            var renderer = renderers[rIdx];
-                            if (!renderer) continue;
-                            var casting = renderer.shadowCastingMode;
-                            if (isShadows ? casting == ShadowCastingMode.Off : casting == ShadowCastingMode.ShadowsOnly) continue;
-                            int goLayer = renderer.m_GameObject.m_Layer;
-                            if ((layerMask & (1 << goLayer)) == 0) continue;
-                            if ((renderingLayerMask & renderer.renderingLayerMask) == 0) continue;
-                            if (excludeMotionUnmeasured && renderer.motionVectorGenerationMode == MotionVectorGenerationMode.Object) continue;
-                            if (!allLayers)
+                            uint combinedMask = data.Parameters.cullingMask & (uint)layerMask;
+                            if (combinedMask != 0 && renderingLayerMask != 0)
                             {
-                                int value = SortingLayer.GetLayerValueFromID(FilteredLayerId(renderer));
-                                if (value < layers.lowerBound || value > layers.upperBound) continue;
+                                RenderWorldNative.SyncDynamicRenderers(combinedMask, useCullingBounds: true, prepare: true);
+                                int frameCount = Time.frameCount;
+                                var np = new NativeShadowSplitCullParams
+                                {
+                                    CameraCullingMask = data.Parameters.cullingMask,
+                                    FilterLayerMask = (uint)layerMask,
+                                    FilterRenderingLayerMask = renderingLayerMask,
+                                    SortingLayerMin = layers.lowerBound,
+                                    SortingLayerMax = layers.upperBound,
+                                    // When sorting-layer filtering is active, apply FilteredLayerId on the
+                                    // culled subset so ancestor SortingGroups are always honoured.
+                                    AllSortingLayers = 1,
+                                    ExcludeMotionObject = excludeMotionUnmeasured ? 1 : 0,
+                                    Lod = NativeLodParams.From(data.HasCamera, in data.LodParams),
+                                    FrameCount = frameCount,
+                                    MarkVisible = 1,
+                                    TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
+                                    BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
+                                    ForceBruteForce = 0,
+                                };
+                                splitCull.FillNativeParams(ref np);
+                                var counts = RenderWorldNative.CullShadowSplit(in np, out var visBuf, out var newVisBuf);
+                                int visCount = (int)counts.VisibleCount;
+                                int newCount = (int)counts.NewlyVisibleCount;
+                                if (newCount > 0)
+                                {
+                                    // Snapshot surviving slots before delivering OnBecameVisible, which
+                                    // may trigger nested rendering and reuse native scratch buffers.
+                                    var snapVis = s_NativeShadowVisScratch;
+                                    snapVis.Clear();
+                                    for (int i = 0; i < visCount; i++)
+                                    {
+                                        var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
+                                        if (!r) continue;
+                                        if (!allLayers)
+                                        {
+                                            int value = SortingLayer.GetLayerValueFromID(FilteredLayerId(r));
+                                            if (value < layers.lowerBound || value > layers.upperBound) continue;
+                                        }
+                                        snapVis.Add(r);
+                                    }
+                                    var snapNew = s_NativeShadowNewScratch;
+                                    snapNew.Clear();
+                                    for (int i = 0; i < newCount; i++)
+                                    {
+                                        var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                                        if (!r) continue;
+                                        if (!allLayers)
+                                        {
+                                            int value = SortingLayer.GetLayerValueFromID(FilteredLayerId(r));
+                                            if (value < layers.lowerBound || value > layers.upperBound) continue;
+                                        }
+                                        snapNew.Add(r);
+                                    }
+                                    using (SuspendListFilter())
+                                    {
+                                        for (int i = 0; i < snapNew.Count; i++)
+                                            snapNew[i].DeliverVisibleFromNative(frameCount);
+                                    }
+                                    snapNew.Clear();
+                                    for (int i = 0; i < snapVis.Count; i++)
+                                    {
+                                        var r = snapVis[i];
+                                        if (!r) continue;
+                                        r.m_RenderedFrame = frameCount;
+                                        try { r.CollectDraws(context, listItems); }
+                                        catch (Exception e) { Debug.LogException(e, r); }
+                                    }
+                                    snapVis.Clear();
+                                }
+                                else
+                                {
+                                    for (int i = 0; i < visCount; i++)
+                                    {
+                                        var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
+                                        if (!r) continue;
+                                        if (!allLayers)
+                                        {
+                                            int value = SortingLayer.GetLayerValueFromID(FilteredLayerId(r));
+                                            if (value < layers.lowerBound || value > layers.upperBound) continue;
+                                        }
+                                        r.m_RenderedFrame = frameCount;
+                                        try { r.CollectDraws(context, listItems); }
+                                        catch (Exception e) { Debug.LogException(e, r); }
+                                    }
+                                }
                             }
-                            if (isShadows)
+                        }
+                        else
+                        {
+                            var renderers = isShadows ? data.Renderers : data.Visible;
+                            for (int rIdx = 0; rIdx < renderers.Count; rIdx++)
                             {
-                                renderer.PrepareCullingBounds();
-                                // Unknown coarse bounds cannot reject posed geometry. Retain split exclusions
-                                // while keeping measured strip face selection and trusted mesh bounds.
-                                bool trusted = Culler.TrustsBounds(renderer) || renderer is LineRenderer || renderer is TrailRenderer;
-                                var bounds = trusted ? renderer.CullingBounds : default;
-                                if (!splitCull.Sees(in bounds, goLayer, trusted)) continue;
-                                // Suspend outer list filtering across MarkRendered so OnBecameVisible
-                                // callbacks that trigger nested built-in Camera.Render or DrawRenderer
-                                // do not inherit this shadow list's queue range or pass tags.
-                                using (SuspendListFilter()) renderer.MarkRendered();
+                                var renderer = renderers[rIdx];
+                                if (!renderer) continue;
+                                var casting = renderer.shadowCastingMode;
+                                if (isShadows ? casting == ShadowCastingMode.Off : casting == ShadowCastingMode.ShadowsOnly) continue;
+                                int goLayer = renderer.m_GameObject.m_Layer;
+                                if ((layerMask & (1 << goLayer)) == 0) continue;
+                                if ((renderingLayerMask & renderer.renderingLayerMask) == 0) continue;
+                                if (excludeMotionUnmeasured && renderer.motionVectorGenerationMode == MotionVectorGenerationMode.Object) continue;
+                                if (!allLayers)
+                                {
+                                    int value = SortingLayer.GetLayerValueFromID(FilteredLayerId(renderer));
+                                    if (value < layers.lowerBound || value > layers.upperBound) continue;
+                                }
+                                if (isShadows)
+                                {
+                                    renderer.PrepareCullingBounds();
+                                    // Unknown coarse bounds cannot reject posed geometry. Retain split exclusions
+                                    // while keeping measured strip face selection and trusted mesh bounds.
+                                    bool trusted = Culler.TrustsBounds(renderer) || renderer is LineRenderer || renderer is TrailRenderer;
+                                    var bounds = trusted ? renderer.CullingBounds : default;
+                                    if (!splitCull.Sees(in bounds, goLayer, trusted)) continue;
+                                    // Suspend outer list filtering across MarkRendered so OnBecameVisible
+                                    // callbacks that trigger nested built-in Camera.Render or DrawRenderer
+                                    // do not inherit this shadow list's queue range or pass tags.
+                                    using (SuspendListFilter()) renderer.MarkRendered();
+                                }
+                                try { renderer.CollectDraws(context, listItems); }
+                                catch (Exception e) { Debug.LogException(e, renderer); }
                             }
-                            try { renderer.CollectDraws(context, listItems); }
-                            catch (Exception e) { Debug.LogException(e, renderer); }
                         }
                     }
                 }
@@ -2080,6 +2184,41 @@ namespace Unbound.Runtime
             finally { Destruction.ImmediateForbiddenDepth--; }
         }
 
+        static readonly List<Renderer> s_NativeShadowVisScratch = new List<Renderer>();
+        static readonly List<Renderer> s_NativeShadowNewScratch = new List<Renderer>();
+        static readonly List<Renderer> s_NativeBuiltinNewScratch = new List<Renderer>();
+
+        static NativeBuiltinCullParams BuildBuiltinCullParams(CameraContext context, int mask, int frameCount, bool markVisible, bool includeUntrusted)
+        {
+            var np = new NativeBuiltinCullParams
+            {
+                VpMatrix = context.Projection * context.View,
+                CullingMask = (uint)mask,
+                CamPos = context.Position,
+                CamForward = context.Forward,
+                LayerCullSpherical = context.LayerCullSpherical ? 1 : 0,
+                RenderingMeasured = Compat.RenderingMeasured ? 1 : 0,
+                Lod = NativeLodParams.From(context.Camera != null, in context.LodParams),
+                FrameCount = frameCount,
+                MarkVisible = markVisible ? 1 : 0,
+                IncludeUntrusted = includeUntrusted ? 1 : 0,
+                TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
+                BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
+                ForceBruteForce = 0,
+            };
+            var dists = context.LayerCullDistanceSpan;
+            bool anyDist = false;
+            int n = Math.Min(32, dists.Length);
+            for (int i = 0; i < n; i++)
+            {
+                float d = dists[i];
+                np.LayerDistances[i] = d;
+                if (d != 0f) anyDist = true;
+            }
+            np.HasLayerDistances = anyDist ? 1 : 0;
+            return np;
+        }
+
         static CameraContext CullCameraCore(Camera camera, CameraContext reuse)
         {
             if (Compat.TerrainAutoConnectMeasured && !camera.m_EnvironmentCapture) Terrain.ConnectTiles();
@@ -2089,14 +2228,44 @@ namespace Unbound.Runtime
             else context = ContextOf(camera);
             SpriteMasking.Begin(camera, context);
             int mask = context.CullingMask;
-            var culling = Culler.ForContext(context);
-            foreach (var renderer in RenderRegistry.Renderers)
+            if (RenderRegistry.Renderers.EnsureNativeSynced())
             {
-                if (!renderer || renderer.forceRenderingOff) continue;
-                if ((mask & (1 << renderer.m_GameObject.m_Layer)) == 0) continue;
-                if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
-                if (renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
-                if (culling.Sees(renderer)) renderer.MarkRendered();
+                int frameCount = Time.frameCount;
+                RenderWorldNative.SyncDynamicRenderers((uint)mask, useCullingBounds: true, prepare: true);
+                var np = BuildBuiltinCullParams(context, mask, frameCount, markVisible: true, includeUntrusted: false);
+                var counts = RenderWorldNative.CullCameraBuiltin(in np, out var visBuf, out var newVisBuf);
+                int visCount = (int)counts.VisibleCount;
+                for (int i = 0; i < visCount; i++)
+                {
+                    var r = RenderRegistry.Renderers.SlotAt((int)(visBuf[i] & RenderWorldNative.SlotMask));
+                    if (r) r.m_RenderedFrame = frameCount;
+                }
+                int newCount = (int)counts.NewlyVisibleCount;
+                if (newCount > 0)
+                {
+                    var snap = s_NativeBuiltinNewScratch;
+                    snap.Clear();
+                    for (int i = 0; i < newCount; i++)
+                    {
+                        var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                        if (r) snap.Add(r);
+                    }
+                    for (int i = 0; i < snap.Count; i++)
+                        snap[i].DeliverVisibleFromNative(frameCount);
+                    snap.Clear();
+                }
+            }
+            else
+            {
+                var culling = Culler.ForContext(context);
+                foreach (var renderer in RenderRegistry.Renderers)
+                {
+                    if (!renderer || renderer.forceRenderingOff) continue;
+                    if ((mask & (1 << renderer.m_GameObject.m_Layer)) == 0) continue;
+                    if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
+                    if (renderer.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
+                    if (culling.Sees(renderer)) renderer.MarkRendered();
+                }
             }
             Renderer.SendWillRenderObject(context.Projection * context.View, mask);
             return context;
@@ -2107,8 +2276,33 @@ namespace Unbound.Runtime
             using var suspendFilter = SuspendListFilter();
             s_Items.Clear();
             int mask = context.CullingMask;
-            var culling = Culler.ForContext(context);
             s_Visible.Clear();
+            if (RenderRegistry.Renderers.EnsureNativeSynced())
+            {
+                RenderWorldNative.SyncDynamicRenderers((uint)mask, useCullingBounds: true, prepare: true);
+                var np = BuildBuiltinCullParams(context, mask, Time.frameCount, markVisible: false, includeUntrusted: true);
+                var counts = RenderWorldNative.CullCameraBuiltin(in np, out var visBuf, out _);
+                int visCount = (int)counts.VisibleCount;
+                for (int i = 0; i < visCount; i++)
+                {
+                    uint entry = visBuf[i];
+                    var renderer = RenderRegistry.Renderers.SlotAt((int)(entry & RenderWorldNative.SlotMask));
+                    if (!renderer) continue;
+                    bool inView = (entry & RenderWorldNative.BuiltinInViewBit) != 0;
+                    try
+                    {
+                        if (inView) Sprite.RetainVisibleGeometry(renderer);
+                        renderer.CollectDraws(context, s_Items);
+                        s_Visible.Add(renderer);
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogException(e, renderer);
+                    }
+                }
+                return;
+            }
+            var culling = Culler.ForContext(context);
             foreach (var renderer in RenderRegistry.Renderers)
             {
                 if (!renderer || renderer.forceRenderingOff) continue;

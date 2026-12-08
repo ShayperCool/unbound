@@ -305,6 +305,7 @@ namespace UnityEngine
                     renderer.m_StaticBatchLocal = toRoot * renderer.transform.localToWorldMatrix;
                     renderer.m_StaticBatchRoot = root;
                     renderer.m_StaticBatched = true;
+                    if (renderer.m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(renderer);
                 }
             }
         }

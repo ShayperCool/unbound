@@ -508,23 +508,58 @@ namespace Unbound.Runtime
                         break;
                 }
                 for (int i = 0; i < count; i++)
+                    data.transformedID[i] = changed[i].GetInstanceID();
+
+                bool gatheredNatively = false;
+                if (count > 0 && RenderWorldNative.HasNative)
                 {
-                    var component = changed[i];
-                    var transform = component.transform;
-                    data.transformedID[i] = component.GetInstanceID();
-                    switch (tracking)
+                    unsafe
                     {
-                        case ObjectDispatcher.TransformTrackingType.GlobalTRS:
-                            data.localToWorldMatrices[i] = transform.localToWorldMatrix;
-                            break;
-                        case ObjectDispatcher.TransformTrackingType.LocalTRS:
-                            data.positions[i] = transform.localPosition;
-                            data.rotations[i] = transform.localRotation;
-                            data.scales[i] = transform.localScale;
-                            break;
-                        default:
-                            data.parentID[i] = transform.parent != null ? transform.parent.GetInstanceID() : 0;
-                            break;
+                        switch (tracking)
+                        {
+                            case ObjectDispatcher.TransformTrackingType.GlobalTRS:
+                                gatheredNatively = RenderWorldNative.GatherTransformDispatch(
+                                    changed, RenderWorldNative.DispatchGlobalTrs,
+                                    (Matrix4x4*)Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafePtr(data.localToWorldMatrices),
+                                    null, null, null, null);
+                                break;
+                            case ObjectDispatcher.TransformTrackingType.LocalTRS:
+                                gatheredNatively = RenderWorldNative.GatherTransformDispatch(
+                                    changed, RenderWorldNative.DispatchLocalTrs,
+                                    null,
+                                    (Vector3*)Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafePtr(data.positions),
+                                    (Quaternion*)Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafePtr(data.rotations),
+                                    (Vector3*)Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafePtr(data.scales),
+                                    null);
+                                break;
+                            default:
+                                gatheredNatively = RenderWorldNative.GatherTransformDispatch(
+                                    changed, RenderWorldNative.DispatchParent,
+                                    null, null, null, null,
+                                    (int*)Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafePtr(data.parentID));
+                                break;
+                        }
+                    }
+                }
+                if (!gatheredNatively)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        var transform = changed[i].transform;
+                        switch (tracking)
+                        {
+                            case ObjectDispatcher.TransformTrackingType.GlobalTRS:
+                                data.localToWorldMatrices[i] = transform.localToWorldMatrix;
+                                break;
+                            case ObjectDispatcher.TransformTrackingType.LocalTRS:
+                                data.positions[i] = transform.localPosition;
+                                data.rotations[i] = transform.localRotation;
+                                data.scales[i] = transform.localScale;
+                                break;
+                            default:
+                                data.parentID[i] = transform.parent != null ? transform.parent.GetInstanceID() : 0;
+                                break;
+                        }
                     }
                 }
                 changed.Clear();

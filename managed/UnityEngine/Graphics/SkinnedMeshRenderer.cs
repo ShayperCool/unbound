@@ -1227,6 +1227,21 @@ namespace UnityEngine
             }
         }
 
+        /// <summary>Non-mutating check of <see cref="HasMeasuredCullingBounds"/> used during
+        /// registration/metadata updates before any camera or script queries bounds, so lazy
+        /// <see cref="EnsureLocalBounds"/> is never triggered prematurely.</summary>
+        internal bool CachedHasMeasuredCullingBounds
+        {
+            get
+            {
+                if (!Compat.SkinnedBoundsMeasured || !m_HasLocalBounds) return false;
+                if (m_UpdateWhenOffscreen)
+                    return m_Rigid && m_Mesh != null && !m_Mesh.m_UnmeasuredSkinBoundsMutation
+                        && m_Mesh.blendShapeCount == 0 && m_Bones.Length == 1 && m_Bones[0] != null;
+                return m_AuthoredLocalBounds || (m_ExactLocalBounds && m_Rigid);
+            }
+        }
+
         internal void ReportBoundsLimitation()
         {
             if (HasMeasuredCullingBounds || m_Mesh == null) return;

@@ -144,6 +144,7 @@ namespace UnityEngine
             }
             m_Header = TransformWorldNative.CreateRoot(this is RectTransform, m_InstanceID, 1);
             m_Slot = 0;
+            SyncRenderWorldLink();
         }
 
         ~Transform()
@@ -722,6 +723,37 @@ namespace UnityEngine
         }
 
         /// <summary>This transform changed: it and every descendant must recompute their world state.</summary>
+        internal void SyncRenderWorldLink()
+        {
+            var go = m_GameObject;
+            if (go == null || !go.m_HasRenderWorldComponent) return;
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                if (comps[i] is Renderer r && r.m_NativeRenderSlot >= 0)
+                    RenderWorldNative.UpdateRendererTransform(r);
+                else if (comps[i] is Terrain terrain && terrain.Renderer is { } tr && tr.m_NativeRenderSlot >= 0)
+                    RenderWorldNative.UpdateRendererTransform(tr);
+                else if (comps[i] is LODGroup lod && lod.m_NativeLodSlot >= 0)
+                    RenderWorldNative.UpdateLodGroup(lod);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void NotifyLeafRenderWorldDirty()
+        {
+            var go = m_GameObject;
+            if (go == null || !go.m_HasRenderWorldComponent) return;
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                if (comps[i] is Renderer r && r.m_NativeRenderSlot >= 0)
+                    RenderWorldNative.MarkRendererBoundsDirty(r.m_NativeRenderSlot);
+                else if (comps[i] is Terrain terrain && terrain.Renderer is { } tr && tr.m_NativeRenderSlot >= 0)
+                    RenderWorldNative.MarkRendererBoundsDirty(tr.m_NativeRenderSlot);
+            }
+        }
+
         internal void MarkChanged(bool layoutChanged = false, bool deferDirty = true)
         {
             if (s_AnimatedPhysicsStamp != 0) m_AnimatedPhysicsStamp = s_AnimatedPhysicsStamp;
@@ -759,6 +791,7 @@ namespace UnityEngine
                     if (poseChanged) h->PoseVersions[m_Slot]++;
                     h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
                         & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+                    NotifyLeafRenderWorldDirty();
                     if (ObjectDispatch.HasTransformTracking) ObjectDispatch.TransformChanged(this);
                     if (FrameBuilder.IsMotionSeeded) FrameBuilder.MarkMotionTransformDirty(this);
                 }
@@ -771,6 +804,7 @@ namespace UnityEngine
                     if (poseChanged) h->PoseVersions[m_Slot]++;
                     h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
                         & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+                    RenderWorldNative.BumpTransformEpoch();
                     if (ObjectDispatch.HasTransformTracking) ObjectDispatch.TransformChanged(this);
                     if (FrameBuilder.IsMotionSeeded) FrameBuilder.MarkMotionTransformDirty(this);
                     for (int i = 0; i < m_Children.Count; i++)
@@ -812,6 +846,7 @@ namespace UnityEngine
                     if (poseChanged) h->PoseVersions[m_Slot]++;
                     h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
                         & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+                    NotifyLeafRenderWorldDirty();
                     if (ObjectDispatch.HasTransformTracking) ObjectDispatch.TransformChanged(this);
                     if (FrameBuilder.IsMotionSeeded) FrameBuilder.MarkMotionTransformDirty(this);
                     if (hasRect) OnParentChanged();
@@ -846,6 +881,7 @@ namespace UnityEngine
                 if (poseChanged) h->PoseVersions[m_Slot]++;
                 h->Flags = (h->Flags | TransformHierarchyHeader.HierarchyFlagDirty)
                     & ~TransformHierarchyHeader.HierarchyFlagPartialRead;
+                RenderWorldNative.BumpTransformEpoch();
             }
             else
             {

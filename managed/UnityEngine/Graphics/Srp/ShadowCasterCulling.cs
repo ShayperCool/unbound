@@ -252,6 +252,42 @@ namespace Unbound.Runtime
                 }
             }
 
+            internal void FillNativeParams(ref NativeShadowSplitCullParams p)
+            {
+                p.RenderingMeasured = Measured ? 1 : 0;
+                p.SplitExcluded = Excluded ? 1 : 0;
+                p.PlaneCount = (uint)m_PlaneCount;
+                for (int i = 0; i < m_PlaneCount; i++) p.Planes[i] = NativePlane.From(in m_Planes[i]);
+                p.CheckCascade = m_CheckCascade ? 1 : 0;
+                p.CascadeSplit = m_Split;
+                p.CascadeExclusionMask = m_ExclusionMask;
+                p.CascadeRight = m_Right;
+                p.CascadeUp = m_Up;
+                p.CascadeAlong = m_Along;
+                if (m_CheckCascade && m_Frustum != null)
+                {
+                    for (int i = 0; i < 6 && i < m_Frustum.Length; i++) p.ShadowFrustum[i] = NativePlane.From(in m_Frustum[i]);
+                    for (int s = 0; s <= m_Split && s < MaxCascades; s++)
+                    {
+                        p.CascadeSpheres[s] = m_CascadeSpheres[s];
+                        p.CascadeProjected[s] = m_CascadeProjected[s];
+                        p.CascadeBlend[s] = m_CascadeBlend[s];
+                    }
+                }
+                bool anyDist = false;
+                var camDists = m_CameraDistances != null ? m_CameraDistances.AsSpan() : ReadOnlySpan<float>.Empty;
+                for (int layer = 0; layer < 32; layer++)
+                {
+                    float d = EffectiveLayerDistance(camDists, m_ShadowLight, layer);
+                    p.EffectiveLayerDistances[layer] = d;
+                    if (d != 0f) anyDist = true;
+                }
+                p.HasLayerDistances = anyDist ? 1 : 0;
+                p.LayerCullSpherical = m_Spherical ? 1 : 0;
+                p.CamPos = m_CamPos;
+                p.CamForward = m_CamForward;
+            }
+
             internal bool Sees(in Bounds bounds, int layer, bool checkLayerDistance)
             {
                 if (!Measured) return true;
@@ -443,7 +479,6 @@ namespace Unbound.Runtime
                 : SweepTowardLight(faces, corners, s_Edges, center, position, true, hullBuf);
             ReadOnlySpan<Plane> hull = hullBuf.Slice(0, hullCount);
 
-            bool any = false;
             int mask = light.cullingMask;
             bool checkLayer = Compat.RenderingMeasured;
             var camDistances = checkLayer ? data.LayerCullDistancesSnapshot : null;
@@ -452,6 +487,44 @@ namespace Unbound.Runtime
             var camForward = checkLayer ? CameraForward(data) : Vector3.forward;
             float rangeSq = light.range * light.range;
             bool isPoint = light.type == LightType.Point;
+            if (data.UsedNativeCull && RenderRegistry.Renderers.EnsureNativeSynced())
+            {
+                uint combinedMask = data.Parameters.cullingMask & (uint)mask;
+                RenderWorldNative.SyncDynamicRenderers(combinedMask, useCullingBounds: false, prepare: false);
+                var np = new NativeShadowCasterBoundsParams
+                {
+                    CameraCullingMask = data.Parameters.cullingMask,
+                    LightCullingMask = (uint)mask,
+                    Lod = NativeLodParams.From(data.HasCamera, in data.LodParams),
+                    IsPoint = isPoint ? 1 : 0,
+                    LightPos = position,
+                    RangeSq = rangeSq,
+                    VolumePlaneCount = (uint)volumeCount,
+                    HullPlaneCount = (uint)hullCount,
+                    CheckLayerDistance = checkLayer ? 1 : 0,
+                    LayerCullSpherical = spherical ? 1 : 0,
+                    CamPos = camPos,
+                    CamForward = camForward,
+                    TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
+                    BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
+                };
+                for (int i = 0; i < volumeCount; i++) np.VolumePlanes[i] = NativePlane.From(in volume[i]);
+                for (int i = 0; i < hullCount; i++) np.HullPlanes[i] = NativePlane.From(in hull[i]);
+                if (checkLayer)
+                {
+                    var camSpan = camDistances != null ? camDistances.AsSpan() : ReadOnlySpan<float>.Empty;
+                    bool anyDist = false;
+                    for (int layer = 0; layer < 32; layer++)
+                    {
+                        float d = EffectiveLayerDistance(camSpan, light, layer);
+                        np.EffectiveLayerDistances[layer] = d;
+                        if (d != 0f) anyDist = true;
+                    }
+                    if (!anyDist) np.CheckLayerDistance = 0;
+                }
+                return RenderWorldNative.ComputeShadowCasterBounds(in np, out bounds);
+            }
+            bool any = false;
             foreach (var renderer in data.Renderers)
             {
                 if (!renderer || renderer.shadowCastingMode == ShadowCastingMode.Off) continue;

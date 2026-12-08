@@ -17,6 +17,7 @@ namespace UnityEngine
         /// of the public instance ID and retained when the source scene is unloaded.</summary>
         internal long m_CreationOrder;
         internal int m_Layer;
+        internal bool m_HasRenderWorldComponent;
         internal string m_Tag = "Untagged";
         internal uint m_TagIndex;
         internal bool m_HasTagIndex = true;
@@ -148,6 +149,7 @@ namespace UnityEngine
             var t = (Transform)ComponentFactory.Create(type, this);
             m_Transform = t;
             m_Components.Insert(0, t);
+            t.SyncRenderWorldLink();
             return t;
         }
 
@@ -193,9 +195,12 @@ namespace UnityEngine
                 if (m_Layer == value) return;
                 m_Layer = value;
                 UnityEditor.EditorUtility.MarkObjectDirty(this);
-                // A renderer's layer is its own data (GPU-driven rendering filters by it).
+                // A renderer's layer is its own data (GPU-driven rendering and native RenderWorld filter by it).
                 for (int i = 0; i < m_Components.Count; i++)
+                {
                     if (m_Components[i] is Renderer renderer) renderer.Dirty();
+                    else if (m_Components[i] is Terrain terrain && terrain.Renderer is { } terrainRenderer) terrainRenderer.Dirty();
+                }
             }
         }
 
