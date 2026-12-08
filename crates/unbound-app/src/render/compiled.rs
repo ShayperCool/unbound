@@ -5567,6 +5567,372 @@ mod tests {
         assert_eq!(uncached_zb, cached.zbuffer_params);
     }
 
+    #[test]
+    fn override_dedup_and_instanced_sharing_and_templates_match_fill() {
+        let binding = |offset, size| unbound_shaders::UniformBinding { offset, size };
+        let program = Compiled {
+            vertex: String::new(),
+            fragment: String::new(),
+            vertex_entry: String::new(),
+            fragment_entry: String::new(),
+            instanced_properties: vec!["_Cut".into()],
+            mesh_instance_stride: Some(0),
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniforms: vec![
+                uniform("unity_ObjectToWorld", 0, 4, 4),
+                uniform("_Cut", 64, 1, 1),
+                uniform("unity_MatrixVP", 256, 4, 4),
+                uniform("_Glob", 320, 1, 1),
+                uniform("_Mat", 512, 1, 1),
+            ],
+            uniform_size: 528,
+            uniform_bindings: vec![binding(0, 80), binding(256, 80), binding(512, 16)],
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            blocks: Vec::new(),
+            extra_vertex_inputs: false,
+            vertex_inputs: false,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+        };
+        let plan: Vec<Source> = program
+            .uniforms
+            .iter()
+            .map(|u| Source::of(&u.name))
+            .collect();
+        let by_name: rustc_hash::FxHashMap<String, u32> = program
+            .uniforms
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.name.clone(), i as u32))
+            .collect();
+        let layout = ProgramBindings::of(&program, &plan);
+        let mut material = Material::default();
+        material
+            .properties
+            .push(("_Mat".into(), PropertyValue::Float(4.0)));
+        material
+            .properties
+            .push(("_Cut".into(), PropertyValue::Float(0.25)));
+        let lab = ShaderLab::default();
+        let block = material_block(&program, &plan, &layout, &material, &lab, false);
+        let globals = vec![("_Glob".into(), PropertyValue::Float(7.5))];
+        let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        globals_index.refresh(&globals);
+        let size = |_: &str| None;
+        let cb = |_: &str| None;
+        let ident = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let base_values = DrawValues {
+            gizmo_draw: false,
+            default_rendering_layer: 1,
+            color: [1.0; 4],
+            sprite_color: [1.0; 4],
+            model: ident,
+            view: ident,
+            proj: ident,
+            gpu_proj: ident,
+            flipped: false,
+            reversed_z: true,
+            camera_view: ident,
+            camera_proj: ident,
+            camera_clip_planes: None,
+            screen: [640.0, 480.0],
+            time: 1.0,
+            linear: false,
+            material: &material,
+            overrides: &[],
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 1,
+            textures_generation: 1,
+            main_texture_handle: 0,
+            texture_size: &size,
+            constant_buffer: &cb,
+            instance: None,
+            instance_empty: false,
+            element: None,
+        };
+        let cam = CachedCamera::compute(1, CameraInput::from_values(&base_values), &base_values);
+        let mut caches = UniformCaches::default();
+
+        // Non-instanced draw and MeshInstance replay draws share non-per-draw binding 1.
+        let mut model_b = ident;
+        model_b[12] = 5.0;
+        let inst0 = DrawValues {
+            model: model_b,
+            instance: Some(0),
+            ..base_values
+        };
+        let inst1 = DrawValues {
+            model: model_b,
+            instance: Some(1),
+            ..base_values
+        };
+        let d_base = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &by_name,
+            &layout,
+            Some(&block),
+            &base_values,
+            &cam,
+            &mut caches,
+        );
+        let d_i0 = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &by_name,
+            &layout,
+            Some(&block),
+            &inst0,
+            &cam,
+            &mut caches,
+        );
+        let d_i1 = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &by_name,
+            &layout,
+            Some(&block),
+            &inst1,
+            &cam,
+            &mut caches,
+        );
+        assert_eq!(
+            d_base.offsets[1], d_i0.offsets[1],
+            "MeshInstance replay draw must share non-per-draw binding 1"
+        );
+        assert_eq!(d_base.offsets[1], d_i1.offsets[1]);
+        assert_ne!(
+            d_base.offsets[0], d_i0.offsets[0],
+            "per-draw model binding 0 must stay distinct"
+        );
+
+        // Simple override dedup (Fast Path 3): identical `_Glob` overrides share binding 1,
+        // while a distinct override value gets its own binding 1 offset.
+        let ov_a = vec![("_Glob".into(), PropertyValue::Float(12.25))];
+        let ov_b = vec![("_Glob".into(), PropertyValue::Float(99.5))];
+        let v_ov_a1 = DrawValues {
+            overrides: &ov_a,
+            ..base_values
+        };
+        let v_ov_a2 = DrawValues {
+            model: model_b,
+            overrides: &ov_a,
+            ..base_values
+        };
+        let v_ov_b = DrawValues {
+            overrides: &ov_b,
+            ..base_values
+        };
+        let d_a1 = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &by_name,
+            &layout,
+            Some(&block),
+            &v_ov_a1,
+            &cam,
+            &mut caches,
+        );
+        let d_a2 = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &by_name,
+            &layout,
+            Some(&block),
+            &v_ov_a2,
+            &cam,
+            &mut caches,
+        );
+        let d_b = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &by_name,
+            &layout,
+            Some(&block),
+            &v_ov_b,
+            &cam,
+            &mut caches,
+        );
+        assert_ne!(d_a1.offsets[1], d_base.offsets[1]);
+        assert_eq!(
+            d_a1.offsets[1], d_a2.offsets[1],
+            "identical simple draw overrides on non-per-draw binding must deduplicate"
+        );
+        assert_ne!(
+            d_a1.offsets[1], d_b.offsets[1],
+            "distinct draw overrides must not collide"
+        );
+        assert!(
+            caches.binding_templates.len() <= 3,
+            "expected bounded pass-wide templates, got {}",
+            caches.binding_templates.len()
+        );
+
+        // Every draw's packed bindings must match `fill()` bit-for-bit.
+        for (label, vals, offs) in [
+            ("base", &base_values, d_base),
+            ("inst0", &inst0, d_i0),
+            ("inst1", &inst1, d_i1),
+            ("ov_a1", &v_ov_a1, d_a1),
+            ("ov_a2", &v_ov_a2, d_a2),
+            ("ov_b", &v_ov_b, d_b),
+        ] {
+            let mut expected = vec![0u8; program.uniform_size as usize];
+            fill(&program, &plan, vals, &mut expected);
+            let mut actual = vec![0u8; program.uniform_size as usize];
+            for (k, bp) in layout.bindings.iter().enumerate() {
+                let src_start = offs.offsets[k] as usize;
+                let dst_start = bp.offset as usize;
+                let len = bp.size as usize;
+                actual[dst_start..dst_start + len]
+                    .copy_from_slice(&caches.data[src_start..src_start + len]);
+            }
+            assert_eq!(actual, expected, "bit mismatch for {label}");
+        }
+    }
+
+    #[test]
+    fn huge_draw_batch_grows_uniform_slab_without_overflow_or_corruption() {
+        const DRAWS: usize = 12_000;
+        let binding = |offset, size| unbound_shaders::UniformBinding { offset, size };
+        let program = Compiled {
+            vertex: String::new(),
+            fragment: String::new(),
+            vertex_entry: String::new(),
+            fragment_entry: String::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniforms: vec![
+                uniform("unity_ObjectToWorld", 0, 4, 4),
+                uniform("_Glob", 256, 1, 1),
+            ],
+            uniform_size: 272,
+            uniform_bindings: vec![binding(0, 64), binding(256, 16)],
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            blocks: Vec::new(),
+            extra_vertex_inputs: false,
+            vertex_inputs: false,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+        };
+        let plan: Vec<Source> = program
+            .uniforms
+            .iter()
+            .map(|u| Source::of(&u.name))
+            .collect();
+        let by_name: rustc_hash::FxHashMap<String, u32> = program
+            .uniforms
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.name.clone(), i as u32))
+            .collect();
+        let layout = ProgramBindings::of(&program, &plan);
+        let material = Material::default();
+        let lab = ShaderLab::default();
+        let block = material_block(&program, &plan, &layout, &material, &lab, false);
+        let globals = vec![("_Glob".into(), PropertyValue::Float(3.25))];
+        let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        globals_index.refresh(&globals);
+        let size = |_: &str| None;
+        let cb = |_: &str| None;
+        let ident = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let mut values = DrawValues {
+            gizmo_draw: false,
+            default_rendering_layer: 1,
+            color: [1.0; 4],
+            sprite_color: [1.0; 4],
+            model: ident,
+            view: ident,
+            proj: ident,
+            gpu_proj: ident,
+            flipped: false,
+            reversed_z: true,
+            camera_view: ident,
+            camera_proj: ident,
+            camera_clip_planes: None,
+            screen: [1280.0, 720.0],
+            time: 0.5,
+            linear: false,
+            material: &material,
+            overrides: &[],
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 1,
+            textures_generation: 1,
+            main_texture_handle: 0,
+            texture_size: &size,
+            constant_buffer: &cb,
+            instance: None,
+            instance_empty: false,
+            element: None,
+        };
+        let cam = CachedCamera::compute(1, CameraInput::from_values(&values), &values);
+        let mut caches = UniformCaches::default();
+        let mut recorded = Vec::with_capacity(DRAWS);
+        for i in 0..DRAWS {
+            values.model[12] = i as f32;
+            let offs = push_program_uniforms(
+                0,
+                &program,
+                &plan,
+                &by_name,
+                &layout,
+                Some(&block),
+                &values,
+                &cam,
+                &mut caches,
+            );
+            for k in 0..offs.count as usize {
+                assert_eq!(offs.offsets[k] as u64 % DRAW_SLOT, 0);
+            }
+            recorded.push(offs);
+        }
+        // Shared binding 1 must reuse one slot across all 12,000 draws.
+        let shared_b1 = recorded[0].offsets[1];
+        for (i, offs) in recorded.iter().enumerate() {
+            assert_eq!(offs.offsets[1], shared_b1);
+            let tx_off = offs.offsets[0] as usize + 12 * 4;
+            let tx = f32::from_le_bytes(caches.data[tx_off..tx_off + 4].try_into().unwrap());
+            assert_eq!(tx, i as f32, "corrupted model translation at draw {i}");
+        }
+    }
+
     const BOUND: [u8; 16] = {
         let (a, b) = (7.0f32.to_le_bytes(), 8.0f32.to_le_bytes());
         [

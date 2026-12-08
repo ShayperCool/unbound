@@ -11467,4 +11467,203 @@ mod tests {
             assert!(hub.wait(id, || renderer.flush_deferred()).is_some());
         }
     }
+
+    #[test]
+    fn staging_ring_reuses_chunks_and_preserves_data_across_frames() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        const BYTES: usize = 16 * 1024;
+        renderer.execute(vec![
+            Command::CreateBuffer {
+                handle: 501,
+                size: BYTES as u64,
+                usage: 0,
+            },
+            Command::CreateBuffer {
+                handle: 502,
+                size: BYTES as u64,
+                usage: 0,
+            },
+        ]);
+
+        for frame in 1u32..=12 {
+            let payload: Vec<u8> = (0..BYTES / 4)
+                .flat_map(|i| (frame * 10_000 + i as u32).to_le_bytes())
+                .collect();
+            renderer.execute(vec![
+                Command::BeginFrame {
+                    screen_width: 16,
+                    screen_height: 16,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::BufferData {
+                    handle: 501,
+                    offset: 0,
+                    data: payload.clone(),
+                },
+                Command::CopyBuffer {
+                    source: 501,
+                    source_offset: 0,
+                    destination: 502,
+                    destination_offset: 0,
+                    size: BYTES as u64,
+                },
+                Command::EndFrame,
+            ]);
+            let readback = renderer
+                .read_buffer(502, 0, BYTES as u64)
+                .expect("readback destination buffer");
+            assert_eq!(
+                readback, payload,
+                "staging ring corruption on frame {frame}"
+            );
+        }
+        assert!(
+            renderer.staging_ring.allocations() <= 4,
+            "StagingRing should reuse chunks across frames, got {} allocations for 12 frames",
+            renderer.staging_ring.allocations()
+        );
+    }
+
+    #[test]
+    fn post_end_frame_offscreen_work_coalesces_across_begin_frame_with_readback_order() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let hub = renderer.readback_hub();
+        renderer.execute(vec![
+            Command::CreateBuffer {
+                handle: 601,
+                size: 16,
+                usage: 0,
+            },
+            Command::CreateBuffer {
+                handle: 602,
+                size: 16,
+                usage: 0,
+            },
+            Command::CreateBuffer {
+                handle: 603,
+                size: 16,
+                usage: 0,
+            },
+        ]);
+
+        // Complete frame 1 touching the screen so `screen_touched == true`, while
+        // `screen_in_pending_batch` resets to `false` on flush.
+        renderer.execute(vec![
+            Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: vec![],
+            },
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [0.25, 0.5, 0.75, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+            Command::EndFrame,
+        ]);
+        assert!(renderer.screen_touched);
+        assert!(!renderer.screen_in_pending_batch);
+        let submits_after_f1 = renderer.submit_count();
+
+        // Offscreen work queued after Frame 1's EndFrame and before Frame 2's BeginFrame.
+        let pattern: Vec<u8> = [0x11223344u32, 0x55667788, 0x99AABBCC, 0xDDEEFF00]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        renderer.execute(vec![
+            Command::BufferData {
+                handle: 601,
+                offset: 0,
+                data: pattern.clone(),
+            },
+            Command::CopyBuffer {
+                source: 601,
+                source_offset: 0,
+                destination: 602,
+                destination_offset: 0,
+                size: 16,
+            },
+        ]);
+        assert_eq!(renderer.submit_count(), submits_after_f1);
+
+        // Frame 2 begins, chains a copy from 602 -> 603, enqueues async readback, and ends.
+        renderer.execute(vec![
+            Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 0,
+                fixed_game_view: false,
+            },
+            Command::CopyBuffer {
+                source: 602,
+                source_offset: 0,
+                destination: 603,
+                destination_offset: 0,
+                size: 16,
+            },
+        ]);
+        assert_eq!(
+            renderer.submit_count(),
+            submits_after_f1,
+            "post-EndFrame offscreen work must coalesce into Frame 2 instead of flushing at BeginFrame"
+        );
+        let rb_id = hub.allocate_queued();
+        renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Buffer {
+            id: rb_id,
+            handle: 603,
+            offset: 0,
+            size: 16,
+        });
+        renderer.execute(vec![Command::EndFrame]);
+        assert_eq!(
+            renderer.submit_count(),
+            submits_after_f1 + 1,
+            "coalesced pre-BeginFrame work + Frame 2 + async readback must submit in one batch"
+        );
+        let got = hub
+            .wait(rb_id, || renderer.flush_deferred())
+            .expect("async readback must complete");
+        assert_eq!(got, pattern);
+    }
+
+    #[test]
+    fn draw_color_uniform_deduplicates_identical_tints_and_separates_distinct_tints() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        renderer.reset_pending_batch();
+        let w1 = renderer.push_draw_color_uniform([1.0, 1.0, 1.0, 1.0]);
+        let w2 = renderer.push_draw_color_uniform([1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(w1, w2);
+
+        let a1 = renderer.push_draw_color_uniform([0.5, 0.25, 0.75, 1.0]);
+        let a2 = renderer.push_draw_color_uniform([0.5, 0.25, 0.75, 1.0]);
+        let b = renderer.push_draw_color_uniform([0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(a1, a2);
+        assert_ne!(w1, a1);
+        assert_ne!(a1, b);
+        assert_eq!(renderer.uniforms.len(), 3);
+        assert_eq!(renderer.uniforms[0].color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(renderer.uniforms[1].color, [0.5, 0.25, 0.75, 1.0]);
+        assert_eq!(renderer.uniforms[2].color, [0.1, 0.2, 0.3, 0.4]);
+
+        renderer.reset_pending_batch();
+        assert!(renderer.uniforms.is_empty());
+        assert!(renderer.white_draw_uniform.is_none());
+        assert!(renderer.draw_color_uniforms.is_empty());
+    }
 }
