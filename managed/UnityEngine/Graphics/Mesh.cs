@@ -2054,6 +2054,8 @@ namespace UnityEngine
         /// <summary>Sends the mesh to the renderer when it changed; returns its handle.</summary>
         internal unsafe ulong Sync()
         {
+            if (!m_Dirty && m_Handle != 0 && m_GraphicsVertexBuffers == null && m_GraphicsSources == null && !m_GraphicsBindingDirty)
+                return m_Handle;
             if (m_DeferredModel)
             {
                 if (m_Handle == 0) m_Handle = RenderHandles.Next();

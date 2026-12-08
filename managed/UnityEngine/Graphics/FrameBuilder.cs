@@ -33,7 +33,27 @@ namespace Unbound.Runtime
             internal bool StripShadowPass;
             internal bool StripShadowSrp;
             internal Light StripShadowLight;
-            internal Matrix4x4 StripShadowView;
+            internal Matrix4x4 m_StripShadowView;
+            internal bool m_StripShadowViewValid;
+            internal Matrix4x4 StripShadowView
+            {
+                get
+                {
+                    if (!m_StripShadowViewValid)
+                    {
+                        m_StripShadowView = StripShadowLight != null
+                            ? Matrix4x4.TRS(StripShadowLight.transform.position, StripShadowLight.transform.rotation, Vector3.one).inverseDoublePrecision
+                            : Matrix4x4.identity;
+                        m_StripShadowViewValid = true;
+                    }
+                    return m_StripShadowView;
+                }
+                set
+                {
+                    m_StripShadowView = value;
+                    m_StripShadowViewValid = true;
+                }
+            }
             internal Matrix4x4 Projection;
             internal Rect Viewport;
             internal bool Orthographic;
@@ -99,6 +119,7 @@ namespace Unbound.Runtime
                 internal bool HasDisabledPasses;
             }
 
+            [StructLayout(LayoutKind.Sequential)]
             internal struct QueueDistKey
             {
                 internal int Queue;
@@ -106,6 +127,7 @@ namespace Unbound.Runtime
                 internal int Index;
             }
 
+            [StructLayout(LayoutKind.Sequential)]
             internal struct GeneralSortKey
             {
                 internal int SortingLayer;
@@ -169,6 +191,7 @@ namespace Unbound.Runtime
                 StripShadowLight = null;
                 StripShadowPass = false;
                 StripShadowSrp = false;
+                m_StripShadowViewValid = false;
                 CanvasCopies = 1;
             }
         }
@@ -251,6 +274,30 @@ namespace Unbound.Runtime
             s_ListScratchPool.Push(scratch);
         }
 
+        internal static ContextScope RentContextForRendererList(Camera camera, in SortingSettings sorting, int canvasCopies)
+        {
+            var context = s_ContextPool.Count > 0 ? s_ContextPool.Pop() : new CameraContext();
+            context.Camera = camera;
+            var view = sorting.worldToCameraMatrix;
+            context.Position = sorting.cameraPosition;
+            context.Forward = -new Vector3(view.m20, view.m21, view.m22);
+            context.View = camera.worldToCameraMatrix;
+            context.StripShadowPass = false;
+            context.StripShadowSrp = false;
+            context.StripShadowLight = null;
+            context.m_StripShadowViewValid = false;
+            context.Projection = camera.projectionMatrix;
+            context.Viewport = camera.pixelRect;
+            context.Orthographic = camera.orthographic;
+            context.NearClip = camera.nearClipPlane;
+            context.FarClip = camera.farClipPlane;
+            context.FieldOfView = camera.fieldOfView;
+            context.CanvasCopies = canvasCopies;
+            context.Metric = sorting.distanceMetric;
+            context.Axis = sorting.customAxis;
+            return new ContextScope(context);
+        }
+
         internal readonly struct StripShadowScope : IDisposable
         {
             readonly CameraContext m_Context;
@@ -258,6 +305,7 @@ namespace Unbound.Runtime
             readonly bool m_PreviousSrp;
             readonly Light m_PreviousLight;
             readonly Matrix4x4 m_PreviousView;
+            readonly bool m_PreviousViewValid;
 
             internal StripShadowScope(CameraContext context, bool shadows, Light light, bool srp = false)
             {
@@ -265,14 +313,14 @@ namespace Unbound.Runtime
                 m_PreviousPass = context.StripShadowPass;
                 m_PreviousSrp = context.StripShadowSrp;
                 m_PreviousLight = context.StripShadowLight;
-                m_PreviousView = context.StripShadowView;
+                m_PreviousView = context.m_StripShadowView;
+                m_PreviousViewValid = context.m_StripShadowViewValid;
                 context.StripShadowPass = shadows;
                 context.StripShadowSrp = shadows && srp;
                 context.StripShadowLight = light;
-                // Strip casters face the light's unscaled axes, with positive forward z.
-                context.StripShadowView = light != null
-                    ? Matrix4x4.TRS(light.transform.position, light.transform.rotation, Vector3.one).inverseDoublePrecision
-                    : Matrix4x4.identity;
+                // Strip casters face the light's unscaled axes, with positive forward z (computed
+                // lazily on first access in CameraContext.StripShadowView).
+                context.m_StripShadowViewValid = false;
             }
 
             public void Dispose()
@@ -280,7 +328,8 @@ namespace Unbound.Runtime
                 m_Context.StripShadowPass = m_PreviousPass;
                 m_Context.StripShadowSrp = m_PreviousSrp;
                 m_Context.StripShadowLight = m_PreviousLight;
-                m_Context.StripShadowView = m_PreviousView;
+                m_Context.m_StripShadowView = m_PreviousView;
+                m_Context.m_StripShadowViewValid = m_PreviousViewValid;
             }
         }
 
@@ -1461,9 +1510,9 @@ namespace Unbound.Runtime
         {
             // The draws' merged properties live until the list is written.
             using var pooled = DrawPropertyPool.Begin();
-            using var contextScope = RentContext(data.Camera);
+            var sorting = drawing.sortingSettings;
+            using var contextScope = RentContextForRendererList(data.Camera, in sorting, data.CanvasCopies);
             var context = contextScope.Context;
-            context.CanvasCopies = data.CanvasCopies;
             var stripLight = shadows.HasValue && shadowLight >= 0 && shadowLight < data.Lights.Length
                 ? data.Lights[shadowLight].light : null;
             ShadowCasterCulling.SplitCullContext splitCull = default;
@@ -1475,13 +1524,6 @@ namespace Unbound.Runtime
             }
             using var stripShadows = new StripShadowScope(context, shadows.HasValue, stripLight, srp: true);
             SpriteMasking.Begin(data.Camera, context);
-            var sorting = drawing.sortingSettings;
-            context.Position = sorting.cameraPosition;
-            var view = sorting.worldToCameraMatrix;
-            context.Forward = -new Vector3(view.m20, view.m21, view.m22);
-            // The list's own metric (a 2D renderer passes its transparency sort settings).
-            context.Metric = sorting.distanceMetric;
-            context.Axis = sorting.customAxis;
 
             var scratch = RentListScratch();
             var prevScratch = s_ActiveListScratch;
@@ -1766,6 +1808,7 @@ namespace Unbound.Runtime
                 if (overrideMaterial != null) ScriptableRenderContext.ObserveQueuedProfilerMaterial(overrideMaterial);
                 Material lastSyncedMat = null;
                 ulong lastSyncedHandle = 0;
+                var syncItems = CollectionsMarshal.AsSpan(listItems);
                 for (int i = 0; i < count; i++)
                 {
                     if (overrideMaterial != null)
@@ -1773,7 +1816,7 @@ namespace Unbound.Runtime
                         materialHandles[i] = overrideHandle;
                         continue;
                     }
-                    var mat = listItems[order[i]].Material;
+                    var mat = syncItems[order[i]].Material;
                     if (overrideShader != null)
                         materialHandles[i] = ReplacementMaterial(mat, overrideShader).Sync(profileDraw: false);
                     else if (ReferenceEquals(mat, lastSyncedMat))
@@ -2538,80 +2581,102 @@ namespace Unbound.Runtime
         static CameraContext.QueueDistKey[] s_FallbackQueueDistKeys = new CameraContext.QueueDistKey[64];
         static CameraContext.GeneralSortKey[] s_FallbackGeneralSortKeys = new CameraContext.GeneralSortKey[64];
 
-        readonly struct QueueFrontToBackComparer : IComparer<CameraContext.QueueDistKey>
+        [StructLayout(LayoutKind.Sequential)]
+        struct QueueFrontToBackKey : IComparable<QueueFrontToBackKey>
         {
-            public int Compare(CameraContext.QueueDistKey a, CameraContext.QueueDistKey b)
+            internal int Queue;
+            internal float Distance;
+            internal int Index;
+
+            public int CompareTo(QueueFrontToBackKey other)
             {
-                int c = a.Queue.CompareTo(b.Queue);
+                int c = Queue.CompareTo(other.Queue);
                 if (c != 0) return c;
-                c = a.Distance.CompareTo(b.Distance);
-                return c != 0 ? c : a.Index.CompareTo(b.Index);
+                c = Distance.CompareTo(other.Distance);
+                return c != 0 ? c : Index.CompareTo(other.Index);
             }
         }
 
-        readonly struct QueueBackToFrontComparer : IComparer<CameraContext.QueueDistKey>
+        [StructLayout(LayoutKind.Sequential)]
+        struct QueueBackToFrontKey : IComparable<QueueBackToFrontKey>
         {
-            public int Compare(CameraContext.QueueDistKey a, CameraContext.QueueDistKey b)
+            internal int Queue;
+            internal float Distance;
+            internal int Index;
+
+            public int CompareTo(QueueBackToFrontKey other)
             {
-                int c = a.Queue.CompareTo(b.Queue);
+                int c = Queue.CompareTo(other.Queue);
                 if (c != 0) return c;
-                c = b.Distance.CompareTo(a.Distance);
-                return c != 0 ? c : a.Index.CompareTo(b.Index);
+                c = other.Distance.CompareTo(Distance);
+                return c != 0 ? c : Index.CompareTo(other.Index);
             }
         }
 
-        readonly struct GeneralFrontToBackComparer : IComparer<CameraContext.GeneralSortKey>
+        [StructLayout(LayoutKind.Sequential)]
+        struct GeneralFrontToBackKey : IComparable<GeneralFrontToBackKey>
         {
-            public int Compare(CameraContext.GeneralSortKey a, CameraContext.GeneralSortKey b)
+            internal int SortingLayer;
+            internal int SortingOrder;
+            internal int Queue;
+            internal float Distance;
+            internal long Sequence;
+            internal int Index;
+
+            public int CompareTo(GeneralFrontToBackKey other)
             {
-                int c = a.SortingLayer.CompareTo(b.SortingLayer);
+                int c = SortingLayer.CompareTo(other.SortingLayer);
                 if (c != 0) return c;
-                c = a.SortingOrder.CompareTo(b.SortingOrder);
+                c = SortingOrder.CompareTo(other.SortingOrder);
                 if (c != 0) return c;
-                c = a.Queue.CompareTo(b.Queue);
+                c = Queue.CompareTo(other.Queue);
                 if (c != 0) return c;
-                c = a.Distance.CompareTo(b.Distance);
-                return c != 0 ? c : a.Sequence.CompareTo(b.Sequence);
+                c = Distance.CompareTo(other.Distance);
+                return c != 0 ? c : Sequence.CompareTo(other.Sequence);
             }
         }
 
-        readonly struct GeneralBackToFrontComparer : IComparer<CameraContext.GeneralSortKey>
+        [StructLayout(LayoutKind.Sequential)]
+        struct GeneralBackToFrontKey : IComparable<GeneralBackToFrontKey>
         {
-            public int Compare(CameraContext.GeneralSortKey a, CameraContext.GeneralSortKey b)
+            internal int SortingLayer;
+            internal int SortingOrder;
+            internal int Queue;
+            internal float Distance;
+            internal long Sequence;
+            internal int Index;
+
+            public int CompareTo(GeneralBackToFrontKey other)
             {
-                int c = a.SortingLayer.CompareTo(b.SortingLayer);
+                int c = SortingLayer.CompareTo(other.SortingLayer);
                 if (c != 0) return c;
-                c = a.SortingOrder.CompareTo(b.SortingOrder);
+                c = SortingOrder.CompareTo(other.SortingOrder);
                 if (c != 0) return c;
-                c = a.Queue.CompareTo(b.Queue);
+                c = Queue.CompareTo(other.Queue);
                 if (c != 0) return c;
-                c = b.Distance.CompareTo(a.Distance);
-                return c != 0 ? c : a.Sequence.CompareTo(b.Sequence);
+                c = other.Distance.CompareTo(Distance);
+                return c != 0 ? c : Sequence.CompareTo(other.Sequence);
             }
         }
 
-        readonly struct GeneralNoDistanceComparer : IComparer<CameraContext.GeneralSortKey>
+        [StructLayout(LayoutKind.Sequential)]
+        struct GeneralNoDistanceKey : IComparable<GeneralNoDistanceKey>
         {
-            public int Compare(CameraContext.GeneralSortKey a, CameraContext.GeneralSortKey b)
-            {
-                int c = a.SortingLayer.CompareTo(b.SortingLayer);
-                if (c != 0) return c;
-                c = a.SortingOrder.CompareTo(b.SortingOrder);
-                if (c != 0) return c;
-                c = a.Queue.CompareTo(b.Queue);
-                return c != 0 ? c : a.Sequence.CompareTo(b.Sequence);
-            }
-        }
+            internal int SortingLayer;
+            internal int SortingOrder;
+            internal int Queue;
+            internal float Distance;
+            internal long Sequence;
+            internal int Index;
 
-        readonly struct ListIndexComparer : IComparer<int>
-        {
-            readonly List<DrawItem> m_Items;
-            readonly SortingCriteria m_Criteria;
-            internal ListIndexComparer(List<DrawItem> items, SortingCriteria criteria) { m_Items = items; m_Criteria = criteria; }
-            public int Compare(int a, int b)
+            public int CompareTo(GeneralNoDistanceKey other)
             {
-                var span = CollectionsMarshal.AsSpan(m_Items);
-                return CompareForList(in span[a], in span[b], m_Criteria);
+                int c = SortingLayer.CompareTo(other.SortingLayer);
+                if (c != 0) return c;
+                c = SortingOrder.CompareTo(other.SortingOrder);
+                if (c != 0) return c;
+                c = Queue.CompareTo(other.Queue);
+                return c != 0 ? c : Sequence.CompareTo(other.Sequence);
             }
         }
 
@@ -2665,8 +2730,8 @@ namespace Unbound.Runtime
                         ref readonly var it = ref span[idx];
                         keys[i] = new CameraContext.QueueDistKey { Queue = it.Queue, Distance = it.Distance, Index = idx };
                     }
-                    if (frontToBack) keys.Sort(default(QueueFrontToBackComparer));
-                    else keys.Sort(default(QueueBackToFrontComparer));
+                    if (frontToBack) IntroSort(MemoryMarshal.Cast<CameraContext.QueueDistKey, QueueFrontToBackKey>(keys));
+                    else IntroSort(MemoryMarshal.Cast<CameraContext.QueueDistKey, QueueBackToFrontKey>(keys));
                     for (int i = 0; i < n; i++) order[i] = keys[i].Index;
                     return;
                 }
@@ -2687,13 +2752,207 @@ namespace Unbound.Runtime
                         Index = idx,
                     };
                 }
-                if (frontToBack) gkeys.Sort(default(GeneralFrontToBackComparer));
-                else if (backToFront) gkeys.Sort(default(GeneralBackToFrontComparer));
-                else gkeys.Sort(default(GeneralNoDistanceComparer));
+                if (frontToBack) IntroSort(MemoryMarshal.Cast<CameraContext.GeneralSortKey, GeneralFrontToBackKey>(gkeys));
+                else if (backToFront) IntroSort(MemoryMarshal.Cast<CameraContext.GeneralSortKey, GeneralBackToFrontKey>(gkeys));
+                else IntroSort(MemoryMarshal.Cast<CameraContext.GeneralSortKey, GeneralNoDistanceKey>(gkeys));
                 for (int i = 0; i < n; i++) order[i] = gkeys[i].Index;
                 return;
             }
-            order.Sort(new ListIndexComparer(items, criteria));
+            IntroSortIndices(CollectionsMarshal.AsSpan(items), order, criteria);
+        }
+
+        /// <summary>Zero-allocation introsort for index spans using <see cref="CompareForList"/>
+        /// (handles <see cref="SortingGroup"/> hierarchies and <see cref="SortingCriteria.RendererPriority"/>).</summary>
+        static void IntroSortIndices(ReadOnlySpan<DrawItem> items, Span<int> order, SortingCriteria criteria)
+        {
+            if (order.Length <= 1) return;
+            int depthLimit = 2 * (System.Numerics.BitOperations.Log2((uint)order.Length) + 1);
+            IntroSortIndicesCore(items, order, criteria, depthLimit);
+        }
+
+        static void IntroSortIndicesCore(ReadOnlySpan<DrawItem> items, Span<int> order, SortingCriteria criteria, int depthLimit)
+        {
+            while (order.Length > 16)
+            {
+                if (depthLimit == 0)
+                {
+                    HeapSortIndices(items, order, criteria);
+                    return;
+                }
+                depthLimit--;
+                int p = PartitionIndices(items, order, criteria);
+                if (p < order.Length - p - 1)
+                {
+                    IntroSortIndicesCore(items, order.Slice(0, p), criteria, depthLimit);
+                    order = order.Slice(p + 1);
+                }
+                else
+                {
+                    IntroSortIndicesCore(items, order.Slice(p + 1), criteria, depthLimit);
+                    order = order.Slice(0, p);
+                }
+            }
+            InsertionSortIndices(items, order, criteria);
+        }
+
+        static int PartitionIndices(ReadOnlySpan<DrawItem> items, Span<int> order, SortingCriteria criteria)
+        {
+            int hi = order.Length - 1;
+            int mid = hi >> 1;
+            if (CompareForList(in items[order[mid]], in items[order[0]], criteria) < 0) (order[0], order[mid]) = (order[mid], order[0]);
+            if (CompareForList(in items[order[hi]], in items[order[0]], criteria) < 0) (order[0], order[hi]) = (order[hi], order[0]);
+            if (CompareForList(in items[order[hi]], in items[order[mid]], criteria) < 0) (order[mid], order[hi]) = (order[hi], order[mid]);
+            int pivot = order[mid];
+            int right = hi - 1;
+            (order[mid], order[right]) = (order[right], order[mid]);
+            int left = 0;
+            while (left < right)
+            {
+                while (CompareForList(in items[order[++left]], in items[pivot], criteria) < 0) { }
+                while (CompareForList(in items[pivot], in items[order[--right]], criteria) < 0) { }
+                if (left >= right) break;
+                (order[left], order[right]) = (order[right], order[left]);
+            }
+            if (left != hi - 1) (order[left], order[hi - 1]) = (order[hi - 1], order[left]);
+            return left;
+        }
+
+        static void InsertionSortIndices(ReadOnlySpan<DrawItem> items, Span<int> order, SortingCriteria criteria)
+        {
+            for (int i = 1; i < order.Length; i++)
+            {
+                int t = order[i];
+                int j = i - 1;
+                while (j >= 0 && CompareForList(in items[t], in items[order[j]], criteria) < 0)
+                {
+                    order[j + 1] = order[j];
+                    j--;
+                }
+                order[j + 1] = t;
+            }
+        }
+
+        static void HeapSortIndices(ReadOnlySpan<DrawItem> items, Span<int> order, SortingCriteria criteria)
+        {
+            int n = order.Length;
+            for (int i = (n >> 1) - 1; i >= 0; i--) DownHeapIndices(items, order, criteria, i, n);
+            for (int i = n - 1; i > 0; i--)
+            {
+                (order[0], order[i]) = (order[i], order[0]);
+                DownHeapIndices(items, order, criteria, 0, i);
+            }
+        }
+
+        static void DownHeapIndices(ReadOnlySpan<DrawItem> items, Span<int> order, SortingCriteria criteria, int i, int n)
+        {
+            int d = order[i];
+            int half = n >> 1;
+            while (i < half)
+            {
+                int child = (i << 1) + 1;
+                if (child + 1 < n && CompareForList(in items[order[child]], in items[order[child + 1]], criteria) < 0) child++;
+                if (CompareForList(in items[d], in items[order[child]], criteria) >= 0) break;
+                order[i] = order[child];
+                i = child;
+            }
+            order[i] = d;
+        }
+
+        /// <summary>Zero-allocation, JIT-specialized introsort for value-type sort keys.</summary>
+        static void IntroSort<T>(Span<T> keys) where T : struct, IComparable<T>
+        {
+            if (keys.Length <= 1) return;
+            int depthLimit = 2 * (System.Numerics.BitOperations.Log2((uint)keys.Length) + 1);
+            IntroSortCore(keys, depthLimit);
+        }
+
+        static void IntroSortCore<T>(Span<T> keys, int depthLimit) where T : struct, IComparable<T>
+        {
+            while (keys.Length > 16)
+            {
+                if (depthLimit == 0)
+                {
+                    HeapSort(keys);
+                    return;
+                }
+                depthLimit--;
+                int p = Partition(keys);
+                // Recurse on the smaller partition and loop on the larger to bound stack depth to O(log N).
+                if (p < keys.Length - p - 1)
+                {
+                    IntroSortCore(keys.Slice(0, p), depthLimit);
+                    keys = keys.Slice(p + 1);
+                }
+                else
+                {
+                    IntroSortCore(keys.Slice(p + 1), depthLimit);
+                    keys = keys.Slice(0, p);
+                }
+            }
+            InsertionSort(keys);
+        }
+
+        static int Partition<T>(Span<T> keys) where T : struct, IComparable<T>
+        {
+            int hi = keys.Length - 1;
+            int mid = hi >> 1;
+            if (keys[mid].CompareTo(keys[0]) < 0) (keys[0], keys[mid]) = (keys[mid], keys[0]);
+            if (keys[hi].CompareTo(keys[0]) < 0) (keys[0], keys[hi]) = (keys[hi], keys[0]);
+            if (keys[hi].CompareTo(keys[mid]) < 0) (keys[mid], keys[hi]) = (keys[hi], keys[mid]);
+            var pivot = keys[mid];
+            int right = hi - 1;
+            (keys[mid], keys[right]) = (keys[right], keys[mid]);
+            int left = 0;
+            while (left < right)
+            {
+                while (keys[++left].CompareTo(pivot) < 0) { }
+                while (pivot.CompareTo(keys[--right]) < 0) { }
+                if (left >= right) break;
+                (keys[left], keys[right]) = (keys[right], keys[left]);
+            }
+            if (left != hi - 1) (keys[left], keys[hi - 1]) = (keys[hi - 1], keys[left]);
+            return left;
+        }
+
+        static void InsertionSort<T>(Span<T> keys) where T : struct, IComparable<T>
+        {
+            for (int i = 1; i < keys.Length; i++)
+            {
+                var t = keys[i];
+                int j = i - 1;
+                while (j >= 0 && t.CompareTo(keys[j]) < 0)
+                {
+                    keys[j + 1] = keys[j];
+                    j--;
+                }
+                keys[j + 1] = t;
+            }
+        }
+
+        static void HeapSort<T>(Span<T> keys) where T : struct, IComparable<T>
+        {
+            int n = keys.Length;
+            for (int i = (n >> 1) - 1; i >= 0; i--) DownHeap(keys, i, n);
+            for (int i = n - 1; i > 0; i--)
+            {
+                (keys[0], keys[i]) = (keys[i], keys[0]);
+                DownHeap(keys, 0, i);
+            }
+        }
+
+        static void DownHeap<T>(Span<T> keys, int i, int n) where T : struct, IComparable<T>
+        {
+            var d = keys[i];
+            int half = n >> 1;
+            while (i < half)
+            {
+                int child = (i << 1) + 1;
+                if (child + 1 < n && keys[child].CompareTo(keys[child + 1]) < 0) child++;
+                if (d.CompareTo(keys[child]) >= 0) break;
+                keys[i] = keys[child];
+                i = child;
+            }
+            keys[i] = d;
         }
 
         /// <summary>A renderer list's comparison of two draws for its sorting criteria.</summary>

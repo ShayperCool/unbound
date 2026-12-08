@@ -3156,6 +3156,12 @@ namespace UnityEngine
 
         internal unsafe ulong Sync(bool profileDraw = true)
         {
+            if (!m_Dirty && m_Handle != 0 && m_Parent == null && PendingEditorValidation == PendingValidation.None
+                && m_LodEpoch == Shader.s_LodEpoch && m_DestroyedTextureEpoch == Texture.s_DestroyedEpoch)
+            {
+                if (profileDraw) MarkProfilerDrawEmitted();
+                return m_Handle;
+            }
             ValidateDeferredEditorForDraw();
             if (profileDraw) MarkProfilerDrawEmitted();
             if (m_Handle == 0) m_Handle = RenderHandles.Next();
