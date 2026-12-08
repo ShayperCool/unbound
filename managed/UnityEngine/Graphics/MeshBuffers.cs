@@ -271,7 +271,7 @@ namespace UnityEngine
             if (!present) return null;
             if (old != null && old.Length == vertexCount) return old;
             if (vertexCount == 0) return Array.Empty<T>();
-            if (old == null && cached != null && cached.Length == vertexCount)
+            if ((old == null || old.Length == 0) && cached != null && cached.Length == vertexCount)
             {
                 var reused = cached;
                 cached = null;
@@ -518,7 +518,12 @@ namespace UnityEngine
                         var existingRaw = GetPackedChannel(attr);
                         if (existingRaw != null)
                         {
-                            if (fullOverwrite || existingRaw.Descriptor.format != d.format || existingRaw.Descriptor.dimension != d.dimension)
+                            if (fullOverwrite
+                                || existingRaw.Descriptor.format != d.format
+                                || existingRaw.Descriptor.dimension != d.dimension
+                                || existingRaw.Count != m_Vertices.Length
+                                || existingRaw.Bytes == null
+                                || existingRaw.Bytes.Length < (long)last * width)
                                 InvalidatePackedChannel(attr);
                             else
                                 CopyStridedToPacked(srcBase + attrOff, stride, existingRaw.Bytes, first, count, width, contiguous);

@@ -137,6 +137,21 @@ namespace UnityEngine.Tests
                 Assert.Throws<ArgumentException>(() => mesh.SetIndexBufferData(new ushort[1], 0, -1, 1));
                 Assert.Throws<ArgumentException>(() => mesh.SetIndexBufferData(new ushort[2], 0, 5, 2));
                 Assert.Throws<ArgumentOutOfRangeException>(() => mesh.SetVertexBufferData(new Vector3[2], int.MaxValue, 0, 1, 0));
+
+                // Regression: unaligned partial write creating a PackedChannel on Position, then Clear(true)
+                // and grow via SetVertexBufferParams followed by partial aligned SetVertexBufferData must
+                // invalidate stale/undersized PackedChannel without OOB or null deref.
+                mesh.SetVertexBufferParams(2, new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3, 0));
+                mesh.SetVertexBufferData(new byte[] { 0, 0, 0x80, 0x3f }, 0, 4, 4, 0); // unaligned partial write
+                mesh.Clear(true);
+                mesh.SetVertexBufferParams(2, new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3, 0));
+                mesh.SetVertexBufferData(new[] { new Vector3(7f, 8f, 9f) }, 0, 1, 1, 0);
+                Assert.Equal(new Vector3(7f, 8f, 9f), mesh.vertices[1]);
+
+                mesh.SetVertexBufferData(new byte[] { 0, 0, 0x80, 0x3f }, 0, 4, 4, 0); // recreate PackedChannel at len 2
+                mesh.SetVertexBufferParams(5, new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3, 0));
+                mesh.SetVertexBufferData(new[] { new Vector3(11f, 12f, 13f) }, 0, 4, 1, 0); // write into grown tail
+                Assert.Equal(new Vector3(11f, 12f, 13f), mesh.vertices[4]);
             }
             finally
             {
@@ -418,6 +433,20 @@ namespace UnityEngine.Tests
                 var swapped = smr.DrawGeometry(out _);
                 Assert.NotSame(rootedMesh, swapped);
                 Assert.NotEqual(v5, swapped.m_PositionsVersion);
+
+                // Control 10 (P2): Updating source mesh indices on a rooted skin with active GPU buffers
+                // marks GPU index buffer dirty so SyncGraphicsBuffers refreshes index count and data.
+                using (var idxBefore = swapped.GetIndexBuffer())
+                {
+                    Assert.Equal(secondMesh.GetTriangles(0).Length, idxBefore.count);
+                }
+                secondMesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+                SkinnedMeshTests.NextSkinningFrame();
+                swapped = smr.DrawGeometry(out _);
+                using (var idxAfter = swapped.GetIndexBuffer())
+                {
+                    Assert.Equal(3, idxAfter.count);
+                }
             }
             finally
             {
@@ -512,6 +541,45 @@ namespace UnityEngine.Tests
                     Assert.Equal(mesh.vertexCount, selfTarget.vertexCount);
                 }
                 finally { Object.DestroyImmediate(selfTarget); }
+
+                // Regression (P1 #2): Mismatched vertex counts across multi-frame blendshapes never read OOB.
+                var mismatchMesh = new Mesh { vertices = new Vector3[6], normals = new Vector3[6], tangents = new Vector4[6] };
+                try
+                {
+                    mismatchMesh.AddBlendShapeFrame("M", 50f, new Vector3[6], new Vector3[6], new Vector3[6]);
+                    mismatchMesh.vertices = new Vector3[3];
+                    mismatchMesh.AddBlendShapeFrame("M", 100f, new Vector3[3], new Vector3[3], new Vector3[3]);
+                    mismatchMesh.vertices = new Vector3[6];
+                    var vBuf = (Vector3[])mismatchMesh.m_Vertices.Clone();
+                    var nBuf = (Vector3[])mismatchMesh.m_Normals.Clone();
+                    var tBuf = (Vector4[])mismatchMesh.m_Tangents.Clone();
+                    mismatchMesh.AddBlendShapes(new float[] { 75f }, vBuf, nBuf, tBuf);
+                    mismatchMesh.AddBlendShapes(new float[] { 120f }, vBuf, nBuf, tBuf);
+                }
+                finally { Object.DestroyImmediate(mismatchMesh); }
+
+                // Regression (nit #4): BakeMesh on 0-vertex mesh after Clear(true) clears Normal/Tangent attributes.
+                var emptyMesh = new Mesh
+                {
+                    vertices = new[] { Vector3.zero, Vector3.right, Vector3.up },
+                    normals = new[] { Vector3.back, Vector3.back, Vector3.back },
+                    tangents = new[] { new Vector4(1, 0, 0, 1), new Vector4(1, 0, 0, 1), new Vector4(1, 0, 0, 1) },
+                };
+                var emptyBaked = new Mesh();
+                try
+                {
+                    emptyMesh.Clear(true);
+                    smr.sharedMesh = emptyMesh;
+                    smr.BakeMesh(emptyBaked, useScale: false);
+                    Assert.Equal(0, emptyBaked.vertexCount);
+                    Assert.False(emptyBaked.HasVertexAttribute(VertexAttribute.Normal));
+                    Assert.False(emptyBaked.HasVertexAttribute(VertexAttribute.Tangent));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(emptyBaked);
+                    Object.DestroyImmediate(emptyMesh);
+                }
             }
             finally
             {

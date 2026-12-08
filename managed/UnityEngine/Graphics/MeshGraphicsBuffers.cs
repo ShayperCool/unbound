@@ -192,6 +192,8 @@ namespace UnityEngine
             m_IndexFormat = source.m_IndexFormat;
             m_IndexBuffer = source.m_IndexBuffer;
             m_SubMeshes.Clear(); m_SubMeshes.AddRange(source.m_SubMeshes);
+            m_GraphicsDirtyIndices = true;
+            m_GraphicsBuffersDirty = true;
             SetGraphicsSource(1,source,0,true);
         }
 

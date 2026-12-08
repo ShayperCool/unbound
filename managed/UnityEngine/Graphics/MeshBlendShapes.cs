@@ -193,41 +193,55 @@ namespace UnityEngine
 
         static unsafe void AddSingleFrame(BlendShapeFrame a, float wa, Vector3[] vertices, Vector3[] normals, Vector4[] tangents)
         {
-            int count = vertices.Length;
-            fixed (Vector3* dstV = vertices, srcV = a.Vertices)
+            if (a.Vertices != null)
             {
-                for (int i = 0; i < count; i++)
+                int vCount = Math.Min(vertices.Length, a.Vertices.Length);
+                if (vCount > 0)
                 {
-                    var d = srcV[i];
-                    dstV[i].x += d.x * wa;
-                    dstV[i].y += d.y * wa;
-                    dstV[i].z += d.z * wa;
+                    fixed (Vector3* dstV = vertices, srcV = a.Vertices)
+                    {
+                        for (int i = 0; i < vCount; i++)
+                        {
+                            var d = srcV[i];
+                            dstV[i].x += d.x * wa;
+                            dstV[i].y += d.y * wa;
+                            dstV[i].z += d.z * wa;
+                        }
+                    }
                 }
             }
             if (normals != null && a.Normals != null)
             {
-                fixed (Vector3* dstN = normals, srcN = a.Normals)
+                int nCount = Math.Min(normals.Length, a.Normals.Length);
+                if (nCount > 0)
                 {
-                    for (int i = 0; i < count; i++)
+                    fixed (Vector3* dstN = normals, srcN = a.Normals)
                     {
-                        var d = srcN[i];
-                        dstN[i].x += d.x * wa;
-                        dstN[i].y += d.y * wa;
-                        dstN[i].z += d.z * wa;
+                        for (int i = 0; i < nCount; i++)
+                        {
+                            var d = srcN[i];
+                            dstN[i].x += d.x * wa;
+                            dstN[i].y += d.y * wa;
+                            dstN[i].z += d.z * wa;
+                        }
                     }
                 }
             }
             if (tangents != null && a.Tangents != null)
             {
-                fixed (Vector4* dstT = tangents)
-                fixed (Vector3* srcT = a.Tangents)
+                int tCount = Math.Min(tangents.Length, a.Tangents.Length);
+                if (tCount > 0)
                 {
-                    for (int i = 0; i < count; i++)
+                    fixed (Vector4* dstT = tangents)
+                    fixed (Vector3* srcT = a.Tangents)
                     {
-                        var d = srcT[i];
-                        dstT[i].x += d.x * wa;
-                        dstT[i].y += d.y * wa;
-                        dstT[i].z += d.z * wa;
+                        for (int i = 0; i < tCount; i++)
+                        {
+                            var d = srcT[i];
+                            dstT[i].x += d.x * wa;
+                            dstT[i].y += d.y * wa;
+                            dstT[i].z += d.z * wa;
+                        }
                     }
                 }
             }
@@ -235,57 +249,75 @@ namespace UnityEngine
 
         static unsafe void AddTwoFrames(BlendShapeFrame a, float wa, BlendShapeFrame b, float wb, Vector3[] vertices, Vector3[] normals, Vector4[] tangents)
         {
-            int count = vertices.Length;
-            fixed (Vector3* dstV = vertices, srcVA = a.Vertices, srcVB = b.Vertices)
+            if (a.Vertices != null && b.Vertices != null)
             {
-                for (int i = 0; i < count; i++)
+                int vCount = Math.Min(vertices.Length, Math.Min(a.Vertices.Length, b.Vertices.Length));
+                if (vCount > 0)
                 {
-                    var da = srcVA[i];
-                    var db = srcVB[i];
-                    dstV[i].x += da.x * wa + db.x * wb;
-                    dstV[i].y += da.y * wa + db.y * wb;
-                    dstV[i].z += da.z * wa + db.z * wb;
+                    fixed (Vector3* dstV = vertices, srcVA = a.Vertices, srcVB = b.Vertices)
+                    {
+                        for (int i = 0; i < vCount; i++)
+                        {
+                            var da = srcVA[i];
+                            var db = srcVB[i];
+                            dstV[i].x += da.x * wa + db.x * wb;
+                            dstV[i].y += da.y * wa + db.y * wb;
+                            dstV[i].z += da.z * wa + db.z * wb;
+                        }
+                    }
                 }
             }
             if (normals != null)
             {
                 if (a.Normals != null && b.Normals != null)
                 {
-                    fixed (Vector3* dstN = normals, srcNA = a.Normals, srcNB = b.Normals)
+                    int nCount = Math.Min(normals.Length, Math.Min(a.Normals.Length, b.Normals.Length));
+                    if (nCount > 0)
                     {
-                        for (int i = 0; i < count; i++)
+                        fixed (Vector3* dstN = normals, srcNA = a.Normals, srcNB = b.Normals)
                         {
-                            var da = srcNA[i];
-                            var db = srcNB[i];
-                            dstN[i].x += da.x * wa + db.x * wb;
-                            dstN[i].y += da.y * wa + db.y * wb;
-                            dstN[i].z += da.z * wa + db.z * wb;
+                            for (int i = 0; i < nCount; i++)
+                            {
+                                var da = srcNA[i];
+                                var db = srcNB[i];
+                                dstN[i].x += da.x * wa + db.x * wb;
+                                dstN[i].y += da.y * wa + db.y * wb;
+                                dstN[i].z += da.z * wa + db.z * wb;
+                            }
                         }
                     }
                 }
                 else if (a.Normals != null)
                 {
-                    fixed (Vector3* dstN = normals, srcNA = a.Normals)
+                    int nCount = Math.Min(normals.Length, a.Normals.Length);
+                    if (nCount > 0)
                     {
-                        for (int i = 0; i < count; i++)
+                        fixed (Vector3* dstN = normals, srcNA = a.Normals)
                         {
-                            var da = srcNA[i];
-                            dstN[i].x += da.x * wa;
-                            dstN[i].y += da.y * wa;
-                            dstN[i].z += da.z * wa;
+                            for (int i = 0; i < nCount; i++)
+                            {
+                                var da = srcNA[i];
+                                dstN[i].x += da.x * wa;
+                                dstN[i].y += da.y * wa;
+                                dstN[i].z += da.z * wa;
+                            }
                         }
                     }
                 }
                 else if (b.Normals != null)
                 {
-                    fixed (Vector3* dstN = normals, srcNB = b.Normals)
+                    int nCount = Math.Min(normals.Length, b.Normals.Length);
+                    if (nCount > 0)
                     {
-                        for (int i = 0; i < count; i++)
+                        fixed (Vector3* dstN = normals, srcNB = b.Normals)
                         {
-                            var db = srcNB[i];
-                            dstN[i].x += db.x * wb;
-                            dstN[i].y += db.y * wb;
-                            dstN[i].z += db.z * wb;
+                            for (int i = 0; i < nCount; i++)
+                            {
+                                var db = srcNB[i];
+                                dstN[i].x += db.x * wb;
+                                dstN[i].y += db.y * wb;
+                                dstN[i].z += db.z * wb;
+                            }
                         }
                     }
                 }
@@ -294,44 +326,56 @@ namespace UnityEngine
             {
                 if (a.Tangents != null && b.Tangents != null)
                 {
-                    fixed (Vector4* dstT = tangents)
-                    fixed (Vector3* srcTA = a.Tangents, srcTB = b.Tangents)
+                    int tCount = Math.Min(tangents.Length, Math.Min(a.Tangents.Length, b.Tangents.Length));
+                    if (tCount > 0)
                     {
-                        for (int i = 0; i < count; i++)
+                        fixed (Vector4* dstT = tangents)
+                        fixed (Vector3* srcTA = a.Tangents, srcTB = b.Tangents)
                         {
-                            var da = srcTA[i];
-                            var db = srcTB[i];
-                            dstT[i].x += da.x * wa + db.x * wb;
-                            dstT[i].y += da.y * wa + db.y * wb;
-                            dstT[i].z += da.z * wa + db.z * wb;
+                            for (int i = 0; i < tCount; i++)
+                            {
+                                var da = srcTA[i];
+                                var db = srcTB[i];
+                                dstT[i].x += da.x * wa + db.x * wb;
+                                dstT[i].y += da.y * wa + db.y * wb;
+                                dstT[i].z += da.z * wa + db.z * wb;
+                            }
                         }
                     }
                 }
                 else if (a.Tangents != null)
                 {
-                    fixed (Vector4* dstT = tangents)
-                    fixed (Vector3* srcTA = a.Tangents)
+                    int tCount = Math.Min(tangents.Length, a.Tangents.Length);
+                    if (tCount > 0)
                     {
-                        for (int i = 0; i < count; i++)
+                        fixed (Vector4* dstT = tangents)
+                        fixed (Vector3* srcTA = a.Tangents)
                         {
-                            var da = srcTA[i];
-                            dstT[i].x += da.x * wa;
-                            dstT[i].y += da.y * wa;
-                            dstT[i].z += da.z * wa;
+                            for (int i = 0; i < tCount; i++)
+                            {
+                                var da = srcTA[i];
+                                dstT[i].x += da.x * wa;
+                                dstT[i].y += da.y * wa;
+                                dstT[i].z += da.z * wa;
+                            }
                         }
                     }
                 }
                 else if (b.Tangents != null)
                 {
-                    fixed (Vector4* dstT = tangents)
-                    fixed (Vector3* srcTB = b.Tangents)
+                    int tCount = Math.Min(tangents.Length, b.Tangents.Length);
+                    if (tCount > 0)
                     {
-                        for (int i = 0; i < count; i++)
+                        fixed (Vector4* dstT = tangents)
+                        fixed (Vector3* srcTB = b.Tangents)
                         {
-                            var db = srcTB[i];
-                            dstT[i].x += db.x * wb;
-                            dstT[i].y += db.y * wb;
-                            dstT[i].z += db.z * wb;
+                            for (int i = 0; i < tCount; i++)
+                            {
+                                var db = srcTB[i];
+                                dstT[i].x += db.x * wb;
+                                dstT[i].y += db.y * wb;
+                                dstT[i].z += db.z * wb;
+                            }
                         }
                     }
                 }

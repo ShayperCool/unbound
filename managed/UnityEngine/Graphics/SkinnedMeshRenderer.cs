@@ -792,7 +792,7 @@ namespace UnityEngine
                 if (runtimeWeights != null)
                 {
                     return SkinVariable(runtimeWeights, count, pSrcPos, pDstPos, pSrcNorm, pDstNorm, pSrcTan, pDstTan,
-                        pMat, pNormMat, (uint)boneCount, &fallback, &normalFallback, maxBones);
+                        pMat, pNormMat, sameNormMat, (uint)boneCount, &fallback, &normalFallback, maxBones);
                 }
 
                 var weights = mesh.FixedSkinningWeights;
@@ -1087,12 +1087,11 @@ namespace UnityEngine
             Vector3* pSrcPos, Vector3* pDstPos,
             Vector3* pSrcNorm, Vector3* pDstNorm,
             Vector4* pSrcTan, Vector4* pDstTan,
-            Matrix4x4* pMat, Matrix4x4* pNormMat, uint uBoneCount,
+            Matrix4x4* pMat, Matrix4x4* pNormMat, bool sameNormMat, uint uBoneCount,
             Matrix4x4* fallback, Matrix4x4* normalFallback, int maxBones)
         {
             bool hasNormals = pDstNorm != null;
             bool hasTangents = pDstTan != null;
-            bool sameNormMat = pMat == pNormMat;
             int countsLen = runtimeWeights.Counts.Length;
             float minX = 0f, minY = 0f, minZ = 0f, maxX = 0f, maxY = 0f, maxZ = 0f;
             fixed (byte* pCounts = runtimeWeights.Counts)
@@ -1390,31 +1389,25 @@ namespace UnityEngine
             mesh.AdoptVertices(dstVerts);
 
             // Normals and tangents as the matrices take them, not renormalized (as Unity's).
-            if (source.m_Normals != null && source.m_Normals.Length == count)
+            if (count > 0 && source.m_Normals != null && source.m_Normals.Length == count)
             {
                 var dstNorms = mesh.PrepareBakeNormals(count);
-                if (count > 0)
+                fixed (Vector3* src = source.m_Normals, dst = dstNorms)
                 {
-                    fixed (Vector3* src = source.m_Normals, dst = dstNorms)
-                    {
-                        for (int i = 0; i < count; i++) dst[i] = MulVec(&fromSource, src[i]);
-                    }
+                    for (int i = 0; i < count; i++) dst[i] = MulVec(&fromSource, src[i]);
                 }
                 mesh.AdoptNormals(dstNorms);
             }
-            if (source.m_Tangents != null && source.m_Tangents.Length == count)
+            if (count > 0 && source.m_Tangents != null && source.m_Tangents.Length == count)
             {
                 var dstTans = mesh.PrepareBakeTangents(count);
-                if (count > 0)
+                fixed (Vector4* src = source.m_Tangents, dst = dstTans)
                 {
-                    fixed (Vector4* src = source.m_Tangents, dst = dstTans)
+                    for (int i = 0; i < count; i++)
                     {
-                        for (int i = 0; i < count; i++)
-                        {
-                            var st = src[i];
-                            var d = MulVec(&fromSource, new Vector3(st.x, st.y, st.z));
-                            dst[i] = new Vector4(d.x, d.y, d.z, st.w);
-                        }
+                        var st = src[i];
+                        var d = MulVec(&fromSource, new Vector3(st.x, st.y, st.z));
+                        dst[i] = new Vector4(d.x, d.y, d.z, st.w);
                     }
                 }
                 mesh.AdoptTangents(dstTans);
