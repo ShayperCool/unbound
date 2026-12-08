@@ -90,47 +90,14 @@ namespace Unbound.Runtime
         internal static bool SeesSplit(CullingData data, int light, int split, Bounds bounds, in ShadowSplitData fallback, int layer = -1, bool checkLayerDistance = false)
         {
             if (!Compat.RenderingMeasured) return true;
-            if (checkLayerDistance && (uint)layer < 32u && (uint)light < (uint)data.Lights.Length)
-            {
-                var l = data.Lights[light].light;
-                if (!WithinLayerDistance(data.LayerCullDistancesSnapshot, data.CameraLayerCullSpherical, l, layer, bounds, data.Parameters.origin, CameraForward(data)))
-                    return false;
-            }
-            return SeesSplitGeometry(data, light, split, bounds, fallback);
-        }
-
-        /// <summary>Hot-path variant of <see cref="SeesSplit"/> with per-list layer-distance state
-        /// hoisted outside the per-renderer loop.</summary>
-        internal static bool SeesSplit(CullingData data, int light, int split, Bounds bounds, in ShadowSplitData fallback,
-            Light shadowLight, float[] cameraDistances, bool spherical, Vector3 camPos, Vector3 camForward, int layer, bool checkLayerDistance)
-        {
-            if (!Compat.RenderingMeasured) return true;
-            if (checkLayerDistance && (uint)layer < 32u)
-            {
-                if (!WithinLayerDistance(cameraDistances, spherical, shadowLight, layer, bounds, camPos, camForward))
-                    return false;
-            }
-            return SeesSplitGeometry(data, light, split, bounds, fallback);
-        }
-
-        static bool SeesSplitGeometry(CullingData data, int light, int split, Bounds bounds, in ShadowSplitData fallback)
-        {
-            if ((uint)light < (uint)data.ShadowLights.Count)
-            {
-                var info = data.ShadowLights[light];
-                if (split >= 0 && split < info.splitRange.length)
-                {
-                    if (split < 8 && (info.splitExclusionMask & (1 << split)) != 0) return false;
-                    long index = (long)info.splitRange.start + split;
-                    if (index >= 0 && index < data.ShadowSplits.Count)
-                    {
-                        if (!InCascadeSphere(data, light, info, split, bounds)) return false;
-                        var culling = data.ShadowSplits[(int)index];
-                        return InsidePlanes(bounds, culling);
-                    }
-                }
-            }
-            return InsidePlanes(bounds, fallback);
+            bool checkDist = checkLayerDistance && (uint)layer < 32u && (uint)light < (uint)data.Lights.Length;
+            var ctx = SplitCullContext.Create(data, light, split, in fallback,
+                checkDist ? data.Lights[light].light : null,
+                checkDist ? data.LayerCullDistancesSnapshot : null,
+                checkDist && data.CameraLayerCullSpherical,
+                data.Parameters.origin,
+                checkDist ? CameraForward(data) : Vector3.forward);
+            return ctx.Sees(in bounds, layer, checkDist);
         }
 
         /// <summary>The largest number of cascades a directional light has.</summary>
@@ -143,79 +110,25 @@ namespace Unbound.Runtime
         /// small guard, as <see cref="GrazingSlope"/>.</summary>
         const float LengthGuard = 1e-4f;
 
-        /// <summary>
-        /// Whether a directional light's cascade <paramref name="split"/> takes a caster by the
-        /// cascades' culling spheres (Unity 6000.0.71f1, tests/projects/stripshadows --cascades;
-        /// QualitySettings.shadowProjection does not change it: the close-fit controls draw the
-        /// same atlas as their stable-fit ones). In the light's frame (its right and up axes
-        /// across, its direction along), each cascade not excluded takes the caster's bounding
-        /// sphere (its bounds' center, the length of their extents) when, across, the centers are
-        /// no farther apart than the two radii together and, along the light, the caster's center
-        /// does not lie beyond the cascade's sphere by more than their overlap allows. The
-        /// cascades are taken in order, and the first whose culling sphere holds the caster's
-        /// shadow volume (its sphere swept along the light until it leaves the camera's frustum
-        /// cut at the shadow distance) ends the search: later cascades leave the caster out. The
-        /// sphere that holds it is the culling sphere with its radius times the split's
-        /// shadowCascadeBlendCullingFactor (the documented multiplier: lower values let cascades
-        /// share more casters; URP gives 1, the measured case). With one cascade, or splits that
-        /// are not a directional light's, every cascade takes it. Bounds that are not finite, and
-        /// splits without a culling sphere (a pipeline's own splits; unmeasured), are left to the
-        /// culling planes.
-        /// </summary>
-        static bool InCascadeSphere(CullingData data, int light, in LightShadowCasterCullingInfo info, int split, Bounds bounds)
-        {
-            int count = info.splitRange.length;
-            if (count <= 1 || count > MaxCascades) return true;
-            if ((uint)light >= (uint)data.Lights.Length || data.Lights[light].lightType != LightType.Directional) return true;
-            if (info.splitRange.start < 0 || info.splitRange.start + count > data.ShadowSplits.Count) return true;
-            var extent = bounds.extents;
-            if (extent.x <= 0 && extent.y <= 0 && extent.z <= 0) return true;
-            var center = bounds.center;
-            if (!float.IsFinite(center.x + center.y + center.z + extent.x + extent.y + extent.z)) return true;
-            // The light's frame, without its scale.
-            var toWorld = data.Lights[light].localToWorldMatrix;
-            Vector3 right = ((Vector3)toWorld.GetColumn(0)).normalized, up = ((Vector3)toWorld.GetColumn(1)).normalized,
-                along = ((Vector3)toWorld.GetColumn(2)).normalized;
-            float radius = MathF.Sqrt((extent.z * extent.z + extent.y * extent.y) + extent.x * extent.x);
-            var frustum = ShadowFrustumPlanes(data);
-            if (frustum == null) return true;
-            float length = ShadowVolumeLength(radius, along, center, frustum);
-            var end = new Vector3(along.x * length + center.x, along.y * length + center.y, length * along.z + center.z);
-            float x = (right.z * center.z + right.y * center.y) + right.x * center.x;
-            float y = (up.z * center.z + up.y * center.y) + up.x * center.x;
-            float depth = (along.x * center.x + along.y * center.y) + along.z * center.z;
-            for (int s = 0; s < count; s++)
-            {
-                var w = data.ShadowSplits[info.splitRange.start + s].cullingSphere.w;
-                if (!(w > 0f) || !float.IsFinite(w)) return true;
-            }
-            int mask = 0;
-            // The cascades after the asked one cannot change its answer.
-            for (int s = 0; s <= split; s++)
-            {
-                if ((info.splitExclusionMask & (1 << s)) != 0) continue;
-                var cascade = data.ShadowSplits[info.splitRange.start + s];
-                var sphere = cascade.cullingSphere;
-                float sx = (sphere.z * right.z + sphere.y * right.y) + sphere.x * right.x;
-                float sy = (sphere.z * up.z + sphere.y * up.y) + sphere.x * up.x;
-                float sz = (sphere.z * along.z + sphere.y * along.y) + sphere.x * along.x;
-                float dx = x - sx, dy = y - sy;
-                dx *= dx;
-                dy *= dy;
-                float reach = (sphere.w + radius) * (sphere.w + radius);
-                if (!(dx + dy <= reach)) continue;
-                float overlap = MathF.Sqrt((reach - dx) - dy);
-                if (!(depth <= sz + overlap)) continue;
-                mask |= 1 << s;
-                var holding = new Vector4(sphere.x, sphere.y, sphere.z, sphere.w * cascade.shadowCascadeBlendCullingFactor);
-                if (CapsuleInsideSphere(center, end, radius, holding)) break;
-            }
-            return (mask & (1 << split)) != 0;
-        }
-
         /// <summary>Precomputed per-split shadow caster culling state, constructed once per
         /// shadow renderer list so cascade frame normalization, sphere projections, and split
-        /// culling planes are not recomputed for every renderer.</summary>
+        /// culling planes are not recomputed for every renderer.
+        /// <para>Directional cascade sphere culling (Unity 6000.0.71f1,
+        /// tests/projects/stripshadows --cascades; QualitySettings.shadowProjection does not
+        /// change it: the close-fit controls draw the same atlas as their stable-fit ones): in the
+        /// light's frame (its right and up axes across, its direction along), each cascade not
+        /// excluded takes the caster's bounding sphere (its bounds' center, the length of their
+        /// extents) when, across, the centers are no farther apart than the two radii together
+        /// and, along the light, the caster's center does not lie beyond the cascade's sphere by
+        /// more than their overlap allows. The cascades are taken in order, and the first whose
+        /// culling sphere holds the caster's shadow volume (its sphere swept along the light until
+        /// it leaves the camera's frustum cut at the shadow distance) ends the search: later
+        /// cascades leave the caster out. The sphere that holds it is the culling sphere with its
+        /// radius times the split's shadowCascadeBlendCullingFactor (the documented multiplier:
+        /// lower values let cascades share more casters; URP gives 1, the measured case). With one
+        /// cascade, or splits that are not a directional light's, every cascade takes it. Bounds
+        /// that are not finite, and splits without a culling sphere (a pipeline's own splits;
+        /// unmeasured), are left to the culling planes.</para></summary>
         internal struct SplitCullContext
         {
             [System.Runtime.CompilerServices.InlineArray(10)]

@@ -233,14 +233,6 @@ namespace UnityEngine.Rendering
             fixed (int* p = shaderPassNames) p[index] = shaderPassName.id;
         }
 
-        /// <summary>The pass names set, in order (ids of -1 and 0 end or skip none).</summary>
-        internal List<ShaderTagId> PassNames()
-        {
-            var names = new List<ShaderTagId>();
-            FillPassNames(names);
-            return names;
-        }
-
         /// <summary>Fills <paramref name="into"/> with the pass names set, in order, without allocating.</summary>
         internal void FillPassNames(List<ShaderTagId> into)
         {

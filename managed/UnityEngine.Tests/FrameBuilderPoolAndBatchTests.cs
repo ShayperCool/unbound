@@ -577,6 +577,16 @@ namespace UnityEngine.Tests
                     new Bounds(new Vector3(-20f, 0f, 10f), Vector3.one),
                     new Bounds(new Vector3(50f, 0f, 50f), Vector3.one),
                 };
+                // Expected visibility per (split, bound):
+                // [0] (0,0,10): held by cascade 0 -> split 0 true, split 1 false
+                // [1] (0,0,25): outside cascade 0 sphere, inside cascade 1 -> split 0 false, split 1 true
+                // [2] (-20,0,10): outside x >= -5 plane -> false in both splits
+                // [3] (50,0,50): outside both cascade spheres -> false in both splits
+                bool[,] expectedVisible =
+                {
+                    { true, false, false, false },
+                    { false, true, false, false },
+                };
 
                 var camForward = ShadowCasterCulling.CameraForward(data);
                 for (int split = 0; split < 2; split++)
@@ -584,11 +594,12 @@ namespace UnityEngine.Tests
                     var hoisted = ShadowCasterCulling.SplitCullContext.Create(data, 0, split, default,
                         sun, data.LayerCullDistancesSnapshot, data.CameraLayerCullSpherical,
                         data.Parameters.origin, camForward);
-                    foreach (var b in testBounds)
+                    for (int bi = 0; bi < testBounds.Length; bi++)
                     {
-                        bool expected = ShadowCasterCulling.SeesSplit(data, 0, split, b, default, 0, true);
-                        bool actual = hoisted.Sees(in b, 0, true);
-                        Assert.Equal(expected, actual);
+                        var b = testBounds[bi];
+                        bool expected = expectedVisible[split, bi];
+                        Assert.Equal(expected, hoisted.Sees(in b, 0, true));
+                        Assert.Equal(expected, ShadowCasterCulling.SeesSplit(data, 0, split, b, default, 0, true));
                     }
                 }
 

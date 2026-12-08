@@ -1574,9 +1574,6 @@ namespace Unbound.Runtime
             block = next;
         }
 
-        /// <summary>The places in <see cref="s_Items"/> of a renderer list's draws, in order.</summary>
-        static int[] s_Order = new int[64];
-
         /// <summary>Whether a renderer list leaves a collected draw out: outside its queues or
         /// LightModes, excluded by <see cref="FilteringSettings.excludeMotionVectorObjects"/>
         /// (for ordinary renderers, mode != Camera with an enabled MotionVectors pass, measured on
