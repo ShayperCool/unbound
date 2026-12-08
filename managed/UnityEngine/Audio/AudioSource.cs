@@ -830,10 +830,12 @@ namespace UnityEngine
             m_Paused = false;
             m_EffectsStopped = true;
             m_ContainerRuntime?.Stop();
+            if (m_Handle != 0)
+            {
+                if (Trace.AudioOn) Trace.Audio($"Stop '{m_Clip?.m_Name}' on '{m_GameObject?.m_Name}'");
+                Command(new AudioSourceCommand { Kind = AudioCommandKind.Stop });
+            }
             ReleaseStreamBuffers();
-            if (m_Handle == 0) return;
-            if (Trace.AudioOn) Trace.Audio($"Stop '{m_Clip?.m_Name}' on '{m_GameObject?.m_Name}'");
-            Command(new AudioSourceCommand { Kind = AudioCommandKind.Stop });
         }
 
         public void Pause()
@@ -1305,13 +1307,15 @@ namespace UnityEngine
                 m_ContainerRuntime.Dispose();
                 m_ContainerRuntime = null;
             }
-            ReleaseStreamBuffers();
             m_HasSentPacket = false;
             m_DeferredClipPresent = false;
             AudioSystem.Remove(this);
-            if (m_Handle == 0) return;
-            AudioBackend.Current.ReleaseSource(m_Handle);
-            m_Handle = 0;
+            if (m_Handle != 0)
+            {
+                AudioBackend.Current.ReleaseSource(m_Handle);
+                m_Handle = 0;
+            }
+            ReleaseStreamBuffers();
         }
 
         internal override void OnAttached()

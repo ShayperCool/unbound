@@ -95,6 +95,8 @@ namespace Unbound.Runtime
         static readonly List<AudioMixer> s_Mixers = new List<AudioMixer>();
         static readonly List<AudioMixerGroup> s_Groups = new List<AudioMixerGroup>();
         static readonly List<AudioClip> s_Loading = new List<AudioClip>();
+        static readonly List<AudioClip> s_PendingUnloads = new List<AudioClip>();
+        static readonly List<AudioClip> s_DrainUnloads = new List<AudioClip>();
         static AudioSource[] s_Snapshot = new AudioSource[16];
         static float s_ListenerVolume = float.NaN;
         static bool s_ListenerPaused;
@@ -295,6 +297,28 @@ namespace Unbound.Runtime
         internal static void QueueLoad(AudioClip clip)
         {
             if (!s_Loading.Contains(clip)) s_Loading.Add(clip);
+        }
+
+        /// <summary>Defers native PCM release from re-entrant mixer callbacks until after
+        /// <c>AudioBackend.Frame</c> releases the mixer lock.</summary>
+        internal static void QueueUnload(AudioClip clip)
+        {
+            if (clip == null) return;
+            lock (s_PendingUnloads)
+                if (!s_PendingUnloads.Contains(clip)) s_PendingUnloads.Add(clip);
+        }
+
+        static void FlushPendingUnloads()
+        {
+            lock (s_PendingUnloads)
+            {
+                if (s_PendingUnloads.Count == 0) return;
+                s_DrainUnloads.AddRange(s_PendingUnloads);
+                s_PendingUnloads.Clear();
+            }
+            for (int i = 0; i < s_DrainUnloads.Count; i++)
+                s_DrainUnloads[i]?.TryUnloadNativeSamples();
+            s_DrainUnloads.Clear();
         }
 
         /// <summary>A group got a mixer handle: send its level now (a source may play this frame).</summary>
@@ -621,9 +645,11 @@ namespace Unbound.Runtime
             for (int i = s_Loading.Count - 1; i >= 0; i--)
             {
                 var clip = s_Loading[i];
-                if (clip != null && clip.m_LoadState == AudioDataLoadState.Loading) clip.m_LoadState = AudioDataLoadState.Loaded;
+                if (clip != null && clip.m_LoadState == AudioDataLoadState.Loading) clip.CompleteBackgroundLoad();
             }
             s_Loading.Clear();
+            lock (s_PendingUnloads) s_PendingUnloads.Clear();
+            s_DrainUnloads.Clear();
 
             var previousListenerPose = s_HearingPose;
             bool hearingInFixedStep = false;
@@ -806,6 +832,7 @@ namespace Unbound.Runtime
                 if (frame.FilterCount > 0) frame.Filters = filters;
                 s_Status = AudioBackend.Current.Frame(frame);
             }
+            FlushPendingUnloads();
             AudioFilters.InstalledListenerPlan(frame.ListenerPlan);
             frame.Filters = null;
         }
@@ -832,6 +859,8 @@ namespace Unbound.Runtime
             s_Mixers.Clear();
             s_Groups.Clear();
             s_Loading.Clear();
+            lock (s_PendingUnloads) s_PendingUnloads.Clear();
+            s_DrainUnloads.Clear();
             s_Status = default;
             s_ListenerVolume = float.NaN;
             s_ListenerPaused = false;

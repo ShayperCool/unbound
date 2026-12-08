@@ -544,11 +544,33 @@ impl Clip {
         }
     }
 
+    /// Metadata-only clip shell holding 0 bytes of decoded PCM until hydrated on demand.
+    pub fn unloaded(channels: usize, rate: u32, frames: usize) -> Self {
+        Self {
+            frames,
+            channels: channels.max(1),
+            rate,
+            samples: Vec::new(),
+            stream: false,
+            provider: None,
+            ambisonic: false,
+            disallows_negative_pitch: false,
+        }
+    }
+
     /// The requested input lanes of frame `i`; mono feeds both stereo inputs.
-    fn frame<const CHANNELS: usize>(&self, i: usize) -> [f32; CHANNELS] {
+    fn frame<const CHANNELS: usize>(&self, i: usize, pcm16: Option<&[i16]>) -> [f32; CHANNELS] {
         let base = i * self.channels;
         let mut frame = [0.0; CHANNELS];
-        if let Some(samples) = self.samples.get(base..base + self.channels) {
+        if let Some(samples) = pcm16.and_then(|s| s.get(base..base + self.channels)) {
+            if self.channels == 1 {
+                frame.fill(samples[0] as f32 * PCM16_INV_SCALE);
+            } else {
+                for (out, &sample) in frame.iter_mut().zip(samples) {
+                    *out = sample as f32 * PCM16_INV_SCALE;
+                }
+            }
+        } else if let Some(samples) = self.samples.get(base..base + self.channels) {
             if self.channels == 1 {
                 frame.fill(samples[0]);
             } else {
@@ -559,6 +581,41 @@ impl Clip {
         }
         frame
     }
+}
+
+/// Exact inverse of `32768.0` (a power of two, so `i16 as f32 * PCM16_INV_SCALE` is bit-identical
+/// to `i16 as f32 / 32768.0` for all 65,536 `i16` values).
+const PCM16_INV_SCALE: f32 = 1.0 / 32768.0;
+
+#[inline]
+fn f32_to_exact_pcm16(sample: f32) -> Option<i16> {
+    if !sample.is_finite() {
+        return None;
+    }
+    let scaled = sample * 32768.0;
+    if scaled < i16::MIN as f32 || scaled > i16::MAX as f32 {
+        return None;
+    }
+    let q = scaled.round() as i16;
+    if ((q as f32) * PCM16_INV_SCALE).to_bits() == sample.to_bits() {
+        Some(q)
+    } else {
+        None
+    }
+}
+
+/// Compacts `samples` to 16-bit PCM iff every single sample round-trips bit-identically through
+/// `i16`, halving PCM memory with zero precision loss. Returns `None` on the first non-exact
+/// sample so 24-bit, float, or compressed float-decoded clips keep full `f32` storage.
+fn try_compact_pcm16(samples: &[f32]) -> Option<Vec<i16>> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut compact = Vec::with_capacity(samples.len());
+    for &s in samples {
+        compact.push(f32_to_exact_pcm16(s)?);
+    }
+    Some(compact)
 }
 
 /// An AudioSource's parameters (a copy of its packet with the curves).
@@ -1740,6 +1797,12 @@ pub struct Mixer {
     pub defer_voice_submission: bool,
     frames: u64,
     clips: HashMap<u64, Clip>,
+    /// Lossless bit-exact 16-bit PCM storage for hydrated backed clips whose samples round-trip
+    /// identically through `i16` (`clip.samples` stays empty while resident here, halving RAM).
+    clip_pcm16: HashMap<u64, Vec<i16>>,
+    /// Backing import key (asset GUID or `bundle:...`) for clips whose PCM can be loaded lazily
+    /// and freed on `UnloadAudioData()` or stream completion.
+    clip_backings: HashMap<u64, String>,
     sources: HashMap<u64, Source>,
     /// Capacity grows only when a source is registered on the control thread.
     voice_priority: Vec<(u64, i32, f32)>,
@@ -1998,6 +2061,8 @@ impl Mixer {
             defer_voice_submission: false,
             frames: 0,
             clips: HashMap::new(),
+            clip_pcm16: HashMap::new(),
+            clip_backings: HashMap::new(),
             sources: HashMap::new(),
             voice_priority: Vec::new(),
             completed_stream_tokens: Vec::new(),
@@ -2392,6 +2457,16 @@ impl Mixer {
     // ------------------------------------------------------------------ clips
 
     pub fn add_clip(&mut self, handle: u64, clip: Clip) {
+        self.clip_backings.remove(&handle);
+        self.clip_pcm16.remove(&handle);
+        self.clips.insert(handle, clip);
+    }
+
+    /// Registers a clip backed by an imported asset or bundle key whose PCM can be hydrated on
+    /// demand and released via [`Self::unload_clip_samples`].
+    pub fn add_backed_clip(&mut self, handle: u64, clip: Clip, backing: String) {
+        self.clip_pcm16.remove(&handle);
+        self.clip_backings.insert(handle, backing);
         self.clips.insert(handle, clip);
     }
 
@@ -2408,12 +2483,17 @@ impl Mixer {
     }
 
     pub fn clip_memory(&self) -> (usize, usize) {
-        let bytes = self
+        let f32_bytes: usize = self
             .clips
             .values()
             .map(|c| c.samples.len() * std::mem::size_of::<f32>())
             .sum();
-        (self.clips.len(), bytes)
+        let i16_bytes: usize = self
+            .clip_pcm16
+            .values()
+            .map(|s| s.len() * std::mem::size_of::<i16>())
+            .sum();
+        (self.clips.len(), f32_bytes + i16_bytes)
     }
 
     pub fn clip(&self, handle: u64) -> Option<&Clip> {
@@ -2425,7 +2505,70 @@ impl Mixer {
     }
 
     pub fn release_clip(&mut self, handle: u64) {
+        self.clip_backings.remove(&handle);
+        self.clip_pcm16.remove(&handle);
         self.clips.remove(&handle);
+    }
+
+    /// True while any main or one-shot voice currently references `handle`.
+    pub fn is_clip_in_use(&self, handle: u64) -> bool {
+        self.sources.values().any(|s| {
+            s.main.as_ref().is_some_and(|v| v.clip == handle)
+                || s.one_shots.iter().any(|v| v.clip == handle)
+        })
+    }
+
+    /// Returns the backing import key when `handle` is an asset/bundle clip whose PCM samples
+    /// are currently unloaded and non-empty in metadata.
+    pub fn clip_backing_if_unloaded(&self, handle: u64) -> Option<String> {
+        let clip = self.clips.get(&handle)?;
+        let has_pcm16 = self.clip_pcm16.get(&handle).is_some_and(|s| !s.is_empty());
+        if clip.stream || !clip.samples.is_empty() || has_pcm16 || clip.frames == 0 {
+            return None;
+        }
+        self.clip_backings.get(&handle).cloned()
+    }
+
+    /// Populates decoded PCM samples for a previously unloaded clip without overwriting samples
+    /// that are already resident (preserving any `AudioClip.SetData` modifications). Uses
+    /// bit-exact 16-bit PCM compaction when every sample round-trips identically through `i16`.
+    pub fn set_clip_samples(&mut self, handle: u64, samples: Vec<f32>) -> bool {
+        let Some(clip) = self.clips.get_mut(&handle) else {
+            return false;
+        };
+        let has_pcm16 = self.clip_pcm16.get(&handle).is_some_and(|s| !s.is_empty());
+        if !clip.samples.is_empty() || has_pcm16 {
+            return true;
+        }
+        let channels = clip.channels.max(1);
+        clip.frames = samples.len() / channels;
+        if let Some(compact) = try_compact_pcm16(&samples) {
+            clip.samples = Vec::new();
+            self.clip_pcm16.insert(handle, compact);
+        } else {
+            self.clip_pcm16.remove(&handle);
+            clip.samples = samples;
+        }
+        true
+    }
+
+    /// Releases the decoded PCM buffer of a backed clip when no active voice is playing it.
+    /// Returns `true` if PCM memory was freed (or was already unloaded while unused).
+    pub fn unload_clip_samples(&mut self, handle: u64) -> bool {
+        if self.is_clip_in_use(handle) {
+            return false;
+        }
+        if !self.clip_backings.contains_key(&handle) {
+            return false;
+        }
+        let Some(clip) = self.clips.get_mut(&handle) else {
+            return false;
+        };
+        if !clip.samples.is_empty() {
+            clip.samples = Vec::new();
+        }
+        self.clip_pcm16.remove(&handle);
+        true
     }
 
     /// `GetData`/`SetData`: `data.len()` samples from frame `offset` on, wrapping around the end
@@ -2434,8 +2577,40 @@ impl Mixer {
         let Some(clip) = self.clips.get_mut(&handle) else {
             return false;
         };
+        if clip.stream {
+            return false;
+        }
+        if let Some(pcm16) = self.clip_pcm16.get_mut(&handle) {
+            let total = pcm16.len();
+            if total == 0 {
+                return false;
+            }
+            let start = (offset % clip.frames.max(1)) * clip.channels;
+            if write {
+                if data.iter().all(|&v| f32_to_exact_pcm16(v).is_some()) {
+                    for (i, &value) in data.iter().enumerate() {
+                        let at = (start + i) % total;
+                        pcm16[at] = f32_to_exact_pcm16(value).unwrap();
+                    }
+                    return true;
+                }
+                // Promote to full f32 storage when SetData writes non-16-bit values.
+                let promoted: Vec<f32> = pcm16
+                    .iter()
+                    .map(|&s| (s as f32) * PCM16_INV_SCALE)
+                    .collect();
+                self.clip_pcm16.remove(&handle);
+                clip.samples = promoted;
+            } else {
+                for (i, value) in data.iter_mut().enumerate() {
+                    let at = (start + i) % total;
+                    *value = (pcm16[at] as f32) * PCM16_INV_SCALE;
+                }
+                return true;
+            }
+        }
         let total = clip.samples.len();
-        if clip.stream || total == 0 {
+        if total == 0 {
             return false;
         }
         let start = (offset % clip.frames.max(1)) * clip.channels;
@@ -4974,6 +5149,7 @@ impl Mixer {
         let Self {
             sources,
             clips,
+            clip_pcm16,
             groups,
             group_nodes,
             mix,
@@ -5155,6 +5331,7 @@ impl Mixer {
                 let _ = render_source_voices(
                     source,
                     clips,
+                    clip_pcm16,
                     if separate_return {
                         &mut dry[..n * 2]
                     } else {
@@ -5304,6 +5481,7 @@ impl Mixer {
                                             && let Some(_end) = render_ambisonic_voice(
                                                 main,
                                                 clip,
+                                                clip_pcm16.get(&main.clip).map(Vec::as_slice),
                                                 f_count,
                                                 block_t0 + f_start as u64,
                                                 pitch.for_clip(clip, stream_completion),
@@ -5431,6 +5609,7 @@ impl Mixer {
                                         let _ = render_one_shot_voices(
                                             source,
                                             clips,
+                                            clip_pcm16,
                                             chunk,
                                             chunk.len() / 2,
                                             block_t0 + (block * BLOCK) as u64,
@@ -5487,6 +5666,7 @@ impl Mixer {
                                     let _ = render_source_voices(
                                         source,
                                         clips,
+                                        clip_pcm16,
                                         chunk,
                                         chunk.len() / 2,
                                         block_t0 + (block * BLOCK) as u64,
@@ -5705,6 +5885,7 @@ impl Mixer {
                 let finished_at = render_source_voices(
                     source,
                     clips,
+                    clip_pcm16,
                     rem_buf,
                     rem_n,
                     rem_t0,
@@ -6401,6 +6582,7 @@ fn run_source_spatializer(
 fn render_ambisonic_voice(
     voice: &mut Voice,
     clip: &Clip,
+    pcm16: Option<&[i16]>,
     n: usize,
     t0: u64,
     pitch: PlaybackPitch,
@@ -6436,6 +6618,7 @@ fn render_ambisonic_voice(
             let input = voice_frame(
                 voice,
                 clip,
+                pcm16,
                 ch,
                 looping,
                 measured_matrix,
@@ -6457,9 +6640,11 @@ fn render_ambisonic_voice(
 
 /// A voice's input frame at its position: `inputs` channels when wider than stereo, else the
 /// stereo pair (a stream's pair as its reader folds it).
+#[allow(clippy::too_many_arguments)]
 fn voice_frame(
     voice: &mut Voice,
     clip: &Clip,
+    pcm16: Option<&[i16]>,
     inputs: usize,
     looping: bool,
     measured_matrix: bool,
@@ -6487,6 +6672,7 @@ fn voice_frame(
     } else if inputs > 2 {
         decoded_voice_frame::<MAX_INPUT_CHANNELS>(
             clip,
+            pcm16,
             voice.position,
             looping,
             measured_matrix,
@@ -6495,6 +6681,7 @@ fn voice_frame(
     } else {
         let [left, right] = decoded_voice_frame::<2>(
             clip,
+            pcm16,
             voice.position,
             looping,
             measured_matrix,
@@ -6554,6 +6741,7 @@ fn voice_target(gains: &VoiceGains, clip: Option<&Clip>) -> Option<(Matrix, usiz
 fn render_one_shot_voices(
     source: &mut Source,
     clips: &HashMap<u64, Clip>,
+    clip_pcm16: &HashMap<u64, Vec<i16>>,
     out: &mut [f32],
     n: usize,
     t0: u64,
@@ -6585,6 +6773,7 @@ fn render_one_shot_voices(
         let finished = render_voice(
             voice,
             clips.get(&voice.clip),
+            clip_pcm16.get(&voice.clip).map(Vec::as_slice),
             n,
             t0,
             pitch,
@@ -6622,6 +6811,7 @@ fn render_one_shot_voices(
 fn render_source_voices(
     source: &mut Source,
     clips: &HashMap<u64, Clip>,
+    clip_pcm16: &HashMap<u64, Vec<i16>>,
     out: &mut [f32],
     n: usize,
     t0: u64,
@@ -6661,6 +6851,7 @@ fn render_source_voices(
         if let Some(end) = render_voice(
             main,
             clips.get(&main.clip),
+            clip_pcm16.get(&main.clip).map(Vec::as_slice),
             n,
             t0,
             pitch,
@@ -6702,6 +6893,7 @@ fn render_source_voices(
     let shots_end = render_one_shot_voices(
         source,
         clips,
+        clip_pcm16,
         out,
         n,
         t0,
@@ -7057,6 +7249,7 @@ fn matrix_output(
 /// boundary and arithmetic rules between ordinary and six-input voices.
 fn decoded_voice_frame<const CHANNELS: usize>(
     clip: &Clip,
+    pcm16: Option<&[i16]>,
     position: f64,
     looping: bool,
     measured_matrix: bool,
@@ -7078,7 +7271,7 @@ fn decoded_voice_frame<const CHANNELS: usize>(
         } else {
             return [0.0; CHANNELS];
         };
-        clip.frame::<CHANNELS>(index)
+        clip.frame::<CHANNELS>(index, pcm16)
     };
     let a = fetch(first);
     let b = fetch(first + 1);
@@ -7097,6 +7290,7 @@ fn decoded_voice_frame<const CHANNELS: usize>(
 fn render_voice(
     voice: &mut Voice,
     clip: Option<&Clip>,
+    pcm16: Option<&[i16]>,
     n: usize,
     t0: u64,
     pitch: PlaybackPitch,
@@ -7173,7 +7367,8 @@ fn render_voice(
         && step > 0.0
         && (clip.channels == 1 || clip.channels == 2)
         && clip.frames >= 2
-        && clip.samples.len() >= clip.frames * clip.channels
+        && (clip.samples.len() >= clip.frames * clip.channels
+            || pcm16.is_some_and(|s| s.len() >= clip.frames * clip.channels))
         && voice.position >= 0.0
         && voice.position + step * (n as f64) < (clip.frames - 2) as f64
         && let Some(out_buf) = out.as_deref_mut()
@@ -7188,6 +7383,38 @@ fn render_voice(
         if (m0 == 0.0 && m1 == 0.0 && m2 == 0.0 && m3 == 0.0) || v == 0.0 {
             for _ in 0..n {
                 pos += step;
+            }
+        } else if let Some(samples) = pcm16 {
+            if clip.channels == 1 {
+                for f in 0..n {
+                    let integer = pos.floor();
+                    let fraction = (pos - integer) as f32;
+                    let idx = integer as usize;
+                    let a = samples[idx] as f32 * PCM16_INV_SCALE;
+                    let b = samples[idx + 1] as f32 * PCM16_INV_SCALE;
+                    let s = a * (1.0 - fraction) + b * fraction;
+                    let left = (m0 * s + m1 * s) * v;
+                    let right = (m2 * s + m3 * s) * v;
+                    out_buf[f * 2] += left;
+                    out_buf[f * 2 + 1] += right;
+                    pos += step;
+                }
+            } else {
+                for f in 0..n {
+                    let integer = pos.floor();
+                    let fraction = (pos - integer) as f32;
+                    let base = (integer as usize) * 2;
+                    let one_minus = 1.0 - fraction;
+                    let s0 = (samples[base] as f32 * PCM16_INV_SCALE) * one_minus
+                        + (samples[base + 2] as f32 * PCM16_INV_SCALE) * fraction;
+                    let s1 = (samples[base + 1] as f32 * PCM16_INV_SCALE) * one_minus
+                        + (samples[base + 3] as f32 * PCM16_INV_SCALE) * fraction;
+                    let left = (m0 * s0 + m1 * s1) * v;
+                    let right = (m2 * s0 + m3 * s1) * v;
+                    out_buf[f * 2] += left;
+                    out_buf[f * 2 + 1] += right;
+                    pos += step;
+                }
             }
         } else if clip.channels == 1 {
             let samples = &clip.samples;
@@ -7257,6 +7484,7 @@ fn render_voice(
             voice_frame(
                 voice,
                 clip,
+                pcm16,
                 inputs,
                 looping,
                 measured_matrix,
@@ -8440,15 +8668,15 @@ mod tests {
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0],
         );
         assert_eq!(
-            decoded_voice_frame::<6>(&clip, 0.5, false, true, true),
+            decoded_voice_frame::<6>(&clip, None, 0.5, false, true, true),
             [1.5, 3.0, 4.5, 6.0, 7.5, 9.0]
         );
         assert_eq!(
-            decoded_voice_frame::<6>(&clip, 1.5, true, true, true),
+            decoded_voice_frame::<6>(&clip, None, 1.5, true, true, true),
             [1.5, 3.0, 4.5, 6.0, 7.5, 9.0]
         );
         assert_eq!(
-            decoded_voice_frame::<6>(&Clip::new(6, 32000, vec![]), 0.5, true, true, true),
+            decoded_voice_frame::<6>(&Clip::new(6, 32000, vec![]), None, 0.5, true, true, true),
             [0.0; 6]
         );
     }
@@ -14053,5 +14281,118 @@ mod tests {
             fast.sources[&6].input_rejected,
             reference.sources[&6].input_rejected
         );
+    }
+
+    #[test]
+    fn backed_clip_lazy_hydration_and_unload_respects_active_voices() {
+        let mut m = Mixer::new(MixerConfig::default());
+        m.add_backed_clip(10, Clip::unloaded(2, 48_000, 1024), "guid-a".to_string());
+        assert_eq!(
+            m.clip_memory(),
+            (1, 0),
+            "unloaded clip must retain 0 PCM bytes"
+        );
+        assert_eq!(m.clip_backing_if_unloaded(10).as_deref(), Some("guid-a"));
+
+        // Hydrate PCM on demand.
+        let pcm: Vec<f32> = (0..2048).map(|i| (i as f32) * 0.0001).collect();
+        assert!(m.set_clip_samples(10, pcm.clone()));
+        assert_eq!(m.clip_memory(), (1, 2048 * std::mem::size_of::<f32>()));
+        assert!(m.clip_backing_if_unloaded(10).is_none());
+
+        // Subsequent set_clip_samples must not overwrite SetData edits.
+        let mut edit = [0.75f32];
+        assert!(m.clip_data(10, 0, &mut edit, true));
+        assert!(m.set_clip_samples(10, vec![0.0; 2048]));
+        let mut read = [0.0f32];
+        assert!(m.clip_data(10, 0, &mut read, false));
+        assert_eq!(read[0], 0.75);
+
+        // Unload refuses while a voice is actively playing the clip.
+        source_with(&mut m, 1, 10, |_| {});
+        play(&mut m, 1, command::PLAY, 0.0);
+        assert!(m.is_clip_in_use(10));
+        assert!(!m.unload_clip_samples(10));
+        assert_eq!(m.clip_memory(), (1, 2048 * std::mem::size_of::<f32>()));
+
+        // After Stop, unload frees PCM memory back to 0 while keeping metadata & backing key.
+        m.command(
+            1,
+            &AudioSourceCommand {
+                kind: command::STOP,
+                ..Default::default()
+            },
+        );
+        assert!(!m.is_clip_in_use(10));
+        assert!(m.unload_clip_samples(10));
+        assert_eq!(m.clip_memory(), (1, 0));
+        assert_eq!(m.clip(10).unwrap().frames, 1024);
+        assert_eq!(m.clip_backing_if_unloaded(10).as_deref(), Some("guid-a"));
+
+        // User-created (non-backed) clips never unload via unload_clip_samples.
+        m.add_clip(11, Clip::new(1, 48_000, vec![0.25; 512]));
+        assert!(!m.unload_clip_samples(11));
+        assert_eq!(m.clip_memory(), (2, 512 * std::mem::size_of::<f32>()));
+
+        // release_clip clears both clip and backing key.
+        m.release_clip(10);
+        assert!(m.clip_backing_if_unloaded(10).is_none());
+    }
+
+    #[test]
+    fn lossless_pcm16_compaction_halves_ram_is_bit_exact_and_promotes_on_non_i16_write() {
+        // Exact 16-bit PCM samples (e.g. from 16-bit WAV / PCM import).
+        let exact_i16_floats: Vec<f32> = (-128i16..128).map(|q| (q as f32) / 32768.0).collect();
+        let mut m = Mixer::new(MixerConfig::default());
+        m.add_backed_clip(1, Clip::unloaded(1, 48_000, 256), "pcm16-asset".to_string());
+        assert!(m.set_clip_samples(1, exact_i16_floats.clone()));
+        // Stored as i16 (2 bytes/sample = 512 bytes instead of 1024 bytes).
+        assert_eq!(m.clip_memory(), (1, 256 * std::mem::size_of::<i16>()));
+
+        // Readback is bit-identical to original f32 values.
+        let mut read = vec![0.0f32; 256];
+        assert!(m.clip_data(1, 0, &mut read, false));
+        for (a, b) in exact_i16_floats.iter().zip(read.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Playback output is bit-identical to an equivalent f32 clip.
+        let mut ref_m = Mixer::new(MixerConfig::default());
+        ref_m.add_clip(1, Clip::new(1, 48_000, exact_i16_floats.clone()));
+        for mixer in [&mut m, &mut ref_m] {
+            source_with(mixer, 10, 1, |_| {});
+            play(mixer, 10, command::PLAY, 0.0);
+        }
+        let mut out_compact = vec![0.0f32; 256 * 2];
+        let mut out_f32 = vec![0.0f32; 256 * 2];
+        m.render(&mut out_compact, 2);
+        ref_m.render(&mut out_f32, 2);
+        for (a, b) in out_compact.iter().zip(out_f32.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Writing an exact i16 value keeps compact storage; writing a non-i16 float promotes to f32.
+        let mut exact_write = [0.5f32];
+        assert!(m.clip_data(1, 0, &mut exact_write, true));
+        assert_eq!(m.clip_memory(), (1, 256 * std::mem::size_of::<i16>()));
+
+        let mut non_i16 = [0.1234567f32];
+        assert!(m.clip_data(1, 1, &mut non_i16, true));
+        assert_eq!(m.clip_memory(), (1, 256 * std::mem::size_of::<f32>()));
+        let mut verify = [0.0f32; 2];
+        assert!(m.clip_data(1, 0, &mut verify, false));
+        assert_eq!(verify[0], 0.5);
+        assert_eq!(verify[1], 0.1234567);
+
+        // Unloading frees both compact and promoted storage.
+        m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::STOP,
+                ..Default::default()
+            },
+        );
+        assert!(m.unload_clip_samples(1));
+        assert_eq!(m.clip_memory(), (1, 0));
     }
 }

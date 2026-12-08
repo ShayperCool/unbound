@@ -9,7 +9,11 @@ use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, RwLock},
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use unbound_assets::{AssetCache, SpriteDef, audio::AudioImporter, texture::TextureImporter};
 use unbound_project::{AssetDb, Project};
@@ -79,7 +83,11 @@ pub struct RuntimeState {
     builtin_shaders: RwLock<Option<HashMap<String, PathBuf>>>,
     /// Imports clips with the active build target's overrides.
     audio_importer: RwLock<AudioImporter>,
-    models: RwLock<HashMap<Guid, Arc<unbound_assets::ImportedModel>>>,
+    /// Content-addressed audio metadata cache (keyed by `AssetCache::entry_key`) so warm starts
+    /// resolve `AudioClipInfo` without decompressing or decoding PCM blobs.
+    audio_meta: Mutex<AudioMetaCache>,
+    models: Mutex<ModelCache>,
+    models_non_empty: AtomicBool,
     pub audio: crate::audio::Engine,
     /// The atlases the project's Sprite Packer mode packs for Play mode.
     pub play_mode_atlases: Option<unbound_project::PlayModeAtlases>,
@@ -99,6 +107,319 @@ pub const GENERATED_KEY_PREFIX: &str = "generated:";
 /// The GUID a texture key stands for: an asset's GUID, or a generated texture's own.
 fn texture_guid(key: &str) -> Result<Guid> {
     Guid::parse(key.strip_prefix(GENERATED_KEY_PREFIX).unwrap_or(key)).context("bad guid")
+}
+
+/// Byte budget for the in-memory `ImportedModel` LRU cache. Large 3D scenes can import
+/// hundreds of megabytes of model geometry; bounding the cache and evicting models once their
+/// meshes are uploaded or idle keeps steady-state and peak native RAM low while keeping
+/// back-to-back queries for the same model hot. Evicted entries transparently reload from the
+/// on-disk LZ4 `AssetCache`.
+const MODEL_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Idle duration after which unreferenced cached models are evicted from RAM.
+const MODEL_CACHE_IDLE_SECS: u64 = 2;
+
+struct CachedModel {
+    model: Arc<unbound_assets::ImportedModel>,
+    bytes: usize,
+    last_used: u64,
+    last_used_at: Instant,
+    /// Mesh indices already uploaded via `upload-model-mesh`. Once every mesh in the model has
+    /// been uploaded to the GPU, the entry is evicted immediately.
+    uploaded_meshes: HashSet<usize>,
+}
+
+struct ModelCache {
+    entries: HashMap<Guid, CachedModel>,
+    total_bytes: usize,
+    clock: u64,
+    max_bytes: usize,
+    /// Models whose import warnings have already been logged in this session, so reloading an
+    /// evicted model from disk never emits duplicate log lines.
+    warned: HashSet<Guid>,
+}
+
+impl ModelCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            clock: 0,
+            max_bytes,
+            warned: HashSet::new(),
+        }
+    }
+
+    fn get(&mut self, guid: Guid) -> Option<Arc<unbound_assets::ImportedModel>> {
+        let entry = self.entries.get_mut(&guid)?;
+        self.clock += 1;
+        entry.last_used = self.clock;
+        entry.last_used_at = Instant::now();
+        Some(entry.model.clone())
+    }
+
+    fn insert(&mut self, guid: Guid, model: Arc<unbound_assets::ImportedModel>) {
+        let bytes = estimate_model_bytes(&model);
+        if let Some(old) = self.entries.remove(&guid) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        self.clock += 1;
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            guid,
+            CachedModel {
+                model,
+                bytes,
+                last_used: self.clock,
+                last_used_at: Instant::now(),
+                uploaded_meshes: HashSet::new(),
+            },
+        );
+        self.evict_over_budget(Some(guid));
+    }
+
+    fn evict_over_budget(&mut self, keep: Option<Guid>) {
+        while self.total_bytes > self.max_bytes {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(g, _)| Some(**g) != keep)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(g, _)| *g);
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+
+    fn mark_mesh_uploaded(&mut self, guid: Guid, index: usize) -> bool {
+        let should_evict = if let Some(entry) = self.entries.get_mut(&guid) {
+            entry.last_used_at = Instant::now();
+            entry.uploaded_meshes.insert(index);
+            !entry.model.meshes.is_empty()
+                && entry.uploaded_meshes.len() >= entry.model.meshes.len()
+        } else {
+            false
+        };
+        if should_evict && let Some(removed) = self.entries.remove(&guid) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            return true;
+        }
+        false
+    }
+
+    fn invalidate(&mut self, guid: Guid) {
+        if let Some(removed) = self.entries.remove(&guid) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
+        self.warned.remove(&guid);
+    }
+
+    fn mark_warned(&mut self, guid: Guid) -> bool {
+        self.warned.insert(guid)
+    }
+
+    fn trim_if_idle(&mut self, idle_after: Duration) -> usize {
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let now = Instant::now();
+        let before = self.total_bytes;
+        self.entries.retain(|_, entry| {
+            let keep = now.saturating_duration_since(entry.last_used_at) < idle_after;
+            if !keep {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            }
+            keep
+        });
+        before.saturating_sub(self.total_bytes)
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        (self.entries.len(), self.total_bytes)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+fn estimate_model_bytes(model: &unbound_assets::ImportedModel) -> usize {
+    use std::mem::size_of;
+    let mut bytes = size_of::<unbound_assets::ImportedModel>()
+        + model.name.capacity()
+        + model.nodes.capacity() * size_of::<unbound_assets::model::ModelNode>()
+        + model.file_order.capacity() * size_of::<u32>()
+        + model.meshes.capacity() * size_of::<unbound_assets::model::ModelMesh>()
+        + model.materials.capacity() * size_of::<unbound_assets::model::ModelMaterial>()
+        + model.clips.capacity() * size_of::<unbound_assets::model::ModelClip>();
+    for mesh in &model.meshes {
+        bytes += mesh.name.capacity()
+            + mesh.positions.capacity() * size_of::<[f32; 3]>()
+            + mesh.normals.capacity() * size_of::<[f32; 3]>()
+            + mesh.tangents.capacity() * size_of::<[f32; 4]>()
+            + mesh.colors.capacity() * size_of::<[f32; 4]>()
+            + mesh.bone_weights.capacity() * size_of::<unbound_assets::model::BoneWeight>()
+            + mesh.bind_poses.capacity() * size_of::<[f32; 16]>();
+        for uv in &mesh.uvs {
+            bytes += uv.capacity() * size_of::<[f32; 2]>();
+        }
+        for sub in &mesh.submeshes {
+            bytes += sub.capacity() * size_of::<u32>();
+        }
+        for bs in &mesh.blend_shapes {
+            bytes += bs.name.capacity()
+                + bs.frames.capacity() * size_of::<unbound_assets::model::ModelBlendFrame>();
+            for frame in &bs.frames {
+                bytes += (frame.vertices.capacity()
+                    + frame.normals.capacity()
+                    + frame.tangents.capacity())
+                    * size_of::<[f32; 3]>();
+            }
+        }
+    }
+    for clip in &model.clips {
+        bytes += clip.name.capacity();
+        for nc in &clip.curves {
+            bytes += nc.path.capacity()
+                + nc.positions.capacity() * size_of::<(f32, [f32; 3])>()
+                + nc.rotations.capacity() * size_of::<(f32, [f32; 4])>()
+                + nc.scales.capacity() * size_of::<(f32, [f32; 3])>()
+                + nc.position_slopes.capacity() * size_of::<([f32; 3], [f32; 3])>()
+                + nc.rotation_slopes.capacity() * size_of::<([f32; 4], [f32; 4])>()
+                + nc.scale_slopes.capacity() * size_of::<([f32; 3], [f32; 3])>();
+        }
+    }
+    bytes
+}
+
+/// Evicts idle cached `ImportedModel` entries when no model has been accessed recently.
+/// Fast-paths with a single relaxed atomic load when the cache is already empty.
+pub(crate) fn maybe_trim_idle_models() {
+    let Some(s) = STATE.get() else {
+        return;
+    };
+    if !s.models_non_empty.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut cache) = s.models.try_lock() {
+        cache.trim_if_idle(Duration::from_secs(MODEL_CACHE_IDLE_SECS));
+        if cache.is_empty() {
+            s.models_non_empty.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+const AUDIO_META_CACHE_VERSION: u32 = 1;
+const AUDIO_META_CACHE_FILE: &str = "audio-meta-v1.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CachedAudioMeta {
+    frames: i32,
+    channels: i32,
+    frequency: i32,
+    load_type: i32,
+    preload: i32,
+    load_in_background: i32,
+    ambisonic: i32,
+    compression_format: i32,
+    is_tracker: i32,
+}
+
+impl From<crate::audio::protocol::AudioClipInfo> for CachedAudioMeta {
+    fn from(v: crate::audio::protocol::AudioClipInfo) -> Self {
+        Self {
+            frames: v.frames,
+            channels: v.channels,
+            frequency: v.frequency,
+            load_type: v.load_type,
+            preload: v.preload,
+            load_in_background: v.load_in_background,
+            ambisonic: v.ambisonic,
+            compression_format: v.compression_format,
+            is_tracker: v.is_tracker,
+        }
+    }
+}
+
+impl From<CachedAudioMeta> for crate::audio::protocol::AudioClipInfo {
+    fn from(v: CachedAudioMeta) -> Self {
+        Self {
+            frames: v.frames,
+            channels: v.channels,
+            frequency: v.frequency,
+            load_type: v.load_type,
+            preload: v.preload,
+            load_in_background: v.load_in_background,
+            ambisonic: v.ambisonic,
+            compression_format: v.compression_format,
+            is_tracker: v.is_tracker,
+        }
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct AudioMetaIndex {
+    version: u32,
+    entries: HashMap<String, CachedAudioMeta>,
+}
+
+struct AudioMetaCache {
+    path: PathBuf,
+    entries: HashMap<String, CachedAudioMeta>,
+    dirty: bool,
+}
+
+impl AudioMetaCache {
+    fn load(imports_dir: &Path) -> Self {
+        let path = imports_dir.join(AUDIO_META_CACHE_FILE);
+        let entries = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<AudioMetaIndex>(&bytes).ok())
+            .filter(|idx| idx.version == AUDIO_META_CACHE_VERSION)
+            .map(|idx| idx.entries)
+            .unwrap_or_default();
+        Self {
+            path,
+            entries,
+            dirty: false,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<crate::audio::protocol::AudioClipInfo> {
+        self.entries.get(key).copied().map(Into::into)
+    }
+
+    fn insert(&mut self, key: String, info: crate::audio::protocol::AudioClipInfo) {
+        let meta = CachedAudioMeta::from(info);
+        if self.entries.get(&key) != Some(&meta) {
+            self.entries.insert(key, meta);
+            self.dirty = true;
+        }
+    }
+
+    fn save(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let index = AudioMetaIndex {
+            version: AUDIO_META_CACHE_VERSION,
+            entries: self.entries.clone(),
+        };
+        let bytes = serde_json::to_vec(&index)?;
+        let tmp = self
+            .path
+            .with_extension(format!("json.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, &self.path)?;
+        self.dirty = false;
+        Ok(())
+    }
 }
 
 /// What stays of an imported texture after its upload.
@@ -125,10 +446,13 @@ pub fn state() -> &'static RuntimeState {
 /// `RuntimeState` lives in a process-global `OnceLock` whose `Drop` does not run at exit, so
 /// callers flush the index explicitly after startup and on shutdown.
 pub fn save_import_cache() {
-    if let Some(s) = STATE.get()
-        && let Err(e) = s.imports.save()
-    {
-        tracing::warn!("cannot save the import cache index: {e:#}");
+    if let Some(s) = STATE.get() {
+        if let Err(e) = s.imports.save() {
+            tracing::warn!("cannot save the import cache index: {e:#}");
+        }
+        if let Err(e) = s.audio_meta.lock().unwrap().save() {
+            tracing::warn!("cannot save the audio metadata cache: {e:#}");
+        }
     }
 }
 
@@ -744,7 +1068,11 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
             output_sample_rate: audio.configuration().sample_rate,
             ..AudioImporter::default()
         }),
-        models: RwLock::new(HashMap::new()),
+        audio_meta: Mutex::new(AudioMetaCache::load(
+            &unbound_project::unbound_dir(&project.root).join("Imports"),
+        )),
+        models: Mutex::new(ModelCache::new(MODEL_CACHE_MAX_BYTES)),
+        models_non_empty: AtomicBool::new(false),
         audio,
         play_mode_atlases,
         atlases: RwLock::new(None),
@@ -1491,12 +1819,17 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 index: usize,
             }
             let r: Request = serde_json::from_str(request)?;
-            let model = imported_model(Guid::parse(&r.guid).context("bad guid")?)?;
+            let guid = Guid::parse(&r.guid).context("bad guid")?;
+            let model = imported_model(guid)?;
             let mesh = model.meshes.get(r.index).context("no such mesh")?;
-            s.backend
-                .read()
-                .unwrap()
-                .upload_mesh(r.handle, crate::models::model_mesh_owned(mesh));
+            let owned = crate::models::model_mesh_owned(mesh);
+            drop(model);
+            s.backend.read().unwrap().upload_mesh(r.handle, owned);
+            let mut cache = s.models.lock().unwrap();
+            cache.mark_mesh_uploaded(guid, r.index);
+            if cache.is_empty() {
+                s.models_non_empty.store(false, Ordering::Relaxed);
+            }
             Ok("{}".to_string())
         }
         "editor-resource" => {
@@ -1569,12 +1902,15 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let (clips, clip_bytes) = s.audio.mixer().clip_memory();
             let sprites = s.textures.read().unwrap().len();
             let (prefabs, prefab_bytes) = s.loader.cached_prefabs();
+            let (models, model_bytes) = s.models.lock().unwrap().stats();
             Ok(json!({
                 "audioClips": clips,
                 "audioBytes": clip_bytes,
                 "spriteTextures": sprites,
                 "cachedPrefabs": prefabs,
                 "cachedPrefabBytes": prefab_bytes,
+                "cachedModels": models,
+                "cachedModelBytes": model_bytes,
             })
             .to_string())
         }
@@ -1989,7 +2325,13 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             }
             s.imports.set_settings(&meta_path, meta)?;
             // A model imported or expanded before keeps no stale import.
-            s.models.write().unwrap().remove(&guid);
+            {
+                let mut cache = s.models.lock().unwrap();
+                cache.invalidate(guid);
+                if cache.is_empty() {
+                    s.models_non_empty.store(false, Ordering::Relaxed);
+                }
+            }
             s.loader.invalidate(Some(guid));
             Ok("{}".to_string())
         }
@@ -2005,7 +2347,13 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
                 s.imports.clear_settings(&meta_path);
             }
-            s.models.write().unwrap().remove(&guid);
+            {
+                let mut cache = s.models.lock().unwrap();
+                cache.invalidate(guid);
+                if cache.is_empty() {
+                    s.models_non_empty.store(false, Ordering::Relaxed);
+                }
+            }
             s.loader.invalidate(Some(guid));
             Ok("{}".to_string())
         }
@@ -2454,6 +2802,24 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             s.audio.mixer().configure_group(group)?;
             Ok("{}".to_owned())
         }
+        "audio-load-clip" => {
+            #[derive(Deserialize)]
+            struct Request {
+                handle: u64,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let ok = load_audio_clip_data(r.handle)?;
+            Ok(json!({ "ok": ok }).to_string())
+        }
+        "audio-unload-clip" => {
+            #[derive(Deserialize)]
+            struct Request {
+                handle: u64,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let unloaded = unload_audio_clip_data(r.handle);
+            Ok(json!({ "unloaded": unloaded }).to_string())
+        }
         "audio-reset" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -2807,11 +3173,11 @@ fn load_binary_asset_documents(cache: &AssetCache, file: &Path) -> Result<Vec<u8
         .unwrap_or_else(|shared| shared.0.clone()))
 }
 
-/// A model asset, imported through the import cache (once per process).
+/// A model asset, imported through the import cache and held in a bounded in-memory LRU cache.
 fn imported_model(guid: Guid) -> Result<Arc<unbound_assets::ImportedModel>> {
     let s = state();
-    if let Some(model) = s.models.read().unwrap().get(&guid) {
-        return Ok(model.clone());
+    if let Some(model) = s.models.lock().unwrap().get(guid) {
+        return Ok(model);
     }
     let db = s.db();
     let asset = db.by_guid(guid).context("no such asset")?;
@@ -2819,24 +3185,28 @@ fn imported_model(guid: Guid) -> Result<Arc<unbound_assets::ImportedModel>> {
     let model = s
         .imports
         .get_or_import(&s.model_importer, &asset.file, &meta)?;
-    for warning in &model.warnings {
-        tracing::warn!("{}: {warning}", asset.path);
+    let should_warn = s.models.lock().unwrap().mark_warned(guid);
+    if should_warn {
+        for warning in &model.warnings {
+            tracing::warn!("{}: {warning}", asset.path);
+        }
+        // A model whose .meta names no importer: the Editor imports it with the model importer's
+        // oldest settings, a legacy import that also writes its materials into a Materials folder
+        // (tests/projects/guidonlymetas open.files, model.*), which Unbound does not do.
+        if s.new_meta_measured
+            && std::fs::read_to_string(&meta)
+                .ok()
+                .and_then(|text| unbound_yaml::parse_value(&text).ok())
+                .is_some_and(|value| unbound_assets::new_meta::names_no_importer(&value))
+        {
+            tracing::warn!(
+                "{}: its .meta holds its GUID alone; the Editor imports such a model with its oldest settings (a legacy import that writes its materials into a Materials folder, a Legacy animation), which Unbound does not support: it imports the model with a new model's settings",
+                asset.path
+            );
+        }
     }
-    // A model whose .meta names no importer: the Editor imports it with the model importer's
-    // oldest settings, a legacy import that also writes its materials into a Materials folder
-    // (tests/projects/guidonlymetas open.files, model.*), which Unbound does not do.
-    if s.new_meta_measured
-        && std::fs::read_to_string(&meta)
-            .ok()
-            .and_then(|text| unbound_yaml::parse_value(&text).ok())
-            .is_some_and(|value| unbound_assets::new_meta::names_no_importer(&value))
-    {
-        tracing::warn!(
-            "{}: its .meta holds its GUID alone; the Editor imports such a model with its oldest settings (a legacy import that writes its materials into a Materials folder, a Legacy animation), which Unbound does not support: it imports the model with a new model's settings",
-            asset.path
-        );
-    }
-    s.models.write().unwrap().insert(guid, model.clone());
+    s.models.lock().unwrap().insert(guid, model.clone());
+    s.models_non_empty.store(true, Ordering::Relaxed);
     Ok(model)
 }
 
@@ -4257,7 +4627,10 @@ fn split_bundle_audio_key(key: &str) -> (&str, bool) {
     }
 }
 
-/// Imports an asset audio clip (through the import cache) into a mixer clip handle.
+/// Imports an asset audio clip's metadata into a mixer clip handle without eagerly retaining
+/// decoded PCM in RAM. PCM samples are hydrated on demand via [`load_audio_clip_data`] when the
+/// clip is explicitly loaded, played, or accessed through `GetData`/`SetData`, and freed again by
+/// [`unload_audio_clip_data`].
 pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::AudioClipInfo> {
     use unbound_assets::audio::LoadType;
     let s = state();
@@ -4266,49 +4639,96 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
         // managed key ends in BUNDLE_AMBISONIC_SUFFIX when the clip is ambisonic.
         let (key, ambisonic) = split_bundle_audio_key(guid);
         let decoded = crate::bundles::audio(key)?;
+        let frames = decoded.samples.len() / decoded.channels.max(1);
         let info = crate::audio::protocol::AudioClipInfo {
-            frames: (decoded.samples.len() / decoded.channels.max(1)) as i32,
+            frames: frames as i32,
             channels: decoded.channels as i32,
             frequency: decoded.rate as i32,
             ambisonic: ambisonic as i32,
             ..Default::default()
         };
-        let mut clip = crate::audio::Clip::new(decoded.channels, decoded.rate, decoded.samples);
+        let mut clip = crate::audio::Clip::unloaded(decoded.channels, decoded.rate, frames);
         clip.ambisonic = ambisonic;
-        s.audio.mixer().add_clip(handle, clip);
+        drop(decoded);
+        s.audio
+            .mixer()
+            .add_backed_clip(handle, clip, guid.to_string());
         return Ok(info);
     }
-    let guid = Guid::parse(guid).context("bad guid")?;
+    let parsed_guid = Guid::parse(guid).context("bad guid")?;
     let db = s.db();
-    let asset = db.by_guid(guid).context("no such asset")?;
+    let asset = db.by_guid(parsed_guid).context("no such asset")?;
     let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
     let importer = s.audio_importer.read().unwrap().clone();
-    let imported = s.imports.get_or_import(&importer, &asset.file, &meta)?;
-    let settings = &imported.settings;
-    let info = crate::audio::protocol::AudioClipInfo {
-        frames: imported.frames() as i32,
-        channels: imported.channels as i32,
-        frequency: imported.sample_rate as i32,
-        load_type: match settings.sample.load_type {
-            LoadType::DecompressOnLoad => 0,
-            LoadType::CompressedInMemory => 1,
-            LoadType::Streaming => 2,
-        },
-        preload: settings.sample.preload_audio_data as i32,
-        load_in_background: settings.load_in_background as i32,
-        ambisonic: settings.ambisonic as i32,
-        compression_format: settings.sample.compression_format,
-        is_tracker: imported.is_tracker as i32,
+    let entry_key = s.imports.entry_key(&importer, &asset.file, &meta)?;
+    let cached = s.audio_meta.lock().unwrap().get(&entry_key);
+    let info = match cached {
+        Some(info) => info,
+        None => {
+            let imported = s.imports.get_or_import(&importer, &asset.file, &meta)?;
+            let settings = &imported.settings;
+            let info = crate::audio::protocol::AudioClipInfo {
+                frames: imported.frames() as i32,
+                channels: imported.channels as i32,
+                frequency: imported.sample_rate as i32,
+                load_type: match settings.sample.load_type {
+                    LoadType::DecompressOnLoad => 0,
+                    LoadType::CompressedInMemory => 1,
+                    LoadType::Streaming => 2,
+                },
+                preload: settings.sample.preload_audio_data as i32,
+                load_in_background: settings.load_in_background as i32,
+                ambisonic: settings.ambisonic as i32,
+                compression_format: settings.sample.compression_format,
+                is_tracker: imported.is_tracker as i32,
+            };
+            drop(imported);
+            s.audio_meta.lock().unwrap().insert(entry_key, info);
+            info
+        }
     };
-    let samples = match Arc::try_unwrap(imported) {
-        Ok(owned) => owned.samples,
-        Err(shared) => shared.samples.clone(),
-    };
-    let mut clip = crate::audio::Clip::new(info.channels as usize, info.frequency as u32, samples);
+    let mut clip = crate::audio::Clip::unloaded(
+        info.channels.max(1) as usize,
+        info.frequency.max(1) as u32,
+        info.frames.max(0) as usize,
+    );
     clip.ambisonic = info.ambisonic != 0;
     clip.disallows_negative_pitch = info.load_type != 0 && info.compression_format != 0;
-    s.audio.mixer().add_clip(handle, clip);
+    s.audio
+        .mixer()
+        .add_backed_clip(handle, clip, guid.to_string());
     Ok(info)
+}
+
+/// Hydrates the decoded PCM samples of a backed clip on demand, doing disk/cache decoding outside
+/// the mixer lock so the audio render thread is never stalled by I/O.
+pub fn load_audio_clip_data(handle: u64) -> Result<bool> {
+    let s = state();
+    let backing = s.audio.mixer().clip_backing_if_unloaded(handle);
+    let Some(backing) = backing else {
+        return Ok(true);
+    };
+    let samples = if backing.starts_with("bundle:") {
+        let (key, _) = split_bundle_audio_key(&backing);
+        crate::bundles::audio(key)?.samples
+    } else {
+        let parsed_guid = Guid::parse(&backing).context("bad guid")?;
+        let db = s.db();
+        let asset = db.by_guid(parsed_guid).context("no such asset")?;
+        let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+        let importer = s.audio_importer.read().unwrap().clone();
+        let imported = s.imports.get_or_import(&importer, &asset.file, &meta)?;
+        match Arc::try_unwrap(imported) {
+            Ok(owned) => owned.samples,
+            Err(shared) => shared.samples.clone(),
+        }
+    };
+    Ok(s.audio.mixer().set_clip_samples(handle, samples))
+}
+
+/// Releases decoded PCM samples of an unused backed clip.
+pub fn unload_audio_clip_data(handle: u64) -> bool {
+    state().audio.mixer().unload_clip_samples(handle)
 }
 
 /// The GPU texels of an imported RGBA8 texture that keeps one channel
@@ -6140,7 +6560,11 @@ mod tests {
             builtin_shader_roots: Vec::new(),
             builtin_shaders: RwLock::new(None),
             audio_importer: RwLock::new(AudioImporter::default()),
-            models: RwLock::new(HashMap::new()),
+            audio_meta: Mutex::new(AudioMetaCache::load(
+                &unbound_project::unbound_dir(root).join("Imports"),
+            )),
+            models: Mutex::new(ModelCache::new(MODEL_CACHE_MAX_BYTES)),
+            models_non_empty: AtomicBool::new(false),
             audio: crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), true),
             play_mode_atlases: None,
             atlases: RwLock::new(None),
@@ -6666,6 +7090,148 @@ mod tests {
             "expected NotBinarySerializedFile, got: {false_pos_err:#}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dummy_model(
+        name: &str,
+        mesh_count: usize,
+        verts_per_mesh: usize,
+    ) -> Arc<unbound_assets::ImportedModel> {
+        let meshes = (0..mesh_count)
+            .map(|i| unbound_assets::model::ModelMesh {
+                name: format!("{name}_{i}"),
+                file_id: unbound_assets::model::FileId {
+                    id: 43_000_000 + i as i64,
+                    source: unbound_assets::meta::FileIdSource::Fixed,
+                },
+                positions: vec![[1.0, 2.0, 3.0]; verts_per_mesh],
+                normals: Vec::new(),
+                tangents: Vec::new(),
+                uvs: Vec::new(),
+                colors: Vec::new(),
+                submeshes: vec![vec![0, 1, 2]],
+                bone_weights: Vec::new(),
+                bind_poses: Vec::new(),
+                bounds_min: [0.0; 3],
+                bounds_max: [1.0; 3],
+                blend_shapes: Vec::new(),
+            })
+            .collect();
+        Arc::new(unbound_assets::ImportedModel {
+            name: name.to_string(),
+            nodes: Vec::new(),
+            file_order: Vec::new(),
+            meshes,
+            materials: Vec::new(),
+            clips: Vec::new(),
+            animator: None,
+            avatar: None,
+            human_description: None,
+            lod_group: None,
+            scale: 1.0,
+            settings: unbound_assets::model::ModelSettings::read(&unbound_yaml::Value::Null),
+            warnings: Vec::new(),
+            user_properties: Vec::new(),
+            animated_user_properties: Vec::new(),
+            takes: Vec::new(),
+            root_node_name: None,
+            file_id_table: Default::default(),
+            read_error: None,
+        })
+    }
+
+    #[test]
+    fn model_cache_evicts_lru_over_budget_and_after_mesh_uploads() {
+        let g1 = Guid::parse("10000000000000000000000000000001").unwrap();
+        let g2 = Guid::parse("10000000000000000000000000000002").unwrap();
+        let g3 = Guid::parse("10000000000000000000000000000003").unwrap();
+        let m1 = dummy_model("m1", 2, 1000);
+        let m2 = dummy_model("m2", 1, 1000);
+        let m3 = dummy_model("m3", 1, 1000);
+        let m1_size = super::estimate_model_bytes(&m1);
+        let one_size = super::estimate_model_bytes(&m2);
+        assert!(
+            one_size >= 12_000,
+            "estimated bytes should include vertex storage"
+        );
+
+        // Budget fits m1 + one single-mesh model, but not all three.
+        let budget = m1_size + one_size + 1024;
+        let mut cache = super::ModelCache::new(budget);
+        cache.insert(g1, m1.clone());
+        cache.insert(g2, m2.clone());
+        // Touch g1 so g2 becomes LRU.
+        assert!(cache.get(g1).is_some());
+        cache.insert(g3, m3.clone());
+        assert!(cache.get(g2).is_none(), "LRU entry g2 must be evicted");
+        assert!(cache.get(g1).is_some(), "MRU entry g1 must remain");
+        assert!(cache.get(g3).is_some(), "newly inserted g3 must remain");
+        assert!(cache.stats().1 <= budget);
+
+        // Uploading mesh 0 of 2 keeps g1; uploading mesh 1 evicts g1 immediately.
+        assert!(!cache.mark_mesh_uploaded(g1, 0));
+        assert!(cache.get(g1).is_some());
+        assert!(cache.mark_mesh_uploaded(g1, 1));
+        assert!(
+            cache.get(g1).is_none(),
+            "model must evict once all meshes upload"
+        );
+
+        // Warning deduplication survives eviction and clears only on explicit invalidation.
+        assert!(cache.mark_warned(g3));
+        assert!(!cache.mark_warned(g3));
+        cache.invalidate(g3);
+        assert!(cache.get(g3).is_none());
+        assert!(cache.mark_warned(g3));
+        assert!(cache.is_empty());
+
+        // Idle sweep evicts remaining models after idle threshold.
+        cache.insert(g2, m2);
+        assert_eq!(cache.stats().0, 1);
+        assert_eq!(cache.trim_if_idle(std::time::Duration::from_secs(60)), 0);
+        assert!(cache.trim_if_idle(std::time::Duration::ZERO) > 0);
+        assert!(cache.is_empty());
+        assert_eq!(cache.stats(), (0, 0));
+    }
+
+    #[test]
+    fn audio_meta_cache_round_trips_and_invalidates_bad_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-audio-meta-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = crate::audio::protocol::AudioClipInfo {
+            frames: 48_000,
+            channels: 2,
+            frequency: 48_000,
+            load_type: 1,
+            preload: 0,
+            load_in_background: 1,
+            ambisonic: 0,
+            compression_format: 1,
+            is_tracker: 0,
+        };
+        {
+            let mut cache = super::AudioMetaCache::load(&dir);
+            assert!(cache.get("k1").is_none());
+            cache.insert("k1".to_string(), info);
+            cache.save().unwrap();
+        }
+        {
+            let cache = super::AudioMetaCache::load(&dir);
+            assert_eq!(cache.get("k1"), Some(info));
+            assert!(cache.get("missing").is_none());
+        }
+        // Corrupt file gracefully falls back to empty cache.
+        std::fs::write(dir.join(super::AUDIO_META_CACHE_FILE), b"not-postcard").unwrap();
+        let fallback = super::AudioMetaCache::load(&dir);
+        assert!(fallback.get("k1").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

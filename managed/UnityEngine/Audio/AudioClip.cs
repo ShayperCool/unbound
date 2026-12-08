@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using UnityEngine.Audio;
 
@@ -40,6 +41,7 @@ namespace UnityEngine
             internal ClipLoadStatus m_LoadStatus = new ClipLoadStatus();
             internal bool m_OwnsLoadStatus = true;
             internal bool m_CloneAwaitingLoadRequest;
+            internal bool m_PendingBackgroundHydrate;
             internal bool m_IsAsset;
             internal bool m_Stream;
             internal bool m_CreateStreamRequested;
@@ -68,11 +70,47 @@ namespace UnityEngine
         sealed class ClipLoadStatus
         {
             internal AudioDataLoadState State = AudioDataLoadState.Unloaded;
+            internal bool CountedAsLoaded;
         }
         ClipLoadStatus m_LoadStatus { get => m_State.m_LoadStatus; set => m_State.m_LoadStatus = value; }
         bool m_OwnsLoadStatus { get => m_State.m_OwnsLoadStatus; set => m_State.m_OwnsLoadStatus = value; }
         bool m_CloneAwaitingLoadRequest { get => m_State.m_CloneAwaitingLoadRequest; set => m_State.m_CloneAwaitingLoadRequest = value; }
-        internal AudioDataLoadState m_LoadState { get => m_LoadStatus.State; set => m_LoadStatus.State = value; }
+        bool m_PendingBackgroundHydrate { get => m_State.m_PendingBackgroundHydrate; set => m_State.m_PendingBackgroundHydrate = value; }
+        internal AudioDataLoadState m_LoadState { get => m_LoadStatus.State; set => SetLoadState(value); }
+
+        void SetLoadState(AudioDataLoadState next)
+        {
+            var status = m_LoadStatus;
+            status.State = next;
+            var shared = m_SharedData;
+            if (shared == null) return;
+            bool wantsLoaded = next is AudioDataLoadState.Loaded or AudioDataLoadState.Loading;
+            if (status.CountedAsLoaded != wantsLoaded)
+            {
+                status.CountedAsLoaded = wantsLoaded;
+                if (wantsLoaded) System.Threading.Interlocked.Increment(ref shared.ActiveLoadedStatuses);
+                else System.Threading.Interlocked.Decrement(ref shared.ActiveLoadedStatuses);
+            }
+        }
+
+        internal void EnsureNativeSamplesLoaded()
+        {
+            if (m_Handle == 0 || !m_IsAsset || m_Samples <= 0) return;
+            var shared = m_SharedData;
+            if (shared != null && shared.NativeSamplesLoaded) return;
+            if (AudioBackend.Current.LoadClipData(m_Handle) && shared != null)
+                shared.NativeSamplesLoaded = true;
+        }
+
+        internal void TryUnloadNativeSamples()
+        {
+            if (m_Handle == 0 || !m_IsAsset) return;
+            var shared = m_SharedData;
+            if (shared == null || !shared.NativeSamplesLoaded) return;
+            if (shared.ActiveLoadedStatuses > 0) return;
+            if (AudioBackend.Current.UnloadClipData(m_Handle))
+                shared.NativeSamplesLoaded = false;
+        }
         /// <summary>Made from an asset file (UnloadAudioData works on those only).</summary>
         internal bool m_IsAsset { get => m_State.m_IsAsset; set => m_State.m_IsAsset = value; }
         internal bool m_Stream { get => m_State.m_Stream; set => m_State.m_Stream = value; }
@@ -153,15 +191,18 @@ namespace UnityEngine
             m_StreamBufferOwner = null; m_StreamBufferPrevious = null; m_StreamBufferNext = null;
         }
 
-        internal void ReleaseStreamBuffer()
+        internal void ReleaseStreamBuffer(bool deferNativeUnload = false)
         {
-            DetachStreamBuffer(); m_LoadState = AudioDataLoadState.Unloaded;
+            DetachStreamBuffer();
+            SetLoadState(AudioDataLoadState.Unloaded);
+            if (deferNativeUnload) AudioSystem.QueueUnload(this);
+            else TryUnloadNativeSamples();
         }
 
         internal static void ReleaseStreamBufferForToken(int token)
         {
             if (token != 0 && s_StreamTokens.TryGetValue(token, out var clip) && clip.m_StreamBufferToken == token)
-                clip.ReleaseStreamBuffer();
+                clip.ReleaseStreamBuffer(deferNativeUnload: true);
         }
 
         internal static void ResetStreamTokensForTests()
@@ -209,17 +250,26 @@ namespace UnityEngine
         void InitializePreloadedData()
         {
             if (m_PreloadAudioData && (m_LoadType != AudioClipLoadType.Streaming || !Compat.StreamingClipBufferLifetimeMeasured))
-                LoadAudioData();
+                LoadAudioDataCore(hydrateNativeSamples: false);
         }
 
-        public bool LoadAudioData()
+        public bool LoadAudioData() => LoadAudioDataCore(hydrateNativeSamples: true);
+
+        bool LoadAudioDataCore(bool hydrateNativeSamples)
         {
             ThrowIfDestroyed();
             // A clip without data loads as nothing: an asset's empty clip, a download that did not decode.
             if (m_Handle == 0) return (m_IsAsset || m_Download != DownloadedForm.None) && m_Samples == 0;
             EnsureSharedData();
             m_CloneAwaitingLoadRequest = false;
-            if (m_LoadState == AudioDataLoadState.Loaded || m_LoadState == AudioDataLoadState.Loading) return true;
+            if (m_LoadState == AudioDataLoadState.Loaded || m_LoadState == AudioDataLoadState.Loading)
+            {
+                if (hydrateNativeSamples && m_LoadState == AudioDataLoadState.Loaded && !UsesStreamingInput)
+                    EnsureNativeSamplesLoaded();
+                else if (hydrateNativeSamples && m_LoadState == AudioDataLoadState.Loading && !UsesStreamingInput)
+                    m_PendingBackgroundHydrate = true;
+                return true;
+            }
             // Retain the prior unloaded streaming state for unmeasured releases.
             if (m_IsAsset && m_LoadType == AudioClipLoadType.Streaming && !Compat.StreamingClipBufferLifetimeMeasured) return true;
             if (m_LoadInBackground)
@@ -227,20 +277,32 @@ namespace UnityEngine
                 if (m_IsTracker && Compat.TrackerAudioMeasured)
                 {
                     Debug.LogWarning("At present background loading of tracked music files is not supported and will therefore block the system. Consider changing the load type of the AudioClip such that it is loaded when the scene is initialized.", this);
-                    m_LoadState = AudioDataLoadState.Loaded;
+                    SetLoadState(AudioDataLoadState.Loaded);
+                    if (hydrateNativeSamples && !UsesStreamingInput) EnsureNativeSamplesLoaded();
                 }
                 else
                 {
                     // Loaded on the next audio update, as a background load completes a frame later.
-                    m_LoadState = AudioDataLoadState.Loading;
+                    m_PendingBackgroundHydrate = hydrateNativeSamples && !UsesStreamingInput;
+                    SetLoadState(AudioDataLoadState.Loading);
                     AudioSystem.QueueLoad(this);
                 }
             }
             else
             {
-                m_LoadState = AudioDataLoadState.Loaded;
+                SetLoadState(AudioDataLoadState.Loaded);
+                if (hydrateNativeSamples && !UsesStreamingInput) EnsureNativeSamplesLoaded();
             }
             return true;
+        }
+
+        internal void CompleteBackgroundLoad()
+        {
+            if (m_LoadState != AudioDataLoadState.Loading) return;
+            bool hydrate = m_PendingBackgroundHydrate;
+            m_PendingBackgroundHydrate = false;
+            SetLoadState(AudioDataLoadState.Loaded);
+            if (hydrate) EnsureNativeSamplesLoaded();
         }
 
         public bool UnloadAudioData()
@@ -248,18 +310,27 @@ namespace UnityEngine
             ThrowIfDestroyed();
             if (!m_IsAsset) return false;
             DetachStreamBuffer();
+            m_PendingBackgroundHydrate = false;
             if (m_OwnsLoadStatus || m_SharedData == null || m_SharedData.References == 1 || m_LoadType == AudioClipLoadType.Streaming)
-                m_LoadState = AudioDataLoadState.Unloaded;
+                SetLoadState(AudioDataLoadState.Unloaded);
+            TryUnloadNativeSamples();
             return true;
         }
 
         /// <summary>Playing a clip loads its data, as Unity does.</summary>
         internal void EnsureLoaded()
         {
+            EnsureLoadStateOnly();
+            EnsureNativeSamplesLoaded();
+        }
+
+        void EnsureLoadStateOnly()
+        {
             EnsureSharedData();
             m_CloneAwaitingLoadRequest = false;
+            m_PendingBackgroundHydrate = false;
             if (m_LoadState == AudioDataLoadState.Unloaded || m_LoadState == AudioDataLoadState.Loading)
-                m_LoadState = AudioDataLoadState.Loaded;
+                SetLoadState(AudioDataLoadState.Loaded);
         }
 
         public bool GetData(Span<float> data, int offsetSamples)
@@ -306,7 +377,8 @@ namespace UnityEngine
         {
             ThrowIfDestroyed();
             if (m_Handle == 0) return false;
-            if (Compat.AssetCloneResourcesMeasured) EnsureLoaded();
+            if (Compat.AssetCloneResourcesMeasured) EnsureLoadStateOnly();
+            else EnsureSharedData();
             if (UsesStreamingInput)
             {
                 Debug.LogError($"Can't get data from streamed samples for audio clip \"{m_Name}\". If you created the audio clip with AudioClip.Create, set the 'stream' argument to false, so you can access the data with 'AudioClip.GetData'. For a disk-based audio clip, change the load type to 'DecompressOnLoad', so you can access the data with 'AudioClip.GetData'.", this);
@@ -335,6 +407,7 @@ namespace UnityEngine
                 Debug.LogError($"Cannot get data on compressed samples for audio clip \"{DataName}\". Changing the load type to DecompressOnLoad on the audio clip will fix this.", this);
                 return false;
             }
+            EnsureNativeSamplesLoaded();
             if (offsetSamples < 0) offsetSamples = 0;
             return AudioBackend.Current.ClipData(m_Handle, offsetSamples, data, write: false);
         }
@@ -343,7 +416,8 @@ namespace UnityEngine
         {
             ThrowIfDestroyed();
             if (m_Handle == 0) return false;
-            if (Compat.AssetCloneResourcesMeasured) EnsureLoaded();
+            if (Compat.AssetCloneResourcesMeasured) EnsureLoadStateOnly();
+            else EnsureSharedData();
             if (UsesStreamingInput)
             {
                 Debug.LogError($"Cannot set data on streamed samples for audio clip \"{m_Name}\". If the AudioClip was created via AudioClip.Create and no PCM read callback was provided, the 'stream' argument must be false. For a disk-based AudioClip changing the load type to DecompressOnLoad on the AudioClip will allow modification of the data.", this);
@@ -363,8 +437,8 @@ namespace UnityEngine
                 Debug.LogError($"Cannot set data on compressed samples for audio clip \"{DataName}\". Changing the load type to DecompressOnLoad on the audio clip will fix this.", this);
                 return false;
             }
-            var copy = data.ToArray();
-            return AudioBackend.Current.ClipData(m_Handle, offsetSamples, copy, write: true);
+            EnsureNativeSamplesLoaded();
+            return AudioBackend.Current.ClipData(m_Handle, offsetSamples, MemoryMarshal.CreateSpan(ref MemoryMarshal.GetReference(data), data.Length), write: true);
         }
 
         [Obsolete("The _3D argument of AudioClip is deprecated. Use the spatialBlend property of AudioSource instead to morph between 2D and 3D playback.")]
@@ -580,7 +654,8 @@ namespace UnityEngine
             if (key == null || m_Handle == 0) return false;
             if (!AudioBackend.Current.ImportClip(m_Handle, key, out var info)) return false;
             m_SharedData.NeedsReload = false;
-            m_LoadState = AudioDataLoadState.Unloaded;
+            m_SharedData.NativeSamplesLoaded = false;
+            SetLoadState(AudioDataLoadState.Unloaded);
             if (restoreProperties) ApplyImport(info);
             return true;
         }
@@ -593,16 +668,22 @@ namespace UnityEngine
             {
                 // Reset starts each object's new load request independently of its earlier
                 // loaded-resource status. The decoded resource is still shared.
+                if (m_OwnsLoadStatus && m_LoadStatus.CountedAsLoaded)
+                {
+                    m_LoadStatus.CountedAsLoaded = false;
+                    System.Threading.Interlocked.Decrement(ref m_SharedData.ActiveLoadedStatuses);
+                }
                 m_LoadStatus = new ClipLoadStatus();
                 m_OwnsLoadStatus = true;
                 m_CloneAwaitingLoadRequest = false;
+                m_PendingBackgroundHydrate = false;
                 if (m_SharedData.ResetEpoch != epoch && !ReloadData(m_SharedData.Import, restoreProperties: false))
                 {
                     Debug.LogError($"Unbound: AudioSettings.Reset could not reload AudioClip '{m_Name}'.", this);
                     return;
                 }
                 m_SharedData.ResetEpoch = epoch;
-                m_LoadState = AudioDataLoadState.Unloaded;
+                SetLoadState(AudioDataLoadState.Unloaded);
                 return;
             }
             // The object and frequency remain, but the generated sound has no frames or
@@ -660,6 +741,11 @@ namespace UnityEngine
             s_WithCallbacks.TryRemove(m_Handle, out _);
             if (m_SharedData != null)
             {
+                if (m_OwnsLoadStatus && m_LoadStatus.CountedAsLoaded)
+                {
+                    m_LoadStatus.CountedAsLoaded = false;
+                    System.Threading.Interlocked.Decrement(ref m_SharedData.ActiveLoadedStatuses);
+                }
                 if (IsPersistentAsset) m_SharedData.NeedsReload = true;
                 if (System.Threading.Interlocked.Decrement(ref m_SharedData.References) == 0)
                     m_SharedData.Backend.ReleaseClip(m_SharedData.Handle);

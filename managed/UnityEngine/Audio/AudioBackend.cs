@@ -69,6 +69,10 @@ namespace Unbound.Runtime
         internal bool ConsumeUserClipStartup() => Interlocked.Exchange(ref m_UserClipStartupConsumed, 1) == 0;
 
         internal abstract bool ImportClip(ulong handle, string guid, out AudioClipInfo info);
+        /// <summary>Hydrates PCM samples for a lazily imported clip on demand.</summary>
+        internal virtual bool LoadClipData(ulong handle) => true;
+        /// <summary>Releases PCM samples for an unused imported clip; returns true if unloaded.</summary>
+        internal virtual bool UnloadClipData(ulong handle) => true;
         /// <summary>A downloaded file of the Unity <c>AudioType</c> decoded into the clip; with
         /// <paramref name="headerOnly"/>, only the format and length a partial file announces.</summary>
         internal abstract bool DecodeClip(ulong handle, ReadOnlySpan<byte> data, int audioType, bool headerOnly, out AudioClipInfo info);
@@ -172,6 +176,22 @@ namespace Unbound.Runtime
             fixed (byte* p = bytes)
             fixed (AudioClipInfo* i = &info)
                 return fn(handle, p, bytes.Length, i) == 0;
+        }
+
+        internal override bool LoadClipData(ulong handle)
+        {
+            if (handle == 0 || !Native.IsReady) return false;
+            var json = Native.Call("audio-load-clip", "{\"handle\":" + handle + "}");
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.TryGetProperty("ok", out var ok) && ok.GetBoolean();
+        }
+
+        internal override bool UnloadClipData(ulong handle)
+        {
+            if (handle == 0 || !Native.IsReady) return false;
+            var json = Native.Call("audio-unload-clip", "{\"handle\":" + handle + "}");
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.TryGetProperty("unloaded", out var unloaded) && unloaded.GetBoolean();
         }
 
         internal override bool DecodeClip(ulong handle, ReadOnlySpan<byte> data, int audioType, bool headerOnly, out AudioClipInfo info)
@@ -567,6 +587,8 @@ namespace Unbound.Runtime
         {
             internal int Channels, Frequency, Frames;
             internal float[] Samples;
+            internal string BackingGuid;
+            internal bool SamplesLoaded;
             internal bool Stream;
             internal bool StreamingInput;
             internal bool DisallowsNegativePitch;
@@ -691,11 +713,54 @@ namespace Unbound.Runtime
                 Channels = info.Channels,
                 Frequency = info.Frequency,
                 Frames = info.Frames,
-                Samples = (float[])asset.Samples.Clone(),
+                Samples = Array.Empty<float>(),
+                BackingGuid = guid,
+                SamplesLoaded = info.Frames <= 0,
                 StreamingInput = info.LoadType == 2,
                 DisallowsNegativePitch = info.LoadType != 0 && info.CompressionFormat != 0,
             };
             return true;
+        }
+
+        bool IsClipInUse(ulong handle)
+        {
+            foreach (var source in m_Sources.Values)
+            {
+                if (source.Main != null && source.Main.Clip == handle) return true;
+                for (int i = 0; i < source.OneShots.Count; i++)
+                    if (source.OneShots[i].Clip == handle) return true;
+            }
+            return false;
+        }
+
+        internal override bool LoadClipData(ulong handle)
+        {
+            if (!m_Clips.TryGetValue(handle, out var clip)) return false;
+            if (clip.Stream || clip.SamplesLoaded || clip.Frames <= 0 || clip.BackingGuid == null) return true;
+            if (!Assets.TryGetValue(clip.BackingGuid, out var asset)) return false;
+            clip.Samples = asset.Samples != null ? (float[])asset.Samples.Clone() : Array.Empty<float>();
+            clip.SamplesLoaded = true;
+            return true;
+        }
+
+        internal override bool UnloadClipData(ulong handle)
+        {
+            if (IsClipInUse(handle)) return false;
+            if (!m_Clips.TryGetValue(handle, out var clip) || clip.BackingGuid == null) return false;
+            if (clip.Samples.Length > 0) clip.Samples = Array.Empty<float>();
+            clip.SamplesLoaded = false;
+            return true;
+        }
+
+        internal long ClipSampleBytes(ulong handle) =>
+            m_Clips.TryGetValue(handle, out var clip) && clip.Samples != null ? (long)clip.Samples.Length * sizeof(float) : 0L;
+
+        internal long TotalClipSampleBytes()
+        {
+            long total = 0;
+            foreach (var clip in m_Clips.Values)
+                if (clip.Samples != null) total += (long)clip.Samples.Length * sizeof(float);
+            return total;
         }
 
         /// <summary>Decodes downloaded files (tests set it): their info and samples, or null.</summary>
@@ -716,7 +781,10 @@ namespace Unbound.Runtime
 
         internal override bool ClipData(ulong handle, int offsetFrames, Span<float> data, bool write)
         {
-            if (!m_Clips.TryGetValue(handle, out var clip) || clip.Stream || clip.Samples.Length == 0) return false;
+            if (!m_Clips.TryGetValue(handle, out var clip) || clip.Stream) return false;
+            if (!clip.SamplesLoaded && clip.BackingGuid != null && clip.Frames > 0)
+                LoadClipData(handle);
+            if (clip.Samples.Length == 0) return false;
             int total = clip.Samples.Length;
             int start = offsetFrames % Math.Max(1, clip.Frames) * clip.Channels;
             for (int i = 0; i < data.Length; i++)

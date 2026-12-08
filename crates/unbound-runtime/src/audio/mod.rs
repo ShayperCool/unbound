@@ -799,6 +799,7 @@ impl Engine {
 
     /// Once per frame: the listener (the virtual device's time is [`Engine::advance`]'s).
     pub fn frame(&self, packet: &AudioFramePacket) -> AudioStatus {
+        crate::state::maybe_trim_idle_models();
         let virtual_device = !self.has_device();
         let mut mixer = self.mixer();
         mixer.listener = spatial::Listener {

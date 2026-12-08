@@ -11,6 +11,8 @@ namespace UnityEngine
         sealed class SharedClipData
         {
             internal int References = 1;
+            internal int ActiveLoadedStatuses;
+            internal bool NativeSamplesLoaded;
             internal string Name;
             internal string Import;
             internal bool NeedsReload;
@@ -67,6 +69,7 @@ namespace UnityEngine
             if (m_SharedData.Import == null || !AudioBackend.Current.ImportClip(m_Handle, m_SharedData.Import, out _))
                 throw new NotSupportedException("The audio resource cannot be reloaded after its asset was destroyed.");
             m_SharedData.NeedsReload = false;
+            m_SharedData.NativeSamplesLoaded = false;
         }
     }
 }
