@@ -556,7 +556,7 @@ namespace Unbound.Runtime
         internal static void BeginDelivery()
         {
             if (!Compat.DestroyPhasesMeasured) return;
-            RunDelayed();
+            if (s_Delayed.Count > 0) RunDelayed();
             s_DeliveryCount = s_Requested.Count;
         }
 
@@ -564,6 +564,7 @@ namespace Unbound.Runtime
         /// requests remain queued. The lists retain capacity between frames.</summary>
         internal static void DeliverRequested()
         {
+            if (s_DeliveryCount == 0 && s_Requested.Count == 0 && s_EndOfFrame.Count == 0) return;
             if (!PlayerLoopDriver.HasDestroyDeliveryPoints) return;
             bool measured = Compat.DestroyPhasesMeasured;
             int count = measured ? s_DeliveryCount : s_Requested.Count;
@@ -596,9 +597,10 @@ namespace Unbound.Runtime
         /// when their deadline is reached. They do not disable scripts when scheduled.</summary>
         internal static void RunDelayed()
         {
+            int count = s_Delayed.Count;
+            if (count == 0) return;
             int retained = 0;
             double now = Time.timeAsDouble;
-            int count = s_Delayed.Count;
             for (int i = 0; i < count; i++)
             {
                 var request = s_Delayed[i];

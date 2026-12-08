@@ -79,36 +79,150 @@ namespace Unbound.Runtime
             var m = new ScriptMessages();
             m.RunsInEditMode = type.IsDefined(typeof(ExecuteAlways), inherit: true)
                 || type.IsDefined(typeof(ExecuteInEditMode), inherit: true);
-            m.Awake = Action(type, "Awake");
-            m.OnEnable = Action(type, "OnEnable");
-            m.Update = Action(type, "Update");
-            m.LateUpdate = Action(type, "LateUpdate");
-            m.FixedUpdate = Action(type, "FixedUpdate");
-            m.OnDisable = Action(type, "OnDisable");
-            m.OnDestroy = Action(type, "OnDestroy");
-            m.OnApplicationQuit = Action(type, "OnApplicationQuit");
-            m.OnGUI = Action(type, "OnGUI");
-            m.OnValidate = Action(type, "OnValidate");
-            m.Reset = Action(type, "Reset");
-            m.OnPreCull = Action(type, "OnPreCull");
-            m.OnPreRender = Action(type, "OnPreRender");
-            m.OnPostRender = Action(type, "OnPostRender");
-            m.OnRenderObject = Action(type, "OnRenderObject");
-            m.OnDrawGizmos = Action(type, "OnDrawGizmos");
-            m.OnDrawGizmosSelected = Action(type, "OnDrawGizmosSelected");
-            m.OnBecameVisible = Action(type, "OnBecameVisible");
-            m.OnBecameInvisible = Action(type, "OnBecameInvisible");
-            m.OnWillRenderObject = Action(type, "OnWillRenderObject");
-            m.OnApplicationPause = BoolAction(type, "OnApplicationPause");
-            var image = Find(type, "OnRenderImage", new[] { typeof(RenderTexture), typeof(RenderTexture) });
-            if (image != null)
+
+            // Walk the script hierarchy once instead of calling GetMethod ~25 times per type.
+            MethodInfo awake = null, onEnable = null, update = null, lateUpdate = null, fixedUpdate = null;
+            MethodInfo onDisable = null, onDestroy = null, onApplicationQuit = null, onGui = null;
+            MethodInfo onValidate = null, reset = null, onPreCull = null, onPreRender = null;
+            MethodInfo onPostRender = null, onRenderObject = null, onDrawGizmos = null;
+            MethodInfo onDrawGizmosSelected = null, onBecameVisible = null, onBecameInvisible = null;
+            MethodInfo onWillRenderObject = null, onApplicationPause = null, onApplicationFocus = null;
+            MethodInfo onRenderImage = null, start = null;
+            bool hasParticleUpdateNoParams = false;
+            bool hasParticleUpdateWithParams = false;
+
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            for (var t = type; t != null && t != typeof(MonoBehaviour) && t != typeof(Behaviour); t = t.BaseType)
+            {
+                var methods = t.GetMethods(flags);
+                for (int i = 0; i < methods.Length; i++)
+                {
+                    var method = methods[i];
+                    if (method.IsGenericMethodDefinition) continue;
+                    string name = method.Name;
+                    switch (name)
+                    {
+                        case "Awake":
+                            if (awake == null && method.GetParameters().Length == 0) awake = method;
+                            break;
+                        case "OnEnable":
+                            if (onEnable == null && method.GetParameters().Length == 0) onEnable = method;
+                            break;
+                        case "Update":
+                            if (update == null && method.GetParameters().Length == 0) update = method;
+                            break;
+                        case "LateUpdate":
+                            if (lateUpdate == null && method.GetParameters().Length == 0) lateUpdate = method;
+                            break;
+                        case "FixedUpdate":
+                            if (fixedUpdate == null && method.GetParameters().Length == 0) fixedUpdate = method;
+                            break;
+                        case "OnDisable":
+                            if (onDisable == null && method.GetParameters().Length == 0) onDisable = method;
+                            break;
+                        case "OnDestroy":
+                            if (onDestroy == null && method.GetParameters().Length == 0) onDestroy = method;
+                            break;
+                        case "OnApplicationQuit":
+                            if (onApplicationQuit == null && method.GetParameters().Length == 0) onApplicationQuit = method;
+                            break;
+                        case "OnGUI":
+                            if (onGui == null && method.GetParameters().Length == 0) onGui = method;
+                            break;
+                        case "OnValidate":
+                            if (onValidate == null && method.GetParameters().Length == 0) onValidate = method;
+                            break;
+                        case "Reset":
+                            if (reset == null && method.GetParameters().Length == 0) reset = method;
+                            break;
+                        case "OnPreCull":
+                            if (onPreCull == null && method.GetParameters().Length == 0) onPreCull = method;
+                            break;
+                        case "OnPreRender":
+                            if (onPreRender == null && method.GetParameters().Length == 0) onPreRender = method;
+                            break;
+                        case "OnPostRender":
+                            if (onPostRender == null && method.GetParameters().Length == 0) onPostRender = method;
+                            break;
+                        case "OnRenderObject":
+                            if (onRenderObject == null && method.GetParameters().Length == 0) onRenderObject = method;
+                            break;
+                        case "OnDrawGizmos":
+                            if (onDrawGizmos == null && method.GetParameters().Length == 0) onDrawGizmos = method;
+                            break;
+                        case "OnDrawGizmosSelected":
+                            if (onDrawGizmosSelected == null && method.GetParameters().Length == 0) onDrawGizmosSelected = method;
+                            break;
+                        case "OnBecameVisible":
+                            if (onBecameVisible == null && method.GetParameters().Length == 0) onBecameVisible = method;
+                            break;
+                        case "OnBecameInvisible":
+                            if (onBecameInvisible == null && method.GetParameters().Length == 0) onBecameInvisible = method;
+                            break;
+                        case "OnWillRenderObject":
+                            if (onWillRenderObject == null && method.GetParameters().Length == 0) onWillRenderObject = method;
+                            break;
+                        case "Start":
+                            if (start == null && method.GetParameters().Length == 0) start = method;
+                            break;
+                        case "OnApplicationPause":
+                            if (onApplicationPause == null)
+                            {
+                                var p = method.GetParameters();
+                                if (p.Length == 1 && p[0].ParameterType == typeof(bool)) onApplicationPause = method;
+                            }
+                            break;
+                        case "OnApplicationFocus":
+                            if (onApplicationFocus == null)
+                            {
+                                var p = method.GetParameters();
+                                if (p.Length == 1 && p[0].ParameterType == typeof(bool)) onApplicationFocus = method;
+                            }
+                            break;
+                        case "OnRenderImage":
+                            if (onRenderImage == null)
+                            {
+                                var p = method.GetParameters();
+                                if (p.Length == 2 && p[0].ParameterType == typeof(RenderTexture) && p[1].ParameterType == typeof(RenderTexture))
+                                    onRenderImage = method;
+                            }
+                            break;
+                        case "OnParticleUpdateJobScheduled":
+                            if (method.GetParameters().Length == 0) hasParticleUpdateNoParams = true;
+                            else hasParticleUpdateWithParams = true;
+                            break;
+                    }
+                }
+            }
+
+            if (awake != null) m.Awake = Compile<Action<MonoBehaviour>>(awake, typeof(void));
+            if (onEnable != null) m.OnEnable = Compile<Action<MonoBehaviour>>(onEnable, typeof(void));
+            if (update != null) m.Update = Compile<Action<MonoBehaviour>>(update, typeof(void));
+            if (lateUpdate != null) m.LateUpdate = Compile<Action<MonoBehaviour>>(lateUpdate, typeof(void));
+            if (fixedUpdate != null) m.FixedUpdate = Compile<Action<MonoBehaviour>>(fixedUpdate, typeof(void));
+            if (onDisable != null) m.OnDisable = Compile<Action<MonoBehaviour>>(onDisable, typeof(void));
+            if (onDestroy != null) m.OnDestroy = Compile<Action<MonoBehaviour>>(onDestroy, typeof(void));
+            if (onApplicationQuit != null) m.OnApplicationQuit = Compile<Action<MonoBehaviour>>(onApplicationQuit, typeof(void));
+            if (onGui != null) m.OnGUI = Compile<Action<MonoBehaviour>>(onGui, typeof(void));
+            if (onValidate != null) m.OnValidate = Compile<Action<MonoBehaviour>>(onValidate, typeof(void));
+            if (reset != null) m.Reset = Compile<Action<MonoBehaviour>>(reset, typeof(void));
+            if (onPreCull != null) m.OnPreCull = Compile<Action<MonoBehaviour>>(onPreCull, typeof(void));
+            if (onPreRender != null) m.OnPreRender = Compile<Action<MonoBehaviour>>(onPreRender, typeof(void));
+            if (onPostRender != null) m.OnPostRender = Compile<Action<MonoBehaviour>>(onPostRender, typeof(void));
+            if (onRenderObject != null) m.OnRenderObject = Compile<Action<MonoBehaviour>>(onRenderObject, typeof(void));
+            if (onDrawGizmos != null) m.OnDrawGizmos = Compile<Action<MonoBehaviour>>(onDrawGizmos, typeof(void));
+            if (onDrawGizmosSelected != null) m.OnDrawGizmosSelected = Compile<Action<MonoBehaviour>>(onDrawGizmosSelected, typeof(void));
+            if (onBecameVisible != null) m.OnBecameVisible = Compile<Action<MonoBehaviour>>(onBecameVisible, typeof(void));
+            if (onBecameInvisible != null) m.OnBecameInvisible = Compile<Action<MonoBehaviour>>(onBecameInvisible, typeof(void));
+            if (onWillRenderObject != null) m.OnWillRenderObject = Compile<Action<MonoBehaviour>>(onWillRenderObject, typeof(void));
+            if (onApplicationPause != null) m.OnApplicationPause = Compile<Action<MonoBehaviour, bool>>(onApplicationPause, typeof(void), typeof(bool));
+            if (onRenderImage != null)
             {
                 m.OnRenderImage = Compile<Action<MonoBehaviour, RenderTexture, RenderTexture>>(
-                    image, typeof(void), typeof(RenderTexture), typeof(RenderTexture));
-                m.OpaqueImageEffect = image.IsDefined(typeof(ImageEffectOpaque), false);
+                    onRenderImage, typeof(void), typeof(RenderTexture), typeof(RenderTexture));
+                m.OpaqueImageEffect = onRenderImage.IsDefined(typeof(ImageEffectOpaque), false);
             }
-            m.OnApplicationFocus = BoolAction(type, "OnApplicationFocus");
-            var start = Find(type, "Start", Type.EmptyTypes);
+            if (onApplicationFocus != null) m.OnApplicationFocus = Compile<Action<MonoBehaviour, bool>>(onApplicationFocus, typeof(void), typeof(bool));
             if (start != null)
             {
                 if (typeof(IEnumerator).IsAssignableFrom(start.ReturnType))
@@ -118,27 +232,12 @@ namespace Unbound.Runtime
             }
             m.ExecutionOrder = OrderOf(type);
             WarnNotSent(type);
-            RejectParameters(type, "OnParticleUpdateJobScheduled");
+            // A message Unity sends without arguments, declared by the script only with
+            // parameters, is ignored with a script error once per script class
+            // (6000.0.71f1, tests/projects/particlejobs messages.parameter, logs).
+            if (!hasParticleUpdateNoParams && hasParticleUpdateWithParams)
+                Debug.LogError("Script error: OnParticleUpdateJobScheduled\nThe message may not have any parameters.\nThe message will be ignored.");
             return m;
-        }
-
-        /// <summary>A message Unity sends without arguments, declared by the script only with
-        /// parameters (as UniTask's job trigger declares OnParticleUpdateJobScheduled), is ignored
-        /// with a script error, once per script class (6000.0.71f1, tests/projects/particlejobs
-        /// messages.parameter, logs).</summary>
-        static void RejectParameters(Type type, string name)
-        {
-            if (Find(type, name, Type.EmptyTypes) != null) return;
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-            for (var t = type; t != null && t != typeof(MonoBehaviour) && t != typeof(Behaviour); t = t.BaseType)
-            {
-                foreach (var method in t.GetMethods(flags))
-                {
-                    if (method.Name != name || method.GetParameters().Length == 0) continue;
-                    Debug.LogError("Script error: " + name + "\nThe message may not have any parameters.\nThe message will be ignored.");
-                    return;
-                }
-            }
         }
 
         /// <summary>Unity 6000.0 script messages Unbound does not send yet, each with the engine
@@ -226,18 +325,6 @@ namespace Unbound.Runtime
             return null;
         }
 
-        static Action<MonoBehaviour> Action(Type type, string name)
-        {
-            var method = Find(type, name, Type.EmptyTypes);
-            return method == null ? null : Compile<Action<MonoBehaviour>>(method, typeof(void));
-        }
-
-        static Action<MonoBehaviour, bool> BoolAction(Type type, string name)
-        {
-            var method = Find(type, name, new[] { typeof(bool) });
-            return method == null ? null : Compile<Action<MonoBehaviour, bool>>(method, typeof(void), typeof(bool));
-        }
-
         static T Compile<T>(MethodInfo method, Type returnType, params Type[] argumentTypes) where T : Delegate
         {
             var parameters = new ParameterExpression[argumentTypes.Length + 1];
@@ -277,18 +364,42 @@ namespace Unbound.Runtime
     /// <summary>SendMessage, BroadcastMessage and string-named calls (Invoke, StartCoroutine(string)).</summary>
     internal static class Messaging
     {
-        static readonly ConcurrentDictionary<(Type, string), MethodInfo[]> s_Methods = new ConcurrentDictionary<(Type, string), MethodInfo[]>();
+        readonly struct CachedMethod
+        {
+            internal readonly MethodInfo Method;
+            internal readonly Type ParamType;
+            internal readonly bool HasParam;
+            internal readonly bool ReturnsEnumerator;
 
-        static MethodInfo[] Methods(Type type, string name) =>
+            internal CachedMethod(MethodInfo method, Type paramType, bool hasParam)
+            {
+                Method = method;
+                ParamType = paramType;
+                HasParam = hasParam;
+                ReturnsEnumerator = typeof(IEnumerator).IsAssignableFrom(method.ReturnType);
+            }
+        }
+
+        static readonly ConcurrentDictionary<(Type, string), CachedMethod[]> s_Methods = new ConcurrentDictionary<(Type, string), CachedMethod[]>();
+
+        static CachedMethod[] Methods(Type type, string name) =>
             s_Methods.GetOrAdd((type, name), key =>
             {
                 const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-                var list = new List<MethodInfo>();
+                List<CachedMethod> list = null;
                 for (var t = key.Item1; t != null && t != typeof(MonoBehaviour); t = t.BaseType)
-                    foreach (var m in t.GetMethods(flags))
-                        if (m.Name == key.Item2 && !m.IsGenericMethodDefinition && m.GetParameters().Length <= 1)
-                            list.Add(m);
-                return list.ToArray();
+                {
+                    var methods = t.GetMethods(flags);
+                    for (int i = 0; i < methods.Length; i++)
+                    {
+                        var m = methods[i];
+                        if (m.Name != key.Item2 || m.IsGenericMethodDefinition) continue;
+                        var p = m.GetParameters();
+                        if (p.Length <= 1)
+                            (list ??= new List<CachedMethod>(2)).Add(new CachedMethod(m, p.Length == 1 ? p[0].ParameterType : null, p.Length == 1));
+                    }
+                }
+                return list == null ? Array.Empty<CachedMethod>() : list.ToArray();
             });
 
         /// <summary>Calls the method on every enabled-or-not MonoBehaviour of the GameObject; an
@@ -300,11 +411,27 @@ namespace Unbound.Runtime
             if (go == null || go.m_Destroyed) return;
             if (includeInactive || go.activeInHierarchy)
             {
-                var components = go.m_Components.ToArray();
-                foreach (var c in components)
+                var comps = go.m_Components;
+                bool hasMb = false;
+                for (int i = 0; i < comps.Count; i++)
                 {
-                    if (c.m_Destroyed || !(c is MonoBehaviour mb)) continue;
-                    if (TryCall(mb, methodName, value, out _)) received = true;
+                    if (!comps[i].m_Destroyed && comps[i] is MonoBehaviour)
+                    {
+                        hasMb = true;
+                        break;
+                    }
+                }
+                if (hasMb)
+                {
+                    using var lease = UnityEngine.Pool.ListPool<MonoBehaviour>.Get(out var snapshot);
+                    for (int i = 0; i < comps.Count; i++)
+                        if (!comps[i].m_Destroyed && comps[i] is MonoBehaviour mb) snapshot.Add(mb);
+                    for (int i = 0; i < snapshot.Count; i++)
+                    {
+                        var mb = snapshot[i];
+                        if (mb.m_Destroyed) continue;
+                        if (TryCall(mb, methodName, value, out _)) received = true;
+                    }
                 }
             }
             if (!received && options == SendMessageOptions.RequireReceiver)
@@ -314,8 +441,11 @@ namespace Unbound.Runtime
         internal static void Broadcast(GameObject go, string methodName, object value, SendMessageOptions options)
         {
             bool any = false;
-            foreach (var target in Descendants(go.m_Transform))
+            using var lease = UnityEngine.Pool.ListPool<GameObject>.Get(out var targets);
+            CollectDescendants(go.m_Transform, targets);
+            for (int i = 0; i < targets.Count; i++)
             {
+                var target = targets[i];
                 if (!target.ActiveInHierarchyNoThrow) continue;
                 Send(target, methodName, value, SendMessageOptions.DontRequireReceiver, out var received);
                 any |= received;
@@ -324,12 +454,12 @@ namespace Unbound.Runtime
                 Debug.LogError($"BroadcastMessage {methodName} has no receiver!", go);
         }
 
-        static IEnumerable<GameObject> Descendants(Transform root)
+        static void CollectDescendants(Transform root, List<GameObject> into)
         {
-            yield return root.m_GameObject;
-            foreach (var child in root.m_Children.ToArray())
-                foreach (var go in Descendants(child))
-                    yield return go;
+            into.Add(root.m_GameObject);
+            var children = root.m_Children;
+            for (int i = 0; i < children.Count; i++)
+                CollectDescendants(children[i], into);
         }
 
         static readonly ConcurrentDictionary<(Type, string), Action<MonoBehaviour>> s_Fast = new ConcurrentDictionary<(Type, string), Action<MonoBehaviour>>();
@@ -369,20 +499,32 @@ namespace Unbound.Runtime
         internal static void SendCanvasHierarchyChanged(Transform root)
         {
             if (root == null || !root.m_GameObject.activeInHierarchy) return;
-            foreach (var go in Descendants(root))
+            using var lease = UnityEngine.Pool.ListPool<GameObject>.Get(out var targets);
+            CollectDescendants(root, targets);
+            for (int i = 0; i < targets.Count; i++)
             {
+                var go = targets[i];
                 if (!go.ActiveInHierarchyNoThrow) continue;
-                foreach (var c in go.m_Components.ToArray())
-                    if (c is MonoBehaviour mb && !mb.m_DidAwake) goto skip;
-                SendFast(go, "OnCanvasHierarchyChanged");
-                skip:;
+                var comps = go.m_Components;
+                bool unawake = false;
+                for (int j = 0; j < comps.Count; j++)
+                {
+                    if (comps[j] is MonoBehaviour mb && !mb.m_DidAwake)
+                    {
+                        unawake = true;
+                        break;
+                    }
+                }
+                if (!unawake) SendFast(go, "OnCanvasHierarchyChanged");
             }
         }
 
         internal static void SendToHierarchy(Transform root, string methodName)
         {
-            foreach (var go in Descendants(root))
-                SendFast(go, methodName);
+            using var lease = UnityEngine.Pool.ListPool<GameObject>.Get(out var targets);
+            CollectDescendants(root, targets);
+            for (int i = 0; i < targets.Count; i++)
+                SendFast(targets[i], methodName);
         }
 
         internal static bool TryCall(MonoBehaviour target, string methodName, object value, out object result)
@@ -390,27 +532,28 @@ namespace Unbound.Runtime
             result = null;
             var methods = Methods(target.GetType(), methodName);
             if (methods.Length == 0) return false;
-            MethodInfo chosen = null;
-            foreach (var m in methods)
+            int chosenIndex = -1;
+            for (int i = 0; i < methods.Length; i++)
             {
-                var parameters = m.GetParameters();
-                if (value == null && parameters.Length == 0) { chosen = m; break; }
-                if (parameters.Length == 1 && (value == null ? !parameters[0].ParameterType.IsValueType : parameters[0].ParameterType.IsInstanceOfType(value)))
+                ref readonly var m = ref methods[i];
+                if (value == null && !m.HasParam) { chosenIndex = i; break; }
+                if (m.HasParam && (value == null ? !m.ParamType.IsValueType : m.ParamType.IsInstanceOfType(value)))
                 {
-                    chosen = m;
+                    chosenIndex = i;
                     if (value != null) break;
                 }
             }
-            if (chosen == null)
+            if (chosenIndex < 0)
             {
                 // Unity calls a parameterless overload even when a value was sent.
-                foreach (var m in methods)
-                    if (m.GetParameters().Length == 0) { chosen = m; break; }
+                for (int i = 0; i < methods.Length; i++)
+                    if (!methods[i].HasParam) { chosenIndex = i; break; }
             }
-            if (chosen == null) return false;
+            if (chosenIndex < 0) return false;
+            ref readonly var chosen = ref methods[chosenIndex];
             try
             {
-                result = chosen.Invoke(target, chosen.GetParameters().Length == 0 ? null : new[] { value });
+                result = chosen.Method.Invoke(target, chosen.HasParam ? new[] { value } : null);
             }
             catch (TargetInvocationException e)
             {
@@ -423,14 +566,15 @@ namespace Unbound.Runtime
 
         internal static IEnumerator InvokeForEnumerator(MonoBehaviour target, string methodName, object value)
         {
-            foreach (var m in Methods(target.GetType(), methodName))
+            var methods = Methods(target.GetType(), methodName);
+            for (int i = 0; i < methods.Length; i++)
             {
-                if (!typeof(IEnumerator).IsAssignableFrom(m.ReturnType)) continue;
-                var parameters = m.GetParameters();
+                ref readonly var m = ref methods[i];
+                if (!m.ReturnsEnumerator) continue;
                 try
                 {
-                    if (parameters.Length == 0) return (IEnumerator)m.Invoke(target, null);
-                    if (parameters.Length == 1) return (IEnumerator)m.Invoke(target, new[] { value });
+                    if (!m.HasParam) return (IEnumerator)m.Method.Invoke(target, null);
+                    return (IEnumerator)m.Method.Invoke(target, new[] { value });
                 }
                 catch (TargetInvocationException e)
                 {

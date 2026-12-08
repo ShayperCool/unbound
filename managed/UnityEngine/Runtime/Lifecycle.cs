@@ -20,15 +20,38 @@ namespace Unbound.Runtime
             readonly List<(int Order, long Seq, MonoBehaviour Behaviour, Action<MonoBehaviour> Call)> m_Items =
                 new List<(int, long, MonoBehaviour, Action<MonoBehaviour>)>();
             readonly HashSet<MonoBehaviour> m_Members = new HashSet<MonoBehaviour>(ReferenceEqualityComparer.Instance);
+            List<(int Order, long Seq, MonoBehaviour Behaviour, Action<MonoBehaviour> Call)> m_PendingAdds;
             int m_Removed;
+            int m_RunningDepth;
 
             internal void Add(MonoBehaviour b, int order, long seq, Action<MonoBehaviour> call)
             {
                 if (!m_Members.Add(b)) return;
                 var item = (order, seq, b, call);
-                int index = m_Items.Count;
-                while (index > 0 && Compare(m_Items[index - 1], item) > 0) index--;
-                m_Items.Insert(index, item);
+                if (m_RunningDepth > 0)
+                {
+                    (m_PendingAdds ??= new List<(int, long, MonoBehaviour, Action<MonoBehaviour>)>()).Add(item);
+                    return;
+                }
+                InsertSorted(item);
+            }
+
+            void InsertSorted((int Order, long Seq, MonoBehaviour Behaviour, Action<MonoBehaviour> Call) item)
+            {
+                int count = m_Items.Count;
+                if (count == 0 || Compare(m_Items[count - 1], item) <= 0)
+                {
+                    m_Items.Add(item);
+                    return;
+                }
+                int lo = 0, hi = count;
+                while (lo < hi)
+                {
+                    int mid = lo + ((hi - lo) >> 1);
+                    if (Compare(m_Items[mid], item) <= 0) lo = mid + 1;
+                    else hi = mid;
+                }
+                m_Items.Insert(lo, item);
             }
 
             static int Compare((int Order, long Seq, MonoBehaviour, Action<MonoBehaviour>) a, (int Order, long Seq, MonoBehaviour, Action<MonoBehaviour>) b)
@@ -44,55 +67,94 @@ namespace Unbound.Runtime
 
             internal void Run(string message, Action atDefaultOrder = null)
             {
+                int count = m_Items.Count;
+                if (count == 0)
+                {
+                    atDefaultOrder?.Invoke();
+                    return;
+                }
                 // Iterate over the entries present when the pass starts; entries removed during the
                 // pass are skipped, entries added join the next pass.
-                int count = m_Items.Count;
                 bool ranDefaultOrder = false;
-                for (int i = 0; i < count && i < m_Items.Count; i++)
+                m_RunningDepth++;
+                try
                 {
-                    var item = m_Items[i];
-                    // This hook sits between negative and nonnegative script orders. The forces
-                    // reference measures orders -1000, 0 and 1000; the boundary for intermediate
-                    // values is this implementation's choice, not a separate Native measurement.
-                    if (!ranDefaultOrder && item.Order >= 0)
+                    for (int i = 0; i < count; i++)
                     {
-                        atDefaultOrder?.Invoke();
-                        ranDefaultOrder = true;
+                        var item = m_Items[i];
+                        // This hook sits between negative and nonnegative script orders. The forces
+                        // reference measures orders -1000, 0 and 1000; the boundary for intermediate
+                        // values is this implementation's choice, not a separate Native measurement.
+                        if (!ranDefaultOrder && item.Order >= 0)
+                        {
+                            atDefaultOrder?.Invoke();
+                            ranDefaultOrder = true;
+                        }
+                        var b = item.Behaviour;
+                        if ((m_Removed > 0 && !m_Members.Contains(b)) || b.m_Destroyed) continue;
+                        // A behaviour enabled since the last delayed-start point starts on its first
+                        // visit, then gets the message (measured: tests/projects/lifecycle, enabled
+                        // from a coroutine: Start, then LateUpdate, in the list's order).
+                        if (!b.m_DidStart)
+                        {
+                            if (!b.isActiveAndEnabled) continue;
+                            StartNow(b);
+                            if ((m_Removed > 0 && !m_Members.Contains(b)) || b.m_Destroyed) continue;
+                        }
+                        long start = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                        try
+                        {
+                            item.Call(b);
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogException(e, b);
+                        }
+                        if (Trace.PerfOn) Trace.Perf(message + " " + b.GetType().FullName, start);
                     }
-                    var b = item.Behaviour;
-                    if (!m_Members.Contains(b) || b.m_Destroyed) continue;
-                    // A behaviour enabled since the last delayed-start point starts on its first
-                    // visit, then gets the message (measured: tests/projects/lifecycle, enabled
-                    // from a coroutine: Start, then LateUpdate, in the list's order).
-                    if (!b.m_DidStart)
-                    {
-                        if (!b.isActiveAndEnabled) continue;
-                        StartNow(b);
-                        if (!m_Members.Contains(b) || b.m_Destroyed) continue;
-                    }
-                    long start = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                    try
-                    {
-                        item.Call(b);
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogException(e, b);
-                    }
-                    if (Trace.PerfOn) Trace.Perf(message + " " + b.GetType().FullName, start);
+                    if (!ranDefaultOrder) atDefaultOrder?.Invoke();
                 }
-                if (!ranDefaultOrder) atDefaultOrder?.Invoke();
-                if (m_Removed > 0)
+                finally
                 {
-                    m_Items.RemoveAll(entry => !m_Members.Contains(entry.Behaviour));
-                    m_Removed = 0;
+                    m_RunningDepth--;
+                    if (m_RunningDepth == 0)
+                    {
+                        if (m_Removed > 0)
+                        {
+                            CompactRemoved();
+                            m_Removed = 0;
+                        }
+                        if (m_PendingAdds != null && m_PendingAdds.Count > 0)
+                        {
+                            for (int i = 0; i < m_PendingAdds.Count; i++)
+                            {
+                                var pending = m_PendingAdds[i];
+                                if (m_Members.Contains(pending.Behaviour))
+                                    InsertSorted(pending);
+                            }
+                            m_PendingAdds.Clear();
+                        }
+                    }
                 }
+            }
+
+            void CompactRemoved()
+            {
+                int write = 0;
+                for (int i = 0; i < m_Items.Count; i++)
+                {
+                    var entry = m_Items[i];
+                    if (m_Members.Contains(entry.Behaviour))
+                        m_Items[write++] = entry;
+                }
+                if (write < m_Items.Count) m_Items.RemoveRange(write, m_Items.Count - write);
             }
 
             internal void Clear()
             {
                 m_Items.Clear();
                 m_Members.Clear();
+                m_PendingAdds?.Clear();
                 m_Removed = 0;
             }
 
@@ -100,7 +162,14 @@ namespace Unbound.Runtime
             {
                 if (oldContext == null) return;
                 m_Members.RemoveWhere(b => b is not null && GameDomain.BelongsTo(b.GetType(), oldContext));
-                m_Items.RemoveAll(entry => !m_Members.Contains(entry.Behaviour));
+                CompactRemoved();
+                if (m_PendingAdds != null)
+                {
+                    int write = 0;
+                    for (int i = 0; i < m_PendingAdds.Count; i++)
+                        if (m_Members.Contains(m_PendingAdds[i].Behaviour)) m_PendingAdds[write++] = m_PendingAdds[i];
+                    if (write < m_PendingAdds.Count) m_PendingAdds.RemoveRange(write, m_PendingAdds.Count - write);
+                }
                 m_Removed = 0;
             }
         }
@@ -127,7 +196,9 @@ namespace Unbound.Runtime
             if (c is MonoBehaviour gizmoScript) Gizmos.Track(gizmoScript);
             var go = c.m_GameObject;
             if (go.m_IsPrefabAsset || !go.ActiveInHierarchyNoThrow) return;
-            Activate(new List<Component> { c });
+            using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var list);
+            list.Add(c);
+            Activate(list);
         }
 
         /// <summary>A GameObject became active or inactive in the hierarchy (SetActive, a new parent,
@@ -473,7 +544,7 @@ namespace Unbound.Runtime
             {
                 if (mb.isActiveAndEnabled) Disable(mb, includeAwakened: Compat.DestroyPhasesMeasured);
                 else RemoveFromLists(mb);
-                IdentityLists.Remove(s_PendingStart, mb);
+                if (s_PendingStart.Count > 0) IdentityLists.Remove(s_PendingStart, mb);
                 Coroutines.StopAll(mb);
                 Invokes.Cancel(mb, null);
                 mb.CancelDestroyToken();
@@ -501,11 +572,13 @@ namespace Unbound.Runtime
         {
             while (s_PendingStart.Count > 0)
             {
-                var batch = new List<MonoBehaviour>(s_PendingStart);
+                using var lease = UnityEngine.Pool.ListPool<MonoBehaviour>.Get(out var batch);
+                batch.AddRange(s_PendingStart);
                 s_PendingStart.Clear();
                 SortByOrder(batch, ScriptOrder.Listed);
-                foreach (var mb in batch)
+                for (int i = 0; i < batch.Count; i++)
                 {
+                    var mb = batch[i];
                     if (mb.m_DidStart || mb.m_Destroyed) continue;
                     if (!mb.isActiveAndEnabled)
                         continue; // Start waits until it is enabled again
@@ -517,7 +590,7 @@ namespace Unbound.Runtime
         static void StartNow(MonoBehaviour mb)
         {
             mb.m_DidStart = true;
-            IdentityLists.Remove(s_PendingStart, mb);
+            if (s_PendingStart.Count > 0) IdentityLists.Remove(s_PendingStart, mb);
             var m = ScriptMessages.For(mb.GetType());
             if (m.Start != null || m.StartCoroutine != null) Trace.Lifecycle("Start", mb);
             try

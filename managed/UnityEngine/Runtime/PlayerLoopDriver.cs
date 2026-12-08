@@ -122,6 +122,45 @@ namespace Unbound.Runtime
         static unsafe FrameInput* s_Input;
         static readonly Dictionary<Type, List<Action>> s_Engine = new Dictionary<Type, List<Action>>();
         static PlayerLoopSystem? s_Current;
+        static int s_LoopVersion;
+        static int s_EngineVersion;
+        static int s_EngineKeyVersion;
+        static bool s_HasDestroyDeliveryPointsValid;
+        static bool s_HasDestroyDeliveryPoints;
+
+        readonly struct CompiledNode
+        {
+            internal readonly Type Type;
+            internal readonly List<Action> Actions;
+            internal readonly PlayerLoopSystem.UpdateFunction Delegate;
+
+            internal CompiledNode(Type type, List<Action> actions, PlayerLoopSystem.UpdateFunction updateDelegate)
+            {
+                Type = type;
+                Actions = actions;
+                Delegate = updateDelegate;
+            }
+        }
+
+        readonly struct CompiledPhase
+        {
+            internal readonly bool IsFixedUpdate;
+            internal readonly CompiledNode[] Nodes;
+            internal readonly PlayerLoopSystem RawPhase;
+
+            internal CompiledPhase(bool isFixedUpdate, CompiledNode[] nodes, PlayerLoopSystem rawPhase)
+            {
+                IsFixedUpdate = isFixedUpdate;
+                Nodes = nodes;
+                RawPhase = rawPhase;
+            }
+        }
+
+        static CompiledPhase[] s_CompiledPhases;
+        static int s_PlanLoopVersion = -1;
+        static int s_PlanEngineVersion = -1;
+        static int s_PlanEngineKeyVersion = -1;
+        static int s_PlanEngineCount = -1;
 
         internal static bool IsMainThread
         {
@@ -148,13 +187,30 @@ namespace Unbound.Runtime
 
         internal static PlayerLoopSystem CurrentLoop
         {
-            get => s_Current ?? (s_Current = DefaultLoop()).Value;
-            set => s_Current = value;
+            get
+            {
+                if (!s_Current.HasValue)
+                {
+                    s_Current = DefaultLoop();
+                    s_LoopVersion++;
+                    s_HasDestroyDeliveryPointsValid = false;
+                }
+                return s_Current.Value;
+            }
+            set
+            {
+                s_Current = value;
+                s_LoopVersion++;
+                s_HasDestroyDeliveryPointsValid = false;
+            }
         }
 
         internal static void ResetForDomainReload(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             s_Current = null;
+            s_LoopVersion++;
+            s_HasDestroyDeliveryPointsValid = false;
+            s_CompiledPhases = null;
             MainThreadContext.Instance.RemoveDomainItems(oldContext);
         }
 
@@ -167,10 +223,15 @@ namespace Unbound.Runtime
         {
             get
             {
-                var phases = CurrentLoop.subSystemList;
-                return HasPointInPhase(phases, typeof(PL.FixedUpdate), typeof(PL.FixedUpdate.ScriptRunDelayedFixedFrameRate))
-                    && HasPointInPhase(phases, typeof(PL.Update), typeof(PL.Update.ScriptRunDelayedDynamicFrameRate))
-                    && HasPointInPhase(phases, typeof(PL.PostLateUpdate), typeof(PL.PostLateUpdate.ScriptRunDelayedDynamicFrameRate));
+                if (!s_HasDestroyDeliveryPointsValid)
+                {
+                    var phases = CurrentLoop.subSystemList;
+                    s_HasDestroyDeliveryPoints = HasPointInPhase(phases, typeof(PL.FixedUpdate), typeof(PL.FixedUpdate.ScriptRunDelayedFixedFrameRate))
+                        && HasPointInPhase(phases, typeof(PL.Update), typeof(PL.Update.ScriptRunDelayedDynamicFrameRate))
+                        && HasPointInPhase(phases, typeof(PL.PostLateUpdate), typeof(PL.PostLateUpdate.ScriptRunDelayedDynamicFrameRate));
+                    s_HasDestroyDeliveryPointsValid = true;
+                }
+                return s_HasDestroyDeliveryPoints;
             }
         }
 
@@ -340,9 +401,12 @@ namespace Unbound.Runtime
         /// been registered before, Unity's own systems all being there from the start.</summary>
         internal static void Register(Type system, Action action)
         {
-            var next = s_Engine.TryGetValue(system, out var list) ? new List<Action>(list) : new List<Action>();
+            bool existed = s_Engine.TryGetValue(system, out var list);
+            var next = existed ? new List<Action>(list) : new List<Action>();
             next.Add(action);
             s_Engine[system] = next;
+            s_EngineVersion++;
+            if (!existed) s_EngineKeyVersion++;
         }
 
         /// <summary>The engine actions registered at the system of the given type (for tests).</summary>
@@ -355,8 +419,11 @@ namespace Unbound.Runtime
         {
             // Keep any node invocation already enumerating its old list unchanged.
             var next = new List<Action> { action };
-            if (s_Engine.TryGetValue(system, out var list)) next.AddRange(list);
+            bool existed = s_Engine.TryGetValue(system, out var list);
+            if (existed) next.AddRange(list);
             s_Engine[system] = next;
+            s_EngineVersion++;
+            if (!existed) s_EngineKeyVersion++;
         }
 
         internal static PlayerLoopSystem DefaultLoop()
@@ -615,10 +682,20 @@ namespace Unbound.Runtime
             var loop = CurrentLoop;
             if (loop.subSystemList != null)
             {
-                foreach (var phase in loop.subSystemList)
+                var phases = EnsureCompiledPhases(loop, out int planEngineVersion, out int planKeyVersion);
+                for (int i = 0; i < phases.Length; i++)
                 {
-                    if (phase.type == typeof(PL.FixedUpdate)) RunFixedSteps(phase);
-                    else RunSystem(phase);
+                    ref readonly var phase = ref phases[i];
+                    if (s_EngineKeyVersion != planKeyVersion)
+                    {
+                        if (phase.IsFixedUpdate) RunFixedSteps(phase.RawPhase);
+                        else RunSystem(phase.RawPhase);
+                    }
+                    else
+                    {
+                        if (phase.IsFixedUpdate) RunFixedStepsCompiled(in phase, planEngineVersion);
+                        else RunCompiledNodes(phase.Nodes, planEngineVersion);
+                    }
                     // The engine hands the jobs scheduled in a phase to the workers.
                     Jobs.JobSystem.Flush();
                 }
@@ -745,6 +822,94 @@ namespace Unbound.Runtime
         /// (whose frame delta maximumDeltaTime already clamps: no other limit). Measured:
         /// tests/projects/messages, 17 steps after a 0.7 s frame, the fixed clock within a step
         /// behind the game clock after every frame's steps.</summary>
+        static CompiledPhase[] EnsureCompiledPhases(PlayerLoopSystem loop, out int engineVersion, out int keyVersion)
+        {
+            engineVersion = s_EngineVersion;
+            keyVersion = s_EngineKeyVersion;
+            if (s_CompiledPhases != null
+                && s_PlanLoopVersion == s_LoopVersion
+                && s_PlanEngineVersion == engineVersion
+                && s_PlanEngineKeyVersion == keyVersion
+                && s_PlanEngineCount == s_Engine.Count)
+                return s_CompiledPhases;
+
+            var subs = loop.subSystemList;
+            var phases = new CompiledPhase[subs.Length];
+            var scratch = new List<CompiledNode>(32);
+            for (int i = 0; i < subs.Length; i++)
+            {
+                scratch.Clear();
+                CollectCompiledNodes(subs[i], scratch);
+                phases[i] = new CompiledPhase(
+                    subs[i].type == typeof(PL.FixedUpdate),
+                    scratch.Count == 0 ? Array.Empty<CompiledNode>() : scratch.ToArray(),
+                    subs[i]);
+            }
+            s_CompiledPhases = phases;
+            s_PlanLoopVersion = s_LoopVersion;
+            s_PlanEngineVersion = engineVersion;
+            s_PlanEngineKeyVersion = keyVersion;
+            s_PlanEngineCount = s_Engine.Count;
+            return phases;
+        }
+
+        static void CollectCompiledNodes(PlayerLoopSystem system, List<CompiledNode> into)
+        {
+            List<Action> actions = null;
+            if (system.type != null) s_Engine.TryGetValue(system.type, out actions);
+            if (actions != null || system.updateDelegate != null)
+                into.Add(new CompiledNode(system.type, actions, system.updateDelegate));
+            if (system.subSystemList != null)
+            {
+                for (int i = 0; i < system.subSystemList.Length; i++)
+                    CollectCompiledNodes(system.subSystemList[i], into);
+            }
+        }
+
+        static void RunFixedStepsCompiled(in CompiledPhase phase, int planEngineVersion)
+        {
+            bool first = !Time.s_FixedStarted;
+            Time.s_FixedStarted = true;
+            while (first || Time.s_FixedTime + Time.FixedClockDuration <= Time.s_Time + 1e-7)
+            {
+                if (!first)
+                {
+                    Time.s_FixedTime += Time.FixedClockDuration;
+                    Time.s_FixedUnscaledTime = Time.s_UnscaledTime - (Time.s_Time - Time.s_FixedTime);
+                }
+                first = false;
+                Time.s_InFixedTimeStep = true;
+                try
+                {
+                    RunCompiledNodes(phase.Nodes, planEngineVersion);
+                }
+                finally
+                {
+                    Time.s_InFixedTimeStep = false;
+                }
+            }
+        }
+
+        static void RunCompiledNodes(CompiledNode[] nodes, int planEngineVersion)
+        {
+            for (int i = 0; i < nodes.Length; i++)
+            {
+                ref readonly var node = ref nodes[i];
+                var actions = node.Actions;
+                if (actions != null)
+                {
+                    if (s_EngineVersion != planEngineVersion && s_Engine.TryGetValue(node.Type, out var refreshed))
+                        actions = refreshed;
+                    RunActions(node.Type, actions);
+                }
+                if (node.Delegate != null)
+                {
+                    try { node.Delegate(); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+            }
+        }
+
         static void RunFixedSteps(PlayerLoopSystem system)
         {
             bool first = !Time.s_FixedStarted;

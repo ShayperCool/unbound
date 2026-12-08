@@ -11,8 +11,14 @@ namespace Unbound.Runtime
         internal IntPtr Handle;
         internal MonoBehaviour Owner;
         internal string MethodName;
-        internal readonly Stack<IEnumerator> Stack = new Stack<IEnumerator>();
+        // Most coroutines never yield a nested IEnumerator; keep the active top inline and
+        // lazily allocate the nested stack only when pushed.
+        internal IEnumerator Top;
+        Stack<IEnumerator> m_Nested;
         internal IEnumerator Root;
+        internal CoroutineState Prev;
+        internal CoroutineState Next;
+        internal bool InRunning;
         internal bool Done;
         internal bool NativeAlive;
         internal bool ManagedAlive;
@@ -21,14 +27,33 @@ namespace Unbound.Runtime
         FrameTimedWait m_Timed;
         int m_WaitFrame;
 
+        internal void PushNested(IEnumerator nested)
+        {
+            (m_Nested ??= new Stack<IEnumerator>(2)).Push(Top);
+            Top = nested;
+        }
+
+        internal bool PopTop()
+        {
+            if (m_Nested != null && m_Nested.Count > 0)
+            {
+                Top = m_Nested.Pop();
+                return true;
+            }
+            Top = null;
+            return false;
+        }
+
         internal void Finish(bool resumeWaiter = false)
         {
             if (Done) return;
             Done = true;
             NativeAlive = false;
-            Stack.Clear();
+            Top = null;
+            m_Nested?.Clear();
             m_Waiting = null;
             Root = null;
+            Coroutines.Unlink(this);
             Coroutines.OnNativeFinished(this);
             var waiter = Waiter;
             Waiter = null;
@@ -117,10 +142,141 @@ namespace Unbound.Runtime
             EndOfFrame,
         }
 
-        static readonly List<CoroutineState> s_Running = new List<CoroutineState>();
+        // Intrusive doubly-linked list of active coroutines: O(1) append, unlink, and move-to-tail
+        // without O(N^2) List.Remove scans or RemoveAll passes. Implements IList so test fixtures
+        // that save/clear/restore `s_Running` via reflection keep working unchanged.
+        static readonly RunningList s_Running = new RunningList();
         // Reused by Run (the player loop's coroutine points, never nested).
         static readonly List<CoroutineState> s_Scan = new List<CoroutineState>();
         static readonly List<CoroutineState> s_Due = new List<CoroutineState>();
+
+        sealed class RunningList : IList
+        {
+            internal CoroutineState Head;
+            internal CoroutineState Tail;
+            internal int CountValue;
+
+            internal void AppendTail(CoroutineState state)
+            {
+                if (state.InRunning) return;
+                state.Prev = Tail;
+                state.Next = null;
+                if (Tail != null) Tail.Next = state;
+                else Head = state;
+                Tail = state;
+                state.InRunning = true;
+                CountValue++;
+            }
+
+            internal void Unlink(CoroutineState state)
+            {
+                if (!state.InRunning) return;
+                var prev = state.Prev;
+                var next = state.Next;
+                if (prev != null) prev.Next = next;
+                else Head = next;
+                if (next != null) next.Prev = prev;
+                else Tail = prev;
+                state.Prev = null;
+                state.Next = null;
+                state.InRunning = false;
+                CountValue--;
+            }
+
+            internal void MoveToTail(CoroutineState state)
+            {
+                if (!state.InRunning)
+                {
+                    AppendTail(state);
+                    return;
+                }
+                if (ReferenceEquals(Tail, state)) return;
+                Unlink(state);
+                AppendTail(state);
+            }
+
+            public void Clear()
+            {
+                for (var c = Head; c != null;)
+                {
+                    var next = c.Next;
+                    c.Prev = null;
+                    c.Next = null;
+                    c.InRunning = false;
+                    c = next;
+                }
+                Head = null;
+                Tail = null;
+                CountValue = 0;
+            }
+
+            public int Count => CountValue;
+            public bool IsFixedSize => false;
+            public bool IsReadOnly => false;
+            public bool IsSynchronized => false;
+            public object SyncRoot => this;
+
+            public int Add(object value)
+            {
+                if (value is CoroutineState state) AppendTail(state);
+                return CountValue - 1;
+            }
+
+            public bool Contains(object value) => value is CoroutineState state && state.InRunning;
+
+            public int IndexOf(object value)
+            {
+                int i = 0;
+                for (var c = Head; c != null; c = c.Next, i++)
+                    if (ReferenceEquals(c, value)) return i;
+                return -1;
+            }
+
+            public void Remove(object value)
+            {
+                if (value is CoroutineState state) Unlink(state);
+            }
+
+            public void RemoveAt(int index)
+            {
+                int i = 0;
+                for (var c = Head; c != null; c = c.Next, i++)
+                {
+                    if (i == index) { Unlink(c); return; }
+                }
+                throw new ArgumentOutOfRangeException(nameof(index));
+            }
+
+            public void Insert(int index, object value) => Add(value);
+
+            public object this[int index]
+            {
+                get
+                {
+                    int i = 0;
+                    for (var c = Head; c != null; c = c.Next, i++)
+                        if (i == index) return c;
+                    throw new ArgumentOutOfRangeException(nameof(index));
+                }
+                set => throw new NotSupportedException();
+            }
+
+            public void CopyTo(Array array, int index)
+            {
+                int i = index;
+                for (var c = Head; c != null; c = c.Next)
+                    array.SetValue(c, i++);
+            }
+
+            public IEnumerator GetEnumerator()
+            {
+                var snapshot = new CoroutineState[CountValue];
+                CopyTo(snapshot, 0);
+                return snapshot.GetEnumerator();
+            }
+        }
+
+        internal static void Unlink(CoroutineState state) => s_Running.Unlink(state);
 
         static readonly object s_HandleLock = new object();
         static readonly Dictionary<IntPtr, CoroutineState> s_ByPtr = new Dictionary<IntPtr, CoroutineState>();
@@ -155,15 +311,11 @@ namespace Unbound.Runtime
 
         internal static Coroutine Start(MonoBehaviour owner, IEnumerator routine, string methodName)
         {
-            var state = new CoroutineState { Owner = owner, MethodName = methodName, Root = routine, NativeAlive = true };
-            state.Stack.Push(routine);
-            s_Running.Add(state);
+            var state = new CoroutineState { Owner = owner, MethodName = methodName, Root = routine, Top = routine, NativeAlive = true };
+            s_Running.AppendTail(state);
             Step(state);
             if (state.Done)
-            {
-                s_Running.Remove(state);
                 return null;
-            }
             lock (s_HandleLock)
             {
                 state.Handle = new IntPtr(s_NextHandle++);
@@ -175,31 +327,43 @@ namespace Unbound.Runtime
 
         internal static void Stop(MonoBehaviour owner, IEnumerator routine)
         {
-            foreach (var c in s_Running)
-                if (c.Owner == (object)owner && c.Stack.Count > 0 && c.Root == routine)
+            for (var c = s_Running.Head; c != null;)
+            {
+                var next = c.Next;
+                if (ReferenceEquals(c.Owner, owner) && c.Top != null && c.Root == routine)
                     c.Finish();
+                c = next;
+            }
         }
 
         internal static void Stop(MonoBehaviour owner, Coroutine routine)
         {
             var state = Find(routine.m_Ptr);
             if (state == null) return;
-            if (Compat.YieldWrapperMarshallingMeasured || state.Owner == (object)owner)
+            if (Compat.YieldWrapperMarshallingMeasured || ReferenceEquals(state.Owner, owner))
                 state.Finish();
         }
 
         internal static void StopByName(MonoBehaviour owner, string methodName)
         {
-            foreach (var c in s_Running)
-                if (c.Owner == (object)owner && c.MethodName == methodName)
+            for (var c = s_Running.Head; c != null;)
+            {
+                var next = c.Next;
+                if (ReferenceEquals(c.Owner, owner) && c.MethodName == methodName)
                     c.Finish();
+                c = next;
+            }
         }
 
         internal static void StopAll(MonoBehaviour owner)
         {
-            foreach (var c in s_Running)
-                if (c.Owner == (object)owner)
+            for (var c = s_Running.Head; c != null;)
+            {
+                var next = c.Next;
+                if (ReferenceEquals(c.Owner, owner))
                     c.Finish();
+                c = next;
+            }
         }
 
         /// <summary>Advances the routine until it yields something to wait for, or ends.</summary>
@@ -216,7 +380,7 @@ namespace Unbound.Runtime
                     c.Finish();
                     return;
                 }
-                var top = c.Stack.Peek();
+                var top = c.Top;
                 bool moved = false;
                 try
                 {
@@ -232,8 +396,7 @@ namespace Unbound.Runtime
                 if (c.Done) return;
                 if (!moved)
                 {
-                    c.Stack.Pop();
-                    if (c.Stack.Count == 0)
+                    if (!c.PopTop())
                     {
                         c.Finish(resumeWaiter: Compat.YieldWrapperMarshallingMeasured);
                         return;
@@ -258,7 +421,7 @@ namespace Unbound.Runtime
                 if (current is IEnumerator nested)
                 {
                     (enteredNow ??= new HashSet<IEnumerator>(ReferenceEqualityComparer.Instance)).Add(nested);
-                    c.Stack.Push(nested);
+                    c.PushNested(nested);
                     continue;
                 }
                 if (current is Coroutine yieldedCoroutine)
@@ -289,28 +452,30 @@ namespace Unbound.Runtime
         /// yielded during Update goes before one that yielded later, in the coroutine phase).</summary>
         internal static void Run(Phase phase)
         {
+            if (s_Running.CountValue == 0) return;
             var due = s_Due;
             due.Clear();
             // A snapshot: a wait's check (keepWaiting) may complete an operation, whose waiting
-            // routine then resumes and moves in s_Running.
+            // routine then resumes and moves in the running list.
             s_Scan.Clear();
-            s_Scan.AddRange(s_Running);
-            foreach (var c in s_Scan)
-                if (!c.Done && c.ReadyIn(phase)) due.Add(c);
-            s_Scan.Clear();
-            foreach (var c in due)
+            for (var node = s_Running.Head; node != null; node = node.Next)
+                s_Scan.Add(node);
+            for (int i = 0; i < s_Scan.Count; i++)
             {
+                var c = s_Scan[i];
+                if (!c.Done && c.ReadyIn(phase)) due.Add(c);
+            }
+            s_Scan.Clear();
+            for (int i = 0; i < due.Count; i++)
+            {
+                var c = due[i];
                 if (c.Done) continue;
                 Step(c);
                 // Waiting again: it goes behind the routines already waiting.
-                s_Running.Remove(c);
-                if (!c.Done) s_Running.Add(c);
+                if (!c.Done) s_Running.MoveToTail(c);
             }
             due.Clear();
-            s_Running.RemoveAll(s_IsDone);
         }
-
-        static readonly Predicate<CoroutineState> s_IsDone = c => c.Done;
 
         /// <summary>A routine waiting for <paramref name="operation"/> resumes now, as it completes
         /// (wherever in the frame that is), and then waits behind the routines already waiting.</summary>
@@ -318,8 +483,7 @@ namespace Unbound.Runtime
         {
             if (c.Done || !c.IsWaitingFor(operation)) return;
             Step(c);
-            s_Running.Remove(c);
-            if (!c.Done) s_Running.Add(c);
+            if (!c.Done) s_Running.MoveToTail(c);
         }
 
         internal static void Reset()
@@ -406,6 +570,7 @@ namespace Unbound.Runtime
         static readonly List<Entry> s_Entries = new List<Entry>();
         static readonly PriorityQueue<Entry, (double Time, long Sequence)> s_Due = new PriorityQueue<Entry, (double, long)>();
         static long s_Check, s_Sequence;
+        static bool s_QueueDirty;
 
         static (double Time, long Sequence) Priority(Entry entry) => (entry.Time, entry.Sequence);
 
@@ -430,16 +595,25 @@ namespace Unbound.Runtime
 
         internal static void Cancel(MonoBehaviour target, string method)
         {
-            foreach (var e in s_Entries)
-                if (e.Target == (object)target && (method == null || e.Method == method))
+            for (int i = 0; i < s_Entries.Count; i++)
+            {
+                var e = s_Entries[i];
+                if (ReferenceEquals(e.Target, target) && (method == null || e.Method == method))
+                {
                     e.Cancelled = true;
+                    s_QueueDirty = true;
+                }
+            }
         }
 
         internal static bool IsInvoking(MonoBehaviour target, string method)
         {
-            foreach (var e in s_Entries)
-                if (!e.Cancelled && e.Target == (object)target && (method == null || e.Method == method))
+            for (int i = 0; i < s_Entries.Count; i++)
+            {
+                var e = s_Entries[i];
+                if (!e.Cancelled && ReferenceEquals(e.Target, target) && (method == null || e.Method == method))
                     return true;
+            }
             return false;
         }
 
@@ -450,11 +624,25 @@ namespace Unbound.Runtime
 
         internal static void Run()
         {
+            if (s_Entries.Count == 0)
+            {
+                if (s_Due.Count > 0) s_Due.Clear();
+                s_QueueDirty = false;
+                return;
+            }
+            if (s_Due.Count != s_Entries.Count)
+            {
+                s_Due.Clear();
+                for (int i = 0; i < s_Entries.Count; i++)
+                    s_Due.Enqueue(s_Entries[i], Priority(s_Entries[i]));
+            }
             double now = UnityEngine.Time.TimeAsDoubleNoCheck;
             bool measured = Compat.InvokeTimingMeasured;
             long check = ++s_Check;
+            bool touched = false;
             while (s_Due.TryPeek(out var e, out var priority) && !(priority.Time > now))
             {
+                touched = true;
                 s_Due.Dequeue();
                 if (e.Cancelled || e.CreatedCheck == check) continue;
                 if (e.Target.m_Destroyed) { e.Cancelled = true; continue; }
@@ -488,11 +676,17 @@ namespace Unbound.Runtime
                     else e.Cancelled = true;
                 }
             }
+            if (!touched && !s_QueueDirty) return;
+            s_QueueDirty = false;
             // Include repeats skipped by the traversal and calls scheduled by callbacks; discard
             // cancelled calls immediately, including ones with far-future deadlines.
-            s_Entries.RemoveAll(e => e.Cancelled);
+            int write = 0;
+            for (int i = 0; i < s_Entries.Count; i++)
+                if (!s_Entries[i].Cancelled) s_Entries[write++] = s_Entries[i];
+            if (write < s_Entries.Count) s_Entries.RemoveRange(write, s_Entries.Count - write);
             s_Due.Clear();
-            foreach (var e in s_Entries) s_Due.Enqueue(e, Priority(e));
+            for (int i = 0; i < s_Entries.Count; i++)
+                s_Due.Enqueue(s_Entries[i], Priority(s_Entries[i]));
         }
 
         internal static void Reset()
@@ -500,6 +694,7 @@ namespace Unbound.Runtime
             s_Entries.Clear();
             s_Due.Clear();
             s_Check = s_Sequence = 0;
+            s_QueueDirty = false;
         }
 
     }
