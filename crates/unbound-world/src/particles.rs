@@ -5,6 +5,7 @@
 //! with 4-lane-aligned parallel batching over `unbound-jobs`.
 
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Version of [`ParticleApi`]; both Rust and managed sides verify this before installing.
@@ -311,30 +312,14 @@ pub struct NativeStepConfig {
     pub rot_by_speed_range: [f32; 2],
 }
 
-/// One system entry in a multi-system parallel batch (`step_systems_batch`).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct NativeBatchSystem {
-    pub particles: *mut NativeParticle,
-    pub count: u32,
-    pub _pad: u32,
-    pub config: NativeStepConfig,
-    pub force_random: *mut UnityRng,
-    pub slot_marks: *mut u8,
-    pub slot_points: *mut [f32; 3],
-    pub out_result: *mut u32,
-}
-
-// SAFETY: `NativeBatchSystem` pointers refer to disjoint pinned arrays owned by distinct
-// `ParticleSystem` instances for the synchronous duration of `step_systems_batch`.
-unsafe impl Send for NativeBatchSystem {}
-unsafe impl Sync for NativeBatchSystem {}
-
 /// C API table for native particle simulation (`WorldApi.particle_api`).
 #[repr(C)]
 pub struct ParticleApi {
     pub version: u32,
     pub particle_size: u32,
+    pub step_config_size: u32,
+    pub curve_size: u32,
+    pub keyframe_size: u32,
     pub noise_field: extern "C" fn(
         qx: f32,
         qy: f32,
@@ -359,22 +344,16 @@ pub struct ParticleApi {
         slot_marks: *mut u8,
         slot_points: *mut [f32; 3],
     ) -> u32,
-    pub step_systems_batch: extern "C" fn(
-        items: *const NativeBatchSystem,
-        item_count: u32,
-        curves: *const NativeCurve,
-        curve_count: u32,
-        keys: *const NativeKeyframe,
-        key_count: u32,
-    ),
 }
 
 static PARTICLE_API: ParticleApi = ParticleApi {
     version: PARTICLE_API_VERSION,
     particle_size: std::mem::size_of::<NativeParticle>() as u32,
+    step_config_size: std::mem::size_of::<NativeStepConfig>() as u32,
+    curve_size: std::mem::size_of::<NativeCurve>() as u32,
+    keyframe_size: std::mem::size_of::<NativeKeyframe>() as u32,
     noise_field: ffi_noise_field,
     step_particles: ffi_step_particles,
-    step_systems_batch: ffi_step_systems_batch,
 };
 
 pub fn api() -> &'static ParticleApi {
@@ -1698,6 +1677,9 @@ fn angular_velocity(
 }
 
 /// Steps one 4-lane-aligned slice `[base_idx .. base_idx + particles.len())`.
+/// When `inline_force_rng` is `Some`, draws each 4-lane group's randomized force samples
+/// directly on the stack with zero heap allocation (single-threaded path). Otherwise reads
+/// pre-generated samples from `force_samples` (parallel path).
 /// Returns `(any_dead, any_trail_carrier)`.
 fn step_chunk(
     base_idx: usize,
@@ -1705,6 +1687,7 @@ fn step_chunk(
     marks: &mut [u8],
     mut slot_points: Option<&mut [[f32; 3]]>,
     force_samples: Option<&[[f32; 3]]>,
+    mut inline_force_rng: Option<&mut [UnityRng; 4]>,
     cfg: &NativeStepConfig,
     curves: &[NativeCurve],
     keys: &[NativeKeyframe],
@@ -1717,12 +1700,19 @@ fn step_chunk(
     let mut any_dead = false;
     let mut any_trail_carrier = false;
     let mut group_seed = 0u32;
+    let mut inline_samples = [[0.0_f32; 3]; 4];
 
     for local_i in 0..particles.len() {
         let p = &mut particles[local_i];
         let global_i = base_idx + local_i;
-        if (local_i & 3) == 0 {
+        let lane = local_i & 3;
+        if lane == 0 {
             group_seed = p.random_seed;
+            if let Some(ref mut rng) = inline_force_rng {
+                for l in 0..4 {
+                    inline_samples[l] = rng[l].next_vector();
+                }
+            }
         }
         if (p.flags & FLAG_ORPHAN_TRAIL) != 0 {
             any_trail_carrier = true;
@@ -1739,9 +1729,12 @@ fn step_chunk(
             0.0_f32
         };
 
-        let force_sample = match force_samples {
-            Some(samples) => samples[global_i],
-            None => [0.0; 3],
+        let force_sample = if inline_force_rng.is_some() {
+            inline_samples[lane]
+        } else if let Some(samples) = force_samples {
+            samples[global_i]
+        } else {
+            [0.0; 3]
         };
 
         if killed {
@@ -1827,18 +1820,48 @@ fn step_chunk(
     (any_dead, any_trail_carrier)
 }
 
-/// Pre-generates randomized 4-lane force samples sequentially so parallel chunks remain
-/// 100% deterministic and identical to single-threaded stepping.
-fn generate_force_samples(count: usize, force_random: &mut [UnityRng; 4]) -> Vec<[f32; 3]> {
-    let groups = (count + 3) / 4;
-    let mut samples = vec![[0.0_f32; 3]; groups * 4];
-    for g in 0..groups {
-        let base = g * 4;
+thread_local! {
+    /// Reusable per-thread scratch buffer for pre-generated 4-lane randomized force samples
+    /// on the parallel path (avoids per-step Rust heap allocations in steady state).
+    static FORCE_SAMPLES_SCRATCH: RefCell<Vec<[f32; 3]>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Guard that returns a rented scratch `Vec` to `FORCE_SAMPLES_SCRATCH` on drop.
+struct ForceSamplesGuard(Vec<[f32; 3]>);
+
+impl Drop for ForceSamplesGuard {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.0);
+        FORCE_SAMPLES_SCRATCH.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if buf.capacity() > slot.capacity() {
+                    *slot = buf;
+                }
+            }
+        });
+    }
+}
+
+/// Pre-generates randomized 4-lane force samples sequentially into a reused scratch buffer so
+/// parallel chunks remain 100% deterministic and steady-state stepping performs zero allocations.
+fn generate_force_samples(count: usize, force_random: &mut [UnityRng; 4]) -> ForceSamplesGuard {
+    let groups = count.div_ceil(4);
+    let total = groups * 4;
+    let mut samples = FORCE_SAMPLES_SCRATCH.with(|cell| {
+        cell.try_borrow_mut()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
+    });
+    samples.clear();
+    if samples.capacity() < total {
+        samples.reserve(total - samples.len());
+    }
+    for _ in 0..groups {
         for lane in 0..4 {
-            samples[base + lane] = force_random[lane].next_vector();
+            samples.push(force_random[lane].next_vector());
         }
     }
-    samples
+    ForceSamplesGuard(samples)
 }
 
 /// Steps `particles[..count]` using `cfg`, `curves`, `keys`, parallelizing over 4-lane-aligned
@@ -1867,12 +1890,6 @@ pub fn step_particles_slice(
         && (cfg.flags & CFG_FORCE_RANDOMIZED) != 0
         && (cfg.flags & CFG_FORCE_RANDOM_MODE) != 0;
 
-    let force_samples_buf = if need_force_samples {
-        force_random.map(|rng| generate_force_samples(count, rng))
-    } else {
-        None
-    };
-
     let noise_enabled = (cfg.flags & CFG_NOISE_ENABLED) != 0;
     let work_per_particle: usize = if noise_enabled {
         let oct = cfg.noise_octave_count.max(1) as usize;
@@ -1888,12 +1905,18 @@ pub fn step_particles_slice(
     // stay on-thread with zero thread-pool wakeup or scheduling latency.
     let total_work = count.saturating_mul(work_per_particle);
     if !allow_parallel || total_work < 12_000 {
+        let inline_rng = if need_force_samples {
+            force_random
+        } else {
+            None
+        };
         let (any_dead, any_carrier) = step_chunk(
             0,
             particles,
             marks,
             slot_points,
-            force_samples_buf.as_deref(),
+            None,
+            inline_rng,
             cfg,
             curves,
             keys,
@@ -1906,6 +1929,12 @@ pub fn step_particles_slice(
             });
     }
 
+    let force_samples_guard = if need_force_samples {
+        force_random.map(|rng| generate_force_samples(count, rng))
+    } else {
+        None
+    };
+
     // Chunk size is a multiple of 4 so every chunk aligns cleanly on 4-lane group boundaries.
     let raw_chunk = if noise_enabled {
         (count / 16).max(128)
@@ -1914,7 +1943,7 @@ pub fn step_particles_slice(
     };
     let chunk_size: usize = (raw_chunk + 3) & !3;
     let result_bits = AtomicU32::new(0);
-    let force_samples_ref = force_samples_buf.as_deref();
+    let force_samples_ref = force_samples_guard.as_ref().map(|g| g.0.as_slice());
 
     unbound_jobs::run_on_pool(|| match slot_points {
         Some(pts) => {
@@ -1930,6 +1959,7 @@ pub fn step_particles_slice(
                         m_chunk,
                         Some(pt_chunk),
                         force_samples_ref,
+                        None,
                         cfg,
                         curves,
                         keys,
@@ -1957,6 +1987,7 @@ pub fn step_particles_slice(
                         m_chunk,
                         None,
                         force_samples_ref,
+                        None,
                         cfg,
                         curves,
                         keys,
@@ -2068,88 +2099,6 @@ extern "C" fn ffi_step_particles(
     }
 }
 
-extern "C" fn ffi_step_systems_batch(
-    items: *const NativeBatchSystem,
-    item_count: u32,
-    curves: *const NativeCurve,
-    curve_count: u32,
-    keys: *const NativeKeyframe,
-    key_count: u32,
-) {
-    if item_count == 0 || items.is_null() || curves.is_null() {
-        return;
-    }
-    // SAFETY: caller pins all item arrays and shared curve/key tables for this synchronous call,
-    // and guarantees distinct `ParticleSystem` buffers across items.
-    unsafe {
-        let batch = std::slice::from_raw_parts(items, item_count as usize);
-        let curve_slice = std::slice::from_raw_parts(curves, curve_count as usize);
-        let key_slice = if keys.is_null() || key_count == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(keys, key_count as usize)
-        };
-
-        let mut total_work: u64 = 0;
-        for item in batch {
-            let weight = if (item.config.flags & CFG_NOISE_ENABLED) != 0 {
-                if item.config.noise_quality == NOISE_QUALITY_HIGH {
-                    12
-                } else {
-                    6
-                }
-            } else {
-                1
-            };
-            total_work += u64::from(item.count) * weight;
-        }
-
-        let run_item = |item: &NativeBatchSystem| {
-            if item.count == 0
-                || item.particles.is_null()
-                || item.slot_marks.is_null()
-                || item.out_result.is_null()
-            {
-                return;
-            }
-            let n = item.count as usize;
-            let p_slice = std::slice::from_raw_parts_mut(item.particles, n);
-            let marks_slice = std::slice::from_raw_parts_mut(item.slot_marks, n);
-            let points_opt = if item.slot_points.is_null() {
-                None
-            } else {
-                Some(std::slice::from_raw_parts_mut(item.slot_points, n))
-            };
-            let force_rng_opt = if item.force_random.is_null() {
-                None
-            } else {
-                Some(&mut *(item.force_random as *mut [UnityRng; 4]))
-            };
-            let res = step_particles_slice(
-                p_slice,
-                &item.config,
-                curve_slice,
-                key_slice,
-                force_rng_opt,
-                marks_slice,
-                points_opt,
-                false,
-            );
-            *item.out_result = res;
-        };
-
-        if batch.len() >= 2 && total_work >= 768 {
-            unbound_jobs::run_on_pool(|| {
-                batch.par_iter().for_each(run_item);
-            });
-        } else {
-            for item in batch {
-                run_item(item);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2251,6 +2200,61 @@ mod tests {
         assert_eq!(offset_of!(NativeParticle, trail_id), 164);
         assert_eq!(offset_of!(NativeParticle, custom_run), 168);
         assert_eq!(offset_of!(NativeParticle, custom_age), 172);
+
+        // NativeKeyframe layout
+        assert_eq!(size_of::<NativeKeyframe>(), 28);
+        assert_eq!(offset_of!(NativeKeyframe, time), 0);
+        assert_eq!(offset_of!(NativeKeyframe, value), 4);
+        assert_eq!(offset_of!(NativeKeyframe, in_tangent), 8);
+        assert_eq!(offset_of!(NativeKeyframe, out_tangent), 12);
+        assert_eq!(offset_of!(NativeKeyframe, in_weight), 16);
+        assert_eq!(offset_of!(NativeKeyframe, out_weight), 20);
+        assert_eq!(offset_of!(NativeKeyframe, weighted_mode), 24);
+
+        // NativeCurve layout
+        assert_eq!(size_of::<NativeCurve>(), 32);
+        assert_eq!(offset_of!(NativeCurve, scalar), 0);
+        assert_eq!(offset_of!(NativeCurve, min_scalar), 4);
+        assert_eq!(offset_of!(NativeCurve, max_offset), 8);
+        assert_eq!(offset_of!(NativeCurve, max_count), 12);
+        assert_eq!(offset_of!(NativeCurve, min_offset), 16);
+        assert_eq!(offset_of!(NativeCurve, min_count), 20);
+        assert_eq!(offset_of!(NativeCurve, mode), 24);
+        assert_eq!(offset_of!(NativeCurve, max_pre_wrap), 25);
+        assert_eq!(offset_of!(NativeCurve, max_post_wrap), 26);
+        assert_eq!(offset_of!(NativeCurve, min_pre_wrap), 27);
+        assert_eq!(offset_of!(NativeCurve, min_post_wrap), 28);
+
+        // NativeStepConfig layout
+        assert_eq!(size_of::<NativeStepConfig>(), 188);
+        assert_eq!(offset_of!(NativeStepConfig, flags), 0);
+        assert_eq!(offset_of!(NativeStepConfig, dt), 4);
+        assert_eq!(offset_of!(NativeStepConfig, nt), 8);
+        assert_eq!(offset_of!(NativeStepConfig, max_particles), 12);
+        assert_eq!(offset_of!(NativeStepConfig, curve_base), 16);
+        assert_eq!(offset_of!(NativeStepConfig, sim_space), 20);
+        assert_eq!(offset_of!(NativeStepConfig, force_space), 21);
+        assert_eq!(offset_of!(NativeStepConfig, velocity_space), 22);
+        assert_eq!(offset_of!(NativeStepConfig, ring_mode), 23);
+        assert_eq!(offset_of!(NativeStepConfig, ring_loop_start), 24);
+        assert_eq!(offset_of!(NativeStepConfig, ring_loop_end), 28);
+        assert_eq!(offset_of!(NativeStepConfig, gravity), 32);
+        assert_eq!(offset_of!(NativeStepConfig, center), 44);
+        assert_eq!(offset_of!(NativeStepConfig, emitter_velocity), 56);
+        assert_eq!(offset_of!(NativeStepConfig, world_to_sim), 68);
+        assert_eq!(offset_of!(NativeStepConfig, emitter_rotation), 84);
+        assert_eq!(offset_of!(NativeStepConfig, limit_to_module), 100);
+        assert_eq!(offset_of!(NativeStepConfig, limit_from_module), 116);
+        assert_eq!(offset_of!(NativeStepConfig, limit_dampen), 132);
+        assert_eq!(offset_of!(NativeStepConfig, noise_offset), 136);
+        assert_eq!(offset_of!(NativeStepConfig, noise_scroll), 148);
+        assert_eq!(offset_of!(NativeStepConfig, noise_frequency), 152);
+        assert_eq!(offset_of!(NativeStepConfig, noise_quality), 156);
+        assert_eq!(offset_of!(NativeStepConfig, noise_octave_count), 160);
+        assert_eq!(offset_of!(NativeStepConfig, noise_octave_scale), 164);
+        assert_eq!(offset_of!(NativeStepConfig, noise_octave_multiplier), 168);
+        assert_eq!(offset_of!(NativeStepConfig, size_by_speed_range), 172);
+        assert_eq!(offset_of!(NativeStepConfig, rot_by_speed_range), 180);
     }
 
     #[test]

@@ -72,20 +72,6 @@ namespace Unbound.Runtime
         internal Vector2 RotBySpeedRange;
     }
 
-    /// <summary>One system entry in a multi-system parallel batch mirroring <c>NativeBatchSystem</c>.</summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct NativeParticleBatchSystem
-    {
-        internal ParticleSystem.Particle* Particles;
-        internal uint Count;
-        internal uint Pad;
-        internal NativeParticleStepConfig Config;
-        internal UnityEngine.Random.State* ForceRandom;
-        internal byte* SlotMarks;
-        internal Vector3* SlotPoints;
-        internal uint* OutResult;
-    }
-
     /// <summary>Native particle simulation C function table (<c>crates/unbound-world/src/particles.rs</c>).</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ParticleApi
@@ -94,9 +80,11 @@ namespace Unbound.Runtime
 
         internal uint Version;
         internal uint ParticleSize;
+        internal uint StepConfigSize;
+        internal uint CurveSize;
+        internal uint KeyframeSize;
         internal delegate* unmanaged[Cdecl]<float, float, float, float, float, int, int, float, float, float*, void> NoiseField;
         internal delegate* unmanaged[Cdecl]<ParticleSystem.Particle*, uint, NativeParticleStepConfig*, NativeParticleCurve*, uint, NativeParticleKeyframe*, uint, UnityEngine.Random.State*, byte*, Vector3*, uint> StepParticles;
-        internal delegate* unmanaged[Cdecl]<NativeParticleBatchSystem*, uint, NativeParticleCurve*, uint, NativeParticleKeyframe*, uint, void> StepSystemsBatch;
     }
 
     /// <summary>
@@ -203,6 +191,15 @@ namespace Unbound.Runtime
             int managedSize = Unsafe.SizeOf<ParticleSystem.Particle>();
             if (api->ParticleSize != (uint)managedSize)
                 throw new InvalidOperationException($"native particle size {api->ParticleSize}, managed Particle size is {managedSize}");
+            int cfgSize = Unsafe.SizeOf<NativeParticleStepConfig>();
+            if (api->StepConfigSize != (uint)cfgSize)
+                throw new InvalidOperationException($"native step config size {api->StepConfigSize}, managed size is {cfgSize}");
+            int curveSize = Unsafe.SizeOf<NativeParticleCurve>();
+            if (api->CurveSize != (uint)curveSize)
+                throw new InvalidOperationException($"native curve size {api->CurveSize}, managed size is {curveSize}");
+            int keySize = Unsafe.SizeOf<NativeParticleKeyframe>();
+            if (api->KeyframeSize != (uint)keySize)
+                throw new InvalidOperationException($"native keyframe size {api->KeyframeSize}, managed size is {keySize}");
             s_Api = api;
         }
 
@@ -322,7 +319,7 @@ namespace Unbound.Runtime
             int keyCount,
             UnityEngine.Random.State[] forceRandom,
             bool passForceRandom,
-            byte[] slotMarks,
+            byte* slotMarks,
             Vector3[] slotPoints,
             bool passSlotPoints)
         {
@@ -331,7 +328,6 @@ namespace Unbound.Runtime
             fixed (NativeParticleCurve* cPtr = curves)
             fixed (NativeParticleKeyframe* kPtr = keys)
             fixed (UnityEngine.Random.State* fPtr = passForceRandom ? forceRandom : null)
-            fixed (byte* mPtr = slotMarks)
             fixed (Vector3* ptPtr = passSlotPoints ? slotPoints : null)
             {
                 return s_Api->StepParticles(
@@ -343,7 +339,7 @@ namespace Unbound.Runtime
                     kPtr,
                     (uint)keyCount,
                     fPtr,
-                    mPtr,
+                    slotMarks,
                     ptPtr);
             }
         }
@@ -360,11 +356,15 @@ namespace UnityEngine
         /// Returns false when modules requiring managed scene queries (collisions, triggers,
         /// external force fields, birth sub-emitters, or invalid mismatched velocity curve modes)
         /// are active or native support is unavailable.</summary>
-        bool TryStepParticlesNative(float dt, int count, SlotMark[] marks, bool deathSubs, out bool anyDead)
+        unsafe bool TryStepParticlesNative(float dt, int count, SlotMark[] marks, bool deathSubs, out bool anyDead)
         {
             anyDead = false;
             if (!ParticleNative.Enabled) return false;
             if (m_Collision.enabled || m_Trigger.enabled || m_ExternalForces.enabled || m_Context.BirthSubs)
+                return false;
+            // Defer to managed when noise is enabled before playback random is initialized so
+            // steps where no particle enters Move() never prematurely call EnsureModuleRandom().
+            if (m_Noise.enabled && !m_InitialRandomReady)
                 return false;
 
             var V = m_Velocity;
@@ -583,21 +583,23 @@ namespace UnityEngine
                 RotBySpeedRange = m_RotationBySpeed.range,
             };
 
-            // SlotMark is `enum SlotMark : byte`, so reinterpret its backing array safely without allocating.
-            byte[] markBytes = Unsafe.As<SlotMark[], byte[]>(ref marks);
-            uint result = ParticleNative.StepParticles(
-                m_Particles,
-                count,
-                in cfg,
-                curves,
-                ParticleNative.CurveSlotsPerSystem,
-                keys,
-                keyCount,
-                m_ForceRandom,
-                passForceRandom,
-                markBytes,
-                m_SlotPoints,
-                deathSubs);
+            uint result;
+            fixed (SlotMark* mPtr = marks)
+            {
+                result = ParticleNative.StepParticles(
+                    m_Particles,
+                    count,
+                    in cfg,
+                    curves,
+                    ParticleNative.CurveSlotsPerSystem,
+                    keys,
+                    keyCount,
+                    m_ForceRandom,
+                    passForceRandom,
+                    (byte*)mPtr,
+                    m_SlotPoints,
+                    deathSubs);
+            }
 
             anyDead = (result & ParticleNative.StepResultAnyDead) != 0;
             if ((result & ParticleNative.StepResultAnyTrailCarrier) != 0)

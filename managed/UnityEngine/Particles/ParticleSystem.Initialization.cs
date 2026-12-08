@@ -7,7 +7,7 @@ namespace UnityEngine
         // Measured by particleseedaxis: each emitting call rounds its initialization
         // to four lanes. Unused lanes advance too; they are not reused by the next call.
         readonly Random.State[] m_InitialRandom = new Random.State[4];
-        bool m_InitialRandomReady;
+        internal bool m_InitialRandomReady;
         internal bool m_AxisOfRotationAllocated;
         public partial struct PlaybackState
         {

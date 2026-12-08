@@ -2801,11 +2801,14 @@ namespace UnityEngine
                 for (int i = aligned; i < m_Count; i++) ClearCustom(i);
                 marks = SlotMarksFrom(aligned, m_Count);
             }
+            bool rentedSubSlots = false;
             Span<int> unbatchedSlots = !batched
-                ? (lanes <= 64 ? stackalloc int[64] : EnsureUnbatchedSubSlots(lanes))
+                ? (lanes <= 64 ? stackalloc int[64] : RentUnbatchedSubSlots(lanes, out rentedSubSlots))
                 : Span<int>.Empty;
             int unbatchedCount = 0;
-            for (int k = 0; k < lanes; k++)
+            try
+            {
+                for (int k = 0; k < lanes; k++)
             {
                 int index = batched ? aligned + k : Allocate();
                 if (index < 0) break;
@@ -2889,10 +2892,15 @@ namespace UnityEngine
                 }
                 else RemoveSubSlot(index, unbatchedSlots, ref unbatchedCount);
             }
-            if (!batched)
+                if (!batched)
+                {
+                    if (unbatchedCount > 0) StartLightsForSlots(unbatchedSlots.Slice(0, unbatchedCount));
+                    return;
+                }
+            }
+            finally
             {
-                if (unbatchedCount > 0) StartLightsForSlots(unbatchedSlots.Slice(0, unbatchedCount));
-                return;
+                if (rentedSubSlots) m_UnbatchedSubSlotsInUse = false;
             }
             StartLightsRandom(aligned, lanes);
             bool deathSubs = m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Death);
@@ -2912,8 +2920,16 @@ namespace UnityEngine
         }
 
         int[] m_UnbatchedSubSlots = Array.Empty<int>();
-        int[] EnsureUnbatchedSubSlots(int lanes)
+        bool m_UnbatchedSubSlotsInUse;
+        int[] RentUnbatchedSubSlots(int lanes, out bool rented)
         {
+            if (m_UnbatchedSubSlotsInUse)
+            {
+                rented = false;
+                return new int[lanes];
+            }
+            m_UnbatchedSubSlotsInUse = true;
+            rented = true;
             if (m_UnbatchedSubSlots.Length < lanes)
                 m_UnbatchedSubSlots = new int[Math.Max(lanes, m_UnbatchedSubSlots.Length * 2)];
             return m_UnbatchedSubSlots;
