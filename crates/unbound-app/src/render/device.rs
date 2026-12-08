@@ -175,6 +175,9 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
         }
     };
 
+    #[cfg(target_os = "macos")]
+    super::metal_pso_cache::configure_device(&device);
+
     tracing::debug!("configured wgpu adapter limits: {:#?}", device.limits());
     tracing::debug!("configured wgpu adapter features: {:#?}", device.features());
 

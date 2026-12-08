@@ -10,6 +10,8 @@ mod gl_backend_tests;
 pub mod gl_interop;
 #[cfg(test)]
 mod layout_gpu_tests;
+#[cfg(target_os = "macos")]
+pub mod metal_pso_cache;
 pub mod pipelines;
 pub mod resources;
 
@@ -200,6 +202,13 @@ pub struct Presenter {
     sampler: wgpu::Sampler,
     /// Per output kind (non-sRGB, sRGB): the present mode parameters.
     params: [Option<wgpu::Buffer>; 2],
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        metal_pso_cache::flush_device(&self.device);
+    }
 }
 
 impl Presenter {
