@@ -81,7 +81,7 @@ impl VulkanGpuTimingRing {
         // Clear `frame_id` to 0 first so a concurrent reader or stale callback from 64 frames ago
         // observes a mismatch and cannot mix old and new fields.
         slot.frame_id.store(0, Ordering::Release);
-        slot.gpu_ns.store(0, Ordering::Relaxed);
+        slot.gpu_ns.store(0, Ordering::Release);
         slot.frame_id.store(frame_id, Ordering::Release);
     }
 
@@ -94,7 +94,7 @@ impl VulkanGpuTimingRing {
         if slot.frame_id.load(Ordering::Acquire) != frame_id {
             return;
         }
-        slot.gpu_ns.store(gpu_ns, Ordering::Relaxed);
+        slot.gpu_ns.store(gpu_ns, Ordering::Release);
         if slot.frame_id.load(Ordering::Acquire) == frame_id {
             slot.ready.store(true, Ordering::Release);
         }
@@ -458,8 +458,10 @@ impl VulkanFrameTiming {
                 label: Some("unbound vulkan frame timestamp end"),
             });
             self.finish_encoder(&mut encoder);
-            queue.submit([encoder.finish()]);
-            self.arm_submitted();
+            if self.pending_arm_slot.is_some() {
+                queue.submit([encoder.finish()]);
+                self.arm_submitted();
+            }
         } else {
             self.ensure_prepared();
             self.ring.complete_frame(self.next_frame_id, 0);

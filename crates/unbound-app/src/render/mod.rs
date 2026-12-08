@@ -219,7 +219,7 @@ impl Drop for Presenter {
         #[cfg(target_os = "macos")]
         metal_pso_cache::flush_device(&self.device);
         if let Some(cache) = self.pipeline_cache.as_ref() {
-            cache.flush();
+            cache.flush_shutdown();
         }
     }
 }

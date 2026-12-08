@@ -239,7 +239,7 @@ impl VulkanPipelineCache {
         path: PathBuf,
     ) -> Arc<Self> {
         let initial_bytes = match std::fs::metadata(&path) {
-            Ok(meta) if meta.len() == 0 || meta.len() as usize > MAX_CACHE_BYTES => {
+            Ok(meta) if meta.len() == 0 || meta.len() > MAX_CACHE_BYTES as u64 => {
                 tracing::warn!(
                     "removing out-of-bounds Vulkan pipeline cache at {} ({} bytes)",
                     path.display(),
@@ -412,9 +412,22 @@ impl VulkanPipelineCache {
     /// the serialized cache bytes differ from the last persisted snapshot. Returns `true` if a
     /// file write occurred.
     pub fn flush(&self) -> bool {
+        self.flush_inner(false)
+    }
+
+    /// Synchronously persists the pipeline cache atomically, re-checking `get_data()` whenever at
+    /// least one pipeline was created in this process even if an earlier background flush raced
+    /// ahead of an in-progress pipeline compile.
+    pub fn flush_shutdown(&self) -> bool {
+        self.flush_inner(true)
+    }
+
+    fn flush_inner(&self, force_recheck: bool) -> bool {
         let mut state = self.persist_state.lock().unwrap_or_else(|e| e.into_inner());
         let dirty = self.pipelines_created_since_flush.swap(0, Ordering::AcqRel);
-        if dirty == 0 {
+        if dirty == 0
+            && (!force_recheck || self.pipelines_created_total.load(Ordering::Acquire) == 0)
+        {
             return false;
         }
         let Some(bytes) = self.cache.get_data() else {
@@ -463,7 +476,7 @@ impl VulkanPipelineCache {
 
     /// Flushes any newly compiled pipelines and logs a one-time summary on shutdown.
     pub fn flush_and_log(&self) {
-        self.flush();
+        self.flush_shutdown();
         if self.summary_logged.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -749,6 +762,10 @@ mod tests {
                 !cache.flush(),
                 "second flush with no new pipelines must be a no-op"
             );
+            assert!(
+                !cache.flush_shutdown(),
+                "shutdown flush with unchanged cache bytes must not rewrite disk"
+            );
 
             let meta = std::fs::metadata(&cache_path).expect("persisted cache file");
             assert!(meta.len() as usize >= WGPU_CACHE_HEADER_BYTES);
@@ -838,6 +855,39 @@ mod tests {
             let _cp = create_test_compute_pipeline(&device, &cache);
             assert!(cache.flush());
             assert!(foreign_path.exists());
+        }
+
+        // 4. Empty (0-byte) file is deleted and recovers cleanly.
+        let empty_path = tmp.0.join("empty.bin");
+        std::fs::write(&empty_path, b"").unwrap();
+        {
+            let cache = VulkanPipelineCache::open_at(&device, &info, empty_path.clone());
+            assert!(
+                !cache.stats().loaded_from_disk,
+                "empty cache file must be discarded"
+            );
+            assert!(!empty_path.exists());
+            let _cp = create_test_compute_pipeline(&device, &cache);
+            assert!(cache.flush());
+            assert!(empty_path.exists());
+        }
+
+        // 5. Extended file (valid WGPUPLCH payload with trailing bytes appended) is discarded.
+        let extended_path = tmp.0.join("extended.bin");
+        let mut extended = std::fs::read(&empty_path).unwrap();
+        extended.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        std::fs::write(&extended_path, &extended).unwrap();
+        {
+            let cache = VulkanPipelineCache::open_at(&device, &info, extended_path.clone());
+            assert!(
+                !cache.stats().loaded_from_disk,
+                "extended cache file must be discarded"
+            );
+            assert!(!extended_path.exists());
+            let _cp = create_test_compute_pipeline(&device, &cache);
+            assert!(cache.flush());
+            let repaired = std::fs::read(&extended_path).unwrap();
+            assert!(looks_like_wgpu_cache(&repaired));
         }
     }
 }

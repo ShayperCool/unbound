@@ -13066,10 +13066,17 @@ mod tests {
             return;
         };
 
-        let tmp_dir =
-            std::env::temp_dir().join(format!("unbound-vk-e2e-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        let cache_path = tmp_dir.join("vk-e2e.bin");
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_dir = TempDirGuard(
+            std::env::temp_dir().join(format!("unbound-vk-e2e-test-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir.0);
+        let cache_path = tmp_dir.0.join("vk-e2e.bin");
         let pipeline_cache = Some(
             crate::render::vulkan_pipeline_cache::VulkanPipelineCache::open_at(
                 &device,
@@ -13153,6 +13160,5 @@ mod tests {
             cache_path.exists(),
             "UnityRenderer::drop should persist VulkanPipelineCache to disk"
         );
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
