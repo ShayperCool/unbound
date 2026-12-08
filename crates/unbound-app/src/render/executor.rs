@@ -1438,11 +1438,8 @@ pub struct UnityRenderer {
     deferred_open: bool,
     deferred_depth_mark: usize,
     /// Coalesced CPU-to-GPU buffer upload bytes uploaded once per `encode()` and copied into
-    /// destination buffers via `pre_stage_copies` and `Op::StageCopy`.
+    /// destination buffers via `Op::StageCopy` for in-batch buffer-write hazards.
     staging_uploads: Vec<u8>,
-    /// Coalesced buffer copies with no hazard against prior ops in `deferred_passes`, encoded at
-    /// the start of the submission's single `CommandEncoder`.
-    pre_stage_copies: Vec<StageCopy>,
     /// Reusable GPU staging buffer backing `StageCopy` (`COPY_SRC | COPY_DST`).
     staging_buffer: Option<wgpu::Buffer>,
     /// Last frame where `staging_uploads` exceeded [`STAGING_HIGH_WATER_BYTES`].
@@ -1692,7 +1689,6 @@ impl UnityRenderer {
             deferred_open: false,
             deferred_depth_mark: 0,
             staging_uploads: Vec::new(),
-            pre_stage_copies: Vec::new(),
             staging_buffer: None,
             staging_high_water_frame: 0,
             pending_mesh_handles: Default::default(),
@@ -2018,11 +2014,11 @@ impl UnityRenderer {
     }
 
     fn has_pending_work(&self) -> bool {
-        !self.deferred_passes.is_empty() || !self.pre_stage_copies.is_empty()
+        !self.deferred_passes.is_empty()
     }
 
     fn exceeds_pending_budget(&self, passes: &[Op]) -> bool {
-        passes.len() + self.pre_stage_copies.len() >= MAX_DEFERRED_OPS
+        passes.len() >= MAX_DEFERRED_OPS
             || self.uniforms.len() >= MAX_DEFERRED_UNIFORMS
             || self.staging_uploads.len() >= MAX_STAGING_BATCH_BYTES
     }
@@ -2032,7 +2028,6 @@ impl UnityRenderer {
         self.compute_bindings.begin();
         self.compiled.begin_frame();
         self.staging_uploads.clear();
-        self.pre_stage_copies.clear();
         self.pending_mesh_handles.clear();
         self.pending_texture_handles.clear();
         self.pending_texture_storage.clear();
@@ -2073,8 +2068,9 @@ impl UnityRenderer {
         ))
     }
 
-    /// Grows or reuses a mesh vertex/index buffer and stages its bytes into `self.pre_stage_copies`
-    /// when within the coalesced staging budget, avoiding a separate `wgpu` staging allocation.
+    /// Grows or reuses a mesh vertex/index buffer and writes its bytes directly through
+    /// `queue.write_buffer` (ordered before the next submission; `upload_needs_flush` already
+    /// flushes if any pending op references the mesh handle).
     fn write_mesh_buffer(
         &mut self,
         device: &wgpu::Device,
@@ -2084,37 +2080,21 @@ impl UnityRenderer {
         label: &str,
     ) -> wgpu::Buffer {
         let size = (data.len() as u64).max(16).next_multiple_of(4);
-        let (buffer, reused) = match existing {
-            Some(b) if b.size() >= size => (b, true),
-            _ => (
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size: size.next_power_of_two(),
-                    usage: usage | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                false,
-            ),
+        let buffer = match existing {
+            Some(b) if b.size() >= size => b,
+            _ => device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size.next_power_of_two(),
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
         };
         if !data.is_empty() {
-            let aligned = data.len().next_multiple_of(4);
-            if aligned <= MAX_COALESCED_UPLOAD_BYTES {
-                if self.staging_uploads.len() + aligned > MAX_STAGING_BATCH_BYTES {
-                    self.flush_deferred();
-                }
-                if let Some(copy) = self.stage_copy_bytes(&buffer, 0, data) {
-                    self.pre_stage_copies.push(copy);
-                    return buffer;
-                }
-            }
-            if reused && !self.pre_stage_copies.is_empty() {
-                self.flush_deferred();
-            }
             if data.len().is_multiple_of(4) {
                 self.queue.write_buffer(&buffer, 0, data);
             } else {
                 let mut padded = data.to_vec();
-                padded.resize(aligned, 0);
+                padded.resize(data.len().next_multiple_of(4), 0);
                 self.queue.write_buffer(&buffer, 0, &padded);
             }
         }
@@ -7358,7 +7338,7 @@ impl UnityRenderer {
 
     /// Encodes and queues the work planned so far (before a GPU fence, readback, or budget overflow).
     fn flush_ops(&mut self, ops: &mut Vec<Op>, open: &mut bool, depth_mark: &mut usize) {
-        if ops.is_empty() && self.pre_stage_copies.is_empty() {
+        if ops.is_empty() {
             return;
         }
         self.copy_depth(ops, *depth_mark);
@@ -7934,9 +7914,9 @@ impl UnityRenderer {
         })
     }
 
-    /// Uploads the planned uniforms and coalesced staging writes, encodes the passes and queues them.
+    /// Uploads the planned uniforms and in-batch staged writes, encodes the passes and queues them.
     fn encode(&mut self, passes: Vec<Op>) {
-        if passes.is_empty() && self.pre_stage_copies.is_empty() {
+        if passes.is_empty() {
             return;
         }
         self.encoded_ops += passes.len();
@@ -8006,11 +7986,6 @@ impl UnityRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("unbound commands"),
         });
-        if let Some(staging) = self.staging_buffer.as_ref() {
-            for copy in &self.pre_stage_copies {
-                copy.encode(&mut encoder, staging);
-            }
-        }
         for op in &passes {
             let pass = match op {
                 Op::Pass(pass) => pass,
@@ -10437,10 +10412,17 @@ mod tests {
             return;
         };
 
-        // Pre-stage buffer write with no EndFrame must flush before synchronous read_buffer.
+        // Direct non-hazard buffer write with no EndFrame requires zero extra submissions and
+        // is visible to synchronous read_buffer.
+        let before_write = renderer.submit_count();
         renderer.execute(vec![
             Command::CreateBuffer {
                 handle: 11,
+                size: 16,
+                usage: 0,
+            },
+            Command::CreateBuffer {
+                handle: 12,
                 size: 16,
                 usage: 0,
             },
@@ -10451,13 +10433,25 @@ mod tests {
             },
         ]);
         assert_eq!(
+            renderer.submit_count(),
+            before_write,
+            "non-hazard BufferData must go straight through queue.write_buffer without submitting"
+        );
+        assert_eq!(
             renderer.read_buffer(11, 0, 4).as_deref(),
             Some(&[0xAAu8, 0xBB, 0xCC, 0xDD][..])
         );
 
-        // SignalFence must flush queued staging writes before signaling the GPU queue.
+        // SignalFence must flush queued ops and in-batch StageCopy hazards ahead of the fence.
         let before_fence = renderer.submit_count();
         renderer.execute(vec![
+            Command::CopyBuffer {
+                source: 11,
+                source_offset: 0,
+                destination: 12,
+                destination_offset: 0,
+                size: 4,
+            },
             Command::BufferData {
                 handle: 11,
                 offset: 0,
@@ -10468,11 +10462,17 @@ mod tests {
         assert_eq!(
             renderer.submit_count(),
             before_fence + 1,
-            "SignalFence must flush pending staged writes ahead of the fence marker"
+            "SignalFence must flush pending ops and in-batch StageCopy ahead of the fence marker"
+        );
+        assert_eq!(
+            renderer.read_buffer(12, 0, 4).as_deref(),
+            Some(&[0xAAu8, 0xBB, 0xCC, 0xDD][..]),
+            "CopyBuffer must observe pre-hazard buffer contents"
         );
         assert_eq!(
             renderer.read_buffer(11, 0, 4).as_deref(),
-            Some(&[9u8, 8, 7, 6][..])
+            Some(&[9u8, 8, 7, 6][..]),
+            "in-batch StageCopy hazard must apply after CopyBuffer"
         );
     }
 

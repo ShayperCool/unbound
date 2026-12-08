@@ -162,8 +162,6 @@ impl BindingCache {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        staging_uploads: &mut Vec<u8>,
-        pre_stage_copies: &mut Vec<super::StageCopy>,
         gpu: &KernelGpu,
         bindings: &[(u32, Bound)],
         properties: &[(String, PropertyValue)],
@@ -256,21 +254,7 @@ impl BindingCache {
                     write_uniform(u, v, &mut uniform.data);
                 }
             }
-            let aligned = uniform.data.len().next_multiple_of(4);
-            if aligned > 0
-                && aligned <= super::MAX_COALESCED_UPLOAD_BYTES
-                && staging_uploads.len() + aligned <= super::MAX_STAGING_BATCH_BYTES
-            {
-                pre_stage_copies.push(super::StageCopy::append(
-                    staging_uploads,
-                    &uniform.buffer,
-                    0,
-                    &uniform.data,
-                    aligned,
-                ));
-            } else {
-                queue.write_buffer(&uniform.buffer, 0, &uniform.data);
-            }
+            queue.write_buffer(&uniform.buffer, 0, &uniform.data);
         }
         slot.group.clone()
     }
@@ -573,19 +557,20 @@ impl UnityRenderer {
             }
         };
         let bytes = value.to_le_bytes();
+        if !self.pending_buffer_handles.contains(&handle) {
+            self.queue.write_buffer(&counter, 0, &bytes);
+            return;
+        }
         if self.staging_uploads.len() + bytes.len() > super::MAX_STAGING_BATCH_BYTES {
             self.flush_ops(passes, open, depth_mark);
+            self.queue.write_buffer(&counter, 0, &bytes);
+            return;
         }
-        let hazard = self.pending_buffer_handles.contains(&handle);
         let copy = self
             .stage_copy_bytes(&counter, 0, &bytes)
             .expect("4-byte counter write fits in staging batch");
-        if hazard {
-            passes.push(Op::StageCopy(copy));
-            *open = false;
-        } else {
-            self.pre_stage_copies.push(copy);
-        }
+        passes.push(Op::StageCopy(copy));
+        *open = false;
     }
 
     /// A copy of `size` bytes between buffers, or `None` (logged) when it cannot be made: the
@@ -839,29 +824,27 @@ fn main() {
         b.revision = b.revision.wrapping_add(1);
         let dst = b.buffer.clone();
         let slice = &data[..raw_len];
-        if padded_len <= super::MAX_COALESCED_UPLOAD_BYTES {
+        let hazard = self.pending_buffer_handles.contains(&handle);
+        if hazard && padded_len <= super::MAX_COALESCED_UPLOAD_BYTES {
             if self.staging_uploads.len() + padded_len > super::MAX_STAGING_BATCH_BYTES {
                 self.flush_ops(passes, open, depth_mark);
-            }
-            let hazard = self.pending_buffer_handles.contains(&handle);
-            let copy = super::StageCopy::append(
-                &mut self.staging_uploads,
-                &dst,
-                offset,
-                slice,
-                padded_len,
-            );
-            if hazard {
+            } else {
+                let copy = super::StageCopy::append(
+                    &mut self.staging_uploads,
+                    &dst,
+                    offset,
+                    slice,
+                    padded_len,
+                );
                 passes.push(Op::StageCopy(copy));
                 *open = false;
-            } else {
-                self.pre_stage_copies.push(copy);
+                return;
             }
-            return;
+        } else if hazard {
+            // Oversized in-batch hazard (> MAX_COALESCED_UPLOAD_BYTES): flush queued ops first so
+            // direct `queue.write_buffer` stays strictly ordered after them.
+            self.flush_ops(passes, open, depth_mark);
         }
-        // Oversized single upload (> MAX_COALESCED_UPLOAD_BYTES): flush any queued ops or
-        // pre-stage copies first so direct `queue.write_buffer` stays strictly ordered after them.
-        self.flush_ops(passes, open, depth_mark);
         if padded_len == raw_len {
             self.queue.write_buffer(&dst, offset, slice);
         } else {
@@ -1541,8 +1524,6 @@ fn main() {
             let bind_group = self.compute_bindings.group(
                 &self.device,
                 &self.queue,
-                &mut self.staging_uploads,
-                &mut self.pre_stage_copies,
                 &gpu,
                 &bound,
                 &d.properties,
