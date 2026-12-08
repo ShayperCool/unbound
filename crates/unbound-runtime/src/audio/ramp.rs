@@ -96,6 +96,30 @@ impl ParameterRamp {
         self.advance(target, frames, true)
     }
 
+    /// Advances `count` frames of [`Self::next`] in O(1) once steady, preserving exact per-frame
+    /// ramp transitions across at most two active periods.
+    pub(crate) fn advance_by(&mut self, target: f32, frames: u32, mut count: usize) {
+        let period = frames.max(1) as usize;
+        while count > 0 {
+            if self.position == 0 && self.target == target {
+                self.value = target;
+                self.step = 0.0;
+                self.position = (count % period) as u32;
+                return;
+            }
+            let rem_in_period = if self.position == 0 {
+                period
+            } else {
+                period - self.position as usize
+            };
+            let steps = count.min(rem_in_period);
+            for _ in 0..steps {
+                self.next(target, frames);
+            }
+            count -= steps;
+        }
+    }
+
     /// Send gains retain their accumulated endpoint and correct its remaining error next period.
     pub(crate) fn next_retained(&mut self, target: f32, frames: u32) -> f32 {
         self.advance(target, frames, false)
@@ -230,5 +254,32 @@ mod tests {
         assert_eq!(wet.gain(settled + 0.0001, 64), settled);
         assert_eq!(wet.gain(1.0, 64), 1.0);
         assert_eq!(wet.gain(0.0, 64), 1.0);
+    }
+
+    #[test]
+    fn advance_by_matches_frame_by_frame_across_transitions_and_steady_state() {
+        for period in [64u32, 256, 1024] {
+            let mut stepped = ParameterRamp::new(0.25);
+            let mut jumped = ParameterRamp::new(0.25);
+            let stages = [
+                (0.75f32, period as usize / 3),
+                (0.4, period as usize * 3 + 17),
+                (0.4, period as usize * 10 + 5),
+                (1.0, period as usize),
+                (1.0, period as usize * 2),
+                (0.0, 1),
+                (0.0, period as usize * 4),
+            ];
+            for (target, count) in stages {
+                for _ in 0..count {
+                    stepped.next(target, period);
+                }
+                jumped.advance_by(target, period, count);
+                assert_eq!(jumped.value, stepped.value);
+                assert_eq!(jumped.position, stepped.position);
+                assert_eq!(jumped.target, stepped.target);
+                assert_eq!(jumped.next(target, period), stepped.next(target, period));
+            }
+        }
     }
 }

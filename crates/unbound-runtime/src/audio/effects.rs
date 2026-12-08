@@ -2002,6 +2002,23 @@ impl Effect {
             self.frames = self.frames.saturating_add((samples.len() / 2) as u64);
         }
     }
+
+    fn advance_attenuation_only(&mut self, frames: usize, bypass: bool) {
+        if self.kind != Some(EffectKind::Attenuation) {
+            return;
+        }
+        let measured_ramp = self.spec.gain_ramp_measured && !self.spec.gain_immediate;
+        if measured_ramp {
+            self.gain_ramp
+                .advance_by(self.spec.gain, self.buffer, frames);
+            self.gain = self.gain_ramp.value;
+        } else {
+            self.gain = self.spec.gain;
+        }
+        if !bypass && !self.spec.bypass {
+            self.frames = self.frames.saturating_add(frames as u64);
+        }
+    }
     fn process_effect(&mut self, samples: &mut [f32], bypass: bool) {
         let Some(kind) = self.kind else { return };
         if kind == EffectKind::Attenuation {
@@ -2215,6 +2232,30 @@ impl GroupNode {
         self.effects
             .iter()
             .any(|e| e.kind() == Some(EffectKind::NativePlugin))
+    }
+
+    /// True when this group's output is observed or holds any effect with audio history/routing
+    /// beyond memoryless Attenuation.
+    pub fn needs_mix(&self) -> bool {
+        self.spec.observe
+            || self
+                .effects
+                .iter()
+                .any(|e| e.kind() != Some(EffectKind::Attenuation) || e.spec.mix_level.is_some())
+    }
+
+    /// Advances an Attenuation-only group's gain ramps and frame counters by `frames` without
+    /// touching PCM buffers.
+    pub fn advance_attenuation_only(&mut self, frames: usize) {
+        let bypass = self.spec.bypass;
+        for effect in &mut self.effects {
+            effect.advance_attenuation_only(frames, bypass);
+        }
+        for lane in &mut self.lanes {
+            for effect in &mut lane.effects {
+                effect.advance_attenuation_only(frames, bypass);
+            }
+        }
     }
 
     pub fn ensure_buffer_frames(&mut self, frames: usize) {
