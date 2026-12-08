@@ -9,6 +9,7 @@ pub mod culling;
 pub mod ffi;
 pub mod hierarchy;
 pub mod math;
+pub mod particle_mesh;
 pub mod particles;
 pub mod render_world;
 pub mod skinning;

@@ -4,12 +4,13 @@
 //! deterministic RNG, curve, noise, velocity, force, limit-velocity, and rotation semantics)
 //! with 4-lane-aligned parallel batching over `unbound-jobs`.
 
+use crate::particle_mesh::{self, ParticleMeshApi};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Version of [`ParticleApi`]; both Rust and managed sides verify this before installing.
-pub const PARTICLE_API_VERSION: u32 = 1;
+pub const PARTICLE_API_VERSION: u32 = 2;
 
 // Particle flag bits (mirrored in `managed/UnityEngine/Particles/ParticleTypes.cs`).
 pub const FLAG_FLIP_ROTATION: u32 = 2;
@@ -344,6 +345,11 @@ pub struct ParticleApi {
         slot_marks: *mut u8,
         slot_points: *mut [f32; 3],
     ) -> u32,
+    pub mesh_api: extern "C" fn() -> *const ParticleMeshApi,
+}
+
+extern "C" fn ffi_mesh_api() -> *const ParticleMeshApi {
+    particle_mesh::api()
 }
 
 static PARTICLE_API: ParticleApi = ParticleApi {
@@ -354,6 +360,7 @@ static PARTICLE_API: ParticleApi = ParticleApi {
     keyframe_size: std::mem::size_of::<NativeKeyframe>() as u32,
     noise_field: ffi_noise_field,
     step_particles: ffi_step_particles,
+    mesh_api: ffi_mesh_api,
 };
 
 pub fn api() -> &'static ParticleApi {
@@ -365,7 +372,7 @@ pub fn api() -> &'static ParticleApi {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn clamp01(x: f32) -> f32 {
+pub(crate) fn clamp01(x: f32) -> f32 {
     if x < 0.0 {
         0.0
     } else if x > 1.0 {
@@ -376,7 +383,7 @@ fn clamp01(x: f32) -> f32 {
 }
 
 #[inline]
-fn clamp(x: f32, min: f32, max: f32) -> f32 {
+pub(crate) fn clamp(x: f32, min: f32, max: f32) -> f32 {
     if x < min {
         min
     } else if x > max {
@@ -387,12 +394,12 @@ fn clamp(x: f32, min: f32, max: f32) -> f32 {
 }
 
 #[inline]
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
+pub(crate) fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * clamp01(t)
 }
 
 #[inline]
-fn inverse_lerp(a: f32, b: f32, value: f32) -> f32 {
+pub(crate) fn inverse_lerp(a: f32, b: f32, value: f32) -> f32 {
     if a != b {
         clamp01((value - a) / (b - a))
     } else {
@@ -417,37 +424,37 @@ fn ping_pong(t: f32, length: f32) -> f32 {
 }
 
 #[inline]
-fn vec3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn vec3_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 #[inline]
-fn vec3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn vec3_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 #[inline]
-fn vec3_scale_scalar(a: [f32; 3], s: f32) -> [f32; 3] {
+pub(crate) fn vec3_scale_scalar(a: [f32; 3], s: f32) -> [f32; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
 #[inline]
-fn vec3_scale(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn vec3_scale(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
 }
 
 #[inline]
-fn vec3_sqr_mag(a: [f32; 3]) -> f32 {
+pub(crate) fn vec3_sqr_mag(a: [f32; 3]) -> f32 {
     a[0] * a[0] + a[1] * a[1] + a[2] * a[2]
 }
 
 #[inline]
-fn vec3_mag(a: [f32; 3]) -> f32 {
+pub(crate) fn vec3_mag(a: [f32; 3]) -> f32 {
     (vec3_sqr_mag(a) as f64).sqrt() as f32
 }
 
 #[inline]
-fn vec3_normalize(a: [f32; 3]) -> [f32; 3] {
+pub(crate) fn vec3_normalize(a: [f32; 3]) -> [f32; 3] {
     let mag = vec3_mag(a);
     if mag > VEC3_EPSILON {
         [a[0] / mag, a[1] / mag, a[2] / mag]
@@ -458,7 +465,7 @@ fn vec3_normalize(a: [f32; 3]) -> [f32; 3] {
 
 /// Exact mirror of `Quaternion.operator *(Quaternion, Vector3)` with f64 accumulation.
 #[inline]
-fn quat_mul_vec3(q: [f32; 4], point: [f32; 3]) -> [f32; 3] {
+pub(crate) fn quat_mul_vec3(q: [f32; 4], point: [f32; 3]) -> [f32; 3] {
     let x2 = q[0] * 2.0_f32;
     let y2 = q[1] * 2.0_f32;
     let z2 = q[2] * 2.0_f32;
@@ -490,7 +497,7 @@ fn quat_mul_vec3(q: [f32; 4], point: [f32; 3]) -> [f32; 3] {
 
 /// Exact mirror of `Quaternion.FromEulerRad` (`q = qY * qX * qZ`).
 #[inline]
-fn quat_from_euler_rad(euler: [f32; 3]) -> [f32; 4] {
+pub(crate) fn quat_from_euler_rad(euler: [f32; 3]) -> [f32; 4] {
     let hx = euler[0] * 0.5_f32;
     let hy = euler[1] * 0.5_f32;
     let hz = euler[2] * 0.5_f32;

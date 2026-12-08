@@ -1,0 +1,4890 @@
+//! Native Rust particle geometry, sorting, mesh-particle, and trail/ribbon builders.
+//!
+//! Operates zero-copy on pinned `ParticleSystem.Particle` arrays and writes directly into
+//! caller-provided pinned vertex/index buffers (including streaming `Mesh` arrays) with zero
+//! per-frame heap allocations, reusing thread-local scratch buffers and fanning out large
+//! particle counts across `unbound-jobs`.
+
+use crate::particles::{
+    FLAG_AGE_INITIALIZED, FLAG_ORPHAN_TRAIL, NativeCurve, NativeKeyframe, NativeParticle, UnityRng,
+    clamp, clamp01, evaluate_curve, inverse_lerp, quat_from_euler_rad, quat_mul_vec3, vec3_add,
+    vec3_mag, vec3_normalize, vec3_scale, vec3_scale_scalar, vec3_sqr_mag, vec3_sub,
+};
+use rayon::prelude::*;
+use std::cell::RefCell;
+
+/// Version of [`ParticleMeshApi`]; both Rust and managed sides verify this before installing.
+pub const PARTICLE_MESH_API_VERSION: u32 = 1;
+
+// Particle flag bit for explicit per-particle mesh index (`ParticleTypes.cs`).
+const FLAG_MESH_INDEX_SET: u32 = 1;
+
+// Build config bitflags (`NativeParticleBuildConfig.flags`).
+pub const BUILD_FLAG_MEASURED: u32 = 1 << 0;
+pub const BUILD_FLAG_LINEAR: u32 = 1 << 1;
+pub const BUILD_FLAG_BAKING: u32 = 1 << 2;
+pub const BUILD_FLAG_HIERARCHY_LOCAL: u32 = 1 << 3;
+pub const BUILD_FLAG_FREEFORM_STRETCH: u32 = 1 << 4;
+pub const BUILD_FLAG_ROTATE_WITH_STRETCH: u32 = 1 << 5;
+pub const BUILD_FLAG_STORAGE_3D_SIZE: u32 = 1 << 6;
+pub const BUILD_FLAG_HAS_NON_UNIFORM_SIZES: u32 = 1 << 7;
+pub const BUILD_FLAG_HAS_3D_ROTATIONS: u32 = 1 << 8;
+pub const BUILD_FLAG_SIZE_ENABLED: u32 = 1 << 9;
+pub const BUILD_FLAG_SIZE_SEPARATE_AXES: u32 = 1 << 10;
+pub const BUILD_FLAG_SIZE_BY_SPEED_ENABLED: u32 = 1 << 11;
+pub const BUILD_FLAG_SIZE_BY_SPEED_SEPARATE_AXES: u32 = 1 << 12;
+pub const BUILD_FLAG_NOISE_ENABLED: u32 = 1 << 13;
+pub const BUILD_FLAG_COLOR_ENABLED: u32 = 1 << 14;
+pub const BUILD_FLAG_COLOR_BY_SPEED_ENABLED: u32 = 1 << 15;
+pub const BUILD_FLAG_SHEET_ENABLED: u32 = 1 << 16;
+pub const BUILD_FLAG_CUSTOM_START_RUN: u32 = 1 << 17;
+pub const BUILD_FLAG_STREAM_NORMALS: u32 = 1 << 18;
+pub const BUILD_FLAG_STREAM_TANGENTS: u32 = 1 << 19;
+pub const BUILD_FLAG_STREAM_COLORS: u32 = 1 << 20;
+pub const BUILD_FLAG_FAST_DEFAULT_UV: u32 = 1 << 21;
+pub const BUILD_FLAG_NEED_NEXT_UV: u32 = 1 << 22;
+pub const BUILD_FLAG_NEED_CUSTOM1: u32 = 1 << 23;
+pub const BUILD_FLAG_NEED_CUSTOM2: u32 = 1 << 24;
+pub const BUILD_FLAG_MESH_UV1: u32 = 1 << 25;
+pub const BUILD_FLAG_WRITE_BAKE_META: u32 = 1 << 26;
+
+// Trail build config bitflags (`NativeTrailBuildConfig.flags`).
+pub const TRAIL_FLAG_MEASURED: u32 = 1 << 0;
+pub const TRAIL_FLAG_LINEAR: u32 = 1 << 1;
+pub const TRAIL_FLAG_WORLD_SPACE: u32 = 1 << 2;
+pub const TRAIL_FLAG_SIM_WORLD: u32 = 1 << 3;
+pub const TRAIL_FLAG_SIZE_AFFECTS_WIDTH: u32 = 1 << 4;
+pub const TRAIL_FLAG_STREAM_NORMALS: u32 = 1 << 5;
+pub const TRAIL_FLAG_STREAM_TANGENTS: u32 = 1 << 6;
+pub const TRAIL_FLAG_STREAM_COLORS: u32 = 1 << 7;
+pub const TRAIL_FLAG_FAST_DEFAULT_UV: u32 = 1 << 8;
+
+// Per-trail input bitflags (`NativeTrailInput.flags`).
+pub const TRAIL_INPUT_RIBBON: u32 = 1 << 0;
+pub const TRAIL_INPUT_ORPHAN: u32 = 1 << 1;
+
+// Render mode enum values (`ParticleSystemRenderMode`).
+pub const RENDER_MODE_BILLBOARD: u8 = 0;
+pub const RENDER_MODE_STRETCH: u8 = 1;
+pub const RENDER_MODE_HORIZONTAL: u8 = 2;
+pub const RENDER_MODE_VERTICAL: u8 = 3;
+pub const RENDER_MODE_MESH: u8 = 4;
+
+// Sort mode enum values (`ParticleSystemSortMode`).
+pub const SORT_MODE_NONE: u8 = 0;
+pub const SORT_MODE_DISTANCE: u8 = 1;
+pub const SORT_MODE_OLDEST_IN_FRONT: u8 = 2;
+pub const SORT_MODE_YOUNGEST_IN_FRONT: u8 = 3;
+pub const SORT_MODE_DEPTH: u8 = 4;
+pub const SORT_MODE_DISTANCE_REVERSE: u8 = 5;
+pub const SORT_MODE_DEPTH_REVERSE: u8 = 6;
+
+// Alignment enum values (`ParticleSystemRenderSpace`).
+pub const ALIGN_VIEW: u8 = 0;
+pub const ALIGN_WORLD: u8 = 1;
+pub const ALIGN_LOCAL: u8 = 2;
+pub const ALIGN_FACING: u8 = 3;
+pub const ALIGN_VELOCITY: u8 = 4;
+
+// Texture sheet enums.
+pub const SHEET_MODE_GRID: u8 = 0;
+pub const SHEET_MODE_SPRITES: u8 = 1;
+pub const SHEET_ANIM_WHOLE_SHEET: u8 = 0;
+pub const SHEET_ANIM_SINGLE_ROW: u8 = 1;
+pub const SHEET_TIME_LIFETIME: u8 = 0;
+pub const SHEET_TIME_SPEED: u8 = 1;
+pub const SHEET_TIME_FPS: u8 = 2;
+pub const SHEET_ROW_CUSTOM: u8 = 0;
+pub const SHEET_ROW_RANDOM: u8 = 1;
+pub const SHEET_ROW_MESH_INDEX: u8 = 2;
+
+// Custom data modes (`ParticleSystemCustomDataMode`).
+pub const CUSTOM_MODE_DISABLED: u8 = 0;
+pub const CUSTOM_MODE_VECTOR: u8 = 1;
+pub const CUSTOM_MODE_COLOR: u8 = 2;
+
+// Gradient modes (`ParticleSystemGradientMode` & `GradientMode`).
+pub const GRADIENT_MODE_COLOR: u8 = 0;
+pub const GRADIENT_MODE_GRADIENT: u8 = 1;
+pub const GRADIENT_MODE_TWO_COLORS: u8 = 2;
+pub const GRADIENT_MODE_TWO_GRADIENTS: u8 = 3;
+pub const GRADIENT_MODE_RANDOM_COLOR: u8 = 4;
+
+pub const GRAD_INTERP_BLEND: u8 = 0;
+pub const GRAD_INTERP_FIXED: u8 = 1;
+pub const GRAD_INTERP_PERCEPTUAL: u8 = 2;
+
+// Trail texture modes (`ParticleSystemTrailTextureMode`).
+pub const TRAIL_TEX_STRETCH: u8 = 0;
+pub const TRAIL_TEX_TILE: u8 = 1;
+pub const TRAIL_TEX_DISTRIBUTE_PER_SEGMENT: u8 = 2;
+pub const TRAIL_TEX_REPEAT_PER_SEGMENT: u8 = 3;
+
+// Curve slot indices for mesh building (`MESH_CURVE_SLOTS = 17`).
+pub const MESH_CURVE_SIZE_X: usize = 0;
+pub const MESH_CURVE_SIZE_Y: usize = 1;
+pub const MESH_CURVE_SIZE_Z: usize = 2;
+pub const MESH_CURVE_SIZE_BY_SPEED_X: usize = 3;
+pub const MESH_CURVE_SIZE_BY_SPEED_Y: usize = 4;
+pub const MESH_CURVE_SIZE_BY_SPEED_Z: usize = 5;
+pub const MESH_CURVE_NOISE_SIZE_AMOUNT: usize = 6;
+pub const MESH_CURVE_SHEET_FRAME: usize = 7;
+pub const MESH_CURVE_SHEET_START_FRAME: usize = 8;
+pub const MESH_CURVE_CUSTOM1_BASE: usize = 9; // 9..13
+pub const MESH_CURVE_CUSTOM2_BASE: usize = 13; // 13..17
+pub const MESH_CURVE_SLOTS: usize = 17;
+
+// Gradient slot indices for mesh building (`MESH_GRADIENT_SLOTS = 4`).
+pub const MESH_GRAD_COLOR_OVER_LIFETIME: usize = 0;
+pub const MESH_GRAD_COLOR_BY_SPEED: usize = 1;
+pub const MESH_GRAD_CUSTOM1_COLOR: usize = 2;
+pub const MESH_GRAD_CUSTOM2_COLOR: usize = 3;
+pub const MESH_GRADIENT_SLOTS: usize = 4;
+
+// Vertex stream enum IDs (`ParticleSystemVertexStream` in `Enums.Generated.cs`).
+const STREAM_POSITION: u8 = 0;
+const STREAM_NORMAL: u8 = 1;
+const STREAM_TANGENT: u8 = 2;
+const STREAM_COLOR: u8 = 3;
+const STREAM_UV: u8 = 4;
+const STREAM_UV2: u8 = 5;
+const STREAM_UV3: u8 = 6;
+const STREAM_UV4: u8 = 7;
+const STREAM_ANIM_BLEND: u8 = 8;
+const STREAM_ANIM_FRAME: u8 = 9;
+const STREAM_CENTER: u8 = 10;
+const STREAM_VERTEX_ID: u8 = 11;
+const STREAM_SIZE_X: u8 = 12;
+const STREAM_SIZE_XY: u8 = 13;
+const STREAM_SIZE_XYZ: u8 = 14;
+const STREAM_ROTATION: u8 = 15;
+const STREAM_ROTATION_3D: u8 = 16;
+const STREAM_ROTATION_SPEED: u8 = 17;
+const STREAM_ROTATION_SPEED_3D: u8 = 18;
+const STREAM_VELOCITY: u8 = 19;
+const STREAM_SPEED: u8 = 20;
+const STREAM_AGE_PERCENT: u8 = 21;
+const STREAM_INV_START_LIFETIME: u8 = 22;
+const STREAM_STABLE_RANDOM_X: u8 = 23;
+const STREAM_VARYING_RANDOM_X: u8 = 27;
+const STREAM_VARYING_RANDOM_XYZW: u8 = 30;
+const STREAM_CUSTOM1_X: u8 = 31;
+const STREAM_CUSTOM1_XYZW: u8 = 34;
+const STREAM_CUSTOM2_X: u8 = 35;
+const STREAM_CUSTOM2_XYZW: u8 = 38;
+const STREAM_NOISE_SUM_X: u8 = 39;
+const STREAM_NOISE_SUM_XY: u8 = 40;
+const STREAM_NOISE_SUM_XYZ: u8 = 41;
+const STREAM_NOISE_IMPULSE_X: u8 = 42;
+const STREAM_NOISE_IMPULSE_XY: u8 = 43;
+const STREAM_NOISE_IMPULSE_XYZ: u8 = 44;
+const STREAM_MESH_INDEX: u8 = 45;
+const STREAM_PARTICLE_INDEX: u8 = 46;
+const STREAM_COLOR_PACKED_TWO_FLOATS: u8 = 47;
+const STREAM_MESH_AXIS_OF_ROTATION: u8 = 48;
+const STREAM_NEXT_TRAIL_CENTER: u8 = 49;
+const STREAM_PREV_TRAIL_CENTER: u8 = 50;
+const STREAM_PERCENTAGE_ALONG_TRAIL: u8 = 51;
+const STREAM_TRAIL_WIDTH: u8 = 52;
+
+// Module random salts matching Unity 6000.0.71f1 (`tests/projects/particlerandom`, `particlerender`,
+// `particletrailsbake`, `particlestreams`).
+const SIZE_OVER_LIFETIME_SALT: u32 = 2368504881;
+const SIZE_BY_SPEED_SALT: u32 = 4085612399;
+const NOISE_SIZE_SALT: u32 = 0x3868_3aaf;
+const COLOR_OVER_LIFETIME_SALT: u32 = 1494990940;
+const COLOR_BY_SPEED_SALT: u32 = 1089181156;
+const MESH_INDEX_SALT: u32 = 3159510623;
+const MESH_FLIP_SALT: u32 = 0xee4f_2bc1;
+const BILLBOARD_FLIP_U_SALT: u32 = 0x294f_b5c7;
+const BILLBOARD_FLIP_V_SALT: u32 = 0x00d4_cb82;
+const SHEET_FRAME_SALT: u32 = 326370691;
+const SHEET_START_FRAME_SALT: u32 = 1454627760;
+const SHEET_ROW_SALT: u32 = 2941263940;
+const STREAM_RANDOM_SALT: u32 = 0x3fb0_9a55;
+const CUSTOM_COLOR_SALT_BASE: u32 = 1940387770;
+const CUSTOM_VECTOR_SALT_BASE: u32 = 1940387771;
+
+// Unmeasured fallback salts (`ParticleRandom` in `MinMaxCurve.cs`).
+const UNMEASURED_FLIP_U: u32 = 21;
+const UNMEASURED_FLIP_V: u32 = 22;
+const UNMEASURED_FLIP_W: u32 = 23;
+
+const RAD_TO_DEG: f32 = 180.0_f32 / std::f32::consts::PI;
+const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0_f32;
+const INV_SQRT2: f32 = 0.70710678_f32;
+const HALF_PI: f32 = std::f32::consts::PI * 0.5_f32;
+const KEY_STEPS: f32 = 65535.0_f32;
+const MIN_KEY_SPAN: f32 = 1e-6_f32;
+
+// Parallel thresholds (keeps small systems strictly single-threaded with zero pool overhead).
+const PARALLEL_QUAD_THRESHOLD: usize = 512;
+const QUAD_CHUNK_SIZE: usize = 128;
+const PARALLEL_MESH_VERTEX_THRESHOLD: usize = 4096;
+const MESH_PARTICLE_CHUNK_SIZE: usize = 128;
+
+// Measured byte-to-linear LUT (`ParticleSystemRenderer.Streams.cs`, `tests/projects/particlestreams`).
+const LINEAR_PARTICLE_COLORS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4,
+    4, 4, 4, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 11, 11, 12,
+    12, 12, 13, 13, 14, 14, 14, 15, 15, 16, 16, 17, 17, 17, 18, 18, 19, 19, 20, 21, 21, 22, 22, 23,
+    23, 24, 24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 31, 32, 32, 33, 34, 34, 35, 36, 37, 37, 38,
+    39, 40, 40, 41, 42, 43, 44, 45, 45, 46, 47, 48, 49, 50, 51, 52, 53, 53, 54, 55, 56, 57, 58, 59,
+    60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 75, 76, 77, 78, 79, 80, 82, 83, 84, 85,
+    86, 88, 89, 90, 91, 93, 94, 95, 97, 98, 99, 101, 102, 103, 105, 106, 107, 109, 110, 111, 113,
+    114, 116, 117, 118, 120, 121, 123, 124, 125, 127, 128, 130, 131, 133, 134, 136, 137, 139, 141,
+    142, 144, 145, 147, 149, 150, 152, 154, 156, 157, 159, 161, 163, 164, 166, 168, 170, 171, 173,
+    175, 177, 179, 181, 183, 184, 186, 188, 190, 192, 194, 196, 198, 200, 202, 204, 206, 208, 210,
+    212, 214, 216, 218, 220, 222, 224, 227, 229, 231, 233, 235, 237, 239, 242, 244, 246, 248, 250,
+    253, 255,
+];
+
+const QUAD_CORNER_UVS: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+
+// ---------------------------------------------------------------------------
+// FFI structs
+// ---------------------------------------------------------------------------
+
+/// Mirror of `UnityEngine.GradientColorKey` (20 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeGradientColorKey {
+    pub color: [f32; 4],
+    pub time: f32,
+}
+
+/// Mirror of `UnityEngine.GradientAlphaKey` (8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeGradientAlphaKey {
+    pub alpha: f32,
+    pub time: f32,
+}
+
+/// Packed `ParticleSystem.MinMaxGradient` referencing slices in flat color/alpha key arrays (72 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeGradient {
+    pub color_min: [f32; 4],
+    pub color_max: [f32; 4],
+    pub max_color_offset: u32,
+    pub max_color_count: u32,
+    pub max_alpha_offset: u32,
+    pub max_alpha_count: u32,
+    pub min_color_offset: u32,
+    pub min_color_count: u32,
+    pub min_alpha_offset: u32,
+    pub min_alpha_count: u32,
+    pub mode: u8,
+    pub max_grad_mode: u8,
+    pub min_grad_mode: u8,
+    pub max_linear: u8,
+    pub min_linear: u8,
+    pub _pad: [u8; 3],
+}
+
+/// Camera view parameters for particle and trail geometry (80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeParticleView {
+    pub position: [f32; 3],
+    pub orthographic: u32,
+    pub right: [f32; 3],
+    pub orthographic_size: f32,
+    pub up: [f32; 3],
+    pub tan_half_fov: f32,
+    pub forward: [f32; 3],
+    pub aspect: f32,
+    pub velocity: [f32; 3],
+    pub _pad: u32,
+}
+
+/// Full configuration for `build_quads` and `build_meshes`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeParticleBuildConfig {
+    pub flags: u32,
+    pub render_mode: u8,
+    pub sort_mode: u8,
+    pub alignment: u8,
+    pub sheet_mode: u8,
+    pub sheet_anim_type: u8,
+    pub sheet_time_mode: u8,
+    pub sheet_row_mode: u8,
+    pub custom1_mode: u8,
+    pub custom2_mode: u8,
+    pub custom1_comp_count: u8,
+    pub custom2_comp_count: u8,
+    pub stream_count: u8,
+    pub uv_channel_count: u8,
+    pub _pad0: [u8; 3],
+    pub to_world: [f32; 16],
+    pub local_frame: [f32; 16],
+    pub emitter_scale: [f32; 3],
+    pub min_particle_size: f32,
+    pub system_rotation: [f32; 4],
+    pub output_rotation: [f32; 4],
+    pub pivot: [f32; 3],
+    pub max_particle_size: f32,
+    pub flip: [f32; 3],
+    pub length_scale: f32,
+    pub velocity_scale: f32,
+    pub camera_velocity_scale: f32,
+    pub normal_direction: f32,
+    pub renderer_mesh_count: i32,
+    pub size_by_speed_range: [f32; 2],
+    pub color_by_speed_range: [f32; 2],
+    pub sheet_speed_range: [f32; 2],
+    pub sheet_tiles_x: i32,
+    pub sheet_tiles_y: i32,
+    pub sheet_cycle_count: i32,
+    pub sheet_row_index: i32,
+    pub sheet_fps: f32,
+    pub custom_run: u32,
+    pub view: NativeParticleView,
+}
+
+/// Caller-provided pinned vertex/index/metadata output pointers.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeParticleMeshOutputs {
+    pub positions: *mut [f32; 3],
+    pub normals: *mut [f32; 3],
+    pub tangents: *mut [f32; 4],
+    pub colors: *mut [u8; 4],
+    pub uvs: [*mut [f32; 4]; 8],
+    pub indices: *mut i32,
+    pub vertex_capacity: u32,
+    pub index_capacity: u32,
+    pub particle_first: *mut i32,
+    pub particle_first_index: *mut i32,
+    pub particle_centres: *mut [f32; 3],
+    pub particle_transforms: *mut [f32; 16],
+    pub particle_capacity: u32,
+    pub _pad: u32,
+}
+
+/// Summary returned by native particle/trail mesh builds (32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeParticleMeshResult {
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub particle_count: u32,
+    pub last_vertex_finite: u32,
+    pub center: [f32; 3],
+    pub _pad: u32,
+}
+
+/// Source mesh descriptor for `build_meshes` (pinned per-mesh arrays).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeSourceMesh {
+    pub vertices: *const [f32; 3],
+    pub normals: *const [f32; 3],
+    pub tangents: *const [f32; 4],
+    pub colors: *const [u8; 4],
+    pub uvs: [*const [f32; 4]; 4],
+    pub uv_lens: [u32; 4],
+    pub indices: *const i32,
+    pub vertex_count: u32,
+    pub normal_count: u32,
+    pub tangent_count: u32,
+    pub color_count: u32,
+    pub index_count: u32,
+    pub bounds_size: [f32; 3],
+}
+
+/// One trail or ribbon input descriptor referencing flat pinned point/time/width/color buffers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeTrailInput {
+    pub head: [f32; 3],
+    pub width: f32,
+    pub color: [u8; 4],
+    pub lifetime: f32,
+    pub head_time: f32,
+    pub width_random: f32,
+    pub color_random: f32,
+    pub point_offset: u32,
+    pub point_count: u32,
+    pub ribbon_offset: u32,
+    pub flags: u32,
+}
+
+/// Configuration for `build_trails`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeTrailBuildConfig {
+    pub flags: u32,
+    pub texture_mode: u8,
+    pub stream_count: u8,
+    pub uv_channel_count: u8,
+    pub _pad0: u8,
+    pub to_world: [f32; 16],
+    pub trail_time: f64,
+    pub uniform_scale: f32,
+    pub maximum_size: f32,
+    pub texture_scale_x: f32,
+    pub _pad1: u32,
+    pub view: NativeParticleView,
+    pub width_over_trail: NativeCurve,
+    pub color_over_trail: NativeGradient,
+}
+
+/// C API table for native particle sorting, quad/mesh builders, and trail builders.
+#[repr(C)]
+pub struct ParticleMeshApi {
+    pub version: u32,
+    pub build_config_size: u32,
+    pub outputs_size: u32,
+    pub result_size: u32,
+    pub gradient_size: u32,
+    pub source_mesh_size: u32,
+    pub trail_config_size: u32,
+    pub trail_input_size: u32,
+    pub sort_particles: extern "C" fn(
+        particles: *const NativeParticle,
+        count: u32,
+        sort_mode: u8,
+        to_world: *const f32,
+        view: *const NativeParticleView,
+        out_order: *mut i32,
+        out_order_cap: u32,
+    ) -> u32,
+    pub build_quads: extern "C" fn(
+        particles: *const NativeParticle,
+        count: u32,
+        config: *const NativeParticleBuildConfig,
+        curves: *const NativeCurve,
+        curve_count: u32,
+        keys: *const NativeKeyframe,
+        key_count: u32,
+        gradients: *const NativeGradient,
+        gradient_count: u32,
+        color_keys: *const NativeGradientColorKey,
+        color_key_count: u32,
+        alpha_keys: *const NativeGradientAlphaKey,
+        alpha_key_count: u32,
+        sprite_rects: *const [f32; 4],
+        sprite_rect_count: u32,
+        streams: *const u8,
+        custom1: *const [f32; 4],
+        custom1_len: u32,
+        custom2: *const [f32; 4],
+        custom2_len: u32,
+        outputs: *const NativeParticleMeshOutputs,
+        out_result: *mut NativeParticleMeshResult,
+    ) -> u32,
+    pub build_meshes: extern "C" fn(
+        particles: *const NativeParticle,
+        count: u32,
+        config: *const NativeParticleBuildConfig,
+        curves: *const NativeCurve,
+        curve_count: u32,
+        keys: *const NativeKeyframe,
+        key_count: u32,
+        gradients: *const NativeGradient,
+        gradient_count: u32,
+        color_keys: *const NativeGradientColorKey,
+        color_key_count: u32,
+        alpha_keys: *const NativeGradientAlphaKey,
+        alpha_key_count: u32,
+        sprite_rects: *const [f32; 4],
+        sprite_rect_count: u32,
+        streams: *const u8,
+        custom1: *const [f32; 4],
+        custom1_len: u32,
+        custom2: *const [f32; 4],
+        custom2_len: u32,
+        source_meshes: *const NativeSourceMesh,
+        source_mesh_count: u32,
+        outputs: *const NativeParticleMeshOutputs,
+        out_result: *mut NativeParticleMeshResult,
+    ) -> u32,
+    pub build_trails: extern "C" fn(
+        trails: *const NativeTrailInput,
+        trail_count: u32,
+        points: *const [f32; 3],
+        point_count: u32,
+        times: *const f32,
+        time_count: u32,
+        ribbon_widths: *const f32,
+        ribbon_colors: *const [u8; 4],
+        ribbon_elem_count: u32,
+        config: *const NativeTrailBuildConfig,
+        keys: *const NativeKeyframe,
+        key_count: u32,
+        color_keys: *const NativeGradientColorKey,
+        color_key_count: u32,
+        alpha_keys: *const NativeGradientAlphaKey,
+        alpha_key_count: u32,
+        streams: *const u8,
+        outputs: *const NativeParticleMeshOutputs,
+        out_result: *mut NativeParticleMeshResult,
+    ) -> u32,
+}
+
+static PARTICLE_MESH_API: ParticleMeshApi = ParticleMeshApi {
+    version: PARTICLE_MESH_API_VERSION,
+    build_config_size: std::mem::size_of::<NativeParticleBuildConfig>() as u32,
+    outputs_size: std::mem::size_of::<NativeParticleMeshOutputs>() as u32,
+    result_size: std::mem::size_of::<NativeParticleMeshResult>() as u32,
+    gradient_size: std::mem::size_of::<NativeGradient>() as u32,
+    source_mesh_size: std::mem::size_of::<NativeSourceMesh>() as u32,
+    trail_config_size: std::mem::size_of::<NativeTrailBuildConfig>() as u32,
+    trail_input_size: std::mem::size_of::<NativeTrailInput>() as u32,
+    sort_particles: ffi_sort_particles,
+    build_quads: ffi_build_quads,
+    build_meshes: ffi_build_meshes,
+    build_trails: ffi_build_trails,
+};
+
+pub fn api() -> &'static ParticleMeshApi {
+    &PARTICLE_MESH_API
+}
+
+// ---------------------------------------------------------------------------
+// Thread-local reusable scratch storage (zero per-frame allocations)
+// ---------------------------------------------------------------------------
+
+struct MeshScratch {
+    order: Vec<i32>,
+    sort_keys: Vec<u64>,
+    mesh_vert_offsets: Vec<u32>,
+    mesh_idx_offsets: Vec<u32>,
+    mesh_picks: Vec<u32>,
+    trail_points: Vec<[f32; 3]>,
+    trail_widths: Vec<f32>,
+    trail_colors: Vec<[u8; 4]>,
+    trail_distances: Vec<f32>,
+    trail_sides: Vec<[f32; 3]>,
+}
+
+impl MeshScratch {
+    fn new() -> Self {
+        Self {
+            order: Vec::new(),
+            sort_keys: Vec::new(),
+            mesh_vert_offsets: Vec::new(),
+            mesh_idx_offsets: Vec::new(),
+            mesh_picks: Vec::new(),
+            trail_points: Vec::new(),
+            trail_widths: Vec::new(),
+            trail_colors: Vec::new(),
+            trail_distances: Vec::new(),
+            trail_sides: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static SCRATCH: RefCell<MeshScratch> = RefCell::new(MeshScratch::new());
+}
+
+// ---------------------------------------------------------------------------
+// Math & Unity parity helpers
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline(always)]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline(always)]
+fn vec3_neg(a: [f32; 3]) -> [f32; 3] {
+    [-a[0], -a[1], -a[2]]
+}
+
+#[inline(always)]
+fn vec3_min(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])]
+}
+
+#[inline(always)]
+fn vec3_max(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]
+}
+
+#[inline(always)]
+fn vec3_lerp_unclamped(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline(always)]
+fn vec3_is_finite(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+#[inline(always)]
+fn safe_normalize(v: [f32; 3]) -> [f32; 3] {
+    let sqr = vec3_sqr_mag(v);
+    if sqr > 1e-30_f32 && sqr.is_finite() {
+        let len = sqr.sqrt();
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+/// Column-major `Matrix4x4.MultiplyPoint3x4`.
+#[inline(always)]
+fn mat_mul_point3x4(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+        m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+        m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+    ]
+}
+
+/// Column-major `Matrix4x4.MultiplyVector` (upper 3x3).
+#[inline(always)]
+fn mat_mul_vec(m: &[f32; 16], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * v[0] + m[4] * v[1] + m[8] * v[2],
+        m[1] * v[0] + m[5] * v[1] + m[9] * v[2],
+        m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
+    ]
+}
+
+#[inline(always)]
+fn mat_mul_4x4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut r = [0.0_f32; 16];
+    for col in 0..4 {
+        let b0 = b[col * 4];
+        let b1 = b[col * 4 + 1];
+        let b2 = b[col * 4 + 2];
+        let b3 = b[col * 4 + 3];
+        r[col * 4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+        r[col * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+        r[col * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+        r[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+    }
+    r
+}
+
+#[inline(always)]
+fn mat_from_quat(q: [f32; 4]) -> [f32; 16] {
+    let x = q[0] * 2.0_f32;
+    let y = q[1] * 2.0_f32;
+    let z = q[2] * 2.0_f32;
+    let xx = q[0] * x;
+    let yy = q[1] * y;
+    let zz = q[2] * z;
+    let xy = q[0] * y;
+    let xz = q[0] * z;
+    let yz = q[1] * z;
+    let wx = q[3] * x;
+    let wy = q[3] * y;
+    let wz = q[3] * z;
+    [
+        1.0 - (yy + zz),
+        xy + wz,
+        xz - wy,
+        0.0,
+        xy - wz,
+        1.0 - (xx + zz),
+        yz + wx,
+        0.0,
+        xz + wy,
+        yz - wx,
+        1.0 - (xx + yy),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ]
+}
+
+#[inline(always)]
+fn mat_scale(s: [f32; 3]) -> [f32; 16] {
+    [
+        s[0], 0.0, 0.0, 0.0, 0.0, s[1], 0.0, 0.0, 0.0, 0.0, s[2], 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+#[inline(always)]
+fn quat_mul(lhs: [f32; 4], rhs: [f32; 4]) -> [f32; 4] {
+    [
+        lhs[3] * rhs[0] + lhs[0] * rhs[3] + lhs[1] * rhs[2] - lhs[2] * rhs[1],
+        lhs[3] * rhs[1] + lhs[1] * rhs[3] + lhs[2] * rhs[0] - lhs[0] * rhs[2],
+        lhs[3] * rhs[2] + lhs[2] * rhs[3] + lhs[0] * rhs[1] - lhs[1] * rhs[0],
+        lhs[3] * rhs[3] - lhs[0] * rhs[0] - lhs[1] * rhs[1] - lhs[2] * rhs[2],
+    ]
+}
+
+#[inline(always)]
+fn quat_inverse(q: [f32; 4]) -> [f32; 4] {
+    let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if len_sq > 0.0 {
+        let inv = 1.0 / len_sq;
+        [-q[0] * inv, -q[1] * inv, -q[2] * inv, q[3] * inv]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// Exact mirror of `QuaternionMath.AngleAxis(float degrees, Vector3 axis)`.
+#[inline]
+fn quat_angle_axis(degrees: f32, axis: [f32; 3]) -> [f32; 4] {
+    let mag = vec3_mag(axis);
+    if mag <= 1e-5_f32 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let half = (degrees * DEG_TO_RAD) as f64 * 0.5;
+    let s = (half.sin() as f32) / mag;
+    [axis[0] * s, axis[1] * s, axis[2] * s, half.cos() as f32]
+}
+
+/// Exact mirror of `RotationMatrix.ToQuaternion` for 3x3 column-major matrix.
+fn rot_mat3_to_quat(m: &[f32; 9]) -> [f32; 4] {
+    // m[col * 3 + row]: m00=m[0], m10=m[1], m20=m[2], m01=m[3], m11=m[4], m21=m[5], m02=m[6], m12=m[7], m22=m[8]
+    let trace = m[0] + m[4] + m[8];
+    let (qx, qy, qz, qw);
+    if trace > 0.0 {
+        let root = (trace + 1.0).sqrt();
+        qw = 0.5 * root;
+        let inv = 0.5 / root;
+        qx = (m[5] - m[7]) * inv;
+        qy = (m[6] - m[2]) * inv;
+        qz = (m[1] - m[3]) * inv;
+    } else {
+        let mut i = 0usize;
+        if m[4] > m[0] {
+            i = 1;
+        }
+        if m[8] > m[i * 3 + i] {
+            i = 2;
+        }
+        const NEXT: [usize; 3] = [1, 2, 0];
+        let j = NEXT[i];
+        let k = NEXT[j];
+        let root = (m[i * 3 + i] - m[j * 3 + j] - m[k * 3 + k] + 1.0).sqrt();
+        let mut q = [0.0_f32; 4];
+        q[i] = 0.5 * root;
+        let inv = 0.5 / root;
+        q[3] = (m[j * 3 + k] - m[k * 3 + j]) * inv;
+        q[j] = (m[i * 3 + j] + m[j * 3 + i]) * inv;
+        q[k] = (m[i * 3 + k] + m[k * 3 + i]) * inv;
+        qx = q[0];
+        qy = q[1];
+        qz = q[2];
+        qw = q[3];
+    }
+    let len = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+    if len > 0.0 {
+        [qx / len, qy / len, qz / len, qw / len]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// Exact mirror of `Quaternion.FromToRotation` (`RotationMatrix.FromTo`).
+fn quat_from_to(from_dir: [f32; 3], to_dir: [f32; 3]) -> [f32; 4] {
+    let fl =
+        (from_dir[0] * from_dir[0] + from_dir[1] * from_dir[1] + from_dir[2] * from_dir[2]).sqrt();
+    let tl = (to_dir[0] * to_dir[0] + to_dir[1] * to_dir[1] + to_dir[2] * to_dir[2]).sqrt();
+    if fl < 1e-5_f32 || tl < 1e-5_f32 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let from = [from_dir[0] / fl, from_dir[1] / fl, from_dir[2] / fl];
+    let to = [to_dir[0] / tl, to_dir[1] / tl, to_dir[2] / tl];
+    const PARALLEL: f64 = 1.0 - (1e-6_f32 as f64);
+    let e = from[0] * to[0] + from[1] * to[1] + from[2] * to[2];
+    if (e as f64) > PARALLEL {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let mut m = [0.0_f32; 9];
+    if (e as f64) < -PARALLEL {
+        let (mut lx, mut ly, mut lz) = (0.0_f32, from[2], -from[1]);
+        if from[2] * from[2] + from[1] * from[1] < 1e-6_f32 {
+            lx = -from[2];
+            ly = 0.0;
+            lz = from[0];
+        }
+        let k = 1.0 / (lx * lx + ly * ly + lz * lz).sqrt();
+        lx *= k;
+        ly *= k;
+        lz *= k;
+        let ux = from[2] * ly - from[1] * lz;
+        let uy = from[0] * lz - from[2] * lx;
+        let uz = from[1] * lx - from[0] * ly;
+        m[0] = ux * ux - from[0] * from[0] - lx * lx;
+        m[1] = ux * uy - from[0] * from[1] - lx * ly;
+        m[3] = m[1];
+        m[2] = ux * uz - from[0] * from[2] - lx * lz;
+        m[6] = m[2];
+        m[4] = uy * uy - from[1] * from[1] - ly * ly;
+        m[5] = uy * uz - from[2] * from[1] - ly * lz;
+        m[7] = m[5];
+        m[8] = uz * uz - from[2] * from[2] - lz * lz;
+        return rot_mat3_to_quat(&m);
+    }
+    let vx = from[1] * to[2] - from[2] * to[1];
+    let vy = from[2] * to[0] - to[2] * from[0];
+    let vz = to[1] * from[0] - from[1] * to[0];
+    let h = (1.0 - e) / (vx * vx + vy * vy + vz * vz);
+    let hvx = vx * h;
+    let hvz = vz * h;
+    let hvxy = vy * hvx;
+    let hvxz = vz * hvx;
+    let hvyz = vy * hvz;
+    m[0] = e + vx * hvx;
+    m[1] = vz + hvxy;
+    m[2] = hvxz - vy;
+    m[3] = hvxy - vz;
+    m[4] = e + vy * (vy * h);
+    m[5] = vx + hvyz;
+    m[6] = vy + hvxz;
+    m[7] = hvyz - vx;
+    m[8] = e + vz * hvz;
+    rot_mat3_to_quat(&m)
+}
+
+/// Exact mirror of `QuaternionMath.LookRotation(Vector3 forward, Vector3 upwards)`.
+fn quat_look_rotation(forward: [f32; 3], upwards: [f32; 3]) -> [f32; 4] {
+    let mut fx = forward[0] as f64;
+    let mut fy = forward[1] as f64;
+    let mut fz = forward[2] as f64;
+    let f_mag = (fx * fx + fy * fy + fz * fz).sqrt();
+    if f_mag <= 1e-5_f64 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    fx /= f_mag;
+    fy /= f_mag;
+    fz /= f_mag;
+    let mut rx = upwards[1] as f64 * fz - upwards[2] as f64 * fy;
+    let mut ry = upwards[2] as f64 * fx - upwards[0] as f64 * fz;
+    let mut rz = upwards[0] as f64 * fy - upwards[1] as f64 * fx;
+    let r_mag = (rx * rx + ry * ry + rz * rz).sqrt();
+    let up_mag = (upwards[0] as f64 * upwards[0] as f64
+        + upwards[1] as f64 * upwards[1] as f64
+        + upwards[2] as f64 * upwards[2] as f64)
+        .sqrt();
+    if r_mag <= 1e-5_f64 * up_mag.max(1.0) {
+        return quat_from_to([0.0, 0.0, 1.0], [fx as f32, fy as f32, fz as f32]);
+    }
+    rx /= r_mag;
+    ry /= r_mag;
+    rz /= r_mag;
+    let ux = fy * rz - fz * ry;
+    let uy = fz * rx - fx * rz;
+    let uz = fx * ry - fy * rx;
+    let (m00, m01, m02) = (rx, ux, fx);
+    let (m10, m11, m12) = (ry, uy, fy);
+    let (m20, m21, m22) = (rz, uz, fz);
+    let trace = m00 + m11 + m22;
+    let (qx, qy, qz, qw);
+    if trace > 0.0 {
+        let mut s = (trace + 1.0).sqrt();
+        qw = 0.5 * s;
+        s = 0.5 / s;
+        qx = (m21 - m12) * s;
+        qy = (m02 - m20) * s;
+        qz = (m10 - m01) * s;
+    } else if if m11 > m00 { m22 > m11 } else { m22 > m00 } {
+        let mut s = (m22 - m00 - m11 + 1.0).sqrt();
+        qz = 0.5 * s;
+        s = 0.5 / s;
+        qw = (m10 - m01) * s;
+        qx = (m02 + m20) * s;
+        qy = (m12 + m21) * s;
+    } else if m11 > m00 {
+        let mut s = (m11 - m22 - m00 + 1.0).sqrt();
+        qy = 0.5 * s;
+        s = 0.5 / s;
+        qw = (m02 - m20) * s;
+        qz = (m21 + m12) * s;
+        qx = (m01 + m10) * s;
+    } else {
+        let mut s = (m00 - m11 - m22 + 1.0).sqrt();
+        qx = 0.5 * s;
+        s = 0.5 / s;
+        qw = (m21 - m12) * s;
+        qy = (m10 + m01) * s;
+        qz = (m20 + m02) * s;
+    }
+    let n = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+    [
+        (qx / n) as f32,
+        (qy / n) as f32,
+        (qz / n) as f32,
+        (qw / n) as f32,
+    ]
+}
+
+#[inline(always)]
+fn module_value(seed: u32, salt: u32) -> f32 {
+    let mut rng = UnityRng::from_seed(seed.wrapping_add(salt));
+    rng.next_value()
+}
+
+#[inline(always)]
+fn module_word(seed: u32, salt: u32) -> u32 {
+    let mut rng = UnityRng::from_seed(seed.wrapping_add(salt));
+    let _ = rng.next_value();
+    rng.s3
+}
+
+#[inline(always)]
+fn unmeasured_hash(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+#[inline(always)]
+fn unmeasured_random_value(seed: u32, salt: u32) -> f32 {
+    let h = unmeasured_hash(
+        seed ^ unmeasured_hash(salt.wrapping_mul(0x9e37_79b9).wrapping_add(0x632b_e5ab)),
+    );
+    ((h >> 8) as f32) * (1.0_f32 / 16_777_216.0_f32)
+}
+
+#[inline(always)]
+fn particle_age01(p: &NativeParticle) -> f32 {
+    if (p.flags & FLAG_AGE_INITIALIZED) != 0 {
+        clamp01(p.age_percent * 0.01_f32)
+    } else if p.start_lifetime > 0.0 {
+        clamp01(1.0 - p.lifetime / p.start_lifetime)
+    } else {
+        1.0
+    }
+}
+
+#[inline(always)]
+fn mesh_index_of(p: &NativeParticle, mesh_count: i32) -> i32 {
+    if (p.flags & FLAG_MESH_INDEX_SET) != 0 {
+        p.mesh_index
+    } else if mesh_count <= 1 {
+        0
+    } else {
+        (module_word(p.random_seed, MESH_INDEX_SALT) % (mesh_count as u32)) as i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Color & Gradient evaluation (exact mirror of Gradient.cs & ParticleColors.cs)
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn color_to_byte(v: f32) -> u8 {
+    (clamp01(v) * 255.0_f32 + 0.5_f32) as u8
+}
+
+#[inline(always)]
+fn color_to_bytes(c: [f32; 4]) -> [u8; 4] {
+    [
+        color_to_byte(c[0]),
+        color_to_byte(c[1]),
+        color_to_byte(c[2]),
+        color_to_byte(c[3]),
+    ]
+}
+
+#[inline(always)]
+fn color32_from_color_round_even(c: [f32; 4]) -> [u8; 4] {
+    [
+        (clamp01(c[0]) * 255.0_f32).round_ties_even() as u8,
+        (clamp01(c[1]) * 255.0_f32).round_ties_even() as u8,
+        (clamp01(c[2]) * 255.0_f32).round_ties_even() as u8,
+        (clamp01(c[3]) * 255.0_f32).round_ties_even() as u8,
+    ]
+}
+
+#[inline(always)]
+fn modulate_color32(c: [u8; 4], factor: [u8; 4]) -> [u8; 4] {
+    [
+        (((c[0] as u32) * (factor[0] as u32 + 1)) >> 8) as u8,
+        (((c[1] as u32) * (factor[1] as u32 + 1)) >> 8) as u8,
+        (((c[2] as u32) * (factor[2] as u32 + 1)) >> 8) as u8,
+        (((c[3] as u32) * (factor[3] as u32 + 1)) >> 8) as u8,
+    ]
+}
+
+#[inline(always)]
+fn trail_tint(particle: [u8; 4], gradient: [u8; 4]) -> [u8; 4] {
+    [
+        (((particle[0] as u32 + 1) * (gradient[0] as u32)) >> 8) as u8,
+        (((particle[1] as u32 + 1) * (gradient[1] as u32)) >> 8) as u8,
+        (((particle[2] as u32 + 1) * (gradient[2] as u32)) >> 8) as u8,
+        (((particle[3] as u32 + 1) * (gradient[3] as u32)) >> 8) as u8,
+    ]
+}
+
+#[inline(always)]
+fn lerp_color32_bytes(min: [u8; 4], max: [u8; 4], t: f32) -> [u8; 4] {
+    let s = (clamp01(t) * 255.0_f32) as i32;
+    let inv = 256 - s;
+    [
+        (((min[0] as i32) * inv + (max[0] as i32) * s + 128) >> 8) as u8,
+        (((min[1] as i32) * inv + (max[1] as i32) * s + 128) >> 8) as u8,
+        (((min[2] as i32) * inv + (max[2] as i32) * s + 128) >> 8) as u8,
+        (((min[3] as i32) * inv + (max[3] as i32) * s + 128) >> 8) as u8,
+    ]
+}
+
+#[inline(always)]
+fn linear_particle_color(c: [u8; 4]) -> [u8; 4] {
+    [
+        LINEAR_PARTICLE_COLORS[c[0] as usize],
+        LINEAR_PARTICLE_COLORS[c[1] as usize],
+        LINEAR_PARTICLE_COLORS[c[2] as usize],
+        c[3],
+    ]
+}
+
+#[inline(always)]
+fn gamma_to_linear_space(value: f32) -> f32 {
+    if value <= 0.04045_f32 {
+        value / 12.92_f32
+    } else if value < 1.0_f32 {
+        ((value + 0.055_f32) / 1.055_f32).powf(2.4_f32)
+    } else if value == 1.0_f32 {
+        1.0_f32
+    } else {
+        value.powf(2.2_f32)
+    }
+}
+
+#[inline(always)]
+fn grad_srgb_to_linear(c: f32) -> f32 {
+    let c = c.max(0.0_f32);
+    if c < 0.04045_f32 {
+        c * 0.0773993805_f32
+    } else if c < 1.0_f32 {
+        ((c + 0.055_f32) * 0.947867334_f32).powf(2.4_f32)
+    } else {
+        c.powf(2.2_f32)
+    }
+}
+
+#[inline(always)]
+fn grad_linear_to_srgb(x: f32) -> f32 {
+    let x = x.max(0.0_f32);
+    if x > 1.0_f32 {
+        return x.powf(0.454545468_f32);
+    }
+    let srgb = if x <= 0.0031308_f32 {
+        x * 12.92_f32
+    } else {
+        1.055_f32 * x.powf(0.416666687_f32) - 0.055_f32
+    };
+    (srgb * 255.0_f32 + 0.5_f32).floor() / 255.0_f32
+}
+
+#[inline]
+fn cube_root_lms(c: [f32; 4], linear: bool) -> [f32; 3] {
+    let r = if linear {
+        c[0]
+    } else {
+        grad_srgb_to_linear(c[0])
+    };
+    let g = if linear {
+        c[1]
+    } else {
+        grad_srgb_to_linear(c[1])
+    };
+    let b = if linear {
+        c[2]
+    } else {
+        grad_srgb_to_linear(c[2])
+    };
+    let l = g * 0.536332548_f32 + b * 0.0514459945_f32 + r * 0.412221462_f32;
+    let m = g * 0.680699527_f32 + b * 0.10739696_f32 + r * 0.211903498_f32;
+    let s = g * 0.28171885_f32 + b * 0.629978716_f32 + r * 0.0883024633_f32;
+    [l.cbrt(), m.cbrt(), s.cbrt()]
+}
+
+fn perceptual_lerp(a: [f32; 4], b: [f32; 4], t: f32, linear_keys: bool) -> [f32; 4] {
+    let la = cube_root_lms(a, linear_keys);
+    let lb = cube_root_lms(b, linear_keys);
+    let l = la[0] + (lb[0] - la[0]) * t;
+    let m = la[1] + (lb[1] - la[1]) * t;
+    let s = la[2] + (lb[2] - la[2]) * t;
+    let l3 = l * l * l;
+    let m3 = m * m * m;
+    let s3 = s * s * s;
+    let r = s3 * 0.230969936_f32 + m3 * -3.3077116_f32 + l3 * 4.0767417_f32;
+    let g = s3 * -0.341319382_f32 + m3 * 2.60975742_f32 + l3 * -1.26843798_f32;
+    let bl = s3 * 1.70761466_f32 + m3 * -0.703418612_f32 + l3 * -0.00419608643_f32;
+    if linear_keys {
+        [r, g, bl, 1.0]
+    } else {
+        [
+            grad_linear_to_srgb(r),
+            grad_linear_to_srgb(g),
+            grad_linear_to_srgb(bl),
+            1.0,
+        ]
+    }
+}
+
+#[inline(always)]
+fn key_step(time: f32) -> f32 {
+    ((clamp01(time) * KEY_STEPS + 0.5_f32) as i32) as f32
+}
+
+#[inline(always)]
+fn grad_step(time: f32, first: f32, last: f32) -> f32 {
+    (time * KEY_STEPS).max(first).min(last)
+}
+
+#[inline(always)]
+fn grad_fraction(step: f32, from: f32, to: f32) -> f32 {
+    let a = key_step(from);
+    let b = key_step(to);
+    ((step - a) / (b - a).max(MIN_KEY_SPAN)).min(1.0_f32)
+}
+
+fn eval_single_gradient(
+    grad_mode: u8,
+    linear_keys: bool,
+    color_keys: &[NativeGradientColorKey],
+    alpha_keys: &[NativeGradientAlphaKey],
+    time: f32,
+) -> [f32; 4] {
+    let mut rgb = if color_keys.is_empty() {
+        [1.0_f32, 1.0, 1.0, 1.0]
+    } else {
+        let last = color_keys.len() - 1;
+        let (k0, k1, t) = if time <= color_keys[0].time || time >= color_keys[last].time {
+            let k = if time <= color_keys[0].time {
+                color_keys[0]
+            } else {
+                color_keys[last]
+            };
+            (k, k, 0.0_f32)
+        } else {
+            let step = grad_step(
+                time,
+                key_step(color_keys[0].time),
+                key_step(color_keys[last].time),
+            );
+            let mut i = 1usize;
+            while i < last && key_step(color_keys[i].time) < step {
+                i += 1;
+            }
+            let k0 = color_keys[i - 1];
+            let k1 = color_keys[i];
+            if grad_mode == GRAD_INTERP_FIXED {
+                (k1, k1, -1.0_f32)
+            } else {
+                (k0, k1, grad_fraction(step, k0.time, k1.time))
+            }
+        };
+        if t < 0.0 {
+            k1.color
+        } else if grad_mode == GRAD_INTERP_PERCEPTUAL {
+            perceptual_lerp(k0.color, k1.color, t, linear_keys)
+        } else {
+            [
+                k0.color[0] + (k1.color[0] - k0.color[0]) * t,
+                k0.color[1] + (k1.color[1] - k0.color[1]) * t,
+                k0.color[2] + (k1.color[2] - k0.color[2]) * t,
+                k0.color[3] + (k1.color[3] - k0.color[3]) * t,
+            ]
+        }
+    };
+
+    let alpha = if alpha_keys.is_empty() {
+        1.0_f32
+    } else if time <= alpha_keys[0].time {
+        alpha_keys[0].alpha
+    } else {
+        let last = alpha_keys.len() - 1;
+        if time >= alpha_keys[last].time {
+            alpha_keys[last].alpha
+        } else {
+            let step = grad_step(
+                time,
+                key_step(alpha_keys[0].time),
+                key_step(alpha_keys[last].time),
+            );
+            let mut i = 1usize;
+            while i < last && key_step(alpha_keys[i].time) < step {
+                i += 1;
+            }
+            let k0 = alpha_keys[i - 1];
+            let k1 = alpha_keys[i];
+            if grad_mode == GRAD_INTERP_FIXED {
+                k1.alpha
+            } else {
+                k0.alpha + (k1.alpha - k0.alpha) * grad_fraction(step, k0.time, k1.time)
+            }
+        }
+    };
+
+    rgb[3] = alpha;
+    rgb
+}
+
+#[inline]
+fn slice_or_empty<T>(slice: &[T], offset: u32, count: u32) -> &[T] {
+    if count == 0 {
+        return &[];
+    }
+    let start = offset as usize;
+    let end = start.saturating_add(count as usize);
+    if end <= slice.len() {
+        &slice[start..end]
+    } else {
+        &[]
+    }
+}
+
+fn eval_minmax_gradient_float(
+    g: &NativeGradient,
+    color_keys: &[NativeGradientColorKey],
+    alpha_keys: &[NativeGradientAlphaKey],
+    time: f32,
+    lerp_factor: f32,
+) -> [f32; 4] {
+    match g.mode {
+        GRADIENT_MODE_GRADIENT => {
+            let ck = slice_or_empty(color_keys, g.max_color_offset, g.max_color_count);
+            let ak = slice_or_empty(alpha_keys, g.max_alpha_offset, g.max_alpha_count);
+            eval_single_gradient(g.max_grad_mode, g.max_linear != 0, ck, ak, time)
+        }
+        GRADIENT_MODE_TWO_COLORS => {
+            let t = clamp01(lerp_factor);
+            [
+                g.color_min[0] + (g.color_max[0] - g.color_min[0]) * t,
+                g.color_min[1] + (g.color_max[1] - g.color_min[1]) * t,
+                g.color_min[2] + (g.color_max[2] - g.color_min[2]) * t,
+                g.color_min[3] + (g.color_max[3] - g.color_min[3]) * t,
+            ]
+        }
+        GRADIENT_MODE_TWO_GRADIENTS => {
+            let c0 = eval_single_gradient(
+                g.min_grad_mode,
+                g.min_linear != 0,
+                slice_or_empty(color_keys, g.min_color_offset, g.min_color_count),
+                slice_or_empty(alpha_keys, g.min_alpha_offset, g.min_alpha_count),
+                time,
+            );
+            let c1 = eval_single_gradient(
+                g.max_grad_mode,
+                g.max_linear != 0,
+                slice_or_empty(color_keys, g.max_color_offset, g.max_color_count),
+                slice_or_empty(alpha_keys, g.max_alpha_offset, g.max_alpha_count),
+                time,
+            );
+            let t = clamp01(lerp_factor);
+            [
+                c0[0] + (c1[0] - c0[0]) * t,
+                c0[1] + (c1[1] - c0[1]) * t,
+                c0[2] + (c1[2] - c0[2]) * t,
+                c0[3] + (c1[3] - c0[3]) * t,
+            ]
+        }
+        GRADIENT_MODE_RANDOM_COLOR => {
+            let ck = slice_or_empty(color_keys, g.max_color_offset, g.max_color_count);
+            let ak = slice_or_empty(alpha_keys, g.max_alpha_offset, g.max_alpha_count);
+            eval_single_gradient(g.max_grad_mode, g.max_linear != 0, ck, ak, lerp_factor)
+        }
+        _ => g.color_max,
+    }
+}
+
+fn eval_minmax_gradient_particle(
+    g: &NativeGradient,
+    color_keys: &[NativeGradientColorKey],
+    alpha_keys: &[NativeGradientAlphaKey],
+    time: f32,
+    lerp_factor: f32,
+) -> [u8; 4] {
+    match g.mode {
+        GRADIENT_MODE_GRADIENT => {
+            let ck = slice_or_empty(color_keys, g.max_color_offset, g.max_color_count);
+            let ak = slice_or_empty(alpha_keys, g.max_alpha_offset, g.max_alpha_count);
+            color_to_bytes(eval_single_gradient(
+                g.max_grad_mode,
+                g.max_linear != 0,
+                ck,
+                ak,
+                time,
+            ))
+        }
+        GRADIENT_MODE_TWO_COLORS => {
+            let t = clamp01(lerp_factor);
+            color_to_bytes([
+                g.color_min[0] + (g.color_max[0] - g.color_min[0]) * t,
+                g.color_min[1] + (g.color_max[1] - g.color_min[1]) * t,
+                g.color_min[2] + (g.color_max[2] - g.color_min[2]) * t,
+                g.color_min[3] + (g.color_max[3] - g.color_min[3]) * t,
+            ])
+        }
+        GRADIENT_MODE_TWO_GRADIENTS => {
+            let b0 = color_to_bytes(eval_single_gradient(
+                g.min_grad_mode,
+                g.min_linear != 0,
+                slice_or_empty(color_keys, g.min_color_offset, g.min_color_count),
+                slice_or_empty(alpha_keys, g.min_alpha_offset, g.min_alpha_count),
+                time,
+            ));
+            let b1 = color_to_bytes(eval_single_gradient(
+                g.max_grad_mode,
+                g.max_linear != 0,
+                slice_or_empty(color_keys, g.max_color_offset, g.max_color_count),
+                slice_or_empty(alpha_keys, g.max_alpha_offset, g.max_alpha_count),
+                time,
+            ));
+            lerp_color32_bytes(b0, b1, lerp_factor)
+        }
+        GRADIENT_MODE_RANDOM_COLOR => {
+            let ck = slice_or_empty(color_keys, g.max_color_offset, g.max_color_count);
+            let ak = slice_or_empty(alpha_keys, g.max_alpha_offset, g.max_alpha_count);
+            color_to_bytes(eval_single_gradient(
+                g.max_grad_mode,
+                g.max_linear != 0,
+                ck,
+                ak,
+                lerp_factor,
+            ))
+        }
+        _ => color_to_bytes(g.color_max),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-particle evaluation: size, color, texture sheet, custom data, flip
+// ---------------------------------------------------------------------------
+
+struct BuildContext<'a> {
+    cfg: &'a NativeParticleBuildConfig,
+    curves: &'a [NativeCurve],
+    keys: &'a [NativeKeyframe],
+    gradients: &'a [NativeGradient],
+    color_keys: &'a [NativeGradientColorKey],
+    alpha_keys: &'a [NativeGradientAlphaKey],
+    sprite_rects: &'a [[f32; 4]],
+    streams: &'a [u8],
+    custom1: &'a [[f32; 4]],
+    custom2: &'a [[f32; 4]],
+}
+
+#[inline]
+fn current_size_3d(
+    ctx: &BuildContext,
+    p: &NativeParticle,
+    age: f32,
+    total_vel: [f32; 3],
+) -> [f32; 3] {
+    let flags = ctx.cfg.flags;
+    let mut size = if (flags & BUILD_FLAG_STORAGE_3D_SIZE) != 0 {
+        p.start_size
+    } else {
+        [p.start_size[0], p.start_size[0], p.start_size[0]]
+    };
+    let seed = p.random_seed;
+    if (flags & BUILD_FLAG_SIZE_ENABLED) != 0 {
+        let r = module_value(seed, SIZE_OVER_LIFETIME_SALT);
+        if (flags & BUILD_FLAG_SIZE_SEPARATE_AXES) != 0 {
+            let sx = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_X], ctx.keys, age, r);
+            let sy = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_Y], ctx.keys, age, r);
+            let sz = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_Z], ctx.keys, age, r);
+            size = [size[0] * sx, size[1] * sy, size[2] * sz];
+        } else {
+            let s = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_X], ctx.keys, age, r);
+            size = vec3_scale_scalar(size, s);
+        }
+    }
+    if (flags & BUILD_FLAG_SIZE_BY_SPEED_ENABLED) != 0 {
+        let range = ctx.cfg.size_by_speed_range;
+        let s = inverse_lerp(range[0], range[1], vec3_mag(total_vel));
+        let r = module_value(seed, SIZE_BY_SPEED_SALT);
+        if (flags & BUILD_FLAG_SIZE_BY_SPEED_SEPARATE_AXES) != 0 {
+            let sx = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_BY_SPEED_X], ctx.keys, s, r);
+            let sy = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_BY_SPEED_Y], ctx.keys, s, r);
+            let sz = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_BY_SPEED_Z], ctx.keys, s, r);
+            size = [size[0] * sx, size[1] * sy, size[2] * sz];
+        } else {
+            let sv = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_BY_SPEED_X], ctx.keys, s, r);
+            size = vec3_scale_scalar(size, sv);
+        }
+    }
+    if (flags & BUILD_FLAG_NOISE_ENABLED) != 0 {
+        let amount = 0.5_f32
+            * evaluate_curve(
+                &ctx.curves[MESH_CURVE_NOISE_SIZE_AMOUNT],
+                ctx.keys,
+                age,
+                module_value(seed, NOISE_SIZE_SALT),
+            );
+        let n = p.noise_impulse;
+        if (flags & BUILD_FLAG_HAS_NON_UNIFORM_SIZES) != 0 {
+            size = [
+                size[0] * (1.0_f32 + amount * n[0]).max(0.0_f32),
+                size[1] * (1.0_f32 + amount * n[1]).max(0.0_f32),
+                size[2] * (1.0_f32 + amount * n[2]).max(0.0_f32),
+            ];
+        } else {
+            let f = (1.0_f32 + amount * n[0]).max(0.0_f32);
+            size = vec3_scale_scalar(size, f);
+        }
+    }
+    size
+}
+
+#[inline]
+fn current_color(ctx: &BuildContext, p: &NativeParticle, age: f32, total_vel: [f32; 3]) -> [u8; 4] {
+    let flags = ctx.cfg.flags;
+    let mut c = p.start_color;
+    let seed = p.random_seed;
+    if (flags & BUILD_FLAG_COLOR_ENABLED) != 0 {
+        let g = eval_minmax_gradient_particle(
+            &ctx.gradients[MESH_GRAD_COLOR_OVER_LIFETIME],
+            ctx.color_keys,
+            ctx.alpha_keys,
+            age,
+            module_value(seed, COLOR_OVER_LIFETIME_SALT),
+        );
+        c = modulate_color32(c, g);
+    }
+    if (flags & BUILD_FLAG_COLOR_BY_SPEED_ENABLED) != 0 {
+        let range = ctx.cfg.color_by_speed_range;
+        let s = inverse_lerp(range[0], range[1], vec3_mag(total_vel));
+        let g = eval_minmax_gradient_particle(
+            &ctx.gradients[MESH_GRAD_COLOR_BY_SPEED],
+            ctx.color_keys,
+            ctx.alpha_keys,
+            s,
+            module_value(seed, COLOR_BY_SPEED_SALT),
+        );
+        c = modulate_color32(c, g);
+    }
+    if (flags & BUILD_FLAG_LINEAR) != 0 {
+        c = linear_particle_color(c);
+    }
+    c
+}
+
+/// Evaluates Texture Sheet Animation rectangle `[x, y, width, height]` and `anim_frame`.
+#[inline]
+fn frame_rect(
+    ctx: &BuildContext,
+    p: &NativeParticle,
+    age: f32,
+    total_vel: [f32; 3],
+    frame_offset: i32,
+) -> ([f32; 4], f32) {
+    let cfg = ctx.cfg;
+    if (cfg.flags & BUILD_FLAG_SHEET_ENABLED) == 0 {
+        return ([0.0, 0.0, 1.0, 1.0], 0.0);
+    }
+    let seed = p.random_seed;
+    let frames = if cfg.sheet_mode == SHEET_MODE_SPRITES {
+        (ctx.sprite_rects.len() as i32).max(1)
+    } else if cfg.sheet_anim_type == SHEET_ANIM_SINGLE_ROW {
+        cfg.sheet_tiles_x.max(1)
+    } else {
+        (cfg.sheet_tiles_x * cfg.sheet_tiles_y).max(1)
+    };
+
+    let phase = match cfg.sheet_time_mode {
+        SHEET_TIME_SPEED => {
+            let s = inverse_lerp(
+                cfg.sheet_speed_range[0],
+                cfg.sheet_speed_range[1],
+                vec3_mag(total_vel),
+            );
+            evaluate_curve(
+                &ctx.curves[MESH_CURVE_SHEET_FRAME],
+                ctx.keys,
+                s,
+                module_value(seed, SHEET_FRAME_SALT),
+            )
+        }
+        SHEET_TIME_FPS => (p.start_lifetime - p.lifetime) * cfg.sheet_fps / (frames as f32),
+        _ => {
+            let cycles = cfg.sheet_cycle_count.max(1) as f32;
+            let mut t = age * cycles;
+            t -= t.floor();
+            if age >= 1.0_f32 {
+                t = 1.0_f32;
+            }
+            evaluate_curve(
+                &ctx.curves[MESH_CURVE_SHEET_FRAME],
+                ctx.keys,
+                t,
+                module_value(seed, SHEET_FRAME_SALT),
+            )
+        }
+    };
+
+    let mut f = evaluate_curve(
+        &ctx.curves[MESH_CURVE_SHEET_START_FRAME],
+        ctx.keys,
+        age,
+        module_value(seed, SHEET_START_FRAME_SALT),
+    ) + phase;
+    f -= f.floor();
+    let anim_frame = f * (frames as f32);
+    let base_frame = (anim_frame as i32).min(frames - 1);
+    let frame = (base_frame + frame_offset) % frames;
+
+    if cfg.sheet_mode == SHEET_MODE_SPRITES {
+        let rect = if (frame as usize) < ctx.sprite_rects.len() {
+            ctx.sprite_rects[frame as usize]
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
+        return (rect, anim_frame);
+    }
+
+    let tiles_x = cfg.sheet_tiles_x.max(1);
+    let tiles_y = cfg.sheet_tiles_y.max(1);
+    let (column, row) = if cfg.sheet_anim_type == SHEET_ANIM_SINGLE_ROW {
+        let r = match cfg.sheet_row_mode {
+            SHEET_ROW_RANDOM => {
+                ((module_value(seed, SHEET_ROW_SALT) * (tiles_y as f32)) as i32).min(tiles_y - 1)
+            }
+            SHEET_ROW_MESH_INDEX => mesh_index_of(p, cfg.renderer_mesh_count) % tiles_y,
+            _ => cfg.sheet_row_index.clamp(0, tiles_y - 1),
+        };
+        (frame, r)
+    } else {
+        (frame % tiles_x, frame / tiles_x)
+    };
+    let w = 1.0_f32 / (tiles_x as f32);
+    let h = 1.0_f32 / (tiles_y as f32);
+    (
+        [column as f32 * w, 1.0_f32 - (row + 1) as f32 * h, w, h],
+        anim_frame,
+    )
+}
+
+#[inline]
+fn eval_custom_data(
+    ctx: &BuildContext,
+    p: &NativeParticle,
+    particle_index: usize,
+    stream: usize,
+) -> [f32; 4] {
+    let stored = if stream == 0 {
+        ctx.custom1.get(particle_index).copied().unwrap_or([0.0; 4])
+    } else {
+        ctx.custom2.get(particle_index).copied().unwrap_or([0.0; 4])
+    };
+    let mode = if stream == 0 {
+        ctx.cfg.custom1_mode
+    } else {
+        ctx.cfg.custom2_mode
+    };
+    if mode == CUSTOM_MODE_DISABLED {
+        return stored;
+    }
+    let seed = p.random_seed;
+    let mut age = p.custom_age;
+    if mode == CUSTOM_MODE_COLOR {
+        if (ctx.cfg.flags & BUILD_FLAG_CUSTOM_START_RUN) != 0 && p.custom_run != ctx.cfg.custom_run
+        {
+            age = particle_age01(p);
+        }
+        let grad_idx = if stream == 0 {
+            MESH_GRAD_CUSTOM1_COLOR
+        } else {
+            MESH_GRAD_CUSTOM2_COLOR
+        };
+        let salt = CUSTOM_COLOR_SALT_BASE.wrapping_sub(stream as u32);
+        return eval_minmax_gradient_float(
+            &ctx.gradients[grad_idx],
+            ctx.color_keys,
+            ctx.alpha_keys,
+            age,
+            module_value(seed, salt),
+        );
+    }
+    let comp_count = (if stream == 0 {
+        ctx.cfg.custom1_comp_count
+    } else {
+        ctx.cfg.custom2_comp_count
+    } as usize)
+        .min(4);
+    let base_curve = if stream == 0 {
+        MESH_CURVE_CUSTOM1_BASE
+    } else {
+        MESH_CURVE_CUSTOM2_BASE
+    };
+    let mut out = stored;
+    for k in 0..comp_count {
+        let salt = CUSTOM_VECTOR_SALT_BASE.wrapping_add((stream * 4 + k) as u32);
+        out[k] = evaluate_curve(
+            &ctx.curves[base_curve + k],
+            ctx.keys,
+            age,
+            module_value(seed, salt),
+        );
+    }
+    out
+}
+
+#[inline(always)]
+fn eval_flip(cfg: &NativeParticleBuildConfig, seed: u32, is_mesh: bool) -> (bool, bool, bool) {
+    let flip = cfg.flip;
+    if flip[0] == 0.0 && flip[1] == 0.0 && flip[2] == 0.0 {
+        return (false, false, false);
+    }
+    if (cfg.flags & BUILD_FLAG_MEASURED) != 0 {
+        if is_mesh {
+            let mut st = UnityRng::from_seed(seed.wrapping_add(MESH_FLIP_SALT));
+            let fx = st.next_value();
+            let fy = st.next_value();
+            let fz = st.next_value();
+            (
+                flip[0] > 0.0 && fx < flip[0],
+                flip[1] > 0.0 && fy < flip[1],
+                flip[2] > 0.0 && fz < flip[2],
+            )
+        } else {
+            (
+                flip[0] > 0.0 && module_value(seed, BILLBOARD_FLIP_U_SALT) < flip[0],
+                flip[1] > 0.0 && module_value(seed, BILLBOARD_FLIP_V_SALT) < flip[1],
+                false,
+            )
+        }
+    } else {
+        (
+            flip[0] > 0.0 && unmeasured_random_value(seed, UNMEASURED_FLIP_U) < flip[0],
+            flip[1] > 0.0 && unmeasured_random_value(seed, UNMEASURED_FLIP_V) < flip[1],
+            flip[2] > 0.0 && unmeasured_random_value(seed, UNMEASURED_FLIP_W) < flip[2],
+        )
+    }
+}
+
+#[inline(always)]
+fn apply_flip_uv(mut rect: [f32; 4], flip_u: bool, flip_v: bool) -> [f32; 4] {
+    if flip_u {
+        rect[0] += rect[2];
+        rect[2] = -rect[2];
+    }
+    if flip_v {
+        rect[1] += rect[3];
+        rect[3] = -rect[3];
+    }
+    rect
+}
+
+// ---------------------------------------------------------------------------
+// Sorting (`Order`)
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn float_to_sort_key(f: f32) -> u32 {
+    if f.is_nan() {
+        return 0;
+    }
+    let bits = if f == 0.0 { 0u32 } else { f.to_bits() };
+    let mask = if (bits & 0x8000_0000) != 0 {
+        0xFFFF_FFFF
+    } else {
+        0x8000_0000
+    };
+    bits ^ mask
+}
+
+fn compute_sort_order(
+    particles: &[NativeParticle],
+    sort_mode: u8,
+    to_world: &[f32; 16],
+    view: &NativeParticleView,
+    out_order: &mut Vec<i32>,
+    sort_keys: &mut Vec<u64>,
+) -> usize {
+    out_order.clear();
+    if sort_mode == SORT_MODE_NONE {
+        out_order.reserve(particles.len());
+        for (i, p) in particles.iter().enumerate() {
+            if (p.flags & FLAG_ORPHAN_TRAIL) == 0 {
+                out_order.push(i as i32);
+            }
+        }
+        return out_order.len();
+    }
+
+    sort_keys.clear();
+    sort_keys.reserve(particles.len());
+    let ortho = view.orthographic != 0;
+    for (i, p) in particles.iter().enumerate() {
+        if (p.flags & FLAG_ORPHAN_TRAIL) != 0 {
+            continue;
+        }
+        let key = match sort_mode {
+            SORT_MODE_DISTANCE | SORT_MODE_DISTANCE_REVERSE => {
+                let w = mat_mul_point3x4(to_world, p.position);
+                let d = vec3_sub(w, view.position);
+                let k = if ortho {
+                    -dot3(d, view.forward)
+                } else {
+                    -vec3_sqr_mag(d)
+                };
+                if sort_mode == SORT_MODE_DISTANCE_REVERSE {
+                    -k
+                } else {
+                    k
+                }
+            }
+            SORT_MODE_DEPTH | SORT_MODE_DEPTH_REVERSE => {
+                let w = mat_mul_point3x4(to_world, p.position);
+                let d = vec3_sub(w, view.position);
+                let k = -dot3(d, view.forward);
+                if sort_mode == SORT_MODE_DEPTH_REVERSE {
+                    -k
+                } else {
+                    k
+                }
+            }
+            SORT_MODE_OLDEST_IN_FRONT => particle_age01(p),
+            SORT_MODE_YOUNGEST_IN_FRONT => -particle_age01(p),
+            _ => i as f32,
+        };
+        let packed = ((float_to_sort_key(key) as u64) << 32) | (i as u32 as u64);
+        sort_keys.push(packed);
+    }
+
+    sort_keys.sort_unstable();
+
+    out_order.reserve(sort_keys.len());
+    for &packed in sort_keys.iter() {
+        out_order.push((packed & 0xFFFF_FFFF) as i32);
+    }
+    out_order.len()
+}
+
+// ---------------------------------------------------------------------------
+// Quad & Stretched geometry math
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn clamp_to_screen(
+    cfg: &NativeParticleBuildConfig,
+    position: [f32; 3],
+    size: [f32; 3],
+) -> [f32; 3] {
+    let extent = size[0].abs().max(size[1].abs());
+    if extent <= 0.0 {
+        return size;
+    }
+    let view = &cfg.view;
+    let measured = (cfg.flags & BUILD_FLAG_MEASURED) != 0;
+    let height = if view.orthographic != 0 {
+        2.0_f32 * view.orthographic_size
+    } else {
+        let depth = dot3(vec3_sub(position, view.position), view.forward);
+        if measured && depth <= 0.0 {
+            return size;
+        }
+        2.0_f32 * depth.max(1e-4_f32) * view.tan_half_fov
+    };
+    let viewport = if measured {
+        height * view.aspect
+    } else {
+        height
+    };
+    if viewport <= 0.0 {
+        return size;
+    }
+    let fraction = extent / viewport;
+    if cfg.max_particle_size > 0.0 && fraction > cfg.max_particle_size {
+        return vec3_scale_scalar(size, cfg.max_particle_size / fraction);
+    }
+    if cfg.min_particle_size > 0.0 && fraction < cfg.min_particle_size {
+        return vec3_scale_scalar(size, cfg.min_particle_size / fraction);
+    }
+    size
+}
+
+#[inline]
+fn stretched_width(cfg: &NativeParticleBuildConfig, position: [f32; 3], width: f32) -> f32 {
+    let extent = width.abs();
+    if extent <= 0.0 || !(cfg.min_particle_size > 0.0 || cfg.max_particle_size > 0.0) {
+        return width;
+    }
+    let view = &cfg.view;
+    let measured = (cfg.flags & BUILD_FLAG_MEASURED) != 0;
+    let height = if view.orthographic != 0 {
+        2.0_f32 * view.orthographic_size
+    } else {
+        let depth = dot3(vec3_sub(position, view.position), view.forward);
+        if measured && depth <= 0.0 {
+            return width;
+        }
+        2.0_f32 * depth.max(1e-4_f32) * view.tan_half_fov
+    };
+    let viewport = height * view.aspect;
+    if !(viewport > 0.0) {
+        return width;
+    }
+    let fraction = extent / viewport;
+    if cfg.max_particle_size > 0.0 && fraction > cfg.max_particle_size {
+        return width * (cfg.max_particle_size / fraction);
+    }
+    if cfg.min_particle_size > 0.0 && fraction < cfg.min_particle_size {
+        return width * (cfg.min_particle_size / fraction);
+    }
+    width
+}
+
+#[inline]
+fn screen_side(stretch: [f32; 3], position: [f32; 3], view: &NativeParticleView) -> [f32; 3] {
+    let ux = dot3(stretch, view.right);
+    let uy = dot3(stretch, view.up);
+    let (sx, sy) = if view.orthographic == 0 {
+        let rel = vec3_sub(position, view.position);
+        let cx = dot3(rel, view.right);
+        let cy = dot3(rel, view.up);
+        let cz = dot3(rel, view.forward);
+        let uz = dot3(stretch, view.forward);
+        (ux * cz - cx * uz, uy * cz - cy * uz)
+    } else {
+        (ux, uy)
+    };
+    let side = vec3_sub(
+        vec3_scale_scalar(view.right, sy),
+        vec3_scale_scalar(view.up, sx),
+    );
+    let length = vec3_mag(side);
+    if length > 1e-12_f32 {
+        [side[0] / length, side[1] / length, side[2] / length]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+#[inline]
+fn stretch_angle(stretch: [f32; 3], right: [f32; 3], up: [f32; 3], scale_y: f32) -> f32 {
+    let x = dot3(stretch, right);
+    let y = dot3(stretch, up);
+    let length = (x * x + y * y).sqrt();
+    if !(length > 0.0) {
+        return 0.0;
+    }
+    let from_up = clamp((y / length) * scale_y, -1.0_f32, 1.0_f32).acos();
+    if x < 0.0 {
+        HALF_PI + from_up
+    } else {
+        HALF_PI - from_up
+    }
+}
+
+#[inline(always)]
+fn quad_frame(offset0: [f32; 3], offset1: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let normal = cross3(vec3_normalize(offset0), vec3_normalize(offset1));
+    let tangent = vec3_normalize(vec3_sub(offset1, offset0));
+    (normal, tangent)
+}
+
+#[inline]
+fn billboard_axes(
+    cfg: &NativeParticleBuildConfig,
+    to_camera: [f32; 3],
+    world_vel: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let view = &cfg.view;
+    let measured = (cfg.flags & BUILD_FLAG_MEASURED) != 0;
+    match cfg.alignment {
+        ALIGN_WORLD => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ALIGN_LOCAL => (
+            quat_mul_vec3(cfg.system_rotation, [1.0, 0.0, 0.0]),
+            quat_mul_vec3(cfg.system_rotation, [0.0, 1.0, 0.0]),
+        ),
+        ALIGN_FACING => {
+            let f = vec3_neg(to_camera);
+            let mut right = cross3(view.up, f);
+            if vec3_sqr_mag(right) < 1e-8_f32 {
+                right = view.right;
+            }
+            right = vec3_normalize(right);
+            let up = vec3_normalize(cross3(f, right));
+            (right, up)
+        }
+        ALIGN_VELOCITY => {
+            if measured {
+                const MIN_SQR_LEN: f32 = 1e-30_f32;
+                let v_sqr = vec3_sqr_mag(world_vel);
+                if !(v_sqr > MIN_SQR_LEN) || !v_sqr.is_finite() {
+                    return ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+                }
+                let v_len = v_sqr.sqrt();
+                let f = [
+                    world_vel[0] / v_len,
+                    world_vel[1] / v_len,
+                    world_vel[2] / v_len,
+                ];
+                let mut right = cross3([0.0, 0.0, 1.0], f);
+                let r_sqr = vec3_sqr_mag(right);
+                if r_sqr > MIN_SQR_LEN && r_sqr.is_finite() {
+                    let r_len = r_sqr.sqrt();
+                    right = [right[0] / r_len, right[1] / r_len, right[2] / r_len];
+                } else {
+                    right = [1.0, 0.0, 0.0];
+                }
+                let mut up = cross3(f, right);
+                let u_sqr = vec3_sqr_mag(up);
+                if u_sqr > MIN_SQR_LEN && u_sqr.is_finite() {
+                    let u_len = u_sqr.sqrt();
+                    up = [up[0] / u_len, up[1] / u_len, up[2] / u_len];
+                }
+                (right, up)
+            } else if vec3_sqr_mag(world_vel) > 1e-10_f32 {
+                let q = quat_look_rotation(world_vel, [0.0, 1.0, 0.0]);
+                (
+                    quat_mul_vec3(q, [1.0, 0.0, 0.0]),
+                    quat_mul_vec3(q, [0.0, 1.0, 0.0]),
+                )
+            } else {
+                (view.right, view.up)
+            }
+        }
+        _ => (view.right, view.up),
+    }
+}
+
+#[inline]
+fn stream_width(stream: u8) -> usize {
+    match stream {
+        STREAM_POSITION | STREAM_NORMAL | STREAM_TANGENT | STREAM_COLOR => 0,
+        STREAM_UV
+        | STREAM_UV2
+        | STREAM_UV3
+        | STREAM_UV4
+        | STREAM_SIZE_XY
+        | 24 // StableRandomXY
+        | 28 // VaryingRandomXY
+        | 32 // Custom1XY
+        | 36 // Custom2XY
+        | STREAM_NOISE_SUM_XY
+        | STREAM_NOISE_IMPULSE_XY
+        | STREAM_COLOR_PACKED_TWO_FLOATS => 2,
+        STREAM_CENTER
+        | STREAM_SIZE_XYZ
+        | STREAM_ROTATION_3D
+        | STREAM_ROTATION_SPEED_3D
+        | STREAM_VELOCITY
+        | 25 // StableRandomXYZ
+        | 29 // VaryingRandomXYZ
+        | 33 // Custom1XYZ
+        | 37 // Custom2XYZ
+        | STREAM_NOISE_SUM_XYZ
+        | STREAM_NOISE_IMPULSE_XYZ
+        | STREAM_MESH_AXIS_OF_ROTATION
+        | STREAM_NEXT_TRAIL_CENTER
+        | STREAM_PREV_TRAIL_CENTER => 3,
+        26 // StableRandomXYZW
+        | STREAM_VARYING_RANDOM_XYZW
+        | STREAM_CUSTOM1_XYZW
+        | STREAM_CUSTOM2_XYZW => 4,
+        _ => 1,
+    }
+}
+
+#[inline(always)]
+fn stream_random(seed: u32) -> f32 {
+    let mut rng = UnityRng::from_seed(seed.wrapping_add(STREAM_RANDOM_SALT));
+    rng.next_value()
+}
+
+/// Writes custom packed UV channels for vertices `[first .. first + local_count)`.
+/// Only invoked when `BUILD_FLAG_FAST_DEFAULT_UV` is NOT set!
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_particle_streams(
+    ctx: &BuildContext,
+    p: &NativeParticle,
+    particle_index: usize,
+    first: usize,
+    local_count: usize,
+    position: [f32; 3],
+    stream_size: [f32; 3],
+    world_vel: [f32; 3],
+    age01: f32,
+    anim_frame: f32,
+    next_uv: [f32; 4],
+    base_uvs: *const [f32; 4],
+    colors: *const [u8; 4],
+    fallback_color: [u8; 4],
+    source_mesh: Option<&NativeSourceMesh>,
+    uv_ptrs: &[*mut [f32; 4]; 8],
+) {
+    let cfg = ctx.cfg;
+    let channels = (cfg.uv_channel_count as usize).min(8);
+    if channels == 0 && (cfg.flags & BUILD_FLAG_MESH_UV1) == 0 {
+        return;
+    }
+
+    let custom1 = if (cfg.flags & BUILD_FLAG_NEED_CUSTOM1) != 0 {
+        eval_custom_data(ctx, p, particle_index, 0)
+    } else {
+        [0.0; 4]
+    };
+    let custom2 = if (cfg.flags & BUILD_FLAG_NEED_CUSTOM2) != 0 {
+        eval_custom_data(ctx, p, particle_index, 1)
+    } else {
+        [0.0; 4]
+    };
+
+    // Precompute per-particle invariant random values once per particle instead of per vertex!
+    let mut stable_rand_ready = false;
+    let mut stable_rand = [0.0_f32; 4];
+    let mut varying_rand_ready = false;
+    let mut varying_rand = [0.0_f32; 4];
+    let mut speed_val = -1.0_f32;
+    let mut mesh_idx_val = i32::MIN;
+    let anim_blend = anim_frame - anim_frame.floor();
+    let inv_start_life = 1.0_f32 / p.start_lifetime;
+    let mesh_uv1 = (cfg.flags & BUILD_FLAG_MESH_UV1) != 0;
+
+    // Cache base uv0 for quad vertices before overwriting uv_ptrs[0] in-place!
+    let mut quad_base_uv = [[0.0_f32; 4]; 4];
+    let is_quad = source_mesh.is_none() && local_count <= 4;
+    if is_quad && !base_uvs.is_null() {
+        for local in 0..local_count {
+            quad_base_uv[local] = unsafe { *base_uvs.add(local) };
+        }
+    }
+
+    for local in 0..local_count {
+        let vertex = first + local;
+        let mut packed = [[0.0_f32; 4]; 8];
+        let mut cursor = 0usize;
+        for &stream in ctx.streams {
+            let width = stream_width(stream);
+            if width == 0 {
+                continue;
+            }
+            let value: [f32; 4] =
+                if (STREAM_STABLE_RANDOM_X..=STREAM_VARYING_RANDOM_XYZW).contains(&stream) {
+                    if stream >= STREAM_VARYING_RANDOM_X {
+                        if !varying_rand_ready {
+                            let seed = p
+                                .random_seed
+                                .wrapping_add(((age01 * 100.0_f32) * 100_000.0_f32) as u32);
+                            for c in 0..4u32 {
+                                varying_rand[c as usize] = stream_random(seed.wrapping_add(c));
+                            }
+                            varying_rand_ready = true;
+                        }
+                        varying_rand
+                    } else {
+                        if !stable_rand_ready {
+                            let seed = p.random_seed;
+                            for c in 0..4u32 {
+                                stable_rand[c as usize] = stream_random(seed.wrapping_add(c));
+                            }
+                            stable_rand_ready = true;
+                        }
+                        stable_rand
+                    }
+                } else if (STREAM_CUSTOM1_X..=STREAM_CUSTOM1_XYZW).contains(&stream) {
+                    custom1
+                } else if (STREAM_CUSTOM2_X..=STREAM_CUSTOM2_XYZW).contains(&stream) {
+                    custom2
+                } else {
+                    match stream {
+                        STREAM_UV => {
+                            if is_quad {
+                                quad_base_uv[local]
+                            } else if !base_uvs.is_null() {
+                                unsafe { *base_uvs.add(local) }
+                            } else {
+                                [0.0; 4]
+                            }
+                        }
+                        STREAM_UV2 | STREAM_UV3 | STREAM_UV4 => {
+                            let input = (stream - STREAM_UV) as usize;
+                            if let Some(sm) = source_mesh {
+                                let ptr = sm.uvs[input];
+                                let len = sm.uv_lens[input] as usize;
+                                if !ptr.is_null() && local < len {
+                                    unsafe { *ptr.add(local) }
+                                } else {
+                                    [0.0; 4]
+                                }
+                            } else if stream == STREAM_UV2 {
+                                let c = QUAD_CORNER_UVS[local & 3];
+                                [
+                                    next_uv[0] + c[0] * next_uv[2],
+                                    next_uv[1] + c[1] * next_uv[3],
+                                    0.0,
+                                    0.0,
+                                ]
+                            } else {
+                                [0.0; 4]
+                            }
+                        }
+                        STREAM_ANIM_BLEND => [anim_blend, 0.0, 0.0, 0.0],
+                        STREAM_ANIM_FRAME => [anim_frame, 0.0, 0.0, 0.0],
+                        STREAM_CENTER => [position[0], position[1], position[2], 0.0],
+                        STREAM_VERTEX_ID => [local as f32, 0.0, 0.0, 0.0],
+                        STREAM_SIZE_X | STREAM_SIZE_XY | STREAM_SIZE_XYZ => {
+                            [stream_size[0], stream_size[1], stream_size[2], 0.0]
+                        }
+                        STREAM_ROTATION => [p.rotation[2], 0.0, 0.0, 0.0],
+                        STREAM_ROTATION_3D => [p.rotation[0], p.rotation[1], p.rotation[2], 0.0],
+                        STREAM_ROTATION_SPEED => [p.angular_velocity[2], 0.0, 0.0, 0.0],
+                        STREAM_ROTATION_SPEED_3D => [
+                            p.angular_velocity[0],
+                            p.angular_velocity[1],
+                            p.angular_velocity[2],
+                            0.0,
+                        ],
+                        STREAM_VELOCITY => [world_vel[0], world_vel[1], world_vel[2], 0.0],
+                        STREAM_SPEED => {
+                            if speed_val < 0.0 {
+                                speed_val = vec3_mag(world_vel);
+                            }
+                            [speed_val, 0.0, 0.0, 0.0]
+                        }
+                        STREAM_AGE_PERCENT => [age01, 0.0, 0.0, 0.0],
+                        STREAM_INV_START_LIFETIME => [inv_start_life, 0.0, 0.0, 0.0],
+                        STREAM_MESH_INDEX => {
+                            if mesh_idx_val == i32::MIN {
+                                mesh_idx_val = mesh_index_of(p, cfg.renderer_mesh_count);
+                            }
+                            [mesh_idx_val as f32, 0.0, 0.0, 0.0]
+                        }
+                        STREAM_PARTICLE_INDEX => [particle_index as f32, 0.0, 0.0, 0.0],
+                        STREAM_COLOR_PACKED_TWO_FLOATS => {
+                            let col = if !colors.is_null() {
+                                unsafe { *colors.add(local) }
+                            } else if let Some(sm) = source_mesh {
+                                if !sm.colors.is_null() && local < sm.color_count as usize {
+                                    let sc = unsafe { *sm.colors.add(local) };
+                                    color32_from_color_round_even([
+                                        (sc[0] as f32 / 255.0_f32)
+                                            * (fallback_color[0] as f32 / 255.0_f32),
+                                        (sc[1] as f32 / 255.0_f32)
+                                            * (fallback_color[1] as f32 / 255.0_f32),
+                                        (sc[2] as f32 / 255.0_f32)
+                                            * (fallback_color[2] as f32 / 255.0_f32),
+                                        (sc[3] as f32 / 255.0_f32)
+                                            * (fallback_color[3] as f32 / 255.0_f32),
+                                    ])
+                                } else {
+                                    fallback_color
+                                }
+                            } else {
+                                fallback_color
+                            };
+                            [
+                                col[0] as f32 + col[1] as f32 * (0.999_f32 / 255.0_f32),
+                                col[2] as f32 + col[3] as f32 * (0.999_f32 / 255.0_f32),
+                                0.0,
+                                0.0,
+                            ]
+                        }
+                        STREAM_MESH_AXIS_OF_ROTATION => [
+                            p.axis_of_rotation[0],
+                            p.axis_of_rotation[1],
+                            p.axis_of_rotation[2],
+                            0.0,
+                        ],
+                        STREAM_NOISE_SUM_X | STREAM_NOISE_SUM_XY | STREAM_NOISE_SUM_XYZ => {
+                            [p.noise_sum[0], p.noise_sum[1], p.noise_sum[2], 0.0]
+                        }
+                        STREAM_NOISE_IMPULSE_X
+                        | STREAM_NOISE_IMPULSE_XY
+                        | STREAM_NOISE_IMPULSE_XYZ => [
+                            p.noise_impulse[0],
+                            p.noise_impulse[1],
+                            p.noise_impulse[2],
+                            0.0,
+                        ],
+                        _ => [0.0; 4],
+                    }
+                };
+            for c in 0..width {
+                let ch = cursor >> 2;
+                if ch < 8 {
+                    packed[ch][cursor & 3] = value[c];
+                }
+                cursor += 1;
+            }
+        }
+        if mesh_uv1 {
+            if let Some(sm) = source_mesh {
+                let ptr = sm.uvs[1];
+                let len = sm.uv_lens[1] as usize;
+                packed[1] = if !ptr.is_null() && local < len {
+                    unsafe { *ptr.add(local) }
+                } else {
+                    [0.0; 4]
+                };
+            } else {
+                packed[1] = [0.0; 4];
+            }
+        }
+        let write_ch = if mesh_uv1 { channels.max(2) } else { channels };
+        for ch in 0..write_ch {
+            let dst = uv_ptrs[ch];
+            if !dst.is_null() {
+                unsafe { *dst.add(vertex) = packed[ch] };
+            }
+        }
+    }
+}
+
+/// Emits one quad particle (`Billboard`, `Stretch`, `HorizontalBillboard`, `VerticalBillboard`)
+/// into vertices `[v0 .. v0 + 4]` and indices `[i0 .. i0 + 6]`. Returns `(min_pt, max_pt)` for bounds.
+#[inline]
+unsafe fn emit_quad_particle(
+    ctx: &BuildContext,
+    p: &NativeParticle,
+    particle_index: usize,
+    draw_index: usize,
+    outputs: &NativeParticleMeshOutputs,
+) -> ([f32; 3], [f32; 3]) {
+    let cfg = ctx.cfg;
+    let flags = cfg.flags;
+    let measured = (flags & BUILD_FLAG_MEASURED) != 0;
+    let view = &cfg.view;
+    let scale = cfg.emitter_scale;
+    let age01 = particle_age01(p);
+    let local_vel = vec3_add(p.velocity, p.animated_velocity);
+    let position = mat_mul_point3x4(&cfg.to_world, p.position);
+    let stream_size = current_size_3d(ctx, p, age01, local_vel);
+    let mut size = vec3_scale(stream_size, scale);
+    let color = current_color(ctx, p, age01, local_vel);
+    let (mut uv_rect, anim_frame) = frame_rect(ctx, p, age01, local_vel, 0);
+    let (flip_u, flip_v, _) = eval_flip(cfg, p.random_seed, false);
+    uv_rect = apply_flip_uv(uv_rect, flip_u, flip_v);
+
+    let v0 = draw_index * 4;
+    let i0 = draw_index * 6;
+    let write_normals = (flags & BUILD_FLAG_STREAM_NORMALS) != 0 && !outputs.normals.is_null();
+    let write_tangents = (flags & BUILD_FLAG_STREAM_TANGENTS) != 0 && !outputs.tangents.is_null();
+    let write_colors = (flags & BUILD_FLAG_STREAM_COLORS) != 0 && !outputs.colors.is_null();
+    let fast_uv = (flags & BUILD_FLAG_FAST_DEFAULT_UV) != 0;
+
+    if (flags & BUILD_FLAG_WRITE_BAKE_META) != 0 {
+        if !outputs.particle_first.is_null() {
+            unsafe { *outputs.particle_first.add(draw_index) = v0 as i32 };
+        }
+        if !outputs.particle_first_index.is_null() {
+            unsafe { *outputs.particle_first_index.add(draw_index) = i0 as i32 };
+        }
+        if !outputs.particle_centres.is_null() {
+            unsafe { *outputs.particle_centres.add(draw_index) = position };
+        }
+    }
+
+    let mut world_vel_computed = false;
+    let mut world_vel = [0.0_f32; 3];
+    let mut get_world_vel = || -> [f32; 3] {
+        if !world_vel_computed {
+            world_vel = mat_mul_vec(&cfg.to_world, local_vel);
+            world_vel_computed = true;
+        }
+        world_vel
+    };
+
+    let mut quad_size = stream_size;
+    if cfg.render_mode != RENDER_MODE_STRETCH {
+        let clamped = clamp_to_screen(cfg, position, size);
+        let factor = if size[0] != 0.0 {
+            clamped[0] / size[0]
+        } else if size[1] != 0.0 {
+            clamped[1] / size[1]
+        } else {
+            1.0_f32
+        };
+        quad_size = vec3_scale_scalar(quad_size, factor);
+        size = clamped;
+    }
+
+    let corner_uvs_buf: [[f32; 4]; 4];
+    let corner_colors_buf = [color; 4];
+
+    if cfg.render_mode == RENDER_MODE_STRETCH {
+        // Stretched billboard or Freeform stretched billboard
+        let (c0, c1, c2, c3, normal, tangent) = if measured {
+            let vw = vec3_sub(
+                get_world_vel(),
+                vec3_scale_scalar(view.velocity, cfg.camera_velocity_scale),
+            );
+            let world_speed = vec3_mag(vw);
+            if (flags & BUILD_FLAG_FREEFORM_STRETCH) != 0 {
+                compute_freeform(
+                    cfg,
+                    position,
+                    quad_size,
+                    scale,
+                    vw,
+                    world_speed,
+                    p.rotation[2],
+                )
+            } else {
+                let mut m_normal = view.forward;
+                let (mc0, mc1, mc2, mc3) = if !(world_speed > 1e-6_f32) {
+                    (position, position, position, position)
+                } else {
+                    let stretch_len = quad_size[1] * scale[0] * cfg.length_scale
+                        + world_speed * cfg.velocity_scale;
+                    let stretch = vec3_scale_scalar(vw, stretch_len / world_speed);
+                    let axis = screen_side(stretch, position, view);
+                    let width = stretched_width(cfg, position, quad_size[0]);
+                    let half = vec3_scale(vec3_scale_scalar(axis, width * 0.5_f32), scale);
+                    let along = if vec3_sqr_mag(stretch) > 0.0 {
+                        vec3_normalize(stretch)
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+                    let pivot_v = vec3_add(
+                        vec3_scale_scalar(along, cfg.pivot[0] * width * scale[0]),
+                        vec3_scale_scalar(half, 4.0_f32 * cfg.pivot[1]),
+                    );
+                    let head = vec3_add(position, pivot_v);
+                    let tail_head = vec3_sub(head, stretch);
+                    if vec3_sqr_mag(half) > 1e-20_f32 && vec3_sqr_mag(stretch) > 1e-20_f32 {
+                        m_normal = cross3(vec3_normalize(stretch), vec3_normalize(half));
+                    }
+                    (
+                        vec3_add(head, half),
+                        vec3_add(tail_head, half),
+                        vec3_sub(tail_head, half),
+                        vec3_sub(head, half),
+                    )
+                };
+                let m_tail = vec3_normalize(vec3_sub(mc1, mc0));
+                (
+                    mc0,
+                    mc1,
+                    mc2,
+                    mc3,
+                    m_normal,
+                    [m_tail[0], m_tail[1], m_tail[2], -1.0_f32],
+                )
+            }
+        } else {
+            let from_output = quat_inverse(cfg.output_rotation);
+            let cam_v = vec3_scale_scalar(
+                quat_mul_vec3(from_output, view.velocity),
+                cfg.camera_velocity_scale,
+            );
+            let v = vec3_sub(local_vel, cam_v);
+            let speed = vec3_mag(v);
+            if (flags & BUILD_FLAG_FREEFORM_STRETCH) != 0 {
+                compute_freeform(
+                    cfg,
+                    position,
+                    quad_size,
+                    scale,
+                    mat_mul_vec(&cfg.to_world, v),
+                    speed,
+                    p.rotation[2],
+                )
+            } else {
+                let mut normal = view.forward;
+                let (c0, c1, c2, c3) = if !(speed > 1e-6_f32) {
+                    (position, position, position, position)
+                } else {
+                    let stretch_len = quad_size[1] * scale[0].abs() * cfg.length_scale
+                        + speed * cfg.velocity_scale;
+                    let stretch = quat_mul_vec3(
+                        cfg.output_rotation,
+                        vec3_scale_scalar(v, stretch_len / speed),
+                    );
+                    let axis = screen_side(stretch, position, view);
+                    let width = stretched_width(cfg, position, quad_size[0]);
+                    let half = quat_mul_vec3(
+                        cfg.output_rotation,
+                        vec3_scale(
+                            vec3_scale_scalar(quat_mul_vec3(from_output, axis), width * 0.5_f32),
+                            scale,
+                        ),
+                    );
+                    let along = if vec3_sqr_mag(stretch) > 0.0 {
+                        vec3_normalize(stretch)
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+                    let pivot_v = vec3_add(
+                        vec3_scale_scalar(along, cfg.pivot[0] * width * scale[0].abs()),
+                        vec3_scale_scalar(half, 4.0_f32 * cfg.pivot[1]),
+                    );
+                    let head = vec3_add(position, pivot_v);
+                    let tail_head = vec3_sub(head, stretch);
+                    let face = cross3(half, stretch);
+                    let to_cam = if view.orthographic != 0 {
+                        vec3_neg(view.forward)
+                    } else {
+                        vec3_sub(view.position, position)
+                    };
+                    if vec3_sqr_mag(face) > 1e-20_f32 {
+                        let oriented = if dot3(face, to_cam) < 0.0 {
+                            vec3_neg(face)
+                        } else {
+                            face
+                        };
+                        normal = vec3_normalize(oriented);
+                    }
+                    (
+                        vec3_add(head, half),
+                        vec3_add(tail_head, half),
+                        vec3_sub(tail_head, half),
+                        vec3_sub(head, half),
+                    )
+                };
+                let tail = vec3_normalize(vec3_sub(c1, c0));
+                (
+                    c0,
+                    c1,
+                    c2,
+                    c3,
+                    normal,
+                    [tail[0], tail[1], tail[2], -1.0_f32],
+                )
+            }
+        };
+
+        let corners = [c0, c1, c2, c3];
+        corner_uvs_buf = [
+            [uv_rect[0], uv_rect[1] + uv_rect[3], 0.0, 0.0],
+            [uv_rect[0] + uv_rect[2], uv_rect[1] + uv_rect[3], 0.0, 0.0],
+            [uv_rect[0] + uv_rect[2], uv_rect[1], 0.0, 0.0],
+            [uv_rect[0], uv_rect[1], 0.0, 0.0],
+        ];
+        unsafe {
+            let p_out = outputs.positions.add(v0);
+            *p_out = corners[0];
+            *p_out.add(1) = corners[1];
+            *p_out.add(2) = corners[2];
+            *p_out.add(3) = corners[3];
+            if write_normals {
+                let n_out = outputs.normals.add(v0);
+                *n_out = normal;
+                *n_out.add(1) = normal;
+                *n_out.add(2) = normal;
+                *n_out.add(3) = normal;
+            }
+            if write_tangents {
+                let t_out = outputs.tangents.add(v0);
+                *t_out = tangent;
+                *t_out.add(1) = tangent;
+                *t_out.add(2) = tangent;
+                *t_out.add(3) = tangent;
+            }
+            if write_colors {
+                let c_out = outputs.colors.add(v0);
+                *c_out = color;
+                *c_out.add(1) = color;
+                *c_out.add(2) = color;
+                *c_out.add(3) = color;
+            }
+            if fast_uv && !outputs.uvs[0].is_null() {
+                let u_out = outputs.uvs[0].add(v0);
+                *u_out = corner_uvs_buf[0];
+                *u_out.add(1) = corner_uvs_buf[1];
+                *u_out.add(2) = corner_uvs_buf[2];
+                *u_out.add(3) = corner_uvs_buf[3];
+            }
+        }
+    } else {
+        // Billboard, HorizontalBillboard, or VerticalBillboard
+        let to_camera = if view.orthographic != 0 {
+            vec3_neg(view.forward)
+        } else {
+            vec3_normalize(vec3_sub(view.position, position))
+        };
+        let (right, up) = match cfg.render_mode {
+            RENDER_MODE_HORIZONTAL => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            RENDER_MODE_VERTICAL => {
+                let up = [0.0, 1.0, 0.0];
+                let right = if measured {
+                    let view_col2 = [view.right[2], view.up[2], -view.forward[2]];
+                    let r = cross3(view_col2, up);
+                    if vec3_sqr_mag(r) < 1e-8_f32 {
+                        [1.0, 0.0, 0.0]
+                    } else {
+                        vec3_normalize(r)
+                    }
+                } else {
+                    let mut facing = [-view.forward[0], 0.0, -view.forward[2]];
+                    if vec3_sqr_mag(facing) < 1e-8_f32 {
+                        facing = [0.0, 0.0, -1.0];
+                    }
+                    vec3_normalize(cross3(vec3_normalize(facing), up))
+                };
+                (right, up)
+            }
+            _ => {
+                let wv = if cfg.alignment == ALIGN_VELOCITY {
+                    get_world_vel()
+                } else {
+                    [0.0; 3]
+                };
+                billboard_axes(cfg, to_camera, wv)
+            }
+        };
+
+        let planar =
+            cfg.render_mode == RENDER_MODE_HORIZONTAL || cfg.render_mode == RENDER_MODE_VERTICAL;
+        let unscaled_size_x = quad_size[0];
+        let qsize = if planar {
+            vec3_scale_scalar(quad_size, INV_SQRT2)
+        } else {
+            quad_size
+        };
+        let normal_axis = cross3(right, up);
+        let spherical = if measured {
+            (clamp01(cfg.normal_direction) * HALF_PI).cos()
+                * (if planar { 1.0_f32 } else { INV_SQRT2 })
+        } else {
+            (0.5_f32 * (1.0_f32 - clamp01(cfg.normal_direction))).sqrt()
+        };
+
+        let (offset0, offset1, pivot_offset) = if !measured {
+            let euler = [
+                p.rotation[0] * RAD_TO_DEG * DEG_TO_RAD,
+                p.rotation[1] * RAD_TO_DEG * DEG_TO_RAD,
+                -p.rotation[2] * RAD_TO_DEG * DEG_TO_RAD,
+            ];
+            let rot = quat_from_euler_rad(euler);
+            let eval_off = |local: [f32; 3]| -> [f32; 3] {
+                let o = vec3_scale(quat_mul_vec3(rot, local), scale);
+                [
+                    right[0] * o[0] + up[0] * o[1] + normal_axis[0] * o[2],
+                    right[1] * o[0] + up[1] * o[1] + normal_axis[1] * o[2],
+                    right[2] * o[0] + up[2] * o[1] + normal_axis[2] * o[2],
+                ]
+            };
+            let o0 = eval_off([-0.5 * qsize[0], 0.5 * qsize[1], 0.0]);
+            let o1 = eval_off([0.5 * qsize[0], 0.5 * qsize[1], 0.0]);
+            let piv = if cfg.pivot[0] != 0.0 || cfg.pivot[1] != 0.0 || cfg.pivot[2] != 0.0 {
+                eval_off([
+                    cfg.pivot[0] * qsize[0],
+                    cfg.pivot[1] * qsize[1],
+                    cfg.pivot[2] * qsize[2],
+                ])
+            } else {
+                [0.0; 3]
+            };
+            (o0, o1, piv)
+        } else if planar {
+            let (ps, pc) = (-p.rotation[2]).sin_cos();
+            let eval_planar = |lx: f32, ly: f32| -> [f32; 3] {
+                let rx = (pc * lx - ps * ly) * qsize[0];
+                let ry = (ps * lx + pc * ly) * qsize[1];
+                vec3_scale(
+                    [
+                        right[0] * rx + up[0] * ry,
+                        right[1] * rx + up[1] * ry,
+                        right[2] * rx + up[2] * ry,
+                    ],
+                    scale,
+                )
+            };
+            let o0 = eval_planar(-0.5, 0.5);
+            let o1 = eval_planar(0.5, 0.5);
+            let piv = if cfg.pivot[0] != 0.0 || cfg.pivot[1] != 0.0 || cfg.pivot[2] != 0.0 {
+                let px = cfg.pivot[0] * (pc + ps) * qsize[0];
+                let py = cfg.pivot[1] * (pc - ps) * qsize[1];
+                let pz = cfg.pivot[2] * unscaled_size_x;
+                vec3_scale(
+                    [
+                        right[0] * px + up[0] * py - normal_axis[0] * pz,
+                        right[1] * px + up[1] * py - normal_axis[1] * pz,
+                        right[2] * px + up[2] * py - normal_axis[2] * pz,
+                    ],
+                    scale,
+                )
+            } else {
+                [0.0; 3]
+            };
+            (o0, o1, piv)
+        } else {
+            let z_only = p.rotation[0] == 0.0 && p.rotation[1] == 0.0;
+            let (zs, zc) = if z_only {
+                (-p.rotation[2]).sin_cos()
+            } else {
+                (0.0, 1.0)
+            };
+            let neg_rot = if z_only {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                quat_from_euler_rad([
+                    -p.rotation[0] * RAD_TO_DEG * DEG_TO_RAD,
+                    -p.rotation[1] * RAD_TO_DEG * DEG_TO_RAD,
+                    -p.rotation[2] * RAD_TO_DEG * DEG_TO_RAD,
+                ])
+            };
+            let hierarchy_local = (flags & BUILD_FLAG_HIERARCHY_LOCAL) != 0;
+            let eval_measured = |local: [f32; 3]| -> [f32; 3] {
+                let sized = [
+                    local[0] * qsize[0],
+                    local[1] * qsize[1],
+                    local[2] * qsize[0],
+                ];
+                let r_neg = if z_only {
+                    [
+                        zc * sized[0] - zs * sized[1],
+                        zs * sized[0] + zc * sized[1],
+                        sized[2],
+                    ]
+                } else {
+                    quat_mul_vec3(neg_rot, sized)
+                };
+                match cfg.alignment {
+                    ALIGN_VIEW => vec3_scale(
+                        [
+                            right[0] * r_neg[0] + up[0] * r_neg[1] - view.forward[0] * r_neg[2],
+                            right[1] * r_neg[0] + up[1] * r_neg[1] - view.forward[1] * r_neg[2],
+                            right[2] * r_neg[0] + up[2] * r_neg[1] - view.forward[2] * r_neg[2],
+                        ],
+                        scale,
+                    ),
+                    ALIGN_LOCAL => {
+                        if hierarchy_local {
+                            mat_mul_vec(&cfg.local_frame, r_neg)
+                        } else {
+                            vec3_scale(quat_mul_vec3(cfg.system_rotation, r_neg), scale)
+                        }
+                    }
+                    ALIGN_WORLD => vec3_scale(r_neg, scale),
+                    _ => {
+                        let s = vec3_scale(r_neg, scale);
+                        [
+                            right[0] * s[0] + up[0] * s[1] + normal_axis[0] * s[2],
+                            right[1] * s[0] + up[1] * s[1] + normal_axis[1] * s[2],
+                            right[2] * s[0] + up[2] * s[1] + normal_axis[2] * s[2],
+                        ]
+                    }
+                }
+            };
+            let o0 = eval_measured([-0.5, 0.5, 0.0]);
+            let o1 = eval_measured([0.5, 0.5, 0.0]);
+            let piv = if cfg.pivot[0] != 0.0 || cfg.pivot[1] != 0.0 || cfg.pivot[2] != 0.0 {
+                eval_measured(cfg.pivot)
+            } else {
+                [0.0; 3]
+            };
+            (o0, o1, piv)
+        };
+
+        let o2 = vec3_neg(offset0);
+        let o3 = vec3_neg(offset1);
+        let base_pos = vec3_add(position, pivot_offset);
+        let p0 = vec3_add(base_pos, offset0);
+        let p1 = vec3_add(base_pos, offset1);
+        let p2 = vec3_add(base_pos, o2);
+        let p3 = vec3_add(base_pos, o3);
+
+        corner_uvs_buf = [
+            [uv_rect[0], uv_rect[1] + uv_rect[3], 0.0, 0.0],
+            [uv_rect[0] + uv_rect[2], uv_rect[1] + uv_rect[3], 0.0, 0.0],
+            [uv_rect[0] + uv_rect[2], uv_rect[1], 0.0, 0.0],
+            [uv_rect[0], uv_rect[1], 0.0, 0.0],
+        ];
+
+        unsafe {
+            let p_out = outputs.positions.add(v0);
+            *p_out = p0;
+            *p_out.add(1) = p1;
+            *p_out.add(2) = p2;
+            *p_out.add(3) = p3;
+
+            if write_normals || write_tangents {
+                let diag0 = if measured && !planar {
+                    vec3_add(offset0, pivot_offset)
+                } else {
+                    offset0
+                };
+                let diag1 = if measured && !planar {
+                    vec3_add(offset1, pivot_offset)
+                } else {
+                    offset1
+                };
+                let (flat, tangent) = quad_frame(diag0, diag1);
+                if write_normals {
+                    let n_out = outputs.normals.add(v0);
+                    if spherical == 0.0 {
+                        *n_out = flat;
+                        *n_out.add(1) = flat;
+                        *n_out.add(2) = flat;
+                        *n_out.add(3) = flat;
+                    } else {
+                        let flat_w = vec3_scale_scalar(flat, 1.0_f32 - spherical);
+                        let (sd0, sd1, sd2, sd3) = if measured {
+                            let d0 = vec3_normalize(diag0);
+                            let d1 = vec3_normalize(diag1);
+                            (d0, d1, vec3_neg(d0), vec3_neg(d1))
+                        } else {
+                            (
+                                vec3_normalize(offset0),
+                                vec3_normalize(offset1),
+                                vec3_normalize(o2),
+                                vec3_normalize(o3),
+                            )
+                        };
+                        *n_out = vec3_add(flat_w, vec3_scale_scalar(sd0, spherical));
+                        *n_out.add(1) = vec3_add(flat_w, vec3_scale_scalar(sd1, spherical));
+                        *n_out.add(2) = vec3_add(flat_w, vec3_scale_scalar(sd2, spherical));
+                        *n_out.add(3) = vec3_add(flat_w, vec3_scale_scalar(sd3, spherical));
+                    }
+                }
+                if write_tangents {
+                    let t4 = [tangent[0], tangent[1], tangent[2], -1.0_f32];
+                    let t_out = outputs.tangents.add(v0);
+                    *t_out = t4;
+                    *t_out.add(1) = t4;
+                    *t_out.add(2) = t4;
+                    *t_out.add(3) = t4;
+                }
+            }
+            if write_colors {
+                let c_out = outputs.colors.add(v0);
+                *c_out = color;
+                *c_out.add(1) = color;
+                *c_out.add(2) = color;
+                *c_out.add(3) = color;
+            }
+            if fast_uv && !outputs.uvs[0].is_null() {
+                let u_out = outputs.uvs[0].add(v0);
+                *u_out = corner_uvs_buf[0];
+                *u_out.add(1) = corner_uvs_buf[1];
+                *u_out.add(2) = corner_uvs_buf[2];
+                *u_out.add(3) = corner_uvs_buf[3];
+            }
+        }
+    }
+
+    // Quad indices: (v0, v0+1, v0+2, v0, v0+2, v0+3).
+    unsafe {
+        let idx_out = outputs.indices.add(i0);
+        let s = v0 as i32;
+        *idx_out = s;
+        *idx_out.add(1) = s + 1;
+        *idx_out.add(2) = s + 2;
+        *idx_out.add(3) = s;
+        *idx_out.add(4) = s + 2;
+        *idx_out.add(5) = s + 3;
+    }
+
+    if !fast_uv {
+        let next_uv = if (flags & BUILD_FLAG_NEED_NEXT_UV) != 0 {
+            let (nuv, _) = frame_rect(ctx, p, age01, local_vel, 1);
+            apply_flip_uv(nuv, flip_u, flip_v)
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        };
+        let wv = get_world_vel();
+        unsafe {
+            write_particle_streams(
+                ctx,
+                p,
+                particle_index,
+                v0,
+                4,
+                position,
+                stream_size,
+                wv,
+                age01,
+                anim_frame,
+                next_uv,
+                corner_uvs_buf.as_ptr(),
+                corner_colors_buf.as_ptr(),
+                color,
+                None,
+                &outputs.uvs,
+            );
+        }
+    }
+
+    let extent = 0.5_f32 * size[0].abs().max(size[1].abs().max(size[2].abs()));
+    let ext = [extent, extent, extent];
+    (vec3_sub(position, ext), vec3_add(position, ext))
+}
+
+fn compute_freeform(
+    cfg: &NativeParticleBuildConfig,
+    position: [f32; 3],
+    size: [f32; 3],
+    emitter_scale: [f32; 3],
+    stretch_velocity: [f32; 3],
+    speed: f32,
+    rotation: f32,
+) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 4]) {
+    let view = &cfg.view;
+    let measured = (cfg.flags & BUILD_FLAG_MEASURED) != 0;
+    let to_camera = if view.orthographic != 0 {
+        vec3_neg(view.forward)
+    } else {
+        vec3_normalize(vec3_sub(view.position, position))
+    };
+    if !(speed > 0.0) {
+        let rest = if (cfg.flags & BUILD_FLAG_BAKING) != 0 {
+            [f32::NAN, f32::NAN, f32::NAN]
+        } else {
+            position
+        };
+        return (
+            rest,
+            rest,
+            rest,
+            rest,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+        );
+    }
+    let right = vec3_normalize(cross3(view.up, to_camera));
+    let up = cross3(to_camera, right);
+    let mut angle = rotation;
+    if (cfg.flags & BUILD_FLAG_ROTATE_WITH_STRETCH) != 0 {
+        angle += stretch_angle(stretch_velocity, right, up, emitter_scale[1]);
+    }
+    let (sin, cos) = angle.sin_cos();
+    let sv_mag = vec3_mag(stretch_velocity);
+    let direction = [
+        stretch_velocity[0] / sv_mag,
+        stretch_velocity[1] / sv_mag,
+        stretch_velocity[2] / sv_mag,
+    ];
+    let mut length = size[1]
+        * (if measured {
+            emitter_scale[0]
+        } else {
+            emitter_scale[0].abs()
+        })
+        * cfg.length_scale
+        + speed * cfg.velocity_scale;
+    if measured {
+        length = length.abs();
+    }
+    let along = if size[1] != 0.0 {
+        length / size[1] - 1.0_f32
+    } else {
+        0.0
+    };
+    let pivot_depth = vec3_scale_scalar(to_camera, -cfg.pivot[2] * size[0]);
+    let offset_fn = |x: f32, y: f32| -> [f32; 3] {
+        let lx = (x * 0.5_f32 - cfg.pivot[0]) * size[0];
+        let ly = (y * 0.5_f32 + cfg.pivot[1]) * size[1];
+        let rx = (cos * lx - sin * ly) * emitter_scale[0];
+        let ry = (sin * lx + cos * ly) * emitter_scale[1];
+        let off = [
+            right[0] * rx + up[0] * ry + pivot_depth[0],
+            right[1] * rx + up[1] * ry + pivot_depth[1],
+            right[2] * rx + up[2] * ry + pivot_depth[2],
+        ];
+        vec3_add(
+            off,
+            vec3_scale_scalar(direction, dot3(direction, off) * along),
+        )
+    };
+    let o0 = offset_fn(1.0, 1.0);
+    let o1 = offset_fn(-1.0, 1.0);
+    let o2 = offset_fn(-1.0, -1.0);
+    let o3 = offset_fn(1.0, -1.0);
+    let (normal, tangent) = quad_frame(o0, o1);
+    (
+        vec3_add(position, o0),
+        vec3_add(position, o1),
+        vec3_add(position, o2),
+        vec3_add(position, o3),
+        normal,
+        [tangent[0], tangent[1], tangent[2], -1.0_f32],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Mesh-particle geometry math (PseudoInverseTranspose3x3, CofactorMatrix, AddMesh)
+// ---------------------------------------------------------------------------
+
+/// Exact mirror of `ParticleSystemRenderer.Geometry.PseudoInverseTranspose3x3`.
+fn pseudo_inverse_transpose_3x3(m: &[f32; 16]) -> [f32; 16] {
+    const SINGULAR_REL_TOL: f64 = 1e-6;
+    // Row-major mu[r*3 + c] from column-major m[c*4 + r].
+    let mut mu = [0.0_f64; 9];
+    let mut m_max = 0.0_f64;
+    for r in 0..3 {
+        for c in 0..3 {
+            let v = m[c * 4 + r] as f64;
+            mu[r * 3 + c] = v;
+            let av = v.abs();
+            if av > m_max {
+                m_max = av;
+            }
+        }
+    }
+    if !(m_max > 0.0) || !m_max.is_finite() {
+        return [0.0; 16];
+    }
+    let inv_max = 1.0 / m_max;
+    let mut sum_sq = 0.0_f64;
+    for v in mu.iter_mut() {
+        let s = *v * inv_max;
+        *v = s;
+        sum_sq += s * s;
+    }
+    let rms_scaled = (sum_sq / 3.0).sqrt();
+    let rms = m_max * rms_scaled;
+    if !(rms > 0.0) || !rms.is_finite() {
+        return [0.0; 16];
+    }
+    let inv_rms_scaled = 1.0 / rms_scaled;
+    for v in mu.iter_mut() {
+        *v *= inv_rms_scaled;
+    }
+    let inv_rms = 1.0 / rms;
+
+    let c00 = mu[4] * mu[8] - mu[5] * mu[7];
+    let c01 = mu[5] * mu[6] - mu[3] * mu[8];
+    let c02 = mu[3] * mu[7] - mu[4] * mu[6];
+    let det = mu[0] * c00 + mu[1] * c01 + mu[2] * c02;
+    if det.abs() > SINGULAR_REL_TOL && det.is_finite() {
+        let c10 = mu[2] * mu[7] - mu[1] * mu[8];
+        let c11 = mu[0] * mu[8] - mu[2] * mu[6];
+        let c12 = mu[1] * mu[6] - mu[0] * mu[7];
+        let c20 = mu[1] * mu[5] - mu[2] * mu[4];
+        let c21 = mu[2] * mu[3] - mu[0] * mu[5];
+        let c22 = mu[0] * mu[4] - mu[1] * mu[3];
+        let scale = inv_rms / det;
+        return [
+            (c00 * scale) as f32,
+            (c10 * scale) as f32,
+            (c20 * scale) as f32,
+            0.0,
+            (c01 * scale) as f32,
+            (c11 * scale) as f32,
+            (c21 * scale) as f32,
+            0.0,
+            (c02 * scale) as f32,
+            (c12 * scale) as f32,
+            (c22 * scale) as f32,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ];
+    }
+
+    // Jacobi SVD fallback on A = Mu^T * Mu.
+    let mut a = [0.0_f64; 9];
+    for i in 0..3 {
+        for j in i..3 {
+            let sum = mu[i] * mu[j] + mu[3 + i] * mu[3 + j] + mu[6 + i] * mu[6 + j];
+            a[i * 3 + j] = sum;
+            a[j * 3 + i] = sum;
+        }
+    }
+    let mut vec = [0.0_f64; 9];
+    vec[0] = 1.0;
+    vec[4] = 1.0;
+    vec[8] = 1.0;
+    for _ in 0..12 {
+        let (mut p, mut q) = (0usize, 1usize);
+        let mut best = a[1].abs();
+        let a02 = a[2].abs();
+        if a02 > best {
+            best = a02;
+            p = 0;
+            q = 2;
+        }
+        let a12 = a[5].abs();
+        if a12 > best {
+            best = a12;
+            p = 1;
+            q = 2;
+        }
+        let apq = a[p * 3 + q];
+        let app = a[p * 3 + p];
+        let aqq = a[q * 3 + q];
+        if best <= 1e-15_f64 * (app.abs() + aqq.abs()) {
+            break;
+        }
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+        a[p * 3 + p] = app - t * apq;
+        a[q * 3 + q] = aqq + t * apq;
+        a[p * 3 + q] = 0.0;
+        a[q * 3 + p] = 0.0;
+        let r = 3 - p - q;
+        let arp = a[r * 3 + p];
+        let arq = a[r * 3 + q];
+        let np = c * arp - s * arq;
+        let nq = s * arp + c * arq;
+        a[r * 3 + p] = np;
+        a[p * 3 + r] = np;
+        a[r * 3 + q] = nq;
+        a[q * 3 + r] = nq;
+        for row in 0..3 {
+            let vp = vec[row * 3 + p];
+            let vq = vec[row * 3 + q];
+            vec[row * 3 + p] = c * vp - s * vq;
+            vec[row * 3 + q] = s * vp + c * vq;
+        }
+    }
+
+    const THR2: f64 = SINGULAR_REL_TOL * SINGULAR_REL_TOL;
+    let mut res = [0.0_f32; 16];
+    res[15] = 1.0;
+    for k in 0..3 {
+        let vx = vec[k];
+        let vy = vec[3 + k];
+        let vz = vec[6 + k];
+        let mut bx = mu[0] * vx + mu[1] * vy + mu[2] * vz;
+        let mut by = mu[3] * vx + mu[4] * vy + mu[5] * vz;
+        let mut bz = mu[6] * vx + mu[7] * vy + mu[8] * vz;
+        let s2 = bx * bx + by * by + bz * bz;
+        if !(s2 > THR2) {
+            continue;
+        }
+        let w = inv_rms / s2;
+        bx *= w;
+        by *= w;
+        bz *= w;
+        res[0] += (bx * vx) as f32;
+        res[4] += (bx * vy) as f32;
+        res[8] += (bx * vz) as f32;
+        res[1] += (by * vx) as f32;
+        res[5] += (by * vy) as f32;
+        res[9] += (by * vz) as f32;
+        res[2] += (bz * vx) as f32;
+        res[6] += (bz * vy) as f32;
+        res[10] += (bz * vz) as f32;
+    }
+    res
+}
+
+fn cofactor_matrix(m: &[f32; 16]) -> [f32; 16] {
+    // Column-major: m[col * 4 + row]
+    let m00 = m[0];
+    let m10 = m[1];
+    let m20 = m[2];
+    let m01 = m[4];
+    let m11 = m[5];
+    let m21 = m[6];
+    let m02 = m[8];
+    let m12 = m[9];
+    let m22 = m[10];
+    let c00 = m11 * m22 - m12 * m21;
+    let c01 = m12 * m20 - m10 * m22;
+    let c02 = m10 * m21 - m11 * m20;
+    let c10 = m02 * m21 - m01 * m22;
+    let c11 = m00 * m22 - m02 * m20;
+    let c12 = m01 * m20 - m00 * m21;
+    let c20 = m01 * m12 - m02 * m11;
+    let c21 = m02 * m10 - m00 * m12;
+    let c22 = m00 * m11 - m01 * m10;
+    let det = m00 * c00 + m01 * c01 + m02 * c02;
+    let sign = if det < 0.0 { -1.0_f32 } else { 1.0_f32 };
+    [
+        c00 * sign,
+        c10 * sign,
+        c20 * sign,
+        0.0,
+        c01 * sign,
+        c11 * sign,
+        c21 * sign,
+        0.0,
+        c02 * sign,
+        c12 * sign,
+        c22 * sign,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn emit_mesh_particle(
+    ctx: &BuildContext,
+    p: &NativeParticle,
+    particle_index: usize,
+    draw_index: usize,
+    sm: &NativeSourceMesh,
+    v0: usize,
+    i0: usize,
+    outputs: &NativeParticleMeshOutputs,
+) -> ([f32; 3], [f32; 3]) {
+    let cfg = ctx.cfg;
+    let flags = cfg.flags;
+    let measured = (flags & BUILD_FLAG_MEASURED) != 0;
+    let view = &cfg.view;
+    let scale = cfg.emitter_scale;
+    let age01 = particle_age01(p);
+    let local_vel = vec3_add(p.velocity, p.animated_velocity);
+    let world_vel = mat_mul_vec(&cfg.to_world, local_vel);
+    let position = mat_mul_point3x4(&cfg.to_world, p.position);
+    let stream_size = current_size_3d(ctx, p, age01, local_vel);
+    let size = vec3_scale(stream_size, scale);
+    let color = current_color(ctx, p, age01, local_vel);
+    let (mut uv_rect, anim_frame) = frame_rect(ctx, p, age01, local_vel, 0);
+    let (flip_u, flip_v, flip_w) = eval_flip(cfg, p.random_seed, true);
+    if !measured {
+        uv_rect = apply_flip_uv(uv_rect, flip_u, flip_v);
+    }
+
+    let rotation_3d = (flags & BUILD_FLAG_HAS_3D_ROTATIONS) != 0;
+    let mesh_rot = if rotation_3d || p.rotation[0] != 0.0 || p.rotation[1] != 0.0 {
+        quat_from_euler_rad([
+            p.rotation[0] * RAD_TO_DEG * DEG_TO_RAD,
+            p.rotation[1] * RAD_TO_DEG * DEG_TO_RAD,
+            p.rotation[2] * RAD_TO_DEG * DEG_TO_RAD,
+        ])
+    } else {
+        quat_angle_axis(p.rotation[2] * RAD_TO_DEG, p.axis_of_rotation)
+    };
+    let mesh_size = if measured {
+        [
+            if flip_u {
+                -stream_size[0]
+            } else {
+                stream_size[0]
+            },
+            if flip_v {
+                -stream_size[1]
+            } else {
+                stream_size[1]
+            },
+            if flip_w {
+                -stream_size[2]
+            } else {
+                stream_size[2]
+            },
+        ]
+    } else {
+        stream_size
+    };
+
+    let orientation = match cfg.alignment {
+        ALIGN_VIEW => quat_look_rotation(view.forward, view.up),
+        ALIGN_LOCAL => [0.0, 0.0, 0.0, 1.0],
+        ALIGN_FACING => quat_look_rotation(vec3_sub(position, view.position), view.up),
+        ALIGN_VELOCITY if vec3_sqr_mag(world_vel) > 1e-10_f32 => {
+            quat_look_rotation(world_vel, [0.0, 1.0, 0.0])
+        }
+        _ => [0.0, 0.0, 0.0, 1.0],
+    };
+
+    let linear = if cfg.alignment == ALIGN_LOCAL {
+        mat_mul_4x4(
+            &mat_mul_4x4(&cfg.local_frame, &mat_from_quat(mesh_rot)),
+            &mat_scale(mesh_size),
+        )
+    } else if measured {
+        let a = mat_mul_4x4(&mat_from_quat(orientation), &mat_scale(scale));
+        let b = mat_mul_4x4(&mat_from_quat(mesh_rot), &mat_scale(mesh_size));
+        mat_mul_4x4(&a, &b)
+    } else {
+        let q = quat_mul(orientation, mesh_rot);
+        mat_mul_4x4(
+            &mat_mul_4x4(&mat_scale(scale), &mat_from_quat(q)),
+            &mat_scale(mesh_size),
+        )
+    };
+
+    if (flags & BUILD_FLAG_WRITE_BAKE_META) != 0 {
+        if !outputs.particle_first.is_null() {
+            unsafe { *outputs.particle_first.add(draw_index) = v0 as i32 };
+        }
+        if !outputs.particle_first_index.is_null() {
+            unsafe { *outputs.particle_first_index.add(draw_index) = i0 as i32 };
+        }
+        if !outputs.particle_centres.is_null() {
+            unsafe { *outputs.particle_centres.add(draw_index) = position };
+        }
+        if !outputs.particle_transforms.is_null() {
+            unsafe { *outputs.particle_transforms.add(draw_index) = linear };
+        }
+    }
+
+    let n = sm.vertex_count as usize;
+    if n > 0 {
+        let normal_mat = if measured {
+            pseudo_inverse_transpose_3x3(&linear)
+        } else {
+            cofactor_matrix(&linear)
+        };
+        let mut origin = position;
+        if measured && (cfg.pivot[0] != 0.0 || cfg.pivot[1] != 0.0 || cfg.pivot[2] != 0.0) {
+            let off = [
+                cfg.pivot[0] * sm.bounds_size[0],
+                cfg.pivot[1] * sm.bounds_size[1],
+                -cfg.pivot[2] * sm.bounds_size[2],
+            ];
+            origin = vec3_add(origin, mat_mul_vec(&linear, off));
+        }
+
+        let write_normals = (flags & BUILD_FLAG_STREAM_NORMALS) != 0 && !outputs.normals.is_null();
+        let write_tangents =
+            (flags & BUILD_FLAG_STREAM_TANGENTS) != 0 && !outputs.tangents.is_null();
+        let write_colors = (flags & BUILD_FLAG_STREAM_COLORS) != 0 && !outputs.colors.is_null();
+        let fast_uv = (flags & BUILD_FLAG_FAST_DEFAULT_UV) != 0;
+        let mesh_uv1 = (flags & BUILD_FLAG_MESH_UV1) != 0;
+        let tint = [
+            color[0] as f32 / 255.0_f32,
+            color[1] as f32 / 255.0_f32,
+            color[2] as f32 / 255.0_f32,
+            color[3] as f32 / 255.0_f32,
+        ];
+        let fallback_normal = vec3_neg(view.forward);
+        let src_uv0 = sm.uvs[0];
+        let src_uv0_len = sm.uv_lens[0] as usize;
+        let src_uv1 = sm.uvs[1];
+        let src_uv1_len = sm.uv_lens[1] as usize;
+
+        // If custom streams need base UV or base Color, we write base UVs into uv0 (or a small buffer)
+        // before running write_particle_streams. When fast_uv is true, uv0 is final directly.
+        let uv0_dst = outputs.uvs[0];
+        let uv1_dst = outputs.uvs[1];
+
+        for v in 0..n {
+            let dst_v = v0 + v;
+            let sv = unsafe { *sm.vertices.add(v) };
+            unsafe { *outputs.positions.add(dst_v) = vec3_add(origin, mat_mul_vec(&linear, sv)) };
+
+            if write_normals {
+                let nrm = if !sm.normals.is_null() && v < sm.normal_count as usize {
+                    let nv = mat_mul_vec(&normal_mat, unsafe { *sm.normals.add(v) });
+                    if measured {
+                        safe_normalize(nv)
+                    } else {
+                        vec3_normalize(nv)
+                    }
+                } else {
+                    fallback_normal
+                };
+                unsafe { *outputs.normals.add(dst_v) = nrm };
+            }
+
+            if write_tangents {
+                let tan = if !sm.tangents.is_null() && v < sm.tangent_count as usize {
+                    unsafe { *sm.tangents.add(v) }
+                } else {
+                    [1.0, 0.0, 0.0, -1.0]
+                };
+                let tv = [tan[0], tan[1], tan[2]];
+                let dir = if measured {
+                    safe_normalize(mat_mul_vec(&normal_mat, tv))
+                } else {
+                    vec3_normalize(mat_mul_vec(&linear, tv))
+                };
+                unsafe { *outputs.tangents.add(dst_v) = [dir[0], dir[1], dir[2], tan[3]] };
+            }
+
+            let out_col = if !sm.colors.is_null() && v < sm.color_count as usize {
+                let sc = unsafe { *sm.colors.add(v) };
+                color32_from_color_round_even([
+                    (sc[0] as f32 / 255.0_f32) * tint[0],
+                    (sc[1] as f32 / 255.0_f32) * tint[1],
+                    (sc[2] as f32 / 255.0_f32) * tint[2],
+                    (sc[3] as f32 / 255.0_f32) * tint[3],
+                ])
+            } else {
+                color
+            };
+            if write_colors {
+                unsafe { *outputs.colors.add(dst_v) = out_col };
+            }
+
+            let t = if !src_uv0.is_null() && v < src_uv0_len {
+                unsafe { *src_uv0.add(v) }
+            } else {
+                [0.0; 4]
+            };
+            let mapped_uv = [
+                uv_rect[0] + t[0] * uv_rect[2],
+                uv_rect[1] + t[1] * uv_rect[3],
+                0.0,
+                0.0,
+            ];
+            if !uv0_dst.is_null() {
+                unsafe { *uv0_dst.add(dst_v) = mapped_uv };
+            }
+            if fast_uv && mesh_uv1 && !uv1_dst.is_null() {
+                let u1 = if !src_uv1.is_null() && v < src_uv1_len {
+                    unsafe { *src_uv1.add(v) }
+                } else {
+                    [0.0; 4]
+                };
+                unsafe { *uv1_dst.add(dst_v) = u1 };
+            }
+        }
+
+        // Write indices for this particle's mesh instance.
+        let idx_count = sm.index_count as usize;
+        if idx_count > 0 && !sm.indices.is_null() {
+            let dst_idx = unsafe { outputs.indices.add(i0) };
+            let v0_i32 = v0 as i32;
+            for k in 0..idx_count {
+                unsafe { *dst_idx.add(k) = v0_i32 + *sm.indices.add(k) };
+            }
+        }
+
+        if !fast_uv {
+            let next_uv = if (flags & BUILD_FLAG_NEED_NEXT_UV) != 0 {
+                let (nuv, _) = frame_rect(ctx, p, age01, local_vel, 1);
+                if !measured {
+                    apply_flip_uv(nuv, flip_u, flip_v)
+                } else {
+                    nuv
+                }
+            } else {
+                [0.0, 0.0, 1.0, 1.0]
+            };
+            // Note: uv0_dst holds mapped base UVs; if uv0_dst is null we pass null.
+            let base_uv_ptr = if !uv0_dst.is_null() {
+                unsafe { uv0_dst.add(v0) as *const [f32; 4] }
+            } else {
+                std::ptr::null()
+            };
+            let col_ptr = if write_colors {
+                unsafe { outputs.colors.add(v0) as *const [u8; 4] }
+            } else {
+                std::ptr::null()
+            };
+            unsafe {
+                write_particle_streams(
+                    ctx,
+                    p,
+                    particle_index,
+                    v0,
+                    n,
+                    position,
+                    stream_size,
+                    world_vel,
+                    age01,
+                    anim_frame,
+                    next_uv,
+                    base_uv_ptr,
+                    col_ptr,
+                    color,
+                    Some(sm),
+                    &outputs.uvs,
+                );
+            }
+        }
+    }
+
+    let extent = 0.5_f32 * size[0].abs().max(size[1].abs().max(size[2].abs()));
+    let ext = [extent, extent, extent];
+    (vec3_sub(position, ext), vec3_add(position, ext))
+}
+
+// ---------------------------------------------------------------------------
+// Trail & Ribbon geometry builder (`build_trails`)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_trail_streams(
+    streams: &[u8],
+    uv_channel_count: usize,
+    first: usize,
+    next: [f32; 3],
+    previous: [f32; 3],
+    percent: f32,
+    width: f32,
+    base_uvs: [[f32; 4]; 2],
+    color: [u8; 4],
+    uv_ptrs: &[*mut [f32; 4]; 8],
+) {
+    let channels = uv_channel_count.min(8);
+    if channels == 0 {
+        return;
+    }
+    for k in 0..2 {
+        let vertex = first + k;
+        let mut packed = [[0.0_f32; 4]; 8];
+        let mut cursor = 0usize;
+        for &stream in streams {
+            let count = stream_width(stream);
+            if count == 0 {
+                continue;
+            }
+            let value = match stream {
+                STREAM_UV => base_uvs[k],
+                STREAM_NEXT_TRAIL_CENTER => [next[0], next[1], next[2], 0.0],
+                STREAM_PREV_TRAIL_CENTER => [previous[0], previous[1], previous[2], 0.0],
+                STREAM_PERCENTAGE_ALONG_TRAIL => [percent, 0.0, 0.0, 0.0],
+                STREAM_TRAIL_WIDTH => [width, 0.0, 0.0, 0.0],
+                STREAM_COLOR_PACKED_TWO_FLOATS => [
+                    color[0] as f32 + color[1] as f32 * (0.999_f32 / 255.0_f32),
+                    color[2] as f32 + color[3] as f32 * (0.999_f32 / 255.0_f32),
+                    0.0,
+                    0.0,
+                ],
+                _ => [0.0; 4],
+            };
+            for c in 0..count {
+                let ch = cursor >> 2;
+                if ch < 8 {
+                    packed[ch][cursor & 3] = value[c];
+                }
+                cursor += 1;
+            }
+        }
+        for ch in 0..channels {
+            let dst = uv_ptrs[ch];
+            if !dst.is_null() {
+                unsafe { *dst.add(vertex) = packed[ch] };
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_trails_impl(
+    trails: &[NativeTrailInput],
+    all_points: &[[f32; 3]],
+    all_times: &[f32],
+    ribbon_widths: &[f32],
+    ribbon_colors: &[[u8; 4]],
+    cfg: &NativeTrailBuildConfig,
+    keys: &[NativeKeyframe],
+    color_keys: &[NativeGradientColorKey],
+    alpha_keys: &[NativeGradientAlphaKey],
+    streams: &[u8],
+    outputs: &NativeParticleMeshOutputs,
+) -> NativeParticleMeshResult {
+    let flags = cfg.flags;
+    let measured = (flags & TRAIL_FLAG_MEASURED) != 0;
+    let linear = (flags & TRAIL_FLAG_LINEAR) != 0;
+    let world_space = (flags & TRAIL_FLAG_WORLD_SPACE) != 0;
+    let sim_world = (flags & TRAIL_FLAG_SIM_WORLD) != 0;
+    let size_affects_width = (flags & TRAIL_FLAG_SIZE_AFFECTS_WIDTH) != 0;
+    let write_normals = (flags & TRAIL_FLAG_STREAM_NORMALS) != 0 && !outputs.normals.is_null();
+    let write_tangents = (flags & TRAIL_FLAG_STREAM_TANGENTS) != 0 && !outputs.tangents.is_null();
+    let write_colors = (flags & TRAIL_FLAG_STREAM_COLORS) != 0 && !outputs.colors.is_null();
+    let fast_uv = (flags & TRAIL_FLAG_FAST_DEFAULT_UV) != 0;
+    let view = &cfg.view;
+
+    let mut vertex_count = 0usize;
+    let mut index_count = 0usize;
+    let v_cap = outputs.vertex_capacity as usize;
+    let i_cap = outputs.index_capacity as usize;
+
+    let mut min_pt = [f32::MAX, f32::MAX, f32::MAX];
+    let mut max_pt = [-f32::MAX, -f32::MAX, -f32::MAX];
+
+    SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let s = &mut *guard;
+        for trail in trails {
+            let p_cnt = trail.point_count as usize;
+            if p_cnt == 0 {
+                continue;
+            }
+            let p_off = trail.point_offset as usize;
+            if p_off.saturating_add(p_cnt) > all_points.len() {
+                continue;
+            }
+            let t_points = &all_points[p_off..p_off + p_cnt];
+            let ribbon = (trail.flags & TRAIL_INPUT_RIBBON) != 0;
+            let orphan = (trail.flags & TRAIL_INPUT_ORPHAN) != 0;
+
+            s.trail_points.clear();
+            s.trail_widths.clear();
+            s.trail_colors.clear();
+
+            let push_pt = |pts: &mut Vec<[f32; 3]>,
+                           ws: &mut Vec<f32>,
+                           cs: &mut Vec<[u8; 4]>,
+                           pt: [f32; 3],
+                           w: f32,
+                           c: [u8; 4]| {
+                if ribbon
+                    && !pts.is_empty()
+                    && vec3_sqr_mag(vec3_sub(pt, *pts.last().unwrap())) <= 1e-12_f32
+                {
+                    return;
+                }
+                pts.push(pt);
+                ws.push(w);
+                cs.push(c);
+            };
+
+            let head_src = if measured && world_space && !sim_world && orphan {
+                t_points[p_cnt - 1]
+            } else {
+                trail.head
+            };
+            let head = mat_mul_point3x4(&cfg.to_world, head_src);
+            push_pt(
+                &mut s.trail_points,
+                &mut s.trail_widths,
+                &mut s.trail_colors,
+                head,
+                trail.width,
+                trail.color,
+            );
+
+            if measured && !ribbon {
+                for i in (0..p_cnt).rev() {
+                    let pt = mat_mul_point3x4(&cfg.to_world, t_points[i]);
+                    push_pt(
+                        &mut s.trail_points,
+                        &mut s.trail_widths,
+                        &mut s.trail_colors,
+                        pt,
+                        trail.width,
+                        trail.color,
+                    );
+                }
+                if s.trail_points.len() >= 3 && p_off.saturating_add(2) <= all_times.len() {
+                    let oldest = all_times[p_off];
+                    let denom = all_times[p_off + 1] - oldest;
+                    if denom > 0.0 {
+                        let lerp_t = clamp01(
+                            (((cfg.trail_time - oldest as f64) as f32) - trail.lifetime) / denom,
+                        );
+                        let last_i = s.trail_points.len() - 1;
+                        let a = s.trail_points[last_i];
+                        let b = s.trail_points[last_i - 1];
+                        s.trail_points[last_i] = vec3_lerp_unclamped(a, b, lerp_t);
+                    }
+                }
+            } else {
+                let mut newer_time = trail.head_time;
+                let cutoff = (cfg.trail_time as f32) - trail.lifetime;
+                let r_off = trail.ribbon_offset as usize;
+                for i in (0..p_cnt).rev() {
+                    let pt = mat_mul_point3x4(&cfg.to_world, t_points[i]);
+                    if !ribbon && p_off + i < all_times.len() && all_times[p_off + i] < cutoff {
+                        let ti = all_times[p_off + i];
+                        if newer_time > ti {
+                            let prev = *s.trail_points.last().unwrap();
+                            let lerped =
+                                vec3_lerp_unclamped(pt, prev, (cutoff - ti) / (newer_time - ti));
+                            push_pt(
+                                &mut s.trail_points,
+                                &mut s.trail_widths,
+                                &mut s.trail_colors,
+                                lerped,
+                                trail.width,
+                                trail.color,
+                            );
+                        }
+                        break;
+                    }
+                    let (w, c) = if ribbon
+                        && r_off + i < ribbon_widths.len()
+                        && r_off + i < ribbon_colors.len()
+                    {
+                        (ribbon_widths[r_off + i], ribbon_colors[r_off + i])
+                    } else {
+                        (trail.width, trail.color)
+                    };
+                    push_pt(
+                        &mut s.trail_points,
+                        &mut s.trail_widths,
+                        &mut s.trail_colors,
+                        pt,
+                        w,
+                        c,
+                    );
+                    if p_off + i < all_times.len() {
+                        newer_time = all_times[p_off + i];
+                    }
+                }
+            }
+
+            let n_pts = s.trail_points.len();
+            if n_pts < 2 {
+                continue;
+            }
+            let needed_v = vertex_count + n_pts * 2;
+            let needed_i = index_count + (n_pts - 1) * 6;
+            if needed_v > v_cap || needed_i > i_cap {
+                break;
+            }
+
+            s.trail_distances.clear();
+            let mut total = 0.0_f32;
+            s.trail_distances.push(0.0);
+            for i in 1..n_pts {
+                total += vec3_mag(vec3_sub(s.trail_points[i], s.trail_points[i - 1]));
+                s.trail_distances.push(total);
+            }
+
+            s.trail_sides.clear();
+            if measured {
+                let dir_cutoff = if n_pts > 2 { 1e-5_f32 } else { 1e-30_f32 };
+                let mut has_prev_dir = false;
+                let mut prev_dir = [0.0_f32; 3];
+                for i in 0..n_pts - 1 {
+                    let mut dir = vec3_sub(s.trail_points[i], s.trail_points[i + 1]);
+                    let mut has_dir = vec3_sqr_mag(dir) >= dir_cutoff;
+                    if !has_dir && i + 2 < n_pts {
+                        dir = vec3_sub(s.trail_points[i + 1], s.trail_points[i + 2]);
+                        has_dir = vec3_sqr_mag(dir) >= dir_cutoff;
+                    }
+                    if has_dir {
+                        has_prev_dir = true;
+                        prev_dir = dir;
+                    } else if has_prev_dir {
+                        dir = prev_dir;
+                        has_dir = true;
+                    }
+                    let (dx, dy, dz) = if has_dir {
+                        (
+                            dot3(dir, view.right),
+                            dot3(dir, view.up),
+                            -dot3(dir, view.forward),
+                        )
+                    } else {
+                        (1.0_f32, 0.0, 0.0)
+                    };
+                    let cam_rel = vec3_sub(s.trail_points[i], view.position);
+                    let mut cx = dot3(cam_rel, view.right);
+                    let mut cy = dot3(cam_rel, view.up);
+                    let mut cz = -dot3(cam_rel, view.forward);
+                    cx = (if cx < 0.0 { -1.0_f32 } else { 1.0_f32 }) * cx.abs().max(0.01_f32);
+                    cy = (if cy < 0.0 { -1.0_f32 } else { 1.0_f32 }) * cy.abs().max(0.01_f32);
+                    cz = (if cz < 0.0 { -1.0_f32 } else { 1.0_f32 }) * cz.abs().max(0.01_f32);
+                    let sx = cy * dz - cz * dy;
+                    let sy = cz * dx - cx * dz;
+                    let slen = (sx * sx + sy * sy).sqrt();
+                    let side = if slen > 0.0 {
+                        vec3_add(
+                            vec3_scale_scalar(view.right, sx / slen),
+                            vec3_scale_scalar(view.up, sy / slen),
+                        )
+                    } else {
+                        vec3_neg(view.up)
+                    };
+                    s.trail_sides.push(side);
+                }
+            } else {
+                for i in 0..n_pts - 1 {
+                    let mut direction = vec3_sub(s.trail_points[i + 1], s.trail_points[i]);
+                    let mut j = i + 2;
+                    while vec3_sqr_mag(direction) <= 1e-12_f32 && j < n_pts {
+                        direction = vec3_sub(s.trail_points[j], s.trail_points[i]);
+                        j += 1;
+                    }
+                    let to_cam = if view.orthographic != 0 {
+                        vec3_neg(view.forward)
+                    } else {
+                        vec3_normalize(vec3_sub(view.position, s.trail_points[i]))
+                    };
+                    let mut side = vec3_normalize(cross3(vec3_normalize(direction), to_cam));
+                    side = vec3_normalize(vec3_sub(
+                        side,
+                        vec3_scale_scalar(view.forward, dot3(side, view.forward)),
+                    ));
+                    s.trail_sides.push(if vec3_sqr_mag(side) > 0.0 {
+                        side
+                    } else {
+                        view.right
+                    });
+                }
+            }
+
+            let ribbon_base_width = if size_affects_width || !measured {
+                cfg.maximum_size
+            } else {
+                1.0_f32
+            };
+            let smoothing_width = (if ribbon {
+                ribbon_base_width * cfg.width_over_trail.scalar
+            } else {
+                trail.width
+            }) * cfg.uniform_scale;
+
+            for i in 1..s.trail_sides.len() {
+                let length = s.trail_distances[i + 1] - s.trail_distances[i];
+                if smoothing_width <= 0.0 || length >= 2.0_f32 * smoothing_width {
+                    continue;
+                }
+                let weight = (length / smoothing_width - 1.0_f32).max(0.0_f32);
+                let s_prev = s.trail_sides[i - 1];
+                let s_curr = s.trail_sides[i];
+                let mean = vec3_scale_scalar(vec3_add(s_prev, s_curr), 0.5_f32);
+                s.trail_sides[i - 1] = vec3_normalize(vec3_add(
+                    mean,
+                    vec3_scale_scalar(vec3_sub(s_prev, mean), weight),
+                ));
+                s.trail_sides[i] = vec3_normalize(vec3_add(
+                    mean,
+                    vec3_scale_scalar(vec3_sub(s_curr, mean), weight),
+                ));
+            }
+
+            let start = vertex_count;
+            let seg_last = s.trail_sides.len() - 1;
+            for i in 0..n_pts {
+                let pt = s.trail_points[i];
+                let t = if total > 0.0 {
+                    s.trail_distances[i] / total
+                } else {
+                    0.0
+                };
+                let prev_pt = s.trail_points[i.saturating_sub(1)];
+                let next_pt = s.trail_points[(i + 1).min(n_pts - 1)];
+                let to_camera = if measured || view.orthographic != 0 {
+                    vec3_neg(view.forward)
+                } else {
+                    vec3_normalize(vec3_sub(view.position, pt))
+                };
+                let mut side = s.trail_sides[i.min(seg_last)];
+                let tangent = vec3_normalize(cross3(to_camera, side));
+                if i > 0 && i + 1 < n_pts {
+                    let incoming = s.trail_sides[i - 1];
+                    let denom = 1.0_f32 + dot3(incoming, side);
+                    if denom > 1e-6_f32 {
+                        let d_sub = vec3_sqr_mag(vec3_sub(side, incoming));
+                        let d_add = vec3_sqr_mag(vec3_add(side, incoming));
+                        let blend = clamp01(50.0_f32 * d_sub.min(d_add));
+                        let miter = vec3_scale_scalar(vec3_add(incoming, side), 1.0_f32 / denom);
+                        side = vec3_lerp_unclamped(incoming, miter, blend);
+                    }
+                    let cap_seg = (i - 1).max(1);
+                    let cap = if smoothing_width > 0.0 {
+                        (3.0_f32
+                            * clamp01(
+                                (s.trail_distances[cap_seg] - s.trail_distances[cap_seg - 1])
+                                    / (2.0_f32 * smoothing_width),
+                            ))
+                        .max(1.0_f32)
+                    } else {
+                        3.0_f32
+                    };
+                    if vec3_sqr_mag(side) > cap * cap {
+                        side = vec3_scale_scalar(vec3_normalize(side), cap);
+                    }
+                }
+
+                let width = s.trail_widths[i]
+                    * cfg.uniform_scale
+                    * evaluate_curve(&cfg.width_over_trail, keys, t, trail.width_random);
+                let grad_col = eval_minmax_gradient_float(
+                    &cfg.color_over_trail,
+                    color_keys,
+                    alpha_keys,
+                    t,
+                    trail.color_random,
+                );
+                let tinted = trail_tint(s.trail_colors[i], color_to_bytes(grad_col));
+                let c = if linear {
+                    // Matches `TrailColor(((Color)tinted).linear)`.
+                    color_to_bytes([
+                        gamma_to_linear_space(tinted[0] as f32 / 255.0_f32),
+                        gamma_to_linear_space(tinted[1] as f32 / 255.0_f32),
+                        gamma_to_linear_space(tinted[2] as f32 / 255.0_f32),
+                        tinted[3] as f32 / 255.0_f32,
+                    ])
+                } else {
+                    tinted
+                };
+                let u = match cfg.texture_mode {
+                    TRAIL_TEX_TILE => s.trail_distances[i] * cfg.texture_scale_x,
+                    TRAIL_TEX_DISTRIBUTE_PER_SEGMENT => (i as f32) / ((n_pts - 1) as f32),
+                    TRAIL_TEX_REPEAT_PER_SEGMENT => i as f32,
+                    _ => t,
+                };
+                let first = vertex_count;
+                let half_side = vec3_scale_scalar(side, width * 0.5_f32);
+                let p_top = vec3_add(pt, half_side);
+                let p_bot = vec3_sub(pt, half_side);
+                let tan4 = [tangent[0], tangent[1], tangent[2], 1.0_f32];
+                let uvs2 = [[u, 1.0_f32, 0.0, 0.0], [u, 0.0_f32, 0.0, 0.0]];
+
+                unsafe {
+                    *outputs.positions.add(first) = p_top;
+                    *outputs.positions.add(first + 1) = p_bot;
+                    if write_normals {
+                        *outputs.normals.add(first) = to_camera;
+                        *outputs.normals.add(first + 1) = to_camera;
+                    }
+                    if write_tangents {
+                        *outputs.tangents.add(first) = tan4;
+                        *outputs.tangents.add(first + 1) = tan4;
+                    }
+                    if write_colors {
+                        *outputs.colors.add(first) = c;
+                        *outputs.colors.add(first + 1) = c;
+                    }
+                    if fast_uv {
+                        if !outputs.uvs[0].is_null() {
+                            *outputs.uvs[0].add(first) = uvs2[0];
+                            *outputs.uvs[0].add(first + 1) = uvs2[1];
+                        }
+                    } else {
+                        write_trail_streams(
+                            streams,
+                            cfg.uv_channel_count as usize,
+                            first,
+                            next_pt,
+                            prev_pt,
+                            u,
+                            width,
+                            uvs2,
+                            c,
+                            &outputs.uvs,
+                        );
+                    }
+                }
+                vertex_count += 2;
+                min_pt = vec3_min(min_pt, pt);
+                max_pt = vec3_max(max_pt, pt);
+            }
+
+            for i in 0..n_pts - 1 {
+                let a = (start + i * 2) as i32;
+                unsafe {
+                    let dst = outputs.indices.add(index_count);
+                    *dst = a;
+                    *dst.add(1) = a + 2;
+                    *dst.add(2) = a + 1;
+                    *dst.add(3) = a + 1;
+                    *dst.add(4) = a + 2;
+                    *dst.add(5) = a + 3;
+                }
+                index_count += 6;
+            }
+        }
+    });
+
+    if vertex_count == 0 {
+        return NativeParticleMeshResult::default();
+    }
+    let last_finite = unsafe { vec3_is_finite(*outputs.positions.add(vertex_count - 1)) };
+    NativeParticleMeshResult {
+        vertex_count: vertex_count as u32,
+        index_count: index_count as u32,
+        particle_count: (vertex_count / 2) as u32,
+        last_vertex_finite: if last_finite { 1 } else { 0 },
+        center: vec3_scale_scalar(vec3_add(min_pt, max_pt), 0.5_f32),
+        _pad: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Send-safe wrappers for parallel chunk dispatch over disjoint output slices
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct SyncOutputs(NativeParticleMeshOutputs);
+// SAFETY: parallel workers write strictly to disjoint index ranges `[v0..v1]` / `[i0..i1]` / `[d0..d1]`.
+unsafe impl Send for SyncOutputs {}
+unsafe impl Sync for SyncOutputs {}
+
+impl SyncOutputs {
+    #[inline(always)]
+    fn get(&self) -> &NativeParticleMeshOutputs {
+        &self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SyncPtr<T>(*const T);
+unsafe impl<T> Send for SyncPtr<T> {}
+unsafe impl<T> Sync for SyncPtr<T> {}
+
+impl<T> SyncPtr<T> {
+    #[inline(always)]
+    fn get(&self) -> *const T {
+        self.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FFI entry points
+// ---------------------------------------------------------------------------
+
+extern "C" fn ffi_sort_particles(
+    particles: *const NativeParticle,
+    count: u32,
+    sort_mode: u8,
+    to_world: *const f32,
+    view: *const NativeParticleView,
+    out_order: *mut i32,
+    out_order_cap: u32,
+) -> u32 {
+    if particles.is_null()
+        || count == 0
+        || to_world.is_null()
+        || view.is_null()
+        || out_order.is_null()
+    {
+        return 0;
+    }
+    let count_usize = count as usize;
+    if (out_order_cap as usize) < count_usize {
+        return 0;
+    }
+    // SAFETY: pointers and lengths validated above; caller keeps arrays pinned for the call.
+    let p_slice = unsafe { std::slice::from_raw_parts(particles, count_usize) };
+    let mut m = [0.0_f32; 16];
+    unsafe { std::ptr::copy_nonoverlapping(to_world, m.as_mut_ptr(), 16) };
+    let v = unsafe { *view };
+    let written = SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        let MeshScratch {
+            order, sort_keys, ..
+        } = &mut *s;
+        let n = compute_sort_order(p_slice, sort_mode, &m, &v, order, sort_keys);
+        unsafe {
+            std::ptr::copy_nonoverlapping(order.as_ptr(), out_order, n);
+        }
+        n
+    });
+    written as u32
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn ffi_build_quads(
+    particles: *const NativeParticle,
+    count: u32,
+    config: *const NativeParticleBuildConfig,
+    curves: *const NativeCurve,
+    curve_count: u32,
+    keys: *const NativeKeyframe,
+    key_count: u32,
+    gradients: *const NativeGradient,
+    gradient_count: u32,
+    color_keys: *const NativeGradientColorKey,
+    color_key_count: u32,
+    alpha_keys: *const NativeGradientAlphaKey,
+    alpha_key_count: u32,
+    sprite_rects: *const [f32; 4],
+    sprite_rect_count: u32,
+    streams: *const u8,
+    custom1: *const [f32; 4],
+    custom1_len: u32,
+    custom2: *const [f32; 4],
+    custom2_len: u32,
+    outputs: *const NativeParticleMeshOutputs,
+    out_result: *mut NativeParticleMeshResult,
+) -> u32 {
+    if out_result.is_null() {
+        return 0;
+    }
+    unsafe { *out_result = NativeParticleMeshResult::default() };
+    if particles.is_null()
+        || count == 0
+        || config.is_null()
+        || outputs.is_null()
+        || curves.is_null()
+        || (curve_count as usize) < MESH_CURVE_SLOTS
+        || gradients.is_null()
+        || (gradient_count as usize) < MESH_GRADIENT_SLOTS
+    {
+        return 0;
+    }
+
+    let cfg = unsafe { &*config };
+    let out = unsafe { &*outputs };
+    if out.positions.is_null() || out.indices.is_null() {
+        return 0;
+    }
+
+    let p_slice = unsafe { std::slice::from_raw_parts(particles, count as usize) };
+    let curves_slice = unsafe { std::slice::from_raw_parts(curves, curve_count as usize) };
+    let keys_slice = if keys.is_null() || key_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(keys, key_count as usize) }
+    };
+    let grad_slice = unsafe { std::slice::from_raw_parts(gradients, gradient_count as usize) };
+    let ck_slice = if color_keys.is_null() || color_key_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(color_keys, color_key_count as usize) }
+    };
+    let ak_slice = if alpha_keys.is_null() || alpha_key_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(alpha_keys, alpha_key_count as usize) }
+    };
+    let sprite_slice = if sprite_rects.is_null() || sprite_rect_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(sprite_rects, sprite_rect_count as usize) }
+    };
+    let stream_slice = if streams.is_null() || cfg.stream_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(streams, cfg.stream_count as usize) }
+    };
+    let custom1_slice = if custom1.is_null() || custom1_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(custom1, custom1_len as usize) }
+    };
+    let custom2_slice = if custom2.is_null() || custom2_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(custom2, custom2_len as usize) }
+    };
+
+    let ctx = BuildContext {
+        cfg,
+        curves: curves_slice,
+        keys: keys_slice,
+        gradients: grad_slice,
+        color_keys: ck_slice,
+        alpha_keys: ak_slice,
+        sprite_rects: sprite_slice,
+        streams: stream_slice,
+        custom1: custom1_slice,
+        custom2: custom2_slice,
+    };
+
+    let ok = SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        let MeshScratch {
+            order, sort_keys, ..
+        } = &mut *s;
+        let drawn = compute_sort_order(
+            p_slice,
+            cfg.sort_mode,
+            &cfg.to_world,
+            &cfg.view,
+            order,
+            sort_keys,
+        );
+        if drawn == 0 {
+            return true;
+        }
+        let needed_v = drawn * 4;
+        let needed_i = drawn * 6;
+        if needed_v > out.vertex_capacity as usize || needed_i > out.index_capacity as usize {
+            return false;
+        }
+        if (cfg.flags & BUILD_FLAG_WRITE_BAKE_META) != 0 && drawn > out.particle_capacity as usize {
+            return false;
+        }
+
+        let (min_pt, max_pt) = if drawn >= PARALLEL_QUAD_THRESHOLD {
+            let sync_out = SyncOutputs(*out);
+            let order_slice = order.as_slice();
+            let chunks = drawn.div_ceil(QUAD_CHUNK_SIZE);
+            let (mn, mx) = unbound_jobs::run_on_pool(|| {
+                (0..chunks)
+                    .into_par_iter()
+                    .map(|chunk_idx| {
+                        let start = chunk_idx * QUAD_CHUNK_SIZE;
+                        let end = (start + QUAD_CHUNK_SIZE).min(drawn);
+                        let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
+                        let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
+                        for draw_idx in start..end {
+                            let pi = order_slice[draw_idx] as usize;
+                            let (pmin, pmax) = unsafe {
+                                emit_quad_particle(&ctx, &p_slice[pi], pi, draw_idx, sync_out.get())
+                            };
+                            cmin = vec3_min(cmin, pmin);
+                            cmax = vec3_max(cmax, pmax);
+                        }
+                        (cmin, cmax)
+                    })
+                    .reduce(
+                        || ([f32::MAX; 3], [-f32::MAX; 3]),
+                        |a, b| (vec3_min(a.0, b.0), vec3_max(a.1, b.1)),
+                    )
+            });
+            (mn, mx)
+        } else {
+            let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
+            let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
+            for (draw_idx, &pi_i32) in order.iter().enumerate() {
+                let pi = pi_i32 as usize;
+                let (pmin, pmax) =
+                    unsafe { emit_quad_particle(&ctx, &p_slice[pi], pi, draw_idx, out) };
+                cmin = vec3_min(cmin, pmin);
+                cmax = vec3_max(cmax, pmax);
+            }
+            (cmin, cmax)
+        };
+
+        let last_finite = unsafe { vec3_is_finite(*out.positions.add(needed_v - 1)) };
+        unsafe {
+            *out_result = NativeParticleMeshResult {
+                vertex_count: needed_v as u32,
+                index_count: needed_i as u32,
+                particle_count: drawn as u32,
+                last_vertex_finite: if last_finite { 1 } else { 0 },
+                center: vec3_scale_scalar(vec3_add(min_pt, max_pt), 0.5_f32),
+                _pad: 0,
+            };
+        }
+        true
+    });
+
+    if ok { 1 } else { 0 }
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn ffi_build_meshes(
+    particles: *const NativeParticle,
+    count: u32,
+    config: *const NativeParticleBuildConfig,
+    curves: *const NativeCurve,
+    curve_count: u32,
+    keys: *const NativeKeyframe,
+    key_count: u32,
+    gradients: *const NativeGradient,
+    gradient_count: u32,
+    color_keys: *const NativeGradientColorKey,
+    color_key_count: u32,
+    alpha_keys: *const NativeGradientAlphaKey,
+    alpha_key_count: u32,
+    sprite_rects: *const [f32; 4],
+    sprite_rect_count: u32,
+    streams: *const u8,
+    custom1: *const [f32; 4],
+    custom1_len: u32,
+    custom2: *const [f32; 4],
+    custom2_len: u32,
+    source_meshes: *const NativeSourceMesh,
+    source_mesh_count: u32,
+    outputs: *const NativeParticleMeshOutputs,
+    out_result: *mut NativeParticleMeshResult,
+) -> u32 {
+    if out_result.is_null() {
+        return 0;
+    }
+    unsafe { *out_result = NativeParticleMeshResult::default() };
+    if particles.is_null()
+        || count == 0
+        || config.is_null()
+        || outputs.is_null()
+        || curves.is_null()
+        || (curve_count as usize) < MESH_CURVE_SLOTS
+        || gradients.is_null()
+        || (gradient_count as usize) < MESH_GRADIENT_SLOTS
+        || source_meshes.is_null()
+        || source_mesh_count == 0
+    {
+        return 0;
+    }
+
+    let cfg = unsafe { &*config };
+    let out = unsafe { &*outputs };
+    if out.positions.is_null() || out.indices.is_null() {
+        return 0;
+    }
+
+    let p_slice = unsafe { std::slice::from_raw_parts(particles, count as usize) };
+    let curves_slice = unsafe { std::slice::from_raw_parts(curves, curve_count as usize) };
+    let keys_slice = if keys.is_null() || key_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(keys, key_count as usize) }
+    };
+    let grad_slice = unsafe { std::slice::from_raw_parts(gradients, gradient_count as usize) };
+    let ck_slice = if color_keys.is_null() || color_key_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(color_keys, color_key_count as usize) }
+    };
+    let ak_slice = if alpha_keys.is_null() || alpha_key_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(alpha_keys, alpha_key_count as usize) }
+    };
+    let sprite_slice = if sprite_rects.is_null() || sprite_rect_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(sprite_rects, sprite_rect_count as usize) }
+    };
+    let stream_slice = if streams.is_null() || cfg.stream_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(streams, cfg.stream_count as usize) }
+    };
+    let custom1_slice = if custom1.is_null() || custom1_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(custom1, custom1_len as usize) }
+    };
+    let custom2_slice = if custom2.is_null() || custom2_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(custom2, custom2_len as usize) }
+    };
+    let meshes_slice =
+        unsafe { std::slice::from_raw_parts(source_meshes, source_mesh_count as usize) };
+    for sm in meshes_slice {
+        if sm.vertex_count > 0 && sm.vertices.is_null() {
+            return 0;
+        }
+        if sm.index_count > 0 && sm.indices.is_null() {
+            return 0;
+        }
+    }
+
+    let ctx = BuildContext {
+        cfg,
+        curves: curves_slice,
+        keys: keys_slice,
+        gradients: grad_slice,
+        color_keys: ck_slice,
+        alpha_keys: ak_slice,
+        sprite_rects: sprite_slice,
+        streams: stream_slice,
+        custom1: custom1_slice,
+        custom2: custom2_slice,
+    };
+
+    let ok = SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        let MeshScratch {
+            order,
+            sort_keys,
+            mesh_vert_offsets,
+            mesh_idx_offsets,
+            mesh_picks,
+            ..
+        } = &mut *s;
+        let drawn = compute_sort_order(
+            p_slice,
+            cfg.sort_mode,
+            &cfg.to_world,
+            &cfg.view,
+            order,
+            sort_keys,
+        );
+        if drawn == 0 {
+            return true;
+        }
+        if (cfg.flags & BUILD_FLAG_WRITE_BAKE_META) != 0 && drawn > out.particle_capacity as usize {
+            return false;
+        }
+
+        mesh_vert_offsets.clear();
+        mesh_idx_offsets.clear();
+        mesh_picks.clear();
+        mesh_vert_offsets.reserve(drawn);
+        mesh_idx_offsets.reserve(drawn);
+        mesh_picks.reserve(drawn);
+
+        let mesh_count_i32 = meshes_slice.len() as i32;
+        let mut total_verts = 0usize;
+        let mut total_indices = 0usize;
+        for &pi_i32 in order.iter() {
+            let p = &p_slice[pi_i32 as usize];
+            let raw_idx = mesh_index_of(p, cfg.renderer_mesh_count);
+            let pick = (raw_idx.min(mesh_count_i32 - 1).rem_euclid(mesh_count_i32)) as usize;
+            mesh_vert_offsets.push(total_verts as u32);
+            mesh_idx_offsets.push(total_indices as u32);
+            mesh_picks.push(pick as u32);
+            total_verts = total_verts.saturating_add(meshes_slice[pick].vertex_count as usize);
+            total_indices = total_indices.saturating_add(meshes_slice[pick].index_count as usize);
+        }
+
+        if total_verts > out.vertex_capacity as usize || total_indices > out.index_capacity as usize
+        {
+            return false;
+        }
+
+        let (min_pt, max_pt) = if total_verts >= PARALLEL_MESH_VERTEX_THRESHOLD && drawn >= 2 {
+            let sync_out = SyncOutputs(*out);
+            let sync_meshes = SyncPtr(meshes_slice.as_ptr());
+            let order_slice = order.as_slice();
+            let vo_slice = mesh_vert_offsets.as_slice();
+            let io_slice = mesh_idx_offsets.as_slice();
+            let picks_slice = mesh_picks.as_slice();
+            let chunks = drawn.div_ceil(MESH_PARTICLE_CHUNK_SIZE);
+            unbound_jobs::run_on_pool(|| {
+                (0..chunks)
+                    .into_par_iter()
+                    .map(|chunk_idx| {
+                        let start = chunk_idx * MESH_PARTICLE_CHUNK_SIZE;
+                        let end = (start + MESH_PARTICLE_CHUNK_SIZE).min(drawn);
+                        let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
+                        let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
+                        for draw_idx in start..end {
+                            let pi = order_slice[draw_idx] as usize;
+                            let pick = picks_slice[draw_idx] as usize;
+                            let sm = unsafe { &*sync_meshes.get().add(pick) };
+                            let (pmin, pmax) = unsafe {
+                                emit_mesh_particle(
+                                    &ctx,
+                                    &p_slice[pi],
+                                    pi,
+                                    draw_idx,
+                                    sm,
+                                    vo_slice[draw_idx] as usize,
+                                    io_slice[draw_idx] as usize,
+                                    sync_out.get(),
+                                )
+                            };
+                            cmin = vec3_min(cmin, pmin);
+                            cmax = vec3_max(cmax, pmax);
+                        }
+                        (cmin, cmax)
+                    })
+                    .reduce(
+                        || ([f32::MAX; 3], [-f32::MAX; 3]),
+                        |a, b| (vec3_min(a.0, b.0), vec3_max(a.1, b.1)),
+                    )
+            })
+        } else {
+            let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
+            let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
+            for draw_idx in 0..drawn {
+                let pi = order[draw_idx] as usize;
+                let pick = mesh_picks[draw_idx] as usize;
+                let (pmin, pmax) = unsafe {
+                    emit_mesh_particle(
+                        &ctx,
+                        &p_slice[pi],
+                        pi,
+                        draw_idx,
+                        &meshes_slice[pick],
+                        mesh_vert_offsets[draw_idx] as usize,
+                        mesh_idx_offsets[draw_idx] as usize,
+                        out,
+                    )
+                };
+                cmin = vec3_min(cmin, pmin);
+                cmax = vec3_max(cmax, pmax);
+            }
+            (cmin, cmax)
+        };
+
+        let last_finite = if total_verts > 0 {
+            unsafe { vec3_is_finite(*out.positions.add(total_verts - 1)) }
+        } else {
+            true
+        };
+        unsafe {
+            *out_result = NativeParticleMeshResult {
+                vertex_count: total_verts as u32,
+                index_count: total_indices as u32,
+                particle_count: drawn as u32,
+                last_vertex_finite: if last_finite { 1 } else { 0 },
+                center: vec3_scale_scalar(vec3_add(min_pt, max_pt), 0.5_f32),
+                _pad: 0,
+            };
+        }
+        true
+    });
+
+    if ok { 1 } else { 0 }
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn ffi_build_trails(
+    trails: *const NativeTrailInput,
+    trail_count: u32,
+    points: *const [f32; 3],
+    point_count: u32,
+    times: *const f32,
+    time_count: u32,
+    ribbon_widths: *const f32,
+    ribbon_colors: *const [u8; 4],
+    ribbon_elem_count: u32,
+    config: *const NativeTrailBuildConfig,
+    keys: *const NativeKeyframe,
+    key_count: u32,
+    color_keys: *const NativeGradientColorKey,
+    color_key_count: u32,
+    alpha_keys: *const NativeGradientAlphaKey,
+    alpha_key_count: u32,
+    streams: *const u8,
+    outputs: *const NativeParticleMeshOutputs,
+    out_result: *mut NativeParticleMeshResult,
+) -> u32 {
+    if out_result.is_null() {
+        return 0;
+    }
+    unsafe { *out_result = NativeParticleMeshResult::default() };
+    if trails.is_null() || trail_count == 0 || config.is_null() || outputs.is_null() {
+        return 0;
+    }
+    let cfg = unsafe { &*config };
+    let out = unsafe { &*outputs };
+    if out.positions.is_null() || out.indices.is_null() {
+        return 0;
+    }
+
+    let t_slice = unsafe { std::slice::from_raw_parts(trails, trail_count as usize) };
+    let pt_slice = if points.is_null() || point_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(points, point_count as usize) }
+    };
+    let time_slice = if times.is_null() || time_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(times, time_count as usize) }
+    };
+    let rw_slice = if ribbon_widths.is_null() || ribbon_elem_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ribbon_widths, ribbon_elem_count as usize) }
+    };
+    let rc_slice = if ribbon_colors.is_null() || ribbon_elem_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ribbon_colors, ribbon_elem_count as usize) }
+    };
+    let keys_slice = if keys.is_null() || key_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(keys, key_count as usize) }
+    };
+    let ck_slice = if color_keys.is_null() || color_key_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(color_keys, color_key_count as usize) }
+    };
+    let ak_slice = if alpha_keys.is_null() || alpha_key_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(alpha_keys, alpha_key_count as usize) }
+    };
+    let stream_slice = if streams.is_null() || cfg.stream_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(streams, cfg.stream_count as usize) }
+    };
+
+    let res = build_trails_impl(
+        t_slice,
+        pt_slice,
+        time_slice,
+        rw_slice,
+        rc_slice,
+        cfg,
+        keys_slice,
+        ck_slice,
+        ak_slice,
+        stream_slice,
+        out,
+    );
+    unsafe { *out_result = res };
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity_mat() -> [f32; 16] {
+        [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+
+    fn default_view() -> NativeParticleView {
+        NativeParticleView {
+            position: [0.0, 0.0, -10.0],
+            orthographic: 0,
+            right: [1.0, 0.0, 0.0],
+            orthographic_size: 5.0,
+            up: [0.0, 1.0, 0.0],
+            tan_half_fov: 0.57735026,
+            forward: [0.0, 0.0, 1.0],
+            aspect: 1.5,
+            velocity: [0.0, 0.0, 0.0],
+            _pad: 0,
+        }
+    }
+
+    fn sample_particle(i: usize) -> NativeParticle {
+        NativeParticle {
+            position: [
+                (i as f32) * 0.13 - 5.0,
+                ((i * 7) % 19) as f32 * 0.25,
+                ((i * 11) % 23) as f32 * 0.3,
+            ],
+            velocity: [1.5, -0.4 + (i % 5) as f32 * 0.2, 0.8],
+            animated_velocity: [0.1, 0.2, -0.1],
+            inherited_velocity: [0.0; 3],
+            noise_impulse: [0.2, -0.1, 0.3],
+            noise_sum: [0.4, 0.5, -0.2],
+            axis_of_rotation: [0.0, 1.0, 0.0],
+            rotation: [
+                0.1 * (i % 7) as f32,
+                0.2 * (i % 5) as f32,
+                0.3 * (i % 11) as f32,
+            ],
+            angular_velocity: [0.0, 0.0, 0.5],
+            start_size: [0.5 + (i % 4) as f32 * 0.25, 0.6, 0.7],
+            start_color: [220, 160, 90, 200],
+            random_seed: (i as u32).wrapping_mul(2654435761).wrapping_add(17),
+            parent_random_seed: 1,
+            lifetime: 2.0,
+            start_lifetime: 4.0,
+            age_percent: ((i % 99) as f32) + 0.5,
+            inv_start_lifetime: 0.25,
+            mesh_index: 0,
+            emit_accumulator0: 0.0,
+            emit_accumulator1: 0.0,
+            flags: FLAG_AGE_INITIALIZED,
+            trail_id: 0,
+            custom_run: 0,
+            custom_age: 0.5,
+        }
+    }
+
+    #[test]
+    fn ffi_abi_sizes_and_null_pointer_safety() {
+        let a = api();
+        assert_eq!(a.version, PARTICLE_MESH_API_VERSION);
+        assert_eq!(a.gradient_size, 72);
+        assert_eq!(a.result_size, 32);
+        assert_eq!(a.trail_input_size, 52);
+
+        // Null pointer safety on every FFI entry point.
+        assert_eq!(
+            (a.sort_particles)(
+                std::ptr::null(),
+                4,
+                SORT_MODE_DISTANCE,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0
+            ),
+            0
+        );
+
+        let mut res = NativeParticleMeshResult::default();
+        assert_eq!(
+            (a.build_quads)(
+                std::ptr::null(),
+                10,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut res
+            ),
+            0
+        );
+        assert_eq!(res.vertex_count, 0);
+
+        assert_eq!(
+            (a.build_meshes)(
+                std::ptr::null(),
+                10,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &mut res
+            ),
+            0
+        );
+        assert_eq!(res.vertex_count, 0);
+
+        assert_eq!(
+            (a.build_trails)(
+                std::ptr::null(),
+                2,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut res
+            ),
+            0
+        );
+        assert_eq!(res.vertex_count, 0);
+    }
+
+    #[test]
+    fn parallel_quads_match_sequential_bit_for_bit() {
+        let n = PARALLEL_QUAD_THRESHOLD + 257;
+        let particles: Vec<NativeParticle> = (0..n).map(sample_particle).collect();
+        let curves = [NativeCurve::default(); MESH_CURVE_SLOTS];
+        let gradients = [NativeGradient::default(); MESH_GRADIENT_SLOTS];
+        let streams = [STREAM_POSITION, STREAM_NORMAL, STREAM_COLOR, STREAM_UV];
+        let cfg = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED
+                | BUILD_FLAG_STREAM_NORMALS
+                | BUILD_FLAG_STREAM_COLORS
+                | BUILD_FLAG_FAST_DEFAULT_UV,
+            render_mode: RENDER_MODE_BILLBOARD,
+            sort_mode: SORT_MODE_DISTANCE,
+            alignment: ALIGN_VIEW,
+            stream_count: streams.len() as u8,
+            uv_channel_count: 1,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale: [1.2, 0.8, 1.0],
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            max_particle_size: 0.5,
+            normal_direction: 0.5,
+            length_scale: 2.0,
+            view: default_view(),
+            ..Default::default()
+        };
+
+        let mut par_pos = vec![[0.0_f32; 3]; n * 4];
+        let mut par_nrm = vec![[0.0_f32; 3]; n * 4];
+        let mut par_col = vec![[0u8; 4]; n * 4];
+        let mut par_uv0 = vec![[0.0_f32; 4]; n * 4];
+        let mut par_idx = vec![0i32; n * 6];
+        let par_out = NativeParticleMeshOutputs {
+            positions: par_pos.as_mut_ptr(),
+            normals: par_nrm.as_mut_ptr(),
+            tangents: std::ptr::null_mut(),
+            colors: par_col.as_mut_ptr(),
+            uvs: [
+                par_uv0.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ],
+            indices: par_idx.as_mut_ptr(),
+            vertex_capacity: (n * 4) as u32,
+            index_capacity: (n * 6) as u32,
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let mut par_res = NativeParticleMeshResult::default();
+        let ok = ffi_build_quads(
+            particles.as_ptr(),
+            n as u32,
+            &cfg,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            streams.as_ptr(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &par_out,
+            &mut par_res,
+        );
+        assert_eq!(ok, 1);
+        assert_eq!(par_res.vertex_count as usize, n * 4);
+        assert_eq!(par_res.index_count as usize, n * 6);
+        assert_eq!(par_res.particle_count as usize, n);
+
+        // Compute sequential reference via direct emit_quad_particle over the same sorted order.
+        let mut order = Vec::new();
+        let mut keys = Vec::new();
+        let drawn = compute_sort_order(
+            &particles,
+            cfg.sort_mode,
+            &cfg.to_world,
+            &cfg.view,
+            &mut order,
+            &mut keys,
+        );
+        assert_eq!(drawn, n);
+        let mut seq_pos = vec![[0.0_f32; 3]; n * 4];
+        let mut seq_nrm = vec![[0.0_f32; 3]; n * 4];
+        let mut seq_col = vec![[0u8; 4]; n * 4];
+        let mut seq_uv0 = vec![[0.0_f32; 4]; n * 4];
+        let mut seq_idx = vec![0i32; n * 6];
+        let seq_out = NativeParticleMeshOutputs {
+            positions: seq_pos.as_mut_ptr(),
+            normals: seq_nrm.as_mut_ptr(),
+            tangents: std::ptr::null_mut(),
+            colors: seq_col.as_mut_ptr(),
+            uvs: [
+                seq_uv0.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ],
+            indices: seq_idx.as_mut_ptr(),
+            vertex_capacity: (n * 4) as u32,
+            index_capacity: (n * 6) as u32,
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let ctx = BuildContext {
+            cfg: &cfg,
+            curves: &curves,
+            keys: &[],
+            gradients: &gradients,
+            color_keys: &[],
+            alpha_keys: &[],
+            sprite_rects: &[],
+            streams: &streams,
+            custom1: &[],
+            custom2: &[],
+        };
+        let mut cmin = [f32::MAX; 3];
+        let mut cmax = [-f32::MAX; 3];
+        for (draw_idx, &pi_i32) in order.iter().enumerate() {
+            let pi = pi_i32 as usize;
+            let (mn, mx) =
+                unsafe { emit_quad_particle(&ctx, &particles[pi], pi, draw_idx, &seq_out) };
+            cmin = vec3_min(cmin, mn);
+            cmax = vec3_max(cmax, mx);
+        }
+        assert_eq!(par_pos, seq_pos);
+        assert_eq!(par_nrm, seq_nrm);
+        assert_eq!(par_col, seq_col);
+        assert_eq!(par_uv0, seq_uv0);
+        assert_eq!(par_idx, seq_idx);
+        assert_eq!(par_res.center, vec3_scale_scalar(vec3_add(cmin, cmax), 0.5));
+    }
+
+    #[test]
+    fn pseudo_inverse_transpose_handles_singular_and_zero_matrices() {
+        let zero = [0.0_f32; 16];
+        let r0 = pseudo_inverse_transpose_3x3(&zero);
+        assert_eq!(r0[0], 0.0);
+        assert_eq!(r0[5], 0.0);
+        assert_eq!(r0[10], 0.0);
+
+        // Rank-2 degenerate matrix (z-scale collapsed to 0): SVD keeps non-zero singular values.
+        let mut flat = identity_mat();
+        flat[0] = 2.0;
+        flat[5] = 4.0;
+        flat[10] = 0.0;
+        let r_flat = pseudo_inverse_transpose_3x3(&flat);
+        assert!((r_flat[0] - 0.5).abs() < 1e-5);
+        assert!((r_flat[5] - 0.25).abs() < 1e-5);
+        assert!(r_flat[10].abs() < 1e-5);
+    }
+
+    #[test]
+    fn capacity_guard_rejects_undersized_buffers() {
+        let particles = [sample_particle(0), sample_particle(1)];
+        let curves = [NativeCurve::default(); MESH_CURVE_SLOTS];
+        let gradients = [NativeGradient::default(); MESH_GRADIENT_SLOTS];
+        let cfg = NativeParticleBuildConfig {
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale: [1.0; 3],
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            view: default_view(),
+            ..Default::default()
+        };
+        let mut pos = [[0.0_f32; 3]; 4]; // only fits 1 quad, need 2 (8 verts)
+        let mut idx = [0i32; 6];
+        let out = NativeParticleMeshOutputs {
+            positions: pos.as_mut_ptr(),
+            normals: std::ptr::null_mut(),
+            tangents: std::ptr::null_mut(),
+            colors: std::ptr::null_mut(),
+            uvs: [std::ptr::null_mut(); 8],
+            indices: idx.as_mut_ptr(),
+            vertex_capacity: 4,
+            index_capacity: 6,
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let mut res = NativeParticleMeshResult::default();
+        let ok = ffi_build_quads(
+            particles.as_ptr(),
+            2,
+            &cfg,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &out,
+            &mut res,
+        );
+        assert_eq!(ok, 0);
+        assert_eq!(res.vertex_count, 0);
+    }
+}
