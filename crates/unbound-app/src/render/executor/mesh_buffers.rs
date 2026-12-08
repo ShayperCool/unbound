@@ -307,6 +307,7 @@ impl UnityRenderer {
                     continue;
                 }
                 conversion.revision = source.revision;
+                self.pending_buffer_handles.insert(conversion.source);
                 ops.push(Op::Dispatch(DispatchOp {
                     pipeline: conversion.pipeline.clone(),
                     bind_group: conversion.group.clone(),

@@ -1895,7 +1895,15 @@ impl UnityRenderer {
         plugins.external.insert(handle);
         Ok(())
     }
+}
 
+impl VulkanPlugins {
+    pub(super) fn has_external(&self, handle: u64) -> bool {
+        self.external.contains(&handle)
+    }
+}
+
+impl UnityRenderer {
     /// Returns borrowed storage to its import layout before the wrapper stops using it.
     pub(super) fn restore_external_vulkan(&mut self, handle: u64) {
         if !self

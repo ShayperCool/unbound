@@ -1067,6 +1067,44 @@ impl WindowCopy {
     }
 }
 
+/// Maximum coalesced CPU-to-GPU staging payload accumulated in a single deferred batch before
+/// forcing a submission, bounding transient upload memory on large loads or offscreen runs.
+const MAX_STAGING_BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// Largest individual buffer upload coalesced through the shared staging buffer; larger single
+/// uploads write directly via `wgpu::Queue::write_buffer` so the reusable staging buffer does not
+/// grow to hold one-off giant assets.
+const MAX_COALESCED_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum queued operations in a deferred mid-frame batch before forcing a submission (bounds
+/// memory for offscreen workloads that do not issue `Command::EndFrame`).
+const MAX_DEFERRED_OPS: usize = 2048;
+/// Maximum per-draw uniform slots in a deferred mid-frame batch before forcing a submission.
+const MAX_DEFERRED_UNIFORMS: usize = 65_536;
+/// Oversized reusable staging buffers above this threshold are released after idle frames.
+const STAGING_HIGH_WATER_BYTES: u64 = 1024 * 1024;
+/// Idle frames before an oversized reusable staging buffer is released.
+const STAGING_HIGH_WATER_IDLE_FRAMES: u64 = 8;
+
+/// A range of bytes uploaded once per submission into `UnityRenderer::staging_buffer` and copied
+/// into `destination` in exact command-stream order inside the same `wgpu::CommandEncoder`.
+struct StageCopy {
+    staging_offset: u64,
+    destination: wgpu::Buffer,
+    destination_offset: u64,
+    size: u64,
+}
+
+impl StageCopy {
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, staging: &wgpu::Buffer) {
+        encoder.copy_buffer_to_buffer(
+            staging,
+            self.staging_offset,
+            &self.destination,
+            self.destination_offset,
+            self.size,
+        );
+    }
+}
+
 /// The work of a submission, in order.
 enum Op {
     Pass(Pass),
@@ -1075,6 +1113,8 @@ enum Op {
     DepthBlit(DepthBlit),
     Dispatch(compute::DispatchOp),
     BufferCopy(compute::BufferCopyOp),
+    /// A coalesced CPU-to-GPU buffer write copied from the submission's staging buffer in order.
+    StageCopy(StageCopy),
     /// An indirect draw's arguments copied into the pooled arguments buffer before the draw,
     /// where nothing earlier in the open pass could have written them.
     IndirectArgs(ArgsCopy),
@@ -1370,13 +1410,33 @@ pub struct UnityRenderer {
     pipelines: Pipelines,
     mipmaps: mipmaps::Mipmaps,
     pending_mips: HashMap<wgpu::Texture, (wgpu::TextureFormat, wgpu::MetalPackedFormat)>,
-    /// An open native Metal 16-bit packed render pass held across CPU-only material updates so
-    /// consecutive draws into the same packed target share one render pass encoder (preserving
-    /// unquantized tile-memory blending, matching the Unity 6000.0.71f1 macOS Metal Editor,
-    /// `tests/projects/samplerstates`).
+    /// Unsubmitted GPU operations accumulated across mid-frame `execute` and resource `apply`
+    /// calls until `Command::EndFrame` or a genuine synchronization/hazard boundary. Also keeps
+    /// consecutive draws into native Metal 16-bit packed targets in one render pass encoder
+    /// (`tests/projects/samplerstates`).
     deferred_passes: Vec<Op>,
     deferred_open: bool,
     deferred_depth_mark: usize,
+    /// Coalesced CPU-to-GPU buffer upload bytes uploaded once per `encode()` and copied into
+    /// destination buffers via `pre_stage_copies` and `Op::StageCopy`.
+    staging_uploads: Vec<u8>,
+    /// Coalesced buffer copies with no hazard against prior ops in `deferred_passes`, encoded at
+    /// the start of the submission's single `CommandEncoder`.
+    pre_stage_copies: Vec<StageCopy>,
+    /// Reusable GPU staging buffer backing `StageCopy` (`COPY_SRC | COPY_DST`).
+    staging_buffer: Option<wgpu::Buffer>,
+    /// Last frame where `staging_uploads` exceeded [`STAGING_HIGH_WATER_BYTES`].
+    staging_high_water_frame: u64,
+    /// Mesh handles referenced by unsubmitted ops in `deferred_passes`.
+    pending_mesh_handles: rustc_hash::FxHashSet<u64>,
+    /// Texture handles referenced by unsubmitted ops in `deferred_passes`.
+    pending_texture_handles: rustc_hash::FxHashSet<u64>,
+    /// Buffer handles referenced by unsubmitted ops in `deferred_passes`.
+    pending_buffer_handles: rustc_hash::FxHashSet<u64>,
+    /// Extra MRT color handles currently bound alongside `target_handles`.
+    target_extra_handles: Vec<u64>,
+    /// Total `submit_timed` queue submissions issued by this renderer.
+    submit_count: u64,
     /// Packed targets drawn into since their texels were last packed (`mark_packed`): by
     /// texture, mip and layer, their size and kind.
     pending_packed: HashMap<(wgpu::Texture, u32, u32), (wgpu::Extent3d, CopyKind)>,
@@ -1608,6 +1668,15 @@ impl UnityRenderer {
             deferred_passes: Vec::new(),
             deferred_open: false,
             deferred_depth_mark: 0,
+            staging_uploads: Vec::new(),
+            pre_stage_copies: Vec::new(),
+            staging_buffer: None,
+            staging_high_water_frame: 0,
+            pending_mesh_handles: Default::default(),
+            pending_texture_handles: Default::default(),
+            pending_buffer_handles: Default::default(),
+            target_extra_handles: Vec::new(),
+            submit_count: 0,
             pending_packed: Default::default(),
             resolve_history: Default::default(),
             resolve_targets: Default::default(),
@@ -1904,10 +1973,125 @@ impl UnityRenderer {
         buffer.map(|(b, _)| b)
     }
 
-    /// Encodes and submits any open native Metal packed render pass that was deferred across
-    /// CPU-only material updates.
+    fn mark_pending_texture(&mut self, raw: u64) {
+        if raw == 0 || raw == commands::NO_TEXTURE {
+            return;
+        }
+        let plain = handle::split(raw).0;
+        if plain != 0 {
+            self.pending_texture_handles.insert(plain);
+        }
+    }
+
+    fn mark_active_target_textures(&mut self) {
+        let (c, d) = self.target_handles;
+        self.mark_pending_texture(c);
+        self.mark_pending_texture(d);
+        for i in 0..self.target_extra_handles.len() {
+            let h = self.target_extra_handles[i];
+            self.mark_pending_texture(h);
+        }
+    }
+
+    fn has_pending_work(&self) -> bool {
+        !self.deferred_passes.is_empty() || !self.pre_stage_copies.is_empty()
+    }
+
+    fn exceeds_pending_budget(&self, passes: &[Op]) -> bool {
+        passes.len() >= MAX_DEFERRED_OPS
+            || self.uniforms.len() >= MAX_DEFERRED_UNIFORMS
+            || self.staging_uploads.len() >= MAX_STAGING_BATCH_BYTES
+    }
+
+    fn reset_pending_batch(&mut self) {
+        self.uniforms.clear();
+        self.compute_bindings.begin();
+        self.compiled.begin_frame();
+        self.staging_uploads.clear();
+        self.pre_stage_copies.clear();
+        self.pending_mesh_handles.clear();
+        self.pending_texture_handles.clear();
+        self.pending_buffer_handles.clear();
+    }
+
+    /// Appends 4-byte-aligned `data` to `self.staging_uploads` when it fits within the coalesced
+    /// upload budget, returning the corresponding [`StageCopy`].
+    fn stage_copy_bytes(
+        &mut self,
+        destination: &wgpu::Buffer,
+        destination_offset: u64,
+        data: &[u8],
+    ) -> Option<StageCopy> {
+        let aligned = data.len().next_multiple_of(4);
+        if aligned == 0
+            || aligned > MAX_COALESCED_UPLOAD_BYTES
+            || self.staging_uploads.len() + aligned > MAX_STAGING_BATCH_BYTES
+        {
+            return None;
+        }
+        let staging_offset = self.staging_uploads.len() as u64;
+        self.staging_uploads.extend_from_slice(data);
+        self.staging_uploads
+            .resize(self.staging_uploads.len() + (aligned - data.len()), 0);
+        Some(StageCopy {
+            staging_offset,
+            destination: destination.clone(),
+            destination_offset,
+            size: aligned as u64,
+        })
+    }
+
+    /// Grows or reuses a mesh vertex/index buffer and stages its bytes into `self.pre_stage_copies`
+    /// when within the coalesced staging budget, avoiding a separate `wgpu` staging allocation.
+    fn write_mesh_buffer(
+        &mut self,
+        device: &wgpu::Device,
+        existing: Option<wgpu::Buffer>,
+        data: &[u8],
+        usage: wgpu::BufferUsages,
+        label: &str,
+    ) -> wgpu::Buffer {
+        let size = (data.len() as u64).max(16).next_multiple_of(4);
+        let (buffer, reused) = match existing {
+            Some(b) if b.size() >= size => (b, true),
+            _ => (
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: size.next_power_of_two(),
+                    usage: usage | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                false,
+            ),
+        };
+        if !data.is_empty() {
+            let aligned = data.len().next_multiple_of(4);
+            if aligned <= MAX_COALESCED_UPLOAD_BYTES {
+                if self.staging_uploads.len() + aligned > MAX_STAGING_BATCH_BYTES {
+                    self.flush_deferred();
+                }
+                if let Some(copy) = self.stage_copy_bytes(&buffer, 0, data) {
+                    self.pre_stage_copies.push(copy);
+                    return buffer;
+                }
+            }
+            if reused && !self.pre_stage_copies.is_empty() {
+                self.flush_deferred();
+            }
+            if data.len().is_multiple_of(4) {
+                self.queue.write_buffer(&buffer, 0, data);
+            } else {
+                let mut padded = data.to_vec();
+                padded.resize(aligned, 0);
+                self.queue.write_buffer(&buffer, 0, &padded);
+            }
+        }
+        buffer
+    }
+
+    /// Encodes and submits any unsubmitted deferred passes and coalesced staging copies.
     pub fn flush_deferred(&mut self) {
-        if self.deferred_passes.is_empty() {
+        if !self.has_pending_work() {
             return;
         }
         let mut passes = std::mem::take(&mut self.deferred_passes);
@@ -1916,15 +2100,55 @@ impl UnityRenderer {
         self.copy_depth(&mut passes, depth_mark);
         self.process_packed(&mut passes);
         self.encode(passes);
+        self.reset_pending_batch();
+        self.deferred_depth_mark = self.encoded_ops;
     }
 
     fn last_pass_is_native_packed(passes: &[Op]) -> bool {
         matches!(passes.last(), Some(Op::Pass(pass)) if pass.target.has_native_packed())
     }
 
+    fn upload_needs_flush(&self, upload: &Upload) -> bool {
+        if !self.has_pending_work() {
+            return false;
+        }
+        match upload {
+            Upload::UpdateMaterial(_, _)
+            | Upload::ReleaseMaterial(_)
+            | Upload::ReleaseMesh(_)
+            | Upload::TextureMipBias(_, _)
+            | Upload::TextureMipLimit(_, _, _)
+            | Upload::TextureSampler(_, _) => false,
+            Upload::UploadMesh(handle, _) => self.pending_mesh_handles.contains(handle),
+            Upload::UploadTexture(handle, _) => {
+                self.pending_texture_handles.contains(handle)
+                    || self.target_handles.0 == *handle
+                    || self.target_handles.1 == *handle
+                    || self.target_extra_handles.contains(handle)
+                    || self.depth_target == Some(*handle)
+                    || self.plugins.has_shared(*handle)
+            }
+            Upload::ReleaseTexture(handle) => {
+                let target_bound = self.target_handles.0 == *handle
+                    || self.target_handles.1 == *handle
+                    || self.target_extra_handles.contains(handle)
+                    || self.depth_target == Some(*handle)
+                    || self.plugins.has_shared(*handle);
+                #[cfg(target_os = "linux")]
+                let external_vulkan = self
+                    .vulkan_plugins
+                    .as_ref()
+                    .is_some_and(|p| p.has_external(*handle));
+                #[cfg(not(target_os = "linux"))]
+                let external_vulkan = false;
+                target_bound || external_vulkan
+            }
+        }
+    }
+
     /// Applies a resource change.
     pub fn apply(&mut self, upload: Upload) {
-        if !matches!(upload, Upload::UpdateMaterial(_, _)) {
+        if self.upload_needs_flush(&upload) {
             self.flush_deferred();
         }
         if self.is_gles {
@@ -1949,18 +2173,16 @@ impl UnityRenderer {
                     None => (None, None, None),
                 };
                 let extra = extra_vertices.map(|e| {
-                    resources::write_buffer(
+                    self.write_mesh_buffer(
                         &device,
-                        &self.queue,
                         old_extra,
                         bytemuck::cast_slice(&e),
                         wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
                         "unbound extra vertices",
                     )
                 });
-                let vertex = resources::write_buffer(
+                let vertex = self.write_mesh_buffer(
                     &device,
-                    &self.queue,
                     old_vertex,
                     bytemuck::cast_slice(&vertices),
                     wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
@@ -1974,9 +2196,8 @@ impl UnityRenderer {
                 let index = if keep_gpu_indices {
                     old_index.unwrap()
                 } else {
-                    resources::write_buffer(
+                    self.write_mesh_buffer(
                         &device,
-                        &self.queue,
                         old_index,
                         bytemuck::cast_slice(&indices),
                         wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
@@ -2068,6 +2289,8 @@ impl UnityRenderer {
                     self.compute_bindings.release_texture(&texture.texture);
                     self.mipmaps.release(&texture.texture);
                     self.pending_mips.remove(&texture.texture);
+                    self.pending_packed
+                        .retain(|(t, _, _), _| *t != texture.texture);
                     self.release_resolve_history(&texture.texture);
                 }
                 self.release_plugin_texture(handle);
@@ -2706,6 +2929,16 @@ impl UnityRenderer {
             });
         }
 
+        for slot in &self.buffer_slot_scratch {
+            if slot.handle != 0 {
+                if slot.texture {
+                    self.pending_texture_handles.insert(slot.handle);
+                } else {
+                    self.pending_buffer_handles.insert(slot.handle);
+                }
+            }
+        }
+
         if !any_missing {
             let lookup = BufferGroupLookup {
                 program: id,
@@ -2773,6 +3006,16 @@ impl UnityRenderer {
                 )
             });
         }
+        for slot in &self.buffer_slot_scratch {
+            if slot.handle != 0 {
+                if slot.texture {
+                    self.pending_texture_handles.insert(slot.handle);
+                } else {
+                    self.pending_buffer_handles.insert(slot.handle);
+                }
+            }
+        }
+
         if !any_missing {
             self.program_buffer_groups.insert(
                 BufferGroupKey {
@@ -2934,6 +3177,13 @@ impl UnityRenderer {
                 generation,
                 default_tag: entry.default_tag,
             });
+        }
+
+        for slot in &self.texture_slot_scratch {
+            let plain = handle::split(slot.raw).0;
+            if plain != 0 {
+                self.pending_texture_handles.insert(plain);
+            }
         }
 
         if cached {
@@ -3253,6 +3503,13 @@ impl UnityRenderer {
             layout: self.compiled.texture_layout(id),
             entries: &entries,
         });
+        for slot in &self.texture_slot_scratch {
+            let plain = handle::split(slot.raw).0;
+            if plain != 0 {
+                self.pending_texture_handles.insert(plain);
+            }
+        }
+
         if cached {
             self.program_texture_groups.insert(
                 TextureGroupKey {
@@ -4706,11 +4963,9 @@ impl UnityRenderer {
         // to the presenting thread well below wgpu-hal's context lock timeout.
         const GL_PIN_BURST: std::time::Duration = std::time::Duration::from_millis(50);
 
-        let resuming = !self.deferred_passes.is_empty();
+        let resuming = self.has_pending_work();
         if !resuming {
-            self.uniforms.clear();
-            self.compute_bindings.begin();
-            self.compiled.begin_frame();
+            self.reset_pending_batch();
         }
         let time = self.started.elapsed().as_secs_f32();
         let device = self.device.clone();
@@ -4766,6 +5021,15 @@ impl UnityRenderer {
                         self.frame_number += 1;
                         self.readback.frame(self.frame_number);
                         self.compute_bindings.frame(self.frame_number);
+                        if self.staging_buffer.as_ref().is_some_and(|b| {
+                            b.size() > STAGING_HIGH_WATER_BYTES
+                                && self
+                                    .frame_number
+                                    .saturating_sub(self.staging_high_water_frame)
+                                    >= STAGING_HIGH_WATER_IDLE_FRAMES
+                        }) {
+                            self.staging_buffer = None;
+                        }
                         let cutoff = self
                             .frame_number
                             .saturating_sub(PROGRAM_BINDING_IDLE_FRAMES - 1);
@@ -4775,6 +5039,7 @@ impl UnityRenderer {
                             .retain(|_, (last, _)| *last >= cutoff);
                         self.state.target = None;
                         self.target_handles = (0, 0);
+                        self.target_extra_handles.clear();
                         #[cfg(target_os = "macos")]
                         {
                             // A frame begins its own encoder over the screen (unmeasured).
@@ -4790,6 +5055,8 @@ impl UnityRenderer {
                         texture,
                         destination,
                     } => {
+                        self.mark_pending_texture(texture);
+                        self.mark_pending_texture(destination);
                         if texture == destination {
                             if let Some(depth) = self.native_depth_resolve(texture) {
                                 passes.push(Op::DepthBlit(depth));
@@ -4826,6 +5093,8 @@ impl UnityRenderer {
                         screen_camera,
                         screen_rect,
                     } => {
+                        self.mark_pending_texture(source);
+                        self.mark_pending_texture(destination);
                         if screen_rect.is_some() {
                             // The camera's intermediate supplies only its rectangle. Outside it
                             // the resolve reads the display that the camera is drawn over.
@@ -4854,6 +5123,7 @@ impl UnityRenderer {
                         open = false;
                     }
                     Command::GenerateMips { texture } => {
+                        self.mark_pending_texture(texture);
                         self.process_packed(&mut passes);
                         if let Some(t) = self.textures.get(&texture) {
                             if resources::is_integer(t.texture.format()) {
@@ -4891,6 +5161,7 @@ impl UnityRenderer {
                             passes.push(Op::Pass(pass));
                         }
                         self.encode(std::mem::take(&mut passes));
+                        self.reset_pending_batch();
                         depth_mark = self.encoded_ops;
                         // Whether the current target's pass was drawing: a plugin event that does not
                         // care where it runs runs inside it on the Vulkan device.
@@ -4960,6 +5231,9 @@ impl UnityRenderer {
                             && Self::last_pass_is_native_packed(&passes);
                         self.framebuffer_dirty |= changed;
                         self.target_handles = (color, depth);
+                        self.target_extra_handles.clear();
+                        self.target_extra_handles.extend_from_slice(&extra);
+                        self.mark_active_target_textures();
                         self.plugins.target = (mip, slice);
                         self.state.target = self.resolve_target(color, depth, mip, slice);
                         // Further colors are drawn as the first is stored.
@@ -5133,7 +5407,7 @@ impl UnityRenderer {
                     Command::DefaultRenderingLayer(bits) => self.default_rendering_layer = bits,
                     Command::SignalFence(sequence) => {
                         if sequence > 0 {
-                            self.flush_ops(&mut passes, &mut open);
+                            self.flush_ops(&mut passes, &mut open, &mut depth_mark);
                             self.signal_graphics_fence(sequence);
                         }
                     }
@@ -5221,6 +5495,7 @@ impl UnityRenderer {
                         let Some(target) = self.state.target.clone() else {
                             continue;
                         };
+                        self.mark_active_target_textures();
                         let next = self.msaa_targets(Some(&target));
                         self.switch_msaa_targets(next, &mut passes);
                         self.prepare_framebuffer(&mut passes);
@@ -5351,6 +5626,11 @@ impl UnityRenderer {
                             self.plugin_target_drawn = true;
                             self.plugin_redirect = Default::default();
                         }
+                        self.pending_mesh_handles.insert(draw.mesh);
+                        self.mark_active_target_textures();
+                        if draw.main_texture != 0 {
+                            self.mark_pending_texture(draw.main_texture);
+                        }
                         if self.sync_mesh_buffers(draw.mesh, &mut passes) {
                             open = false;
                         }
@@ -5429,7 +5709,10 @@ impl UnityRenderer {
                             self.state.draw_setup.take()
                         {
                             let mut buffer = (args != 0)
-                                .then(|| self.buffers.get(&args).map(|b| b.buffer.clone()))
+                                .then(|| {
+                                    self.pending_buffer_handles.insert(args);
+                                    self.buffers.get(&args).map(|b| b.buffer.clone())
+                                })
                                 .flatten();
                             if args != 0 && buffer.is_none() {
                                 self.warn_once(format!("args{args}"), || {
@@ -5508,6 +5791,7 @@ impl UnityRenderer {
                             }
                         }
                         if let Some((handle, size, first, count)) = indices {
+                            self.pending_buffer_handles.insert(handle);
                             let Some(index) = self.external_indices(
                                 (handle, size, first, count),
                                 shape,
@@ -5649,8 +5933,8 @@ impl UnityRenderer {
                         size,
                         usage,
                     } => {
-                        // Earlier work in this submission runs first.
-                        self.flush_ops(&mut passes, &mut open);
+                        // Allocates a fresh `wgpu::Buffer`; unsubmitted ops keep their cloned
+                        // references to any earlier buffer of this handle.
                         self.create_buffer(handle, size, usage);
                     }
                     Command::BufferData {
@@ -5658,11 +5942,17 @@ impl UnityRenderer {
                         offset,
                         data,
                     } => {
-                        self.flush_ops(&mut passes, &mut open);
-                        self.write_buffer(handle, offset, &data);
+                        self.write_buffer_staged(
+                            handle,
+                            offset,
+                            &data,
+                            &mut passes,
+                            &mut open,
+                            &mut depth_mark,
+                        );
                     }
                     Command::ReleaseBuffer(handle) => {
-                        self.flush_ops(&mut passes, &mut open);
+                        // Unsubmitted ops hold cloned `wgpu::Buffer` references until `encode()`.
                         self.release_buffer(handle);
                     }
                     Command::Dispatch(d) => {
@@ -5701,6 +5991,8 @@ impl UnityRenderer {
                             destination_offset,
                             size,
                         ) {
+                            self.pending_buffer_handles.insert(source);
+                            self.pending_buffer_handles.insert(destination);
                             if let Some(buffer) = self.buffers.get_mut(&destination) {
                                 buffer.revision = buffer.revision.wrapping_add(1);
                             }
@@ -5712,7 +6004,7 @@ impl UnityRenderer {
                             {
                                 // Draw constants are packed from a CPU shadow. Read the completed
                                 // destination so preceding dispatches and copies are reflected too.
-                                self.flush_ops(&mut passes, &mut open);
+                                self.flush_ops(&mut passes, &mut open, &mut depth_mark);
                                 let bytes = self
                                     .read_buffer(destination, destination_offset, size)
                                     .expect("could not synchronize a copied constant buffer");
@@ -5729,9 +6021,13 @@ impl UnityRenderer {
                         }
                     }
                     Command::SetCounter { buffer, value } => {
-                        // Earlier work in this submission runs first, as for buffer data.
-                        self.flush_ops(&mut passes, &mut open);
-                        self.set_counter(buffer, value);
+                        self.set_counter_staged(
+                            buffer,
+                            value,
+                            &mut passes,
+                            &mut open,
+                            &mut depth_mark,
+                        );
                     }
                     Command::CopyCounter {
                         source,
@@ -5740,6 +6036,8 @@ impl UnityRenderer {
                     } => {
                         open = false;
                         if let Some(op) = self.plan_counter_copy(source, destination, offset) {
+                            self.pending_buffer_handles.insert(source);
+                            self.pending_buffer_handles.insert(destination);
                             if let Some(buffer) = self.buffers.get_mut(&destination) {
                                 buffer.revision = buffer.revision.wrapping_add(1);
                             }
@@ -5757,6 +6055,8 @@ impl UnityRenderer {
                         destination_x,
                         destination_y,
                     } => {
+                        self.mark_pending_texture(source);
+                        self.mark_pending_texture(destination);
                         open = false;
                         self.process_packed(&mut passes);
                         self.prepare_screen_copy(source, destination, &mut passes);
@@ -5787,6 +6087,8 @@ impl UnityRenderer {
                         destination,
                         destination_slice,
                     } => {
+                        self.mark_pending_texture(source);
+                        self.mark_pending_texture(destination);
                         open = false;
                         self.process_packed(&mut passes);
                         self.prepare_screen_copy(source, destination, &mut passes);
@@ -5807,6 +6109,8 @@ impl UnityRenderer {
                         source,
                         destination,
                     } => {
+                        self.mark_pending_texture(source);
+                        self.mark_pending_texture(destination);
                         open = false;
                         self.copy_depth(&mut passes, depth_mark);
                         depth_mark = self.op_position(&passes);
@@ -5833,16 +6137,12 @@ impl UnityRenderer {
                     );
                 }
             }
-            // On Metal with native 16-bit packed targets, keep an open packed pass deferred across
-            // CPU-only material updates so consecutive draws into the same packed target share one
-            // render pass encoder (preserving unquantized tile-memory blending).
-            if !end_frame
-                && open
-                && self.conventions.native_metal_packed
-                && Self::last_pass_is_native_packed(&passes)
-            {
+            // Batch mid-frame command submissions into a single `CommandEncoder` / `queue.submit`
+            // until `Command::EndFrame` or a synchronization/hazard boundary (bounded by the
+            // pending budget so offscreen workloads without `EndFrame` stay memory-bounded).
+            if !end_frame && !self.exceeds_pending_budget(&passes) {
                 self.deferred_passes = std::mem::take(&mut passes);
-                self.deferred_open = true;
+                self.deferred_open = open;
                 self.deferred_depth_mark = depth_mark;
                 return true;
             }
@@ -5850,6 +6150,8 @@ impl UnityRenderer {
             self.copy_depth(&mut passes, depth_mark);
             self.process_packed(&mut passes);
             self.encode(std::mem::take(&mut passes));
+            self.reset_pending_batch();
+            self.deferred_depth_mark = self.encoded_ops;
             true
         };
         if pin_gles {
@@ -6573,6 +6875,7 @@ impl UnityRenderer {
             };
             // Legacy group-2 `_MainTex` bind group is only created/bound when the program reads it.
             let texture_bg = if self.compiled.program(id).main_texture {
+                self.mark_pending_texture(main_handle);
                 Some(
                     main_texture_bg
                         .get_or_insert_with(|| {
@@ -6734,15 +7037,14 @@ impl UnityRenderer {
             let program_offsets = self.compiled.push(id, &values, Some(&block));
             let mut window = None;
             if let Some(dots) = dots {
-                let data = draw
-                    .properties
-                    .iter()
-                    .rev()
-                    .find_map(|(n, v)| match v {
-                        owned::PropertyValue::Buffer(h) if n == DOTS_INSTANCE_DATA => Some(*h),
-                        _ => None,
-                    })
-                    .and_then(|h| self.buffers.get(&h));
+                let data_handle = draw.properties.iter().rev().find_map(|(n, v)| match v {
+                    owned::PropertyValue::Buffer(h) if n == DOTS_INSTANCE_DATA => Some(*h),
+                    _ => None,
+                });
+                if let Some(h) = data_handle {
+                    self.pending_buffer_handles.insert(h);
+                }
+                let data = data_handle.and_then(|h| self.buffers.get(&h));
                 let size = data.map_or(0, |b| b.size);
                 window = self
                     .compiled
@@ -7001,16 +7303,17 @@ impl UnityRenderer {
         })
     }
 
-    /// Encodes and queues the work planned so far (a buffer change must come after it).
-    fn flush_ops(&mut self, ops: &mut Vec<Op>, open: &mut bool) {
-        if ops.is_empty() {
+    /// Encodes and queues the work planned so far (before a GPU fence, readback, or budget overflow).
+    fn flush_ops(&mut self, ops: &mut Vec<Op>, open: &mut bool, depth_mark: &mut usize) {
+        if ops.is_empty() && self.pre_stage_copies.is_empty() {
             return;
         }
+        self.copy_depth(ops, *depth_mark);
+        self.process_packed(ops);
         self.encode(std::mem::take(ops));
-        self.uniforms.clear();
-        self.compute_bindings.begin();
-        self.compiled.begin_frame();
+        self.reset_pending_batch();
         *open = false;
+        *depth_mark = self.encoded_ops;
     }
 
     /// An OpenGL resolve into a 2D target or cubemap reads the bound image of the
@@ -7578,13 +7881,36 @@ impl UnityRenderer {
         })
     }
 
-    /// Uploads the planned uniforms, encodes the passes and queues them.
+    /// Uploads the planned uniforms and coalesced staging writes, encodes the passes and queues them.
     fn encode(&mut self, passes: Vec<Op>) {
-        if passes.is_empty() {
+        if passes.is_empty() && self.pre_stage_copies.is_empty() {
             return;
         }
         self.encoded_ops += passes.len();
         let device = self.device.clone();
+        if !self.staging_uploads.is_empty() {
+            let bytes = self.staging_uploads.len() as u64;
+            if bytes > STAGING_HIGH_WATER_BYTES {
+                self.staging_high_water_frame = self.frame_number;
+            }
+            if self
+                .staging_buffer
+                .as_ref()
+                .is_none_or(|b| b.size() < bytes)
+            {
+                self.staging_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("unbound staging uploads"),
+                    size: bytes.next_power_of_two().max(64 * 1024),
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            self.queue.write_buffer(
+                self.staging_buffer.as_ref().unwrap(),
+                0,
+                &self.staging_uploads,
+            );
+        }
         let bytes = self.uniforms.len().max(1) as u64 * DRAW_SLOT;
         if self.draw_buffer.as_ref().is_none_or(|b| b.size() < bytes) {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -7627,9 +7953,20 @@ impl UnityRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("unbound commands"),
         });
+        if let Some(staging) = self.staging_buffer.as_ref() {
+            for copy in &self.pre_stage_copies {
+                copy.encode(&mut encoder, staging);
+            }
+        }
         for op in &passes {
             let pass = match op {
                 Op::Pass(pass) => pass,
+                Op::StageCopy(copy) => {
+                    if let Some(staging) = self.staging_buffer.as_ref() {
+                        copy.encode(&mut encoder, staging);
+                    }
+                    continue;
+                }
                 Op::Mips(texture, format, packed, layers) => {
                     self.mipmaps
                         .encode(&mut encoder, texture, *format, *packed, 0, *layers);
@@ -8185,12 +8522,18 @@ impl UnityRenderer {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn submit_count(&self) -> u64 {
+        self.submit_count
+    }
+
     /// Submits GPU work to `self.queue`, bracketing it with hardware Metal GPU timing markers on
     /// macOS when `metal_timing` is active.
     pub(super) fn submit_timed<I>(&mut self, commands: I) -> wgpu::SubmissionIndex
     where
         I: IntoIterator<Item = wgpu::CommandBuffer>,
     {
+        self.submit_count += 1;
         #[cfg(target_os = "macos")]
         if let Some(timing) = self.metal_timing.as_mut() {
             return timing.submit_timed(&self.queue, commands);
@@ -9913,5 +10256,252 @@ mod tests {
         assert!(!msaa.contains(wgpu::TextureUsages::COPY_SRC));
         assert!(!msaa.contains(wgpu::TextureUsages::COPY_DST));
         assert!(msaa.contains(wgpu::TextureUsages::RENDER_ATTACHMENT));
+    }
+
+    fn test_renderer() -> Option<UnityRenderer> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let adapter = crate::render::device::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            },
+        ))
+        .ok()?;
+        let (device, queue) = crate::render::device::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .ok()?;
+        let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[]));
+        let compiled = compiled::CompiledPrograms::new(None);
+        let presented = Arc::new(Mutex::new(None));
+        let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+        Some(UnityRenderer::new(
+            adapter,
+            device,
+            queue,
+            resolver,
+            compiled,
+            presented,
+            conventions,
+            true,
+        ))
+    }
+
+    #[test]
+    fn batched_mid_frame_executes_and_buffer_writes_submit_once_per_frame() {
+        let Some(mut renderer) = test_renderer() else {
+            return;
+        };
+        let initial_submits = renderer.submit_count();
+
+        // Interleave multiple execute() batches, CPU material/sampler updates, buffer creates,
+        // repeated WAR/WAW BufferData writes, CopyBuffer, and ReleaseBuffer within one frame.
+        renderer.execute(vec![
+            Command::BeginFrame {
+                screen_width: 32,
+                screen_height: 32,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            Command::CreateBuffer {
+                handle: 1,
+                size: 16,
+                usage: 0,
+            },
+            Command::CreateBuffer {
+                handle: 2,
+                size: 16,
+                usage: 0,
+            },
+            Command::CreateBuffer {
+                handle: 3,
+                size: 16,
+                usage: 0,
+            },
+            Command::BufferData {
+                handle: 1,
+                offset: 0,
+                data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            },
+            Command::CopyBuffer {
+                source: 1,
+                source_offset: 0,
+                destination: 2,
+                destination_offset: 0,
+                size: 8,
+            },
+        ]);
+        // Mid-frame material and sampler mutations must not trigger a GPU submission.
+        renderer.apply(Upload::UpdateMaterial(10, owned::Material::default()));
+        renderer.apply(Upload::TextureSampler(99, [1, 0, 0, 0, 1]));
+        assert_eq!(
+            renderer.submit_count(),
+            initial_submits,
+            "mid-frame batches and CPU-only uploads should stay deferred until EndFrame"
+        );
+
+        // Overwrite buffer 1 AFTER CopyBuffer(1 -> 2), then copy updated buffer 1 into buffer 3.
+        renderer.execute(vec![
+            Command::BufferData {
+                handle: 1,
+                offset: 0,
+                data: vec![10, 20, 30, 40, 50, 60, 70, 80],
+            },
+            Command::CopyBuffer {
+                source: 1,
+                source_offset: 0,
+                destination: 3,
+                destination_offset: 0,
+                size: 8,
+            },
+            Command::ReleaseBuffer(1),
+            Command::EndFrame,
+        ]);
+
+        assert_eq!(
+            renderer.submit_count(),
+            initial_submits + 1,
+            "entire frame with interleaved executes and WAR/WAW BufferData must submit once"
+        );
+
+        // Verify strict GPU command ordering: buffer 2 got first write, buffer 3 got second write.
+        assert_eq!(
+            renderer.read_buffer(2, 0, 8).as_deref(),
+            Some(&[1u8, 2, 3, 4, 5, 6, 7, 8][..])
+        );
+        assert_eq!(
+            renderer.read_buffer(3, 0, 8).as_deref(),
+            Some(&[10u8, 20, 30, 40, 50, 60, 70, 80][..])
+        );
+    }
+
+    #[test]
+    fn read_buffer_and_signal_fence_flush_deferred_work_automatically() {
+        let Some(mut renderer) = test_renderer() else {
+            return;
+        };
+
+        // Pre-stage buffer write with no EndFrame must flush before synchronous read_buffer.
+        renderer.execute(vec![
+            Command::CreateBuffer {
+                handle: 11,
+                size: 16,
+                usage: 0,
+            },
+            Command::BufferData {
+                handle: 11,
+                offset: 0,
+                data: vec![0xAA, 0xBB, 0xCC, 0xDD],
+            },
+        ]);
+        assert_eq!(
+            renderer.read_buffer(11, 0, 4).as_deref(),
+            Some(&[0xAAu8, 0xBB, 0xCC, 0xDD][..])
+        );
+
+        // SignalFence must flush queued staging writes before signaling the GPU queue.
+        let before_fence = renderer.submit_count();
+        renderer.execute(vec![
+            Command::BufferData {
+                handle: 11,
+                offset: 0,
+                data: vec![9, 8, 7, 6],
+            },
+            Command::SignalFence(1),
+        ]);
+        assert_eq!(
+            renderer.submit_count(),
+            before_fence + 1,
+            "SignalFence must flush pending staged writes ahead of the fence marker"
+        );
+        assert_eq!(
+            renderer.read_buffer(11, 0, 4).as_deref(),
+            Some(&[9u8, 8, 7, 6][..])
+        );
+    }
+
+    #[test]
+    fn mesh_upload_hazard_flushes_only_when_referenced() {
+        let Some(mut renderer) = test_renderer() else {
+            return;
+        };
+        use unbound_runtime::render_protocol::{SubMeshPacket, Vector3};
+        let quad = owned::Mesh {
+            positions: vec![
+                Vector3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                Vector3 {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                Vector3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+            ],
+            normals: vec![],
+            tangents: vec![],
+            colors: vec![],
+            uv: Default::default(),
+            indices: vec![0, 1, 2],
+            submeshes: vec![SubMeshPacket {
+                index_start: 0,
+                index_count: 3,
+                base_vertex: 0,
+                topology: 0,
+            }],
+        };
+        renderer.apply(Upload::UploadMesh(1, quad.clone()));
+        renderer.apply(Upload::UploadMesh(2, quad.clone()));
+        renderer.apply(Upload::UpdateMaterial(1, owned::Material::default()));
+        renderer.flush_deferred();
+
+        let before = renderer.submit_count();
+        renderer.execute(vec![
+            Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: vec![],
+            },
+            Command::Draw(Box::new(commands::Draw {
+                mesh: 1,
+                submesh: 0,
+                material: 1,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: vec![],
+            })),
+        ]);
+        assert_eq!(renderer.submit_count(), before);
+
+        // Uploading unreferenced mesh 2 must NOT flush the deferred draw of mesh 1.
+        renderer.apply(Upload::UploadMesh(2, quad.clone()));
+        assert_eq!(renderer.submit_count(), before);
+
+        // Uploading referenced mesh 1 MUST flush before overwriting its vertex/index buffers.
+        renderer.apply(Upload::UploadMesh(1, quad));
+        assert_eq!(renderer.submit_count(), before + 1);
     }
 }

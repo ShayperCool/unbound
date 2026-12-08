@@ -107,6 +107,14 @@ pub(super) struct PluginState {
     pub drew_into_samples: bool,
 }
 
+impl PluginState {
+    pub(super) fn has_shared(&self, handle: u64) -> bool {
+        self.natives.contains_key(&handle)
+            || self.aliases.contains(&handle)
+            || self.external_copy_layouts.contains(&handle)
+    }
+}
+
 /// The callback's function types (the plugin headers' `UnityRenderingEvent`,
 /// `UnityRenderingEventAndData`).
 type RenderingEvent = extern "C" fn(i32);

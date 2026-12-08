@@ -157,10 +157,13 @@ impl BindingCache {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn group(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        staging_uploads: &mut Vec<u8>,
+        pre_stage_copies: &mut Vec<super::StageCopy>,
         gpu: &KernelGpu,
         bindings: &[(u32, Bound)],
         properties: &[(String, PropertyValue)],
@@ -253,7 +256,23 @@ impl BindingCache {
                     write_uniform(u, v, &mut uniform.data);
                 }
             }
-            queue.write_buffer(&uniform.buffer, 0, &uniform.data);
+            let aligned = uniform.data.len().next_multiple_of(4);
+            if aligned > 0
+                && aligned <= super::MAX_COALESCED_UPLOAD_BYTES
+                && staging_uploads.len() + aligned <= super::MAX_STAGING_BATCH_BYTES
+            {
+                let staging_offset = staging_uploads.len() as u64;
+                staging_uploads.extend_from_slice(&uniform.data);
+                staging_uploads.resize(staging_uploads.len() + (aligned - uniform.data.len()), 0);
+                pre_stage_copies.push(super::StageCopy {
+                    staging_offset,
+                    destination: uniform.buffer.clone(),
+                    destination_offset: 0,
+                    size: aligned as u64,
+                });
+            } else {
+                queue.write_buffer(&uniform.buffer, 0, &uniform.data);
+            }
         }
         slot.group.clone()
     }
@@ -530,16 +549,44 @@ impl UnityRenderer {
         );
     }
 
-    /// Sets an Append or Counter buffer's hidden counter (after what was queued before).
-    pub(super) fn set_counter(&mut self, handle: u64, value: u32) {
-        match self.buffers.get(&handle).map(|b| b.counter.as_ref()) {
-            Some(Some(counter)) => self.queue.write_buffer(counter, 0, &value.to_le_bytes()),
-            Some(None) => self.warn_once(format!("nocounter{handle}"), || {
-                format!("buffer {handle} has no counter (not an Append or Counter buffer): its counter value is not set")
-            }),
-            None => self.warn_once(format!("buf{handle}"), || {
-                format!("a counter value for unknown buffer {handle}: dropped")
-            }),
+    /// Sets an Append or Counter buffer's hidden counter in exact stream order using coalesced
+    /// staging copies rather than forcing a queue submission.
+    pub(super) fn set_counter_staged(
+        &mut self,
+        handle: u64,
+        value: u32,
+        passes: &mut Vec<Op>,
+        open: &mut bool,
+        depth_mark: &mut usize,
+    ) {
+        let counter = match self.buffers.get(&handle).map(|b| b.counter.clone()) {
+            Some(Some(counter)) => counter,
+            Some(None) => {
+                self.warn_once(format!("nocounter{handle}"), || {
+                    format!("buffer {handle} has no counter (not an Append or Counter buffer): its counter value is not set")
+                });
+                return;
+            }
+            None => {
+                self.warn_once(format!("buf{handle}"), || {
+                    format!("a counter value for unknown buffer {handle}: dropped")
+                });
+                return;
+            }
+        };
+        let bytes = value.to_le_bytes();
+        if self.staging_uploads.len() + bytes.len() > super::MAX_STAGING_BATCH_BYTES {
+            self.flush_ops(passes, open, depth_mark);
+        }
+        let hazard = self.pending_buffer_handles.contains(&handle);
+        let copy = self
+            .stage_copy_bytes(&counter, 0, &bytes)
+            .expect("4-byte counter write fits in staging batch");
+        if hazard {
+            passes.push(Op::StageCopy(copy));
+            *open = false;
+        } else {
+            self.pre_stage_copies.push(copy);
         }
     }
 
@@ -754,7 +801,17 @@ fn main() {
         (pipeline, layout)
     }
 
-    pub(super) fn write_buffer(&mut self, handle: u64, offset: u64, data: &[u8]) {
+    /// Writes `data` into buffer `handle` at `offset` in exact stream order using coalesced
+    /// staging copies rather than forcing a queue submission per write.
+    pub(super) fn write_buffer_staged(
+        &mut self,
+        handle: u64,
+        offset: u64,
+        data: &[u8],
+        passes: &mut Vec<Op>,
+        open: &mut bool,
+        depth_mark: &mut usize,
+    ) {
         let Some(b) = self.buffers.get_mut(&handle) else {
             self.warn_once(format!("buf{handle}"), || {
                 format!("data for unknown buffer {handle}: dropped")
@@ -765,25 +822,61 @@ fn main() {
         if end <= offset {
             return;
         }
-        // Writes go in 4-byte units: pad the tail with what the buffer cannot see anyway.
-        let mut bytes = data[..(end - offset) as usize].to_vec();
-        let aligned = (offset / 4) * 4;
-        if aligned != offset {
+        let aligned_offset = (offset / 4) * 4;
+        if aligned_offset != offset {
             self.warn_once(format!("bufalign{handle}"), || {
                 "a buffer write at an offset that is not a multiple of 4 bytes is not supported: dropped".into()
             });
             return;
         }
-        bytes.resize(bytes.len().next_multiple_of(4), 0);
-        if offset + bytes.len() as u64 > b.size {
-            bytes.truncate((b.size - offset) as usize);
-        }
+        let raw_len = (end - offset) as usize;
+        let padded_len = raw_len.next_multiple_of(4).min((b.size - offset) as usize);
         if let Some(shadow) = &mut b.shadow {
             let at = offset as usize;
-            shadow[at..at + bytes.len()].copy_from_slice(&bytes);
+            shadow[at..at + raw_len].copy_from_slice(&data[..raw_len]);
+            if padded_len > raw_len {
+                shadow[at + raw_len..at + padded_len].fill(0);
+            }
         }
         b.revision = b.revision.wrapping_add(1);
-        self.queue.write_buffer(&b.buffer, offset, &bytes);
+        let dst = b.buffer.clone();
+        let slice = &data[..raw_len];
+        if padded_len <= super::MAX_COALESCED_UPLOAD_BYTES {
+            if self.staging_uploads.len() + padded_len > super::MAX_STAGING_BATCH_BYTES {
+                self.flush_ops(passes, open, depth_mark);
+            }
+            let hazard = self.pending_buffer_handles.contains(&handle);
+            let staging_offset = self.staging_uploads.len() as u64;
+            self.staging_uploads.extend_from_slice(slice);
+            if padded_len > raw_len {
+                self.staging_uploads
+                    .resize(self.staging_uploads.len() + (padded_len - raw_len), 0);
+            }
+            let copy = super::StageCopy {
+                staging_offset,
+                destination: dst,
+                destination_offset: offset,
+                size: padded_len as u64,
+            };
+            if hazard {
+                passes.push(Op::StageCopy(copy));
+                *open = false;
+            } else {
+                self.pre_stage_copies.push(copy);
+            }
+            return;
+        }
+        // Oversized single upload (> MAX_COALESCED_UPLOAD_BYTES): flush any queued ops or
+        // pre-stage copies first so direct `queue.write_buffer` stays strictly ordered after them.
+        self.flush_ops(passes, open, depth_mark);
+        if padded_len == raw_len {
+            self.queue.write_buffer(&dst, offset, slice);
+        } else {
+            let mut bytes = Vec::with_capacity(padded_len);
+            bytes.extend_from_slice(slice);
+            bytes.resize(padded_len, 0);
+            self.queue.write_buffer(&dst, offset, &bytes);
+        }
     }
 
     pub(super) fn release_buffer(&mut self, handle: u64) {
@@ -798,6 +891,7 @@ fn main() {
 
     /// A buffer's bytes after everything queued.
     pub fn read_buffer(&mut self, handle: u64, offset: u64, size: u64) -> Option<Vec<u8>> {
+        self.flush_deferred();
         let b = self.buffers.get(&handle)?;
         let start = (offset / 4) * 4;
         let end = (offset + size).min(b.size).next_multiple_of(4).min(b.size);
@@ -1134,6 +1228,7 @@ fn main() {
                         self.warn_once(format!("kconstant{}{}", d.kernel, block.name), || format!("kernel `{}`: constant buffer `{}` is missing, too small, unaligned or lacks Constant usage: the dispatch is skipped", d.kernel, block.name));
                         return None;
                     };
+                    self.pending_buffer_handles.insert(*handle);
                     bound.push((
                         block.binding,
                         Bound::Buffer(buffer.buffer.clone(), offset, wgpu::BufferSize::new(size)),
@@ -1168,13 +1263,17 @@ fn main() {
                         });
                             return None;
                         };
+                        if let Some(h) = bound_to {
+                            self.pending_buffer_handles.insert(h);
+                        }
                         bound.push((r.binding, Bound::Buffer(counter, 0, None)));
                     }
                     ResourceKind::Buffer { read_only } => {
-                        let Some(b) = (match value {
-                            Some(PropertyValue::Buffer(h)) => self.buffers.get_mut(h),
+                        let buf_handle = match value {
+                            Some(PropertyValue::Buffer(h)) => Some(*h),
                             _ => None,
-                        }) else {
+                        };
+                        let Some(b) = buf_handle.and_then(|h| self.buffers.get_mut(&h)) else {
                             self.warn_once(format!("kbuf{}{}", d.kernel, r.name), || {
                                 format!(
                                     "kernel `{}`: buffer `{}` is not set: the dispatch is skipped",
@@ -1186,7 +1285,11 @@ fn main() {
                         if !read_only {
                             b.revision = b.revision.wrapping_add(1);
                         }
-                        bound.push((r.binding, Bound::Buffer(b.buffer.clone(), 0, None)));
+                        let gpu_buf = b.buffer.clone();
+                        if let Some(h) = buf_handle {
+                            self.pending_buffer_handles.insert(h);
+                        }
+                        bound.push((r.binding, Bound::Buffer(gpu_buf, 0, None)));
                     }
                     ResourceKind::Texture {
                         dim,
@@ -1198,6 +1301,7 @@ fn main() {
                             Some(PropertyValue::Image { handle, .. }) => *handle,
                             _ => 0,
                         };
+                        self.mark_pending_texture(handle);
                         if *multisampled {
                             let kind = match sample.as_str() {
                                 "sint" => unbound_shaders::SampleKind::Sint,
@@ -1310,6 +1414,7 @@ fn main() {
                             Some(PropertyValue::Texture { handle, .. }) => (*handle, 0),
                             _ => (0, 0),
                         };
+                        self.mark_pending_texture(handle);
                         let Some(t) = self.textures.get(&handle) else {
                             self.warn_once(format!("ktex{}{}", d.kernel, r.name), || {
                             format!(
@@ -1416,16 +1521,6 @@ fn main() {
                 }
             }
             bound.sort_by_key(|(binding, _)| *binding);
-            let bind_group = self.compute_bindings.group(
-                &self.device,
-                &self.queue,
-                &gpu,
-                &bound,
-                &d.properties,
-                &self.globals,
-                self.conventions.reversed_z,
-                self.vulkan_strict_shadow_compare,
-            );
             let indirect = match d.indirect {
                 None => None,
                 Some((args, offset)) => {
@@ -1434,7 +1529,10 @@ fn main() {
                         .get(&args)
                         .map(|b| (b.buffer.clone(), offset as u64 + 12 <= b.size));
                     match fits {
-                        Some((buffer, true)) if offset % 4 == 0 => Some((buffer, offset as u64)),
+                        Some((buffer, true)) if offset % 4 == 0 => {
+                            self.pending_buffer_handles.insert(args);
+                            Some((buffer, offset as u64))
+                        }
                         _ => {
                             self.warn_once(format!("kargs{args}"), || {
                             format!(
@@ -1447,6 +1545,18 @@ fn main() {
                     }
                 }
             };
+            let bind_group = self.compute_bindings.group(
+                &self.device,
+                &self.queue,
+                &mut self.staging_uploads,
+                &mut self.pre_stage_copies,
+                &gpu,
+                &bound,
+                &d.properties,
+                &self.globals,
+                self.conventions.reversed_z,
+                self.vulkan_strict_shadow_compare,
+            );
             Some(Op::Dispatch(DispatchOp {
                 pipeline: gpu.pipeline.clone(),
                 bind_group,
