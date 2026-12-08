@@ -478,6 +478,20 @@ namespace Unbound.Runtime
 
         internal static long NextSequence() => s_Sequence++;
 
+        internal static bool HasActiveListFilter => s_CollectingList.HasValue && s_ActiveListScratch != null;
+
+        internal static bool TryMatchActiveListMaterial(Material material, out CameraContext.MaterialListMatch match)
+        {
+            var scratch = s_ActiveListScratch;
+            if (!s_CollectingList.HasValue || scratch == null)
+            {
+                match = default;
+                return false;
+            }
+            match = MatchMaterialForActiveList(material, s_CollectingList.Value, scratch);
+            return true;
+        }
+
         internal static CameraContext.MaterialListMatch MatchMaterialForActiveList(Material material, RenderQueueRange range, CameraContext.RendererListScratch scratch)
         {
             if (ReferenceEquals(material, scratch.LastMatchMaterial))

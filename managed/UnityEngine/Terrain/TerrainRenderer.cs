@@ -162,6 +162,7 @@ namespace UnityEngine
         {
             var origin = terrain.GetPosition();
             if (m_TreesData != data || m_TreesVersion != data.m_TreesVersion || m_TreesOrigin != origin) BuildTrees(terrain, data, origin);
+            if (m_Trees.Count == 0) return;
             float distance = terrain.treeDistance;
             // Legacy trees: meshes up to the billboard start and the fade, across the ground.
             float start = Mathf.Min(distance, terrain.treeBillboardDistance);

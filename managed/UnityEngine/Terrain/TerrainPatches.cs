@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using UnityEngine.Rendering;
 
@@ -31,6 +32,8 @@ namespace UnityEngine
             internal float[][] Error;
             internal Bounds[][] Bounds;
             internal byte[][] State;
+            /// <summary>Monotonically incremented whenever any node's <see cref="State"/> changes.</summary>
+            internal int StateVersion;
             /// <summary>A node's mesh per edge mask, made when first drawn so.</summary>
             internal readonly Dictionary<long, Mesh> Meshes = new Dictionary<long, Mesh>();
             /// <summary>Cached per-patch instancing property dictionary keyed by (level, z, x).</summary>
@@ -40,6 +43,38 @@ namespace UnityEngine
 
             internal int Side(int level) => 1 << (Levels - level);
         }
+
+        struct CachedPatch
+        {
+            internal Mesh Mesh;
+            internal ulong MeshHandle;
+            internal long Triangles;
+            internal long Vertices;
+            internal Dictionary<int, object> Properties;
+            internal bool Near;
+            internal bool Instanced;
+        }
+
+        struct PreparedSlot
+        {
+            internal Material Material;
+            internal int Queue;
+            internal bool Kept;
+            internal bool PreFiltered;
+        }
+
+        readonly List<CachedPatch> m_CachedPatches = new List<CachedPatch>();
+        PreparedSlot[] m_PreparedSlots = new PreparedSlot[4];
+        bool m_CachedPatchesValid;
+        PatchTree m_CachedPatchesTree;
+        int m_CachedPatchesStateVersion;
+        PatchTree m_CachedNeighbour0, m_CachedNeighbour1, m_CachedNeighbour2, m_CachedNeighbour3;
+        int m_CachedNeighbourVer0, m_CachedNeighbourVer1, m_CachedNeighbourVer2, m_CachedNeighbourVer3;
+        Vector3 m_CachedPatchesOrigin;
+        Vector3 m_CachedPatchesCameraPos;
+        float m_CachedPatchesBaseDist;
+        bool m_CachedPatchesPassesInstanced;
+        bool m_CachedPatchesBaseInstanced;
 
         PatchTree m_Patches;
         TerrainData m_PatchData;
@@ -156,6 +191,58 @@ namespace UnityEngine
 
         void CollectPatches(Terrain terrain, TerrainData data, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
         {
+            // Prepare terrain materials once for the entire terrain (instead of once per patch)
+            // and skip the quadtree traversal completely when the active renderer list drops all of them.
+            var drawMaterials = m_DrawMaterials;
+            int passCount = m_Passes.Length;
+            int totalSlots = drawMaterials.Length;
+            if (totalSlots == 0) return;
+            if (m_PreparedSlots.Length < totalSlots) m_PreparedSlots = new PreparedSlot[totalSlots];
+            bool filterList = FrameBuilder.HasActiveListFilter;
+            bool anySplatKept = false;
+            bool baseKept = false;
+            for (int s = 0; s < totalSlots; s++)
+            {
+                var raw = drawMaterials[s];
+                bool rawLive = raw is not null && !raw.m_Destroyed;
+                FrameBuilder.CameraContext.MaterialListMatch rawMatch = default;
+                if (filterList && rawLive && FrameBuilder.TryMatchActiveListMaterial(raw, out rawMatch) && rawMatch.Outside)
+                {
+                    m_PreparedSlots[s] = default;
+                    continue;
+                }
+                var material = DrawnMaterial(s, raw);
+                if (material == null) material = Material.Error;
+                int queue;
+                bool preFiltered = false;
+                if (filterList)
+                {
+                    if (!rawLive)
+                    {
+                        if (FrameBuilder.TryMatchActiveListMaterial(material, out var fbMatch) && fbMatch.Outside)
+                        {
+                            m_PreparedSlots[s] = default;
+                            continue;
+                        }
+                        queue = fbMatch.Queue;
+                        preFiltered = !fbMatch.HasDisabledPasses;
+                    }
+                    else
+                    {
+                        queue = ReferenceEquals(material, raw) ? rawMatch.Queue : material.renderQueue;
+                        preFiltered = ReferenceEquals(material, raw) && !rawMatch.HasDisabledPasses;
+                    }
+                }
+                else
+                {
+                    queue = material.renderQueue;
+                }
+                m_PreparedSlots[s] = new PreparedSlot { Material = material, Queue = queue, Kept = true, PreFiltered = preFiltered };
+                if (s < passCount) anySplatKept = true;
+                else baseKept = true;
+            }
+            if (!anySplatKept && !baseKept) return;
+
             var tree = PatchesOf(data);
             if (tree == null) return;
             float height = camera.Viewport.height > 0f ? camera.Viewport.height : Screen.height;
@@ -172,19 +259,130 @@ namespace UnityEngine
             bool ltChanged = !m_NeighborNormalStamp.LT.Equals(stamp.LT);
             bool rbChanged = !m_NeighborNormalStamp.RB.Equals(stamp.RB);
             bool rtChanged = !m_NeighborNormalStamp.RT.Equals(stamp.RT);
-            if (leftChanged || rightChanged || topChanged || bottomChanged || lbChanged || ltChanged || rbChanged || rtChanged)
+            bool borderChanged = leftChanged || rightChanged || topChanged || bottomChanged || lbChanged || ltChanged || rbChanged || rtChanged;
+            if (borderChanged)
             {
                 m_NeighborNormalStamp = stamp;
                 InvalidateBorderPatchMeshes(tree, leftChanged, rightChanged, topChanged, bottomChanged, lbChanged, ltChanged, rbChanged, rtChanged);
+                m_CachedPatchesValid = false;
             }
-            var patches = new PatchDraw
+            float baseDist = SqrBaseMapDistance(camera.Orthographic, m_BaseMaterial != null, terrain.basemapDistance);
+            var n0 = tree.Neighbours[0];
+            var n1 = tree.Neighbours[1];
+            var n2 = tree.Neighbours[2];
+            var n3 = tree.Neighbours[3];
+            int nv0 = n0 != null ? n0.StateVersion : 0;
+            int nv1 = n1 != null ? n1.StateVersion : 0;
+            int nv2 = n2 != null ? n2.StateVersion : 0;
+            int nv3 = n3 != null ? n3.StateVersion : 0;
+            if (!m_CachedPatchesValid
+                || !ReferenceEquals(m_CachedPatchesTree, tree)
+                || m_CachedPatchesStateVersion != tree.StateVersion
+                || !ReferenceEquals(m_CachedNeighbour0, n0) || m_CachedNeighbourVer0 != nv0
+                || !ReferenceEquals(m_CachedNeighbour1, n1) || m_CachedNeighbourVer1 != nv1
+                || !ReferenceEquals(m_CachedNeighbour2, n2) || m_CachedNeighbourVer2 != nv2
+                || !ReferenceEquals(m_CachedNeighbour3, n3) || m_CachedNeighbourVer3 != nv3
+                || !FloatBits.Same(m_CachedPatchesOrigin, origin)
+                || !FloatBits.Same(m_CachedPatchesCameraPos, camera.Position)
+                || !FloatBits.Same(m_CachedPatchesBaseDist, baseDist)
+                || m_CachedPatchesPassesInstanced != m_PassesInstanced
+                || m_CachedPatchesBaseInstanced != m_BaseInstanced)
             {
-                Tree = tree, Terrain = terrain, Data = data, Origin = origin, Model = Matrix4x4.Translate(origin),
-                BaseDistance = SqrBaseMapDistance(camera.Orthographic, m_BaseMaterial != null, terrain.basemapDistance),
-                PassesInstanced = m_PassesInstanced,
-                BaseInstanced = m_BaseInstanced,
-            };
-            CollectNode(ref patches, tree.Levels, 0, 0, camera, into);
+                m_CachedPatches.Clear();
+                var patches = new PatchDraw
+                {
+                    Tree = tree, Terrain = terrain, Data = data, Origin = origin, Model = Matrix4x4.Translate(origin),
+                    BaseDistance = baseDist,
+                    PassesInstanced = m_PassesInstanced,
+                    BaseInstanced = m_BaseInstanced,
+                };
+                CollectNodeToCache(ref patches, tree.Levels, 0, 0, camera);
+                m_CachedPatchesValid = true;
+                m_CachedPatchesTree = tree;
+                m_CachedPatchesStateVersion = tree.StateVersion;
+                m_CachedNeighbour0 = n0; m_CachedNeighbourVer0 = nv0;
+                m_CachedNeighbour1 = n1; m_CachedNeighbourVer1 = nv1;
+                m_CachedNeighbour2 = n2; m_CachedNeighbourVer2 = nv2;
+                m_CachedNeighbour3 = n3; m_CachedNeighbourVer3 = nv3;
+                m_CachedPatchesOrigin = origin;
+                m_CachedPatchesCameraPos = camera.Position;
+                m_CachedPatchesBaseDist = baseDist;
+                m_CachedPatchesPassesInstanced = m_PassesInstanced;
+                m_CachedPatchesBaseInstanced = m_BaseInstanced;
+            }
+            if (m_CachedPatches.Count == 0) return;
+
+            var model = Matrix4x4.Translate(origin);
+            float distance = FrameBuilder.Distance(camera, BoundsFast.center);
+            var groups = FrameBuilder.GroupsOf(this, camera);
+            int sortingLayer = SortingLayer.GetLayerValueFromID(m_SortingLayerID);
+            int sortingOrder = m_SortingOrder;
+            var cachedSpan = CollectionsMarshal.AsSpan(m_CachedPatches);
+            bool hasBaseSlot = passCount < totalSlots && m_PreparedSlots[passCount].Kept;
+            for (int p = 0; p < cachedSpan.Length; p++)
+            {
+                ref var patch = ref cachedSpan[p];
+                if (patch.Near)
+                {
+                    if (!anySplatKept) continue;
+                    if (patch.Mesh.m_Dirty)
+                    {
+                        patch.MeshHandle = patch.Mesh.Sync();
+                        Unbound.Runtime.Profiling.RenderStats.MeasureMesh(patch.Mesh, 0, 1, out patch.Triangles, out patch.Vertices);
+                    }
+                    var setup = patch.Instanced ? s_InstancedPatchSetup : (DrawSetup?)null;
+                    for (int s = 0; s < passCount; s++)
+                    {
+                        ref readonly var slot = ref m_PreparedSlots[s];
+                        if (!slot.Kept) continue;
+                        ref var dst = ref FrameBuilder.ReserveDrawItem(into);
+                        dst.Mesh = patch.MeshHandle;
+                        dst.Submesh = 0;
+                        dst.Triangles = patch.Triangles;
+                        dst.Vertices = patch.Vertices;
+                        dst.Material = slot.Material;
+                        dst.Model = model;
+                        dst.Color = Color.white;
+                        dst.Queue = slot.Queue;
+                        dst.SortingLayer = sortingLayer;
+                        dst.SortingOrder = sortingOrder;
+                        dst.Distance = distance;
+                        dst.Sequence = FrameBuilder.NextSequence();
+                        dst.Groups = groups;
+                        dst.Renderer = this;
+                        dst.Properties = patch.Properties;
+                        dst.Setup = setup;
+                        dst.PreFiltered = slot.PreFiltered;
+                    }
+                }
+                else if (hasBaseSlot)
+                {
+                    if (patch.Mesh.m_Dirty)
+                    {
+                        patch.MeshHandle = patch.Mesh.Sync();
+                        Unbound.Runtime.Profiling.RenderStats.MeasureMesh(patch.Mesh, 0, 1, out patch.Triangles, out patch.Vertices);
+                    }
+                    ref readonly var slot = ref m_PreparedSlots[passCount];
+                    ref var dst = ref FrameBuilder.ReserveDrawItem(into);
+                    dst.Mesh = patch.MeshHandle;
+                    dst.Submesh = 0;
+                    dst.Triangles = patch.Triangles;
+                    dst.Vertices = patch.Vertices;
+                    dst.Material = slot.Material;
+                    dst.Model = model;
+                    dst.Color = Color.white;
+                    dst.Queue = slot.Queue;
+                    dst.SortingLayer = sortingLayer;
+                    dst.SortingOrder = sortingOrder;
+                    dst.Distance = distance;
+                    dst.Sequence = FrameBuilder.NextSequence();
+                    dst.Groups = groups;
+                    dst.Renderer = this;
+                    dst.Properties = patch.Properties;
+                    dst.Setup = patch.Instanced ? s_InstancedPatchSetup : (DrawSetup?)null;
+                    dst.PreFiltered = slot.PreFiltered;
+                }
+            }
         }
 
         /// <summary>The squared distance from which patches take the base map: none in orthographic
@@ -209,8 +407,9 @@ namespace UnityEngine
             internal bool BaseInstanced;
         }
 
-        /// <summary>Adds the drawn nodes under a node, walking down only through split ones.</summary>
-        void CollectNode(ref PatchDraw patches, int level, int x, int z, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
+        /// <summary>Flattens the drawn nodes under a node into <see cref="m_CachedPatches"/>,
+        /// walking down only through split ones.</summary>
+        void CollectNodeToCache(ref PatchDraw patches, int level, int x, int z, FrameBuilder.CameraContext camera)
         {
             var tree = patches.Tree;
             int index = z * tree.Side(level) + x;
@@ -222,24 +421,33 @@ namespace UnityEngine
                 bool near = DrawsSplats(bounds, camera.Position, patches.BaseDistance);
                 int mask = EdgeMask(tree, level, x, z);
                 bool instanced = near ? patches.PassesInstanced : patches.BaseInstanced;
+                Mesh mesh;
+                Dictionary<int, object> props;
                 if (instanced)
                 {
-                    var mesh = InstancedPatchMesh(mask);
-                    var props = PatchInstanceProperties(tree, level, x, z);
-                    FrameBuilder.AddMeshDraws(this, mesh, patches.Model, Color.white, camera, into,
-                        properties: props,
-                        firstMaterial: near ? 0 : m_Passes.Length, materialCount: near ? m_Passes.Length : 1,
-                        setup: s_InstancedPatchSetup);
+                    mesh = InstancedPatchMesh(mask);
+                    props = PatchInstanceProperties(tree, level, x, z);
                 }
                 else
                 {
-                    var mesh = PatchMesh(tree, patches.Terrain, patches.Data, level, x, z, mask);
-                    FrameBuilder.AddMeshDraws(this, mesh, patches.Model, Color.white, camera, into,
-                        firstMaterial: near ? 0 : m_Passes.Length, materialCount: near ? m_Passes.Length : 1);
+                    mesh = PatchMesh(tree, patches.Terrain, patches.Data, level, x, z, mask);
+                    props = null;
                 }
+                ulong handle = mesh.Sync();
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, 0, 1, out long tris, out long verts);
+                m_CachedPatches.Add(new CachedPatch
+                {
+                    Mesh = mesh,
+                    MeshHandle = handle,
+                    Triangles = tris,
+                    Vertices = verts,
+                    Properties = props,
+                    Near = near,
+                    Instanced = instanced,
+                });
             }
             else if (state == Split)
-                for (int c = 0; c < 4; c++) CollectNode(ref patches, level - 1, x * 2 + (c & 1), z * 2 + (c >> 1), camera, into);
+                for (int c = 0; c < 4; c++) CollectNodeToCache(ref patches, level - 1, x * 2 + (c & 1), z * 2 + (c >> 1), camera);
         }
 
         bool LodCurrent(Camera camera, Vector3 position, Matrix4x4 frustum, float height, Vector3 settings) =>
@@ -328,6 +536,7 @@ namespace UnityEngine
                 Coarsest = Mathf.Clamp(levels - terrain.heightmapMinimumLODSimplification, 0, levels),
             };
             Calculate(ref lod, levels, 0, 0);
+            tree.StateVersion++;
             if (enforce) Enforce(tree, levels, 0, 0);
         }
 
@@ -432,6 +641,7 @@ namespace UnityEngine
                 HideBelow(tree, level, cx, cz);
             }
             tree.State[level + 1][pz * parentSide + px] = Split;
+            tree.StateVersion++;
             for (int c = 0; c < 4; c++) Enforce(tree, level, px * 2 + (c & 1), pz * 2 + (c >> 1));
         }
 
@@ -686,6 +896,10 @@ namespace UnityEngine
             if (m_Patches != null)
                 foreach (var mesh in m_Patches.Meshes.Values) DestroyImmediate(mesh);
             m_Patches = null;
+            m_CachedPatches.Clear();
+            m_CachedPatchesValid = false;
+            m_CachedPatchesTree = null;
+            m_CachedNeighbour0 = m_CachedNeighbour1 = m_CachedNeighbour2 = m_CachedNeighbour3 = null;
             m_LodCamera = null;
             m_LodFrame = -1;
             m_NeighborNormalStamp = default;
