@@ -135,6 +135,9 @@ namespace UnityEditor
             Settle();
         }
 
+        static int s_WriteGeneration;
+        internal static int WriteGeneration => s_WriteGeneration;
+
         /// <summary>Unbound wrote, imported, created, moved or deleted <paramref name="file"/> (a
         /// project path or a file of the project; a .meta stands for its asset); with
         /// <paramref name="tree"/>, a folder with everything it holds (a move, a copy, a deletion).</summary>
@@ -142,6 +145,8 @@ namespace UnityEditor
         {
             var path = AssetPathOf(file);
             if (path == null) return;
+            s_WriteGeneration++;
+            ScriptedImporterArtifactCache.ClearSessionMemo();
             s_Written.Add(path);
             if (tree) s_WrittenTrees.Add(path);
             s_BaseMatchesDisk = false;
