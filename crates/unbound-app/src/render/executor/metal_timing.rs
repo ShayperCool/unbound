@@ -1,12 +1,13 @@
 //! Metal hardware GPU frame timing for `UnityEngine.FrameTimingManager` on macOS.
 //!
-//! Each submitted `wgpu` command batch on the Metal queue is bracketed by lightweight marker
-//! command buffers on the same `MTLCommandQueue` (whose command buffers execute in strict FIFO
-//! submission order). Marker completion handlers read hardware `GPUStartTime` and `GPUEndTime`
-//! and accumulate per-frame GPU duration in nanoseconds into a fixed lock-free atomic ring
-//! indexed by 1-based `Command::EndFrame` sequence number. When a rendered frame has no `wgpu`
-//! submissions, `end_frame` commits a single marker command buffer so idle frames still measure
-//! real GPU execution time, matching the Unity 6000.0.71f1 macOS Metal Editor
+//! Each rendered frame with `wgpu` submissions on the Metal queue is bracketed once by a pair of
+//! lightweight marker command buffers on the same `MTLCommandQueue` (whose command buffers execute
+//! in strict FIFO submission order): one start marker before the frame's first submission and one
+//! end marker at `Command::EndFrame`. Marker completion handlers read hardware `GPUStartTime` and
+//! `GPUEndTime` and record per-frame GPU duration in nanoseconds into a fixed lock-free atomic
+//! ring indexed by 1-based `Command::EndFrame` sequence number. When a rendered frame has no
+//! `wgpu` submissions, `end_frame` commits a single marker command buffer so idle frames still
+//! measure real GPU execution time, matching the Unity 6000.0.71f1 macOS Metal Editor
 //! (`tests/projects/macframetiming`, `tests/projects/asyncread`).
 use block2::RcBlock;
 use objc2::Message;
@@ -235,6 +236,9 @@ pub(super) struct MetalFrameTiming {
     next_frame_id: u64,
     frame_prepared: bool,
     frame_had_submission: bool,
+    frame_pair: Option<Arc<SubmissionPair>>,
+    #[cfg(test)]
+    markers_committed: u64,
     last_cb_in_frame: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     in_flight: [Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>; MAX_GPU_FRAMES_IN_FLIGHT],
 }
@@ -262,6 +266,9 @@ impl MetalFrameTiming {
             next_frame_id: 1,
             frame_prepared: false,
             frame_had_submission: false,
+            frame_pair: None,
+            #[cfg(test)]
+            markers_committed: 0,
             last_cb_in_frame: None,
             in_flight: [const { None }; MAX_GPU_FRAMES_IN_FLIGHT],
         })
@@ -289,8 +296,9 @@ impl MetalFrameTiming {
         Some(cb)
     }
 
-    /// Brackets a `wgpu::Queue::submit` batch with start and end Metal marker command buffers and
-    /// returns the `wgpu::SubmissionIndex`.
+    /// Submits a `wgpu::Queue::submit` batch, opening the frame's single Metal timing bracket on
+    /// the frame's first submission and submitting subsequent batches in the same frame directly
+    /// with zero extra marker command buffers.
     pub(super) fn submit_timed<I>(
         &mut self,
         queue: &wgpu::Queue,
@@ -299,13 +307,13 @@ impl MetalFrameTiming {
     where
         I: IntoIterator<Item = wgpu::CommandBuffer>,
     {
+        if self.frame_had_submission {
+            return queue.submit(commands);
+        }
         self.ensure_prepared();
         let frame_id = self.next_frame_id;
         autoreleasepool(|_| {
             let Some(start_cb) = self.make_marker() else {
-                return queue.submit(commands);
-            };
-            let Some(end_cb) = self.make_marker() else {
                 return queue.submit(commands);
             };
             let pair = self.ring.begin_submission(frame_id);
@@ -321,34 +329,48 @@ impl MetalFrameTiming {
             // SAFETY: `start_block` is a heap-retained Obj-C block matching `MTLCommandBufferHandler`.
             unsafe { start_cb.addCompletedHandler(RcBlock::as_ptr(&start_block)) };
 
-            let end_ring = Arc::clone(&self.ring);
-            let end_block =
-                RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                    // SAFETY: Metal passes a valid completed `MTLCommandBuffer` pointer to the handler.
-                    let end = unsafe { cb.as_ref().GPUEndTime() };
-                    end_ring.record_end(frame_id, &pair, end);
-                });
-            // SAFETY: `end_block` is a heap-retained Obj-C block matching `MTLCommandBufferHandler`.
-            unsafe { end_cb.addCompletedHandler(RcBlock::as_ptr(&end_block)) };
-
             start_cb.commit();
+            #[cfg(test)]
+            {
+                self.markers_committed += 1;
+            }
             let index = queue.submit(commands);
-            end_cb.commit();
-            self.last_cb_in_frame = Some(end_cb);
+            self.frame_pair = Some(pair);
             self.frame_had_submission = true;
             index
         })
     }
 
-    /// Finalizes the current rendered frame (`Command::EndFrame`), emitting one lightweight GPU
-    /// marker if no passes were submitted so idle frames still measure hardware GPU duration, and
-    /// waiting on the oldest in-flight GPU frame (`MAX_GPU_FRAMES_IN_FLIGHT` frames ago) to bound
-    /// GPU queue depth under unpaced workloads.
+    /// Finalizes the current rendered frame (`Command::EndFrame`), closing the frame-level Metal
+    /// timing bracket with one end marker (or committing one lightweight marker if no passes were
+    /// submitted so idle frames still measure hardware GPU duration), and waiting on the oldest
+    /// in-flight GPU frame (`MAX_GPU_FRAMES_IN_FLIGHT` frames ago) to bound GPU queue depth under
+    /// unpaced workloads.
     pub(super) fn end_frame(&mut self) {
         self.ensure_prepared();
         let frame_id = self.next_frame_id;
         autoreleasepool(|_| {
-            if !self.frame_had_submission
+            if let Some(pair) = self.frame_pair.take() {
+                if let Some(end_cb) = self.make_marker() {
+                    let end_ring = Arc::clone(&self.ring);
+                    let end_block =
+                        RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                            // SAFETY: Metal passes a valid completed `MTLCommandBuffer` pointer to the handler.
+                            let end = unsafe { cb.as_ref().GPUEndTime() };
+                            end_ring.record_end(frame_id, &pair, end);
+                        });
+                    // SAFETY: `end_block` is a heap-retained Obj-C block matching `MTLCommandBufferHandler`.
+                    unsafe { end_cb.addCompletedHandler(RcBlock::as_ptr(&end_block)) };
+                    end_cb.commit();
+                    #[cfg(test)]
+                    {
+                        self.markers_committed += 1;
+                    }
+                    self.last_cb_in_frame = Some(end_cb);
+                } else {
+                    self.ring.record_end(frame_id, &pair, 0.0);
+                }
+            } else if !self.frame_had_submission
                 && let Some(marker_cb) = self.make_marker()
             {
                 let slot = self.ring.frame_slot(frame_id);
@@ -366,6 +388,10 @@ impl MetalFrameTiming {
                 // SAFETY: `block` is a heap-retained Obj-C block matching `MTLCommandBufferHandler`.
                 unsafe { marker_cb.addCompletedHandler(RcBlock::as_ptr(&block)) };
                 marker_cb.commit();
+                #[cfg(test)]
+                {
+                    self.markers_committed += 1;
+                }
                 self.last_cb_in_frame = Some(marker_cb);
             }
             self.ring.finalize_frame(frame_id);
@@ -547,10 +573,17 @@ mod tests {
 
         // Idle frame (single marker in end_frame).
         timing.end_frame();
-        // Submitted frame (bracketed empty encoder).
-        let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        timing.submit_timed(&queue, [encoder.finish()]);
+        assert_eq!(timing.markers_committed, 1);
+        // Multi-submit frame: only one start marker + one end marker for all submissions combined.
+        for _ in 0..5 {
+            let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            timing.submit_timed(&queue, [encoder.finish()]);
+        }
         timing.end_frame();
+        assert_eq!(
+            timing.markers_committed, 3,
+            "5 submits in one frame must emit only 1 frame-level start/end bracket (2 markers)"
+        );
 
         // Wait up to 2 seconds for Metal GPU completion handlers.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
