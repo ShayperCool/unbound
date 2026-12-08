@@ -297,10 +297,16 @@ fn install_shader_declarations(project: &Project, target: &str) {
     let version_txt = project.root.join("ProjectSettings/ProjectVersion.txt");
     let inputs = crate::declarations::Inputs {
         project_roots,
-        settings: shader_settings(project, target, None, None),
+        settings: shader_settings(
+            project,
+            target,
+            None,
+            Some(unbound_project::cache_root().join("shaders")),
+        ),
         install_cg_includes: project.install.data.join("CGIncludes"),
         unity_data: project.install.data.clone(),
         cache_root: unbound_project::cache_root(),
+        declarations_cache_dir: Some(project.unbound_dir().join("shader-declarations")),
         rules: project.profile.shader_keyword_rules(),
         release: project.version.to_string(),
         builtin_sources: std::sync::Arc::new(move || {

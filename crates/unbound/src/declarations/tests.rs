@@ -79,6 +79,7 @@ fn inputs(
         install_cg_includes: cg,
         unity_data,
         cache_root: scratch.0.join("cache"),
+        declarations_cache_dir: None,
         rules,
         release: "6000.0.71f1".into(),
         builtin_sources: Arc::new(move || {
@@ -1502,13 +1503,14 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
     });
     let mut unm_state = State::default();
     unm_state.builtin = Some((Arc::new(map_bi), seen_bi));
+    let mut tracker = EvalTracker::default();
     let unm_proj_metas = unm_state
-        .use_pass_metas(&unm_inputs, "Tests/DupDonorDecl/DUP", 0)
+        .use_pass_metas(&unm_inputs, "Tests/DupDonorDecl/DUP", 0, &mut tracker)
         .unwrap();
     assert_eq!(unm_proj_metas.len(), 1);
     assert_eq!(unm_proj_metas[0].effective_mode.as_deref(), Some("First"));
     let unm_proj_progs = unm_state
-        .use_pass_programs(&unm_inputs, "Tests/DupDonorDecl/DUP", 0)
+        .use_pass_programs(&unm_inputs, "Tests/DupDonorDecl/DUP", 0, &mut tracker)
         .unwrap();
     assert_eq!(unm_proj_progs.len(), 1);
     assert!(
@@ -1520,7 +1522,7 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
             .contains("KW_DUP_FIRST")
     );
     let unm_chain_metas = unm_state
-        .use_pass_metas(&unm_inputs, "Tests/ChainMidDecl/CH", 0)
+        .use_pass_metas(&unm_inputs, "Tests/ChainMidDecl/CH", 0, &mut tracker)
         .unwrap();
     assert_eq!(unm_chain_metas.len(), 1);
     assert_eq!(
@@ -1528,7 +1530,7 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
         Some("FromSub1")
     );
     let unm_chain_progs = unm_state
-        .use_pass_programs(&unm_inputs, "Tests/ChainMidDecl/CH", 0)
+        .use_pass_programs(&unm_inputs, "Tests/ChainMidDecl/CH", 0, &mut tracker)
         .unwrap();
     assert_eq!(unm_chain_progs.len(), 1);
     assert!(
@@ -1540,12 +1542,12 @@ fn a_pass_the_device_does_not_run_is_not_among_the_passes() {
             .contains("KW_CHAIN_SUB1")
     );
     let unm_bi_metas = unm_state
-        .use_pass_metas(&unm_inputs, "Tests/BuiltinDup/DUP", 0)
+        .use_pass_metas(&unm_inputs, "Tests/BuiltinDup/DUP", 0, &mut tracker)
         .unwrap();
     assert_eq!(unm_bi_metas.len(), 1);
     assert_eq!(unm_bi_metas[0].effective_mode.as_deref(), Some("First"));
     let unm_bi_progs = unm_state
-        .use_pass_programs(&unm_inputs, "Tests/BuiltinDupBoth/DUP", 0)
+        .use_pass_programs(&unm_inputs, "Tests/BuiltinDupBoth/DUP", 0, &mut tracker)
         .unwrap();
     assert_eq!(unm_bi_progs.len(), 1);
     assert!(
@@ -2623,4 +2625,355 @@ fn mixed_srp_subshader_separates_runtime_and_serialized_passes() {
     assert_eq!(unm["serialized_subshaders_known"], false, "{unm}");
     assert_eq!(unm["keywords_known"], false, "{unm}");
     assert!(!unm["reason"].as_str().unwrap_or("").is_empty());
+}
+
+fn cached_inputs(
+    scratch: &Scratch,
+    project_roots: Vec<PathBuf>,
+    platform_defines: Vec<String>,
+    rules: Option<ShaderKeywordRules>,
+) -> Inputs {
+    let mut inp = inputs(
+        scratch,
+        scratch.0.join("CGIncludes"),
+        scratch.0.join("no-install"),
+        rules,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    inp.project_roots = project_roots;
+    inp.settings.cache_dir = Some(scratch.0.join("shader-cache"));
+    inp.settings.platform_defines = platform_defines;
+    inp.declarations_cache_dir =
+        Some(unbound_project::unbound_dir(&scratch.0).join("shader-declarations"));
+    inp
+}
+
+#[test]
+fn shader_declarations_disk_cache_hits_without_preprocessing_and_invalidates_soundly() {
+    let scratch = Scratch::new("decl-disk-cache");
+    scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
+    scratch.write(
+        "CGIncludes/ShadowMe.hlsl",
+        "#pragma multi_compile _ FROM_CG_INC\n",
+    );
+    scratch.write("Assets/Leaf.hlsl", "#pragma multi_compile _ LEAF_V1\n");
+    scratch.write(
+        "Assets/Mid.hlsl",
+        "#include_with_pragmas \"Leaf.hlsl\"\n#include_with_pragmas \"ShadowMe.hlsl\"\n",
+    );
+    scratch.write(
+        "Assets/UseTarget.shader",
+        r#"Shader "Tests/UseTarget" {
+            SubShader {
+                Pass {
+                    Name "SHARED"
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ USE_V1
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    scratch.write(
+        "Assets/Fall.shader",
+        r#"Shader "Tests/Fall" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ FALL_V1
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    let main_shader = r#"Shader "Tests/CachedMain" {
+        SubShader {
+            Tags { "RenderPipeline" = "UniversalPipeline" "RenderType" = "Opaque" }
+            Pass {
+                Name "MainPass"
+                Tags { "LightMode" = "UniversalForward" }
+                HLSLPROGRAM
+                #pragma vertex vert
+                #pragma fragment frag
+                #include_with_pragmas "Assets/Mid.hlsl"
+                #ifdef DEF_EXTRA
+                #pragma multi_compile _ DEF_KW
+                #endif
+                ENDHLSL
+            }
+            UsePass "Tests/UseTarget/SHARED"
+        }
+        Fallback "Tests/Fall"
+    }"#;
+    scratch.write("Packages/PkgA/Main.shader", main_shader);
+
+    let roots = vec![scratch.0.join("Assets"), scratch.0.join("Packages/PkgA")];
+
+    // 1. Cold run extracts declarations and writes disk cache under unbound_dir.
+    let p1 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a1 = ask(&p1, "Tests/CachedMain");
+    assert!(p1.preprocess_runs() > 0);
+    assert!(names(&a1).contains(&"LEAF_V1".to_string()));
+    assert!(names(&a1).contains(&"FROM_CG_INC".to_string()));
+    assert!(names(&a1).contains(&"USE_V1".to_string()));
+    assert!(names(&a1).contains(&"FALL_V1".to_string()));
+    assert!(!scratch.0.join("Library").exists());
+
+    // 2. Warm run on a fresh Provider returns exact identical JSON with 0 preprocessing runs
+    // and without even initializing ShaderCompiler.
+    let p2 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a2 = ask(&p2, "Tests/CachedMain");
+    assert_eq!(a1, a2);
+    assert_eq!(p2.preprocess_runs(), 0);
+    assert!(p2.state.lock().unwrap().compiler.is_none());
+
+    // 3. Editing transitive #include invalidates cleanly.
+    scratch.write("Assets/Leaf.hlsl", "#pragma multi_compile _ LEAF_V2\n");
+    let p3 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a3 = ask(&p3, "Tests/CachedMain");
+    assert!(p3.preprocess_runs() > 0);
+    assert!(names(&a3).contains(&"LEAF_V2".to_string()));
+    assert!(!names(&a3).contains(&"LEAF_V1".to_string()));
+
+    // 4. Creating and deleting a higher-priority shadowing #include invalidates cleanly.
+    let shadow_inc = scratch.write(
+        "Packages/PkgA/ShadowMe.hlsl",
+        "#pragma multi_compile _ FROM_SHADOW_INC\n",
+    );
+    let p4 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a4 = ask(&p4, "Tests/CachedMain");
+    assert!(p4.preprocess_runs() > 0);
+    assert!(names(&a4).contains(&"FROM_SHADOW_INC".to_string()));
+    assert!(!names(&a4).contains(&"FROM_CG_INC".to_string()));
+
+    std::fs::remove_file(&shadow_inc).unwrap();
+    let p5 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a5 = ask(&p5, "Tests/CachedMain");
+    assert!(p5.preprocess_runs() > 0);
+    assert!(names(&a5).contains(&"FROM_CG_INC".to_string()));
+
+    // 5. Editing UsePass target and Fallback shader invalidates cleanly.
+    scratch.write(
+        "Assets/UseTarget.shader",
+        r#"Shader "Tests/UseTarget" {
+            SubShader {
+                Pass {
+                    Name "SHARED"
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ USE_V2
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    let p6 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a6 = ask(&p6, "Tests/CachedMain");
+    assert!(names(&a6).contains(&"USE_V2".to_string()));
+    assert!(!names(&a6).contains(&"USE_V1".to_string()));
+
+    scratch.write(
+        "Assets/Fall.shader",
+        r#"Shader "Tests/Fall" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ FALL_V2
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    let p7 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a7 = ask(&p7, "Tests/CachedMain");
+    assert!(names(&a7).contains(&"FALL_V2".to_string()));
+    assert!(!names(&a7).contains(&"FALL_V1".to_string()));
+
+    // 6. Changing platform defines misses cleanly.
+    let p8 = Provider::new(cached_inputs(
+        &scratch,
+        roots.clone(),
+        vec!["DEF_EXTRA".into()],
+        MEASURED,
+    ));
+    let a8 = ask(&p8, "Tests/CachedMain");
+    assert!(p8.preprocess_runs() > 0);
+    assert!(names(&a8).contains(&"DEF_KW".to_string()));
+
+    // 7. Adding a higher-priority shadowing .shader file in Assets/ invalidates cleanly.
+    let shadow_shader = scratch.write(
+        "Assets/ShadowMain.shader",
+        r#"Shader "Tests/CachedMain" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ SHADOW_SHADER_KW
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    let p9 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a9 = ask(&p9, "Tests/CachedMain");
+    assert!(p9.preprocess_runs() > 0);
+    assert!(names(&a9).contains(&"SHADOW_SHADER_KW".to_string()));
+    std::fs::remove_file(&shadow_shader).unwrap();
+
+    // 8. Corrupt cache file recovers cleanly.
+    let cache_dir =
+        declarations_cache_dir(&cached_inputs(&scratch, roots.clone(), vec![], MEASURED)).unwrap();
+    for entry in std::fs::read_dir(&cache_dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("sd-") {
+            std::fs::write(entry.path(), "not-json").unwrap();
+        }
+    }
+    let p10 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let a10 = ask(&p10, "Tests/CachedMain");
+    assert_eq!(a10, a7);
+
+    // 9. Distinct DECLARATIONS_CACHE_VERSION uses a distinct keyed directory.
+    let base_dir = unbound_project::unbound_dir(&scratch.0).join("shader-declarations");
+    assert_ne!(
+        unbound_shaders::precache::keyed_dir(&base_dir, DECLARATIONS_CACHE_VERSION, "id"),
+        unbound_shaders::precache::keyed_dir(&base_dir, DECLARATIONS_CACHE_VERSION + 1, "id")
+    );
+}
+
+#[test]
+fn shader_passes_and_compute_kernel_threads_disk_cache_hit_and_invalidate() {
+    let scratch = Scratch::new("decl-passes-compute-cache");
+    scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
+    scratch.write(
+        "Assets/PassShader.shader",
+        r#"Shader "Tests/PassShader" {
+            SubShader {
+                Tags { "RenderPipeline" = "UniversalPipeline" }
+                Pass { Name "URPPass" Tags { "LightMode" = "UniversalForward" } }
+            }
+            SubShader {
+                Pass { Name "BuiltinPass" Tags { "LightMode" = "ForwardBase" } }
+            }
+            Fallback "Tests/PassFall"
+        }"#,
+    );
+    scratch.write(
+        "Assets/PassFall.shader",
+        r#"Shader "Tests/PassFall" {
+            SubShader {
+                Pass { Name "FallPass" Tags { "LightMode" = "ShadowCaster" } }
+            }
+        }"#,
+    );
+    let roots = vec![scratch.0.join("Assets")];
+
+    // 1. shader-passes cold + warm hit + pipeline separation + file edit invalidation.
+    let p1 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let urp1: Value = serde_json::from_str(
+        &p1.shader_passes("Tests/PassShader", "UniversalPipeline")
+            .unwrap(),
+    )
+    .unwrap();
+    let bi1: Value =
+        serde_json::from_str(&p1.shader_passes("Tests/PassShader", "").unwrap()).unwrap();
+    assert_eq!(urp1["passes"][0]["name"], "URPPass");
+    assert_eq!(bi1["passes"][0]["name"], "BuiltinPass");
+
+    let p2 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let urp2: Value = serde_json::from_str(
+        &p2.shader_passes("Tests/PassShader", "UniversalPipeline")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(urp1, urp2);
+
+    // Edit shader pass name -> invalidates disk cache cleanly.
+    scratch.write(
+        "Assets/PassShader.shader",
+        r#"Shader "Tests/PassShader" {
+            SubShader {
+                Tags { "RenderPipeline" = "UniversalPipeline" }
+                Pass { Name "URPPassV2" Tags { "LightMode" = "UniversalForward" } }
+            }
+        }"#,
+    );
+    let p3 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    let urp3: Value = serde_json::from_str(
+        &p3.shader_passes("Tests/PassShader", "UniversalPipeline")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(urp3["passes"][0]["name"], "URPPassV2");
+
+    // 2. compute-kernel-threads cold + repeated memoization + warm disk hit (0 preprocess) + invalidation.
+    scratch.write("Assets/CompThreads.hlsl", "#define CS_X 8\n");
+    let comp_path = scratch.write(
+        "Assets/MyCompute.compute",
+        r#"
+#pragma kernel CSMain
+#pragma multi_compile _ ALT_THREADS
+#include "CompThreads.hlsl"
+RWStructuredBuffer<float> _Buf;
+#ifdef ALT_THREADS
+[numthreads(4, 4, 1)]
+#else
+[numthreads(CS_X, 2, 1)]
+#endif
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    _Buf[id.x] = 1.0;
+}
+"#,
+    );
+    let comp_str = comp_path.to_str().unwrap();
+
+    let c1 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    assert_eq!(
+        c1.compute_kernel_threads(comp_str, "CSMain", &[]),
+        Some(Ok([8, 2, 1]))
+    );
+    let runs_after_cold = c1.preprocess_runs();
+    assert!(runs_after_cold > 0);
+    // Repeated query on same provider hits in-memory memoization without re-preprocessing.
+    assert_eq!(
+        c1.compute_kernel_threads(comp_str, "CSMain", &[]),
+        Some(Ok([8, 2, 1]))
+    );
+    assert_eq!(c1.preprocess_runs(), runs_after_cold);
+
+    // Warm query on fresh provider hits disk cache with 0 preprocessing runs.
+    let c2 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    assert_eq!(
+        c2.compute_kernel_threads(comp_str, "CSMain", &[]),
+        Some(Ok([8, 2, 1]))
+    );
+    assert_eq!(
+        c2.preprocess_runs(),
+        0,
+        "warm compute-kernel-threads must skip preprocessing"
+    );
+
+    // Editing transitive include invalidates cleanly.
+    scratch.write("Assets/CompThreads.hlsl", "#define CS_X 16\n");
+    let c3 = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    assert_eq!(
+        c3.compute_kernel_threads(comp_str, "CSMain", &[]),
+        Some(Ok([16, 2, 1]))
+    );
+    assert!(c3.preprocess_runs() > 0);
+
+    // Keyword change selects the alternate thread group size.
+    assert_eq!(
+        c3.compute_kernel_threads(comp_str, "CSMain", &["ALT_THREADS".into()]),
+        Some(Ok([4, 4, 1]))
+    );
 }

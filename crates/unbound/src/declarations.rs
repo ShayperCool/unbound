@@ -19,15 +19,20 @@
 //! Authored shader, compute and include edits require a process restart, since content hot reload
 //! is not implemented. Generated files use content-hashed paths; missing shaders can appear later.
 //! Resource and source-discovery failures back off for 30s; resource changes allow an earlier retry.
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use unbound_app::shaderlab::{PassInfo, PassProgram, ShaderIndex, ShaderLab};
+use unbound_app::shaderlab::{PassInfo, PassProgram, Selection, ShaderIndex, ShaderLab};
 use unbound_assets::builtin_shaders::{DeclarationMap, Declarations as Builtin};
 use unbound_compat::ShaderKeywordRules;
 use unbound_shaders::keywords::{Declared, Space};
+use unbound_shaders::precache::{DepRecorder, Deps, FileHashCache, KeyHasher};
+
+/// Bumped whenever the serialized declaration/pass cache schema or extraction logic changes.
+pub const DECLARATIONS_CACHE_VERSION: u32 = 1;
 
 /// Unity's built-in shader sources (`builtin_shaders-<release>.zip`): their includes and the
 /// directories of their `.shader` files.
@@ -44,14 +49,17 @@ pub struct Inputs {
     /// The project's Assets, its packages and its generated-shaders directory, scanned when
     /// first asked (a directory that does not exist is skipped, never created).
     pub project_roots: Vec<PathBuf>,
-    /// How programs are preprocessed (no cache directory: nothing is compiled or cached; the
-    /// include directory is resolved when first needed).
+    /// How programs are preprocessed (the include directory is resolved when first needed;
+    /// `cache_dir` shares the pre-preprocess pragma/compute disk cache when set).
     pub settings: unbound_shaders::Settings,
     /// The install's `Editor/Data/CGIncludes` (used when it has `UnityCG.cginc`).
     pub install_cg_includes: PathBuf,
     /// The install's `Editor/Data` (its built-in resources).
     pub unity_data: PathBuf,
     pub cache_root: PathBuf,
+    /// Optional per-project directory for cached shader declarations and pass metadata (via
+    /// `unbound_project::unbound_dir`; `None` disables the declaration/pass disk cache).
+    pub declarations_cache_dir: Option<PathBuf>,
     /// The compatibility profile's rules for the project's release (None: not measured).
     pub rules: Option<ShaderKeywordRules>,
     /// The project's release, for messages.
@@ -266,15 +274,142 @@ fn stamp(files: &[PathBuf]) -> Option<Stamp> {
 
 const SOURCE_RETRY_DELAY: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedShaderDeclaration {
+    deps: Deps,
+    project_lookups: Vec<(String, Option<PathBuf>)>,
+    answer: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedShaderPasses {
+    deps: Deps,
+    lookups: Vec<(String, Option<PathBuf>)>,
+    answer: String,
+}
+
+struct EvalTracker {
+    deps: DepRecorder,
+    project_lookups: BTreeMap<String, Option<PathBuf>>,
+    cacheable: bool,
+}
+
+impl Default for EvalTracker {
+    fn default() -> Self {
+        Self {
+            deps: DepRecorder::default(),
+            project_lookups: BTreeMap::new(),
+            cacheable: true,
+        }
+    }
+}
+
+impl EvalTracker {
+    fn record_project_lookup(&mut self, name: String, path: Option<PathBuf>) {
+        self.project_lookups.entry(name).or_insert(path);
+    }
+
+    fn record_file(&mut self, path: &Path, hashes: &mut FileHashCache) {
+        if let Some(hash) = hashes.hash_file(path) {
+            self.deps.record_resolved_hash(path.to_path_buf(), hash);
+        } else {
+            self.cacheable = false;
+        }
+    }
+}
+
+fn hash_rules(h: &mut KeyHasher, rules: Option<ShaderKeywordRules>) {
+    match rules {
+        None => h.u8(0),
+        Some(ShaderKeywordRules::Unity6000_0) => h.u8(1),
+    }
+}
+
+fn declarations_cache_dir(inputs: &Inputs) -> Option<PathBuf> {
+    let dir = inputs.declarations_cache_dir.as_ref()?;
+    let identity = format!(
+        "{}:{}",
+        unbound_shaders::COMPILER,
+        unbound_shaders::precache::BUILTIN_SHADERS_IDENTITY
+    );
+    Some(unbound_shaders::precache::keyed_dir(
+        dir,
+        DECLARATIONS_CACHE_VERSION,
+        &identity,
+    ))
+}
+
+fn shader_declaration_key(inputs: &Inputs, name: &str) -> String {
+    let mut h = KeyHasher::new(b"shader-decl-v1");
+    h.u32(DECLARATIONS_CACHE_VERSION);
+    h.str(unbound_shaders::precache::BUILTIN_SHADERS_IDENTITY);
+    h.str(name);
+    h.str(&inputs.release);
+    hash_rules(&mut h, inputs.rules);
+    h.str(unbound_runtime::graphics_device::get().name());
+    h.settings(&inputs.settings);
+    h.path(&inputs.install_cg_includes);
+    h.path(&inputs.unity_data);
+    h.u32(inputs.project_roots.len() as u32);
+    for root in &inputs.project_roots {
+        h.path(root);
+    }
+    h.finish_hex()
+}
+
+fn shader_passes_key(inputs: &Inputs, shader: &str, pipeline: &str) -> String {
+    let mut h = KeyHasher::new(b"shader-passes-v1");
+    h.u32(DECLARATIONS_CACHE_VERSION);
+    h.str(unbound_shaders::precache::BUILTIN_SHADERS_IDENTITY);
+    h.str(shader);
+    h.str(pipeline);
+    h.str(&inputs.release);
+    hash_rules(&mut h, inputs.rules);
+    h.str(unbound_runtime::graphics_device::get().name());
+    h.path(&inputs.unity_data);
+    h.u32(inputs.project_roots.len() as u32);
+    for root in &inputs.project_roots {
+        h.path(root);
+    }
+    h.finish_hex()
+}
+
+fn answer_has_transient_pass(answer: &Value) -> bool {
+    for field in ["subshaders", "serialized_subshaders"] {
+        let Some(subs) = answer[field].as_array() else {
+            continue;
+        };
+        for sub in subs {
+            let Some(passes) = sub["passes"].as_array() else {
+                continue;
+            };
+            if passes
+                .iter()
+                .any(|p| p["keyword_sets_transient"].as_bool() == Some(true))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 struct State {
     project: Option<ShaderIndex>,
     builtin: Option<(Arc<DeclarationMap>, Stamp)>,
-    sources: Option<(PathBuf, ShaderIndex)>,
+    sources_paths: Option<(PathBuf, Vec<PathBuf>)>,
+    sources_index: Option<ShaderIndex>,
+    passes_resolver: Option<unbound_app::materials::Resolver>,
     // Input failures are transient, but repeated metadata reads must not repeat large reads or downloads.
     builtin_failed: Option<(Option<Stamp>, Instant, Unknown)>,
     sources_failed: Option<(Instant, Unknown)>,
     compiler: Option<unbound_shaders::ShaderCompiler>,
+    file_hashes: FileHashCache,
+    shader_decl_mem: HashMap<String, CachedShaderDeclaration>,
+    shader_passes_mem: HashMap<(String, String), CachedShaderPasses>,
+    kernel_threads_mem: HashMap<(PathBuf, String, Vec<String>), ([u32; 3], Deps)>,
     /// Conditions already warned about.
     warned: HashSet<String>,
 }
@@ -293,14 +428,22 @@ impl Provider {
             state: Mutex::new(State::default()),
         }
     }
+
+    #[cfg(test)]
+    fn preprocess_runs(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .compiler
+            .as_ref()
+            .map_or(0, |c| c.preprocess_runs())
+    }
 }
 
 impl unbound_runtime::shader_declarations::Provider for Provider {
     fn shader(&self, name: &str) -> String {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let answer = state.describe(&self.inputs, name);
-        state.warn(&answer);
-        answer.to_string()
+        state.describe_cached(&self.inputs, name)
     }
 
     fn compute(&self, file: &str) -> String {
@@ -350,6 +493,21 @@ impl unbound_runtime::shader_declarations::Provider for Provider {
     fn compute_messages(&self, file: &str) -> String {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.compute_messages(&self.inputs, file).to_string()
+    }
+
+    fn shader_passes(&self, shader: &str, pipeline: &str) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Some(state.shader_passes_cached(&self.inputs, shader, pipeline))
+    }
+
+    fn compute_kernel_threads(
+        &self,
+        file: &str,
+        kernel: &str,
+        keywords: &[String],
+    ) -> Option<Result<[u32; 3], String>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.compute_kernel_threads(&self.inputs, file, kernel, keywords)
     }
 }
 
@@ -552,7 +710,10 @@ impl Description {
 impl State {
     /// Warns once per condition an answer reports.
     fn warn(&mut self, answer: &Value) {
-        let reason = answer["reason"].as_str().unwrap_or("");
+        self.warn_reason(answer["reason"].as_str().unwrap_or(""));
+    }
+
+    fn warn_reason(&mut self, reason: &str) {
         if !reason.is_empty() && self.warned.insert(reason.to_string()) {
             tracing::warn!("{reason}");
         }
@@ -561,6 +722,58 @@ impl State {
     fn project(&mut self, inputs: &Inputs) -> &mut ShaderIndex {
         self.project
             .get_or_insert_with(|| ShaderIndex::scan_for(&inputs.project_roots, inputs.rules))
+    }
+
+    fn project_get_tracked(
+        &mut self,
+        inputs: &Inputs,
+        name: &str,
+        tracker: &mut EvalTracker,
+    ) -> Option<ShaderLab> {
+        let lab = self.project(inputs).get(name).cloned();
+        let path = lab.as_ref().map(|l| l.path.clone());
+        tracker.record_project_lookup(name.to_string(), path.clone());
+        if let Some(p) = path {
+            tracker.record_file(&p, &mut self.file_hashes);
+        }
+        lab
+    }
+
+    fn builtin_tracked(
+        &mut self,
+        inputs: &Inputs,
+        tracker: &mut EvalTracker,
+    ) -> Result<Arc<DeclarationMap>, Unknown> {
+        let map = self.builtin(inputs)?;
+        for file in unbound_assets::builtin_shaders::declaration_sources(&inputs.unity_data) {
+            tracker.record_file(&file, &mut self.file_hashes);
+        }
+        Ok(map)
+    }
+
+    fn pragma_lines_tracked(
+        &mut self,
+        inputs: &Inputs,
+        program: &unbound_shaders::Program,
+        tracker: &mut EvalTracker,
+    ) -> Result<Vec<unbound_shaders::preprocess::Pragma>, Result<Unknown, anyhow::Error>> {
+        let install_cg = inputs.install_cg_includes.join("UnityCG.cginc");
+        if install_cg.is_file() {
+            tracker.record_file(&install_cg, &mut self.file_hashes);
+        } else {
+            tracker.deps.record_absent(install_cg);
+        }
+        let compiler = self.compiler_mut(inputs).map_err(Ok)?;
+        match compiler.pragma_lines_with_deps(program) {
+            Ok((pragmas, deps)) => {
+                tracker.deps.merge(&deps);
+                Ok(pragmas)
+            }
+            Err(e) => {
+                tracker.cacheable = false;
+                Err(Err(e))
+            }
+        }
     }
 
     /// The built-in shaders' declarations, read again when the resource files changed.
@@ -600,7 +813,7 @@ impl State {
     }
 
     /// Failed source discovery retries at most once in 30 seconds across all shader questions.
-    fn sources(&mut self, inputs: &Inputs) -> Result<&mut (PathBuf, ShaderIndex), Unknown> {
+    fn sources(&mut self, inputs: &Inputs) -> Result<&(PathBuf, Vec<PathBuf>), Unknown> {
         self.sources_at(inputs, Instant::now())
     }
 
@@ -608,8 +821,8 @@ impl State {
         &mut self,
         inputs: &Inputs,
         now: Instant,
-    ) -> Result<&mut (PathBuf, ShaderIndex), Unknown> {
-        if self.sources.is_none() {
+    ) -> Result<&(PathBuf, Vec<PathBuf>), Unknown> {
+        if self.sources_paths.is_none() {
             if let Some((when, why)) = &self.sources_failed
                 && now.duration_since(*when) < SOURCE_RETRY_DELAY
             {
@@ -626,12 +839,17 @@ impl State {
                 }
             };
             self.sources_failed = None;
-            self.sources = Some((
-                found.cg_includes,
-                ShaderIndex::scan_for(&found.shader_roots, inputs.rules),
-            ));
+            self.sources_paths = Some((found.cg_includes, found.shader_roots));
         }
-        Ok(self.sources.as_mut().unwrap())
+        Ok(self.sources_paths.as_ref().unwrap())
+    }
+
+    fn sources_index(&mut self, inputs: &Inputs) -> Result<&mut ShaderIndex, Unknown> {
+        if self.sources_index.is_none() {
+            let roots = self.sources(inputs)?.1.clone();
+            self.sources_index = Some(ShaderIndex::scan_for(&roots, inputs.rules));
+        }
+        Ok(self.sources_index.as_mut().unwrap())
     }
 
     /// The preprocessor, its includes resolved when first needed.
@@ -652,7 +870,6 @@ impl State {
             };
             let mut settings = inputs.settings.clone();
             settings.includes.cg_includes = Some(cg);
-            settings.cache_dir = None;
             let compiler = unbound_shaders::ShaderCompiler::new(settings).map_err(|e| {
                 Unknown::transient(format!("shader programs cannot be read: {e:#}"))
             })?;
@@ -772,17 +989,279 @@ impl State {
         Value::Array(msgs)
     }
 
-    fn describe(&mut self, inputs: &Inputs, name: &str) -> Value {
-        self.description(inputs, name).to_json(name)
+    fn declaration_entry_valid(
+        &mut self,
+        inputs: &Inputs,
+        entry: &CachedShaderDeclaration,
+    ) -> bool {
+        if !self.file_hashes.deps_valid(&entry.deps) {
+            return false;
+        }
+        for (shader_name, expected_path) in &entry.project_lookups {
+            let actual_path = self.project(inputs).get(shader_name).map(|l| &l.path);
+            if actual_path != expected_path.as_ref() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn describe_cached(&mut self, inputs: &Inputs, name: &str) -> String {
+        if !name.is_empty() {
+            if let Some(cached) = self.shader_decl_mem.get(name).cloned()
+                && self.declaration_entry_valid(inputs, &cached)
+            {
+                self.warn_reason(&cached.reason);
+                return cached.answer;
+            }
+            let cache_path = declarations_cache_dir(inputs)
+                .map(|dir| dir.join(format!("sd-{}.json", shader_declaration_key(inputs, name))));
+            if let Some(path) = &cache_path
+                && let Some(cached) =
+                    unbound_shaders::precache::read_json::<CachedShaderDeclaration>(path)
+                && self.declaration_entry_valid(inputs, &cached)
+            {
+                self.warn_reason(&cached.reason);
+                let answer = cached.answer.clone();
+                self.shader_decl_mem.insert(name.to_string(), cached);
+                return answer;
+            }
+            let mut tracker = EvalTracker::default();
+            let answer = self.description(inputs, name, &mut tracker).to_json(name);
+            let reason = answer["reason"].as_str().unwrap_or("").to_string();
+            self.warn_reason(&reason);
+            let answer_str = answer.to_string();
+            let cacheable = tracker.cacheable
+                && answer["found"].as_bool() == Some(true)
+                && answer["transient"].as_bool() != Some(true)
+                && !answer_has_transient_pass(&answer);
+            if cacheable {
+                let entry = CachedShaderDeclaration {
+                    deps: tracker.deps.into_deps(),
+                    project_lookups: tracker.project_lookups.into_iter().collect(),
+                    answer: answer_str.clone(),
+                    reason,
+                };
+                if let Some(path) = &cache_path {
+                    unbound_shaders::precache::write_json(path, &entry);
+                }
+                self.shader_decl_mem.insert(name.to_string(), entry);
+            }
+            return answer_str;
+        }
+        let mut tracker = EvalTracker::default();
+        let answer = self.description(inputs, name, &mut tracker).to_json(name);
+        self.warn(&answer);
+        answer.to_string()
+    }
+
+    fn passes_resolver(&mut self, inputs: &Inputs) -> &mut unbound_app::materials::Resolver {
+        if self.passes_resolver.is_none() {
+            let mut roots = inputs.project_roots.clone();
+            if let Ok((_, builtin_roots)) = self.sources(inputs) {
+                roots.extend(builtin_roots.iter().cloned());
+                if let Ok(generated) = unbound_assets::builtin_shaders::write_generated(
+                    &inputs.unity_data,
+                    &inputs.cache_root,
+                    &inputs.release,
+                ) {
+                    roots.push(generated);
+                }
+            }
+            let index = ShaderIndex::scan_for(&roots, inputs.rules);
+            self.passes_resolver = Some(unbound_app::materials::Resolver::new(index));
+        }
+        self.passes_resolver.as_mut().unwrap()
+    }
+
+    fn passes_entry_valid(
+        &mut self,
+        inputs: &Inputs,
+        pipeline: &str,
+        entry: &CachedShaderPasses,
+    ) -> bool {
+        if !self.file_hashes.deps_valid(&entry.deps) {
+            return false;
+        }
+        let resolver = self.passes_resolver(inputs);
+        resolver.set_pipeline(pipeline);
+        for (shader_name, expected_path) in &entry.lookups {
+            let actual_path = resolver.index.get(shader_name).map(|l| &l.path);
+            if actual_path != expected_path.as_ref() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn collect_passes_deps(
+        &mut self,
+        inputs: &Inputs,
+        shader: &str,
+        pipeline: &str,
+        answer: &str,
+    ) -> Option<(Deps, Vec<(String, Option<PathBuf>)>)> {
+        let parsed: Value = serde_json::from_str(answer).ok()?;
+        if parsed["known"].as_bool() != Some(true) {
+            return None;
+        }
+        let found = parsed["found"].as_bool() == Some(true);
+        let drawn = parsed["shader"].as_str().unwrap_or("");
+        let selection = Selection::parse(shader).1;
+        let fallback_suffix = selection.fallback_suffix();
+
+        // Collect every shader name consulted by `Resolver::describe`: the shader itself, its
+        // Fallback chain (up to depth 8), every UsePass target (up to depth 4), and the error
+        // shader when used.
+        let mut lookups = BTreeMap::<String, Option<PathBuf>>::new();
+        let mut seen = HashSet::<(String, u32, u32)>::new();
+        let mut queue = VecDeque::<(String, u32, u32)>::new();
+        queue.push_back((shader.to_string(), 0, 0));
+        if !found || drawn == unbound_app::materials::ERROR_SHADER_NAME {
+            queue.push_back((unbound_app::materials::ERROR_SHADER_NAME.to_string(), 8, 0));
+        }
+
+        {
+            let resolver = self.passes_resolver(inputs);
+            resolver.set_pipeline(pipeline);
+            while let Some((name, fb_depth, up_depth)) = queue.pop_front() {
+                if !seen.insert((name.clone(), fb_depth, up_depth)) {
+                    continue;
+                }
+                let lab = resolver.index.get(&name).cloned();
+                lookups
+                    .entry(name)
+                    .or_insert_with(|| lab.as_ref().map(|l| l.path.clone()));
+                let Some(lab) = lab else {
+                    continue;
+                };
+                if fb_depth < 8
+                    && let Some(fb) = &lab.fallback
+                    && let Some(suf) = fallback_suffix.as_deref()
+                {
+                    queue.push_back((format!("{fb}{suf}"), fb_depth + 1, up_depth));
+                }
+                if up_depth < 4 {
+                    for pass in lab
+                        .subshaders
+                        .iter()
+                        .flat_map(|s| s.passes.iter())
+                        .chain(lab.passes.iter())
+                    {
+                        if let Some(target) = &pass.use_pass
+                            && let Some((target_shader, _)) = target.rsplit_once('/')
+                        {
+                            queue.push_back((target_shader.to_string(), 8, up_depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut recorder = DepRecorder::default();
+        for path in lookups.values().flatten() {
+            let hash = self.file_hashes.hash_file(path)?;
+            recorder.record_resolved_hash(path.clone(), hash);
+        }
+        Some((recorder.into_deps(), lookups.into_iter().collect()))
+    }
+
+    fn shader_passes_cached(&mut self, inputs: &Inputs, shader: &str, pipeline: &str) -> String {
+        let mem_key = (shader.to_string(), pipeline.to_string());
+        if let Some(cached) = self.shader_passes_mem.get(&mem_key).cloned()
+            && self.passes_entry_valid(inputs, pipeline, &cached)
+        {
+            return cached.answer;
+        }
+        let cache_path = declarations_cache_dir(inputs).map(|dir| {
+            dir.join(format!(
+                "sp-{}.json",
+                shader_passes_key(inputs, shader, pipeline)
+            ))
+        });
+        if let Some(path) = &cache_path
+            && let Some(cached) = unbound_shaders::precache::read_json::<CachedShaderPasses>(path)
+            && self.passes_entry_valid(inputs, pipeline, &cached)
+        {
+            let answer = cached.answer.clone();
+            self.shader_passes_mem.insert(mem_key, cached);
+            return answer;
+        }
+        let answer = {
+            let resolver = self.passes_resolver(inputs);
+            resolver.set_pipeline(pipeline);
+            resolver.describe(shader)
+        };
+        if let Some((deps, lookups)) = self.collect_passes_deps(inputs, shader, pipeline, &answer) {
+            let entry = CachedShaderPasses {
+                deps,
+                lookups,
+                answer: answer.clone(),
+            };
+            if let Some(path) = &cache_path {
+                unbound_shaders::precache::write_json(path, &entry);
+            }
+            self.shader_passes_mem.insert(mem_key, entry);
+        }
+        answer
+    }
+
+    fn compute_kernel_threads(
+        &mut self,
+        inputs: &Inputs,
+        file: &str,
+        kernel: &str,
+        keywords: &[String],
+    ) -> Option<Result<[u32; 3], String>> {
+        let path = PathBuf::from(file);
+        let mem_key = (path.clone(), kernel.to_string(), keywords.to_vec());
+        if let Some((size, deps)) = self.kernel_threads_mem.get(&mem_key).cloned()
+            && self.file_hashes.deps_valid(&deps)
+        {
+            return Some(Ok(size));
+        }
+        let source = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(format!("reading {file}: {e}"))),
+        };
+        let program = unbound_shaders::compute::ComputeProgram {
+            file: path.clone(),
+            source,
+        };
+        let file_hash = self.file_hashes.hash_file(&path);
+        let compiler = match self.compiler_mut(inputs) {
+            Ok(c) => c,
+            Err(_) => return None,
+        };
+        match compiler.kernel_workgroup_size_with_deps(&program, kernel, keywords) {
+            Ok((size, include_deps)) => {
+                let mut recorder = DepRecorder::default();
+                if let Some(hash) = file_hash {
+                    recorder.record_resolved_hash(path, hash);
+                } else {
+                    recorder.record_resolved(path, program.source.as_bytes());
+                }
+                recorder.merge(&include_deps);
+                self.kernel_threads_mem
+                    .insert(mem_key, (size, recorder.into_deps()));
+                Some(Ok(size))
+            }
+            Err(e) => Some(Err(format!("{e:#}"))),
+        }
     }
 
     /// A project shader hides a built-in one of the same name (as `Shader.Find` finds it).
-    fn description(&mut self, inputs: &Inputs, name: &str) -> Description {
+    fn description(
+        &mut self,
+        inputs: &Inputs,
+        name: &str,
+        tracker: &mut EvalTracker,
+    ) -> Description {
         if name.is_empty() {
             return Description::not_found(None);
         }
-        if let Some(lab) = self.project(inputs).get(name).cloned() {
-            return self.describe_project(inputs, &lab);
+        if let Some(lab) = self.project_get_tracked(inputs, name, tracker) {
+            return self.describe_project(inputs, &lab, tracker);
         }
         // A project shader that exists but cannot be read now: scan again next time.
         if self.project(inputs).names().iter().any(|n| n == name) {
@@ -791,7 +1270,7 @@ impl State {
                 "its source cannot be read or parsed",
             )));
         }
-        let map = match self.builtin(inputs) {
+        let map = match self.builtin_tracked(inputs, tracker) {
             Ok(map) => map,
             Err(u) => return Description::not_found(Some(u)),
         };
@@ -816,7 +1295,7 @@ impl State {
         let mut subshaders = builtin_subshaders(builtin);
         let serialized_count = subshaders.as_ref().ok().map(Vec::len);
         if let Ok(list) = &mut subshaders
-            && let Err(u) = self.fallbacks(inputs, &builtin.fallback, list, 0)
+            && let Err(u) = self.fallbacks(inputs, &builtin.fallback, list, 0, tracker)
         {
             subshaders = Err(u);
         }
@@ -840,7 +1319,12 @@ impl State {
         }
     }
 
-    fn describe_project(&mut self, inputs: &Inputs, lab: &ShaderLab) -> Description {
+    fn describe_project(
+        &mut self,
+        inputs: &Inputs,
+        lab: &ShaderLab,
+        tracker: &mut EvalTracker,
+    ) -> Description {
         let Some(_rules) = inputs.rules else {
             let why = Unknown::fixed(format!(
                 "SubShaders and keyword spaces of project shaders are not measured for Unity {}",
@@ -865,7 +1349,7 @@ impl State {
                 .filter(|pass| {
                     pass.use_pass
                         .as_deref()
-                        .is_some_and(|target| self.use_pass_dropped(inputs, target))
+                        .is_some_and(|target| self.use_pass_dropped(inputs, target, tracker))
                 })
                 .count();
             let kept_passes = sub.passes.len() - dropped_use_pass;
@@ -884,7 +1368,7 @@ impl State {
                 "serialized SubShader passes with mixed supported and renderer-excluded passes are not measured",
             )))
         } else if has_unsupported || has_mixed_measured {
-            Some(self.subshader_list(inputs, lab, true))
+            Some(self.subshader_list(inputs, lab, true, tracker))
         } else {
             None
         };
@@ -894,9 +1378,9 @@ impl State {
         // shader and reports `isSupported == false` (matches the Unity 6000.0.71f1 Editor,
         // tests/projects/shadersubselection `excluded.*`).
         let mut supported = true;
-        let mut subshaders = self.subshaders(inputs, lab);
+        let mut subshaders = self.subshaders(inputs, lab, tracker);
         if let (Ok(list), Some(fallback)) = (&mut subshaders, &lab.fallback)
-            && let Err(u) = self.fallbacks(inputs, fallback, list, 0)
+            && let Err(u) = self.fallbacks(inputs, fallback, list, 0, tracker)
         {
             subshaders = Err(u);
         }
@@ -904,7 +1388,7 @@ impl State {
             && list.is_empty()
         {
             supported = false;
-            match self.error_shader_subshaders(inputs) {
+            match self.error_shader_subshaders(inputs, tracker) {
                 Ok(err_subs) => *list = err_subs,
                 Err(u) => subshaders = Err(u),
             }
@@ -913,7 +1397,7 @@ impl State {
         // here would rescan immediately, forget that source, and publish/cache a partial answer.
         let keywords = match &subshaders {
             Err(u) if u.transient => Err(u.clone()),
-            _ => self.project_keywords(inputs, lab),
+            _ => self.project_keywords(inputs, lab, tracker),
         };
         Description {
             found: true,
@@ -928,8 +1412,12 @@ impl State {
 
     /// The SubShaders of `Hidden/InternalErrorShader` from Unity's built-in shader resources.
     /// Preserves resource read failures rather than synthesizing a partial pass layout.
-    fn error_shader_subshaders(&mut self, inputs: &Inputs) -> Result<Vec<Value>, Unknown> {
-        let map = self.builtin(inputs)?;
+    fn error_shader_subshaders(
+        &mut self,
+        inputs: &Inputs,
+        tracker: &mut EvalTracker,
+    ) -> Result<Vec<Value>, Unknown> {
+        let map = self.builtin_tracked(inputs, tracker)?;
         let err = map.get("Hidden/InternalErrorShader").ok_or_else(|| {
             Unknown::fixed("Hidden/InternalErrorShader is not in the built-in shader resources")
         })?;
@@ -944,10 +1432,17 @@ impl State {
         &mut self,
         inputs: &Inputs,
         lab: &ShaderLab,
+        tracker: &mut EvalTracker,
     ) -> Result<Vec<Declared>, Unknown> {
-        let mut space = self.keywords(inputs, lab)?;
+        let mut space = self.keywords(inputs, lab, tracker)?;
         let mut chain = Vec::new();
-        self.fallback_keywords(inputs, lab.fallback.as_deref().unwrap_or(""), &mut chain, 0)?;
+        self.fallback_keywords(
+            inputs,
+            lab.fallback.as_deref().unwrap_or(""),
+            &mut chain,
+            0,
+            tracker,
+        )?;
         for k in chain {
             if !space.iter().any(|own| own.name == k.name) {
                 space.push(k);
@@ -962,6 +1457,7 @@ impl State {
         name: &str,
         out: &mut Vec<Declared>,
         depth: u32,
+        tracker: &mut EvalTracker,
     ) -> Result<(), Unknown> {
         if name.is_empty() {
             return Ok(());
@@ -973,10 +1469,10 @@ impl State {
         }
         let legacy = format!("Legacy Shaders/{name}");
         for candidate in [name, legacy.as_str()] {
-            if let Some(lab) = self.project(inputs).get(candidate).cloned() {
-                out.extend(self.keywords(inputs, &lab)?);
+            if let Some(lab) = self.project_get_tracked(inputs, candidate, tracker) {
+                out.extend(self.keywords(inputs, &lab, tracker)?);
                 return match &lab.fallback {
-                    Some(next) => self.fallback_keywords(inputs, next, out, depth + 1),
+                    Some(next) => self.fallback_keywords(inputs, next, out, depth + 1, tracker),
                     None => Ok(()),
                 };
             }
@@ -989,7 +1485,7 @@ impl State {
                 )));
             }
         }
-        let map = self.builtin(inputs).map_err(|u| {
+        let map = self.builtin_tracked(inputs, tracker).map_err(|u| {
             Unknown::transient(format!("its Fallback `{name}` is not known: {}", u.reason))
         })?;
         for candidate in [name, legacy.as_str()] {
@@ -999,7 +1495,7 @@ impl State {
                     local: k.local,
                     dynamic: k.dynamic,
                 }));
-                return self.fallback_keywords(inputs, &b.fallback, out, depth + 1);
+                return self.fallback_keywords(inputs, &b.fallback, out, depth + 1, tracker);
             }
         }
         Ok(())
@@ -1014,6 +1510,7 @@ impl State {
         name: &str,
         out: &mut Vec<Value>,
         depth: u32,
+        tracker: &mut EvalTracker,
     ) -> Result<(), Unknown> {
         if name.is_empty() {
             return Ok(());
@@ -1025,7 +1522,7 @@ impl State {
         }
         let legacy = format!("Legacy Shaders/{name}");
         for candidate in [name, legacy.as_str()] {
-            if let Some(lab) = self.project(inputs).get(candidate).cloned() {
+            if let Some(lab) = self.project_get_tracked(inputs, candidate, tracker) {
                 if inputs.rules.is_none() {
                     return Err(Unknown::fixed(format!(
                         "its Fallback `{candidate}` is a project shader, not described for Unity {}",
@@ -1033,16 +1530,16 @@ impl State {
                     )));
                 }
                 let before = out.len();
-                out.extend(self.subshaders(inputs, &lab)?);
+                out.extend(self.subshaders(inputs, &lab, tracker)?);
                 if let Some(f) = &lab.fallback {
-                    self.fallbacks(inputs, f, out, depth + 1)?;
+                    self.fallbacks(inputs, f, out, depth + 1, tracker)?;
                 }
                 if out.len() == before {
                     // A Fallback shader that exists but has no device-supported SubShaders of its
                     // own or via its fallback chain contributes the error shader's SubShader
                     // (matches the Unity 6000.0.71f1 Editor, tests/projects/shadersubselection
                     // `excluded.ExclDeadFall.*`).
-                    out.extend(self.error_shader_subshaders(inputs)?);
+                    out.extend(self.error_shader_subshaders(inputs, tracker)?);
                 }
                 return Ok(());
             }
@@ -1055,14 +1552,14 @@ impl State {
                 )));
             }
         }
-        let map = self.builtin(inputs).map_err(|u| {
+        let map = self.builtin_tracked(inputs, tracker).map_err(|u| {
             Unknown::transient(format!("its Fallback `{name}` is not known: {}", u.reason))
         })?;
         for candidate in [name, legacy.as_str()] {
             if let Some(builtin) = map.get(candidate) {
                 out.extend(builtin_subshaders(builtin)?);
                 let next = builtin.fallback.clone();
-                return self.fallbacks(inputs, &next, out, depth + 1);
+                return self.fallbacks(inputs, &next, out, depth + 1, tracker);
             }
         }
         Ok(())
@@ -1078,11 +1575,12 @@ impl State {
         inputs: &Inputs,
         target: &str,
         depth: u32,
+        tracker: &mut EvalTracker,
     ) -> Result<Vec<ResolvedUsePass>, Unknown> {
         let unresolved = || Unknown::fixed(format!("its UsePass \"{target}\" names no pass"));
         let (shader, pass) = target.rsplit_once('/').ok_or_else(unresolved)?;
         let measured = inputs.rules.is_some();
-        if let Some(lab) = self.project(inputs).get(shader).cloned() {
+        if let Some(lab) = self.project_get_tracked(inputs, shader, tracker) {
             if measured {
                 for sub in lab.subshaders.iter().filter(|s| !s.unsupported) {
                     let mut matched = Vec::new();
@@ -1091,7 +1589,9 @@ impl State {
                             if depth >= 4 {
                                 continue;
                             }
-                            if let Ok(expanded) = self.use_pass_metas(inputs, next, depth + 1) {
+                            if let Ok(expanded) =
+                                self.use_pass_metas(inputs, next, depth + 1, tracker)
+                            {
                                 for entry in expanded {
                                     if entry.name.eq_ignore_ascii_case(pass)
                                         && (sub.dropped.is_empty()
@@ -1120,7 +1620,7 @@ impl State {
             }
             let found = lab.declared_pass(pass).cloned().ok_or_else(unresolved)?;
             return match &found.use_pass {
-                Some(next) if depth < 4 => self.use_pass_metas(inputs, next, depth + 1),
+                Some(next) if depth < 4 => self.use_pass_metas(inputs, next, depth + 1, tracker),
                 Some(_) => Err(unresolved()),
                 None => Ok(vec![ResolvedUsePass {
                     name: found.name.clone(),
@@ -1130,7 +1630,7 @@ impl State {
                 }]),
             };
         }
-        let map = self.builtin(inputs).map_err(|u| {
+        let map = self.builtin_tracked(inputs, tracker).map_err(|u| {
             Unknown::transient(format!(
                 "its UsePass \"{target}\" is not known: {}",
                 u.reason
@@ -1195,20 +1695,25 @@ impl State {
         inputs: &Inputs,
         target: &str,
         depth: u32,
+        tracker: &mut EvalTracker,
     ) -> Result<Vec<PassInfo>, Unknown> {
         let unresolved = || Unknown::fixed(format!("its UsePass \"{target}\" names no pass"));
         let (shader, pass) = target.rsplit_once('/').ok_or_else(unresolved)?;
         let measured = inputs.rules.is_some();
-        let lab = match self.project(inputs).get(shader).cloned() {
+        let lab = match self.project_get_tracked(inputs, shader, tracker) {
             Some(lab) => lab,
             None => {
-                let (_, index) = self.sources(inputs).map_err(|u| {
-                    Unknown::transient(format!(
-                        "its UsePass \"{target}\" is not known: {}",
-                        u.reason
-                    ))
-                })?;
-                index.get(shader).cloned().ok_or_else(unresolved)?
+                let lab = {
+                    let index = self.sources_index(inputs).map_err(|u| {
+                        Unknown::transient(format!(
+                            "its UsePass \"{target}\" is not known: {}",
+                            u.reason
+                        ))
+                    })?;
+                    index.get(shader).cloned().ok_or_else(unresolved)?
+                };
+                tracker.record_file(&lab.path, &mut self.file_hashes);
+                lab
             }
         };
         if measured {
@@ -1219,7 +1724,9 @@ impl State {
                         if depth >= 4 {
                             continue;
                         }
-                        if let Ok(expanded) = self.use_pass_programs(inputs, next, depth + 1) {
+                        if let Ok(expanded) =
+                            self.use_pass_programs(inputs, next, depth + 1, tracker)
+                        {
                             for p in expanded {
                                 if p.name.eq_ignore_ascii_case(pass)
                                     && (sub.dropped.is_empty()
@@ -1243,7 +1750,7 @@ impl State {
         }
         let found = lab.declared_pass(pass).cloned().ok_or_else(unresolved)?;
         match &found.use_pass {
-            Some(next) if depth < 4 => self.use_pass_programs(inputs, next, depth + 1),
+            Some(next) if depth < 4 => self.use_pass_programs(inputs, next, depth + 1, tracker),
             Some(_) => Err(unresolved()),
             None => Ok(vec![found]),
         }
@@ -1254,12 +1761,19 @@ impl State {
     /// devices or cannot be read ([`State::included_limits`]),
     /// or a `UsePass` of a project shader's pass that is one. A `UsePass` of a built-in shader's
     /// pass is taken as its SubShader is (run).
-    fn pass_runs_unknown(&mut self, inputs: &Inputs, pass: &PassInfo, depth: u32) -> bool {
+    fn pass_runs_unknown(
+        &mut self,
+        inputs: &Inputs,
+        pass: &PassInfo,
+        depth: u32,
+        tracker: &mut EvalTracker,
+    ) -> bool {
         if pass.glsl {
             return true;
         }
         if let Some(program) = &pass.program {
-            return unread_pragmas(&program.code) && self.included_limits(inputs, pass, program);
+            return unread_pragmas(&program.code)
+                && self.included_limits(inputs, pass, program, tracker);
         }
         let Some(target) = &pass.use_pass else {
             return false;
@@ -1268,11 +1782,10 @@ impl State {
             return true;
         };
         let found = self
-            .project(inputs)
-            .get(shader)
+            .project_get_tracked(inputs, shader, tracker)
             .and_then(|lab| lab.declared_pass(name).cloned());
         match found {
-            Some(found) if depth < 4 => self.pass_runs_unknown(inputs, &found, depth + 1),
+            Some(found) if depth < 4 => self.pass_runs_unknown(inputs, &found, depth + 1, tracker),
             Some(_) => true,
             None => false,
         }
@@ -1282,15 +1795,18 @@ impl State {
     /// program's, active branches only) may limit the devices it runs on (`only_renderers`,
     /// `exclude_renderers`), which the renderer does not apply; also where they cannot be read.
     /// URP's shaders take keyword and target pragmas that way, which limit no device.
-    fn included_limits(&mut self, inputs: &Inputs, pass: &PassInfo, program: &PassProgram) -> bool {
+    fn included_limits(
+        &mut self,
+        inputs: &Inputs,
+        pass: &PassInfo,
+        program: &PassProgram,
+        tracker: &mut EvalTracker,
+    ) -> bool {
         let p = unbound_shaders::Program {
             file: program.file.clone(),
             source: program.code.clone(),
             cg: program.cg,
             light_mode: pass.states.tags.get("LightMode").cloned(),
-        };
-        let Ok(compiler) = self.compiler(inputs) else {
-            return true;
         };
         let limits =
             |kind: Option<&str>| matches!(kind, Some("only_renderers" | "exclude_renderers"));
@@ -1308,7 +1824,7 @@ impl State {
                     .is_some_and(|rest| limits(rest.split_whitespace().next()))
             })
             .count();
-        match compiler.pragma_lines(&p) {
+        match self.pragma_lines_tracked(inputs, &p, tracker) {
             Ok(pragmas) => {
                 pragmas
                     .iter()
@@ -1316,17 +1832,24 @@ impl State {
                     .count()
                     > own
             }
-            Err(_) => true,
+            Err(_) => {
+                tracker.cacheable = false;
+                true
+            }
         }
     }
 
     /// Whether a `UsePass` names a project shader's pass the device does not run.
-    fn use_pass_dropped(&mut self, inputs: &Inputs, target: &str) -> bool {
+    fn use_pass_dropped(
+        &mut self,
+        inputs: &Inputs,
+        target: &str,
+        tracker: &mut EvalTracker,
+    ) -> bool {
         let Some((shader, name)) = target.rsplit_once('/') else {
             return false;
         };
-        self.project(inputs)
-            .get(shader)
+        self.project_get_tracked(inputs, shader, tracker)
             .is_some_and(|lab| lab.drops_pass(name))
     }
 
@@ -1338,8 +1861,9 @@ impl State {
         inputs: &Inputs,
         target: &str,
         dropped: &[PassInfo],
+        tracker: &mut EvalTracker,
     ) -> bool {
-        let Ok(entries) = self.use_pass_metas(inputs, target, 0) else {
+        let Ok(entries) = self.use_pass_metas(inputs, target, 0, tracker) else {
             return false;
         };
         !entries.is_empty()
@@ -1363,8 +1887,13 @@ impl State {
     /// ([`unbound_app::shaderlab::SubShader::device_runs`]); `runs` is null where that is not
     /// known (unmeasured stages, [`State::pass_runs_unknown`], a SubShader left without passes by
     /// a dropped `UsePass`, which the renderer keeps).
-    fn subshaders(&mut self, inputs: &Inputs, lab: &ShaderLab) -> Result<Vec<Value>, Unknown> {
-        self.subshader_list(inputs, lab, false)
+    fn subshaders(
+        &mut self,
+        inputs: &Inputs,
+        lab: &ShaderLab,
+        tracker: &mut EvalTracker,
+    ) -> Result<Vec<Value>, Unknown> {
+        self.subshader_list(inputs, lab, false, tracker)
     }
 
     fn subshader_list(
@@ -1372,6 +1901,7 @@ impl State {
         inputs: &Inputs,
         lab: &ShaderLab,
         include_unsupported: bool,
+        tracker: &mut EvalTracker,
     ) -> Result<Vec<Value>, Unknown> {
         let mut out = Vec::new();
         for sub in &lab.subshaders {
@@ -1387,12 +1917,17 @@ impl State {
             let mut dropped_use_pass_sibling = false;
             for pass in &sub.passes {
                 match &pass.use_pass {
-                    Some(target) if self.use_pass_dropped(inputs, target) => {}
+                    Some(target) if self.use_pass_dropped(inputs, target, tracker) => {}
                     Some(target)
                         if !include_unsupported
                             && inputs.rules.is_some()
                             && !sub.dropped.is_empty()
-                            && self.use_pass_dropped_as_sibling(inputs, target, &sub.dropped) =>
+                            && self.use_pass_dropped_as_sibling(
+                                inputs,
+                                target,
+                                &sub.dropped,
+                                tracker,
+                            ) =>
                     {
                         dropped_use_pass_sibling = true;
                     }
@@ -1418,7 +1953,7 @@ impl State {
                 kept
             };
             for pass in listed {
-                if runs == Some(true) && self.pass_runs_unknown(inputs, pass, 0) {
+                if runs == Some(true) && self.pass_runs_unknown(inputs, pass, 0, tracker) {
                     runs = None;
                 }
                 if let Some(program) = pass.program.as_ref().filter(|p| p.surface) {
@@ -1463,7 +1998,7 @@ impl State {
                 if is_grab {
                     let tags = one_tag("LightMode", "GrabPass");
                     let (choices, stage_keywords, stages, source_code) =
-                        self.pass_program_metadata_direct(inputs, pass);
+                        self.pass_program_metadata_direct(inputs, pass, tracker);
                     passes.push(pass_json(
                         "",
                         &tags,
@@ -1476,11 +2011,11 @@ impl State {
                         stage_keywords,
                     ));
                 } else if let Some(target) = &pass.use_pass {
-                    let entries = self.use_pass_metas(inputs, target, 0)?;
+                    let entries = self.use_pass_metas(inputs, target, 0, tracker)?;
                     let entry_count = entries.len();
                     let needs_builtin_programs = entries.iter().any(|e| e.pass.is_none());
                     let builtin_programs = if needs_builtin_programs {
-                        Some(self.use_pass_programs(inputs, target, 0))
+                        Some(self.use_pass_programs(inputs, target, 0, tracker))
                     } else {
                         None
                     };
@@ -1499,11 +2034,11 @@ impl State {
                             resolved_pass,
                         ) = &entry.pass
                         {
-                            self.pass_program_metadata_direct(inputs, resolved_pass)
+                            self.pass_program_metadata_direct(inputs, resolved_pass, tracker)
                         } else {
                             match builtin_programs.as_ref() {
                                 Some(Ok(list)) if list.len() == entry_count => {
-                                    self.pass_program_metadata_direct(inputs, &list[idx])
+                                    self.pass_program_metadata_direct(inputs, &list[idx], tracker)
                                 }
                                 Some(Ok(list)) => (
                                     Err(Unknown::fixed(format!(
@@ -1534,7 +2069,7 @@ impl State {
                     let tags =
                         canonical_tags_for_rules(pass.own_tags.iter(), inputs.rules.is_some());
                     let (choices, stage_keywords, stages, source_code) =
-                        self.pass_program_metadata_direct(inputs, pass);
+                        self.pass_program_metadata_direct(inputs, pass, tracker);
                     passes.push(pass_json(
                         &pass.name,
                         &tags,
@@ -1564,6 +2099,7 @@ impl State {
         &mut self,
         inputs: &Inputs,
         pass: &PassInfo,
+        tracker: &mut EvalTracker,
     ) -> (
         Result<Vec<Vec<String>>, Unknown>,
         Option<Vec<(String, u8)>>,
@@ -1611,13 +2147,10 @@ impl State {
             cg: program.cg,
             light_mode: pass.states.tags.get("LightMode").cloned(),
         };
-        let compiler = match self.compiler(inputs) {
-            Ok(c) => c,
-            Err(u) => return (Err(u), None, None, source_code),
-        };
-        let pragmas = match compiler.pragma_lines(&p) {
+        let pragmas = match self.pragma_lines_tracked(inputs, &p, tracker) {
             Ok(pr) => pr,
-            Err(e) => {
+            Err(Ok(u)) => return (Err(u), None, None, source_code),
+            Err(Err(e)) => {
                 return (
                     Err(Unknown::fixed(format!(
                         "a pass's variant choices cannot be read: {e:#}"
@@ -1638,7 +2171,12 @@ impl State {
     /// The keywords a project shader's own SubShaders declare, every declared pass's (the ones
     /// the device does not run included, as before passes were dropped; whether the space
     /// depends on the device is unmeasured) (an error: the space is unknown).
-    fn keywords(&mut self, inputs: &Inputs, lab: &ShaderLab) -> Result<Vec<Declared>, Unknown> {
+    fn keywords(
+        &mut self,
+        inputs: &Inputs,
+        lab: &ShaderLab,
+        tracker: &mut EvalTracker,
+    ) -> Result<Vec<Declared>, Unknown> {
         let mut space = Space::shader();
         for sub in &lab.subshaders {
             let mut surface_done = false;
@@ -1647,7 +2185,7 @@ impl State {
                     continue;
                 }
                 let expanded_passes = match &pass.use_pass {
-                    Some(target) => self.use_pass_programs(inputs, target, 0)?,
+                    Some(target) => self.use_pass_programs(inputs, target, 0, tracker)?,
                     None => vec![pass.clone()],
                 };
                 for pass in expanded_passes {
@@ -1677,12 +2215,14 @@ impl State {
                         cg: program.cg,
                         light_mode: pass.states.tags.get("LightMode").cloned(),
                     };
-                    let compiler = self.compiler(inputs)?;
-                    let pragmas = compiler.pragma_lines(&p).map_err(|e| {
-                        Unknown::fixed(format!(
-                            "a pass's keyword declarations cannot be read: {e:#}"
-                        ))
-                    })?;
+                    let pragmas = self.pragma_lines_tracked(inputs, &p, tracker).map_err(
+                        |err| match err {
+                            Ok(u) => u,
+                            Err(e) => Unknown::fixed(format!(
+                                "a pass's keyword declarations cannot be read: {e:#}"
+                            )),
+                        },
+                    )?;
                     let added = if program.surface {
                         surface_done = true;
                         space.add_surface(&pragmas, &surface_options(&program.code))
@@ -1709,7 +2249,7 @@ impl State {
             file: Path::new(file).to_path_buf(),
             source,
         };
-        let compiler = self.compiler(inputs)?;
+        let compiler = self.compiler_mut(inputs)?;
         compiler
             .compute_keywords(&program)
             .map_err(|e| Unknown::fixed(format!("its keyword declarations cannot be read: {e:#}")))
