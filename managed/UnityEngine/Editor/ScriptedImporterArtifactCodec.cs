@@ -352,51 +352,32 @@ namespace UnityEngine
 
     public partial class SpeedTreeWindAsset
     {
-        internal unsafe byte[] CaptureConfigBytes(out int version, out bool isSpeedTree8)
+        internal unsafe bool TryCaptureConfig9Bytes(out int version, out byte[] bytes)
         {
             version = m_Version;
-            isSpeedTree8 = IsSpeedTree8;
-            if (isSpeedTree8)
+            if (IsSpeedTree8)
             {
-                int size = sizeof(SpeedTreeWindConfig8);
-                var bytes = new byte[size];
-                var cfg = Config8;
-                fixed (byte* dst = bytes)
-                    Buffer.MemoryCopy(&cfg, dst, size, size);
-                return bytes;
+                bytes = null;
+                return false;
             }
-            else
-            {
-                int size = sizeof(SpeedTreeWindConfig9);
-                var bytes = new byte[size];
-                var cfg = Config;
-                fixed (byte* dst = bytes)
-                    Buffer.MemoryCopy(&cfg, dst, size, size);
-                return bytes;
-            }
+            int size = sizeof(SpeedTreeWindConfig9);
+            bytes = new byte[size];
+            var cfg = Config;
+            fixed (byte* dst = bytes)
+                Buffer.MemoryCopy(&cfg, dst, size, size);
+            return true;
         }
 
-        internal static unsafe SpeedTreeWindAsset RestoreFromArtifactCache(string name, HideFlags flags, int version, bool isSpeedTree8, byte[] bytes)
+        internal static unsafe SpeedTreeWindAsset RestoreFromArtifactCache(string name, HideFlags flags, int version, byte[] bytes)
         {
+            if (bytes == null || bytes.Length != sizeof(SpeedTreeWindConfig9)) return null;
+            SpeedTreeWindConfig9 cfg = default;
+            fixed (byte* src = bytes)
+                Buffer.MemoryCopy(src, &cfg, sizeof(SpeedTreeWindConfig9), sizeof(SpeedTreeWindConfig9));
             SpeedTreeWindAsset asset;
             using (ObjectRegistry.AsAssets())
             {
-                if (isSpeedTree8)
-                {
-                    if (bytes == null || bytes.Length != sizeof(SpeedTreeWindConfig8)) return null;
-                    SpeedTreeWindConfig8 cfg = default;
-                    fixed (byte* src = bytes)
-                        Buffer.MemoryCopy(src, &cfg, sizeof(SpeedTreeWindConfig8), sizeof(SpeedTreeWindConfig8));
-                    asset = new SpeedTreeWindAsset(cfg);
-                }
-                else
-                {
-                    if (bytes == null || bytes.Length != sizeof(SpeedTreeWindConfig9)) return null;
-                    SpeedTreeWindConfig9 cfg = default;
-                    fixed (byte* src = bytes)
-                        Buffer.MemoryCopy(src, &cfg, sizeof(SpeedTreeWindConfig9), sizeof(SpeedTreeWindConfig9));
-                    asset = new SpeedTreeWindAsset(version, cfg);
-                }
+                asset = new SpeedTreeWindAsset(version, cfg);
                 asset.m_Name = name ?? "";
                 asset.SetHideFlagsQuietly(flags);
                 asset.IsPersistentAsset = true;
@@ -494,7 +475,7 @@ namespace Unbound.Runtime
     internal static class ScriptedArtifactObjectCodec
     {
         const uint PayloadMagic = 0x4F434953; // "SICO"
-        const int PayloadVersion = 2;
+        const int PayloadVersion = 3;
 
         enum ObjectKind : byte
         {
@@ -978,8 +959,7 @@ namespace Unbound.Runtime
                 case Mesh mesh:
                     return TryWriteMesh(w, fileId, mesh, out skipReason);
                 case SpeedTreeWindAsset wind:
-                    WriteSpeedTreeWind(w, fileId, wind);
-                    return true;
+                    return TryWriteSpeedTreeWind(w, fileId, wind, out skipReason);
                 case SpeedTreeImporterOutputData stOut:
                     WriteSpeedTreeOutputData(w, fileId, stOut, encoder);
                     return true;
@@ -1363,17 +1343,22 @@ namespace Unbound.Runtime
             return true;
         }
 
-        static void WriteSpeedTreeWind(BinaryWriter w, long fileId, SpeedTreeWindAsset wind)
+        static bool TryWriteSpeedTreeWind(BinaryWriter w, long fileId, SpeedTreeWindAsset wind, out string skipReason)
         {
-            var bytes = wind.CaptureConfigBytes(out int version, out bool isSt8);
+            skipReason = null;
+            if (!wind.TryCaptureConfig9Bytes(out int version, out var bytes))
+            {
+                skipReason = "SpeedTree8 wind asset is not cached";
+                return false;
+            }
             w.Write((byte)ObjectKind.SpeedTreeWindAsset);
             w.Write(fileId);
             w.Write(wind.m_Name ?? "");
             w.Write((uint)wind.HideFlagsNoThrow);
             w.Write(version);
-            w.Write(isSt8);
             w.Write(bytes.Length);
             w.Write(bytes);
+            return true;
         }
 
         static unsafe void WriteSpeedTreeOutputData(BinaryWriter w, long fileId, SpeedTreeImporterOutputData data, RefEncoder encoder)
@@ -2295,11 +2280,10 @@ namespace Unbound.Runtime
         static SpeedTreeWindAsset ReadSpeedTreeWind(BinaryReader r, string name, HideFlags flags)
         {
             int version = r.ReadInt32();
-            bool isSt8 = r.ReadBoolean();
             int len = ReadCheckedCount(r, 1);
             var bytes = r.ReadBytes(len);
             if (bytes.Length != len) return null;
-            return SpeedTreeWindAsset.RestoreFromArtifactCache(name, flags, version, isSt8, bytes);
+            return SpeedTreeWindAsset.RestoreFromArtifactCache(name, flags, version, bytes);
         }
 
         static unsafe SpeedTreeImporterOutputData ReadSpeedTreeOutputShell(BinaryReader r, string name, HideFlags flags, List<PendingSpeedTreeOutput> pending)

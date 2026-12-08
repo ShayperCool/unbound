@@ -24,7 +24,7 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class ScriptedImporterArtifactCache
     {
-        internal const int FormatVersion = 2;
+        internal const int FormatVersion = 3;
         const uint FileMagic = 0x43414953; // "SIAC"
         const string CacheFolderName = "ScriptedImporterCache";
         internal const string UnreadableSentinel = "<unreadable>";

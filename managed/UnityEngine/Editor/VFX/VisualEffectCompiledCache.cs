@@ -25,7 +25,7 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class VisualEffectCompiledCache
     {
-        internal const int FormatVersion = 2;
+        internal const int FormatVersion = 3;
         const uint FileMagic = 0x43584656; // "VFXC"
         const string CacheFolderName = "VfxCompiledCache";
 

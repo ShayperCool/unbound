@@ -1267,6 +1267,20 @@ namespace UnityEngine.Tests
                     VisualEffectCompiledCache.TrySave(infoVfx, vfxRes, vfxAsset, vfxFile, scope.Recorder);
                 Assert.True(VisualEffectCompiledCache.TryLoad(infoVfx, out var hitVfx2));
                 TrackAll(hitVfx2);
+
+                // Also verify recovery via deletion once the simulated lock clears:
+                // failed delete sets guard -> clearing DeleteFileForTests -> InvalidateAsset/Invalidate deletes file & clears guard.
+                Assert.False(ScriptedImporterArtifactCache.InvalidateAsset(guidA));
+                Assert.False(VisualEffectCompiledCache.Invalidate(guidVfx));
+                Assert.False(ScriptedImporterArtifactCache.TryLoad(infoA, typeof(CountingScriptedImporter), out _));
+                Assert.False(VisualEffectCompiledCache.TryLoad(infoVfx, out _));
+
+                ScriptedImporterArtifactCache.DeleteFileForTests = null;
+                VisualEffectCompiledCache.DeleteFileForTests = null;
+                Assert.True(ScriptedImporterArtifactCache.InvalidateAsset(guidA));
+                Assert.True(VisualEffectCompiledCache.Invalidate(guidVfx));
+                Assert.False(File.Exists(cachePathA));
+                Assert.False(File.Exists(VisualEffectCompiledCache.CacheFilePath(guidVfx)));
             }
             finally
             {
@@ -1274,6 +1288,39 @@ namespace UnityEngine.Tests
                 VisualEffectCompiledCache.DeleteFileForTests = null;
                 VisualEffectResource.onCompileResource = prevCompileHook;
             }
+        }
+
+        [Fact]
+        public void SpeedTree8WindAssetSkipsCachingSafelyWhileSpeedTree9WindAssetRoundTrips()
+        {
+            const string guidSt8 = "d000000000000000000000000000000b";
+            const string guidSt9 = "d000000000000000000000000000000c";
+            var infoSt8 = CreateAssetOnDisk("Assets/Wind8.siactest", guidSt8, "st8");
+            var infoSt9 = CreateAssetOnDisk("Assets/Wind9.siactest", guidSt9, "st9");
+
+            // SpeedTreeWindConfig8 is a managed class and must never be memcpy'd or cached as raw bytes.
+            var wind8 = Track(new SpeedTreeWindAsset(new SpeedTreeWindConfig8 { GlobalHeight = 12.5f }) { name = "Wind8", IsPersistentAsset = true });
+            var file8 = new LoadedFile { Guid = guidSt8, Path = infoSt8.Path, MainObject = wind8 };
+            file8.Objects[1] = wind8;
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidSt8, infoSt8.Path))
+                ScriptedImporterArtifactCache.TrySave(infoSt8, typeof(TestImporterV1), null, file8, scope.Recorder);
+            Assert.False(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guidSt8)));
+            Assert.False(ScriptedImporterArtifactCache.TryLoad(infoSt8, typeof(TestImporterV1), out _));
+
+            // SpeedTreeWindConfig9 is an unmanaged struct and round-trips cleanly.
+            var cfg9 = new SpeedTreeWindConfig9 { strengthResponse = 2.25f, directionResponse = 1.75f };
+            var wind9 = Track(new SpeedTreeWindAsset(2, cfg9) { name = "Wind9", IsPersistentAsset = true });
+            var file9 = new LoadedFile { Guid = guidSt9, Path = infoSt9.Path, MainObject = wind9 };
+            file9.Objects[1] = wind9;
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidSt9, infoSt9.Path))
+                ScriptedImporterArtifactCache.TrySave(infoSt9, typeof(TestImporterV1), null, file9, scope.Recorder);
+            Assert.True(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guidSt9)));
+            Assert.True(ScriptedImporterArtifactCache.TryLoad(infoSt9, typeof(TestImporterV1), out var loaded9));
+            TrackAll(loaded9);
+            var restored9 = Assert.IsType<SpeedTreeWindAsset>(loaded9.MainObject);
+            Assert.False(restored9.IsSpeedTree8);
+            Assert.Equal(2.25f, restored9.Config.strengthResponse);
+            Assert.Equal(1.75f, restored9.Config.directionResponse);
         }
 
         [Fact]
