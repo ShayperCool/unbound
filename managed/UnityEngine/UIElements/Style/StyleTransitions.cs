@@ -194,7 +194,7 @@ namespace Unbound.UIElements
             return result;
         }
         static int Milliseconds(TimeValue value) => (int)Math.Round(value.value * (value.unit == TimeUnit.Second ? 1000 : 1));
-        static T At<T>(List<T> values, int index, T fallback) => values != null && values.Count > 0 ? values[index % values.Count] : fallback;
+        static T At<T>(IReadOnlyList<T> values, int index, T fallback) => values != null && values.Count > 0 ? values[index % values.Count] : fallback;
         static bool Matches(StylePropertyId match, Property p)
         {
             if (match == StylePropertyId.All || match == p.id) return true;
@@ -227,7 +227,7 @@ namespace Unbound.UIElements
             delay = index < 0 ? 0 : Milliseconds(At(style.transitionDelay, index, new TimeValue(0)));
             return index >= 0 && Math.Max(duration, 0) + delay > 0;
         }
-        static bool SameList<T>(List<T> a, List<T> b)
+        static bool SameList<T>(IReadOnlyList<T> a, IReadOnlyList<T> b)
         {
             if (ReferenceEquals(a, b)) return true;
             if (a == null || b == null || a.Count != b.Count) return false;

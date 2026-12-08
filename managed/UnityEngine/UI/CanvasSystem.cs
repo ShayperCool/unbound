@@ -815,19 +815,6 @@ namespace Unbound.Runtime
 
         readonly AlphaBatches m_Batches = new AlphaBatches();
 
-        /// <summary>Whether every vertex of a mesh is fully transparent (what
-        /// <c>cullTransparentMesh</c> culls: a graphic's colour is in its vertices).</summary>
-        static bool Transparent(Mesh mesh)
-        {
-            if (mesh.m_DeferredModel && !mesh.HasVertexAttribute(UnityEngine.Rendering.VertexAttribute.Color)) return false;
-            mesh.EnsureModelLoaded();
-            var colors = mesh.m_Colors;
-            if (colors == null || colors.Length == 0) return false;
-            foreach (var c in colors)
-                if (c.a != 0) return false;
-            return true;
-        }
-
         internal static void EnsureRegistered() { }
     }
 }

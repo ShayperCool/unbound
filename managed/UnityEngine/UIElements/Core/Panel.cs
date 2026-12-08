@@ -387,7 +387,13 @@ namespace UnityEngine.UIElements
                         if (!m_UaTransitionUpdateSet.Contains(owners[i])) owners.RemoveAt(i);
                 }
             }
-            finally { uaUpdatingTransitions = false; }
+            finally
+            {
+                m_UaTransitionTypeScratch.Clear();
+                m_UaTransitionUpdateScratch.Clear();
+                m_UaTransitionEventScratch.Clear();
+                uaUpdatingTransitions = false;
+            }
         }
 
         public abstract void ApplyStyles();

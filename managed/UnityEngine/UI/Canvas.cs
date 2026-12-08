@@ -858,7 +858,7 @@ namespace UnityEngine
 
         static void AccumulateRelativeRectBounds(Transform t, in Matrix4x4 toLocal, ref Vector3 vMin, ref Vector3 vMax, ref bool any)
         {
-            if (t is RectTransform r)
+            if (t is RectTransform r && !r.m_Destroyed)
             {
                 r.GetWorldCorners(s_Corners);
                 for (int k = 0; k < 4; k++)
@@ -873,13 +873,14 @@ namespace UnityEngine
             for (int i = 0; i < children.Count; i++)
             {
                 var c = children[i];
-                if (c.m_GameObject.m_IsActive) AccumulateRelativeRectBounds(c, in toLocal, ref vMin, ref vMax, ref any);
+                var g = c.m_GameObject;
+                if (!g.m_Destroyed && g.m_IsActive) AccumulateRelativeRectBounds(c, in toLocal, ref vMin, ref vMax, ref any);
             }
         }
 
         public static Bounds CalculateRelativeRectTransformBounds(Transform root, Transform child)
         {
-            if (!child.m_GameObject.activeInHierarchy) return new Bounds(Vector3.zero, Vector3.zero);
+            if (child.m_GameObject.m_Destroyed) return new Bounds(Vector3.zero, Vector3.zero);
             var vMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
             var vMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
             var toLocal = root.worldToLocalMatrix;

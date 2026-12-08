@@ -70,10 +70,10 @@ namespace Unbound.UIElements
         public TextShadow textShadow;
         public Length top;
         public TransformOrigin transformOrigin;
-        public List<TimeValue> transitionDelay;
-        public List<TimeValue> transitionDuration;
-        public List<StylePropertyName> transitionProperty;
-        public List<EasingFunction> transitionTimingFunction;
+        public IReadOnlyList<TimeValue> transitionDelay;
+        public IReadOnlyList<TimeValue> transitionDuration;
+        public IReadOnlyList<StylePropertyName> transitionProperty;
+        public IReadOnlyList<EasingFunction> transitionTimingFunction;
         public Translate translate;
         public Color unityBackgroundImageTintColor;
         public EditorTextRenderingMode unityEditorTextRenderingMode;
@@ -110,19 +110,19 @@ namespace Unbound.UIElements
             return c;
         }
 
-        static readonly List<TimeValue> s_InitialTransitionDelay = new List<TimeValue> { new TimeValue(0f) };
-        static readonly List<TimeValue> s_InitialTransitionDuration = new List<TimeValue> { new TimeValue(0f) };
-        static readonly List<StylePropertyName> s_InitialTransitionProperty = new List<StylePropertyName> { new StylePropertyName("all") };
-        static readonly List<EasingFunction> s_InitialTransitionTimingFunction = new List<EasingFunction> { new EasingFunction(EasingMode.Ease) };
-        static readonly List<TimeValue> s_EmptyTimeValues = new List<TimeValue>();
-        static readonly List<StylePropertyName> s_EmptyPropertyNames = new List<StylePropertyName>();
-        static readonly List<EasingFunction> s_EmptyEasingFunctions = new List<EasingFunction>();
+        static readonly IReadOnlyList<TimeValue> s_InitialTransitionDelay = Array.AsReadOnly(new[] { new TimeValue(0f) });
+        static readonly IReadOnlyList<TimeValue> s_InitialTransitionDuration = Array.AsReadOnly(new[] { new TimeValue(0f) });
+        static readonly IReadOnlyList<StylePropertyName> s_InitialTransitionProperty = Array.AsReadOnly(new[] { new StylePropertyName("all") });
+        static readonly IReadOnlyList<EasingFunction> s_InitialTransitionTimingFunction = Array.AsReadOnly(new[] { new EasingFunction(EasingMode.Ease) });
+        static readonly IReadOnlyList<TimeValue> s_EmptyTimeValues = Array.AsReadOnly(Array.Empty<TimeValue>());
+        static readonly IReadOnlyList<StylePropertyName> s_EmptyPropertyNames = Array.AsReadOnly(Array.Empty<StylePropertyName>());
+        static readonly IReadOnlyList<EasingFunction> s_EmptyEasingFunctions = Array.AsReadOnly(Array.Empty<EasingFunction>());
         static readonly Stack<ComputedValues> s_Pool = new Stack<ComputedValues>(64);
         const int MaxPoolSize = 64;
 
-        internal static List<TimeValue> EmptyTimeValues => s_EmptyTimeValues;
-        internal static List<StylePropertyName> EmptyPropertyNames => s_EmptyPropertyNames;
-        internal static List<EasingFunction> EmptyEasingFunctions => s_EmptyEasingFunctions;
+        internal static IReadOnlyList<TimeValue> EmptyTimeValues => s_EmptyTimeValues;
+        internal static IReadOnlyList<StylePropertyName> EmptyPropertyNames => s_EmptyPropertyNames;
+        internal static IReadOnlyList<EasingFunction> EmptyEasingFunctions => s_EmptyEasingFunctions;
         internal void SetAllInitial()
         {
             alignContent = Align.FlexStart;

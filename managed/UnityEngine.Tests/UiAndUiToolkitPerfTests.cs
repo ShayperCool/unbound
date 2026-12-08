@@ -49,7 +49,7 @@ namespace UnityEngine.Tests
             return GC.GetAllocatedBytesForCurrentThread() - before;
         }
 
-        static (PanelSettings settings, BaseRuntimePanel panel, List<VisualElement> containers, List<VisualElement> leaves) Build2000ElementPanel()
+        static (PanelSettings settings, BaseRuntimePanel panel, StyleSheet sheet, List<VisualElement> containers, List<VisualElement> leaves) Build2000ElementPanel()
         {
             var settings = ScriptableObject.CreateInstance<PanelSettings>();
             var panel = settings.panel;
@@ -91,7 +91,7 @@ namespace UnityEngine.Tests
             panel.Update();
             panel.Repaint(null);
             PanelRendering.PreparePanel(panel, 1280, 720, out _);
-            return (settings, panel, containers, leaves);
+            return (settings, panel, sheet, containers, leaves);
         }
 
         sealed class DummySource
@@ -100,7 +100,7 @@ namespace UnityEngine.Tests
             [CreateProperty] public float Alpha { get; set; } = 0.9f;
         }
 
-        static (GameObject rootGo, Canvas canvas, List<CanvasRenderer> renderers, Mesh quad, Material mat) Build1000GraphicCanvas()
+        static (GameObject rootGo, Canvas canvas, List<CanvasRenderer> renderers, Mesh quad, Material mat, Shader shader) Build1000GraphicCanvas()
         {
             var shader = UnityEditor.ShaderUtil.CreateShaderAsset(
                 "Shader \"Tests/UiPerf/Default\" { Properties { _MainTex (\"Tex\", 2D) = \"white\" {} } SubShader { Tags { \"Queue\"=\"Transparent\" } Pass { } } }");
@@ -148,7 +148,7 @@ namespace UnityEngine.Tests
             CanvasSystem.UpdateDepths();
             var draws = new List<FrameBuilder.DrawItem>(1024);
             CanvasSystem.Instance.CollectOverlayDraws(draws);
-            return (rootGo, canvas, renderers, quad, mat);
+            return (rootGo, canvas, renderers, quad, mat, shader);
         }
 
         [Fact]
@@ -161,7 +161,7 @@ namespace UnityEngine.Tests
             sb.AppendLine("=== SYNTHETIC BENCHMARK ===");
 
             // 1. 2000-element UIElements panel
-            var (settings, panel, containers, leaves) = Build2000ElementPanel();
+            var (settings, panel, sheet, containers, leaves) = Build2000ElementPanel();
             try
             {
                 var (cleanMs, cleanB) = Measure(() =>
@@ -240,10 +240,11 @@ namespace UnityEngine.Tests
             {
                 settings.DisposePanel();
                 Object.DestroyImmediate(settings);
+                Object.DestroyImmediate(sheet);
             }
 
             // 2. 1000-graphic uGUI Canvas
-            var (rootGo, canvas, renderers, quad, mat) = Build1000GraphicCanvas();
+            var (rootGo, canvas, renderers, quad, mat, shader) = Build1000GraphicCanvas();
             try
             {
                 var draws = new List<FrameBuilder.DrawItem>(1024);
@@ -290,6 +291,7 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(rootGo);
                 Object.DestroyImmediate(quad);
                 Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
             }
 
             string result = sb.ToString();
@@ -300,7 +302,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void UiElements_CleanSteadyTick_ZeroAllocations()
         {
-            var (settings, panel, _, leaves) = Build2000ElementPanel();
+            var (settings, panel, sheet, _, leaves) = Build2000ElementPanel();
             try
             {
                 // Attach 50 null-source DataBindings to verify cached failure avoids per-frame string churn.
@@ -337,13 +339,14 @@ namespace UnityEngine.Tests
             {
                 settings.DisposePanel();
                 Object.DestroyImmediate(settings);
+                Object.DestroyImmediate(sheet);
             }
         }
 
         [Fact]
         public void UiElements_FullRestylePass_ZeroAllocations()
         {
-            var (settings, panel, _, _) = Build2000ElementPanel();
+            var (settings, panel, sheet, _, _) = Build2000ElementPanel();
             try
             {
                 // Warm up style pools and caches.
@@ -364,6 +367,7 @@ namespace UnityEngine.Tests
             {
                 settings.DisposePanel();
                 Object.DestroyImmediate(settings);
+                Object.DestroyImmediate(sheet);
             }
         }
 
@@ -495,7 +499,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void Canvas_CleanSteadyTick_ZeroAllocations()
         {
-            var (rootGo, _, _, quad, mat) = Build1000GraphicCanvas();
+            var (rootGo, _, _, quad, mat, shader) = Build1000GraphicCanvas();
             try
             {
                 var draws = new List<FrameBuilder.DrawItem>(1024);
@@ -528,6 +532,7 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(rootGo);
                 Object.DestroyImmediate(quad);
                 Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
             }
         }
 
@@ -692,6 +697,116 @@ namespace UnityEngine.Tests
                     RectTransformUtility.CalculateRelativeRectTransformBounds(rootGo.transform, childGo.transform);
                 });
                 Assert.Equal(0L, alloc);
+            }
+            finally
+            {
+                Object.DestroyImmediate(rootGo);
+            }
+        }
+
+        sealed class ObservingLabel : Label
+        {
+            internal int ResolvedCalls;
+            internal float LastObservedFontSize;
+            internal Font LastObservedFont;
+
+            internal override void OnUaStyleResolved(ComputedValues previous, ComputedValues current)
+            {
+                ResolvedCalls++;
+                LastObservedFontSize = current.fontSize.value;
+                LastObservedFont = current.unityFont;
+                base.OnUaStyleResolved(previous, current);
+            }
+        }
+
+        [Fact]
+        public void UiElements_CustomStyleResolvedInlineWrite_DoesNotCorruptPooledComputedValues()
+        {
+            var settings = ScriptableObject.CreateInstance<PanelSettings>();
+            var sheet = ScriptableObject.CreateInstance<StyleSheet>();
+            var font = new Font("CustomStyleTestFont");
+            try
+            {
+                var panel = settings.panel;
+                var root = panel.visualTree;
+                root.style.width = 400;
+                root.style.height = 200;
+                new UssImporter("custom-inline.uss").Import(
+                    sheet,
+                    ".custom { --badge-alpha: 0.6; font-size: 24px; }");
+                root.styleSheets.Add(sheet);
+
+                var label = new ObservingLabel { text = "Hello" };
+                label.AddToClassList("custom");
+                label.style.unityFont = font;
+                int callbackCount = 0;
+                label.RegisterCallback<CustomStyleResolvedEvent>(evt =>
+                {
+                    callbackCount++;
+                    // Writing an inline style inside CustomStyleResolvedEvent clones and returns
+                    // the previous ComputedValues to the pool; OnUaStyleResolved must have already
+                    // observed the intact ComputedValues (not wiped pooled state).
+                    label.style.opacity = 0.6f;
+                    label.style.backgroundColor = Color.yellow;
+                });
+                root.Add(label);
+
+                panel.Update();
+                Assert.True(callbackCount >= 1);
+                Assert.True(label.ResolvedCalls >= 1);
+                Assert.Equal(24f, label.LastObservedFontSize, 2);
+                Assert.Same(font, label.LastObservedFont);
+                Assert.Equal(0.6f, label.resolvedStyle.opacity, 3);
+                Assert.Equal(Color.yellow, label.resolvedStyle.backgroundColor);
+
+                // Shared initial transition lists exposed via IResolvedStyle must be read-only.
+                var plain = new VisualElement();
+                root.Add(plain);
+                panel.Update();
+                Assert.False(plain.resolvedStyle.transitionDuration is List<TimeValue>);
+                Assert.False(plain.resolvedStyle.transitionDelay is List<TimeValue>);
+                Assert.False(plain.resolvedStyle.transitionProperty is List<StylePropertyName>);
+                Assert.False(plain.resolvedStyle.transitionTimingFunction is List<EasingFunction>);
+                if (plain.resolvedStyle.transitionDuration is IList<TimeValue> ro)
+                    Assert.Throws<NotSupportedException>(() => ro[0] = new TimeValue(5f));
+            }
+            finally
+            {
+                settings.DisposePanel();
+                Object.DestroyImmediate(settings);
+                Object.DestroyImmediate(sheet);
+                Object.DestroyImmediate(font);
+            }
+        }
+
+        [Fact]
+        public void Canvas_CalculateRelativeRectTransformBounds_WorksOnInactiveHierarchies()
+        {
+            var rootGo = new GameObject("InactiveRoot", typeof(RectTransform));
+            var rootRt = rootGo.GetComponent<RectTransform>();
+            rootRt.sizeDelta = new Vector2(10, 10);
+
+            var activeChildGo = new GameObject("ActiveChild", typeof(RectTransform));
+            activeChildGo.transform.SetParent(rootGo.transform, false);
+            var activeChildRt = activeChildGo.GetComponent<RectTransform>();
+            activeChildRt.sizeDelta = new Vector2(80, 40);
+
+            var inactiveChildGo = new GameObject("InactiveChild", typeof(RectTransform));
+            inactiveChildGo.transform.SetParent(rootGo.transform, false);
+            var inactiveChildRt = inactiveChildGo.GetComponent<RectTransform>();
+            inactiveChildRt.sizeDelta = new Vector2(500, 500);
+            inactiveChildGo.SetActive(false);
+
+            // Deactivate the root itself: like Unity's GetComponentsInChildren(false), measuring an
+            // inactive root still measures the root and its locally-active children, while skipping
+            // locally-inactive children.
+            rootGo.SetActive(false);
+
+            try
+            {
+                var bounds = RectTransformUtility.CalculateRelativeRectTransformBounds(rootGo.transform, rootGo.transform);
+                Assert.Equal(80f, bounds.size.x, 2);
+                Assert.Equal(40f, bounds.size.y, 2);
             }
             finally
             {

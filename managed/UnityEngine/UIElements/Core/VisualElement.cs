@@ -1083,7 +1083,11 @@ namespace UnityEngine.UIElements
             // the same again, as after a scale change, keeps the element's geometry.
             var rendering = ComputedValues.CompareRenderingChanges(previous, style);
             if (rendering != 0) IncrementVersion(rendering);
-            if (resolved && (style.customProperties != null && style.customProperties.Count > 0 || previous.customProperties != null && previous.customProperties.Count > 0))
+            bool sendCustomStyle = resolved && (style.customProperties != null && style.customProperties.Count > 0 || previous.customProperties != null && previous.customProperties.Count > 0);
+            OnUaStyleResolved(previous, style);
+            if (!ReferenceEquals(previous, ComputedValues.Initial) && !ReferenceEquals(previous, computedValues) && !ReferenceEquals(previous, uaTransitions?.target))
+                ComputedValues.Return(previous);
+            if (sendCustomStyle)
             {
                 using (var e = CustomStyleResolvedEvent.GetPooled())
                 {
@@ -1091,9 +1095,6 @@ namespace UnityEngine.UIElements
                     if (elementPanel != null) Dispatching.HandleEventAtTargetAndDefaultPhase(e, elementPanel, this);
                 }
             }
-            OnUaStyleResolved(previous, style);
-            if (!ReferenceEquals(previous, ComputedValues.Initial) && !ReferenceEquals(previous, computedValues) && !ReferenceEquals(previous, uaTransitions?.target))
-                ComputedValues.Return(previous);
             return inheritedChanged;
         }
 
