@@ -30,9 +30,10 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class MaterialValidation
     {
-        internal const int CacheFormatVersion = 1;
+        internal const int CacheFormatVersion = 2;
         const string CacheFileName = "material-validation-cache.json";
         const int MaxVariantChainDepth = 16;
+        const int MaxPipelineAssetDepth = 8;
 
         sealed class EditorEntry
         {
@@ -63,6 +64,9 @@ namespace Unbound.Runtime
             internal readonly HideFlags HideFlags;
             internal readonly Shader Shader;
             internal readonly Material Parent;
+            internal readonly bool AllowLocking;
+            internal readonly KeyValuePair<string, string>[] Tags;
+            internal readonly string[] DisabledPasses;
 
             internal LoadedStamp(Material material, LoadedFile file)
             {
@@ -73,6 +77,21 @@ namespace Unbound.Runtime
                 HideFlags = material.hideFlags;
                 Shader = material.shader;
                 Parent = material.parent;
+                AllowLocking = material.m_AllowLockingValue;
+                Tags = CopySortedTags(material.m_Tags);
+                DisabledPasses = CopyDisabledPasses(material);
+            }
+
+            internal bool MatchesUnmodified(Material material)
+            {
+                if (material.m_Version != Version || material.m_ScriptSet.Count != 0) return false;
+                if (!string.Equals(material.name, Name, StringComparison.Ordinal)
+                    || material.hideFlags != HideFlags
+                    || !ReferenceEquals(material.shader, Shader)
+                    || !ReferenceEquals(material.parent, Parent)
+                    || material.m_AllowLockingValue != AllowLocking)
+                    return false;
+                return SameTags(material.m_Tags, Tags) && SameDisabledPasses(material, DisabledPasses);
             }
         }
 
@@ -325,20 +344,17 @@ namespace Unbound.Runtime
             }
             finally
             {
+                bool dirtyAfter = EditorUtility.IsDirty(material) || EditorUtility.GetDirtyCount(material) != dirtyCount;
                 if (!wasDirty)
                 {
                     if (keepClean)
                     {
                         EditorUtility.RestoreClean(material, dirtyCount);
                     }
-                    else if (!EditorUtility.IsDirty(material) && EditorUtility.GetDirtyCount(material) == dirtyCount)
-                    {
-                        unchanged = true;
-                    }
                     else if (before != null && before.Matches(material))
                     {
                         unchanged = true;
-                        EditorUtility.RestoreClean(material, dirtyCount);
+                        if (dirtyAfter) EditorUtility.RestoreClean(material, dirtyCount);
                     }
                 }
                 if (cacheEligible)
@@ -386,8 +402,74 @@ namespace Unbound.Runtime
             bool isStub = hasValidation && method.IsDefined(typeof(StubAttribute), false);
             bool isCacheablePure = hasValidation && !isStub
                 && (isBuiltin || s_PureEditorAssemblies.Contains(found.Assembly.GetName().Name ?? ""));
-            string assemblyFingerprint = isCacheablePure ? AssemblyFingerprint(found.Assembly) : null;
+            string assemblyFingerprint = isCacheablePure ? EditorAssemblyChainFingerprint(found) : null;
             return s_Editors[name] = new EditorEntry(found, isBuiltin, hasValidation, isStub, isCacheablePure, assemblyFingerprint);
+        }
+
+        static string EditorAssemblyChainFingerprint(Type editorType)
+        {
+            var assemblies = new HashSet<Assembly>(ReferenceEqualityComparer.Instance)
+            {
+                typeof(MaterialValidation).Assembly,
+                editorType.Assembly,
+            };
+            for (var bt = editorType.BaseType; bt != null && bt != typeof(object); bt = bt.BaseType)
+                assemblies.Add(bt.Assembly);
+
+            var refNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var r in editorType.Assembly.GetReferencedAssemblies())
+                if (!string.IsNullOrEmpty(r.Name)) refNames.Add(r.Name);
+            foreach (var domainAsm in GameDomain.Assemblies())
+                if (domainAsm != null && refNames.Contains(domainAsm.GetName().Name ?? ""))
+                    assemblies.Add(domainAsm);
+
+            var parts = new List<string>(assemblies.Count);
+            foreach (var asm in assemblies) parts.Add(AssemblyFingerprint(asm));
+            parts.Sort(StringComparer.Ordinal);
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", parts))));
+        }
+
+        static KeyValuePair<string, string>[] CopySortedTags(Dictionary<string, string> tags)
+        {
+            if (tags == null || tags.Count == 0) return Array.Empty<KeyValuePair<string, string>>();
+            var arr = new KeyValuePair<string, string>[tags.Count];
+            int idx = 0;
+            foreach (var kv in tags) arr[idx++] = kv;
+            Array.Sort(arr, (a, b) => string.CompareOrdinal(a.Key, b.Key));
+            return arr;
+        }
+
+        static bool SameTags(Dictionary<string, string> actual, KeyValuePair<string, string>[] expected)
+        {
+            if (actual.Count != expected.Length) return false;
+            if (expected.Length == 0) return true;
+            var current = CopySortedTags(actual);
+            for (int i = 0; i < expected.Length; i++)
+            {
+                if (!string.Equals(current[i].Key, expected[i].Key, StringComparison.Ordinal)
+                    || !string.Equals(current[i].Value ?? "", expected[i].Value ?? "", StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
+        }
+
+        static string[] CopyDisabledPasses(Material m)
+        {
+            var disabled = new List<string>();
+            foreach (var pass in m.DisabledPassNames()) disabled.Add(pass ?? "");
+            return disabled.Count == 0 ? Array.Empty<string>() : disabled.ToArray();
+        }
+
+        static bool SameDisabledPasses(Material m, string[] expected)
+        {
+            int idx = 0;
+            foreach (var pass in m.DisabledPassNames())
+            {
+                if (idx >= expected.Length || !string.Equals(expected[idx], pass ?? "", StringComparison.Ordinal))
+                    return false;
+                idx++;
+            }
+            return idx == expected.Length;
         }
 
         static string AssemblyFingerprint(Assembly assembly)
@@ -490,21 +572,8 @@ namespace Unbound.Runtime
                 m_Keywords = CopyNonEmptySorted(m.m_Keywords);
                 m_KeywordExtras = CopySorted(m.m_KeywordExtras);
 
-                if (m.m_Tags.Count == 0)
-                {
-                    m_Tags = Array.Empty<KeyValuePair<string, string>>();
-                }
-                else
-                {
-                    m_Tags = new KeyValuePair<string, string>[m.m_Tags.Count];
-                    int idx = 0;
-                    foreach (var kv in m.m_Tags) m_Tags[idx++] = kv;
-                    Array.Sort(m_Tags, (a, b) => string.CompareOrdinal(a.Key, b.Key));
-                }
-
-                var disabled = new List<string>();
-                foreach (var pass in m.DisabledPassNames()) disabled.Add(pass);
-                m_DisabledPasses = disabled.Count == 0 ? Array.Empty<string>() : disabled.ToArray();
+                m_Tags = CopySortedTags(m.m_Tags);
+                m_DisabledPasses = CopyDisabledPasses(m);
 
                 var locked = new List<string>();
                 foreach (var prop in m.LockedPropertyNames()) locked.Add(prop);
@@ -590,34 +659,9 @@ namespace Unbound.Runtime
                 return true;
             }
 
-            bool MatchesTags(Dictionary<string, string> tags)
-            {
-                if (tags.Count != m_Tags.Length) return false;
-                if (m_Tags.Length == 0) return true;
-                var current = new KeyValuePair<string, string>[tags.Count];
-                int idx = 0;
-                foreach (var kv in tags) current[idx++] = kv;
-                Array.Sort(current, (a, b) => string.CompareOrdinal(a.Key, b.Key));
-                for (int i = 0; i < m_Tags.Length; i++)
-                {
-                    if (!string.Equals(current[i].Key, m_Tags[i].Key, StringComparison.Ordinal)
-                        || !string.Equals(current[i].Value ?? "", m_Tags[i].Value ?? "", StringComparison.Ordinal))
-                        return false;
-                }
-                return true;
-            }
+            bool MatchesTags(Dictionary<string, string> tags) => SameTags(tags, m_Tags);
 
-            bool MatchesDisabledPasses(Material m)
-            {
-                int idx = 0;
-                foreach (var pass in m.DisabledPassNames())
-                {
-                    if (idx >= m_DisabledPasses.Length || !string.Equals(m_DisabledPasses[idx], pass ?? "", StringComparison.Ordinal))
-                        return false;
-                    idx++;
-                }
-                return idx == m_DisabledPasses.Length;
-            }
+            bool MatchesDisabledPasses(Material m) => SameDisabledPasses(m, m_DisabledPasses);
 
             bool MatchesLockedProperties(Material m)
             {
@@ -789,17 +833,22 @@ namespace Unbound.Runtime
             readonly Dictionary<string, string> m_FileHashes = new Dictionary<string, string>(StringComparer.Ordinal);
             readonly Dictionary<string, string> m_ResolvedIncludes = new Dictionary<string, string>(StringComparer.Ordinal);
             readonly Dictionary<string, AssetDatabaseRuntime.AssetInfo> m_AssetInfoByGuid = new Dictionary<string, AssetDatabaseRuntime.AssetInfo>(StringComparer.OrdinalIgnoreCase);
-            readonly string m_PipelineType;
+            readonly Dictionary<string, string> m_GeneratedShaderFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            readonly string m_PipelineFingerprint;
             readonly string m_GlobalRenderPipeline;
+            readonly int m_GlobalMaxLod;
+            readonly int m_ColorSpace;
             readonly string m_Family;
             readonly bool m_DiskEnabled;
 
             internal ValidationBatch()
             {
-                m_PipelineType = GraphicsSettings.currentRenderPipeline?.GetType().FullName ?? "";
                 m_GlobalRenderPipeline = Shader.globalRenderPipeline ?? "";
+                m_GlobalMaxLod = Shader.globalMaximumLOD;
+                m_ColorSpace = (int)QualitySettings.activeColorSpace;
                 m_Family = Compat.Family.ToString();
                 m_DiskEnabled = EnsureDiskCacheLoaded(m_Family);
+                m_PipelineFingerprint = m_DiskEnabled ? ComputePipelineFingerprint(GraphicsSettings.currentRenderPipeline) : null;
             }
 
             internal bool IsCleanHit(string assetKey, string inputHash) =>
@@ -852,21 +901,24 @@ namespace Unbound.Runtime
             {
                 assetKey = null;
                 inputHash = null;
-                if (!m_DiskEnabled || material == null || !material.IsPersistentAsset) return false;
+                if (!m_DiskEnabled || m_PipelineFingerprint == null || material == null || !material.IsPersistentAsset) return false;
                 if (material.shader == null || material.UnresolvedShaderReference.HasValue) return false;
                 if (!TryGetUnmodifiedMatFile(material, out var guid, out var fileId, out var matHash)) return false;
 
                 var sb = new StringBuilder(512);
                 sb.Append("v=").Append(CacheFormatVersion)
                   .Append("\nfamily=").Append(m_Family)
-                  .Append("\npipeline=").Append(m_PipelineType)
+                  .Append("\npipeline=").Append(m_PipelineFingerprint)
                   .Append("\nglobalPipeline=").Append(m_GlobalRenderPipeline)
+                  .Append("\nglobalLod=").Append(m_GlobalMaxLod)
+                  .Append("\ncolorSpace=").Append(m_ColorSpace)
                   .Append("\neditor=").Append(entry.Type.FullName)
                   .Append("\nasm=").Append(entry.AssemblyFingerprint)
                   .Append("\nmat=").Append(guid).Append(':').Append(fileId).Append(':').Append(matHash);
+                AppendMaterialTextures(material, sb);
 
                 // Material variants inherit state from their parent chain: every ancestor must also be
-                // a clean unmodified .mat asset, and all ancestor file hashes enter the key.
+                // a clean unmodified .mat asset, and all ancestor file hashes and resolved textures enter the key.
                 if (material.parent != null)
                 {
                     HashSet<Material> visited = null;
@@ -881,6 +933,7 @@ namespace Unbound.Runtime
                         if (!TryGetUnmodifiedMatFile(parent, out var pGuid, out var pFileId, out var pHash))
                             return false;
                         sb.Append("\nparent=").Append(pGuid).Append(':').Append(pFileId).Append(':').Append(pHash);
+                        AppendMaterialTextures(parent, sb);
                         parent = parent.parent;
                     }
                 }
@@ -894,18 +947,126 @@ namespace Unbound.Runtime
                 return true;
             }
 
+            string ComputePipelineFingerprint(RenderPipelineAsset pipeline)
+            {
+                if (pipeline == null) return "none";
+                if (!pipeline.IsPersistentAsset || EditorUtility.IsDirty(pipeline) || EditorUtility.GetDirtyCount(pipeline) != 0)
+                    return null;
+                if (!AssetDatabaseRuntime.TryGetLocation(pipeline, out var guid, out var fileId)
+                    || string.IsNullOrEmpty(guid)
+                    || guid.StartsWith("0000000000000000", StringComparison.Ordinal))
+                    return null;
+
+                var dirtyGuids = CollectDirtyAssetGuids();
+                if (dirtyGuids.Contains(guid)) return null;
+
+                var info = GetAssetInfo(guid);
+                string physical = info?.File;
+                if (string.IsNullOrEmpty(physical) || !File.Exists(physical)) return null;
+
+                var sb = new StringBuilder(256);
+                sb.Append(pipeline.GetType().FullName ?? "")
+                  .Append('|').Append(guid).Append(':').Append(fileId);
+                var visitedGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (!AppendPipelineAssetClosure(guid, physical, 0, dirtyGuids, visitedGuids, sb))
+                    return null;
+                return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
+            }
+
+            bool AppendPipelineAssetClosure(string guid, string physicalPath, int depth,
+                HashSet<string> dirtyGuids, HashSet<string> visitedGuids, StringBuilder sb)
+            {
+                if (!visitedGuids.Add(guid)) return true;
+                if (depth > MaxPipelineAssetDepth || dirtyGuids.Contains(guid)) return false;
+                var hash = HashFile(physicalPath);
+                if (hash == null) return false;
+                sb.Append('\n').Append(guid).Append('=').Append(hash);
+
+                string text;
+                try { text = File.ReadAllText(physicalPath); }
+                catch (Exception) { return false; }
+
+                int search = 0;
+                while (search < text.Length)
+                {
+                    int idx = text.IndexOf("guid:", search, StringComparison.Ordinal);
+                    if (idx < 0) break;
+                    search = idx + 5;
+                    while (search < text.Length && (text[search] == ' ' || text[search] == '\t')) search++;
+                    if (search + 32 > text.Length) break;
+                    bool isHex = true;
+                    for (int k = 0; k < 32; k++)
+                    {
+                        char c = text[search + k];
+                        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                        {
+                            isHex = false;
+                            break;
+                        }
+                    }
+                    if (!isHex) continue;
+                    string refGuid = text.Substring(search, 32);
+                    search += 32;
+                    if (refGuid.StartsWith("0000000000000000", StringComparison.Ordinal) || visitedGuids.Contains(refGuid))
+                        continue;
+                    var refInfo = GetAssetInfo(refGuid);
+                    if (refInfo == null || string.IsNullOrEmpty(refInfo.Path) || string.IsNullOrEmpty(refInfo.File))
+                        continue;
+                    if (!refInfo.Path.EndsWith(".asset", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!AppendPipelineAssetClosure(refGuid, refInfo.File, depth + 1, dirtyGuids, visitedGuids, sb))
+                        return false;
+                }
+                return true;
+            }
+
+            static HashSet<string> CollectDirtyAssetGuids()
+            {
+                var guids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var id in EditorUtility.DirtyIds)
+                {
+                    var obj = ObjectRegistry.FindById(id);
+                    if (obj != null && obj.IsPersistentAsset && AssetDatabaseRuntime.TryGetLocation(obj, out var g, out _) && !string.IsNullOrEmpty(g))
+                        guids.Add(g);
+                }
+                return guids;
+            }
+
+            static void AppendMaterialTextures(Material m, StringBuilder sb)
+            {
+                if (m.m_Textures.Count == 0) return;
+                var ids = new int[m.m_Textures.Count];
+                int idx = 0;
+                foreach (var id in m.m_Textures.Keys) ids[idx++] = id;
+                Array.Sort(ids);
+                for (int i = 0; i < ids.Length; i++)
+                {
+                    int id = ids[i];
+                    var slot = m.m_Textures[id];
+                    sb.Append("\ntex=").Append(id).Append(':');
+                    if (slot.Texture != null)
+                    {
+                        sb.Append('1').Append(':').Append(slot.Texture.GetType().FullName);
+                        if (AssetDatabaseRuntime.TryGetLocation(slot.Texture, out var tGuid, out var tFileId))
+                            sb.Append(':').Append(tGuid).Append(':').Append(tFileId);
+                        else
+                            sb.Append(":mem:").Append(slot.Texture.GetInstanceID());
+                    }
+                    else
+                    {
+                        sb.Append('0');
+                        if (slot.Unresolved is ObjectRef u)
+                            sb.Append(":u:").Append(u.Guid ?? "").Append(':').Append(u.FileId).Append(':').Append(u.Type);
+                    }
+                }
+            }
+
             bool TryGetUnmodifiedMatFile(Material material, out string guid, out long fileId, out string fileHash)
             {
                 guid = null;
                 fileId = 0;
                 fileHash = null;
                 if (!s_LoadedStamps.TryGetValue(material, out var stamp)) return false;
-                if (material.m_Version != stamp.Version || material.m_ScriptSet.Count != 0) return false;
-                if (!string.Equals(material.name, stamp.Name, StringComparison.Ordinal)
-                    || material.hideFlags != stamp.HideFlags
-                    || !ReferenceEquals(material.shader, stamp.Shader)
-                    || !ReferenceEquals(material.parent, stamp.Parent))
-                    return false;
+                if (!stamp.MatchesUnmodified(material)) return false;
 
                 if (!AssetDatabaseRuntime.TryGetLocation(material, out guid, out fileId) || string.IsNullOrEmpty(guid))
                     return false;
@@ -938,8 +1099,19 @@ namespace Unbound.Runtime
             {
                 if (shader == null) return "";
                 if (m_ShaderFingerprints.TryGetValue(shader, out var cached)) return cached;
-                if (visiting != null && !visiting.Add(shader)) return "cycle:" + shader.name;
-
+                bool addedToVisiting = false;
+                if (visiting != null)
+                {
+                    if (!visiting.Add(shader)) return "cycle:" + shader.name;
+                    addedToVisiting = true;
+                }
+                else
+                {
+                    visiting = new HashSet<Shader>(ReferenceEqualityComparer.Instance) { shader };
+                    addedToVisiting = true;
+                }
+                try
+                {
                 var sb = new StringBuilder(512);
                 sb.Append("name=").Append(shader.name ?? "")
                   .Append("\nsourceKey=").Append(shader.m_SourceKey ?? "")
@@ -967,6 +1139,8 @@ namespace Unbound.Runtime
                       .Append(',').Append(BitConverter.SingleToInt32Bits(p.DefaultValue.w));
                 }
 
+                AppendShaderTextures(shader, sb);
+
                 string shaderAssetFile = shader.m_AssetFile;
                 string assetPathFile = null;
                 if (AssetDatabaseRuntime.TryGetLocation(shader, out var shaderGuid, out var shaderFileId)
@@ -989,7 +1163,19 @@ namespace Unbound.Runtime
                     sb.Append("\nfile=").Append(fileHash);
                     var metaHash = HashOptionalFile(shaderAssetFile + ".meta");
                     if (metaHash != null) sb.Append("\nmeta=").Append(metaHash);
-                    AppendIncludeHashes(shaderAssetFile, sb, new HashSet<string>(StringComparer.Ordinal));
+                    if (!AppendShaderSourceDependencies(shaderAssetFile, sb, new HashSet<string>(StringComparer.Ordinal), visiting))
+                        return null;
+                }
+                else if (TryExtractSourceKeyHashPrefix(shader.m_SourceKey, out var generatedPrefix))
+                {
+                    // Generated shaders (e.g. ShaderGraph) have m_AssetFile == null and live in UnboundDirectory/GeneratedShaders.
+                    var generatedFile = ResolveGeneratedShaderFile(generatedPrefix);
+                    if (generatedFile == null) return null;
+                    var genHash = HashFile(generatedFile);
+                    if (genHash == null) return null;
+                    sb.Append("\ngen=").Append(genHash);
+                    if (!AppendShaderSourceDependencies(generatedFile, sb, new HashSet<string>(StringComparer.Ordinal), visiting))
+                        return null;
                 }
 
                 if (!string.IsNullOrEmpty(assetPathFile) && !string.Equals(assetPathFile, shaderAssetFile, StringComparison.Ordinal))
@@ -1001,74 +1187,239 @@ namespace Unbound.Runtime
                     if (srcMetaHash != null) sb.Append("\nsrcMeta=").Append(srcMetaHash);
                 }
 
-                if (!string.IsNullOrEmpty(shader.m_Fallback))
+                if (!string.IsNullOrEmpty(shader.m_Fallback)
+                    && !string.Equals(shader.m_Fallback, "Off", StringComparison.OrdinalIgnoreCase))
                 {
                     var fallback = Shader.Find(shader.m_Fallback);
                     if (fallback != null && !ReferenceEquals(fallback, shader))
                     {
-                        visiting ??= new HashSet<Shader>(ReferenceEqualityComparer.Instance) { shader };
                         var fbFp = ShaderFingerprint(fallback, visiting);
                         if (fbFp == null) return null;
                         sb.Append("\nfb=").Append(fbFp);
                     }
+                    else
+                    {
+                        sb.Append("\nfb=missing:").Append(shader.m_Fallback);
+                    }
                 }
 
                 var fp = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
-                if (visiting == null || visiting.Count <= 1) m_ShaderFingerprints[shader] = fp;
+                if (visiting.Count == 1) m_ShaderFingerprints[shader] = fp;
                 return fp;
+                }
+                finally
+                {
+                    if (addedToVisiting) visiting.Remove(shader);
+                }
             }
 
-            void AppendIncludeHashes(string sourceFile, StringBuilder sb, HashSet<string> visitedFiles)
+            void AppendShaderTextures(Shader shader, StringBuilder sb)
             {
-                if (string.IsNullOrEmpty(sourceFile) || !visitedFiles.Add(sourceFile)) return;
+                AppendNamedTextures("defTex", shader.m_DefaultTextures, sb);
+                AppendNamedTextures("nonModTex", shader.m_NonModifiableTextures, sb);
+                var importerTex = shader.m_ImporterTextures;
+                if (importerTex == null || importerTex.Count == 0) return;
+                var entries = new List<string>(importerTex.Count);
+                for (int i = 0; i < importerTex.Count; i++)
+                {
+                    var (name, reference, nonModifiable) = importerTex[i];
+                    bool resolved = !string.IsNullOrEmpty(reference.Guid)
+                        && (reference.Guid.StartsWith("0000000000000000", StringComparison.Ordinal) || GetAssetInfo(reference.Guid) != null);
+                    entries.Add($"{name}|{reference.Guid ?? ""}:{reference.FileId}|{(nonModifiable ? 1 : 0)}|{(resolved ? 1 : 0)}");
+                }
+                entries.Sort(StringComparer.Ordinal);
+                for (int i = 0; i < entries.Count; i++) sb.Append("\nimpTex=").Append(entries[i]);
+            }
+
+            static void AppendNamedTextures(string prefix, Dictionary<string, Texture> dict, StringBuilder sb)
+            {
+                if (dict == null || dict.Count == 0) return;
+                var keys = new string[dict.Count];
+                int idx = 0;
+                foreach (var k in dict.Keys) keys[idx++] = k;
+                Array.Sort(keys, StringComparer.Ordinal);
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    var k = keys[i];
+                    var tex = dict[k];
+                    sb.Append('\n').Append(prefix).Append('=').Append(k).Append(':');
+                    if (tex != null)
+                    {
+                        sb.Append('1').Append(':').Append(tex.GetType().FullName);
+                        if (AssetDatabaseRuntime.TryGetLocation(tex, out var g, out var fid))
+                            sb.Append(':').Append(g).Append(':').Append(fid);
+                        else
+                            sb.Append(":mem:").Append(tex.GetInstanceID());
+                    }
+                    else
+                    {
+                        sb.Append('0');
+                    }
+                }
+            }
+
+            static bool TryExtractSourceKeyHashPrefix(string sourceKey, out string prefix)
+            {
+                prefix = null;
+                if (string.IsNullOrEmpty(sourceKey)) return false;
+                int sep = sourceKey.LastIndexOf(Shader.SourceKeySeparator, StringComparison.Ordinal);
+                if (sep < 0 || sep + Shader.SourceKeySeparator.Length >= sourceKey.Length) return false;
+                var candidate = sourceKey.Substring(sep + Shader.SourceKeySeparator.Length);
+                if (candidate.Length < 8) return false;
+                for (int i = 0; i < candidate.Length; i++)
+                {
+                    char c = candidate[i];
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                        return false;
+                }
+                prefix = candidate;
+                return true;
+            }
+
+            string ResolveGeneratedShaderFile(string hashPrefix)
+            {
+                if (m_GeneratedShaderFiles.TryGetValue(hashPrefix, out var cached)) return cached;
+                string found = null;
+                try
+                {
+                    var genDir = ProjectInfo.UnboundPath("GeneratedShaders");
+                    if (Directory.Exists(genDir))
+                    {
+                        var matches = Directory.GetFiles(genDir, hashPrefix + "*.shader");
+                        if (matches.Length == 1) found = matches[0];
+                    }
+                }
+                catch (Exception) { found = null; }
+                m_GeneratedShaderFiles[hashPrefix] = found;
+                return found;
+            }
+
+            bool AppendShaderSourceDependencies(string sourceFile, StringBuilder sb, HashSet<string> visitedFiles, HashSet<Shader> visitingShaders)
+            {
+                if (string.IsNullOrEmpty(sourceFile) || !visitedFiles.Add(sourceFile)) return true;
                 string text;
                 try { text = File.ReadAllText(sourceFile); }
-                catch (Exception) { return; }
+                catch (Exception) { return false; }
                 string dir = Path.GetDirectoryName(sourceFile);
+                int ifDepth = 0;
+                bool inBlockComment = false;
                 int pos = 0;
                 while (pos < text.Length)
                 {
                     int lineEnd = text.IndexOf('\n', pos);
                     if (lineEnd < 0) lineEnd = text.Length;
-                    var span = text.AsSpan(pos, lineEnd - pos).TrimStart();
+                    var line = text.AsSpan(pos, lineEnd - pos);
                     pos = lineEnd + 1;
-                    if (span.Length < 10 || span[0] != '#') continue;
-                    var rest = span.Slice(1).TrimStart();
-                    if (!rest.StartsWith("include", StringComparison.Ordinal)) continue;
-                    int openQuote = rest.IndexOf('"');
-                    if (openQuote < 0) continue;
-                    int closeQuote = rest.Slice(openQuote + 1).IndexOf('"');
-                    if (closeQuote <= 0) continue;
-                    string includePath = rest.Slice(openQuote + 1, closeQuote).ToString();
-                    string resolved = ResolveIncludePath(dir, includePath);
-                    if (resolved != null)
+
+                    if (inBlockComment)
                     {
-                        var incHash = HashOptionalFile(resolved);
-                        sb.Append("\ninc=").Append(includePath).Append(':').Append(incHash ?? "missing");
-                        if (incHash != null) AppendIncludeHashes(resolved, sb, visitedFiles);
+                        int endComment = line.IndexOf("*/".AsSpan());
+                        if (endComment < 0) continue;
+                        line = line.Slice(endComment + 2);
+                        inBlockComment = false;
                     }
-                    else
+
+                    var span = line.TrimStart();
+                    if (span.Length == 0) continue;
+                    if (span.StartsWith("//".AsSpan())) continue;
+                    if (span.StartsWith("/*".AsSpan()))
                     {
-                        sb.Append("\ninc=").Append(includePath).Append(":unresolved");
+                        int endComment = span.Slice(2).IndexOf("*/".AsSpan());
+                        if (endComment < 0) { inBlockComment = true; continue; }
+                        span = span.Slice(endComment + 4).TrimStart();
+                        if (span.Length == 0) continue;
+                    }
+
+                    if (span[0] == '#')
+                    {
+                        var rest = span.Slice(1).TrimStart();
+                        if (rest.StartsWith("if", StringComparison.Ordinal))
+                        {
+                            ifDepth++;
+                            continue;
+                        }
+                        if (rest.StartsWith("endif", StringComparison.Ordinal))
+                        {
+                            if (ifDepth > 0) ifDepth--;
+                            continue;
+                        }
+                        if (!rest.StartsWith("include", StringComparison.Ordinal)) continue;
+                        int openQuote = rest.IndexOf('"');
+                        if (openQuote < 0) continue;
+                        int closeQuote = rest.Slice(openQuote + 1).IndexOf('"');
+                        if (closeQuote <= 0) continue;
+                        string includePath = rest.Slice(openQuote + 1, closeQuote).ToString();
+                        string resolved = ResolveIncludePath(dir, includePath, out bool authoritativeAbsent);
+                        if (resolved != null)
+                        {
+                            var incHash = HashFile(resolved);
+                            if (incHash == null) return false;
+                            sb.Append("\ninc=").Append(includePath).Append(':').Append(incHash);
+                            if (!AppendShaderSourceDependencies(resolved, sb, visitedFiles, visitingShaders))
+                                return false;
+                        }
+                        else if (ifDepth > 0 && authoritativeAbsent)
+                        {
+                            // Optional/platform-gated include whose package/file is genuinely absent on disk:
+                            // adding the file later flips this key from "absent" to its content hash.
+                            sb.Append("\ninc=").Append(includePath).Append(":absent");
+                        }
+                        else
+                        {
+                            return false;
+                        }
+                    }
+                    else if (span.Length >= 9 && span.Slice(0, 7).Equals("UsePass".AsSpan(), StringComparison.OrdinalIgnoreCase)
+                        && (span[7] == ' ' || span[7] == '\t' || span[7] == '"'))
+                    {
+                        int openQuote = span.IndexOf('"');
+                        if (openQuote < 0) return false;
+                        int closeQuote = span.Slice(openQuote + 1).IndexOf('"');
+                        if (closeQuote <= 0) return false;
+                        string usePassTarget = span.Slice(openQuote + 1, closeQuote).ToString();
+                        int slash = usePassTarget.LastIndexOf('/');
+                        if (slash <= 0) return false;
+                        string targetShaderName = usePassTarget.Substring(0, slash);
+                        var targetShader = Shader.Find(targetShaderName);
+                        if (targetShader == null) return false;
+                        var targetFp = ShaderFingerprint(targetShader, visitingShaders);
+                        if (targetFp == null) return false;
+                        sb.Append("\nusePass=").Append(usePassTarget).Append(':').Append(targetFp);
+                    }
+
+                    // Track any block comment opened later on the same line (ignoring quotes for simplicity).
+                    int blockOpen = span.LastIndexOf("/*".AsSpan());
+                    if (blockOpen >= 0 && span.Slice(blockOpen + 2).IndexOf("*/".AsSpan()) < 0)
+                    {
+                        int lineComment = span.IndexOf("//".AsSpan());
+                        if (lineComment < 0 || blockOpen < lineComment) inBlockComment = true;
                     }
                 }
+                return true;
             }
 
-            string ResolveIncludePath(string currentDir, string includePath)
+            string ResolveIncludePath(string currentDir, string includePath, out bool authoritativeAbsent)
             {
+                authoritativeAbsent = false;
                 if (string.IsNullOrEmpty(includePath)) return null;
                 string normalized = includePath.Replace('\\', '/');
                 if (normalized.StartsWith("Assets/", StringComparison.Ordinal))
                 {
+                    authoritativeAbsent = true;
                     string candidate = Path.Combine(ProjectInfo.ProjectPath, normalized);
                     return File.Exists(candidate) ? Path.GetFullPath(candidate) : null;
                 }
                 if (normalized.StartsWith("Packages/", StringComparison.Ordinal))
                 {
-                    if (m_ResolvedIncludes.TryGetValue(normalized, out var cached)) return cached;
+                    if (m_ResolvedIncludes.TryGetValue(normalized, out var cached))
+                    {
+                        authoritativeAbsent = Native.IsReady;
+                        return cached;
+                    }
                     string found = null;
                     if (Native.IsReady)
                     {
+                        authoritativeAbsent = true;
                         try
                         {
                             var info = AssetDatabaseRuntime.InfoByPath(normalized);
@@ -1076,6 +1427,11 @@ namespace Unbound.Runtime
                                 found = Path.GetFullPath(info.File);
                         }
                         catch (Exception) { }
+                    }
+                    else
+                    {
+                        string localPkg = Path.Combine(ProjectInfo.ProjectPath, normalized);
+                        if (File.Exists(localPkg)) found = Path.GetFullPath(localPkg);
                     }
                     m_ResolvedIncludes[normalized] = found;
                     return found;
@@ -1085,6 +1441,13 @@ namespace Unbound.Runtime
                     string relative = Path.Combine(currentDir, includePath);
                     if (File.Exists(relative)) return Path.GetFullPath(relative);
                 }
+                var dataPath = UnityInstallInfo.DataPath;
+                if (!string.IsNullOrEmpty(dataPath))
+                {
+                    string builtinInclude = Path.Combine(dataPath, "CGIncludes", includePath);
+                    if (File.Exists(builtinInclude)) return Path.GetFullPath(builtinInclude);
+                }
+                authoritativeAbsent = !string.IsNullOrEmpty(dataPath);
                 return null;
             }
 

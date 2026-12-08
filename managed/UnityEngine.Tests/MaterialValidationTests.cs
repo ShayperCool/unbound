@@ -638,30 +638,36 @@ namespace UnityEngine.Tests
                 EditorUtility.ClearDirty(m);
                 MaterialValidation.ValidateLoaded(FileOf(m));
 
+                ShaderDeclarations.ResetForTests();
                 ShaderDeclarations.s_CallForTests = (_, _) =>
                 {
                     declCalls++;
-                    return "{}";
+                    return "{\"found\":true,\"keywords\":[\"_ALPHATEST_ON\"]}";
                 };
 
                 m.ValidateDeferredEditor();
                 Assert.False(EditorUtility.IsDirty(m));
                 Assert.Equal(0, declCalls);
 
-                // Control: a stale material still gets updated and dirtied.
+                // Positive control: a stale material whose keywords change DOES hit ShaderDeclarations
+                // through the slow keyword-comparison path, proving the hook is active and uncached.
                 var stale = Standard();
                 try
                 {
                     stale.SetFloat("_Mode", 1);
-                    stale.renderQueue = 2000;
+                    stale.renderQueue = 2450;
+                    stale.SetOverrideTag("RenderType", "TransparentCutout");
+                    stale.SetFloat("_SrcBlend", 1);
+                    stale.SetFloat("_DstBlend", 0);
+                    stale.SetFloat("_ZWrite", 1);
                     stale.IsPersistentAsset = true;
                     EditorUtility.ClearDirty(stale);
                     MaterialValidation.ValidateLoaded(FileOf(stale));
 
                     stale.ValidateDeferredEditor();
                     Assert.True(EditorUtility.IsDirty(stale));
-                    Assert.Equal(2450, stale.rawRenderQueue);
                     Assert.True(stale.IsKeywordEnabled("_ALPHATEST_ON"));
+                    Assert.True(declCalls > 0);
                 }
                 finally
                 {
@@ -673,6 +679,7 @@ namespace UnityEngine.Tests
             finally
             {
                 ShaderDeclarations.s_CallForTests = prevCall;
+                ShaderDeclarations.ResetForTests();
                 EditorUtility.ClearDirty(m);
                 m.IsPersistentAsset = false;
                 Object.DestroyImmediate(m);
@@ -694,19 +701,28 @@ namespace UnityEngine.Tests
             string prevProjectPath = ProjectInfo.ProjectPath;
             string prevUnboundDir = ProjectInfo.UnboundDirectoryPath;
             string prevGlobalPipeline = Shader.globalRenderPipeline;
+            int prevGlobalMaxLod = Shader.globalMaximumLOD;
+            var prevColorSpace = QualitySettings.s_ColorSpace;
             var prevInfoOverride = AssetDatabaseRuntime.InfoOverride;
 
             string matAssetPath = "Assets/Clean.mat";
             string matPhysical = Path.Combine(assetsDir, "Clean.mat");
+            string variantMatAssetPath = "Assets/CleanVariant.mat";
+            string variantMatPhysical = Path.Combine(assetsDir, "CleanVariant.mat");
             string staleMatAssetPath = "Assets/Stale.mat";
             string staleMatPhysical = Path.Combine(assetsDir, "Stale.mat");
+            string staleTagMatAssetPath = "Assets/StaleTagOnly.mat";
+            string staleTagMatPhysical = Path.Combine(assetsDir, "StaleTagOnly.mat");
             string sideEffectMatAssetPath = "Assets/SideEffect.mat";
             string sideEffectMatPhysical = Path.Combine(assetsDir, "SideEffect.mat");
             string shaderPhysical = Path.Combine(assetsDir, "CustomStandard.shader");
+            string unresolvedShaderPhysical = Path.Combine(assetsDir, "UnresolvedInclude.shader");
             string includePhysical = Path.Combine(incDir, "Helper.hlsl");
 
             File.WriteAllText(matPhysical, "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Clean\n");
+            File.WriteAllText(variantMatPhysical, "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: CleanVariant\n");
             File.WriteAllText(staleMatPhysical, "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Stale\n");
+            File.WriteAllText(staleTagMatPhysical, "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: StaleTagOnly\n");
             File.WriteAllText(sideEffectMatPhysical, "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: SideEffect\n");
             File.WriteAllText(includePhysical, "// helper v1\n");
             string shaderSource = "Shader \"Tests/CachedStandard " + Guid.NewGuid().ToString("N") + "\"\n{\n    Properties\n    {\n"
@@ -718,9 +734,13 @@ namespace UnityEngine.Tests
                 + "        _Metallic (\"Metallic\", Range(0,1)) = 0\n        _SmoothnessTextureChannel (\"Channel\", Float) = 0\n"
                 + "    }\n    SubShader { Pass { HLSLPROGRAM\n#include \"Includes/Helper.hlsl\"\nENDHLSL } }\n    CustomEditor \"StandardShaderGUI\"\n}\n";
             File.WriteAllText(shaderPhysical, shaderSource);
+            string unresolvedShaderSource = shaderSource.Replace("Includes/Helper.hlsl", "Includes/DoesNotExist.hlsl", StringComparison.Ordinal);
+            File.WriteAllText(unresolvedShaderPhysical, unresolvedShaderSource);
 
             string cleanGuid = Guid.NewGuid().ToString("N");
+            string variantGuid = Guid.NewGuid().ToString("N");
             string staleGuid = Guid.NewGuid().ToString("N");
+            string staleTagGuid = Guid.NewGuid().ToString("N");
             string sideEffectGuid = Guid.NewGuid().ToString("N");
             var created = new List<Object>();
             try
@@ -733,12 +753,13 @@ namespace UnityEngine.Tests
                 shader.m_AssetFile = shaderPhysical;
                 created.Add(shader);
 
-                Material MakeCleanMat()
+                Material MakeCleanMat(Texture bumpMap = null)
                 {
                     var m = new Material(shader) { name = "Clean" };
                     created.Add(m);
                     m.SetFloat("_Mode", 0);
                     m.renderQueue = 2000;
+                    if (bumpMap != null) m.SetTexture("_BumpMap", bumpMap);
                     MaterialValidation.Validate(m);
                     m.m_ScriptSet.Clear();
                     var file = AssetDatabaseRuntime.Adopt(cleanGuid, matAssetPath, m, 2100000);
@@ -802,7 +823,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, MaterialValidation.LastCacheHits);
                 Assert.Equal(1, MaterialValidation.LastCacheMisses);
 
-                // 6. Changing global render pipeline invalidates the cached entry.
+                // 6. Changing global render pipeline, globalMaximumLOD, or activeColorSpace invalidates the cache.
                 Shader.globalRenderPipeline = "TestCustomPipeline";
                 MaterialValidation.ResetDiskCacheForTests();
                 var clean6 = MakeCleanMat();
@@ -812,15 +833,50 @@ namespace UnityEngine.Tests
                 Assert.Equal(1, MaterialValidation.LastCacheMisses);
                 Shader.globalRenderPipeline = prevGlobalPipeline;
 
-                // Re-warm under default pipeline, then tamper cache format version: must miss.
+                Shader.globalMaximumLOD = 300;
                 MaterialValidation.ResetDiskCacheForTests();
-                var clean7 = MakeCleanMat();
-                go.GetComponent<MeshRenderer>().sharedMaterial = clean7;
+                var cleanLod = MakeCleanMat();
+                go.GetComponent<MeshRenderer>().sharedMaterial = cleanLod;
+                MaterialValidation.ValidateDrawnBeforePlay(scene);
+                Assert.Equal(0, MaterialValidation.LastCacheHits);
+                Assert.Equal(1, MaterialValidation.LastCacheMisses);
+                Shader.globalMaximumLOD = prevGlobalMaxLod;
+
+                QualitySettings.s_ColorSpace = prevColorSpace == ColorSpace.Linear ? ColorSpace.Gamma : ColorSpace.Linear;
+                MaterialValidation.ResetDiskCacheForTests();
+                var cleanColorSpace = MakeCleanMat();
+                go.GetComponent<MeshRenderer>().sharedMaterial = cleanColorSpace;
+                MaterialValidation.ValidateDrawnBeforePlay(scene);
+                Assert.Equal(0, MaterialValidation.LastCacheHits);
+                Assert.Equal(1, MaterialValidation.LastCacheMisses);
+                QualitySettings.s_ColorSpace = prevColorSpace;
+
+                // 7. Changing referenced texture resolution without editing .mat bytes invalidates the cache.
+                var tex = new Texture2D(2, 2);
+                created.Add(tex);
+                MaterialValidation.ResetDiskCacheForTests();
+                var cleanWithTex = MakeCleanMat(tex);
+                go.GetComponent<MeshRenderer>().sharedMaterial = cleanWithTex;
                 MaterialValidation.ValidateDrawnBeforePlay(scene);
                 Assert.Equal(0, MaterialValidation.LastCacheHits);
                 Assert.Equal(1, MaterialValidation.LastCacheMisses);
 
-                // 7. Cache format version mismatch discards stale disk cache.
+                // Warm hit with texture resolved, then destroy texture so slot resolves to null without .mat edit.
+                MaterialValidation.ResetDiskCacheForTests();
+                var cleanWithTexHit = MakeCleanMat(tex);
+                go.GetComponent<MeshRenderer>().sharedMaterial = cleanWithTexHit;
+                MaterialValidation.ValidateDrawnBeforePlay(scene);
+                Assert.Equal(1, MaterialValidation.LastCacheHits);
+
+                Object.DestroyImmediate(tex);
+                MaterialValidation.ResetDiskCacheForTests();
+                var cleanWithDestroyedTex = MakeCleanMat();
+                go.GetComponent<MeshRenderer>().sharedMaterial = cleanWithDestroyedTex;
+                MaterialValidation.ValidateDrawnBeforePlay(scene);
+                Assert.Equal(0, MaterialValidation.LastCacheHits);
+                Assert.Equal(1, MaterialValidation.LastCacheMisses);
+
+                // 8. Cache format version mismatch discards stale disk cache.
                 string tampered = File.ReadAllText(cacheFile).Replace(
                     "\"Format\":" + MaterialValidation.CacheFormatVersion,
                     "\"Format\":" + (MaterialValidation.CacheFormatVersion + 99),
@@ -835,34 +891,127 @@ namespace UnityEngine.Tests
                 using (var doc = JsonDocument.Parse(File.ReadAllText(cacheFile)))
                     Assert.Equal(MaterialValidation.CacheFormatVersion, doc.RootElement.GetProperty("Format").GetInt32());
 
-                // 8. Stale material is never cached as clean and always gets validated & dirtied.
+                // 9. Pre-play non-dirtying mutation (SetOverrideTag / SetShaderPassEnabled) bypasses cache.
+                MaterialValidation.ResetDiskCacheForTests();
+                var prePlayMutated = MakeCleanMat();
+                prePlayMutated.SetOverrideTag("RenderType", "MutatedBeforePlay");
+                Assert.False(EditorUtility.IsDirty(prePlayMutated));
+                go.GetComponent<MeshRenderer>().sharedMaterial = prePlayMutated;
+                MaterialValidation.ValidateDrawnBeforePlay(scene);
+                Assert.Equal(0, MaterialValidation.LastCacheHits);
+                Assert.False(prePlayMutated.m_Tags.TryGetValue("RenderType", out var mutatedTag) && mutatedTag == "MutatedBeforePlay");
+
+                // 10. A material stale ONLY in a non-dirtying field (RenderType override tag) is never cached as clean.
+                Material MakeStaleTagOnlyMat()
+                {
+                    var m = new Material(shader) { name = "StaleTagOnly" };
+                    created.Add(m);
+                    m.SetFloat("_Mode", 0);
+                    m.renderQueue = 2000;
+                    MaterialValidation.Validate(m);
+                    m.SetOverrideTag("RenderType", "StaleTag");
+                    m.m_ScriptSet.Clear();
+                    var file = AssetDatabaseRuntime.Adopt(staleTagGuid, staleTagMatAssetPath, m, 2100000);
+                    EditorUtility.ClearDirty(m);
+                    MaterialValidation.ValidateLoaded(file);
+                    return m;
+                }
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    MaterialValidation.ResetDiskCacheForTests();
+                    var staleTag = MakeStaleTagOnlyMat();
+                    go.GetComponent<MeshRenderer>().sharedMaterial = staleTag;
+                    MaterialValidation.ValidateDrawnBeforePlay(scene);
+                    Assert.Equal(0, MaterialValidation.LastCacheHits);
+                    Assert.False(staleTag.m_Tags.TryGetValue("RenderType", out var resetTag) && resetTag == "StaleTag");
+                }
+
+                // 11. Material variant: parent .mat edit invalidates variant cache; dirty parent bypasses cache.
+                Material MakeCleanVariant(out Material parentMat)
+                {
+                    parentMat = MakeCleanMat();
+                    var v = new Material(shader) { name = "CleanVariant", parent = parentMat };
+                    created.Add(v);
+                    MaterialValidation.Validate(v);
+                    v.m_ScriptSet.Clear();
+                    var vFile = AssetDatabaseRuntime.Adopt(variantGuid, variantMatAssetPath, v, 2100000);
+                    EditorUtility.ClearDirty(v);
+                    MaterialValidation.ValidateLoaded(vFile);
+                    return v;
+                }
+                MaterialValidation.ResetDiskCacheForTests();
+                var variant1 = MakeCleanVariant(out _);
+                go.GetComponent<MeshRenderer>().sharedMaterial = variant1;
+                MaterialValidation.ValidateDrawnBeforePlay(scene);
+                Assert.Equal(0, MaterialValidation.LastCacheHits);
+                Assert.Equal(1, MaterialValidation.LastCacheMisses);
+
+                MaterialValidation.ResetDiskCacheForTests();
+                var variant2 = MakeCleanVariant(out _);
+                go.GetComponent<MeshRenderer>().sharedMaterial = variant2;
+                MaterialValidation.ValidateDrawnBeforePlay(scene);
+                Assert.Equal(1, MaterialValidation.LastCacheHits);
+                Assert.Equal(0, MaterialValidation.LastCacheMisses);
+
+                File.AppendAllText(matPhysical, "  # parent edited\n");
+                MaterialValidation.ResetDiskCacheForTests();
+                var variant3 = MakeCleanVariant(out _);
+                go.GetComponent<MeshRenderer>().sharedMaterial = variant3;
+                MaterialValidation.ValidateDrawnBeforePlay(scene);
+                Assert.Equal(0, MaterialValidation.LastCacheHits);
+                Assert.Equal(1, MaterialValidation.LastCacheMisses);
+
+                MaterialValidation.ResetDiskCacheForTests();
+                var variant4 = MakeCleanVariant(out var dirtyParent);
+                EditorUtility.SetDirty(dirtyParent);
+                go.GetComponent<MeshRenderer>().sharedMaterial = variant4;
+                MaterialValidation.ValidateDrawnBeforePlay(scene);
+                Assert.Equal(0, MaterialValidation.LastCacheHits);
+                Assert.Equal(0, MaterialValidation.LastCacheMisses);
+
+                // 12. Unconditional unresolved #include refuses persistent caching.
+                var unresolvedShader = ShaderUtil.CreateShaderAsset(unresolvedShaderSource);
+                unresolvedShader.m_AssetFile = unresolvedShaderPhysical;
+                created.Add(unresolvedShader);
+                var unresolvedMat = new Material(unresolvedShader) { name = "Unresolved" };
+                created.Add(unresolvedMat);
+                unresolvedMat.SetFloat("_Mode", 0);
+                unresolvedMat.renderQueue = 2000;
+                MaterialValidation.Validate(unresolvedMat);
+                unresolvedMat.m_ScriptSet.Clear();
+                var uFile = AssetDatabaseRuntime.Adopt(staleGuid, staleMatAssetPath, unresolvedMat, 2100000);
+                EditorUtility.ClearDirty(unresolvedMat);
+                MaterialValidation.ValidateLoaded(uFile);
+                go.GetComponent<MeshRenderer>().sharedMaterial = unresolvedMat;
+                MaterialValidation.ValidateDrawnBeforePlay(scene);
+                Assert.Equal(0, MaterialValidation.LastCacheHits);
+                Assert.Equal(0, MaterialValidation.LastCacheMisses);
+
+                // 13. Stale material is never cached as clean and always gets validated & dirtied.
                 Material MakeStaleMat()
                 {
                     var m = new Material(shader) { name = "Stale" };
                     created.Add(m);
                     m.SetFloat("_Mode", 1);
                     m.renderQueue = 2000;
+                    m.m_ScriptSet.Clear();
                     var file = AssetDatabaseRuntime.Adopt(staleGuid, staleMatAssetPath, m, 2100000);
                     EditorUtility.ClearDirty(m);
                     MaterialValidation.ValidateLoaded(file);
                     return m;
                 }
-                var stale1 = MakeStaleMat();
-                go.GetComponent<MeshRenderer>().sharedMaterial = stale1;
-                MaterialValidation.ValidateDrawnBeforePlay(scene);
-                Assert.Equal(0, MaterialValidation.LastCacheHits);
-                Assert.True(EditorUtility.IsDirty(stale1));
-                Assert.Equal(2450, stale1.rawRenderQueue);
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    MaterialValidation.ResetDiskCacheForTests();
+                    var staleMat = MakeStaleMat();
+                    go.GetComponent<MeshRenderer>().sharedMaterial = staleMat;
+                    MaterialValidation.ValidateDrawnBeforePlay(scene);
+                    Assert.Equal(0, MaterialValidation.LastCacheHits);
+                    Assert.True(EditorUtility.IsDirty(staleMat));
+                    Assert.Equal(2450, staleMat.rawRenderQueue);
+                }
 
-                MaterialValidation.ResetDiskCacheForTests();
-                var stale2 = MakeStaleMat();
-                go.GetComponent<MeshRenderer>().sharedMaterial = stale2;
-                MaterialValidation.ValidateDrawnBeforePlay(scene);
-                Assert.Equal(0, MaterialValidation.LastCacheHits);
-                Assert.True(EditorUtility.IsDirty(stale2));
-                Assert.Equal(2450, stale2.rawRenderQueue);
-
-                // 9. Project ShaderGUI with side effects is never skipped by the persistent cache.
+                // 14. Project ShaderGUI with side effects is never skipped by the persistent cache.
                 WithProjectEditors(() =>
                 {
                     var projectShader = ShaderUtil.CreateShaderAsset(
@@ -897,10 +1046,14 @@ namespace UnityEngine.Tests
                     if (obj != null) Object.DestroyImmediate(obj);
                 }
                 AssetDatabaseRuntime.Invalidate(cleanGuid);
+                AssetDatabaseRuntime.Invalidate(variantGuid);
                 AssetDatabaseRuntime.Invalidate(staleGuid);
+                AssetDatabaseRuntime.Invalidate(staleTagGuid);
                 AssetDatabaseRuntime.Invalidate(sideEffectGuid);
                 AssetDatabaseRuntime.InfoOverride = prevInfoOverride;
                 Shader.globalRenderPipeline = prevGlobalPipeline;
+                Shader.globalMaximumLOD = prevGlobalMaxLod;
+                QualitySettings.s_ColorSpace = prevColorSpace;
                 ProjectInfo.ProjectPath = prevProjectPath;
                 ProjectInfo.UnboundDirectoryPath = prevUnboundDir;
                 MaterialValidation.ResetDiskCacheForTests();
@@ -910,12 +1063,22 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void EditorApplicationUpdateAndDelayCallbacksPreserveOrderAndIsolateExceptions()
+        public void EditorApplicationUpdateTickAndDelayCallbacksPreserveOrderSnapshotAndIsolateExceptions()
         {
             var prevUpdate = EditorApplication.update;
             var prevDelay = EditorApplication.delayCall;
             var seen = new List<string>();
-            EditorApplication.CallbackFunction first = () => seen.Add("u1");
+            EditorApplication.CallbackFunction tickA = null;
+            EditorApplication.CallbackFunction tickB = () => seen.Add("t2");
+            EditorApplication.CallbackFunction addedUpdate = () => seen.Add("u_added");
+            EditorApplication.CallbackFunction removedUpdate = () => seen.Add("u_removed");
+            EditorApplication.CallbackFunction first = () =>
+            {
+                seen.Add("u1");
+                // Mutating update during dispatch must not disturb the current frame's snapshot.
+                EditorApplication.update -= removedUpdate;
+                EditorApplication.update += addedUpdate;
+            };
             EditorApplication.CallbackFunction throwing = () =>
             {
                 seen.Add("u2");
@@ -924,22 +1087,43 @@ namespace UnityEngine.Tests
             EditorApplication.CallbackFunction third = () =>
             {
                 seen.Add("u3");
-                EditorApplication.delayCall += () => seen.Add("d1");
+                EditorApplication.delayCall += () =>
+                {
+                    seen.Add("d1");
+                    EditorApplication.delayCall += () => seen.Add("d2_next");
+                };
+            };
+            tickA = () =>
+            {
+                seen.Add("t1");
+                EditorApplication.tick -= tickB;
             };
             try
             {
                 EditorApplication.update = null;
                 EditorApplication.delayCall = null;
+                EditorApplication.tick += tickA;
+                EditorApplication.tick += tickB;
                 EditorApplication.update += first;
+                EditorApplication.update += removedUpdate;
                 EditorApplication.update += throwing;
                 EditorApplication.update += third;
 
                 var logs = CaptureLogs(() => EditorApplication.RunEditorCallbacksNow());
-                Assert.Equal(new[] { "u1", "u2", "u3", "d1" }, seen);
+                Assert.Equal(new[] { "t1", "t2", "u1", "u_removed", "u2", "u3", "d1" }, seen);
                 Assert.Contains(logs.Messages, m => m.Type == LogType.Exception && m.Message.Contains("expected test failure"));
+
+                // Second tick sees the mutated subscriptions (tickB & removedUpdate gone, addedUpdate & d2_next run).
+                seen.Clear();
+                EditorApplication.tick -= tickA;
+                EditorApplication.update -= throwing;
+                EditorApplication.RunEditorCallbacksNow();
+                Assert.Equal(new[] { "u1", "u3", "u_added", "d2_next", "d1" }, seen);
             }
             finally
             {
+                EditorApplication.tick -= tickA;
+                EditorApplication.tick -= tickB;
                 EditorApplication.update = prevUpdate;
                 EditorApplication.delayCall = prevDelay;
             }
