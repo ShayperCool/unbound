@@ -133,7 +133,9 @@ use std::ffi::c_void;
 /// 114: `world_api`, the native transform hierarchy SoA core (`unbound_world::ffi::WorldApi`).
 /// 115: non-blocking asynchronous GPU readbacks (`read_buffer_async`, `read_texture_async`,
 /// `poll_async_readbacks`, `try_take_async_readback`, `wait_async_readback`, `cancel_async_readback`).
-pub const NATIVE_API_VERSION: u32 = 115;
+/// 116: native `RenderWorldApi` (`WorldApi` v3) for SoA renderer/LOD bounds and SIMD/BVH culling,
+/// `CullingGroup` evaluation, and bulk `ObjectDispatcher` transform gather.
+pub const NATIVE_API_VERSION: u32 = 116;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]

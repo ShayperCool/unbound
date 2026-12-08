@@ -57,7 +57,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct WorldApi
     {
-        internal const uint CurrentVersion = 2;
+        internal const uint CurrentVersion = 3;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<int, int, uint, TransformHierarchyHeader*> CreateRoot;
@@ -77,6 +77,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, float*, float*, void> InverseHierarchyRotation;
         internal delegate* unmanaged[Cdecl]<void> ResetAll;
         internal delegate* unmanaged[Cdecl]<void*> ParticleApi;
+        internal delegate* unmanaged[Cdecl]<void*> RenderWorldApi;
     }
 
     /// <summary>
@@ -113,6 +114,8 @@ namespace Unbound.Runtime
             s_Api = api;
             if (api->ParticleApi != null)
                 ParticleNative.Install(api->ParticleApi());
+            if (api->RenderWorldApi != null)
+                RenderWorldNative.Install(api->RenderWorldApi());
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -146,6 +149,7 @@ namespace Unbound.Runtime
             Interlocked.Exchange(ref s_HasLeakedHeaders, 0);
             while (s_LeakedHeaders.TryDequeue(out _)) { }
             BumpTopologyVersion();
+            RenderWorldNative.ResetAll();
             var api = s_Api;
             if (api != null)
                 api->ResetAll();

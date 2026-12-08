@@ -1,0 +1,1024 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace Unbound.Runtime
+{
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativePlane
+    {
+        internal float Nx, Ny, Nz, Distance;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static NativePlane From(in Plane p)
+        {
+            var n = p.normal;
+            return new NativePlane { Nx = n.x, Ny = n.y, Nz = n.z, Distance = p.distance };
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeLodParams
+    {
+        internal Vector3 CamPos;
+        internal float DistOrScaleSq;
+        internal int MinLevel;
+        internal int Orthographic;
+        internal int HasCamera;
+        internal int Pad;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static NativeLodParams From(bool hasCamera, in LODGroup.CameraLodParams p) =>
+            new NativeLodParams
+            {
+                CamPos = p.CameraPosition,
+                DistOrScaleSq = p.DistanceOrScaleSq,
+                MinLevel = p.MinLevel,
+                Orthographic = p.Orthographic ? 1 : 0,
+                HasCamera = hasCamera ? 1 : 0,
+                Pad = 0,
+            };
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeCullCounts
+    {
+        internal uint VisibleCount;
+        internal uint NewlyVisibleCount;
+        internal uint GpuDrivenNewlyVisibleCount;
+        internal uint ProbeAnchorCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeCullingGroupEvent
+    {
+        internal int Index;
+        internal byte PrevState;
+        internal byte ThisState;
+        internal byte Pad0;
+        internal byte Pad1;
+    }
+
+    [InlineArray(5)]
+    internal struct NativePlane5 { NativePlane m_E0; }
+
+    [InlineArray(6)]
+    internal struct NativePlane6 { NativePlane m_E0; }
+
+    [InlineArray(10)]
+    internal struct NativePlane10 { NativePlane m_E0; }
+
+    [InlineArray(18)]
+    internal struct NativePlane18 { NativePlane m_E0; }
+
+    [InlineArray(4)]
+    internal struct NativeVec4_4 { Vector4 m_E0; }
+
+    [InlineArray(4)]
+    internal struct NativeVec3_4 { Vector3 m_E0; }
+
+    [InlineArray(4)]
+    internal struct NativeFloat4 { float m_E0; }
+
+    [InlineArray(32)]
+    internal struct NativeFloat32 { float m_E0; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeSrpCullParams
+    {
+        internal uint CullingMask;
+        internal uint PlaneCount;
+        internal NativePlane10 Planes;
+        internal NativeLodParams Lod;
+        internal int FrameCount;
+        internal int MarkVisible;
+        internal int TransformMeasured;
+        internal int BoundsMeasured;
+        internal int ForceBruteForce;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeBuiltinCullParams
+    {
+        internal Matrix4x4 VpMatrix;
+        internal uint CullingMask;
+        internal Vector3 CamPos;
+        internal Vector3 CamForward;
+        internal NativeFloat32 LayerDistances;
+        internal int HasLayerDistances;
+        internal int LayerCullSpherical;
+        internal int RenderingMeasured;
+        internal NativeLodParams Lod;
+        internal int FrameCount;
+        internal int MarkVisible;
+        internal int IncludeUntrusted;
+        internal int TransformMeasured;
+        internal int BoundsMeasured;
+        internal int ForceBruteForce;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeShadowSplitCullParams
+    {
+        internal uint CameraCullingMask;
+        internal uint FilterLayerMask;
+        internal uint FilterRenderingLayerMask;
+        internal short SortingLayerMin;
+        internal short SortingLayerMax;
+        internal int AllSortingLayers;
+        internal int ExcludeMotionObject;
+
+        internal NativeLodParams Lod;
+        internal int RenderingMeasured;
+        internal int SplitExcluded;
+
+        internal uint PlaneCount;
+        internal NativePlane10 Planes;
+
+        internal int CheckCascade;
+        internal int CascadeSplit;
+        internal int CascadeExclusionMask;
+        internal Vector3 CascadeRight;
+        internal Vector3 CascadeUp;
+        internal Vector3 CascadeAlong;
+        internal NativePlane6 ShadowFrustum;
+        internal NativeVec4_4 CascadeSpheres;
+        internal NativeVec3_4 CascadeProjected;
+        internal NativeFloat4 CascadeBlend;
+
+        internal NativeFloat32 EffectiveLayerDistances;
+        internal int HasLayerDistances;
+        internal int LayerCullSpherical;
+        internal Vector3 CamPos;
+        internal Vector3 CamForward;
+
+        internal int FrameCount;
+        internal int MarkVisible;
+        internal int TransformMeasured;
+        internal int BoundsMeasured;
+        internal int ForceBruteForce;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeShadowCasterBoundsParams
+    {
+        internal uint CameraCullingMask;
+        internal uint LightCullingMask;
+        internal NativeLodParams Lod;
+        internal int IsPoint;
+        internal Vector3 LightPos;
+        internal float RangeSq;
+        internal uint VolumePlaneCount;
+        internal NativePlane5 VolumePlanes;
+        internal uint HullPlaneCount;
+        internal NativePlane18 HullPlanes;
+        internal NativeFloat32 EffectiveLayerDistances;
+        internal int CheckLayerDistance;
+        internal int LayerCullSpherical;
+        internal Vector3 CamPos;
+        internal Vector3 CamForward;
+        internal int TransformMeasured;
+        internal int BoundsMeasured;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeBuiltinShadowCullParams
+    {
+        internal uint CameraCullingMask;
+        internal uint LightCullingMask;
+        internal NativeLodParams Lod;
+        internal int IsDirectional;
+        internal Vector3 LightPos;
+        internal float RangeSq;
+        internal uint PlaneCount;
+        internal NativePlane6 SweptPlanes;
+        internal NativeFloat32 EffectiveLayerDistances;
+        internal int HasLayerDistances;
+        internal int LayerCullSpherical;
+        internal int RenderingMeasured;
+        internal Vector3 CamPos;
+        internal Vector3 CamForward;
+        internal int FrameCount;
+        internal int TransformMeasured;
+        internal int BoundsMeasured;
+    }
+
+    /// <summary>
+    /// Native <c>RenderWorldApi</c> C function table (<c>crates/unbound-world/src/ffi.rs</c>).
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct RenderWorldApi
+    {
+        internal const uint CurrentVersion = 1;
+
+        internal uint Version;
+        internal delegate* unmanaged[Cdecl]<ulong*> TransformEpochPtr;
+        internal delegate* unmanaged[Cdecl]<uint, byte, byte, uint, short, int, uint, int, TransformHierarchyHeader*, uint, float*, float*, float*, float*, uint> RendererAdd;
+        internal delegate* unmanaged[Cdecl]<uint, void> RendererRemove;
+        internal delegate* unmanaged[Cdecl]<uint> RendererCompact;
+        internal delegate* unmanaged[Cdecl]<uint, TransformHierarchyHeader*, uint, void> RendererSetTransform;
+        internal delegate* unmanaged[Cdecl]<uint, void> RendererMarkBoundsDirty;
+        internal delegate* unmanaged[Cdecl]<uint, float*, float*, void> RendererSetLocalBounds;
+        internal delegate* unmanaged[Cdecl]<uint, float*, float*, void> RendererSetWorldBounds;
+        internal delegate* unmanaged[Cdecl]<uint, uint, byte, byte, uint, short, int, uint, void> RendererSetMeta;
+        internal delegate* unmanaged[Cdecl]<uint, int, int, void> RendererSetVisibility;
+        internal delegate* unmanaged[Cdecl]<uint, int, int, float*, float*, int> RendererGetWorldBounds;
+        internal delegate* unmanaged[Cdecl]<int, int, float*, float, float*, uint, TransformHierarchyHeader*, uint, uint> LodGroupCreate;
+        internal delegate* unmanaged[Cdecl]<uint, void> LodGroupDestroy;
+        internal delegate* unmanaged[Cdecl]<uint, int, int, float*, float, float*, uint, TransformHierarchyHeader*, uint, void> LodGroupUpdate;
+        internal delegate* unmanaged[Cdecl]<NativeSrpCullParams*, uint*, uint, uint*, uint, uint*, uint, uint*, uint, NativeCullCounts*, void> CullCameraSrp;
+        internal delegate* unmanaged[Cdecl]<NativeBuiltinCullParams*, uint*, uint, uint*, uint, NativeCullCounts*, void> CullCameraBuiltin;
+        internal delegate* unmanaged[Cdecl]<NativeShadowSplitCullParams*, uint*, uint, uint*, uint, NativeCullCounts*, void> CullShadowSplit;
+        internal delegate* unmanaged[Cdecl]<NativeShadowCasterBoundsParams*, float*, float*, int> ComputeShadowCasterBounds;
+        internal delegate* unmanaged[Cdecl]<NativeBuiltinShadowCullParams*, uint*, uint, uint*, uint, NativeCullCounts*, void> CullBuiltinShadowCasters;
+        internal delegate* unmanaged[Cdecl]<int, uint*, uint, uint> CollectInvisible;
+        internal delegate* unmanaged[Cdecl]<BoundingSphere*, uint, byte*, byte*, NativePlane*, float*, uint, float*, int, NativeCullingGroupEvent*, uint, uint> EvaluateCullingGroup;
+        internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader**, uint*, uint, int, int, float*, float*, float*, float*, int*, void> GatherTransformDispatch;
+        internal delegate* unmanaged[Cdecl]<float*, float*, float*, int, float*, float*, void> TransformBoundsToWorld;
+        internal delegate* unmanaged[Cdecl]<void> ResetAll;
+    }
+
+    /// <summary>
+    /// Managed bridge to native <c>RenderWorld</c> SoA tables and SIMD/BVH culling in
+    /// <c>crates/unbound-world</c>. Reuses pooled scratch spans so steady-state culling allocates
+    /// 0 B/frame.
+    /// </summary>
+    internal static unsafe class RenderWorldNative
+    {
+        internal const uint FlagAlive = 1u << 0;
+        internal const uint FlagForceOff = 1u << 1;
+        internal const uint FlagGpuDriven = 1u << 2;
+        internal const uint FlagTrustsBounds = 1u << 3;
+        internal const uint FlagTrustsShadowBounds = 1u << 4;
+        internal const uint FlagWorldBoundsOverride = 1u << 5;
+        internal const uint FlagDynamicBounds = 1u << 6;
+        internal const uint FlagNothingToDraw = 1u << 7;
+        internal const uint FlagVisible = 1u << 8;
+        internal const uint FlagHasProbeAnchor = 1u << 9;
+        internal const uint FlagMotionObject = 1u << 10;
+        internal const uint FlagBoundsDirty = 1u << 11;
+        internal const uint FlagMeshLikeShadow = 1u << 12;
+        internal const uint FlagActive = 1u << 13;
+
+        internal const uint BuiltinInViewBit = 1u << 31;
+        internal const uint SlotMask = 0x7FFF_FFFFu;
+
+        internal const int DispatchGlobalTrs = 0;
+        internal const int DispatchLocalTrs = 1;
+        internal const int DispatchParent = 2;
+
+        static RenderWorldApi* s_Api;
+        static ulong* s_TransformEpochPtr;
+
+        // Reusable scratch buffers for zero-allocation steady-state culling.
+        static uint[] s_VisibleScratch = new uint[1024];
+        static uint[] s_NewlyVisibleScratch = new uint[256];
+        static uint[] s_GpuDrivenNewScratch = new uint[64];
+        static uint[] s_ProbeAnchorScratch = new uint[64];
+        static uint[] s_InvisibleScratch = new uint[256];
+        static NativeCullingGroupEvent[] s_CullingGroupEventScratch = new NativeCullingGroupEvent[256];
+        static nint[] s_DispatchHeaders = new nint[256];
+        static uint[] s_DispatchSlots = new uint[256];
+
+        // Dynamic-bounds renderers (SkinnedMeshRenderer, ParticleSystemRenderer, TrailRenderer,
+        // LineRenderer, BillboardRenderer, VFXRenderer, TilemapRenderer, SpriteShapeRenderer,
+        // TerrainRenderer, StaticBatched, TextMesh) synced selectively before culling.
+        static readonly List<Renderer> s_DynamicRenderers = new List<Renderer>();
+        static readonly List<Renderer> s_MeshBoundRenderers = new List<Renderer>();
+        static int s_LastMeshBoundsRevision = -1;
+
+        internal static bool HasNative => s_Api != null;
+
+        internal static void Install(void* table)
+        {
+            if (table == null) return;
+            var api = (RenderWorldApi*)table;
+            if (api->Version != RenderWorldApi.CurrentVersion)
+                throw new InvalidOperationException($"native render world version {api->Version}, managed expects {RenderWorldApi.CurrentVersion}");
+            s_Api = api;
+            s_TransformEpochPtr = api->TransformEpochPtr != null ? api->TransformEpochPtr() : null;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void BumpTransformEpoch()
+        {
+            var ptr = s_TransformEpochPtr;
+            if (ptr != null)
+                (*ptr)++;
+        }
+
+        internal static void ResetAll()
+        {
+            s_DynamicRenderers.Clear();
+            s_MeshBoundRenderers.Clear();
+            s_LastMeshBoundsRevision = -1;
+            RenderRegistry.Renderers.MarkNativeDesynced();
+            for (int i = 0; i < LODGroup.s_Live.Count; i++)
+                LODGroup.s_Live[i].m_NativeLodSlot = -1;
+            var api = s_Api;
+            if (api != null && api->ResetAll != null)
+                api->ResetAll();
+        }
+
+        internal static uint RegisterTombstone()
+        {
+            var api = s_Api;
+            if (api == null || api->RendererAdd == null || api->RendererRemove == null) return 0;
+            Vector3 z = default;
+            uint slot = api->RendererAdd(0, 0, 0, 0, 0, -1, 0, -1, null, 0, &z.x, &z.x, &z.x, &z.x);
+            api->RendererRemove(slot);
+            return slot;
+        }
+
+        internal static uint ComputeFlags(Renderer renderer, bool dynamicBounds, bool trustsBounds, bool trustsShadowBounds, bool meshLikeShadow)
+        {
+            uint flags = FlagAlive | FlagActive;
+            if (renderer.forceRenderingOff) flags |= FlagForceOff;
+            if (renderer.m_GpuDriven) flags |= FlagGpuDriven;
+            if (trustsBounds) flags |= FlagTrustsBounds;
+            if (trustsShadowBounds) flags |= FlagTrustsShadowBounds;
+            if (renderer.HasWorldBoundsOverride) flags |= FlagWorldBoundsOverride;
+            if (dynamicBounds) flags |= FlagDynamicBounds;
+            if (renderer.NothingToDraw) flags |= FlagNothingToDraw;
+            if (renderer.isVisible) flags |= FlagVisible;
+            if (renderer.m_ProbeAnchor != null) flags |= FlagHasProbeAnchor;
+            if (renderer.motionVectorGenerationMode == MotionVectorGenerationMode.Object) flags |= FlagMotionObject;
+            if (meshLikeShadow) flags |= FlagMeshLikeShadow;
+            return flags;
+        }
+
+        internal static bool IsDynamicBoundsRenderer(Renderer renderer)
+        {
+            if (renderer.m_StaticBatched) return true;
+            var go = renderer.m_GameObject;
+            var t = go?.m_Transform;
+            if (t != null && t.m_Header != null && (t.m_Header->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
+                return true;
+            if (renderer.GetType() == typeof(MeshRenderer))
+                return TextMesh.Of(go) != null;
+            if (renderer is SpriteRenderer) return false;
+            return true;
+        }
+
+        internal static bool IsMeshLikeShadow(Renderer renderer) =>
+            FrameBuilder.IsMeshLike(renderer) || renderer is LineRenderer || renderer is TrailRenderer;
+
+        internal static int RegisterRenderer(Renderer renderer, int slot)
+        {
+            var api = s_Api;
+            if (api == null || api->RendererAdd == null) return -1;
+
+            bool dynamicBounds = IsDynamicBoundsRenderer(renderer);
+            bool trusts = FrameBuilder.Culler.TrustsBoundsFast(renderer);
+            bool trustsShadow = trusts || renderer is LineRenderer || renderer is TrailRenderer;
+            bool meshLike = IsMeshLikeShadow(renderer);
+            uint flags = ComputeFlags(renderer, dynamicBounds, trusts, trustsShadow, meshLike);
+            var go = renderer.m_GameObject;
+            byte layer = (byte)(go != null ? (go.m_Layer & 31) : 0);
+            byte shadow = (byte)((int)renderer.shadowCastingMode & 3);
+            short sortingVal = (short)SortingLayer.GetLayerValueFromID(FrameBuilder.FilteredLayerId(renderer));
+
+            int lodSlot = -1;
+            uint lodMask = 0;
+            if (renderer.m_LODGroup is { } lod && lod)
+            {
+                lodSlot = lod.EnsureNativeSlot();
+                lodMask = lod.LevelMask32(renderer);
+            }
+
+            TransformHierarchyHeader* header = null;
+            uint tslot = 0;
+            var t = go?.m_Transform;
+            if (t != null && t.m_Header != null && t.m_Slot >= 0)
+            {
+                header = t.m_Header;
+                tslot = (uint)t.m_Slot;
+            }
+
+            Bounds local = default;
+            Bounds world = default;
+            if (renderer.HasWorldBoundsOverride)
+                world = renderer.WorldBoundsOverrideValue;
+            else if (!dynamicBounds)
+                local = renderer.localBounds;
+
+            Vector3 lc = local.center, le = local.extents;
+            Vector3 wc = world.center, we = world.extents;
+            uint nativeSlot = api->RendererAdd(
+                flags,
+                layer,
+                shadow,
+                renderer.renderingLayerMask,
+                sortingVal,
+                lodSlot,
+                lodMask,
+                renderer.m_RenderedFrame,
+                header,
+                tslot,
+                &lc.x,
+                &le.x,
+                &wc.x,
+                &we.x);
+            renderer.m_NativeRenderSlot = (int)nativeSlot;
+            renderer.m_NativeDynamicBounds = dynamicBounds;
+            renderer.m_LastNativeNothingToDraw = renderer.NothingToDraw;
+            renderer.m_LastNativeTrustsBounds = trusts;
+            if (dynamicBounds)
+            {
+                renderer.m_DynamicListIndex = s_DynamicRenderers.Count;
+                s_DynamicRenderers.Add(renderer);
+            }
+            else if (renderer is MeshRenderer mr)
+            {
+                var mesh = mr.CachedFilterMesh();
+                mr.m_NativeMeshRef = mesh;
+                mr.m_NativeMeshBoundsVersion = mesh != null ? mesh.m_BoundsVersion : -1;
+                renderer.m_MeshListIndex = s_MeshBoundRenderers.Count;
+                s_MeshBoundRenderers.Add(renderer);
+            }
+            return (int)nativeSlot;
+        }
+
+        internal static void UnregisterRenderer(Renderer renderer)
+        {
+            int dynIdx = renderer.m_DynamicListIndex;
+            if (dynIdx >= 0)
+            {
+                int last = s_DynamicRenderers.Count - 1;
+                if (dynIdx < last)
+                {
+                    var moved = s_DynamicRenderers[last];
+                    s_DynamicRenderers[dynIdx] = moved;
+                    moved.m_DynamicListIndex = dynIdx;
+                }
+                s_DynamicRenderers.RemoveAt(last);
+                renderer.m_DynamicListIndex = -1;
+            }
+            int meshIdx = renderer.m_MeshListIndex;
+            if (meshIdx >= 0)
+            {
+                int last = s_MeshBoundRenderers.Count - 1;
+                if (meshIdx < last)
+                {
+                    var moved = s_MeshBoundRenderers[last];
+                    s_MeshBoundRenderers[meshIdx] = moved;
+                    moved.m_MeshListIndex = meshIdx;
+                }
+                s_MeshBoundRenderers.RemoveAt(last);
+                renderer.m_MeshListIndex = -1;
+            }
+            int slot = renderer.m_NativeRenderSlot;
+            renderer.m_NativeRenderSlot = -1;
+            var api = s_Api;
+            if (api != null && api->RendererRemove != null && slot >= 0)
+                api->RendererRemove((uint)slot);
+        }
+
+        internal static void CompactRenderers(List<Renderer> compacted)
+        {
+            var api = s_Api;
+            if (api == null || api->RendererCompact == null) return;
+            api->RendererCompact();
+            for (int i = 0; i < compacted.Count; i++)
+                compacted[i].m_NativeRenderSlot = i;
+        }
+
+        internal static void UpdateRendererTransform(Renderer renderer)
+        {
+            int slot = renderer.m_NativeRenderSlot;
+            var api = s_Api;
+            if (slot < 0 || api == null || api->RendererSetTransform == null) return;
+            var t = renderer.m_GameObject?.m_Transform;
+            TransformHierarchyHeader* header = null;
+            uint tslot = 0;
+            if (t != null && t.m_Header != null && t.m_Slot >= 0)
+            {
+                header = t.m_Header;
+                tslot = (uint)t.m_Slot;
+            }
+            api->RendererSetTransform((uint)slot, header, tslot);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void MarkRendererBoundsDirty(int slot)
+        {
+            var api = s_Api;
+            if (slot >= 0 && api != null && api->RendererMarkBoundsDirty != null)
+                api->RendererMarkBoundsDirty((uint)slot);
+        }
+
+        internal static void UpdateRendererLocalBounds(Renderer renderer, in Bounds local)
+        {
+            int slot = renderer.m_NativeRenderSlot;
+            var api = s_Api;
+            if (slot < 0 || api == null || api->RendererSetLocalBounds == null) return;
+            Vector3 c = local.center, e = local.extents;
+            api->RendererSetLocalBounds((uint)slot, &c.x, &e.x);
+        }
+
+        internal static void UpdateRendererWorldBounds(Renderer renderer, in Bounds world)
+        {
+            int slot = renderer.m_NativeRenderSlot;
+            var api = s_Api;
+            if (slot < 0 || api == null || api->RendererSetWorldBounds == null) return;
+            Vector3 c = world.center, e = world.extents;
+            api->RendererSetWorldBounds((uint)slot, &c.x, &e.x);
+        }
+
+        internal static void UpdateRendererMeta(Renderer renderer)
+        {
+            int slot = renderer.m_NativeRenderSlot;
+            var api = s_Api;
+            if (slot < 0 || api == null || api->RendererSetMeta == null) return;
+
+            bool dynamicBounds = IsDynamicBoundsRenderer(renderer);
+            if (dynamicBounds != renderer.m_NativeDynamicBounds)
+            {
+                renderer.m_NativeDynamicBounds = dynamicBounds;
+                if (dynamicBounds)
+                {
+                    if (renderer.m_MeshListIndex >= 0)
+                    {
+                        int last = s_MeshBoundRenderers.Count - 1;
+                        if (renderer.m_MeshListIndex < last)
+                        {
+                            var moved = s_MeshBoundRenderers[last];
+                            s_MeshBoundRenderers[renderer.m_MeshListIndex] = moved;
+                            moved.m_MeshListIndex = renderer.m_MeshListIndex;
+                        }
+                        s_MeshBoundRenderers.RemoveAt(last);
+                        renderer.m_MeshListIndex = -1;
+                    }
+                    if (renderer.m_DynamicListIndex < 0)
+                    {
+                        renderer.m_DynamicListIndex = s_DynamicRenderers.Count;
+                        s_DynamicRenderers.Add(renderer);
+                    }
+                }
+                else
+                {
+                    if (renderer.m_DynamicListIndex >= 0)
+                    {
+                        int last = s_DynamicRenderers.Count - 1;
+                        if (renderer.m_DynamicListIndex < last)
+                        {
+                            var moved = s_DynamicRenderers[last];
+                            s_DynamicRenderers[renderer.m_DynamicListIndex] = moved;
+                            moved.m_DynamicListIndex = renderer.m_DynamicListIndex;
+                        }
+                        s_DynamicRenderers.RemoveAt(last);
+                        renderer.m_DynamicListIndex = -1;
+                    }
+                    if (renderer is MeshRenderer && renderer.m_MeshListIndex < 0)
+                    {
+                        renderer.m_MeshListIndex = s_MeshBoundRenderers.Count;
+                        s_MeshBoundRenderers.Add(renderer);
+                    }
+                }
+            }
+
+            bool trusts = FrameBuilder.Culler.TrustsBoundsFast(renderer);
+            bool trustsShadow = trusts || renderer is LineRenderer || renderer is TrailRenderer;
+            bool meshLike = IsMeshLikeShadow(renderer);
+            uint flags = ComputeFlags(renderer, dynamicBounds, trusts, trustsShadow, meshLike);
+            var go = renderer.m_GameObject;
+            byte layer = (byte)(go != null ? (go.m_Layer & 31) : 0);
+            byte shadow = (byte)((int)renderer.shadowCastingMode & 3);
+            short sortingVal = (short)SortingLayer.GetLayerValueFromID(FrameBuilder.FilteredLayerId(renderer));
+
+            int lodSlot = -1;
+            uint lodMask = 0;
+            if (renderer.m_LODGroup is { } lod && lod)
+            {
+                lodSlot = lod.EnsureNativeSlot();
+                lodMask = lod.LevelMask32(renderer);
+            }
+
+            api->RendererSetMeta((uint)slot, flags, layer, shadow, renderer.renderingLayerMask, sortingVal, lodSlot, lodMask);
+        }
+
+        internal static void UpdateRendererVisibility(Renderer renderer)
+        {
+            int slot = renderer.m_NativeRenderSlot;
+            var api = s_Api;
+            if (slot < 0 || api == null || api->RendererSetVisibility == null) return;
+            api->RendererSetVisibility((uint)slot, renderer.isVisible ? 1 : 0, renderer.m_RenderedFrame);
+        }
+
+        internal static bool TryGetRendererWorldBounds(Renderer renderer, out Bounds world)
+        {
+            world = default;
+            int slot = renderer.m_NativeRenderSlot;
+            var api = s_Api;
+            if (slot < 0 || api == null || api->RendererGetWorldBounds == null) return false;
+            Vector3 c = default, e = default;
+            if (api->RendererGetWorldBounds(
+                    (uint)slot,
+                    Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
+                    Compat.BoundsTransformMeasured ? 1 : 0,
+                    &c.x,
+                    &e.x) == 0)
+                return false;
+            world = new Bounds { center = c, extents = e };
+            return true;
+        }
+
+        internal static uint CreateLodGroup(LODGroup group)
+        {
+            var api = s_Api;
+            if (api == null || api->LodGroupCreate == null) return uint.MaxValue;
+            TransformHierarchyHeader* header = null;
+            uint tslot = 0;
+            var t = group.m_GameObject?.m_Transform;
+            if (t != null && t.m_Header != null && t.m_Slot >= 0)
+            {
+                header = t.m_Header;
+                tslot = (uint)t.m_Slot;
+            }
+            bool active = group.enabled && group.m_GameObject != null && group.m_GameObject.ActiveInHierarchyNoThrow;
+            Vector3 refPt = group.localReferencePoint;
+            var lods = group.m_LODs;
+            int n = lods?.Length ?? 0;
+            Span<float> heights = n <= 16 ? stackalloc float[n] : new float[n];
+            for (int i = 0; i < n; i++) heights[i] = lods[i].screenRelativeTransitionHeight;
+            fixed (float* hPtr = heights)
+            {
+                return api->LodGroupCreate(active ? 1 : 0, group.m_Forced, &refPt.x, group.size, hPtr, (uint)n, header, tslot);
+            }
+        }
+
+        internal static void DestroyLodGroup(int slot)
+        {
+            var api = s_Api;
+            if (slot < 0 || api == null || api->LodGroupDestroy == null) return;
+            api->LodGroupDestroy((uint)slot);
+        }
+
+        internal static void UpdateLodGroup(LODGroup group)
+        {
+            int slot = group.m_NativeLodSlot;
+            var api = s_Api;
+            if (slot < 0 || api == null || api->LodGroupUpdate == null) return;
+            TransformHierarchyHeader* header = null;
+            uint tslot = 0;
+            var t = group.m_GameObject?.m_Transform;
+            if (t != null && t.m_Header != null && t.m_Slot >= 0)
+            {
+                header = t.m_Header;
+                tslot = (uint)t.m_Slot;
+            }
+            bool active = group.enabled && group.m_GameObject != null && group.m_GameObject.ActiveInHierarchyNoThrow;
+            Vector3 refPt = group.localReferencePoint;
+            var lods = group.m_LODs;
+            int n = lods?.Length ?? 0;
+            Span<float> heights = n <= 16 ? stackalloc float[n] : new float[n];
+            for (int i = 0; i < n; i++) heights[i] = lods[i].screenRelativeTransitionHeight;
+            fixed (float* hPtr = heights)
+            {
+                api->LodGroupUpdate((uint)slot, active ? 1 : 0, group.m_Forced, &refPt.x, group.size, hPtr, (uint)n, header, tslot);
+            }
+        }
+
+        /// <summary>Refreshes only mesh-backed renderers whose <see cref="Mesh.m_BoundsVersion"/>
+        /// changed since last sync (O(1) no-op on steady-state frames).</summary>
+        internal static void SyncDirtyMeshBoundsIfNeeded()
+        {
+            int rev = Mesh.s_BoundsRevision;
+            if (rev == s_LastMeshBoundsRevision) return;
+            s_LastMeshBoundsRevision = rev;
+            for (int i = 0; i < s_MeshBoundRenderers.Count; i++)
+            {
+                if (s_MeshBoundRenderers[i] is not MeshRenderer mr || mr.m_Destroyed || mr.HasWorldBoundsOverride || mr.LocalBoundsOverride.HasValue) continue;
+                var mesh = mr.CachedFilterMesh();
+                int ver = mesh != null ? mesh.m_BoundsVersion : -1;
+                if (ReferenceEquals(mesh, mr.m_NativeMeshRef) && ver == mr.m_NativeMeshBoundsVersion) continue;
+                mr.m_NativeMeshRef = mesh;
+                mr.m_NativeMeshBoundsVersion = ver;
+                var local = mesh != null ? mesh.bounds : default;
+                UpdateRendererLocalBounds(mr, in local);
+            }
+        }
+
+        /// <summary>Syncs the small list of dynamic-bounds renderers (skinned, particle, line,
+        /// trail, billboard, VFX, static-batched, etc.) that match <paramref name="cullingMask"/>.</summary>
+        internal static void SyncDynamicRenderers(uint cullingMask, bool useCullingBounds, bool prepare)
+        {
+            var api = s_Api;
+            if (api == null) return;
+            SyncDirtyMeshBoundsIfNeeded();
+            for (int i = 0; i < s_DynamicRenderers.Count; i++)
+            {
+                var r = s_DynamicRenderers[i];
+                if (r == null || r.m_Destroyed || r.m_NativeRenderSlot < 0) continue;
+                var go = r.m_GameObject;
+                if (go == null || !go.ActiveInHierarchyNoThrow || !r.m_Enabled || r.forceRenderingOff) continue;
+                if ((cullingMask & (1u << go.m_Layer)) == 0) continue;
+                bool nothingToDraw = r.NothingToDraw;
+                if (prepare && !nothingToDraw) r.PrepareCullingBounds();
+                var b = useCullingBounds ? r.CullingBounds : r.bounds;
+                UpdateRendererWorldBounds(r, in b);
+                bool trusts = prepare ? FrameBuilder.Culler.TrustsBounds(r) : FrameBuilder.Culler.TrustsBoundsFast(r);
+                if (nothingToDraw != r.m_LastNativeNothingToDraw || trusts != r.m_LastNativeTrustsBounds)
+                {
+                    r.m_LastNativeNothingToDraw = nothingToDraw;
+                    r.m_LastNativeTrustsBounds = trusts;
+                    UpdateRendererMeta(r);
+                }
+            }
+        }
+
+        /// <summary>Prepares culling bounds only for dynamic-bounds renderers reachable by
+        /// <paramref name="cullingMask"/> (used by <see cref="Renderer.SendWillRenderObject"/>
+        /// when zero scripts declare OnWillRenderObject).</summary>
+        internal static void PrepareDynamicRenderersForWillRender(int cullingMask)
+        {
+            for (int i = 0; i < s_DynamicRenderers.Count; i++)
+            {
+                var r = s_DynamicRenderers[i];
+                if (r == null || r.m_Destroyed || r.forceRenderingOff || !r.m_Enabled) continue;
+                var go = r.m_GameObject;
+                if (go == null || (cullingMask & (1 << go.m_Layer)) == 0 || !go.ActiveInHierarchyNoThrow || r.NothingToDraw) continue;
+                r.PrepareCullingBounds();
+            }
+        }
+
+        static void EnsureCapacity(ref uint[] buf, int needed)
+        {
+            if (buf.Length < needed)
+                buf = new uint[Math.Max(needed, buf.Length * 2)];
+        }
+
+        internal static NativeCullCounts CullCameraSrp(
+            in NativeSrpCullParams parameters,
+            out uint[] visibleBuf,
+            out uint[] newlyVisibleBuf,
+            out uint[] gpuDrivenNewBuf,
+            out uint[] probeAnchorBuf)
+        {
+            var api = s_Api;
+            if (api == null || api->CullCameraSrp == null)
+            {
+                visibleBuf = s_VisibleScratch;
+                newlyVisibleBuf = s_NewlyVisibleScratch;
+                gpuDrivenNewBuf = s_GpuDrivenNewScratch;
+                probeAnchorBuf = s_ProbeAnchorScratch;
+                return default;
+            }
+            int totalSlots = RenderRegistry.Renderers.SlotCapacity;
+            EnsureCapacity(ref s_VisibleScratch, Math.Max(totalSlots, 64));
+            EnsureCapacity(ref s_NewlyVisibleScratch, Math.Max(totalSlots, 64));
+            EnsureCapacity(ref s_GpuDrivenNewScratch, Math.Max(totalSlots, 64));
+            EnsureCapacity(ref s_ProbeAnchorScratch, Math.Max(totalSlots, 64));
+
+            NativeSrpCullParams p = parameters;
+            NativeCullCounts counts = default;
+            fixed (uint* visPtr = s_VisibleScratch)
+            fixed (uint* newPtr = s_NewlyVisibleScratch)
+            fixed (uint* gpuPtr = s_GpuDrivenNewScratch)
+            fixed (uint* ancPtr = s_ProbeAnchorScratch)
+            {
+                api->CullCameraSrp(
+                    &p,
+                    visPtr, (uint)s_VisibleScratch.Length,
+                    newPtr, (uint)s_NewlyVisibleScratch.Length,
+                    gpuPtr, (uint)s_GpuDrivenNewScratch.Length,
+                    ancPtr, (uint)s_ProbeAnchorScratch.Length,
+                    &counts);
+            }
+            visibleBuf = s_VisibleScratch;
+            newlyVisibleBuf = s_NewlyVisibleScratch;
+            gpuDrivenNewBuf = s_GpuDrivenNewScratch;
+            probeAnchorBuf = s_ProbeAnchorScratch;
+            return counts;
+        }
+
+        internal static NativeCullCounts CullCameraBuiltin(
+            in NativeBuiltinCullParams parameters,
+            out uint[] visibleBuf,
+            out uint[] newlyVisibleBuf)
+        {
+            var api = s_Api;
+            if (api == null || api->CullCameraBuiltin == null)
+            {
+                visibleBuf = s_VisibleScratch;
+                newlyVisibleBuf = s_NewlyVisibleScratch;
+                return default;
+            }
+            int totalSlots = RenderRegistry.Renderers.SlotCapacity;
+            EnsureCapacity(ref s_VisibleScratch, Math.Max(totalSlots, 64));
+            EnsureCapacity(ref s_NewlyVisibleScratch, Math.Max(totalSlots, 64));
+
+            NativeBuiltinCullParams p = parameters;
+            NativeCullCounts counts = default;
+            fixed (uint* visPtr = s_VisibleScratch)
+            fixed (uint* newPtr = s_NewlyVisibleScratch)
+            {
+                api->CullCameraBuiltin(
+                    &p,
+                    visPtr, (uint)s_VisibleScratch.Length,
+                    newPtr, (uint)s_NewlyVisibleScratch.Length,
+                    &counts);
+            }
+            visibleBuf = s_VisibleScratch;
+            newlyVisibleBuf = s_NewlyVisibleScratch;
+            return counts;
+        }
+
+        internal static NativeCullCounts CullShadowSplit(
+            in NativeShadowSplitCullParams parameters,
+            out uint[] visibleBuf,
+            out uint[] newlyVisibleBuf)
+        {
+            var api = s_Api;
+            if (api == null || api->CullShadowSplit == null)
+            {
+                visibleBuf = s_VisibleScratch;
+                newlyVisibleBuf = s_NewlyVisibleScratch;
+                return default;
+            }
+            int totalSlots = RenderRegistry.Renderers.SlotCapacity;
+            EnsureCapacity(ref s_VisibleScratch, Math.Max(totalSlots, 64));
+            EnsureCapacity(ref s_NewlyVisibleScratch, Math.Max(totalSlots, 64));
+
+            NativeShadowSplitCullParams p = parameters;
+            NativeCullCounts counts = default;
+            fixed (uint* visPtr = s_VisibleScratch)
+            fixed (uint* newPtr = s_NewlyVisibleScratch)
+            {
+                api->CullShadowSplit(
+                    &p,
+                    visPtr, (uint)s_VisibleScratch.Length,
+                    newPtr, (uint)s_NewlyVisibleScratch.Length,
+                    &counts);
+            }
+            visibleBuf = s_VisibleScratch;
+            newlyVisibleBuf = s_NewlyVisibleScratch;
+            return counts;
+        }
+
+        internal static bool ComputeShadowCasterBounds(in NativeShadowCasterBoundsParams parameters, out Bounds bounds)
+        {
+            bounds = default;
+            var api = s_Api;
+            if (api == null || api->ComputeShadowCasterBounds == null) return false;
+            NativeShadowCasterBoundsParams p = parameters;
+            Vector3 c = default, e = default;
+            if (api->ComputeShadowCasterBounds(&p, &c.x, &e.x) == 0) return false;
+            bounds = new Bounds { center = c, extents = e };
+            return true;
+        }
+
+        internal static NativeCullCounts CullBuiltinShadowCasters(
+            in NativeBuiltinShadowCullParams parameters,
+            out uint[] visibleBuf,
+            out uint[] newlyVisibleBuf)
+        {
+            var api = s_Api;
+            if (api == null || api->CullBuiltinShadowCasters == null)
+            {
+                visibleBuf = s_VisibleScratch;
+                newlyVisibleBuf = s_NewlyVisibleScratch;
+                return default;
+            }
+            int totalSlots = RenderRegistry.Renderers.SlotCapacity;
+            EnsureCapacity(ref s_VisibleScratch, Math.Max(totalSlots, 64));
+            EnsureCapacity(ref s_NewlyVisibleScratch, Math.Max(totalSlots, 64));
+
+            NativeBuiltinShadowCullParams p = parameters;
+            NativeCullCounts counts = default;
+            fixed (uint* visPtr = s_VisibleScratch)
+            fixed (uint* newPtr = s_NewlyVisibleScratch)
+            {
+                api->CullBuiltinShadowCasters(
+                    &p,
+                    visPtr, (uint)s_VisibleScratch.Length,
+                    newPtr, (uint)s_NewlyVisibleScratch.Length,
+                    &counts);
+            }
+            visibleBuf = s_VisibleScratch;
+            newlyVisibleBuf = s_NewlyVisibleScratch;
+            return counts;
+        }
+
+        internal static int CollectInvisible(int lastFrame, out uint[] slotsBuf)
+        {
+            var api = s_Api;
+            if (api == null || api->CollectInvisible == null)
+            {
+                slotsBuf = s_InvisibleScratch;
+                return -1;
+            }
+            int totalSlots = RenderRegistry.Renderers.SlotCapacity;
+            EnsureCapacity(ref s_InvisibleScratch, Math.Max(totalSlots, 64));
+            fixed (uint* ptr = s_InvisibleScratch)
+            {
+                uint count = api->CollectInvisible(lastFrame, ptr, (uint)s_InvisibleScratch.Length);
+                slotsBuf = s_InvisibleScratch;
+                return (int)count;
+            }
+        }
+
+        internal static int EvaluateCullingGroup(
+            BoundingSphere[] spheres,
+            int count,
+            byte[] states,
+            byte[] sentStates,
+            Plane[] planes,
+            float[] distances,
+            Vector3 referencePoint,
+            bool hasTargetCamera,
+            out NativeCullingGroupEvent[] eventsBuf)
+        {
+            var api = s_Api;
+            if (api == null || api->EvaluateCullingGroup == null)
+            {
+                eventsBuf = s_CullingGroupEventScratch;
+                return -1;
+            }
+            if (hasTargetCamera && s_CullingGroupEventScratch.Length < count)
+                s_CullingGroupEventScratch = new NativeCullingGroupEvent[Math.Max(count, s_CullingGroupEventScratch.Length * 2)];
+
+            Span<NativePlane> nativePlanes = stackalloc NativePlane[6];
+            for (int i = 0; i < 6; i++) nativePlanes[i] = NativePlane.From(in planes[i]);
+
+            fixed (BoundingSphere* sPtr = spheres)
+            fixed (byte* stPtr = states)
+            fixed (byte* sentPtr = sentStates)
+            fixed (NativePlane* pPtr = nativePlanes)
+            fixed (float* dPtr = distances)
+            fixed (NativeCullingGroupEvent* evPtr = s_CullingGroupEventScratch)
+            {
+                Vector3 rp = referencePoint;
+                uint emitted = api->EvaluateCullingGroup(
+                    sPtr, (uint)count, stPtr, sentPtr,
+                    pPtr, dPtr, (uint)(distances?.Length ?? 0),
+                    &rp.x, hasTargetCamera ? 1 : 0,
+                    evPtr, (uint)s_CullingGroupEventScratch.Length);
+                eventsBuf = s_CullingGroupEventScratch;
+                return (int)emitted;
+            }
+        }
+
+        internal static bool GatherTransformDispatch(
+            List<Component> components,
+            int trackingType,
+            Matrix4x4* outMatrices,
+            Vector3* outPositions,
+            Quaternion* outRotations,
+            Vector3* outScales,
+            int* outParentIds)
+        {
+            var api = s_Api;
+            if (api == null || api->GatherTransformDispatch == null) return false;
+            int count = components.Count;
+            if (count == 0) return true;
+            if (s_DispatchHeaders.Length < count)
+            {
+                int next = Math.Max(count, s_DispatchHeaders.Length * 2);
+                s_DispatchHeaders = new nint[next];
+                s_DispatchSlots = new uint[next];
+            }
+            for (int i = 0; i < count; i++)
+            {
+                var t = components[i].transform;
+                var h = t.m_Header;
+                if (h == null || t.m_Slot < 0
+                    || (h->Flags & (TransformHierarchyHeader.HierarchyFlagManagedFallback | TransformHierarchyHeader.HierarchyFlagHasRect)) != 0)
+                    return false;
+                s_DispatchHeaders[i] = (nint)h;
+                s_DispatchSlots[i] = (uint)t.m_Slot;
+            }
+            fixed (nint* hPtr = s_DispatchHeaders)
+            fixed (uint* sPtr = s_DispatchSlots)
+            {
+                api->GatherTransformDispatch(
+                    (TransformHierarchyHeader**)hPtr,
+                    sPtr,
+                    (uint)count,
+                    trackingType,
+                    Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
+                    (float*)outMatrices,
+                    (float*)outPositions,
+                    (float*)outRotations,
+                    (float*)outScales,
+                    outParentIds);
+            }
+            return true;
+        }
+
+        internal static bool TryTransformBoundsToWorld(in Bounds local, in Matrix4x4 matrix, bool boundsMeasured, out Bounds world)
+        {
+            world = default;
+            var api = s_Api;
+            if (api == null || api->TransformBoundsToWorld == null) return false;
+            Vector3 lc = local.center, le = local.extents, wc = default, we = default;
+            Matrix4x4 m = matrix;
+            api->TransformBoundsToWorld(&lc.x, &le.x, &m.m00, boundsMeasured ? 1 : 0, &wc.x, &we.x);
+            world = new Bounds { center = wc, extents = we };
+            return true;
+        }
+    }
+}
