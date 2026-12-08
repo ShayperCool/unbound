@@ -297,21 +297,23 @@ namespace UnityEngine
         {
             if (vertexCount < 0) throw new ArgumentException("Vertex count can not be negative", nameof(vertexCount));
             EnsureModelLoaded();
-            Span<VertexAttributeDescriptor> stackLayout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
-            ReadOnlySpan<VertexAttributeDescriptor> sorted;
-            VertexAttributeDescriptor[] allocatedLayout = null;
             if (attributes.Length <= MaxVertexAttributes)
             {
-                attributes.CopyTo(stackLayout);
+                Span<VertexAttributeDescriptor> stackLayout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];
                 var slice = stackLayout.Slice(0, attributes.Length);
+                attributes.CopyTo(slice);
                 ValidateAndSortLayout(slice);
-                sorted = slice;
+                ApplyValidatedVertexBufferParams(vertexCount, slice, null, keepBoneWeightBuffers);
             }
             else
             {
-                allocatedLayout = CheckLayout(attributes.ToArray());
-                sorted = allocatedLayout;
+                var allocated = CheckLayout(attributes.ToArray());
+                ApplyValidatedVertexBufferParams(vertexCount, allocated, allocated, keepBoneWeightBuffers);
             }
+        }
+
+        void ApplyValidatedVertexBufferParams(int vertexCount, ReadOnlySpan<VertexAttributeDescriptor> sorted, VertexAttributeDescriptor[] allocatedLayout, bool keepBoneWeightBuffers)
+        {
             bool resized = m_Vertices.Length != vertexCount;
             m_Vertices = ResizeOrReuseChannel(m_Vertices, ref m_CachedVertices, true, vertexCount);
             if (resized) InvalidateBlendShapeBuffers();

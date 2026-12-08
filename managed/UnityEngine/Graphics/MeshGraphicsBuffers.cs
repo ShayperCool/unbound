@@ -156,6 +156,14 @@ namespace UnityEngine
             m_GraphicsBindingVersion++;
         }
 
+        internal bool HasPendingGraphicsVertexUpload => m_GraphicsBuffersDirty && m_GraphicsVerticesDirty;
+
+        internal void MarkGraphicsVerticesDirty()
+        {
+            m_GraphicsBuffersDirty = true;
+            m_GraphicsVerticesDirty = true;
+        }
+
         internal void SetSkinOutputLayout()
         {
             // Skinning produces positions, normals and tangents in one output stream.

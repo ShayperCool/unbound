@@ -384,10 +384,18 @@ namespace UnityEngine.Tests
                 int v5 = drawn.m_PositionsVersion;
                 drawn.m_Dirty = false;
 
-                // Control 7: Changing rootBone in rooted (GetVertexBuffer) mode invalidates cache.
+                // Control 7: Changing rootBone in rooted (GetVertexBuffer) mode invalidates cache,
+                // and a static pass in rooted mode still refreshes the GPU vertex buffer to overwrite
+                // any external GPU writes (tests/projects/renderapi followup.skin.nextFrame).
                 using (smr.GetVertexBuffer()) { }
                 SkinnedMeshTests.NextSkinningFrame();
                 var rootedMesh = smr.DrawGeometry(out _);
+                int vRoot = rootedMesh.m_PositionsVersion;
+                rootedMesh.Sync();
+                SkinnedMeshTests.NextSkinningFrame();
+                Assert.Same(rootedMesh, smr.DrawGeometry(out _));
+                Assert.Equal(vRoot, rootedMesh.m_PositionsVersion);
+                Assert.True(rootedMesh.HasPendingGraphicsVertexUpload);
                 var beforeRoot = rootedMesh.m_Vertices[0];
                 smr.rootBone = bones[2];
                 SkinnedMeshTests.NextSkinningFrame();

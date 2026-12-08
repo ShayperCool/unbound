@@ -626,6 +626,12 @@ namespace UnityEngine
                     m_Skinned.m_Dirty = true;
                     m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
                 }
+                // A renderer whose GPU skin buffer was handed out (GetVertexBuffer / EffectSkin) may
+                // have had its GPU buffer modified by a compute shader; refresh the GPU vertex stream
+                // on each skinning pass even when the CPU pose did not change (tests/projects/renderapi
+                // followup.skin.nextFrame).
+                if (rooted)
+                    m_Skinned.MarkGraphicsVerticesDirty();
                 return m_Skinned;
             }
 
