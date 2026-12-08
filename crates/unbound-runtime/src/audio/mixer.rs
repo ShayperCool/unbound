@@ -1128,7 +1128,7 @@ impl StreamState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CompletedVoice {
     end: u64,
     stream_token: i32,
@@ -1838,6 +1838,12 @@ struct SavedVoiceState {
     fade_delta: Matrix,
     fade_matrix: Matrix,
     rendered: bool,
+    pitch: PlaybackPitch,
+    target: Matrix,
+    entries: usize,
+    looping: bool,
+    measured_resampling: bool,
+    measured_matrix: bool,
 }
 
 struct SavedGroupState {
@@ -4110,8 +4116,15 @@ impl Mixer {
         let speakers = self.speakers;
         let multichannel_voices = self.output_rules.multichannel_voices;
         let stream_completion = self.output_rules.stream_completion;
+        let prefix = frames - dsp_frames as usize;
+        let last_w = t1 - dsp_frames;
 
-        for source in self.sources.values() {
+        self.saved_voices.clear();
+        self.saved_frontiers.clear();
+
+        // Pass 1: validate every active source/voice without mutating mixer state and record the
+        // precomputed voice plans + rollback snapshots in pre-allocated scratch vectors.
+        for (&handle, source) in &self.sources {
             let flags = source.params.flags;
             let filter = flags & source_flags::FILTER != 0;
             let has_voices = source.main.is_some() || !source.one_shots.is_empty();
@@ -4138,70 +4151,99 @@ impl Mixer {
             let looping = flags & source_flags::LOOP != 0;
             let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
             let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
-            let steady_voice = |voice: &Voice, voice_looping: bool| -> bool {
-                let Some(clip) = self.clips.get(&voice.clip) else {
-                    return false;
+            let mut plan_voice =
+                |voice: &Voice, one_shot: Option<usize>, voice_looping: bool| -> bool {
+                    let Some(clip) = self.clips.get(&voice.clip) else {
+                        return false;
+                    };
+                    if clip.frames == 0 || !voice.position.is_finite() {
+                        return false;
+                    }
+                    let Some((target, entries, _)) = voice_target(&gains, Some(clip)) else {
+                        return false;
+                    };
+                    if voice.paused {
+                        return true;
+                    }
+                    if !voice.submitted
+                        || voice.start_pending
+                        || voice.start_at > t0
+                        || voice.end_at < t1
+                    {
+                        return false;
+                    }
+                    // On unmeasured linear ramps (`!SPATIAL_STEREO`), `render_voice` ramps across
+                    // `min(frames, BLOCK)`. If `prefix < BLOCK`, snapping `voice.matrix = target`
+                    // before `[last_w, t1)` would skip the ramp inside the final window.
+                    if !measured_matrix && prefix < BLOCK && !voice.fresh && voice.matrix != target
+                    {
+                        return false;
+                    }
+                    let step = pitch.for_clip(clip, stream_completion).step(
+                        clip.rate,
+                        out_rate,
+                        measured_matrix && voice.stream.is_none(),
+                        measured_resampling && voice.stream.is_none(),
+                    );
+                    if !step.is_finite() {
+                        return false;
+                    }
+                    if !voice_looping {
+                        let clip_frames = clip.frames as f64;
+                        if voice.position < 0.0 || voice.position >= clip_frames {
+                            return false;
+                        }
+                        let end_pos = voice.position + step * frames as f64;
+                        if step > 0.0 && end_pos >= clip_frames - 1.0 {
+                            return false;
+                        }
+                        if step < 0.0 && end_pos <= 1.0 {
+                            return false;
+                        }
+                    }
+                    self.saved_voices.push(SavedVoiceState {
+                        source: handle,
+                        one_shot,
+                        position: voice.position,
+                        matrix: voice.matrix,
+                        fresh: voice.fresh,
+                        fade_frames: voice.fade_frames,
+                        fade_delta: voice.fade_delta,
+                        fade_matrix: voice.fade_matrix,
+                        rendered: voice.rendered,
+                        pitch,
+                        target,
+                        entries,
+                        looping: voice_looping,
+                        measured_resampling,
+                        measured_matrix,
+                    });
+                    true
                 };
-                if clip.frames == 0 || voice_target(&gains, Some(clip)).is_none() {
-                    return false;
-                }
-                if voice.paused {
-                    return true;
-                }
-                if !voice.submitted
-                    || voice.start_pending
-                    || voice.start_at > t0
-                    || voice.end_at < t1
-                {
-                    return false;
-                }
-                let step = pitch.for_clip(clip, stream_completion).step(
-                    clip.rate,
-                    out_rate,
-                    measured_matrix && voice.stream.is_none(),
-                    measured_resampling && voice.stream.is_none(),
-                );
-                if !step.is_finite() {
-                    return false;
-                }
-                if !voice_looping {
-                    let end_pos = voice.position + step * frames as f64;
-                    if step > 0.0 && end_pos >= clip.frames as f64 - 1.0 {
-                        return false;
-                    }
-                    if step < 0.0 && end_pos <= 1.0 {
-                        return false;
-                    }
-                }
-                true
-            };
             if let Some(main) = &source.main
-                && !steady_voice(main, looping)
+                && !plan_voice(main, None, looping)
             {
                 return false;
             }
-            for shot in &source.one_shots {
-                if !steady_voice(shot, false) {
+            for (idx, shot) in source.one_shots.iter().enumerate() {
+                if !plan_voice(shot, Some(idx), false) {
                     return false;
                 }
             }
+            self.saved_frontiers
+                .push((handle, source.completion_frontier));
         }
 
-        // Snapshot reversible state before advancing `[t0, last_w)`.
-        let prefix = frames - dsp_frames as usize;
-        let last_w = t1 - dsp_frames;
+        // Pass 2: advance `[t0, last_w)` using the validated voice plans and snapshot group state.
         #[cfg(test)]
         let saved_mixed_frames = self.mixed_frames;
 
-        self.saved_voices.clear();
-        self.saved_frontiers.clear();
         self.saved_groups.clear();
         self.saved_effects.clear();
 
         let Self {
             sources,
             clips,
-            groups,
             group_nodes,
             group_order,
             activated_mixers,
@@ -4212,87 +4254,36 @@ impl Mixer {
             ..
         } = self;
 
-        for (&handle, source) in sources.iter_mut() {
-            let has_voices = source.main.is_some() || !source.one_shots.is_empty();
-            if !has_voices {
-                continue;
+        for saved in saved_voices.iter() {
+            if let Some(source) = sources.get_mut(&saved.source) {
+                let voice = match saved.one_shot {
+                    None => source.main.as_mut(),
+                    Some(idx) => source.one_shots.get_mut(idx),
+                };
+                if let Some(voice) = voice {
+                    let clip = clips.get(&voice.clip);
+                    let finished = advance_unheard_voice(
+                        voice,
+                        clip,
+                        prefix,
+                        t0,
+                        saved.pitch,
+                        out_rate,
+                        saved.target,
+                        saved.entries,
+                        saved.looping,
+                        saved.measured_resampling,
+                        saved.measured_matrix,
+                        stream_completion,
+                    );
+                    debug_assert!(finished.is_none());
+                }
             }
-            saved_frontiers.push((handle, source.completion_frontier));
-            let flags = source.params.flags;
-            let s = source_spatial(&source.params, &listener, config, speakers.as_ref());
-            let (pitch, gains) = source_playback_params(
-                source,
-                &s,
-                groups,
-                group_nodes,
-                listener_volume,
-                has_listener,
-                config,
-                speakers,
-                multichannel_voices,
-            );
-            let looping = flags & source_flags::LOOP != 0;
-            let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
-            let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
-            if let Some(main) = &mut source.main {
-                saved_voices.push(SavedVoiceState {
-                    source: handle,
-                    one_shot: None,
-                    position: main.position,
-                    matrix: main.matrix,
-                    fresh: main.fresh,
-                    fade_frames: main.fade_frames,
-                    fade_delta: main.fade_delta,
-                    fade_matrix: main.fade_matrix,
-                    rendered: main.rendered,
-                });
-                let clip = clips.get(&main.clip);
-                let (target, entries, _) = voice_target(&gains, clip).unwrap();
-                let _ = advance_unheard_voice(
-                    main,
-                    clip,
-                    prefix,
-                    t0,
-                    pitch,
-                    out_rate,
-                    target,
-                    entries,
-                    looping,
-                    measured_resampling,
-                    measured_matrix,
-                    stream_completion,
-                );
+        }
+        for &(handle, _) in saved_frontiers.iter() {
+            if let Some(source) = sources.get_mut(&handle) {
+                source.completion_frontier = last_w;
             }
-            for (idx, shot) in source.one_shots.iter_mut().enumerate() {
-                saved_voices.push(SavedVoiceState {
-                    source: handle,
-                    one_shot: Some(idx),
-                    position: shot.position,
-                    matrix: shot.matrix,
-                    fresh: shot.fresh,
-                    fade_frames: shot.fade_frames,
-                    fade_delta: shot.fade_delta,
-                    fade_matrix: shot.fade_matrix,
-                    rendered: shot.rendered,
-                });
-                let clip = clips.get(&shot.clip);
-                let (target, entries, _) = voice_target(&gains, clip).unwrap();
-                let _ = advance_unheard_voice(
-                    shot,
-                    clip,
-                    prefix,
-                    t0,
-                    pitch,
-                    out_rate,
-                    target,
-                    entries,
-                    false,
-                    measured_resampling,
-                    measured_matrix,
-                    stream_completion,
-                );
-            }
-            source.completion_frontier = last_w;
         }
 
         let prev_window_start = last_w - dsp_frames;
@@ -13728,6 +13719,89 @@ mod tests {
         );
         assert_eq!(f8.group_nodes[&100].energy, r8.group_nodes[&100].energy);
         assert_eq!(f8.source_state(1).position, r8.source_state(1).position);
+
+        // 9. Reverse-started non-looping voice (`position == clip.frames`) switched to `pitch = 0`
+        // alongside a suspendable mixer (both loud-confirm and silent-rollback sibling cases)
+        // must match full render's completion frontier and voice state bit-for-bit.
+        for sibling_clip in [1u64, 2u64] {
+            let mut rr = make(false);
+            let mut ff = make(true);
+            for m in [&mut rr, &mut ff] {
+                source_with(m, 1, 1, |p| {
+                    p.group = 100;
+                    p.pitch = -1.0;
+                });
+                play(m, 1, command::PLAY, 0.0);
+                // Switch to pitch = 0 before advancing so `position == clip.frames` with `step == 0`.
+                source_with(m, 1, 1, |p| {
+                    p.group = 100;
+                    p.pitch = 0.0;
+                });
+                source_with(m, 2, sibling_clip, |p| {
+                    p.group = 100;
+                    p.flags = source_flags::LOOP;
+                });
+                play(m, 2, command::PLAY, 0.0);
+                m.update_suspension();
+            }
+            rr.advance(4096);
+            ff.advance_virtual(4096);
+            assert_eq!(ff.source_state(1), rr.source_state(1));
+            assert_eq!(ff.source_state(2), rr.source_state(2));
+            assert_eq!(
+                ff.group_nodes[&100].last_active,
+                rr.group_nodes[&100].last_active
+            );
+            assert_eq!(ff.sources[&1].completed_main, rr.sources[&1].completed_main);
+        }
+
+        // 10. Short DSP buffer (`buffer_size = 64 < BLOCK`) with unmeasured linear gain ramp
+        // (`!SPATIAL_STEREO`) changing gain on a non-fresh voice must match full render bit-for-bit.
+        let make_short = |discard_output: bool| {
+            let mut m = Mixer::new(MixerConfig {
+                sample_rate: 48_000,
+                buffer_size: 64,
+                real_voices: 4,
+                virtual_voices: 8,
+                ..MixerConfig::default()
+            });
+            m.discard_output = discard_output;
+            let mut root = filter_group(100, 0, "Attenuation");
+            root.mixer = 100;
+            root.enable_suspend = true;
+            root.suspend_threshold = 0.0001;
+            root.effects[0].gain = 1.0;
+            root.effects[0].gain_immediate = true;
+            m.configure_group(root).unwrap();
+            m.add_clip(1, Clip::new(2, 48_000, vec![0.00015; 4096 * 2]));
+            source_with(&mut m, 1, 1, |p| {
+                p.group = 100;
+                p.volume = 0.0;
+                p.flags = source_flags::LOOP;
+            });
+            play(&mut m, 1, command::PLAY, 0.0);
+            m.update_suspension();
+            // Advance one window so the voice is non-fresh at gain 0.0.
+            m.advance(64);
+            // Raise volume so a snapped gain at `last_w` would cross threshold, whereas the
+            // 128-frame linear ramp from 0.0 -> 0.8 stays below threshold across [64, 128).
+            source_with(&mut m, 1, 1, |p| {
+                p.group = 100;
+                p.volume = 0.8;
+                p.flags = source_flags::LOOP;
+            });
+            m
+        };
+        let mut r10 = make_short(false);
+        let mut f10 = make_short(true);
+        r10.advance(128);
+        f10.advance_virtual(128);
+        assert_eq!(
+            f10.group_nodes[&100].last_active,
+            r10.group_nodes[&100].last_active
+        );
+        assert_eq!(f10.group_nodes[&100].energy, r10.group_nodes[&100].energy);
+        assert_eq!(f10.source_state(1), r10.source_state(1));
     }
 
     #[test]
