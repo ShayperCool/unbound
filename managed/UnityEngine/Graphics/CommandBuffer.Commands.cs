@@ -128,7 +128,7 @@ namespace UnityEngine.Rendering
             internal int AttStart, AttCount, SubStart, SubCount;
         }
 
-        readonly List<Cmd> m_Commands = new List<Cmd>();
+        internal readonly List<Cmd> m_Commands = new List<Cmd>();
         List<Matrix4x4> m_Matrices;
         List<RenderTargetIdentifier> m_Targets;
         List<RenderTextureDescriptor> m_Descriptors;
@@ -140,7 +140,7 @@ namespace UnityEngine.Rendering
         List<CopyTextureArgs> m_CopyArgs;
         List<Color> m_ClearColors;
         List<Dictionary<int, object>> m_PropDicts;
-        int m_PropDictUsed;
+        internal int m_PropDictUsed;
 
         static readonly ulong[][] s_MrtHandles = NewMrtHandles();
         static readonly Color[][] s_ClearColorBuffers = NewClearColorBuffers();
@@ -464,7 +464,8 @@ namespace UnityEngine.Rendering
                     if (camera == null) return;
                     using var ctxScope = Unbound.Runtime.FrameBuilder.RentContext(camera);
                     using var itemsScope = Unbound.Runtime.FrameBuilder.RentDrawItems(out var items);
-                    renderer.CollectDraws(ctxScope.Context, items);
+                    using (Unbound.Runtime.FrameBuilder.SuspendListFilter())
+                        renderer.CollectDraws(ctxScope.Context, items);
                     ulong handle = material.Sync(profileDraw: false);
                     for (int i = 0; i < items.Count; i++)
                     {
@@ -737,8 +738,8 @@ namespace UnityEngine.Rendering
                     var callback = m_Ptrs[cmd.Int0];
                     var sourceTexture = Resolve(m_Targets[cmd.Int1], c);
                     var destination = Resolve(m_Targets[cmd.Int1 + 1], c) as RenderTexture;
-                    uint command = (uint)cmd.Int2, commandParam = (uint)cmd.Int3;
-                    uint commandFlags = (uint)BitConverter.SingleToInt32Bits(cmd.Vec.x);
+                    ulong packed = m_Ulongs[cmd.Int3];
+                    uint command = (uint)cmd.Int2, commandParam = (uint)packed, commandFlags = (uint)(packed >> 32);
                     var buffer = NativePlugins.RenderBufferPointer(destination, false);
                     if (sourceTexture != null && sourceTexture is not RenderTexture)
                     {

@@ -157,12 +157,40 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static ContextScope RentContext()
+        {
+            var context = s_ContextPool.Count > 0 ? s_ContextPool.Pop() : new CameraContext();
+            return new ContextScope(context);
+        }
+
         internal static ContextScope RentContext(Camera camera)
         {
             var context = s_ContextPool.Count > 0 ? s_ContextPool.Pop() : new CameraContext();
             FillContext(context, camera);
             return new ContextScope(context);
         }
+
+        internal readonly struct ListFilterSuspendScope : IDisposable
+        {
+            readonly RenderQueueRange? m_PrevRange;
+            readonly CameraContext.RendererListScratch m_PrevScratch;
+
+            internal ListFilterSuspendScope(bool _)
+            {
+                m_PrevRange = s_CollectingList;
+                m_PrevScratch = s_ActiveListScratch;
+                s_CollectingList = null;
+                s_ActiveListScratch = null;
+            }
+
+            public void Dispose()
+            {
+                s_CollectingList = m_PrevRange;
+                s_ActiveListScratch = m_PrevScratch;
+            }
+        }
+
+        internal static ListFilterSuspendScope SuspendListFilter() => new ListFilterSuspendScope(true);
 
         internal static DrawItemListScope RentDrawItems(out List<DrawItem> items)
         {
@@ -418,6 +446,7 @@ namespace Unbound.Runtime
             bool filterList = s_CollectingList.HasValue && s_ActiveListScratch != null;
             var filterRange = filterList ? s_CollectingList.Value : default;
             var filterTags = filterList ? s_ActiveListScratch.PassTags : null;
+            bool windPrepared = false;
             bool prepared = false;
             ulong meshHandle = 0;
             ulong texture = 0;
@@ -430,6 +459,13 @@ namespace Unbound.Runtime
                 var rawMaterial = i < materials.Length ? materials[i] : null;
                 if (filterList && rawMaterial != null && OutsideList(rawMaterial, rawMaterial.QueueForDraw(), filterRange, filterTags))
                     continue;
+                // PrepareSimpleWind updates the renderer's root property block before DrawnMaterial
+                // builds or refreshes the per-block material copy for the first kept submesh.
+                if (!windPrepared)
+                {
+                    windPrepared = true;
+                    SpeedTreeWindSystem.PrepareSimpleWind(renderer);
+                }
                 // A slot without a material, or whose material was destroyed, draws with the error
                 // material, a slot beyond the sub-meshes too (measured for mesh, skinned mesh, sprite
                 // and line renderers and a TextMesh's text: tests/projects/missingmaterial).
@@ -447,7 +483,6 @@ namespace Unbound.Runtime
                         ? sprite.transform.position : renderer.bounds.center;
                     distance = Distance(camera, center);
                     groups = GroupsOf(renderer, camera);
-                    SpeedTreeWindSystem.PrepareSimpleWind(renderer);
                     sortingLayer = SortingLayer.GetLayerValueFromID(renderer.m_SortingLayerID);
                     sortingOrder = renderer.m_SortingOrder;
                 }
@@ -1329,7 +1364,10 @@ namespace Unbound.Runtime
                                 bool trusted = Culler.TrustsBounds(renderer) || renderer is LineRenderer || renderer is TrailRenderer;
                                 var bounds = trusted ? renderer.CullingBounds : default;
                                 if (!splitCull.Sees(in bounds, goLayer, trusted)) continue;
-                                renderer.MarkRendered();
+                                // Suspend outer list filtering across MarkRendered so OnBecameVisible
+                                // callbacks that trigger nested built-in Camera.Render or DrawRenderer
+                                // do not inherit this shadow list's queue range or pass tags.
+                                using (SuspendListFilter()) renderer.MarkRendered();
                             }
                             try { renderer.CollectDraws(context, listItems); }
                             catch (Exception e) { Debug.LogException(e, renderer); }
@@ -1680,8 +1718,7 @@ namespace Unbound.Runtime
         /// <summary>Applies per-renderer baked lighting, probes, and wind to a draw's properties
         /// (shared by mesh-like renderers and <see cref="UnityEngine.VFX.VFXRenderer"/>).</summary>
         internal static Dictionary<int, object> ApplyRendererLighting(Renderer renderer, Material material,
-            Dictionary<int, object> properties, List<string> keywords, bool lightmaps, bool probes, bool proxyVolumes, bool srp,
-            bool reflectionProbes = true)
+            Dictionary<int, object> properties, List<string> keywords, bool lightmaps, bool probes, bool proxyVolumes, bool srp)
         {
             if (IsMeshLike(renderer))
             {
@@ -1689,8 +1726,7 @@ namespace Unbound.Runtime
                     properties = BakedLighting.Apply(renderer, properties, keywords, lightmaps, probes, proxyVolumes);
                 if (s_ShadowmaskLight != null)
                     properties = BakedLighting.ApplyShadowmask(renderer, s_ShadowmaskLight, lightmaps, properties, keywords);
-                if (reflectionProbes)
-                    properties = ReflectionProbe.Apply(renderer, properties, srp);
+                properties = ReflectionProbe.Apply(renderer, properties, srp);
                 properties = SpeedTreeWindSystem.Apply(renderer, material, properties);
             }
             else if (probes && renderer is UnityEngine.VFX.VFXRenderer && Compat.RenderingMeasured)
@@ -1705,7 +1741,7 @@ namespace Unbound.Runtime
         static void EmitDraw(in DrawItem item, ulong material, int pass, bool lightmaps = true, bool probes = true,
             Dictionary<int, object> extra = null, string extraKeyword = null, string extraKeyword2 = null, string extraKeyword3 = null,
             RenderDispatchContext dispatch = RenderDispatchContext.Unknown, bool srp = false, bool proxyVolumes = true,
-            int passes = 1, bool profileDraw = true, bool reflectionProbes = true)
+            int passes = 1, bool profileDraw = true)
         {
             using var pooled = DrawPropertyPool.Begin();
             Describe(item);
@@ -1713,7 +1749,7 @@ namespace Unbound.Runtime
             s_DrawKeywords.Clear();
             var properties = item.Properties;
             if (item.Renderer != null)
-                properties = ApplyRendererLighting(item.Renderer, item.Material, properties, s_DrawKeywords, lightmaps, probes, proxyVolumes, srp, reflectionProbes);
+                properties = ApplyRendererLighting(item.Renderer, item.Material, properties, s_DrawKeywords, lightmaps, probes, proxyVolumes, srp);
             else if (item.Lighting != null)
             {
                 var lighting = item.Lighting;
@@ -1721,8 +1757,7 @@ namespace Unbound.Runtime
                     properties = BakedLighting.ApplyLightmap(lighting.LightmapIndex, properties, s_DrawKeywords);
                 else if (probes && lighting.Probes == LightProbeUsage.BlendProbes)
                     properties = BakedLighting.ApplyProbes(lighting.Anchor != null ? lighting.Anchor.position : lighting.ProbePosition ?? item.Bounds.center, properties);
-                if (reflectionProbes)
-                    properties = ReflectionProbe.Apply(item.Bounds, lighting.Reflections, properties, srp);
+                properties = ReflectionProbe.Apply(item.Bounds, lighting.Reflections, properties, srp);
             }
             var rlm = item.Renderer != null ? item.Renderer.renderingLayerMask : item.RenderingLayerMask;
             properties = WithRenderingLayer(rlm, properties, srp);
@@ -2072,6 +2107,7 @@ namespace Unbound.Runtime
 
         internal static void CollectCameraItems(CameraContext context)
         {
+            using var suspendFilter = SuspendListFilter();
             s_Items.Clear();
             int mask = context.CullingMask;
             var culling = Culler.ForContext(context);
@@ -2149,7 +2185,7 @@ namespace Unbound.Runtime
                     // Visibility callbacks see this camera but keep the GL matrices set in pre-cull.
                     if (Compat.CameraSetupCurrentMeasured) Camera.Internal_SetCurrent(camera);
                 }
-                using var contextScope = RentContext(camera);
+                using var contextScope = RentContext();
                 var context = CullCamera(camera, contextScope.Context);
                 CollectCameraItems(context);
                 CollectProjectorDraws(context, s_Visible, s_Items);

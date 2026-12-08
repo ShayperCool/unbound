@@ -670,8 +670,12 @@ namespace UnityEngine.Rendering
 
         // ------------------------------------------------------------ drawing
 
-        public void DrawMesh(Mesh mesh, Matrix4x4 matrix, Material material, int submeshIndex, int shaderPass, MaterialPropertyBlock properties) =>
+        public void DrawMesh(Mesh mesh, Matrix4x4 matrix, Material material, int submeshIndex, int shaderPass, MaterialPropertyBlock properties)
+        {
+            if (mesh == null) throw new ArgumentNullException(nameof(mesh));
+            if (material == null) throw new ArgumentNullException(nameof(material));
             DrawMeshCommand(mesh, matrix, material, submeshIndex, shaderPass, SnapshotProperties(properties), 84);
+        }
 
         void DrawMeshCommand(Mesh mesh, Matrix4x4 matrix, Material material, int submeshIndex, int shaderPass, Dictionary<int, object> values, int size)
         {
@@ -1203,8 +1207,7 @@ namespace UnityEngine.Rendering
                 Int0 = AddPtr(callback),
                 Int1 = AddTargets(source, dest),
                 Int2 = (int)command,
-                Int3 = (int)commandParam,
-                Vec = new Vector4(BitConverter.Int32BitsToSingle((int)commandFlags), 0, 0, 0),
+                Int3 = AddUlong(commandParam | ((ulong)commandFlags << 32)),
             });
 
 #pragma warning disable 618

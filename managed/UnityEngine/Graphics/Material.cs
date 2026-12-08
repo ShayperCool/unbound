@@ -2107,7 +2107,12 @@ namespace UnityEngine
             if (!s_ScaleOffsetCache.TryGetValue(nameID, out var entry))
             {
                 var name = Shader.IdToName(nameID);
-                if (name != null && name.Length > 3 && name.EndsWith("_ST", StringComparison.Ordinal))
+                if (name == null)
+                {
+                    texture = 0;
+                    return false;
+                }
+                if (name.Length > 3 && name.EndsWith("_ST", StringComparison.Ordinal))
                 {
                     var baseName = name.Substring(0, name.Length - 3);
                     entry = (Shader.PropertyToID(baseName), baseName);

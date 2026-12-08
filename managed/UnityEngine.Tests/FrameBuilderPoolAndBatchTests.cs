@@ -73,17 +73,28 @@ namespace UnityEngine.Tests
                 cb.EnableKeyword(gk);
                 cb.SetKeyword(material, lk, true);
                 mpb.SetFloat(mpbValId, 99f);
+                int drawCmdIdx = cb.CommandCount;
                 cb.DrawMesh(mesh, Matrix4x4.identity, material, 0, 0, mpb);
                 // Mutating MPB after recording must not mutate the recorded snapshot.
                 mpb.SetFloat(mpbValId, -1f);
+                var recordedSnapshot = Assert.IsType<Dictionary<int, object>>(cb.m_Commands[drawCmdIdx].Obj2);
+                Assert.NotSame(mpb.m_Values, recordedSnapshot);
+                Assert.Equal(99f, (float)recordedSnapshot[mpbValId]);
+
+                // Invalid DrawMesh calls must not allocate or leak a pooled MPB snapshot.
+                int propDictUsedBeforeInvalid = cb.m_PropDictUsed;
+                Assert.Throws<ArgumentNullException>(() => cb.DrawMesh(null, Matrix4x4.identity, material, 0, 0, mpb));
+                Assert.Throws<ArgumentNullException>(() => cb.DrawMesh(mesh, Matrix4x4.identity, null, 0, 0, mpb));
+                Assert.Equal(propDictUsedBeforeInvalid, cb.m_PropDictUsed);
 
                 int countBefore = cb.CommandCount;
                 int sizeBefore = cb.sizeInBytes;
                 Assert.True(countBefore > 0);
                 Assert.True(sizeBefore > 0);
 
-                // Execute twice without Clear(): second execution must still see recorded state.
+                // Execute twice without Clear(): second execution must still see recorded state and 99f snapshot.
                 Graphics.ExecuteCommandBuffer(cb);
+                Assert.Equal(99f, (float)recordedSnapshot[mpbValId]);
                 Assert.Equal(4.25f, Shader.GetGlobalFloat(floatId));
                 Assert.Equal(7, Shader.GetGlobalInt(intId));
                 Assert.Equal(19, Shader.GetGlobalInteger(integerId));
@@ -96,6 +107,7 @@ namespace UnityEngine.Tests
                 Shader.SetGlobalFloat(floatId, 0f);
                 Shader.DisableKeyword(globalKw);
                 Graphics.ExecuteCommandBuffer(cb);
+                Assert.Equal(99f, (float)recordedSnapshot[mpbValId]);
                 Assert.Equal(4.25f, Shader.GetGlobalFloat(floatId));
                 Assert.True(Shader.IsKeywordEnabled(globalKw));
                 Assert.Equal(countBefore, cb.CommandCount);
@@ -667,6 +679,189 @@ namespace UnityEngine.Tests
                 RendererLists.EndFrame();
                 data.Dispose();
                 Object.DestroyImmediate(cam.gameObject);
+            }
+        }
+
+        [Fact]
+        public void AddMeshDraws_PreparesSimpleWindBeforeDrawnMaterialOnSubmeshZero()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var camGo = new GameObject("WindCam");
+            var cam = camGo.AddComponent<Camera>();
+            camGo.transform.position = new Vector3(0f, 0f, -10f);
+            var windGo = new GameObject("DirWind");
+            var zone = windGo.AddComponent<WindZone>();
+            zone.mode = WindZoneMode.Directional;
+            zone.windMain = 2f;
+            var treeGo = new GameObject("StandaloneWindTree");
+            var mesh = new Mesh
+            {
+                vertices = new[] { Vector3.zero, Vector3.up, Vector3.right },
+                triangles = new[] { 0, 1, 2 },
+            };
+            mesh.RecalculateBounds();
+            var shader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"PoolTest/TreeWind\" { Properties { _Wind (\"Wind\", Vector) = (0,0,0,0) } SubShader { Pass { } } }");
+            var material = new Material(shader);
+            var mf = treeGo.AddComponent<MeshFilter>();
+            mf.sharedMesh = mesh;
+            var mr = treeGo.AddComponent<MeshRenderer>();
+            mr.sharedMaterial = material;
+            treeGo.AddComponent<Tree>();
+
+            try
+            {
+                using var ctxScope = FrameBuilder.RentContext(cam);
+                using var itemsScope = FrameBuilder.RentDrawItems(out var items);
+
+                // Frame 1: PrepareSimpleWind must run before DrawnMaterial so submesh 0 gets _Wind immediately.
+                FrameBuilder.AddMeshDraws(mr, mesh, treeGo.transform.localToWorldMatrix, Color.white, ctxScope.Context, items);
+                Assert.Single(items);
+                var wind1 = items[0].Material.GetVector("_Wind");
+                Assert.NotEqual(Vector4.zero, wind1);
+
+                // Frame 2: when WindZone changes, submesh 0 must reflect the new _Wind (not lag by a frame).
+                zone.windMain = 5f;
+                items.Clear();
+                FrameBuilder.AddMeshDraws(mr, mesh, treeGo.transform.localToWorldMatrix, Color.white, ctxScope.Context, items);
+                Assert.Single(items);
+                var wind2 = items[0].Material.GetVector("_Wind");
+                Assert.True(wind2.magnitude > wind1.magnitude * 1.5f, $"Expected updated _Wind on submesh 0: wind1={wind1}, wind2={wind2}");
+            }
+            finally
+            {
+                Object.DestroyImmediate(treeGo);
+                Object.DestroyImmediate(windGo);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(shader);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        sealed class NestedCollectOnVisible : MonoBehaviour
+        {
+            internal Camera NestedCamera;
+            internal int CollectedCount = -1;
+
+            void OnBecameVisible()
+            {
+                if (NestedCamera == null || CollectedCount >= 0) return;
+                using var nestedCtx = FrameBuilder.RentContext(NestedCamera);
+                FrameBuilder.CollectCameraItems(nestedCtx.Context);
+                CollectedCount = FrameBuilder.CollectedItemsForTests.Count;
+            }
+        }
+
+        [Fact]
+        public void DrawRendererList_SuspendsFilterAcrossMarkRenderedForNestedBuiltInCollect()
+        {
+            var outerCamGo = new GameObject("OuterShadowCam");
+            var outerCam = outerCamGo.AddComponent<Camera>();
+            outerCamGo.transform.position = new Vector3(0f, 0f, -10f);
+
+            var nestedCamGo = new GameObject("NestedBuiltInCam");
+            var nestedCam = nestedCamGo.AddComponent<Camera>();
+            nestedCamGo.transform.position = new Vector3(0f, 0f, -10f);
+            nestedCam.cullingMask = 1 << 9;
+
+            var mesh = new Mesh
+            {
+                vertices = new[] { new Vector3(-0.5f, -0.5f, 0f), new Vector3(0f, 0.5f, 0f), new Vector3(0.5f, -0.5f, 0f) },
+                triangles = new[] { 0, 1, 2 },
+            };
+            mesh.RecalculateBounds();
+            var opaqueShader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"PoolTest/OpaqueCaster\" { SubShader { Pass { Tags { \"LightMode\"=\"ShadowCaster\" } } } }");
+            var transparentShader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"PoolTest/TransparentOnly\" { SubShader { Tags { \"Queue\"=\"Transparent\" } Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }");
+            var opaqueMat = new Material(opaqueShader) { renderQueue = 2000 };
+            var transparentMat = new Material(transparentShader) { renderQueue = 3000 };
+
+            var casterGo = new GameObject("ShadowCasterTrigger");
+            casterGo.layer = 8;
+            casterGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var casterMr = casterGo.AddComponent<MeshRenderer>();
+            casterMr.sharedMaterial = opaqueMat;
+            var trigger = casterGo.AddComponent<NestedCollectOnVisible>();
+            trigger.NestedCamera = nestedCam;
+
+            var nestedGo = new GameObject("NestedTransparentObj");
+            nestedGo.layer = 9;
+            nestedGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var nestedMr = nestedGo.AddComponent<MeshRenderer>();
+            nestedMr.sharedMaterial = transparentMat;
+
+            var data = new CullingData { Camera = outerCam };
+            try
+            {
+                data.Renderers.Add(casterMr);
+                data.Visible.Add(casterMr);
+                data.Parameters.cullingMask = 1u << 8;
+                data.Parameters.origin = outerCamGo.transform.position;
+                data.Parameters.cullingMatrix = outerCam.projectionMatrix * outerCam.worldToCameraMatrix;
+
+                var passNames = new List<ShaderTagId> { new ShaderTagId("ShadowCaster") };
+                var drawing = new DrawingSettings(passNames[0], new SortingSettings(outerCam));
+                // Restrict the outer shadow list to opaque queues only (0..2500).
+                var filtering = new FilteringSettings(RenderQueueRange.opaque) { layerMask = 1 << 8 };
+
+                FrameBuilder.DrawRendererList(data, drawing, filtering, passNames, shadows: ShadowObjectsFilter.AllObjects);
+                GfxStream.Flush();
+
+                // The nested built-in CollectCameraItems invoked from OnBecameVisible must NOT inherit
+                // the outer shadow list's opaque queue range or ShadowCaster pass filter.
+                Assert.Equal(1, trigger.CollectedCount);
+            }
+            finally
+            {
+                GfxStream.Flush();
+                data.Dispose();
+                Object.DestroyImmediate(casterGo);
+                Object.DestroyImmediate(nestedGo);
+                Object.DestroyImmediate(outerCamGo);
+                Object.DestroyImmediate(nestedCamGo);
+                Object.DestroyImmediate(opaqueMat);
+                Object.DestroyImmediate(transparentMat);
+                Object.DestroyImmediate(opaqueShader);
+                Object.DestroyImmediate(transparentShader);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Fact]
+        public void Material_ScaleOffsetCache_DoesNotPoisonUnregisteredPropertyId()
+        {
+            var shader = UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"PoolTest/ScaleOffsetCache\" { Properties { _FreshCacheTex (\"Tex\", 2D) = \"white\" {} } SubShader { Pass { } } }");
+            var material = new Material(shader);
+            var probeMaterial = new Material(shader);
+            try
+            {
+                // Pick the next sequential ID that Shader.PropertyToID will assign to a brand-new _ST name.
+                int probeBefore = Shader.PropertyToID("_FreshCacheProbe_" + Guid.NewGuid().ToString("N"));
+                int nextId = probeBefore + 1;
+                Assert.Null(Shader.IdToName(nextId));
+
+                // Querying SetVector/HasVector on the unregistered ID must not cache a negative entry for it.
+                Assert.False(material.HasVector(nextId));
+                probeMaterial.SetVector(nextId, new Vector4(1f, 1f, 0f, 0f));
+
+                string baseName = "_FreshCacheTex_" + Guid.NewGuid().ToString("N");
+                string stName = baseName + "_ST";
+                int stId = Shader.PropertyToID(stName);
+                Assert.Equal(nextId, stId);
+
+                int baseId = Shader.PropertyToID(baseName);
+                material.SetTexture(baseId, Texture2D.whiteTexture);
+                var expectedSt = new Vector4(3f, 4f, 0.25f, 0.75f);
+                material.SetVector(stId, expectedSt);
+                Assert.Equal(new Vector2(3f, 4f), material.GetTextureScale(baseId));
+                Assert.Equal(new Vector2(0.25f, 0.75f), material.GetTextureOffset(baseId));
+                Assert.Equal(expectedSt, material.GetVector(stId));
+            }
+            finally
+            {
+                Object.DestroyImmediate(probeMaterial);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(shader);
             }
         }
     }
