@@ -12339,4 +12339,523 @@ mod tests {
         assert!(renderer.white_draw_uniform.is_none());
         assert!(renderer.draw_color_uniforms.is_empty());
     }
+
+    #[test]
+    fn staging_ring_rounded_size_class_guard_and_unused_return() {
+        let Some((renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let mb = 1024 * 1024u64;
+        assert_eq!(
+            staging::rounded_buffer_size(100, 256 * 1024, 256 * mb),
+            256 * 1024
+        );
+        assert_eq!(
+            staging::rounded_buffer_size(512 * 1024, 256 * 1024, 256 * mb),
+            512 * 1024
+        );
+        // Above 1 MiB, uses 1 MiB steps + ~6.25% headroom rather than doubling to 32 MiB.
+        assert_eq!(
+            staging::rounded_buffer_size(21 * mb, 256 * 1024, 256 * mb),
+            23 * mb
+        );
+
+        let mut ring = staging::StagingRing::default();
+        // Acquire a 4 MiB chunk and return it unused; verify it returns directly to the free pool.
+        let big = ring
+            .acquire(&renderer.device, 4 * mb, 1)
+            .expect("acquire 4 MiB chunk");
+        let (buf, size, last_used) = big.into_parts();
+        assert!(size >= 4 * mb && size < 8 * mb);
+        ring.return_mapped_unused(staging::AcquiredChunk::from_parts(buf, size, last_used));
+        let allocs_after_big = ring.allocations();
+
+        // A small 16 KiB upload must NOT steal the 4 MiB chunk (4x size-class guard).
+        let small = ring
+            .acquire(&renderer.device, 16 * 1024, 2)
+            .expect("acquire small chunk");
+        assert!(
+            small.buffer.size() <= 1024 * 1024,
+            "small acquire stole oversized chunk of {} bytes",
+            small.buffer.size()
+        );
+        assert_eq!(ring.allocations(), allocs_after_big + 1);
+        ring.return_mapped_unused(small);
+
+        // Next 4 MiB acquire reuses the returned 4 MiB chunk with zero new allocations.
+        let big2 = ring
+            .acquire(&renderer.device, 4 * mb, 3)
+            .expect("reuse 4 MiB chunk");
+        assert_eq!(ring.allocations(), allocs_after_big + 1);
+        ring.return_mapped_unused(big2);
+    }
+
+    #[test]
+    fn mapped_uniform_streaming_rollover_readback_and_idle_shrink() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let program = unbound_shaders::Compiled {
+            vertex: String::new(),
+            fragment: String::new(),
+            vertex_entry: String::new(),
+            fragment_entry: String::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniform_size: 256,
+            uniform_bindings: vec![unbound_shaders::UniformBinding {
+                offset: 0,
+                size: 256,
+            }],
+            uniforms: vec![unbound_shaders::Uniform {
+                name: "_Val".into(),
+                offset: 0,
+                rows: 4,
+                columns: 1,
+                count: 1,
+                stride: 0,
+                scalar: unbound_shaders::Scalar::Float,
+                unread: false,
+            }],
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            blocks: Vec::new(),
+            extra_vertex_inputs: false,
+            vertex_inputs: false,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+        };
+        let pid = renderer
+            .compiled
+            .register_compiled_for_test(&renderer.device, program);
+        let material = owned::Material::default();
+        let lab = crate::shaderlab::ShaderLab::default();
+        let block = renderer
+            .compiled
+            .material_block(pid, &material, &lab, false);
+        let globals = Vec::new();
+        let globals_index = owned::NameIndex::default();
+        let size = |_: PropName| None;
+        let cb = |_: PropName| None;
+        let ident = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+
+        // Force rollover across >256 KiB staging chunk: 1200 draws * 256 B = 307,200 B.
+        renderer.compiled.begin_frame();
+        let mut expected_samples = Vec::new();
+        for i in 0..1200u32 {
+            let ov = vec![(
+                PropName::from("_Val"),
+                owned::PropertyValue::Vector([i as f32, (i * 2) as f32, 3.5, 4.25]),
+            )];
+            let values = compiled::DrawValues {
+                gizmo_draw: false,
+                default_rendering_layer: 1,
+                color: [1.0; 4],
+                sprite_color: [1.0; 4],
+                model: ident,
+                view: ident,
+                proj: ident,
+                gpu_proj: ident,
+                flipped: false,
+                reversed_z: true,
+                camera_view: ident,
+                camera_proj: ident,
+                camera_clip_planes: None,
+                screen: [64.0, 64.0],
+                time: 1.0,
+                linear: false,
+                material: &material,
+                overrides: &ov,
+                hidden: None,
+                lab: &lab,
+                globals: &globals,
+                globals_index: &globals_index,
+                globals_revision: 1,
+                textures_generation: 1,
+                main_texture_handle: 0,
+                texture_size: &size,
+                constant_buffer: &cb,
+                instance: None,
+                instance_empty: false,
+                element: None,
+            };
+            renderer.compiled.ensure_mapped_chunk(pid, |bytes| {
+                renderer
+                    .staging_ring
+                    .acquire(&renderer.device, bytes, 1)
+                    .map(|c| c.into_parts())
+            });
+            let offs = renderer
+                .compiled
+                .push_with_hints(pid, &values, Some(&block), 1, false);
+            if i == 0 || i == 1023 || i == 1024 || i == 1199 {
+                expected_samples.push((
+                    offs.offsets[0] as u64,
+                    [i as f32, (i * 2) as f32, 3.5, 4.25],
+                ));
+            }
+        }
+        let draws_buf = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test draws"),
+            size: 256,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_buf = renderer
+            .compiled
+            .prepare_buffers_and_groups(&renderer.device, &draws_buf, 1, 256)
+            .expect("uniform buffer created")
+            .clone();
+        let upload = renderer.compiled.take_mapped_upload();
+        assert!(
+            upload.chunks.len() >= 2,
+            "expected multi-chunk rollover, got {} chunk(s)",
+            upload.chunks.len()
+        );
+        assert!(!upload.has_fallback);
+        assert!(renderer.compiled.data_bytes().is_empty());
+        let readback = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test uniform readback"),
+            size: uniform_buf.size(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = renderer
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        for c in &upload.chunks {
+            encoder.copy_buffer_to_buffer(&c.buffer, 0, &uniform_buf, c.dst_offset, c.written);
+            encoder.copy_buffer_to_buffer(&c.buffer, 0, &readback, c.dst_offset, c.written);
+        }
+        renderer.queue.submit([encoder.finish()]);
+        for c in upload.chunks {
+            renderer
+                .staging_ring
+                .recycle(staging::AcquiredChunk::from_parts(
+                    c.buffer,
+                    c.size,
+                    c.last_used_frame,
+                ));
+        }
+        for (buf, sz, last) in upload.unused_mapped {
+            renderer
+                .staging_ring
+                .return_mapped_unused(staging::AcquiredChunk::from_parts(buf, sz, last));
+        }
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let view = slice.get_mapped_range().unwrap();
+        for (off, want) in expected_samples {
+            let got: [f32; 4] = *bytemuck::from_bytes(&view[off as usize..off as usize + 16]);
+            assert_eq!(got, want, "uniform readback mismatch at offset {off}");
+        }
+        drop(view);
+        readback.unmap();
+
+        // Inflate buffer > 4 MiB, then run 65 tiny batches and verify idle shrink triggers.
+        renderer.compiled.begin_frame();
+        let big_draws = 18_000u32; // ~4.6 MiB
+        for i in 0..big_draws {
+            let ov = vec![(
+                PropName::from("_Val"),
+                owned::PropertyValue::Vector([i as f32, 0.0, 0.0, 1.0]),
+            )];
+            let values = compiled::DrawValues {
+                gizmo_draw: false,
+                default_rendering_layer: 1,
+                color: [1.0; 4],
+                sprite_color: [1.0; 4],
+                model: ident,
+                view: ident,
+                proj: ident,
+                gpu_proj: ident,
+                flipped: false,
+                reversed_z: true,
+                camera_view: ident,
+                camera_proj: ident,
+                camera_clip_planes: None,
+                screen: [64.0, 64.0],
+                time: 1.0,
+                linear: false,
+                material: &material,
+                overrides: &ov,
+                hidden: None,
+                lab: &lab,
+                globals: &globals,
+                globals_index: &globals_index,
+                globals_revision: 1,
+                textures_generation: 1,
+                main_texture_handle: 0,
+                texture_size: &size,
+                constant_buffer: &cb,
+                instance: None,
+                instance_empty: false,
+                element: None,
+            };
+            renderer
+                .compiled
+                .push_with_hints(pid, &values, Some(&block), 1, false);
+        }
+        let peak_size = renderer
+            .compiled
+            .prepare_buffers_and_groups(&renderer.device, &draws_buf, 1, 256)
+            .expect("big uniform buffer")
+            .size();
+        assert!(peak_size >= 4 * 1024 * 1024);
+
+        let mut shrunk_size = peak_size;
+        for batch in 0..65u64 {
+            renderer.compiled.begin_frame();
+            let values = compiled::DrawValues {
+                gizmo_draw: false,
+                default_rendering_layer: 1,
+                color: [1.0; 4],
+                sprite_color: [1.0; 4],
+                model: ident,
+                view: ident,
+                proj: ident,
+                gpu_proj: ident,
+                flipped: false,
+                reversed_z: true,
+                camera_view: ident,
+                camera_proj: ident,
+                camera_clip_planes: None,
+                screen: [64.0, 64.0],
+                time: batch as f32,
+                linear: false,
+                material: &material,
+                overrides: &[],
+                hidden: None,
+                lab: &lab,
+                globals: &globals,
+                globals_index: &globals_index,
+                globals_revision: 1,
+                textures_generation: 1,
+                main_texture_handle: 0,
+                texture_size: &size,
+                constant_buffer: &cb,
+                instance: None,
+                instance_empty: false,
+                element: None,
+            };
+            renderer
+                .compiled
+                .push_with_hints(pid, &values, Some(&block), 1, false);
+            shrunk_size = renderer
+                .compiled
+                .prepare_buffers_and_groups(&renderer.device, &draws_buf, 1, 256)
+                .expect("shrunk uniform buffer")
+                .size();
+        }
+        assert!(
+            shrunk_size < peak_size / 2,
+            "expected idle shrink from {peak_size}, got {shrunk_size}"
+        );
+    }
+
+    #[test]
+    fn pass_item_pool_reuses_and_caps_across_frames() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        // Seed one allocated Vec<PassItem> and verify open_pass pops it and encode() recycles it
+        // back into pass_item_pool across multiple frames without losing capacity.
+        renderer.pass_item_pool.push_back(Vec::with_capacity(32));
+        for _ in 0..3 {
+            let mut b = CommandBatch::new();
+            b.push(Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 0,
+                fixed_game_view: false,
+            });
+            b.push(Command::Clear {
+                flags: 3,
+                color: [0.1, 0.2, 0.3, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            });
+            b.push(Command::EndFrame);
+            renderer.execute(b);
+            assert_eq!(renderer.pass_item_pool.len(), 1);
+            assert!(
+                renderer.pass_item_pool[0].capacity() >= 32,
+                "expected pooled Vec<PassItem> capacity to survive frame reuse"
+            );
+            assert!(renderer.passes_scratch.is_empty());
+        }
+        assert!(renderer.pass_item_pool.len() <= MAX_POOLED_PASS_ITEMS);
+    }
+
+    #[test]
+    fn fast_texture_bind_group_overrides_and_invalidation() {
+        let ov_a = vec![
+            (PropName::from("_Float"), owned::PropertyValue::Float(1.0)),
+            (
+                PropName::from("_Lightmap"),
+                owned::PropertyValue::Texture {
+                    handle: 101,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            ),
+        ];
+        let ov_b = vec![
+            (PropName::from("_Float"), owned::PropertyValue::Float(2.0)),
+            (
+                PropName::from("_Lightmap"),
+                owned::PropertyValue::Texture {
+                    handle: 101,
+                    st: [2.0, 2.0, 0.0, 0.0],
+                },
+            ),
+        ];
+        let ov_c = vec![(
+            PropName::from("_Lightmap"),
+            owned::PropertyValue::Texture {
+                handle: 202,
+                st: [1.0, 1.0, 0.0, 0.0],
+            },
+        )];
+        assert_eq!(texture_overrides_hash(&[], false, 0), 0);
+        assert_eq!(
+            texture_overrides_hash(&ov_a, true, 0),
+            texture_overrides_hash(&ov_b, true, 0),
+            "non-texture overrides and st must not split texture bind group hash"
+        );
+        assert_ne!(
+            texture_overrides_hash(&ov_a, true, 0),
+            texture_overrides_hash(&ov_c, true, 0)
+        );
+        assert_ne!(
+            texture_overrides_hash(&ov_a, true, 0),
+            texture_overrides_hash(&ov_a, true, 55)
+        );
+        let expected = [(PropName::from("_Lightmap"), 101u64)];
+        assert!(texture_overrides_match(&ov_a, true, &expected));
+        assert!(texture_overrides_match(&ov_b, true, &expected));
+        assert!(!texture_overrides_match(&ov_c, true, &expected));
+        assert!(!texture_overrides_match(&[], false, &expected));
+        assert!(texture_overrides_match(&[], false, &[]));
+    }
+
+    #[test]
+    fn transient_gpu_caches_evict_idle_and_preserve_bound_grabs() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let dummy_tex = |label: &'static str| {
+            renderer.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        renderer
+            .feedback_copies
+            .insert(9001, (dummy_tex("fb"), wgpu::MetalPackedFormat::None, 1));
+        let repack = dummy_tex("repack");
+        let repack_view = repack.create_view(&wgpu::TextureViewDescriptor::default());
+        renderer.repack_textures.push((
+            RepackTexture {
+                texture: repack,
+                native_packed: wgpu::MetalPackedFormat::None,
+                target: repack_view,
+                alternate: None,
+            },
+            1,
+        ));
+        let grab_idle = 9002u64;
+        let grab_bound = 9003u64;
+        for h in [grab_idle, grab_bound] {
+            renderer.apply(Upload::UploadTexture(
+                h,
+                owned::Texture {
+                    width: 4,
+                    height: 4,
+                    format: 0,
+                    mip_count: 1,
+                    data: vec![0u8; 4 * 4 * 4],
+                    filter_mode: 1,
+                    wrap_u: 1,
+                    wrap_v: 1,
+                    wrap_w: 0,
+                    aniso_level: 0,
+                    render_target: false,
+                    random_write: false,
+                    auto_generate_mips: false,
+                    defer_mips: false,
+                    retain_resolve: false,
+                    bind_ms: false,
+                    depth_compare: None,
+                    samples: 1,
+                    depth_bits: 0,
+                    layers: 1,
+                    dimension: 2,
+                    logical: None,
+                    screen_order: false,
+                    blue_first: false,
+                    packed: 0,
+                },
+            ));
+            renderer.grab_last_frame.insert(h, 1);
+        }
+        Arc::make_mut(&mut renderer.globals).push((
+            PropName::from("_BoundGrab"),
+            owned::PropertyValue::Texture {
+                handle: grab_bound,
+                st: [1.0, 1.0, 0.0, 0.0],
+            },
+        ));
+        // Advance to frame 180 (multiple of 60, past both TRANSIENT_GPU_CACHE_IDLE_FRAMES and GRAB_TEXTURE_IDLE_FRAMES).
+        renderer.frame_number = 179;
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 16,
+                    screen_height: 16,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::EndFrame,
+            ]
+            .into(),
+        );
+        assert!(renderer.feedback_copies.is_empty());
+        assert!(renderer.repack_textures.is_empty());
+        assert!(
+            !renderer.textures.contains_key(&grab_idle),
+            "idle unbound grab texture must be evicted"
+        );
+        assert!(
+            renderer.textures.contains_key(&grab_bound),
+            "grab texture still bound in globals must be preserved"
+        );
+    }
 }

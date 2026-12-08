@@ -1475,6 +1475,82 @@ impl CompiledPrograms {
         Some(id)
     }
 
+    #[cfg(test)]
+    pub fn register_compiled_for_test(&mut self, device: &wgpu::Device, program: Compiled) -> u32 {
+        let program = Arc::new(program);
+        let entry = |binding: u32, size: u64| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: std::num::NonZeroU64::new(size.max(16)),
+            },
+            count: None,
+        };
+        let mut uniform_entries = Vec::new();
+        uniform_entries.push(entry(
+            0,
+            program
+                .uniform_bindings
+                .first()
+                .map_or(program.uniform_size.max(16) as u64, |b| b.size as u64),
+        ));
+        uniform_entries.push(entry(1, 16));
+        for (i, b) in program.uniform_bindings.iter().enumerate().skip(1) {
+            uniform_entries.push(entry(i as u32 + 1, b.size as u64));
+        }
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("test uniforms"),
+            entries: &uniform_entries,
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("test textures"),
+            entries: &[],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("test layout"),
+            bind_group_layouts: &[Some(&uniform_layout), Some(&texture_layout)],
+            immediate_size: 0,
+        });
+        let plan: Vec<Source> = program
+            .uniforms
+            .iter()
+            .map(|u| Source::of(&u.name))
+            .collect();
+        let bindings = ProgramBindings::of(&program, &plan);
+        let shader_src = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test module"),
+            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
+        });
+        let gpu = ProgramGpu {
+            shader: "Test/Dummy".into(),
+            plan,
+            bindings,
+            buffer_names: Vec::new(),
+            vertex_inputs: false,
+            sprite_color: false,
+            dots: super::dots::DotsLayout::of(&program),
+            vertex: module.clone(),
+            fragment: module,
+            native_stages: None,
+            depthless: None,
+            program,
+            uniform_layout,
+            uniform_group: None,
+            texture_layout,
+            buffer_layout: None,
+            layout,
+            pipelines: HashMap::default(),
+            last_pipelines: [None, None],
+        };
+        let id = self.programs.len() as u32;
+        self.programs.push(gpu);
+        self.used_mask.push(false);
+        id
+    }
+
     /// The shader compiler (compute kernels compile through it too); none when shaders cannot
     /// compile on this machine.
     pub fn compiler(&mut self) -> Option<&mut ShaderCompiler> {
@@ -1774,7 +1850,6 @@ impl CompiledPrograms {
         let total = self.caches.total_len();
         if total > 0 {
             self.last_batch_bytes = total;
-            self.recent_max_bytes = self.recent_max_bytes.max(total);
         }
         let mut chunks = std::mem::take(&mut self.caches.mapped_finished);
         let mut unused_mapped = std::mem::take(&mut self.caches.mapped_unused);
@@ -1948,23 +2023,30 @@ impl CompiledPrograms {
         let mut invalidated = draws_gen != self.last_draws_gen;
         let should_shrink = self.buffer.as_ref().is_some_and(|b| {
             let sz = b.size();
-            if sz > UNIFORM_BUFFER_SHRINK_MIN_BYTES
-                && sz > self.recent_max_bytes.max(bytes).saturating_mul(2)
-            {
+            if sz > UNIFORM_BUFFER_SHRINK_MIN_BYTES && sz > bytes.saturating_mul(2) {
+                self.recent_max_bytes = self.recent_max_bytes.max(bytes);
                 self.oversized_batches += 1;
                 if self.oversized_batches >= UNIFORM_BUFFER_SHRINK_BATCHES {
                     self.oversized_batches = 0;
-                    self.recent_max_bytes = bytes;
                     return true;
                 }
             } else {
                 self.oversized_batches = 0;
+                self.recent_max_bytes = 0;
             }
             false
         });
         if self.buffer.as_ref().is_none_or(|b| b.size() < bytes) || should_shrink {
-            let alloc_size =
-                super::executor::staging::rounded_buffer_size(bytes, DRAW_SLOT * 64, max_size);
+            let target_bytes = if should_shrink {
+                self.recent_max_bytes.max(bytes)
+            } else {
+                bytes
+            };
+            let alloc_size = super::executor::staging::rounded_buffer_size(
+                target_bytes,
+                DRAW_SLOT * 64,
+                max_size,
+            );
             self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("unbound program uniforms"),
                 size: alloc_size,
@@ -1973,7 +2055,7 @@ impl CompiledPrograms {
             }));
             self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
             self.oversized_batches = 0;
-            self.recent_max_bytes = bytes;
+            self.recent_max_bytes = 0;
             invalidated = true;
         }
         if invalidated {
@@ -6876,6 +6958,257 @@ mod tests {
             a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0, 0, 0, 0, b[0], b[1], b[2], b[3],
         ]
     };
+
+    #[test]
+    fn write_array_at_bulk_matches_scalar_oracle_across_shapes() {
+        fn oracle(u: &Uniform, offset: usize, components: u32, data: &[f32], out: &mut [u8]) {
+            let mut put = |at: usize, x: f32| {
+                if at + 4 > out.len() {
+                    return;
+                }
+                let bytes = match u.scalar {
+                    Scalar::Float => x.to_le_bytes(),
+                    Scalar::Int => (x as i32).to_le_bytes(),
+                    Scalar::Uint => (x as u32).to_le_bytes(),
+                };
+                out[at..at + 4].copy_from_slice(&bytes);
+            };
+            if components == 0 {
+                for (i, x) in data.iter().enumerate() {
+                    put(offset + i * 4, *x);
+                }
+                return;
+            }
+            let n = components as usize;
+            let (rows, columns) = (u.rows.max(1) as usize, u.columns.max(1) as usize);
+            let count = (u.count as usize).min(data.len() / n);
+            for i in 0..count {
+                let element = &data[i * n..(i + 1) * n];
+                let base = offset + i * u.stride as usize;
+                for c in 0..columns {
+                    for r in 0..rows {
+                        if let Some(x) = element.get(c * 4 + r) {
+                            put(base + c * 16 + r * 4, *x);
+                        }
+                    }
+                }
+            }
+        }
+
+        let data: Vec<f32> = (0..128).map(|i| i as f32 * 1.25 - 10.5).collect();
+        let cases: &[(u32, u32, u32, u32, u32, Scalar, usize, usize)] = &[
+            // (components, rows, cols, count, stride, scalar, offset, out_len)
+            (0, 1, 1, 16, 4, Scalar::Float, 8, 96),
+            (0, 1, 1, 16, 4, Scalar::Float, 8, 22),
+            (4, 4, 1, 6, 16, Scalar::Float, 16, 128),
+            (4, 4, 1, 6, 16, Scalar::Float, 16, 52),
+            (16, 4, 4, 4, 64, Scalar::Float, 0, 256),
+            (16, 4, 4, 4, 64, Scalar::Float, 0, 108),
+            (1, 1, 1, 8, 4, Scalar::Float, 4, 64),
+            (4, 3, 1, 5, 16, Scalar::Float, 0, 96),
+            (16, 3, 4, 3, 64, Scalar::Float, 0, 180),
+            (4, 4, 1, 4, 32, Scalar::Float, 0, 128),
+            (4, 4, 1, 4, 16, Scalar::Int, 0, 64),
+            (4, 4, 1, 4, 16, Scalar::Uint, 0, 64),
+        ];
+        for &(components, rows, columns, count, stride, scalar, offset, out_len) in cases {
+            let u = Uniform {
+                name: "_Arr".into(),
+                offset: offset as u32,
+                rows,
+                columns,
+                count,
+                stride,
+                scalar,
+                unread: false,
+            };
+            let mut got = vec![0xAAu8; out_len];
+            let mut expected = vec![0xAAu8; out_len];
+            write_array_at(&u, offset, components, &data, got.as_mut_slice());
+            oracle(&u, offset, components, &data, expected.as_mut_slice());
+            assert_eq!(
+                got, expected,
+                "write_array_at mismatch for comp={components} {rows}x{columns} count={count} stride={stride} {scalar:?} off={offset} len={out_len}"
+            );
+        }
+    }
+
+    #[test]
+    fn override_bits_prefilter_matches_targets_and_skips_buffers() {
+        let program = Compiled {
+            vertex: String::new(),
+            fragment: String::new(),
+            vertex_entry: String::new(),
+            fragment_entry: String::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniform_size: 64,
+            uniform_bindings: vec![unbound_shaders::UniformBinding {
+                offset: 0,
+                size: 64,
+            }],
+            uniforms: vec![uniform("_Gain", 0, 1, 1), uniform("_MainTex_ST", 16, 4, 1)],
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            blocks: Vec::new(),
+            extra_vertex_inputs: false,
+            vertex_inputs: false,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+        };
+        let plan: Vec<Source> = program
+            .uniforms
+            .iter()
+            .map(|u| Source::of(&u.name))
+            .collect();
+        let layout = ProgramBindings::of(&program, &plan);
+        for &prop in layout.override_targets.keys() {
+            let bidx = (prop.id() as usize) & 511;
+            assert_ne!(
+                (layout.override_bits[bidx >> 6] >> (bidx & 63)) & 1,
+                0,
+                "override_bits missing bit for {}",
+                prop.as_str()
+            );
+        }
+        let material = Material::default();
+        let lab = ShaderLab::default();
+        let block = material_block(&program, &plan, &layout, &material, &lab, false);
+        let globals = Vec::new();
+        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let size = |_: PropName| None;
+        let cb = |_: PropName| None;
+        let ident = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let overrides = vec![
+            (PropName::from("_UnusedBuffer"), PropertyValue::Buffer(77)),
+            (PropName::from("_UnusedScalar"), PropertyValue::Float(99.0)),
+            (PropName::from("_Gain"), PropertyValue::Float(3.5)),
+            (
+                PropName::from("_MainTex"),
+                PropertyValue::Texture {
+                    handle: 1,
+                    st: [2.0, 3.0, 0.25, 0.75],
+                },
+            ),
+        ];
+        let values = DrawValues {
+            gizmo_draw: false,
+            default_rendering_layer: 1,
+            color: [1.0; 4],
+            sprite_color: [1.0; 4],
+            model: ident,
+            view: ident,
+            proj: ident,
+            gpu_proj: ident,
+            flipped: false,
+            reversed_z: true,
+            camera_view: ident,
+            camera_proj: ident,
+            camera_clip_planes: None,
+            screen: [640.0, 480.0],
+            time: 1.0,
+            linear: false,
+            material: &material,
+            overrides: &overrides,
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 1,
+            textures_generation: 1,
+            main_texture_handle: 0,
+            texture_size: &size,
+            constant_buffer: &cb,
+            instance: None,
+            instance_empty: false,
+            element: None,
+        };
+        let cam = CachedCamera::compute(1, CameraInput::from_values(&values), &values);
+        let mut caches = UniformCaches::default();
+        let offs = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &layout,
+            Some(&block),
+            &values,
+            &cam,
+            &mut caches,
+        );
+        let mut expected = vec![0u8; 64];
+        fill(&program, &plan, &values, &mut expected);
+        let start = offs.offsets[0] as usize;
+        assert_eq!(&caches.data[start..start + 64], expected.as_slice());
+    }
+
+    #[test]
+    fn camera_revision_cache_reuses_and_invalidates() {
+        let material = Material::default();
+        let lab = ShaderLab::default();
+        let globals = Vec::new();
+        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let size = |_: PropName| None;
+        let cb = |_: PropName| None;
+        let ident = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let mut values = DrawValues {
+            gizmo_draw: false,
+            default_rendering_layer: 1,
+            color: [1.0; 4],
+            sprite_color: [1.0; 4],
+            model: ident,
+            view: ident,
+            proj: ident,
+            gpu_proj: ident,
+            flipped: false,
+            reversed_z: true,
+            camera_view: ident,
+            camera_proj: ident,
+            camera_clip_planes: None,
+            screen: [800.0, 600.0],
+            time: 2.0,
+            linear: false,
+            material: &material,
+            overrides: &[],
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 1,
+            textures_generation: 1,
+            main_texture_handle: 0,
+            texture_size: &size,
+            constant_buffer: &cb,
+            instance: None,
+            instance_empty: false,
+            element: None,
+        };
+        let mut cache = None;
+        let mut next_id = 1u64;
+        let id1 = update_camera_cache(&mut cache, &mut next_id, &values, 10).id;
+        assert_eq!(
+            update_camera_cache(&mut cache, &mut next_id, &values, 10).id,
+            id1
+        );
+        values.screen = [1280.0, 720.0];
+        let cam2 = update_camera_cache(&mut cache, &mut next_id, &values, 11);
+        assert_ne!(cam2.id, id1);
+        assert_eq!(cam2.screen_params[0], 1280.0);
+        assert_eq!(cam2.screen_params[1], 720.0);
+    }
 }
 
 /// The bind group layout's texel type of a slot's texture.
