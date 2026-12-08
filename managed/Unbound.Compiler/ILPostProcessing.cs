@@ -103,20 +103,26 @@ public sealed class ILPostProcessing
         var work = request.Assemblies
             .Where(a => !IsPostProcessorAssembly(a.Name) && !a.SkipCodeGen && results.TryGetValue(a.Name, out var r) && r.Dll != null)
             .ToList();
+        // Record each assembly's unprocessed path before parallel workers overwrite result.Dll so
+        // concurrent PostProcessingReferences lookups never observe a reordered Dll/UnprocessedDll pair.
+        foreach (var spec in work)
+        {
+            var result = results[spec.Name];
+            result.UnprocessedDll = UnprocessedDll(result);
+        }
         // Check the on-disk ILPP cache before loading processor assemblies into a collectible
         // AssemblyLoadContext (which otherwise allocates, reflects, and runs 3x GC.Collect on unload).
         var pending = new ConcurrentBag<(AssemblySpec Spec, string[] Refs, string OutputDll, string OutputPdb, string UnchangedMarker)>();
         System.Threading.Tasks.Parallel.ForEach(work, spec =>
         {
             var result = results[spec.Name];
-            var dll = UnprocessedDll(result);
+            var dll = result.UnprocessedDll!;
             var refs = references(spec, request).Select(p => Named(p, named)).ToArray();
             var key = Hash(FormatVersion + "\n" + configurationKey + "\n" + FileHash(dll) + "\n" + string.Join(";", spec.Defines) + "\n" +
                 string.Join("\n", refs.Where(File.Exists).Select(r => Path.GetFileName(r) + "=" + FileHash(r))));
             var outputDll = Path.Combine(Path.GetDirectoryName(dll)!, Path.GetFileNameWithoutExtension(dll) + "." + key.Substring(0, 16) + ".pp.dll");
             var outputPdb = Path.ChangeExtension(outputDll, ".pdb");
             var unchangedMarker = Path.ChangeExtension(outputDll, ".unchanged");
-            result.UnprocessedDll = dll;
             if (File.Exists(unchangedMarker)) return;
             if (File.Exists(outputDll))
             {

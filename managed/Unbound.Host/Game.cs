@@ -304,6 +304,7 @@ public static unsafe class Game
     const int PostFirstFrameCompactDemotedImporterThreshold = 32;
 
     static bool s_PendingPostFirstFrameCleanup;
+    internal static bool PendingPostFirstFrameCleanupForTests => s_PendingPostFirstFrameCleanup;
 
     /// <summary>Connects the native API, loads the game's code and its first scene.
     /// Returns 0, or 1 with an error written to the log.</summary>
@@ -369,7 +370,8 @@ public static unsafe class Game
             // The game's assemblies are adapted and loaded: the rewriters' resolved references
             // (whole framework facades, ~15 MB) are not needed until another one loads.
             AccessChecks.ReleaseResolved();
-            FinishStartupMemoryCleanup(settings.EditMode);
+            if (!PlayerLoopDriver.QuitRequested)
+                FinishStartupMemoryCleanup(settings.EditMode || !EditorSession.IsPlaying);
             return 0;
         }
         catch (Exception e)
@@ -404,6 +406,7 @@ public static unsafe class Game
     /// fragmentation or buffer growth occurred.</summary>
     internal static bool RunPostFirstFrameCleanupIfNeeded()
     {
+        s_PendingPostFirstFrameCleanup = false;
         bool trimmedStream = GfxStream.TrimOversizedBuffer();
         int demoted = UnityEditor.AssetImporter.DemoteCleanCached();
         if (trimmedStream
@@ -414,6 +417,18 @@ public static unsafe class Game
             return true;
         }
         return false;
+    }
+
+    internal static void OnFrameCompletedForPostFirstFrameCleanup(bool quitRequested, bool isPlaying, bool isPaused)
+    {
+        if (!s_PendingPostFirstFrameCleanup) return;
+        if (quitRequested || !isPlaying)
+        {
+            s_PendingPostFirstFrameCleanup = false;
+            return;
+        }
+        if (isPaused) return;
+        RunPostFirstFrameCleanupIfNeeded();
     }
 
     static void CompactManagedHeap()
@@ -598,11 +613,10 @@ public static unsafe class Game
         try
         {
             PlayerLoopDriver.Tick((FrameInput*)input);
-            if (s_PendingPostFirstFrameCleanup && !PlayerLoopDriver.QuitRequested)
-            {
-                s_PendingPostFirstFrameCleanup = false;
-                RunPostFirstFrameCleanupIfNeeded();
-            }
+            OnFrameCompletedForPostFirstFrameCleanup(
+                PlayerLoopDriver.QuitRequested,
+                EditorSession.IsPlaying,
+                UnityEditor.EditorApplication.isPaused);
         }
         catch (Exception e)
         {
