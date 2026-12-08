@@ -176,15 +176,24 @@ namespace Unbound.Runtime
             GfxStream.Viewport(viewport);
             if (s_MaterialHandles.Length < s_Items.Count) Array.Resize(ref s_MaterialHandles, Math.Max(s_Items.Count, s_MaterialHandles.Length * 2));
             GfxStream.StateOverride(s_GBufferStencil);
-            for (int i = 0; i < deferred.Count; i++)
+            bool pinProbes = ReflectionProbe.HasEnabledProbes;
+            var probeSnapshot = pinProbes ? ReflectionProbe.PinSnapshot() : default;
+            try
             {
-                var (item, pass) = deferred[i];
-                if (item.Material.shader != null && item.Material.shader.IsLodHidden) continue;
-                // A probe-lit renderer writes its probes' occlusion (unity_ProbesOcclusion, from
-                // BakedLighting.Apply) as its mask.
-                EmitDraw(item, item.Material.Sync(), pass, extraKeyword: shadowmask ? "SHADOWS_SHADOWMASK" : null);
+                for (int i = 0; i < deferred.Count; i++)
+                {
+                    var (item, pass) = deferred[i];
+                    if (item.Material.shader != null && item.Material.shader.IsLodHidden) continue;
+                    // A probe-lit renderer writes its probes' occlusion (unity_ProbesOcclusion, from
+                    // BakedLighting.Apply) as its mask.
+                    EmitDraw(in item, item.Material.Sync(), pass, extraKeyword: shadowmask ? "SHADOWS_SHADOWMASK" : null);
+                }
             }
-            GfxStream.StateOverride(null);
+            finally
+            {
+                GfxStream.StateOverride(null);
+                if (pinProbes) probeSnapshot.Dispose();
+            }
             RunEvent(camera, CameraEvent.AfterGBuffer, light);
             // The sampled depth is a copy of the G-buffer's, made once here: the lights test the
             // live depth while they read it, and forward-only opaque objects, drawn into the live

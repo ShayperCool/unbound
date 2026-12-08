@@ -1079,5 +1079,149 @@ namespace UnityEngine.Tests
                 GraphicsSettings.defaultRenderPipeline = prevPipeline;
             }
         }
+
+        [Fact]
+        public void ReflectionProbe_ApplyBoundsReusesPooledVector4BoxesInsideDrawScope()
+        {
+            var cube = Track(new Cubemap(4, TextureFormat.RGBA32, false));
+            var probe = Track(new GameObject("Probe")).AddComponent<ReflectionProbe>();
+            probe.mode = ReflectionProbeMode.Baked;
+            probe.size = new Vector3(20f, 20f, 20f);
+            probe.blendDistance = 1.5f;
+            probe.bakedTexture = cube;
+            ReflectionProbe.BeginFrame();
+
+            var bounds = new Bounds(Vector3.zero, Vector3.one);
+            int cube0 = Shader.PropertyToID("unity_SpecCube0");
+            int min0 = Shader.PropertyToID("unity_SpecCube0_BoxMin");
+            int max0 = Shader.PropertyToID("unity_SpecCube0_BoxMax");
+            int pos0 = Shader.PropertyToID("unity_SpecCube0_ProbePosition");
+
+            foreach (bool srp in new[] { false, true })
+            {
+                // Verify expected values inside a draw property scope.
+                using (DrawPropertyPool.Begin())
+                {
+                    bool owned = false;
+                    var props = ReflectionProbe.Apply(bounds, ReflectionProbeUsage.BlendProbes, null, ref owned, srp);
+                    Assert.NotNull(props);
+                    Assert.Same(cube, props[cube0]);
+                    Assert.Equal(new Vector4(-10f, -10f, -10f, 1f), (Vector4)props[min0]);
+                    Assert.Equal(new Vector4(10f, 10f, 10f, srp ? 1.5f : 0f), (Vector4)props[max0]);
+                    Assert.Equal(Vector4.zero, (Vector4)props[pos0]);
+                }
+
+                // Warm up pool and verify steady-state zero heap allocations (no Vector4 boxing).
+                using (DrawPropertyPool.Begin())
+                {
+                    bool owned = false;
+                    ReflectionProbe.Apply(bounds, ReflectionProbeUsage.BlendProbes, null, ref owned, srp);
+                }
+
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 20; i++)
+                {
+                    bool owned = false;
+                    using (DrawPropertyPool.Begin())
+                        ReflectionProbe.Apply(bounds, ReflectionProbeUsage.BlendProbes, null, ref owned, srp);
+                }
+                Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
+            }
+
+            // Control: outside any DrawPropertyPool scope, consecutive calls return independent boxes.
+            var first = ReflectionProbe.Apply(new Bounds(Vector3.zero, Vector3.one), ReflectionProbeUsage.BlendProbes, null, srp: false);
+            probe.size = new Vector3(40f, 40f, 40f);
+            ReflectionProbe.BeginFrame();
+            var second = ReflectionProbe.Apply(new Bounds(Vector3.zero, Vector3.one), ReflectionProbeUsage.BlendProbes, null, srp: false);
+            Assert.Equal(new Vector4(-10f, -10f, -10f, 1f), (Vector4)first[min0]);
+            Assert.Equal(new Vector4(-20f, -20f, -20f, 1f), (Vector4)second[min0]);
+        }
+
+        [Fact]
+        public void BuiltinShadowCasters_SkipReflectionProbeProperties()
+        {
+            var prevPassInfo = ShaderPassInfo.s_CallForTests;
+            var prevPipeline = GraphicsSettings.currentRenderPipeline;
+            var prevShadows = QualitySettings.shadows;
+            var prevShadowDist = QualitySettings.shadowDistance;
+            var prevCascades = QualitySettings.shadowCascades;
+            var prevSources = FrameBuilder.Sources.ToArray();
+            ShaderPassInfo.ResetForTests();
+            ShaderPassInfo.s_CallForTests = name => System.Text.Json.JsonSerializer.Serialize(new
+            {
+                shader = name,
+                found = true,
+                tags = new Dictionary<string, string> { ["RenderType"] = "Opaque" },
+                passes = new[]
+                {
+                    new { name = "ForwardBase", tags = new Dictionary<string, string> { ["LightMode"] = "ForwardBase" } },
+                    new { name = "ShadowCaster", tags = new Dictionary<string, string> { ["LightMode"] = "ShadowCaster" } },
+                },
+            });
+            try
+            {
+                GraphicsSettings.defaultRenderPipeline = null;
+                QualitySettings.shadows = ShadowQuality.All;
+                QualitySettings.shadowDistance = 50f;
+                QualitySettings.shadowCascades = 1;
+
+                var camGo = Track(new GameObject("Cam"));
+                camGo.transform.position = new Vector3(0f, 0f, -5f);
+                camGo.transform.LookAt(Vector3.zero);
+                var cam = camGo.AddComponent<Camera>();
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.nearClipPlane = 0.1f;
+                cam.farClipPlane = 100f;
+
+                var lightGo = Track(new GameObject("Sun"));
+                lightGo.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
+                var light = lightGo.AddComponent<Light>();
+                light.type = LightType.Directional;
+                light.shadows = LightShadows.Hard;
+
+                var cube = Track(new Cubemap(4, TextureFormat.RGBA32, false));
+                var probe = Track(new GameObject("Probe")).AddComponent<ReflectionProbe>();
+                probe.mode = ReflectionProbeMode.Baked;
+                probe.size = new Vector3(20f, 20f, 20f);
+                probe.bakedTexture = cube;
+                ReflectionProbe.BeginFrame();
+
+                var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                    "Shader \"Tests/BuiltinShadowProbe\" { SubShader { Pass { Tags { \"LightMode\"=\"ForwardBase\" } } Pass { Tags { \"LightMode\"=\"ShadowCaster\" } } } }"));
+                var mat = Track(new Material(shader) { renderQueue = 2000 });
+                var mesh = MakeTriangleMesh();
+                var go = Track(new GameObject("Caster"));
+                go.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var r = go.AddComponent<MeshRenderer>();
+                r.sharedMaterial = mat;
+                r.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+
+                byte[] specCube0 = Encoding.UTF8.GetBytes("unity_SpecCube0");
+
+                // ShadowsOnly draws only in the built-in ShadowCaster pass: must NOT bind per-object reflection probes.
+                GfxStream.Flush();
+                FrameBuilder.s_DrawCount = 0;
+                cam.Render();
+                Assert.True(FrameBuilder.s_DrawCount > 0);
+                Assert.Equal(0, CountOccurrences(GfxStream.Recorded, specCube0));
+
+                // Control: switching to ShadowCastingMode.On also draws ForwardBase, which DOES bind unity_SpecCube0.
+                r.shadowCastingMode = ShadowCastingMode.On;
+                GfxStream.Flush();
+                cam.Render();
+                Assert.True(CountOccurrences(GfxStream.Recorded, specCube0) > 0);
+            }
+            finally
+            {
+                ShaderPassInfo.ResetForTests();
+                ShaderPassInfo.s_CallForTests = prevPassInfo;
+                GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                QualitySettings.shadows = prevShadows;
+                QualitySettings.shadowDistance = prevShadowDist;
+                QualitySettings.shadowCascades = prevCascades;
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.AddRange(prevSources);
+            }
+        }
     }
 }

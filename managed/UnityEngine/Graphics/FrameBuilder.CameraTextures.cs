@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -116,8 +117,10 @@ namespace Unbound.Runtime
             GfxStream.Clear((byte)(GfxStream.ClearColor | GfxStream.ClearDepth | GfxStream.ClearStencil), new Color(0.5f, 0.5f, 1f, 1f));
             RunEvent(camera, CameraEvent.BeforeDepthNormalsTexture, texture);
             {
-                foreach (var item in s_Items)
+                var items = CollectionsMarshal.AsSpan(s_Items);
+                for (int i = 0; i < items.Length; i++)
                 {
+                    ref readonly var item = ref items[i];
                     var info = ShaderPassInfo.Of(item.Material.shader);
                     if (info == null || !info.Tags.TryGetValue("RenderType", out var type) || string.IsNullOrEmpty(type)) continue;
                     var replacement = Shader.Replacement(depthNormalsShader, "RenderType", type);
@@ -126,8 +129,8 @@ namespace Unbound.Runtime
                     var material = ReplacementMaterial(item.Material, replacement);
                     var draw = item;
                     draw.Material = material;
-                    EmitDraw(draw, material.Sync(), GfxStream.AllPasses, false, false,
-                        passes: replaced.Passes.Count);
+                    EmitDraw(in draw, material.Sync(), GfxStream.AllPasses, false, false,
+                        passes: replaced.Passes.Count, reflectionProbes: false);
                 }
             }
             GfxStream.GlobalTexture("_CameraDepthNormalsTexture", TextureHandles.Of(texture));
@@ -192,10 +195,11 @@ namespace Unbound.Runtime
                 GfxStream.Viewport(new Rect(0, 0, width, height));
             }
             ulong internalPass = motionVectors.Sync();
+            var motionItems = CollectionsMarshal.AsSpan(s_Items);
             for (int i = 0; i < opaqueCount; i++)
             {
-                var item = s_Items[i];
-                if (!ObjectMotion(item, out var previous, out bool moving, out bool force) || !moving) continue;
+                ref readonly var item = ref motionItems[i];
+                if (!ObjectMotion(in item, out var previous, out bool moving, out bool force) || !moving) continue;
                 var info = ShaderPassInfo.Of(item.Material.shader);
                 int own = -1;
                 if (info != null && ((item.Renderer == null && Compat.RenderingMeasured) || !item.Material.PassDisabled("MotionVectors")))
@@ -206,14 +210,14 @@ namespace Unbound.Runtime
                 {
                     ulong material = item.Material.Sync();
                     GfxStream.NextDrawBuiltinMotion(previous, force);
-                    EmitDraw(item, material, own, false, false);
+                    EmitDraw(in item, material, own, false, false, reflectionProbes: false);
                 }
                 else
                 {
                     var draw = item;
                     draw.Material = motionVectors;
                     GfxStream.NextDrawBuiltinMotion(previous, force);
-                    EmitDraw(draw, internalPass, 0, false, false);
+                    EmitDraw(in draw, internalPass, 0, false, false, reflectionProbes: false);
                 }
             }
             GfxStream.GlobalTexture("_CameraMotionVectorsTexture", TextureHandles.Of(texture));

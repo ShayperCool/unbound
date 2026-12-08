@@ -2250,7 +2250,7 @@ namespace Unbound.Runtime
         static void EmitDraw(in DrawItem item, ulong material, int pass, bool lightmaps = true, bool probes = true,
             Dictionary<int, object> extra = null, string extraKeyword = null, string extraKeyword2 = null, string extraKeyword3 = null,
             RenderDispatchContext dispatch = RenderDispatchContext.Unknown, bool srp = false, bool proxyVolumes = true,
-            int passes = 1, bool profileDraw = true)
+            int passes = 1, bool profileDraw = true, bool reflectionProbes = true)
         {
             using var pooled = DrawPropertyPool.Begin();
             Describe(item);
@@ -2260,10 +2260,14 @@ namespace Unbound.Runtime
             bool owned = false;
             uint keywordBits = 0;
             var renderer = item.Renderer;
-            bool checkProbes = ReflectionProbe.HasEnabledProbes;
+            bool checkProbes = reflectionProbes && ReflectionProbe.HasEnabledProbes;
+            bool checkWindTrees = SpeedTreeWindSystem.HasWindTrees;
             if (renderer != null)
-                properties = ApplyRendererLightingCore(renderer, item.Material, properties, ref owned, ref keywordBits,
-                    lightmaps, probes, proxyVolumes, srp, checkProbes, SpeedTreeWindSystem.HasWindTrees);
+            {
+                if (lightmaps || probes || checkProbes || checkWindTrees || renderer is TreeRenderer || s_ShadowmaskLight != null)
+                    properties = ApplyRendererLightingCore(renderer, item.Material, properties, ref owned, ref keywordBits,
+                        lightmaps, probes, proxyVolumes, srp, checkProbes, checkWindTrees);
+            }
             else if (item.Lighting != null)
             {
                 var lighting = item.Lighting;
@@ -4117,12 +4121,19 @@ namespace Unbound.Runtime
         {
             // Materials upload their changes first: an upload hands over what was recorded before it.
             if (s_MaterialHandles.Length < s_Items.Count) Array.Resize(ref s_MaterialHandles, Math.Max(s_Items.Count, s_MaterialHandles.Length * 2));
-            for (int i = from; i < to; i++) s_MaterialHandles[i] = s_Items[i].Material.Sync(profileDraw: false);
+            var items = CollectionsMarshal.AsSpan(s_Items);
+            for (int i = from; i < to; i++) s_MaterialHandles[i] = items[i].Material.Sync(profileDraw: false);
+            bool pinProbes = ReflectionProbe.HasEnabledProbes;
+            var probeSnapshot = pinProbes ? ReflectionProbe.PinSnapshot() : default;
             try
             {
-                for (int i = from; i < to; i++) EmitItem(i, dispatch);
+                for (int i = from; i < to; i++) EmitItem(in items[i], i, dispatch);
             }
-            finally { GammaImgui(false); }
+            finally
+            {
+                GammaImgui(false);
+                if (pinProbes) probeSnapshot.Dispose();
+            }
         }
 
         /// <summary>Emits a batch of IMGUI draws immediately during an active <c>OnGUI</c> pass,
@@ -4160,9 +4171,8 @@ namespace Unbound.Runtime
             GfxStream.RebindTarget();
         }
 
-        static void EmitItem(int i, RenderDispatchContext dispatch)
+        static void EmitItem(in DrawItem item, int i, RenderDispatchContext dispatch)
         {
-            var item = s_Items[i];
             GammaImgui(item.GammaImgui);
             // A maximum LOD that leaves the shader no SubShader hides it (measured).
             if (item.Material.shader != null && item.Material.shader.IsLodHidden) return;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -91,13 +92,20 @@ namespace Unbound.Runtime
             RunEvent(camera, CameraEvent.BeforeDepthTexture, s_CameraDepth);
             GfxStream.Keyword("SHADOWS_DEPTH", true);
             GfxStream.GlobalVector("unity_LightShadowBias", Vector4.zero);
-            foreach (var item in s_Items)
+            var items = CollectionsMarshal.AsSpan(s_Items);
+            for (int i = 0; i < items.Length; i++)
             {
+                ref readonly var item = ref items[i];
                 if (item.Queue > 2500 || !IsLit(item)) continue;
                 if (!ShadowCaster(item.Material, out var material, out int pass)) continue;
-                var draw = item;
-                draw.Material = material;
-                EmitDraw(draw, material.Sync(), pass, false, false);
+                if (ReferenceEquals(material, item.Material))
+                    EmitDraw(in item, material.Sync(), pass, false, false, reflectionProbes: false);
+                else
+                {
+                    var draw = item;
+                    draw.Material = material;
+                    EmitDraw(in draw, material.Sync(), pass, false, false, reflectionProbes: false);
+                }
             }
             GfxStream.Keyword("SHADOWS_DEPTH", false);
             GfxStream.GlobalTexture("_CameraDepthTexture", TextureHandles.Of(s_CameraDepth));
@@ -519,19 +527,26 @@ namespace Unbound.Runtime
         static void DrawCasters(ShadowSplitData split = default)
         {
             bool twoSided = false;
-            foreach (var source in s_Casters)
+            var casters = CollectionsMarshal.AsSpan(s_Casters);
+            for (int i = 0; i < casters.Length; i++)
             {
-                if (!BuiltinSeesShadowSplit(source, split)) continue;
+                ref readonly var source = ref casters[i];
+                if (!BuiltinSeesShadowSplit(in source, split)) continue;
                 if (!ShadowCaster(source.Material, out var material, out int pass)) continue;
-                var item = source;
-                item.Material = material;
-                bool both = CastingOf(item) == ShadowCastingMode.TwoSided;
+                bool both = CastingOf(in source) == ShadowCastingMode.TwoSided;
                 if (both != twoSided)
                 {
                     twoSided = both;
                     GfxStream.CullOverride(both ? CullMode.Off : (CullMode?)null);
                 }
-                EmitDraw(item, item.Material.Sync(), pass, false, false);
+                if (ReferenceEquals(material, source.Material))
+                    EmitDraw(in source, material.Sync(), pass, false, false, reflectionProbes: false);
+                else
+                {
+                    var item = source;
+                    item.Material = material;
+                    EmitDraw(in item, material.Sync(), pass, false, false, reflectionProbes: false);
+                }
             }
             if (twoSided) GfxStream.CullOverride(null);
         }

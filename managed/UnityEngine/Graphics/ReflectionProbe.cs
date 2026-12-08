@@ -514,15 +514,18 @@ namespace UnityEngine
             return properties;
         }
 
+        static object BoxVector(BoxedVectors boxes, int slot, Vector4 value) =>
+            boxes != null ? boxes.Box(slot, value) : DrawPropertyPool.Vector4Box(value);
+
         /// <summary>A slot holding the default reflection over an unbounded box (what a render
         /// pipeline's draws get without a probe; <paramref name="weight"/> is BoxMin.w).</summary>
         static void SetUnbounded(Dictionary<int, object> properties, BoxedVectors boxes, int slot, int cube, int hdr, int min, int max, int position, float weight)
         {
             properties[cube] = defaultTexture;
-            properties[hdr] = BoxedVectors.Of(boxes, slot, defaultTextureHDRDecodeValues);
-            properties[min] = BoxedVectors.Of(boxes, slot + 1, new Vector4(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity, weight));
-            properties[max] = BoxedVectors.Of(boxes, slot + 2, new Vector4(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity, 0f));
-            properties[position] = BoxedVectors.Of(boxes, slot + 3, Vector4.zero);
+            properties[hdr] = BoxVector(boxes, slot, defaultTextureHDRDecodeValues);
+            properties[min] = BoxVector(boxes, slot + 1, new Vector4(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity, weight));
+            properties[max] = BoxVector(boxes, slot + 2, new Vector4(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity, 0f));
+            properties[position] = BoxVector(boxes, slot + 3, Vector4.zero);
         }
 
         /// <summary>The cubemap texture bound for a probe during forward or deferred rendering:
@@ -545,11 +548,11 @@ namespace UnityEngine
             var box = placement.Bounds;
             if (renderer is Bounds drawn && placement.BoxProjection) box.Encapsulate(drawn);
             properties[cube] = TextureForDraw(probe);
-            properties[hdr] = BoxedVectors.Of(boxes, slot, probe.textureHDRDecodeValues);
-            properties[min] = BoxedVectors.Of(boxes, slot + 1, new Vector4(box.min.x, box.min.y, box.min.z, weight));
-            properties[max] = BoxedVectors.Of(boxes, slot + 2, new Vector4(box.max.x, box.max.y, box.max.z, maxW));
+            properties[hdr] = BoxVector(boxes, slot, probe.textureHDRDecodeValues);
+            properties[min] = BoxVector(boxes, slot + 1, new Vector4(box.min.x, box.min.y, box.min.z, weight));
+            properties[max] = BoxVector(boxes, slot + 2, new Vector4(box.max.x, box.max.y, box.max.z, maxW));
             var p = placement.Position;
-            properties[position] = BoxedVectors.Of(boxes, slot + 3, new Vector4(p.x, p.y, p.z, placement.BoxProjection ? 1f : 0f));
+            properties[position] = BoxVector(boxes, slot + 3, new Vector4(p.x, p.y, p.z, placement.BoxProjection ? 1f : 0f));
         }
 
         internal override void OnEngineEnable()

@@ -559,8 +559,14 @@ namespace Unbound.Runtime
             s_ListQueues = filtering.renderQueueRange;
             bool prevInCollect = s_InCollect;
             var prevLastShader = s_LastDotsOkShader;
+            var prevLastModes = s_LastDotsOkModes;
+            var prevLastPipeline = s_LastDotsOkPipeline;
+            int prevLastLodEpoch = s_LastDotsOkLodEpoch;
             s_InCollect = true;
             s_LastDotsOkShader = null;
+            s_LastDotsOkModes = null;
+            s_LastDotsOkPipeline = null;
+            s_LastDotsOkLodEpoch = -1;
             try
             {
                 CollectCore(camera, data, filtering, mainLight, shadowLight, into, ref sequence, splitBit, objectsFilter);
@@ -569,6 +575,9 @@ namespace Unbound.Runtime
             {
                 s_InCollect = prevInCollect;
                 s_LastDotsOkShader = prevLastShader;
+                s_LastDotsOkModes = prevLastModes;
+                s_LastDotsOkPipeline = prevLastPipeline;
+                s_LastDotsOkLodEpoch = prevLastLodEpoch;
             }
         }
 
