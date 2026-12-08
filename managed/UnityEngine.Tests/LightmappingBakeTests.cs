@@ -240,12 +240,21 @@ namespace UnityEngine.Tests
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", made: true));
                     // No Lighting Settings: not written.
                     Assert.Contains("without Lighting Settings", Unwritten(null, "Assets/Scenes/Lit", true));
-                    // Realtime GI on: written when realtime GI was made, refused when it failed or probes failed.
+                    // Realtime-only GI: written when realtime GI was made, refused when it failed or probes failed.
                     environment.realtimeGI = true;
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, realtimeMade: true));
                     Assert.Contains("realtime global illumination", Unwritten(environment, "Assets/Scenes/Lit", true, realtimeMade: false));
                     Assert.Equal("why", Unwritten(environment, "Assets/Scenes/Lit", true, probes: "why", realtimeMade: true));
+                    // Combined baked + realtime GI: not measured yet, refused regardless of
+                    // realtimeEnvironmentLighting (tests/projects/bakedbuffers SkyRealtime, SkyRealtimeBaked).
+                    environment.bakedGI = true;
+                    environment.realtimeEnvironmentLighting = true;
+                    Assert.Contains("combined baked and realtime", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true, realtimeMade: true));
+                    environment.realtimeEnvironmentLighting = false;
+                    Assert.Contains("combined baked and realtime", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true, realtimeMade: true));
+                    Assert.Contains("combined baked and realtime", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: false, probes: "why", realtimeMade: true));
                     environment.realtimeGI = false;
+                    environment.bakedGI = false;
                     // Baked GI (non-directional, without the Shadowmask Lighting Mode): written with
                     // its lightmaps, not without them or with light probes.
                     environment.bakedGI = true;
@@ -448,10 +457,16 @@ namespace UnityEngine.Tests
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true));
                     Assert.Contains("own assets", Unwritten(environment, "Packages/com.unity.render-pipelines.core/Samples/Lit", true));
                 }
-                // Another release family: not measured, not written.
+                // Another release family: not measured, not written (environment-only, realtime-only, baked-only).
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
                     Assert.Contains("not measured", Unwritten(environment, "Assets/Scenes/Lit", true));
+                    environment.realtimeGI = true;
+                    Assert.Contains("not measured", Unwritten(environment, "Assets/Scenes/Lit", true, realtimeMade: true));
+                    environment.realtimeGI = false;
+                    environment.bakedGI = true;
+                    Assert.Contains("not measured", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    environment.bakedGI = false;
                 }
             }
             finally

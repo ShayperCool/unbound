@@ -1097,7 +1097,9 @@ precompute (`RealtimeGI.BakeInEditMode`, cached as a bake on open is), sending
 bundle containing `.caw`, `.ecm`, `.iws.ref`, `.rsc.ref`, `.vis`, and `.rpc.ref` entries,
 `m_EnlightenSceneMapping`, dynamic renderer indices/scale-offsets, and realtime light probe
 sets) beside the scene before `bakeCompleted`, naming it on `Lightmapping.lightingDataAsset` and
-reloading it directly from disk when entering Play mode without re-baking; the baked
+reloading it directly from disk when entering Play mode without re-baking (for realtime-only GI;
+combined baked and realtime GI `LightingData.asset` writing is not measured yet and is kept for the
+session without writing files); the baked
 lightmaps and baked probes of a scene with baked global illumination are made and written
 with their lighting data where measured (Q677, `tests/projects/bakedatlas`,
 `tests/projects/bakedbuffers`; the cases not measured are said once and not written: see

@@ -319,18 +319,21 @@ namespace UnityEngine
         /// deleted, where any of it would not be the Editor's (measured across built-in and URP
         /// pipelines for environment-only, directional/non-directional, Baked Indirect, Shadowmask,
         /// Subtractive, compressed lightmaps, and LightProbeGroups: tests/projects/bakedbuffers,
-        /// tests/projects/apvbake, tests/projects/urpbake). <paramref name="editable"/>: whether a
-        /// path is of the project's own assets (AssetDatabase's answer by default).</summary>
+        /// tests/projects/apvbake, tests/projects/urpbake; and for realtime-only GI:
+        /// tests/projects/realtimegi). Combined baked and realtime GI is not measured yet.
+        /// <paramref name="editable"/>: whether a path is of the project's own assets
+        /// (AssetDatabase's answer by default).</summary>
         internal static string Unwritten(LightingSettings settings, string folder, bool environmentMade,
             bool lightmapsMade, string probes, Func<string, bool> editable = null, bool realtimeMade = true) =>
             settings == null ? "a scene without Lighting Settings (the defaults') is not written yet"
+            : settings.bakedGI && settings.realtimeGI ? "combined baked and realtime global illumination is not measured"
             : (settings.bakedGI || settings.realtimeGI) && probes != null ? probes
             // (What the bake does not make yet, or makes only where measured:
             // tests/projects/bakedbuffers bakes with the filtering UnmadeFiltering allows, with
             // ambient occlusion including Extract Ambient Occlusion, and any Indirect Intensity;
             // tests/projects/urpbake measures URP combinations across directional lightmaps,
             // every Lighting Mode, compressed lightmaps, LightProbeGroups, and environment-only;
-            // tests/projects/realtimegi measures realtime GI bakes.)
+            // tests/projects/realtimegi measures realtime-only GI bakes.)
             : settings.bakedGI && UnmadeFiltering(settings) is { } filtering ? filtering
             : folder == null ? "an untitled scene's is not measured"
             : !Compat.BakeFilesMeasured ? $"of Unity {Application.unityVersion} it is not measured (its release family)"
@@ -708,9 +711,10 @@ namespace UnityEngine
         /// half floats; imported as a cube convolved for glossy reflection, clamped, trilinear),
         /// which the scene then reflects, or none (one an earlier bake wrote is deleted), and the
         /// lighting data (LightingData.asset), which the scene then names. Written for a measured
-        /// bake (built-in and URP environment-only and baked GI combinations: <see cref="Unwritten"/>);
-        /// otherwise nothing is written or deleted (said once): the lighting data of other bakes is not
-        /// written yet. The files are the Editor's but for the GUIDs of the new assets.
+        /// bake (built-in and URP environment-only, baked-only GI, and realtime-only GI:
+        /// <see cref="Unwritten"/>); otherwise nothing is written or deleted (said once): the
+        /// lighting data of other bakes (including combined baked and realtime GI) is not written
+        /// yet. The files are the Editor's but for the GUIDs of the new assets.
         /// </summary>
         internal static void WriteLightingData(Unbound.Runtime.SceneData scene, LoadedFile file, LightingSettings settings, EnvironmentBake environment,
             BakeResult baked = null, bool realtimeMade = true)
