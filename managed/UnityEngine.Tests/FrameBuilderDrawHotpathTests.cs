@@ -33,15 +33,53 @@ namespace UnityEngine.Tests
             GfxStream.Flush();
         }
 
-        static byte[] KeywordPattern(string name, bool enabled)
+        static bool TryFindInternedStringId(ReadOnlySpan<byte> recorded, string name, out uint id)
         {
             var utf8 = Encoding.UTF8.GetBytes(name);
-            var pattern = new byte[1 + 4 + utf8.Length + 1];
+            var tail = new byte[4 + utf8.Length];
+            BitConverter.GetBytes((uint)utf8.Length).CopyTo(tail, 0);
+            utf8.CopyTo(tail, 4);
+            int pos = 5;
+            while (pos <= recorded.Length - tail.Length)
+            {
+                int found = recorded.Slice(pos).IndexOf(tail);
+                if (found < 0) break;
+                int at = pos + found;
+                if (recorded[at - 5] == 44) // GfxStream.DefineStringOp
+                {
+                    uint candidate = BitConverter.ToUInt32(recorded.Slice(at - 4, 4));
+                    if (candidate > 0 && candidate < 1_000_000)
+                    {
+                        id = candidate;
+                        return true;
+                    }
+                }
+                pos = at + 1;
+            }
+            id = 0;
+            return false;
+        }
+
+        static byte[] KeywordPattern(ReadOnlySpan<byte> recorded, string name, bool enabled)
+        {
+            if (!TryFindInternedStringId(recorded, name, out uint id)) return null;
+            var pattern = new byte[6];
             pattern[0] = 8; // GfxStream.KeywordOp
-            BitConverter.GetBytes((uint)utf8.Length).CopyTo(pattern, 1);
-            utf8.CopyTo(pattern, 5);
-            pattern[5 + utf8.Length] = enabled ? (byte)1 : (byte)0;
+            BitConverter.GetBytes(id).CopyTo(pattern, 1);
+            pattern[5] = enabled ? (byte)1 : (byte)0;
             return pattern;
+        }
+
+        static int CountKeyword(ReadOnlySpan<byte> recorded, string name, bool enabled)
+        {
+            var pattern = KeywordPattern(recorded, name, enabled);
+            return pattern == null ? 0 : CountOccurrences(recorded, pattern);
+        }
+
+        static int IndexOfKeyword(ReadOnlySpan<byte> recorded, string name, bool enabled)
+        {
+            var pattern = KeywordPattern(recorded, name, enabled);
+            return pattern == null ? -1 : IndexOfPattern(recorded, pattern);
         }
 
         static int CountOccurrences(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> needle)
@@ -160,10 +198,10 @@ namespace UnityEngine.Tests
                 GfxStream.Flush();
                 FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
                 var recorded = GfxStream.Recorded;
-                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", true)));
-                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", false)));
-                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("DIRLIGHTMAP_COMBINED", true)));
-                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("DIRLIGHTMAP_COMBINED", false)));
+                Assert.Equal(1, CountKeyword(recorded, "LIGHTMAP_ON", true));
+                Assert.Equal(1, CountKeyword(recorded, "LIGHTMAP_ON", false));
+                Assert.Equal(1, CountKeyword(recorded, "DIRLIGHTMAP_COMBINED", true));
+                Assert.Equal(1, CountKeyword(recorded, "DIRLIGHTMAP_COMBINED", false));
                 Assert.False(Shader.IsKeywordEnabled("LIGHTMAP_ON"));
 
                 // Alternating lightmapped -> unlightmapped -> lightmapped emits 2 enable + 2 disable pairs.
@@ -172,16 +210,16 @@ namespace UnityEngine.Tests
                 GfxStream.Flush();
                 FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
                 recorded = GfxStream.Recorded;
-                Assert.Equal(2, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", true)));
-                Assert.Equal(2, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", false)));
+                Assert.Equal(2, CountKeyword(recorded, "LIGHTMAP_ON", true));
+                Assert.Equal(2, CountKeyword(recorded, "LIGHTMAP_ON", false));
 
                 // Control: globally enabled LIGHTMAP_ON emits zero stream toggles and remains enabled.
                 Shader.EnableKeyword("LIGHTMAP_ON");
                 GfxStream.Flush();
                 FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
                 recorded = GfxStream.Recorded;
-                Assert.Equal(0, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", true)));
-                Assert.Equal(0, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", false)));
+                Assert.Equal(0, CountKeyword(recorded, "LIGHTMAP_ON", true));
+                Assert.Equal(0, CountKeyword(recorded, "LIGHTMAP_ON", false));
                 Assert.True(Shader.IsKeywordEnabled("LIGHTMAP_ON"));
             }
             finally
@@ -284,12 +322,12 @@ namespace UnityEngine.Tests
                 var recorded = GfxStream.Recorded;
                 if (Compat.RenderingMeasured)
                 {
-                    Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LOD_FADE_CROSSFADE", true)));
-                    Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LOD_FADE_CROSSFADE", false)));
+                    Assert.Equal(1, CountKeyword(recorded, "LOD_FADE_CROSSFADE", true));
+                    Assert.Equal(1, CountKeyword(recorded, "LOD_FADE_CROSSFADE", false));
                 }
                 else
                 {
-                    Assert.Equal(0, CountOccurrences(recorded, KeywordPattern("LOD_FADE_CROSSFADE", true)));
+                    Assert.Equal(0, CountKeyword(recorded, "LOD_FADE_CROSSFADE", true));
                 }
 
                 // Global LOD_FADE_CROSSFADE ON: plain renderer keeps it ON, cmd0/cmd1 keep it ON,
@@ -300,8 +338,8 @@ namespace UnityEngine.Tests
                 recorded = GfxStream.Recorded;
                 if (Compat.RenderingMeasured)
                 {
-                    Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LOD_FADE_CROSSFADE", false)));
-                    Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LOD_FADE_CROSSFADE", true)));
+                    Assert.Equal(1, CountKeyword(recorded, "LOD_FADE_CROSSFADE", false));
+                    Assert.Equal(1, CountKeyword(recorded, "LOD_FADE_CROSSFADE", true));
                 }
                 Assert.True(Shader.IsKeywordEnabled("LOD_FADE_CROSSFADE"));
             }
@@ -359,8 +397,8 @@ namespace UnityEngine.Tests
                 FrameBuilder.DrawRendererList(data, drawing, new FilteringSettings(RenderQueueRange.all), tags);
                 var recorded = GfxStream.Recorded;
                 // Two consecutive CanvasDraw items coalesce into a single OFF before item 0 and a single ON before item 2.
-                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("UNITY_UI_CLIP_RECT", false)));
-                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("UNITY_UI_CLIP_RECT", true)));
+                Assert.Equal(1, CountKeyword(recorded, "UNITY_UI_CLIP_RECT", false));
+                Assert.Equal(1, CountKeyword(recorded, "UNITY_UI_CLIP_RECT", true));
                 Assert.True(Shader.IsKeywordEnabled("UNITY_UI_CLIP_RECT"));
             }
             finally
@@ -415,8 +453,8 @@ namespace UnityEngine.Tests
                 GfxStream.Flush();
                 FrameBuilder.DrawRendererList(data, drawing, new FilteringSettings(RenderQueueRange.all), tags);
                 var recorded = GfxStream.Recorded;
-                int lmOn = IndexOfPattern(recorded, KeywordPattern("LIGHTMAP_ON", true));
-                int lmOff = IndexOfPattern(recorded, KeywordPattern("LIGHTMAP_ON", false));
+                int lmOn = IndexOfKeyword(recorded, "LIGHTMAP_ON", true);
+                int lmOff = IndexOfKeyword(recorded, "LIGHTMAP_ON", false);
                 Assert.True(lmOn >= 0 && lmOff > lmOn);
                 // SpriteMasking emits StateOverrideOp (18), hasBlock=1, mask=RenderStateMask.Stencil (8)
                 // before drawing the mask / masked sprite; LIGHTMAP_ON must flush off first.
