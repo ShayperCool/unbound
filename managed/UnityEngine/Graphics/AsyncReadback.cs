@@ -84,6 +84,8 @@ namespace Unbound.Runtime
             internal ulong NativeId;
             /// <summary>In-flight native async readback handles for multi-layer textures (depth &gt; 1).</summary>
             internal ulong[] NativeIds;
+            /// <summary>CPU fence sequence flushed at enqueue time for scoped wait completion.</summary>
+            internal ulong FenceSequence;
             internal bool HasTextureDecode;
             internal TextureDecodeSpec TextureDecode;
 
@@ -211,6 +213,7 @@ namespace Unbound.Runtime
                     result.Layers = Array.Empty<byte[]>();
                     return;
                 }
+                if (result.FenceSequence != 0) GraphicsFences.MarkCompletedUpTo(result.FenceSequence);
                 result.Layers = new[] { result.HasTextureDecode ? result.TextureDecode.Decode(bytes) : bytes };
                 return;
             }
@@ -234,6 +237,7 @@ namespace Unbound.Runtime
                     result.Layers[i] = result.HasTextureDecode ? result.TextureDecode.Decode(bytes) : bytes;
                 }
                 result.NativeIds = null;
+                if (result.FenceSequence != 0) GraphicsFences.MarkCompletedUpTo(result.FenceSequence);
             }
         }
 
@@ -436,6 +440,7 @@ namespace Unbound.Runtime
                 ulong nativeId = Native.ReadBufferAsync(buffer.Handle, offset, size);
                 if (nativeId == 0) return Unavailable(result);
                 result.NativeId = nativeId;
+                result.FenceSequence = GraphicsFences.CurrentSequence;
                 result.ExpectedLayerCount = 1;
                 result.ExpectedLayerDataSize = size;
                 result.Width = size;
@@ -684,6 +689,7 @@ namespace Unbound.Runtime
                     result.NativeIds = ids;
                     result.Layers = new byte[depth][];
                 }
+                result.FenceSequence = GraphicsFences.CurrentSequence;
                 result.HasTextureDecode = true;
                 result.TextureDecode = spec;
                 result.ExpectedLayerCount = depth;

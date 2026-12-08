@@ -275,7 +275,8 @@ namespace Unbound.Runtime
 
         internal static bool HasAsyncReadback =>
             s_Ready && s_Api.ReadBufferAsync != null && s_Api.ReadTextureAsync != null
-            && s_Api.TryTakeAsyncReadback != null && s_Api.WaitAsyncReadback != null;
+            && s_Api.PollAsyncReadbacks != null && s_Api.TryTakeAsyncReadback != null
+            && s_Api.WaitAsyncReadback != null && s_Api.CancelAsyncReadback != null;
 
         /// <summary>Enqueues a non-blocking GPU buffer readback in command order; returns a
         /// non-zero native request id, or 0 without an active GPU renderer.</summary>
@@ -345,8 +346,6 @@ namespace Unbound.Runtime
         {
             var fn = s_Api.WaitAsyncReadback;
             if (!s_Ready || id == 0 || fn == null) return null;
-            GfxStream.Flush();
-            GraphicsFences.MarkSubmitted(synchronous: true);
             NativeBuffer buf;
             if (fn(id, &buf) == 0) return null;
             try

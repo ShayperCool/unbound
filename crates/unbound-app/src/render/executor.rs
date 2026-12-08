@@ -8805,6 +8805,9 @@ impl UnityRenderer {
                         copy_len,
                         decode: readback::ReadbackDecode::Texture(decode),
                     })));
+                // AsyncReadback does not write to any depth attachment; advance the depth mark so
+                // multi-layer readbacks do not emit redundant DepthCopy passes.
+                self.deferred_depth_mark = self.encoded_ops + self.deferred_passes.len();
                 if self.exceeds_pending_budget(&self.deferred_passes) {
                     self.flush_deferred();
                 }
@@ -11014,5 +11017,89 @@ mod tests {
             }
         }
         assert_eq!(got2.as_deref(), Some(&[99u8, 98, 97, 96][..]));
+    }
+
+    #[test]
+    fn multi_layer_async_texture_readback_emits_no_redundant_depth_copies() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let hub = renderer.readback_hub();
+        let depth_rt = owned::Texture {
+            width: 8,
+            height: 8,
+            layers: 1,
+            mip_count: 1,
+            format: 5,
+            render_target: true,
+            depth_bits: 24,
+            samples: 1,
+            ..Default::default()
+        };
+        let array_tex = owned::Texture {
+            width: 2,
+            height: 2,
+            layers: 3,
+            mip_count: 1,
+            format: 0,
+            dimension: 5,
+            data: vec![0x80; 2 * 2 * 4 * 3],
+            ..Default::default()
+        };
+        renderer.apply(Upload::UploadTexture(401, depth_rt));
+        renderer.apply(Upload::UploadTexture(402, array_tex));
+        // Materialize `depth_copy` so `SetTarget(401)` tracks it as `depth_target`.
+        assert!(renderer.fill_depth_copy(401));
+
+        // Draw into depth-only target 401 so `depth_target` is active and dirty.
+        renderer.execute(vec![
+            Command::SetTarget {
+                color: 401,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: vec![],
+            },
+            Command::Clear {
+                flags: commands::clear::DEPTH,
+                color: [0.0; 4],
+                depth: 0.5,
+                stencil: 0,
+            },
+        ]);
+        assert_eq!(renderer.depth_target, Some(401));
+
+        let ids: Vec<u64> = (0..3)
+            .map(|layer| {
+                let id = hub.allocate_queued();
+                renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Texture {
+                    id,
+                    texture: 402,
+                    mip: 0,
+                    layer,
+                    rect: [0, 0, 2, 2],
+                    options: TextureReadOptions::default(),
+                });
+                id
+            })
+            .collect();
+        let depth_copies = renderer
+            .deferred_passes
+            .iter()
+            .filter(|op| matches!(op, Op::DepthCopy(_)))
+            .count();
+        assert_eq!(
+            depth_copies, 1,
+            "multi-layer async texture readback must emit at most one DepthCopy for prior depth writes"
+        );
+        assert_eq!(
+            renderer.deferred_depth_mark,
+            renderer.encoded_ops + renderer.deferred_passes.len(),
+            "deferred_depth_mark must advance past non-depth-writing Op::AsyncReadback entries"
+        );
+        renderer.execute(vec![Command::EndFrame]);
+        for id in ids {
+            assert!(hub.wait(id, || renderer.flush_deferred()).is_some());
+        }
     }
 }

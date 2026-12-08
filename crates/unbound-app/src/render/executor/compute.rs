@@ -869,7 +869,11 @@ fn main() {
         self.flush_deferred();
         let b = self.buffers.get(&handle)?;
         let start = (offset / 4) * 4;
-        let end = (offset + size).min(b.size).next_multiple_of(4).min(b.size);
+        let end = offset
+            .saturating_add(size)
+            .min(b.size)
+            .next_multiple_of(4)
+            .min(b.size);
         if end <= start {
             return Some(Vec::new());
         }
@@ -895,7 +899,11 @@ fn main() {
             return;
         };
         let start = (offset / 4) * 4;
-        let end = (offset + size).min(b.size).next_multiple_of(4).min(b.size);
+        let end = offset
+            .saturating_add(size)
+            .min(b.size)
+            .next_multiple_of(4)
+            .min(b.size);
         if end <= start {
             self.readback_hub.finish_immediate(id, Some(Vec::new()));
             return;
@@ -911,6 +919,7 @@ fn main() {
         };
         self.pending_buffer_handles.insert(handle);
         self.deferred_open = false;
+        let depth_clean = self.deferred_depth_mark == self.encoded_ops + self.deferred_passes.len();
         self.deferred_passes
             .push(Op::AsyncReadback(Some(super::readback::PendingReadback {
                 id,
@@ -922,6 +931,9 @@ fn main() {
                     size: size as usize,
                 },
             })));
+        if depth_clean {
+            self.deferred_depth_mark = self.encoded_ops + self.deferred_passes.len();
+        }
         if self.exceeds_pending_budget(&self.deferred_passes) {
             self.flush_deferred();
         }

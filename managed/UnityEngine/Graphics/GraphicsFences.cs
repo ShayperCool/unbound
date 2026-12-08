@@ -117,6 +117,8 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static ulong CurrentSequence => s_NextSequence;
+
         /// <summary>Records that buffered GPU commands up to the latest fence sequence have been
         /// submitted to the GPU queue (<paramref name="synchronous"/> when a blocking readback
         /// also waited for their completion on the CPU).</summary>
@@ -127,6 +129,16 @@ namespace Unbound.Runtime
                 s_SubmittedSequence = seq;
             if (synchronous && seq > s_CompletedSubmitSequence)
                 s_CompletedSubmitSequence = seq;
+        }
+
+        /// <summary>Records that GPU work up to <paramref name="sequence"/> (captured when an
+        /// asynchronous readback was enqueued) has completed on the CPU.</summary>
+        internal static void MarkCompletedUpTo(ulong sequence)
+        {
+            if (sequence > s_SubmittedSequence)
+                s_SubmittedSequence = sequence;
+            if (sequence > s_CompletedSubmitSequence)
+                s_CompletedSubmitSequence = sequence;
         }
 
         internal static void WaitExecuted(GraphicsFence fence)

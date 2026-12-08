@@ -23,6 +23,7 @@ namespace UnityEngine.Tests
         sealed class MockState
         {
             internal ulong NextId;
+            internal int SubmitCalls;
             internal int BlockingReadBufferCalls;
             internal int BlockingReadTextureCalls;
             internal int AsyncBufferCalls;
@@ -83,7 +84,10 @@ namespace UnityEngine.Tests
         }
 
         [UnmanagedCallersOnly]
-        static void Submit(byte* commands, long length) { }
+        static void Submit(byte* commands, long length)
+        {
+            if (s_State != null && length > 0) s_State.SubmitCalls++;
+        }
 
         [UnmanagedCallersOnly]
         static void Free(NativeBuffer buffer)
@@ -408,6 +412,34 @@ namespace UnityEngine.Tests
             {
                 Object.DestroyImmediate(go);
             }
+        }
+
+        [Fact]
+        public void WaitForCompletionDoesNotFlushPostRequestCommandsOrAdvancePostRequestFences()
+        {
+            var completedField = typeof(GraphicsFences).GetField("s_CompletedSubmitSequence", BindingFlags.Static | BindingFlags.NonPublic);
+            using var buffer = new ComputeBuffer(2, 4);
+            var preFence = Graphics.CreateGraphicsFence(GraphicsFenceType.CPUSynchronisation, SynchronisationStageFlags.AllGPUOperations);
+            ulong preSeq = GraphicsFences.CurrentSequence;
+
+            var req = AsyncGPUReadback.Request(buffer);
+            int submitsAfterRequest = s_State.SubmitCalls;
+
+            // Record a command and a fence AFTER the readback was enqueued.
+            buffer.SetData(new uint[] { 99, 100 });
+            var postFence = Graphics.CreateGraphicsFence(GraphicsFenceType.CPUSynchronisation, SynchronisationStageFlags.AllGPUOperations);
+            ulong postSeq = GraphicsFences.CurrentSequence;
+            Assert.True(postSeq > preSeq);
+
+            req.WaitForCompletion();
+            Assert.True(req.done);
+            Assert.False(req.hasError);
+            Assert.Equal(submitsAfterRequest, s_State.SubmitCalls);
+            ulong completed = (ulong)completedField.GetValue(null);
+            Assert.True(completed >= preSeq);
+            Assert.True(completed < postSeq);
+            _ = preFence;
+            _ = postFence;
         }
     }
 }
