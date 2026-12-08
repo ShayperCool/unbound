@@ -57,7 +57,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct WorldApi
     {
-        internal const uint CurrentVersion = 3;
+        internal const uint CurrentVersion = 4;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<int, int, uint, TransformHierarchyHeader*> CreateRoot;
@@ -78,6 +78,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<void> ResetAll;
         internal delegate* unmanaged[Cdecl]<void*> ParticleApi;
         internal delegate* unmanaged[Cdecl]<void*> RenderWorldApi;
+        internal delegate* unmanaged[Cdecl]<void*> SkinningApi;
     }
 
     /// <summary>
@@ -116,6 +117,8 @@ namespace Unbound.Runtime
                 ParticleNative.Install(api->ParticleApi());
             if (api->RenderWorldApi != null)
                 RenderWorldNative.Install(api->RenderWorldApi());
+            if (api->SkinningApi != null)
+                SkinningNative.Install(api->SkinningApi());
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

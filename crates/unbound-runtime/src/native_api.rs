@@ -135,7 +135,9 @@ use std::ffi::c_void;
 /// `poll_async_readbacks`, `try_take_async_readback`, `wait_async_readback`, `cancel_async_readback`).
 /// 116: native `RenderWorldApi` (`WorldApi` v3) for SoA renderer/LOD bounds and SIMD/BVH culling,
 /// `CullingGroup` evaluation, and bulk `ObjectDispatcher` transform gather.
-pub const NATIVE_API_VERSION: u32 = 116;
+/// 117: native `SkinningApi` (`WorldApi` v4) for SIMD + parallel bone-matrix assembly, blend-shape
+/// accumulation, linear-blend skinning, and `BakeMesh` vertex transforms.
+pub const NATIVE_API_VERSION: u32 = 117;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
