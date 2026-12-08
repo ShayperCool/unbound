@@ -472,8 +472,11 @@ namespace Unbound.Runtime
             renderer.m_NativeDynamicBounds = dynamicBounds;
             renderer.m_LastNativeNothingToDraw = renderer.NothingToDraw;
             renderer.m_LastNativeTrustsBounds = trusts;
+            renderer.m_HasNativeWorldBounds = dynamicBounds;
             if (dynamicBounds)
             {
+                renderer.m_LastNativeWorldCenter = wc;
+                renderer.m_LastNativeWorldExtents = we;
                 renderer.m_DynamicListIndex = s_DynamicRenderers.Count;
                 s_DynamicRenderers.Add(renderer);
             }
@@ -495,6 +498,7 @@ namespace Unbound.Runtime
 
         internal static void UnregisterRenderer(Renderer renderer)
         {
+            renderer.m_HasNativeWorldBounds = false;
             int dynIdx = renderer.m_DynamicListIndex;
             if (dynIdx >= 0)
             {
@@ -606,6 +610,13 @@ namespace Unbound.Runtime
             var api = s_Api;
             if (slot < 0 || api == null || api->RendererSetWorldBounds == null) return;
             Vector3 c = world.center, e = world.extents;
+            if (renderer.m_HasNativeWorldBounds
+                && FloatBits.Same(renderer.m_LastNativeWorldCenter, c)
+                && FloatBits.Same(renderer.m_LastNativeWorldExtents, e))
+                return;
+            renderer.m_LastNativeWorldCenter = c;
+            renderer.m_LastNativeWorldExtents = e;
+            renderer.m_HasNativeWorldBounds = true;
             api->RendererSetWorldBounds((uint)slot, &c.x, &e.x);
         }
 
@@ -620,6 +631,7 @@ namespace Unbound.Runtime
             if (dynamicBounds != renderer.m_NativeDynamicBounds)
             {
                 renderer.m_NativeDynamicBounds = dynamicBounds;
+                renderer.m_HasNativeWorldBounds = false;
                 if (dynamicBounds)
                 {
                     if (renderer.m_MeshListIndex >= 0)
@@ -834,7 +846,7 @@ namespace Unbound.Runtime
                 if ((cullingMask & (1u << go.m_Layer)) == 0) continue;
                 bool nothingToDraw = r.NothingToDraw;
                 if (prepare && !nothingToDraw) r.PrepareCullingBounds();
-                var b = useCullingBounds ? r.CullingBounds : r.bounds;
+                var b = useCullingBounds ? r.CullingBounds : r.BoundsFast;
                 UpdateRendererWorldBounds(r, in b);
                 bool trusts = prepare ? FrameBuilder.Culler.TrustsBounds(r) : FrameBuilder.Culler.TrustsBoundsFast(r);
                 if (nothingToDraw != r.m_LastNativeNothingToDraw || trusts != r.m_LastNativeTrustsBounds)

@@ -648,7 +648,7 @@ namespace UnityEngine
                 var p = anchor.position;
                 return float.IsFinite(p.x) && float.IsFinite(p.y) && float.IsFinite(p.z) ? p : Vector3.zero;
             }
-            var bounds = renderer.bounds;
+            var bounds = renderer.BoundsFast;
             var c = bounds.center;
             var e = bounds.extents;
             return float.IsFinite(c.x) && float.IsFinite(c.y) && float.IsFinite(c.z)

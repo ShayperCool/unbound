@@ -436,6 +436,12 @@ namespace Unbound.Runtime
         /// after the frame; a pass whose variants are not known logs nothing.
         /// Procedural commands name mesh 0 ("&lt;null&gt;"), as the Editor's do
         /// (tests/projects/brg procedural_ids).</summary>
+        static bool s_InCollect;
+        static Shader s_LastDotsOkShader;
+        static List<string> s_LastDotsOkModes;
+        static string s_LastDotsOkPipeline;
+        static int s_LastDotsOkLodEpoch = -1;
+
         internal static void LogMissingDotsPasses(List<string> lightModes, RenderQueueRange queues, Material material, BatchMaterialID materialId, Mesh mesh, BatchMeshID meshId, BatchID batchId)
         {
             var shader = material.shader;
@@ -443,22 +449,38 @@ namespace Unbound.Runtime
             // Only a list that draws the material (its queue in range) uses its passes.
             int queue = material.renderQueue;
             if (queue < queues.lowerBound || queue > queues.upperBound) return;
+            string pipeline = Shader.globalRenderPipeline;
+            int lodEpoch = Shader.s_LodEpoch;
+            if (s_InCollect && ReferenceEquals(shader, s_LastDotsOkShader) && ReferenceEquals(lightModes, s_LastDotsOkModes)
+                && ReferenceEquals(pipeline, s_LastDotsOkPipeline) && lodEpoch == s_LastDotsOkLodEpoch)
+                return;
             var info = ShaderPassInfo.Of(shader);
             if (info == null || !info.Known) return;
+            bool anyMissing = false;
+            bool allLasting = true;
             for (int i = 0; i < info.Passes.Count; i++)
             {
                 if (!info.CanDraw(i) || !lightModes.Contains(info.LightMode(i))) continue;
                 string pass = info.Passes[i].Name;
-                var key = (shader.GetInstanceID(), pass, Shader.globalRenderPipeline);
+                var key = (shader.GetInstanceID(), pass, pipeline);
                 if (!s_NoDotsPass.TryGetValue(key, out bool missing))
                 {
-                    missing = DeclaresNoDots(shader, pass, key.Item3, out bool lasting);
+                    missing = DeclaresNoDots(shader, pass, pipeline, out bool lasting);
                     if (lasting) s_NoDotsPass[key] = missing;
+                    else allLasting = false;
                 }
                 if (!missing) continue;
+                anyMissing = true;
                 if (!s_NoDotsLogged.Add((pass, key.Item1, materialId.value, meshId.value, batchId.value))) continue;
                 s_FrameErrors.Add($"A BatchDrawCommand is using the pass \"{pass}\" from the shader \"{shader.name}\" which does not define a DOTS_INSTANCING_ON variant. This is not supported when rendering with a BatchRendererGroup or anything based on it like GPU Resident Drawer or Entities Graphics.\n"
                     + $"MaterialID: {materialId.value} (\"{material.name}\"), MeshID: {meshId.value} (\"{(mesh != null ? mesh.name : "<null>")}\"), BatchID: {batchId.value}.");
+            }
+            if (s_InCollect && !anyMissing && allLasting)
+            {
+                s_LastDotsOkShader = shader;
+                s_LastDotsOkModes = lightModes;
+                s_LastDotsOkPipeline = pipeline;
+                s_LastDotsOkLodEpoch = lodEpoch;
             }
         }
 
@@ -532,8 +554,27 @@ namespace Unbound.Runtime
         static void Collect(FrameBuilder.CameraContext camera, CullingData data, FilteringSettings filtering, int mainLight, int shadowLight, List<string> lightModes,
             List<FrameBuilder.DrawItem> into, ref long sequence, ushort splitBit = 0, ShadowObjectsFilter objectsFilter = ShadowObjectsFilter.AllObjects)
         {
+            if (data.Batches.Count == 0) return;
             s_ListLightModes = lightModes;
             s_ListQueues = filtering.renderQueueRange;
+            bool prevInCollect = s_InCollect;
+            var prevLastShader = s_LastDotsOkShader;
+            s_InCollect = true;
+            s_LastDotsOkShader = null;
+            try
+            {
+                CollectCore(camera, data, filtering, mainLight, shadowLight, into, ref sequence, splitBit, objectsFilter);
+            }
+            finally
+            {
+                s_InCollect = prevInCollect;
+                s_LastDotsOkShader = prevLastShader;
+            }
+        }
+
+        static void CollectCore(FrameBuilder.CameraContext camera, CullingData data, FilteringSettings filtering, int mainLight, int shadowLight,
+            List<FrameBuilder.DrawItem> into, ref long sequence, ushort splitBit, ShadowObjectsFilter objectsFilter)
+        {
             var main = mainLight >= 0 && mainLight < data.Lights.Length ? data.Lights[mainLight].light : null;
             bool shadows = shadowLight >= 0;
             foreach (var output in data.Batches)
@@ -613,6 +654,8 @@ namespace Unbound.Runtime
                 if (command.visibleCount == 0) continue;
                 if (splitBit != 0 && (command.splitVisibilityMask & splitBit) == 0) continue;
                 if ((long)command.visibleOffset + command.visibleCount > d.visibleInstanceCount) continue;
+                int queue = material.renderQueue;
+                if (queue < s_ListQueues.lowerBound || queue > s_ListQueues.upperBound) continue;
                 LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, mesh, command.meshID, command.batchID);
                 var item = Item(output, (int)c, CommandKind.Direct, mesh, command.submeshIndex, mesh.bounds, material, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
                 AddSorted(camera, ref d, item, command.flags, command.sortingPosition, command.visibleCount, into, ref sequence);
@@ -853,6 +896,8 @@ namespace Unbound.Runtime
                 }
                 if (RefusedWindow(command.visibleInstancesBufferWindowOffset, command.visibleInstancesBufferWindowSizeBytes)) continue;
                 if (!PackedVisibleOffset(command.visibleOffset, command.visibleInstancesBufferWindowOffset, out _)) continue;
+                int queue = material.renderQueue;
+                if (queue < s_ListQueues.lowerBound || queue > s_ListQueues.upperBound) continue;
                 // The arguments give the indices (the first one and the count): the mesh's whole
                 // index buffer is read.
                 var item = Item(output, (int)c, CommandKind.Indirect, mesh, 0, mesh.bounds, material, command.flags, command.lightmapIndex,

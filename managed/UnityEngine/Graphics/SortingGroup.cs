@@ -12,7 +12,11 @@ namespace UnityEngine.Rendering
         // Reserved lookup index recorded by tests/projects/sortinglookup on Unity 6000.0.71f1.
         internal const int InvalidIndex = (1 << 20) - 1;
         static readonly List<SortingGroup> s_ActiveGroups = new List<SortingGroup>();
+        static int s_LiveCount;
         int m_Index = InvalidIndex;
+        bool m_LiveCounted;
+
+        internal static bool HasAnyLive => s_LiveCount > 0;
 
         internal static int invalidSortingGroupID
         {
@@ -101,7 +105,15 @@ namespace UnityEngine.Rendering
         }
 
         internal override void OnEngineDisable() => Unregister();
-        internal override void OnEngineDestroy() => Unregister();
+        internal override void OnEngineDestroy()
+        {
+            Unregister();
+            if (m_LiveCounted)
+            {
+                m_LiveCounted = false;
+                s_LiveCount--;
+            }
+        }
 
         void Unregister()
         {
@@ -118,7 +130,11 @@ namespace UnityEngine.Rendering
         internal int m_SortingOrder;
         internal bool m_SortAtRoot;
 
-        public SortingGroup() { }
+        public SortingGroup()
+        {
+            s_LiveCount++;
+            m_LiveCounted = true;
+        }
 
         public string sortingLayerName
         {
@@ -140,6 +156,7 @@ namespace UnityEngine.Rendering
         /// GameObject or above it; none from a null transform.</summary>
         internal static SortingGroup NearestFrom(Transform start)
         {
+            if (s_LiveCount <= 0) return null;
             for (var t = start; t != null; t = t.m_Parent)
             {
                 var group = t.m_GameObject.GetComponent<SortingGroup>();

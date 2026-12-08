@@ -90,6 +90,32 @@ namespace Unbound.Runtime
                 };
             }
 
+            internal struct MaterialListMatch
+            {
+                internal bool Outside;
+                internal int Queue;
+                internal int FirstPass;
+                internal int PassCount;
+                internal bool HasDisabledPasses;
+            }
+
+            internal struct QueueDistKey
+            {
+                internal int Queue;
+                internal float Distance;
+                internal int Index;
+            }
+
+            internal struct GeneralSortKey
+            {
+                internal int SortingLayer;
+                internal int SortingOrder;
+                internal int Queue;
+                internal float Distance;
+                internal long Sequence;
+                internal int Index;
+            }
+
             /// <summary>A renderer list's pooled scratch buffers, rented per <see cref="DrawRendererList"/>
             /// call so nested/recursive renders never alias and steady-state draws allocate 0 bytes.</summary>
             internal sealed class RendererListScratch
@@ -98,9 +124,17 @@ namespace Unbound.Runtime
                 internal readonly List<string> PassTags = new List<string>();
                 internal readonly Dictionary<ShaderPassInfo, (bool HasAny, int FirstPass, int Count)> PassMatch =
                     new Dictionary<ShaderPassInfo, (bool, int, int)>(ReferenceEqualityComparer.Instance);
+                internal readonly Dictionary<Material, MaterialListMatch> MaterialMatch =
+                    new Dictionary<Material, MaterialListMatch>(ReferenceEqualityComparer.Instance);
+                internal Material LastMatchMaterial;
+                internal MaterialListMatch LastMatchResult;
                 internal readonly List<int> TaggedScratch = new List<int>();
                 internal int[] Order = new int[64];
+                internal QueueDistKey[] QueueDistKeys = new QueueDistKey[64];
+                internal GeneralSortKey[] GeneralSortKeys = new GeneralSortKey[64];
                 internal ulong[] MaterialHandles = new ulong[256];
+                internal readonly Dictionary<Renderer, Dictionary<int, object>> RendererPlainLights =
+                    new Dictionary<Renderer, Dictionary<int, object>>(ReferenceEqualityComparer.Instance);
                 internal readonly Dictionary<(Renderer Renderer, MaterialPropertyBlock Block), Dictionary<int, object>> RendererBaseLights =
                     new Dictionary<(Renderer, MaterialPropertyBlock), Dictionary<int, object>>();
                 internal readonly Dictionary<(Renderer Renderer, Dictionary<int, object> Own, MaterialPropertyBlock Block), Dictionary<int, object>> RendererLights =
@@ -108,12 +142,21 @@ namespace Unbound.Runtime
                 internal readonly Dictionary<(Dictionary<int, object> Own, Bounds Bounds, int Layer, int Offset, int Count), Dictionary<int, object>> QueuedLights =
                     new Dictionary<(Dictionary<int, object>, Bounds, int, int, int), Dictionary<int, object>>();
 
+                internal void ClearMaterialCache()
+                {
+                    LastMatchMaterial = null;
+                    MaterialMatch.Clear();
+                }
+
                 internal void Reset()
                 {
                     Items.Clear();
                     PassTags.Clear();
                     PassMatch.Clear();
+                    LastMatchMaterial = null;
+                    MaterialMatch.Clear();
                     TaggedScratch.Clear();
+                    RendererPlainLights.Clear();
                     RendererBaseLights.Clear();
                     RendererLights.Clear();
                     QueuedLights.Clear();
@@ -185,6 +228,7 @@ namespace Unbound.Runtime
 
             public void Dispose()
             {
+                m_PrevScratch?.ClearMaterialCache();
                 s_CollectingList = m_PrevRange;
                 s_ActiveListScratch = m_PrevScratch;
             }
@@ -300,6 +344,9 @@ namespace Unbound.Runtime
             internal MotionVectorGenerationMode MotionVectorMode;
             /// <summary>A Graphics.RenderMesh draw's explicit prevObjectToWorld, if supplied.</summary>
             internal Matrix4x4? PrevObjectToWorld;
+            /// <summary>True when this item already passed the active renderer list's queue, LOD,
+            /// pass-tag, and disabled-pass checks during collection.</summary>
+            internal bool PreFiltered;
             /// <summary>A BatchRendererGroup draw command's draw; null for others.</summary>
             internal BatchCulling.DrawRef? Dots;
         }
@@ -331,6 +378,7 @@ namespace Unbound.Runtime
         /// at the root cuts off those above it).</summary>
         internal static SortLevel[] GroupsOf(Renderer renderer, CameraContext camera)
         {
+            if (!SortingGroup.HasAnyLive) return null;
             s_GroupScratch.Clear();
             for (var group = SortingGroup.Enclosing(renderer); group != null; group = SortingGroup.NearestFrom(group.transform.m_Parent))
             {
@@ -430,6 +478,59 @@ namespace Unbound.Runtime
 
         internal static long NextSequence() => s_Sequence++;
 
+        internal static CameraContext.MaterialListMatch MatchMaterialForActiveList(Material material, RenderQueueRange range, CameraContext.RendererListScratch scratch)
+        {
+            if (ReferenceEquals(material, scratch.LastMatchMaterial))
+                return scratch.LastMatchResult;
+            if (!scratch.MaterialMatch.TryGetValue(material, out var match))
+            {
+                int queue = material.QueueForDraw();
+                bool outside = queue < range.lowerBound || queue > range.upperBound;
+                int firstPass = -1;
+                int passCount = 1;
+                if (!outside)
+                {
+                    var shader = material.shader;
+                    if (shader != null && shader.IsLodHidden)
+                    {
+                        outside = true;
+                    }
+                    else
+                    {
+                        var info = ShaderPassInfo.Of(shader);
+                        if (info != null)
+                        {
+                            var passMatch = MatchListPasses(info, scratch);
+                            outside = !passMatch.HasAny;
+                            firstPass = passMatch.FirstPass;
+                            passCount = passMatch.Count;
+                        }
+                    }
+                }
+                match = new CameraContext.MaterialListMatch
+                {
+                    Outside = outside,
+                    Queue = queue,
+                    FirstPass = firstPass,
+                    PassCount = passCount,
+                    HasDisabledPasses = material.HasDisabledPasses,
+                };
+                scratch.MaterialMatch[material] = match;
+            }
+            scratch.LastMatchMaterial = material;
+            scratch.LastMatchResult = match;
+            return match;
+        }
+
+        /// <summary>Reserves one zero-initialized slot at the end of <paramref name="into"/> so
+        /// callers can populate <see cref="DrawItem"/> fields in place without a 350-byte stack copy.</summary>
+        internal static ref DrawItem ReserveDrawItem(List<DrawItem> into)
+        {
+            int idx = into.Count;
+            CollectionsMarshal.SetCount(into, idx + 1);
+            return ref CollectionsMarshal.AsSpan(into)[idx];
+        }
+
         /// <summary>Adds one draw per submesh/material pair of a mesh renderer.</summary>
         internal static void AddMeshDraws(Renderer renderer, Mesh mesh, Matrix4x4 model, Color color, CameraContext camera, List<DrawItem> into, Texture mainTexture = null,
             Dictionary<int, object> properties = null, int firstMaterial = 0, int materialCount = -1, DrawTint tint = DrawTint.None, bool fallbackSingleMaterial = false,
@@ -443,10 +544,12 @@ namespace Unbound.Runtime
                 end = 1;
             }
             int submeshes = Math.Max(1, mesh.subMeshCount);
-            bool filterList = s_CollectingList.HasValue && s_ActiveListScratch != null;
+            var activeScratch = s_ActiveListScratch;
+            bool filterList = s_CollectingList.HasValue && activeScratch != null;
             var filterRange = filterList ? s_CollectingList.Value : default;
-            var filterTags = filterList ? s_ActiveListScratch.PassTags : null;
-            bool windPrepared = false;
+            bool checkWind = SpeedTreeWindSystem.HasWindTrees;
+            bool windPrepared = !checkWind;
+            bool plainMeshRenderer = renderer is MeshRenderer && renderer.HasNoPropertyBlocks;
             bool prepared = false;
             ulong meshHandle = 0;
             ulong texture = 0;
@@ -457,22 +560,65 @@ namespace Unbound.Runtime
             for (int i = firstMaterial; i < end; i++)
             {
                 var rawMaterial = i < materials.Length ? materials[i] : null;
-                if (filterList && rawMaterial != null && OutsideList(rawMaterial, rawMaterial.QueueForDraw(), filterRange, filterTags))
-                    continue;
+                bool rawLive = rawMaterial is not null && !rawMaterial.m_Destroyed;
+                CameraContext.MaterialListMatch rawMatch = default;
+                if (filterList && rawLive)
+                {
+                    rawMatch = MatchMaterialForActiveList(rawMaterial, filterRange, activeScratch);
+                    if (rawMatch.Outside) continue;
+                }
                 // PrepareSimpleWind updates the renderer's root property block before DrawnMaterial
                 // builds or refreshes the per-block material copy for the first kept submesh.
                 if (!windPrepared)
                 {
                     windPrepared = true;
                     SpeedTreeWindSystem.PrepareSimpleWind(renderer);
+                    if (plainMeshRenderer && renderer.m_PropertyBlock != null) plainMeshRenderer = false;
                 }
                 // A slot without a material, or whose material was destroyed, draws with the error
                 // material, a slot beyond the sub-meshes too (measured for mesh, skinned mesh, sprite
                 // and line renderers and a TextMesh's text: tests/projects/missingmaterial).
-                var material = renderer.DrawnMaterial(i, rawMaterial);
-                if (material == null) material = Material.Error;
-                if (filterList && rawMaterial == null && OutsideList(material, material.QueueForDraw(), filterRange, filterTags))
-                    continue;
+                Material material;
+                int queue;
+                bool preFiltered = false;
+                if (plainMeshRenderer && rawLive)
+                {
+                    material = rawMaterial;
+                    if (filterList)
+                    {
+                        queue = rawMatch.Queue;
+                        preFiltered = !rawMatch.HasDisabledPasses;
+                    }
+                    else
+                    {
+                        material.ValidateDeferredEditorForDraw();
+                        queue = material.renderQueue;
+                    }
+                }
+                else
+                {
+                    material = renderer.DrawnMaterial(i, rawMaterial);
+                    if (material == null) material = Material.Error;
+                    if (filterList)
+                    {
+                        if (!rawLive)
+                        {
+                            var fallbackMatch = MatchMaterialForActiveList(material, filterRange, activeScratch);
+                            if (fallbackMatch.Outside) continue;
+                            queue = fallbackMatch.Queue;
+                            preFiltered = !fallbackMatch.HasDisabledPasses;
+                        }
+                        else
+                        {
+                            queue = ReferenceEquals(material, rawMaterial) ? rawMatch.Queue : material.renderQueue;
+                            preFiltered = ReferenceEquals(material, rawMaterial) && !rawMatch.HasDisabledPasses;
+                        }
+                    }
+                    else
+                    {
+                        queue = material.renderQueue;
+                    }
+                }
                 if (!prepared)
                 {
                     prepared = true;
@@ -480,7 +626,7 @@ namespace Unbound.Runtime
                     texture = mainTexture != null ? TextureHandles.Of(mainTexture) : 0;
                     // A sprite sorts at its bounds' centre or, by its sort point, at its pivot (measured).
                     var center = renderer is SpriteRenderer sprite && sprite.m_SpriteSortPoint == SpriteSortPoint.Pivot
-                        ? sprite.transform.position : renderer.bounds.center;
+                        ? sprite.transform.position : renderer.BoundsFast.center;
                     distance = Distance(camera, center);
                     groups = GroupsOf(renderer, camera);
                     sortingLayer = SortingLayer.GetLayerValueFromID(renderer.m_SortingLayerID);
@@ -488,27 +634,26 @@ namespace Unbound.Runtime
                 }
                 int submesh = Math.Min(i - firstMaterial, submeshes - 1);
                 Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, submesh, setup, out long tris, out long verts);
-                into.Add(new DrawItem
-                {
-                    Mesh = meshHandle,
-                    Submesh = submesh,
-                    Triangles = tris,
-                    Vertices = verts,
-                    Material = material,
-                    Model = model,
-                    Color = color,
-                    Tint = tint,
-                    MainTexture = texture,
-                    Queue = material.renderQueue,
-                    SortingLayer = sortingLayer,
-                    SortingOrder = sortingOrder,
-                    Distance = distance,
-                    Sequence = s_Sequence++,
-                    Groups = groups,
-                    Renderer = renderer,
-                    Properties = properties,
-                    Setup = setup,
-                });
+                ref var dst = ref ReserveDrawItem(into);
+                dst.Mesh = meshHandle;
+                dst.Submesh = submesh;
+                dst.Triangles = tris;
+                dst.Vertices = verts;
+                dst.Material = material;
+                dst.Model = model;
+                dst.Color = color;
+                dst.Tint = tint;
+                dst.MainTexture = texture;
+                dst.Queue = queue;
+                dst.SortingLayer = sortingLayer;
+                dst.SortingOrder = sortingOrder;
+                dst.Distance = distance;
+                dst.Sequence = s_Sequence++;
+                dst.Groups = groups;
+                dst.Renderer = renderer;
+                dst.Properties = properties;
+                dst.Setup = setup;
+                dst.PreFiltered = preFiltered;
             }
         }
 
@@ -1458,7 +1603,7 @@ namespace Unbound.Runtime
                                     for (int i = 0; i < visCount; i++)
                                     {
                                         var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
-                                        if (!r) continue;
+                                        if (r is null || r.m_Destroyed) continue;
                                         r.m_RenderedFrame = frameCount;
                                         try { r.CollectDraws(context, listItems); }
                                         catch (Exception e) { Debug.LogException(e, r); }
@@ -1565,10 +1710,27 @@ namespace Unbound.Runtime
                 if (scratch.Order.Length < items.Length) scratch.Order = new int[Math.Max(items.Length, scratch.Order.Length * 2)];
                 int count = 0;
                 bool excludeMotion = Compat.RenderingMeasured && filtering.excludeMotionVectorObjects;
+                bool anyGroups = false;
+                bool anyLayerOrder = false;
+                bool seqMonotonic = true;
+                long prevSeq = long.MinValue;
                 for (int i = 0; i < items.Length; i++)
-                    if (!LeftOutCore(in items[i], range, in drawing, motion, excludeMotion, passTags, scratch)) scratch.Order[count++] = i;
+                {
+                    ref readonly var it = ref items[i];
+                    if (it.PreFiltered)
+                    {
+                        if (excludeMotion && ExcludedByMotion(in it)) continue;
+                    }
+                    else if (LeftOutCore(in it, range, in drawing, motion, excludeMotion, passTags, scratch))
+                        continue;
+                    scratch.Order[count++] = i;
+                    if (it.Groups != null) anyGroups = true;
+                    if (it.SortingLayer != 0 || it.SortingOrder != 0) anyLayerOrder = true;
+                    if (it.Sequence <= prevSeq) seqMonotonic = false;
+                    prevSeq = it.Sequence;
+                }
                 var order = scratch.Order.AsSpan(0, count);
-                SortRendererList(listItems, order, sorting.criteria);
+                SortRendererListFast(listItems, order, sorting.criteria, anyGroups, anyLayerOrder, seqMonotonic, scratch);
 
                 var overrideMaterial = drawing.overrideMaterial;
                 if (overrideMaterial != null && drawing.overrideShader != null)
@@ -1583,7 +1745,7 @@ namespace Unbound.Runtime
                 // light index map numbers them.
                 if ((drawing.perObjectData & (PerObjectData.LightData | PerObjectData.LightIndices)) != 0)
                     ApplyPerObjectLightsCore(data, listItems, order, drawing.mainLightIndex, (drawing.perObjectData & PerObjectData.Lightmaps) != 0,
-                        scratch.RendererBaseLights, scratch.RendererLights, scratch.QueuedLights);
+                        scratch.RendererPlainLights, scratch.RendererBaseLights, scratch.RendererLights, scratch.QueuedLights);
                 if (scratch.MaterialHandles.Length < count) Array.Resize(ref scratch.MaterialHandles, Math.Max(count, scratch.MaterialHandles.Length * 2));
                 var materialHandles = scratch.MaterialHandles;
                 ulong overrideHandle = overrideMaterial != null ? overrideMaterial.Sync(profileDraw: false) : 0;
@@ -1731,23 +1893,18 @@ namespace Unbound.Runtime
         internal static bool LeftOut(in DrawItem item, RenderQueueRange range, in DrawingSettings drawing, bool motion, bool excludeMotion = false) =>
             LeftOutCore(in item, range, in drawing, motion, excludeMotion, s_PassTagScratch, null);
 
+        static bool ExcludedByMotion(in DrawItem item)
+        {
+            if (item.Dots.HasValue && Compat.RenderingMeasured)
+                return HasMotionVectorsPass(item.Material) && (item.Dots.Value.HasMotion || !item.Material.PassDisabled("MotionVectors"));
+            var mode = item.Renderer != null ? item.Renderer.motionVectorGenerationMode : item.MotionVectorMode;
+            return mode != MotionVectorGenerationMode.Camera && HasEnabledMotionVectorsPass(item.Material);
+        }
+
         static bool LeftOutCore(in DrawItem item, RenderQueueRange range, in DrawingSettings drawing, bool motion, bool excludeMotion,
             List<string> passTags, CameraContext.RendererListScratch scratch)
         {
-            if (excludeMotion)
-            {
-                if (item.Dots is BatchCulling.DrawRef dots && Compat.RenderingMeasured)
-                {
-                    if (HasMotionVectorsPass(item.Material) && (dots.HasMotion || !item.Material.PassDisabled("MotionVectors")))
-                        return true;
-                }
-                else
-                {
-                    var mode = item.Renderer != null ? item.Renderer.motionVectorGenerationMode : item.MotionVectorMode;
-                    if (mode != MotionVectorGenerationMode.Camera && HasEnabledMotionVectorsPass(item.Material))
-                        return true;
-                }
-            }
+            if (excludeMotion && ExcludedByMotion(in item)) return true;
             if (item.Queue < range.lowerBound || item.Queue > range.upperBound) return true;
             var shader = item.Material.shader;
             if (shader != null && shader.IsLodHidden) return true;
@@ -2103,12 +2260,25 @@ namespace Unbound.Runtime
         static readonly int[] s_PerObjectLightIds = { s_LightDataId, s_LightIndicesId };
         const int MaxPerObjectLights = 8;
 
+        static readonly Dictionary<Renderer, Dictionary<int, object>> s_RendererPlainLights =
+            new Dictionary<Renderer, Dictionary<int, object>>(ReferenceEqualityComparer.Instance);
         static readonly Dictionary<(Renderer Renderer, MaterialPropertyBlock Block), Dictionary<int, object>> s_RendererBaseLights =
             new Dictionary<(Renderer, MaterialPropertyBlock), Dictionary<int, object>>();
         static readonly Dictionary<(Renderer Renderer, Dictionary<int, object> Own, MaterialPropertyBlock Block), Dictionary<int, object>> s_RendererLights =
             new Dictionary<(Renderer, Dictionary<int, object>, MaterialPropertyBlock), Dictionary<int, object>>();
         static readonly Dictionary<(Dictionary<int, object> Own, Bounds Bounds, int Layer, int Offset, int Count), Dictionary<int, object>> s_QueuedLights =
             new Dictionary<(Dictionary<int, object>, Bounds, int, int, int), Dictionary<int, object>>();
+
+        static readonly Dictionary<int, object> s_ZeroLightsUnlit = new Dictionary<int, object>(2)
+        {
+            [s_LightDataId] = new Vector4(0f, 0f, 0f, 0f),
+            [s_LightIndicesId] = new[] { Vector4.zero, Vector4.zero },
+        };
+        static readonly Dictionary<int, object> s_ZeroLightsMainLit = new Dictionary<int, object>(2)
+        {
+            [s_LightDataId] = new Vector4(0f, 0f, 1f, 0f),
+            [s_LightIndicesId] = new[] { Vector4.zero, Vector4.zero },
+        };
 
         /// <summary>
         /// The per-object lights of a renderer list's draws, added to their properties: a
@@ -2129,50 +2299,82 @@ namespace Unbound.Runtime
 
         /// <summary>The same for the draws at <paramref name="order"/>'s places, in that order.</summary>
         internal static void ApplyPerObjectLights(CullingData data, List<DrawItem> items, ReadOnlySpan<int> order, int mainLight, bool lightmaps) =>
-            ApplyPerObjectLightsCore(data, items, order, mainLight, lightmaps, s_RendererBaseLights, s_RendererLights, s_QueuedLights);
+            ApplyPerObjectLightsCore(data, items, order, mainLight, lightmaps, s_RendererPlainLights, s_RendererBaseLights, s_RendererLights, s_QueuedLights);
+
+        static float MainLightWeightHoisted(int mainCullingMask, bool mainInLightmap, int layer, bool lightmapped) =>
+            mainCullingMask != 0 && (mainCullingMask & (1 << layer)) != 0 && !(lightmapped && mainInLightmap) ? 1f : 0f;
 
         static void ApplyPerObjectLightsCore(CullingData data, List<DrawItem> items, ReadOnlySpan<int> order, int mainLight, bool lightmaps,
+            Dictionary<Renderer, Dictionary<int, object>> rendererPlainLights,
             Dictionary<(Renderer Renderer, MaterialPropertyBlock Block), Dictionary<int, object>> rendererBaseLights,
             Dictionary<(Renderer Renderer, Dictionary<int, object> Own, MaterialPropertyBlock Block), Dictionary<int, object>> rendererLights,
             Dictionary<(Dictionary<int, object> Own, Bounds Bounds, int Layer, int Offset, int Count), Dictionary<int, object>> queuedLights)
         {
+            if (order.Length == 0) return;
+            rendererPlainLights.Clear();
             rendererBaseLights.Clear();
             rendererLights.Clear();
             queuedLights.Clear();
             try
             {
                 bool measuredIndices = Compat.CullingIndexListsMeasured;
-                foreach (int i in order)
+                int resolvedMain = Culling.ResolveMainLightIndex(data, mainLight);
+                Light mainLightObj = resolvedMain >= 0 ? data.Lights[resolvedMain].light : null;
+                int mainCullingMask = mainLightObj != null ? mainLightObj.cullingMask : 0;
+                bool mainInLightmap = mainLightObj != null && InLightmap(mainLightObj);
+                var span = CollectionsMarshal.AsSpan(items);
+                for (int idx = 0; idx < order.Length; idx++)
                 {
-                    ref var item = ref CollectionsMarshal.AsSpan(items)[i];
-                    if (item.Renderer != null)
+                    ref var item = ref span[order[idx]];
+                    var r = item.Renderer;
+                    if (r != null)
                     {
-                        var r = item.Renderer;
                         // The renderer's block is in the material it draws with (Renderer.DrawnMaterial).
                         var block = r.BlockOfDrawn(item.Material);
-                        var key = (r, item.Properties, block);
+                        var own = item.Properties;
+                        if (block == null && (own == null || own.Count == 0))
+                        {
+                            if (!rendererPlainLights.TryGetValue(r, out var plain))
+                            {
+                                bool lightmapped = lightmaps && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE;
+                                int layer = r.m_GameObject.m_Layer;
+                                float mainLit = MainLightWeightHoisted(mainCullingMask, mainInLightmap, layer, lightmapped);
+                                if (measuredIndices && Culling.TryGetRendererLights(data, r, out int offset, out int count) && (!lightmapped || !data.HasSubtractiveLight))
+                                    plain = PerObjectLightsFromSliceFast(data, mainLit, offset, count, allowShared: true);
+                                else
+                                    plain = PerObjectLightsFast(data, r.BoundsFast, layer, lightmapped, mainLit,
+                                        measuredIndices ? Culling.RendererLightOffset(data, r) : 0, allowShared: true);
+                                rendererPlainLights[r] = plain;
+                            }
+                            item.Properties = plain;
+                            continue;
+                        }
+                        var key = (r, own, block);
                         if (!rendererLights.TryGetValue(key, out var merged))
                         {
                             var baseKey = (r, block);
                             if (!rendererBaseLights.TryGetValue(baseKey, out var baseLights))
                             {
                                 bool lightmapped = lightmaps && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE;
+                                int layer = r.m_GameObject.m_Layer;
+                                float mainLit = MainLightWeightHoisted(mainCullingMask, mainInLightmap, layer, lightmapped);
+                                bool needMutable = block != null;
                                 if (measuredIndices && Culling.TryGetRendererLights(data, r, out int offset, out int count) && (!lightmapped || !data.HasSubtractiveLight))
-                                    baseLights = PerObjectLightsFromSlice(data, r.m_GameObject.m_Layer, lightmapped, mainLight, offset, count);
+                                    baseLights = PerObjectLightsFromSliceFast(data, mainLit, offset, count, allowShared: !needMutable);
                                 else
-                                    baseLights = PerObjectLights(data, r.bounds, r.m_GameObject.m_Layer, lightmapped, mainLight,
-                                        measuredIndices ? Culling.RendererLightOffset(data, r) : 0);
+                                    baseLights = PerObjectLightsFast(data, r.BoundsFast, layer, lightmapped, mainLit,
+                                        measuredIndices ? Culling.RendererLightOffset(data, r) : 0, allowShared: !needMutable);
                                 if (block != null)
                                     foreach (int id in s_PerObjectLightIds)
                                         if (block.m_Values.TryGetValue(id, out var value)) baseLights[id] = value;
                                 rendererBaseLights[baseKey] = baseLights;
                             }
-                            if (item.Properties == null || item.Properties.Count == 0)
+                            if (own == null || own.Count == 0)
                                 merged = baseLights;
                             else
                             {
                                 merged = DrawPropertyPool.Copy(baseLights);
-                                foreach (var p in item.Properties) merged[p.Key] = p.Value;
+                                foreach (var p in own) merged[p.Key] = p.Value;
                                 if (block != null)
                                     foreach (int id in s_PerObjectLightIds)
                                         if (block.m_Values.TryGetValue(id, out var value)) merged[id] = value;
@@ -2181,7 +2383,7 @@ namespace Unbound.Runtime
                         }
                         item.Properties = merged;
                     }
-                    else if (item.Lighting != null && item.Dots == null)
+                    else if (item.Lighting != null && !item.Dots.HasValue)
                     {
                         // (A BatchRendererGroup draw's lights are in its header.)
                         int qOffset = 0, qCount = 0;
@@ -2189,10 +2391,12 @@ namespace Unbound.Runtime
                         var key = (item.Properties, item.CullBounds, item.Layer, hasSlice ? qOffset : -1, hasSlice ? qCount : -1);
                         if (!queuedLights.TryGetValue(key, out var merged))
                         {
+                            float mainLit = MainLightWeightHoisted(mainCullingMask, mainInLightmap, item.Layer, lightmapped: false);
+                            bool hasOwn = item.Properties != null && item.Properties.Count > 0;
                             var perObject = hasSlice
-                                ? PerObjectLightsFromSlice(data, item.Layer, lightmapped: false, mainLight, qOffset, qCount)
-                                : PerObjectLights(data, item.CullBounds, item.Layer, false, mainLight, 0);
-                            merged = OverOwnValues(perObject, item.Properties);
+                                ? PerObjectLightsFromSliceFast(data, mainLit, qOffset, qCount, allowShared: !hasOwn)
+                                : PerObjectLightsFast(data, item.CullBounds, item.Layer, false, mainLit, 0, allowShared: !hasOwn);
+                            merged = hasOwn ? OverOwnValues(perObject, item.Properties) : perObject;
                             queuedLights[key] = merged;
                         }
                         item.Properties = merged;
@@ -2201,6 +2405,7 @@ namespace Unbound.Runtime
             }
             finally
             {
+                rendererPlainLights.Clear();
                 rendererBaseLights.Clear();
                 rendererLights.Clear();
                 queuedLights.Clear();
@@ -2257,9 +2462,10 @@ namespace Unbound.Runtime
             return 0f;
         }
 
-        static Dictionary<int, object> PerObjectLightsFromSlice(CullingData data, int layer, bool lightmapped, int mainLight, int offset, int count)
+        static Dictionary<int, object> PerObjectLightsFromSliceFast(CullingData data, float mainLit, int offset, int count, bool allowShared)
         {
-            float mainLit = MainLightWeight(data, layer, lightmapped, mainLight);
+            if (allowShared && count == 0 && offset == 0)
+                return mainLit != 0f ? s_ZeroLightsMainLit : s_ZeroLightsUnlit;
             Span<float> indices = stackalloc float[MaxPerObjectLights];
             int copy = Math.Min(count, MaxPerObjectLights);
             var list = data.LightIndices;
@@ -2272,21 +2478,25 @@ namespace Unbound.Runtime
             return lights;
         }
 
-        internal static Dictionary<int, object> PerObjectLights(CullingData data, Bounds bounds, int layer, bool lightmapped, int mainLight, int lightOffset = 0)
+        internal static Dictionary<int, object> PerObjectLights(CullingData data, Bounds bounds, int layer, bool lightmapped, int mainLight, int lightOffset = 0) =>
+            PerObjectLightsFast(data, bounds, layer, lightmapped, MainLightWeight(data, layer, lightmapped, mainLight), lightOffset, allowShared: false);
+
+        static Dictionary<int, object> PerObjectLightsFast(CullingData data, Bounds bounds, int layer, bool lightmapped, float mainLit, int lightOffset, bool allowShared)
         {
             var candidates = s_LightCandidates;
             CollectLightCandidates(data, bounds, layer, lightmapped, candidates);
-            float mainLit = MainLightWeight(data, layer, lightmapped, mainLight);
             Span<float> indices = stackalloc float[MaxPerObjectLights];
             int count = 0;
-            foreach (var candidate in candidates)
+            for (int c = 0; c < candidates.Count; c++)
             {
                 // The index map (the pipeline's) drops lights after the choice.
-                int index = data.MapLightIndex(candidate.Index);
+                int index = data.MapLightIndex(candidates[c].Index);
                 if (index < 0) continue;
                 if (count < MaxPerObjectLights) indices[count] = index;
                 count++;
             }
+            if (allowShared && count == 0 && lightOffset == 0)
+                return mainLit != 0f ? s_ZeroLightsMainLit : s_ZeroLightsUnlit;
             var lights = DrawPropertyPool.Copy(null);
             lights[s_LightDataId] = DrawPropertyPool.Vector4Box(new Vector4(lightOffset, count, mainLit, 0f));
             lights[s_LightIndicesId] = DrawPropertyPool.Vector4Pair(
@@ -2311,29 +2521,166 @@ namespace Unbound.Runtime
                 && baking.mixedLightingMode == MixedLightingMode.Subtractive;
         }
 
+        static CameraContext.QueueDistKey[] s_FallbackQueueDistKeys = new CameraContext.QueueDistKey[64];
+        static CameraContext.GeneralSortKey[] s_FallbackGeneralSortKeys = new CameraContext.GeneralSortKey[64];
+
+        readonly struct QueueFrontToBackComparer : IComparer<CameraContext.QueueDistKey>
+        {
+            public int Compare(CameraContext.QueueDistKey a, CameraContext.QueueDistKey b)
+            {
+                int c = a.Queue.CompareTo(b.Queue);
+                if (c != 0) return c;
+                c = a.Distance.CompareTo(b.Distance);
+                return c != 0 ? c : a.Index.CompareTo(b.Index);
+            }
+        }
+
+        readonly struct QueueBackToFrontComparer : IComparer<CameraContext.QueueDistKey>
+        {
+            public int Compare(CameraContext.QueueDistKey a, CameraContext.QueueDistKey b)
+            {
+                int c = a.Queue.CompareTo(b.Queue);
+                if (c != 0) return c;
+                c = b.Distance.CompareTo(a.Distance);
+                return c != 0 ? c : a.Index.CompareTo(b.Index);
+            }
+        }
+
+        readonly struct GeneralFrontToBackComparer : IComparer<CameraContext.GeneralSortKey>
+        {
+            public int Compare(CameraContext.GeneralSortKey a, CameraContext.GeneralSortKey b)
+            {
+                int c = a.SortingLayer.CompareTo(b.SortingLayer);
+                if (c != 0) return c;
+                c = a.SortingOrder.CompareTo(b.SortingOrder);
+                if (c != 0) return c;
+                c = a.Queue.CompareTo(b.Queue);
+                if (c != 0) return c;
+                c = a.Distance.CompareTo(b.Distance);
+                return c != 0 ? c : a.Sequence.CompareTo(b.Sequence);
+            }
+        }
+
+        readonly struct GeneralBackToFrontComparer : IComparer<CameraContext.GeneralSortKey>
+        {
+            public int Compare(CameraContext.GeneralSortKey a, CameraContext.GeneralSortKey b)
+            {
+                int c = a.SortingLayer.CompareTo(b.SortingLayer);
+                if (c != 0) return c;
+                c = a.SortingOrder.CompareTo(b.SortingOrder);
+                if (c != 0) return c;
+                c = a.Queue.CompareTo(b.Queue);
+                if (c != 0) return c;
+                c = b.Distance.CompareTo(a.Distance);
+                return c != 0 ? c : a.Sequence.CompareTo(b.Sequence);
+            }
+        }
+
+        readonly struct GeneralNoDistanceComparer : IComparer<CameraContext.GeneralSortKey>
+        {
+            public int Compare(CameraContext.GeneralSortKey a, CameraContext.GeneralSortKey b)
+            {
+                int c = a.SortingLayer.CompareTo(b.SortingLayer);
+                if (c != 0) return c;
+                c = a.SortingOrder.CompareTo(b.SortingOrder);
+                if (c != 0) return c;
+                c = a.Queue.CompareTo(b.Queue);
+                return c != 0 ? c : a.Sequence.CompareTo(b.Sequence);
+            }
+        }
+
+        readonly struct ListIndexComparer : IComparer<int>
+        {
+            readonly List<DrawItem> m_Items;
+            readonly SortingCriteria m_Criteria;
+            internal ListIndexComparer(List<DrawItem> items, SortingCriteria criteria) { m_Items = items; m_Criteria = criteria; }
+            public int Compare(int a, int b)
+            {
+                var span = CollectionsMarshal.AsSpan(m_Items);
+                return CompareForList(in span[a], in span[b], m_Criteria);
+            }
+        }
+
         /// <summary>A renderer list's order, as places in <paramref name="items"/>: by sorting
         /// layer and order, by queue, then back to front or (quantized) front to back as the
         /// criteria say.</summary>
         internal static void SortRendererList(List<DrawItem> items, Span<int> order, SortingCriteria criteria)
         {
-            if (criteria == SortingCriteria.None) return;
-            // The places are sorted with the comparison the draws themselves would be sorted
-            // with, by the same algorithm: the same order, ties included.
-            var prevItems = s_SortItems;
-            var prevCriteria = s_SortCriteria;
-            s_SortItems = items;
-            s_SortCriteria = criteria;
-            try { order.Sort(s_CompareAt); }
-            finally { s_SortItems = prevItems; s_SortCriteria = prevCriteria; }
+            if (criteria == SortingCriteria.None || order.Length <= 1) return;
+            var span = CollectionsMarshal.AsSpan(items);
+            bool anyGroups = false, anyLayerOrder = false, seqMonotonic = true;
+            long prevSeq = long.MinValue;
+            int prevIdx = -1;
+            for (int i = 0; i < order.Length; i++)
+            {
+                int idx = order[i];
+                ref readonly var it = ref span[idx];
+                if (it.Groups != null) anyGroups = true;
+                if (it.SortingLayer != 0 || it.SortingOrder != 0) anyLayerOrder = true;
+                if (idx <= prevIdx || it.Sequence <= prevSeq) seqMonotonic = false;
+                prevIdx = idx;
+                prevSeq = it.Sequence;
+            }
+            SortRendererListFast(items, order, criteria, anyGroups, anyLayerOrder, seqMonotonic, null);
         }
 
-        static List<DrawItem> s_SortItems;
-        static SortingCriteria s_SortCriteria;
-        static readonly Comparison<int> s_CompareAt = (a, b) =>
+        static void SortRendererListFast(List<DrawItem> items, Span<int> order, SortingCriteria criteria,
+            bool anyGroups, bool anyLayerOrder, bool seqMonotonic, CameraContext.RendererListScratch scratch)
         {
-            var items = CollectionsMarshal.AsSpan(s_SortItems);
-            return CompareForList(items[a], items[b], s_SortCriteria);
-        };
+            if (criteria == SortingCriteria.None || order.Length <= 1) return;
+            bool layer = (criteria & SortingCriteria.SortingLayer) != 0;
+            bool queue = (criteria & SortingCriteria.RenderQueue) != 0;
+            bool backToFront = (criteria & SortingCriteria.BackToFront) != 0;
+            bool frontToBack = !backToFront && (criteria & SortingCriteria.QuantizedFrontToBack) != 0;
+            bool priority = (criteria & SortingCriteria.RendererPriority) != 0;
+
+            // Compact keyed sort when there are no SortingGroups and no RendererPriority: avoids
+            // striding through 350-byte DrawItems on every comparison and devirtualizes the comparer.
+            if (!anyGroups && !priority)
+            {
+                var span = CollectionsMarshal.AsSpan(items);
+                int n = order.Length;
+                if ((!layer || !anyLayerOrder) && queue && (frontToBack || backToFront) && seqMonotonic)
+                {
+                    ref var buf = ref (scratch != null ? ref scratch.QueueDistKeys : ref s_FallbackQueueDistKeys);
+                    if (buf.Length < n) buf = new CameraContext.QueueDistKey[Math.Max(n, buf.Length * 2)];
+                    var keys = buf.AsSpan(0, n);
+                    for (int i = 0; i < n; i++)
+                    {
+                        int idx = order[i];
+                        ref readonly var it = ref span[idx];
+                        keys[i] = new CameraContext.QueueDistKey { Queue = it.Queue, Distance = it.Distance, Index = idx };
+                    }
+                    if (frontToBack) keys.Sort(default(QueueFrontToBackComparer));
+                    else keys.Sort(default(QueueBackToFrontComparer));
+                    for (int i = 0; i < n; i++) order[i] = keys[i].Index;
+                    return;
+                }
+                ref var gbuf = ref (scratch != null ? ref scratch.GeneralSortKeys : ref s_FallbackGeneralSortKeys);
+                if (gbuf.Length < n) gbuf = new CameraContext.GeneralSortKey[Math.Max(n, gbuf.Length * 2)];
+                var gkeys = gbuf.AsSpan(0, n);
+                for (int i = 0; i < n; i++)
+                {
+                    int idx = order[i];
+                    ref readonly var it = ref span[idx];
+                    gkeys[i] = new CameraContext.GeneralSortKey
+                    {
+                        SortingLayer = layer ? it.SortingLayer : 0,
+                        SortingOrder = layer ? it.SortingOrder : 0,
+                        Queue = queue ? it.Queue : 0,
+                        Distance = it.Distance,
+                        Sequence = it.Sequence,
+                        Index = idx,
+                    };
+                }
+                if (frontToBack) gkeys.Sort(default(GeneralFrontToBackComparer));
+                else if (backToFront) gkeys.Sort(default(GeneralBackToFrontComparer));
+                else gkeys.Sort(default(GeneralNoDistanceComparer));
+                for (int i = 0; i < n; i++) order[i] = gkeys[i].Index;
+                return;
+            }
+            order.Sort(new ListIndexComparer(items, criteria));
+        }
 
         /// <summary>A renderer list's comparison of two draws for its sorting criteria.</summary>
         internal static int CompareForList(in DrawItem a, in DrawItem b, SortingCriteria criteria)

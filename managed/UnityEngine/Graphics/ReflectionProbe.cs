@@ -410,7 +410,7 @@ namespace UnityEngine
             var usage = renderer.reflectionProbeUsage;
             if (usage == ReflectionProbeUsage.Off) return properties;
             if (!s_SnapshotPinned) RefreshSnapshot();
-            var bounds = renderer.bounds;
+            var bounds = renderer.BoundsFast;
             var cache = renderer.m_ReflectionCache;
             if (cache != null && cache.SnapshotVersion == s_SnapshotVersion && cache.Usage == usage && cache.Srp == srp
                 && FloatBits.Same(cache.Bounds.center, bounds.center) && FloatBits.Same(cache.Bounds.extents, bounds.extents))

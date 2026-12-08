@@ -459,6 +459,8 @@ namespace UnityEngine
         internal MaterialPropertyBlock BlockFor(int index) =>
             m_MaterialBlocks != null && m_MaterialBlocks.TryGetValue(index, out var own) && own != null ? own : m_PropertyBlock;
 
+        internal bool HasNoPropertyBlocks => m_PropertyBlock == null && (m_MaterialBlocks == null || m_MaterialBlocks.Count == 0);
+
         /// <summary>The renderer's own copy of the block last set with <see cref="SetPropertyBlock(MaterialPropertyBlock)"/>
         /// (kept for the next set while none is set).</summary>
         internal MaterialPropertyBlock m_OwnBlock;
@@ -644,20 +646,38 @@ namespace UnityEngine
 
         internal bool HasCustomBounds => m_BoundsOverride.HasValue || m_LocalBoundsOverride.HasValue;
 
+        internal Bounds BoundsFast => m_BoundsOverride ?? GetWorldBounds();
+
         internal virtual Bounds GetWorldBounds()
         {
-            var local = localBounds;
-            if (m_StaticBatched) return TransformBoundsToWorld(local, BoundsMatrix);
+            var local = m_LocalBoundsOverride ?? GetLocalBounds();
+            if (m_StaticBatched)
+            {
+                var root = m_StaticBatchRoot;
+                int rootVersion = root != null ? root.SyncedVersion : 0;
+                if (!m_WorldBoundsStaticBatched || m_WorldBoundsVersion != rootVersion || !ReferenceEquals(m_WorldBoundsTransform, root)
+                    || !(FloatBits.Same(m_WorldBoundsLocal.center, local.center) && FloatBits.Same(m_WorldBoundsLocal.extents, local.extents)))
+                {
+                    m_WorldBounds = TransformBoundsToWorld(local, BoundsMatrix);
+                    m_WorldBoundsLocal = local;
+                    m_WorldBoundsVersion = rootVersion;
+                    m_WorldBoundsTransform = root;
+                    m_WorldBoundsStaticBatched = true;
+                }
+                return m_WorldBounds;
+            }
             // Cameras ask every frame: the box is made again only when the local bounds or the
             // transform (or a parent) changed.
             var transform = m_GameObject.m_Transform;
             int version = transform.SyncedVersion;
-            if (m_WorldBoundsVersion != version || !ReferenceEquals(m_WorldBoundsTransform, transform) || !(FloatBits.Same(m_WorldBoundsLocal.center, local.center) && FloatBits.Same(m_WorldBoundsLocal.extents, local.extents)))
+            if (m_WorldBoundsStaticBatched || m_WorldBoundsVersion != version || !ReferenceEquals(m_WorldBoundsTransform, transform)
+                || !(FloatBits.Same(m_WorldBoundsLocal.center, local.center) && FloatBits.Same(m_WorldBoundsLocal.extents, local.extents)))
             {
                 m_WorldBounds = TransformBoundsToWorld(local, BoundsMatrix);
                 m_WorldBoundsLocal = local;
                 m_WorldBoundsVersion = version;
                 m_WorldBoundsTransform = transform;
+                m_WorldBoundsStaticBatched = false;
             }
             return m_WorldBounds;
         }
@@ -667,6 +687,9 @@ namespace UnityEngine
         int? m_WorldBoundsVersion;
         /// <summary>The transform those were made with (a RectTransform can replace it).</summary>
         Transform m_WorldBoundsTransform;
+        bool m_WorldBoundsStaticBatched;
+        internal Vector3 m_LastNativeWorldCenter, m_LastNativeWorldExtents;
+        internal bool m_HasNativeWorldBounds;
 
         internal static Bounds TransformBounds(Bounds local, Matrix4x4 matrix) =>
             TransformBounds(local, matrix, forwardProducts: false);
@@ -709,7 +732,7 @@ namespace UnityEngine
 
         /// <summary>The world bounds cameras cull this renderer by (after
         /// <see cref="PrepareCullingBounds"/>): its bounds, unless the renderer keeps others.</summary>
-        internal virtual Bounds CullingBounds => bounds;
+        internal virtual Bounds CullingBounds => BoundsFast;
 
         internal virtual Bounds GetLocalBounds() => new Bounds(Vector3.zero, Vector3.zero);
 
@@ -2088,6 +2111,7 @@ namespace UnityEngine
 
         public static int GetLayerValueFromID(int id)
         {
+            if (id == 0) return 0;
             // Asked for every draw: no delegates.
             int defaultIndex = -1, index = -1;
             for (int i = 0; i < s_Layers.Count; i++)
