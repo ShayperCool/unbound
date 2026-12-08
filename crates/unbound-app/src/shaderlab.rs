@@ -94,7 +94,9 @@ fn strip_blocks(source: &str) -> (String, Vec<Block>) {
         let mut opened_on_this_line = false;
         loop {
             if in_program {
-                if let Some((at, close_kw)) = find_word(rest, &PROGRAM_CLOSE, false) {
+                if rest.contains("END")
+                    && let Some((at, close_kw)) = find_word(rest, &PROGRAM_CLOSE, false)
+                {
                     let before = &rest[..at];
                     if !before.trim().is_empty()
                         && let Some(block) = blocks.last_mut()
@@ -132,23 +134,25 @@ fn strip_blocks(source: &str) -> (String, Vec<Block>) {
             let mut opened: Option<(&'static str, usize)> = None;
             while i < bytes.len() {
                 if in_block_comment {
-                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    if let Some(rel) = rest[i..].find("*/") {
                         in_block_comment = false;
                         out.push(' ');
-                        i += 2;
+                        i += rel + 2;
                     } else {
-                        i += 1;
+                        i = bytes.len();
                     }
                     continue;
                 }
                 let b = bytes[i];
                 if in_string {
-                    let ch = rest[i..].chars().next().unwrap();
-                    out.push(ch);
-                    if b == b'"' {
+                    if let Some(rel) = rest[i..].find('"') {
+                        out.push_str(&rest[i..i + rel + 1]);
                         in_string = false;
+                        i += rel + 1;
+                    } else {
+                        out.push_str(&rest[i..]);
+                        i = bytes.len();
                     }
-                    i += ch.len_utf8();
                     continue;
                 }
                 if b == b'"' {
@@ -165,22 +169,27 @@ fn strip_blocks(source: &str) -> (String, Vec<Block>) {
                     i += 2;
                     continue;
                 }
-                let prev_ident =
-                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-                if !prev_ident
-                    && let Some(&kw) = PROGRAM_OPEN.iter().find(|&&kw| {
-                        rest[i..].starts_with(kw)
-                            && !bytes
-                                .get(i + kw.len())
-                                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
-                    })
-                {
-                    opened = Some((kw, i + kw.len()));
-                    break;
+                if matches!(b, b'C' | b'H' | b'G') {
+                    let prev_ident =
+                        i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    if !prev_ident
+                        && let Some(&kw) = PROGRAM_OPEN.iter().find(|&&kw| {
+                            rest[i..].starts_with(kw)
+                                && !bytes
+                                    .get(i + kw.len())
+                                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                        })
+                    {
+                        opened = Some((kw, i + kw.len()));
+                        break;
+                    }
                 }
-                let ch = rest[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
+                let run_start = i;
+                i += 1;
+                while i < bytes.len() && !matches!(bytes[i], b'"' | b'/' | b'C' | b'H' | b'G') {
+                    i += 1;
+                }
+                out.push_str(&rest[run_start..i]);
             }
             if let Some((kw, next_idx)) = opened {
                 out.push_str(&format!(" {BLOCK_WORD}{} ", blocks.len()));
@@ -204,89 +213,129 @@ fn strip_blocks(source: &str) -> (String, Vec<Block>) {
 }
 
 fn tokenize_text(text: &str) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            c if c.is_whitespace() || c == '\u{feff}' => i += 1,
-            '{' => {
-                tokens.push(Token::Open);
-                i += 1;
+    let mut tokens = Vec::with_capacity((text.len() / 6).max(8));
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            match b {
+                b if b.is_ascii_whitespace() => i += 1,
+                b'{' => {
+                    tokens.push(Token::Open);
+                    i += 1;
+                }
+                b'}' => {
+                    tokens.push(Token::Close);
+                    i += 1;
+                }
+                b'(' => {
+                    tokens.push(Token::LParen);
+                    i += 1;
+                }
+                b')' => {
+                    tokens.push(Token::RParen);
+                    i += 1;
+                }
+                b',' => {
+                    tokens.push(Token::Comma);
+                    i += 1;
+                }
+                b'=' => {
+                    tokens.push(Token::Eq);
+                    i += 1;
+                }
+                b'"' => {
+                    let start = i + 1;
+                    let end = text[start..]
+                        .find('"')
+                        .map_or(bytes.len(), |rel| start + rel);
+                    tokens.push(Token::Str(text[start..end].to_string()));
+                    i = (end + 1).min(bytes.len());
+                }
+                b'[' => {
+                    let start = i + 1;
+                    let end = text[start..]
+                        .find(']')
+                        .map_or(bytes.len(), |rel| start + rel);
+                    tokens.push(Token::Prop(text[start..end].trim().to_string()));
+                    i = (end + 1).min(bytes.len());
+                }
+                b if b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'+') => {
+                    let start = i;
+                    let mut j = i + 1;
+                    while j < bytes.len()
+                        && (bytes[j].is_ascii_alphanumeric()
+                            || bytes[j] == b'.'
+                            || bytes[j] == b'-')
+                    {
+                        j += 1;
+                    }
+                    let s = &text[start..j];
+                    match s.parse::<f32>() {
+                        Ok(n) => tokens.push(Token::Num(n)),
+                        // `2D`, `3D`: property types.
+                        Err(_) => tokens.push(Token::Word(s.to_string())),
+                    }
+                    i = j;
+                }
+                _ => {
+                    let start = i;
+                    let mut j = i + 1;
+                    while j < bytes.len() {
+                        let c = bytes[j];
+                        if c < 0x80 {
+                            if c.is_ascii_whitespace()
+                                || matches!(
+                                    c,
+                                    b'{' | b'}' | b'(' | b')' | b',' | b'=' | b'"' | b'[' | b']'
+                                )
+                            {
+                                break;
+                            }
+                            j += 1;
+                        } else {
+                            let ch = text[j..].chars().next().unwrap();
+                            if ch.is_whitespace() {
+                                break;
+                            }
+                            j += ch.len_utf8();
+                        }
+                    }
+                    tokens.push(Token::Word(text[start..j].to_string()));
+                    i = j;
+                }
             }
-            '}' => {
-                tokens.push(Token::Close);
-                i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            if ch.is_whitespace() || ch == '\u{feff}' {
+                i += ch.len_utf8();
+                continue;
             }
-            '(' => {
-                tokens.push(Token::LParen);
-                i += 1;
-            }
-            ')' => {
-                tokens.push(Token::RParen);
-                i += 1;
-            }
-            ',' => {
-                tokens.push(Token::Comma);
-                i += 1;
-            }
-            '=' => {
-                tokens.push(Token::Eq);
-                i += 1;
-            }
-            '"' => {
-                let start = i + 1;
-                let mut j = start;
-                while j < chars.len() && chars[j] != '"' {
+            let start = i;
+            let mut j = i + ch.len_utf8();
+            while j < bytes.len() {
+                let c = bytes[j];
+                if c < 0x80 {
+                    if c.is_ascii_whitespace()
+                        || matches!(
+                            c,
+                            b'{' | b'}' | b'(' | b')' | b',' | b'=' | b'"' | b'[' | b']'
+                        )
+                    {
+                        break;
+                    }
                     j += 1;
+                } else {
+                    let ch2 = text[j..].chars().next().unwrap();
+                    if ch2.is_whitespace() {
+                        break;
+                    }
+                    j += ch2.len_utf8();
                 }
-                tokens.push(Token::Str(
-                    chars[start..j.min(chars.len())].iter().collect(),
-                ));
-                i = j + 1;
             }
-            '[' => {
-                let start = i + 1;
-                let mut j = start;
-                while j < chars.len() && chars[j] != ']' {
-                    j += 1;
-                }
-                let inner: String = chars[start..j.min(chars.len())].iter().collect();
-                tokens.push(Token::Prop(inner.trim().to_string()));
-                i = j + 1;
-            }
-            c if c.is_ascii_digit() || c == '-' || c == '.' || c == '+' => {
-                let start = i;
-                let mut j = i + 1;
-                while j < chars.len()
-                    && (chars[j].is_ascii_alphanumeric() || chars[j] == '.' || chars[j] == '-')
-                {
-                    j += 1;
-                }
-                let s: String = chars[start..j].iter().collect();
-                match s.parse::<f32>() {
-                    Ok(n) => tokens.push(Token::Num(n)),
-                    // `2D`, `3D`: property types.
-                    Err(_) => tokens.push(Token::Word(s)),
-                }
-                i = j;
-            }
-            _ => {
-                let start = i;
-                let mut j = i + 1;
-                while j < chars.len()
-                    && !chars[j].is_whitespace()
-                    && !matches!(
-                        chars[j],
-                        '{' | '}' | '(' | ')' | ',' | '=' | '"' | '[' | ']'
-                    )
-                {
-                    j += 1;
-                }
-                tokens.push(Token::Word(chars[start..j].iter().collect()));
-                i = j;
-            }
+            tokens.push(Token::Word(text[start..j].to_string()));
+            i = j;
         }
     }
     tokens
@@ -2754,6 +2803,10 @@ pub struct ShaderIndex {
     /// name where no project or package shader does (a `Fallback`, `UsePass` or lookup by name).
     aliases: HashMap<String, (PathBuf, Option<std::time::SystemTime>)>,
     parsed: HashMap<String, Option<ShaderLab>>,
+    /// Unselected parsed `ShaderLab` cache keyed by `(file_path, pragma_renderer)`, avoiding
+    /// repeated disk reads and full ShaderLab re-parsing across `UsePass` resolution and
+    /// `set_pipeline` switches.
+    raw_parsed: std::sync::Mutex<HashMap<(PathBuf, &'static str), Option<ShaderLab>>>,
     /// The active render pipeline's tag (empty: built-in): which SubShader shaders run.
     pipeline: String,
     /// Roots that gain shaders while the game runs (the ShaderLab importers generate, Shader
@@ -2855,6 +2908,10 @@ impl ShaderIndex {
                     .insert(base.to_string(), (path.clone(), written));
                 self.parsed.retain(|key, _| Selection::parse(key).0 != base);
             }
+            self.raw_parsed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(p, _), _| p != &path);
             self.files.entry(name).or_insert(path);
         }
     }
@@ -2916,6 +2973,7 @@ impl ShaderIndex {
             files: self.files.clone(),
             aliases: self.aliases.clone(),
             parsed: HashMap::new(),
+            raw_parsed: std::sync::Mutex::new(HashMap::new()),
             pipeline: String::new(),
             live: self.live.clone(),
             rules: self.rules,
@@ -3026,10 +3084,8 @@ impl ShaderIndex {
             .get(base)
             .or_else(|| generated_base(base).and_then(|plain| self.files.get(plain)))
             .or_else(|| self.files.get(&format!("Legacy Shaders/{base}")))?;
-        // Read as the scan reads it: bytes that are not UTF-8 (in comments) do not hide it.
-        let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
         let renderer = unbound_runtime::graphics_device::get().pragma_renderer();
-        let mut lab = ShaderLab::parse_file_for_rules(&text, path, renderer, self.rules)?;
+        let mut lab = self.load_raw_parsed(path, renderer)?;
         // Found by its content key: known by that name (what the renderer reports drawing).
         if lab.name != base && generated_base(base) == Some(lab.name.as_str()) {
             lab.name = base.to_string();
@@ -3043,6 +3099,28 @@ impl ShaderIndex {
             warn_substitution_once(&substitution.message(&lab.name, Some(&self.pipeline), device));
         }
         Some(lab)
+    }
+
+    fn load_raw_parsed(&self, path: &Path, renderer: &'static str) -> Option<ShaderLab> {
+        let key = (path.to_path_buf(), renderer);
+        if let Some(hit) = self
+            .raw_parsed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
+            return hit.clone();
+        }
+        // Read as the scan reads it: bytes that are not UTF-8 (in comments) do not hide it.
+        let parsed = std::fs::read(path).ok().and_then(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            ShaderLab::parse_file_for_rules(&text, path, renderer, self.rules)
+        });
+        self.raw_parsed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, parsed.clone());
+        parsed
     }
 
     /// Drops runnable `UsePass` entries whose resolved target shares a dropped built-in
@@ -3353,7 +3431,56 @@ pub fn generated_base(name: &str) -> Option<&str> {
 }
 
 /// The `Shader "Name"` declaration of a file.
+///
+/// Fast-paths past leading comments/whitespace and stops immediately after the header's quoted
+/// name without stripping every `CGPROGRAM`/`HLSLPROGRAM` block in the file; falls back to full
+/// block stripping only if a program block or string literal precedes `Shader`.
 fn shader_name(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    if text.starts_with('\u{feff}') {
+        i = '\u{feff}'.len_utf8();
+    }
+    let skip_comments_and_ws = |mut pos: usize| -> usize {
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b < 0x80 && b.is_ascii_whitespace() {
+                pos += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+                pos = text[pos + 2..]
+                    .find('\n')
+                    .map_or(bytes.len(), |rel| pos + 2 + rel + 1);
+                continue;
+            }
+            if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+                pos = text[pos + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |rel| pos + 2 + rel + 2);
+                continue;
+            }
+            if b >= 0x80 {
+                let ch = text[pos..].chars().next().unwrap();
+                if ch.is_whitespace() || ch == '\u{feff}' {
+                    pos += ch.len_utf8();
+                    continue;
+                }
+            }
+            break;
+        }
+        pos
+    };
+    i = skip_comments_and_ws(i);
+    if text[i..].starts_with("Shader") {
+        let after_shader = skip_comments_and_ws(i + "Shader".len());
+        if bytes.get(after_shader) == Some(&b'"') {
+            let start = after_shader + 1;
+            if let Some(rel) = text[start..].find('"') {
+                return Some(text[start..start + rel].to_string());
+            }
+        }
+    }
     let stripped = strip(text);
     let at = stripped.find("Shader")?;
     let rest = &stripped[at + "Shader".len()..];
@@ -4948,5 +5075,19 @@ Pass { Name "TAIL" }
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shader_name_fast_path_handles_comments_bom_and_fallback() {
+        assert_eq!(
+            shader_name("\u{feff}// lead comment\n/* block\ncomment */ Shader /* mid */ \"URP/Fast\" {\nSubShader { Pass { HLSLPROGRAM\nENDHLSL } }\n}").as_deref(),
+            Some("URP/Fast")
+        );
+        assert_eq!(
+            shader_name("CGINCLUDE\n// Shader \"Wrong\"\nENDCG\nShader \"AfterBlock\" {}")
+                .as_deref(),
+            Some("AfterBlock")
+        );
+        assert_eq!(shader_name("/* only comment */"), None);
     }
 }
