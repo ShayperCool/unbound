@@ -1076,7 +1076,7 @@ const MAX_STAGING_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COALESCED_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum queued operations in a deferred mid-frame batch before forcing a submission (bounds
 /// memory for offscreen workloads that do not issue `Command::EndFrame`).
-const MAX_DEFERRED_OPS: usize = 2048;
+const MAX_DEFERRED_OPS: usize = 8192;
 /// Maximum per-draw uniform slots in a deferred mid-frame batch before forcing a submission.
 const MAX_DEFERRED_UNIFORMS: usize = 65_536;
 /// Oversized reusable staging buffers above this threshold are released after idle frames.
@@ -4974,9 +4974,18 @@ impl UnityRenderer {
                         color_space,
                         fixed_game_view,
                     } => {
-                        // Flush any prior offscreen deferred batch before resetting frame state,
-                        // depth_target, and idle staging buffers.
-                        self.flush_ops(&mut passes, &mut open, &mut depth_mark);
+                        // Coalesce offscreen pre-BeginFrame work (compute dispatches, buffer
+                        // writes, offscreen copies) into this frame's single CommandEncoder and
+                        // queue submission. Only flush here if an unended prior frame already
+                        // touched the screen or the pending batch budget was reached.
+                        if self.screen_touched || self.exceeds_pending_budget(&passes) {
+                            self.flush_ops(&mut passes, &mut open, &mut depth_mark);
+                        } else if !passes.is_empty() {
+                            self.switch_msaa_targets(Default::default(), &mut passes);
+                            self.copy_depth(&mut passes, depth_mark);
+                            self.process_packed(&mut passes);
+                            depth_mark = self.op_position(&passes);
+                        }
                         self.screen_size =
                             (screen_width.max(1) as u32, screen_height.max(1) as u32);
                         self.color_space = color_space.clamp(0, 1);
@@ -4987,18 +4996,17 @@ impl UnityRenderer {
                         self.readback.frame(self.frame_number);
                         self.readback_hub.prune_idle(self.frame_number);
                         self.compute_bindings.frame(self.frame_number);
-                        if self.staging_buffer.as_ref().is_some_and(|b| {
-                            b.size() > STAGING_HIGH_WATER_BYTES
-                                && self
-                                    .frame_number
-                                    .saturating_sub(self.staging_high_water_frame)
-                                    >= STAGING_HIGH_WATER_IDLE_FRAMES
-                        }) {
+                        if self.staging_uploads.is_empty()
+                            && self.staging_buffer.as_ref().is_some_and(|b| {
+                                b.size() > STAGING_HIGH_WATER_BYTES
+                                    && self
+                                        .frame_number
+                                        .saturating_sub(self.staging_high_water_frame)
+                                        >= STAGING_HIGH_WATER_IDLE_FRAMES
+                            })
+                        {
                             self.staging_buffer = None;
-                            if self.staging_uploads.is_empty()
-                                && self.staging_uploads.capacity()
-                                    > STAGING_HIGH_WATER_BYTES as usize
-                            {
+                            if self.staging_uploads.capacity() > STAGING_HIGH_WATER_BYTES as usize {
                                 self.staging_uploads.shrink_to(64 * 1024);
                             }
                         }
@@ -5380,8 +5388,8 @@ impl UnityRenderer {
                     Command::DefaultRenderingLayer(bits) => self.default_rendering_layer = bits,
                     Command::SignalFence(sequence) => {
                         if sequence > 0 {
-                            self.flush_ops(&mut passes, &mut open, &mut depth_mark);
-                            self.signal_graphics_fence(sequence);
+                            let flushed = self.flush_ops(&mut passes, &mut open, &mut depth_mark);
+                            self.signal_graphics_fence(sequence, !flushed);
                         }
                     }
                     Command::MipmapLimit(limit) => {
@@ -7291,9 +7299,10 @@ impl UnityRenderer {
     }
 
     /// Encodes and queues the work planned so far (before a GPU fence, readback, or budget overflow).
-    fn flush_ops(&mut self, ops: &mut Vec<Op>, open: &mut bool, depth_mark: &mut usize) {
+    /// Returns `true` if a GPU submission was issued.
+    fn flush_ops(&mut self, ops: &mut Vec<Op>, open: &mut bool, depth_mark: &mut usize) -> bool {
         if ops.is_empty() {
-            return;
+            return false;
         }
         self.copy_depth(ops, *depth_mark);
         self.process_packed(ops);
@@ -7301,6 +7310,7 @@ impl UnityRenderer {
         self.reset_pending_batch();
         *open = false;
         *depth_mark = self.encoded_ops;
+        true
     }
 
     /// An OpenGL resolve into a 2D target or cubemap reads the bound image of the
@@ -8502,12 +8512,14 @@ impl UnityRenderer {
     /// completion handler advances `fence_completed` atomically on Metal's completion thread.
     /// On OpenGL Core and Vulkan, registers a `wgpu::Queue::on_submitted_work_done` callback
     /// polled on `EndFrame` and explicit fence polls.
-    pub(super) fn signal_graphics_fence(&mut self, sequence: u64) {
+    pub(super) fn signal_graphics_fence(&mut self, sequence: u64, flush_queue_writes: bool) {
         use std::sync::atomic::Ordering;
         self.fence_issued = self.fence_issued.max(sequence);
-        // Commit any staged wgpu queue writes (write_buffer / write_texture) to the GPU queue
-        // strictly ahead of the fence marker on all backends including Metal.
-        self.queue.submit([]);
+        if flush_queue_writes {
+            // Commit any staged wgpu queue writes (write_buffer / write_texture) to the GPU queue
+            // strictly ahead of the fence marker on all backends including Metal.
+            self.queue.submit([]);
+        }
         #[cfg(target_os = "macos")]
         if let Some(signaler) = self.metal_fence_queue.as_ref()
             && signaler.signal(sequence, &self.fence_completed)
@@ -10670,7 +10682,7 @@ mod tests {
     }
 
     #[test]
-    fn begin_frame_flushes_deferred_offscreen_work_and_depth_target() {
+    fn begin_frame_coalesces_deferred_offscreen_work_and_preserves_depth_copy() {
         let Some((mut renderer, _gpu_lock)) = test_renderer() else {
             return;
         };
@@ -10686,6 +10698,7 @@ mod tests {
             ..Default::default()
         };
         renderer.apply(Upload::UploadTexture(30, depth_rt));
+        assert!(renderer.fill_depth_copy(30));
 
         let before = renderer.submit_count();
         // Offscreen batch without EndFrame writes into depth-only target 30.
@@ -10706,8 +10719,60 @@ mod tests {
         ]);
         assert_eq!(renderer.submit_count(), before);
 
-        // Next frame's BeginFrame must flush the deferred offscreen batch before resetting
-        // `depth_target`, then defer the new frame until EndFrame.
+        // Next frame's BeginFrame coalesces the prior offscreen batch and its depth copy into the
+        // new frame's single CommandEncoder/submission instead of splitting the queue.
+        renderer.execute(vec![Command::BeginFrame {
+            screen_width: 16,
+            screen_height: 16,
+            color_space: 1,
+            fixed_game_view: false,
+        }]);
+        assert_eq!(
+            renderer.submit_count(),
+            before,
+            "BeginFrame must keep prior offscreen work deferred for the new frame's submission"
+        );
+        assert!(renderer.depth_target.is_none());
+        assert!(
+            renderer
+                .deferred_passes
+                .iter()
+                .any(|op| matches!(op, Op::DepthCopy(_))),
+            "BeginFrame must enqueue the depth copy before clearing depth_target"
+        );
+
+        renderer.execute(vec![Command::EndFrame]);
+        assert_eq!(
+            renderer.submit_count(),
+            before + 1,
+            "EndFrame must submit the coalesced offscreen work and new frame in one submission"
+        );
+
+        // Control: when an unended prior frame already touched the screen, BeginFrame MUST flush
+        // it so two screen frames are never merged into one submission.
+        let before_screen_flush = renderer.submit_count();
+        renderer.execute(vec![
+            Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 1,
+                fixed_game_view: false,
+            },
+            Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: vec![],
+            },
+            Command::Clear {
+                flags: commands::clear::COLOR,
+                color: [1.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            },
+        ]);
+        assert_eq!(renderer.submit_count(), before_screen_flush);
         renderer.execute(vec![
             Command::BeginFrame {
                 screen_width: 16,
@@ -10719,8 +10784,8 @@ mod tests {
         ]);
         assert_eq!(
             renderer.submit_count(),
-            before + 2,
-            "BeginFrame must flush prior deferred offscreen work before starting the new frame"
+            before_screen_flush + 2,
+            "an unended screen frame must still flush on the next BeginFrame"
         );
     }
 

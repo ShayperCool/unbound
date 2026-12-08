@@ -202,6 +202,10 @@ pub struct Presenter {
     sampler: wgpu::Sampler,
     /// Per output kind (non-sRGB, sRGB): the present mode parameters.
     params: [Option<wgpu::Buffer>; 2],
+    /// Last uploaded `present_mode` bits per output kind so steady-state frames skip `write_buffer`.
+    params_bits: [Option<[u32; 4]>; 2],
+    /// Cached present bind groups indexed by screen slot so steady-state frames skip allocation.
+    present_groups: [Option<(wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>; 2],
 }
 
 #[cfg(target_os = "macos")]
@@ -267,6 +271,8 @@ impl Presenter {
             pipelines,
             sampler,
             params: [None, None],
+            params_bits: [None, None],
+            present_groups: [None, None],
         })
     }
 
@@ -424,12 +430,31 @@ impl Presenter {
         let blit = frame.map(|frame| {
             let pipeline = self.pipelines.blit(&self.device, view_format);
             let srgb = view_format.is_srgb();
-            let params = self.params[usize::from(srgb)]
+            let srgb_idx = usize::from(srgb);
+            let params = self.params[srgb_idx]
                 .get_or_insert_with(|| present_params(&self.device))
                 .clone();
-            self.queue
-                .write_buffer(&params, 0, bytemuck::cast_slice(&present_mode(frame, srgb)));
-            let bind_group = present_bind_group(self, frame, &params);
+            let mode = present_mode(frame, srgb);
+            let bits = mode.map(f32::to_bits);
+            if self.params_bits[srgb_idx] != Some(bits) {
+                self.queue
+                    .write_buffer(&params, 0, bytemuck::cast_slice(&mode));
+                self.params_bits[srgb_idx] = Some(bits);
+            }
+            let slot_idx = frame.slot % self.present_groups.len();
+            let bind_group = match &self.present_groups[slot_idx] {
+                Some((cached_view, cached_params, bg))
+                    if *cached_view == frame.color && *cached_params == params =>
+                {
+                    bg.clone()
+                }
+                _ => {
+                    let bg = present_bind_group(self, frame, &params);
+                    self.present_groups[slot_idx] =
+                        Some((frame.color.clone(), params.clone(), bg.clone()));
+                    bg
+                }
+            };
             (pipeline, bind_group, frame.size, frame.fixed_game_view)
         });
         let mut encoder = self

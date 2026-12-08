@@ -260,11 +260,9 @@ impl<R: Rendering> Worker<R> {
                 RenderMsg::AsyncReadback(request) => renderer.enqueue_async_readback(request),
                 RenderMsg::FlushDeferred => renderer.flush_deferred(),
                 RenderMsg::Call(op) => {
-                    renderer.flush_deferred();
                     op(&mut renderer);
                 }
                 RenderMsg::Lend { take_tx, return_rx } => {
-                    renderer.flush_deferred();
                     if take_tx.send(renderer).is_err() {
                         return;
                     }
@@ -610,7 +608,10 @@ impl<R: Rendering> Backend<R> {
         if !self.multithreaded() {
             self.go_direct();
         }
-        worker.with_renderer_on_caller(op)
+        worker.with_renderer_on_caller(|r| {
+            r.flush_deferred();
+            op(r)
+        })
     }
 
     /// A plugin loading, queried or shutting down: rendering runs on the game thread from now

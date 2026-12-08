@@ -943,10 +943,11 @@ fn main() {
     pub fn graphics_fence(&mut self, insert: bool) -> Result<u64, String> {
         use std::sync::atomic::Ordering;
         if insert {
+            let had_pending = self.has_pending_work();
             self.flush_deferred();
             self.fence_issued += 1;
             let sequence = self.fence_issued;
-            self.signal_graphics_fence(sequence);
+            self.signal_graphics_fence(sequence, !had_pending);
             Ok(sequence)
         } else {
             self.device
