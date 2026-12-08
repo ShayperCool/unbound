@@ -94,7 +94,7 @@ namespace UnityEngine
         }
         /// <summary>A serialized texture's mip chain in its own format (Alpha8: a byte a pixel), kept
         /// instead of <see cref="m_Pixels"/> until a script reads or writes pixels.</summary>
-        byte[] m_Raw { get => m_State.m_Raw; set => m_State.m_Raw = value; }
+        internal byte[] m_Raw { get => m_State.m_Raw; set => m_State.m_Raw = value; }
         byte[] m_SourceRaw { get => m_State.m_SourceRaw; set => m_State.m_SourceRaw = value; }
         internal long RawBytes => (m_Raw?.LongLength ?? 0) + (m_UnreadableRaw?.LongLength ?? 0) + (m_SourceRaw?.LongLength ?? 0) + (m_Store?.LongLength ?? 0);
         internal bool m_PixelsDirty { get => m_State.m_PixelsDirty; set => m_State.m_PixelsDirty = value; }
@@ -365,7 +365,7 @@ namespace UnityEngine
             if (!SourceBlocks && m_Width > 0 && m_Height > 0)
             {
                 if (m_Store != null) rawCopy = m_Store;
-                else if (m_Raw != null) rawCopy = m_Raw;
+                else if (m_Raw != null) rawCopy = m_Raw.Length > RawChainSize() ? RawExactOrSlice(m_Raw) : m_Raw;
                 else if (m_Pixels != null || m_Hdr != null) rawCopy = EncodeMipChain();
             }
             RetireStore();
@@ -596,13 +596,13 @@ namespace UnityEngine
             // A compact raw texture without mip regeneration uploads directly from m_Raw without
             // expanding to Color/Color32 arrays.
             bool stayCompactRaw = !SourceBlocks && m_Raw != null && m_Pixels == null && m_Hdr == null
-                && !CellStore && (!updateMipmaps || m_MipCount <= 1);
+                && !CellStore && (!updateMipmaps || m_MipCount <= 1) && m_Raw.Length >= RawChainSize();
             RequireReadable(pixels: !SourceBlocks, decodeRaw: !stayCompactRaw);
             // A block-compressed texture's levels are its blocks: nothing regenerates them.
             if (updateMipmaps && !SourceBlocks && m_MipCount > 1) GenerateMipChain();
             // The store, when views were handed out, is the raw data itself: kept, not copied.
             var rawCopy = makeNoLongerReadable && !SourceBlocks
-                ? m_Store ?? (stayCompactRaw ? m_Raw : EncodeMipChain())
+                ? m_Store ?? (stayCompactRaw ? RawExactOrSlice(m_Raw) : EncodeMipChain())
                 : null;
             m_PixelsDirty = true;
             // Unreadable by a script's Apply, it is not uploaded again: it keeps the mips this upload
@@ -1088,11 +1088,20 @@ namespace UnityEngine
 
         /// <summary>Drop decoded arrays for non-readable textures. The Editor's byte-array
         /// GetRawTextureData still returns their data, unlike the pixel APIs (resources probe).</summary>
+        byte[] RawExactOrSlice(byte[] raw)
+        {
+            int chainSize = RawChainSize();
+            return raw.Length == chainSize ? raw : raw.AsSpan(0, chainSize).ToArray();
+        }
+
         void DropIfNotReadable()
         {
             if (m_IsReadable) return;
             // A block-compressed texture keeps its blocks (GetRawTextureData answers them).
-            if (!SourceBlocks) m_UnreadableRaw ??= m_Raw ?? EncodeMipChain();
+            if (!SourceBlocks)
+                m_UnreadableRaw ??= m_Raw != null
+                    ? (m_Raw.Length > RawChainSize() ? RawExactOrSlice(m_Raw) : m_Raw)
+                    : EncodeMipChain();
             ReleaseLiveStore();
             m_Pixels = null;
             m_Hdr = null;

@@ -600,8 +600,12 @@ namespace UnityEngine
                 CheckStoreRead();
                 return (byte[])m_Store.Clone();
             }
-            if (m_Raw != null && m_Pixels == null && m_Hdr == null && m_Raw.Length >= RawChainSize())
-                return m_Raw.Length == RawChainSize() ? (byte[])m_Raw.Clone() : m_Raw.AsSpan(0, RawChainSize()).ToArray();
+            if (m_Raw != null && m_Pixels == null && m_Hdr == null)
+            {
+                if (m_Raw.Length >= RawChainSize())
+                    return m_Raw.Length == RawChainSize() ? (byte[])m_Raw.Clone() : m_Raw.AsSpan(0, RawChainSize()).ToArray();
+                DecodeRaw();
+            }
             var data = new byte[RawChainSize()];
             int at = 0;
             for (int mip = 0; mip < m_MipCount; mip++)

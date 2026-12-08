@@ -354,26 +354,68 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void EnterStoreSlicesOversizedRawBufferToExactMipChainLength()
+        public void EnterStoreAndApplySliceOversizedRawBufferToExactMipChainLength()
         {
-            var tex = new Texture2D(4, 4, TextureFormat.R16, false, linear: true);
+            const int expected = 4 * 4 * 2;
+            var oversized = new byte[expected + 16];
+            oversized[0] = 0x34;
+            oversized[1] = 0x12;
+            oversized[expected] = 0xAA;
+
+            var storeTex = new Texture2D(4, 4, TextureFormat.R16, false, linear: true);
+            var applyTex = new Texture2D(4, 4, TextureFormat.R16, false, linear: true);
             try
             {
-                int expected = 4 * 4 * 2;
-                var oversized = new byte[expected + 16];
-                oversized[0] = 0x34;
-                oversized[1] = 0x12;
-                oversized[expected] = 0xAA;
-                tex.LoadRawTextureData(oversized);
-
-                var view = tex.GetRawTextureData<byte>();
+                // Seed oversized serialized m_Raw directly so EnterStore exercises the slice branch.
+                storeTex.m_Raw = (byte[])oversized.Clone();
+                Assert.Equal(expected + 16, storeTex.RawBytes);
+                var view = storeTex.GetRawTextureData<byte>();
                 Assert.Equal(expected, view.Length);
                 Assert.Equal(0x34, view[0]);
                 Assert.Equal(0x12, view[1]);
+
+                // Apply(false, makeNoLongerReadable: true) must also slice oversized m_Raw for m_UnreadableRaw.
+                applyTex.m_Raw = (byte[])oversized.Clone();
+                Assert.Equal(expected + 16, applyTex.RawBytes);
+                applyTex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+                Assert.Equal(expected, applyTex.RawBytes);
+                var unreadRaw = applyTex.GetRawTextureData();
+                Assert.Equal(expected, unreadRaw.Length);
+                Assert.Equal(0x34, unreadRaw[0]);
+                Assert.Equal(0x12, unreadRaw[1]);
             }
             finally
             {
-                Object.DestroyImmediate(tex);
+                Object.DestroyImmediate(storeTex);
+                Object.DestroyImmediate(applyTex);
+            }
+        }
+
+        [Fact]
+        public void ShortRawBufferThrowsUnityExceptionInsteadOfNullReference()
+        {
+            // 4x4 mipmapped R16 needs (16 + 4 + 1) * 2 = 42 bytes; provide only mip 0 (32 bytes).
+            var shortRaw = new byte[4 * 4 * 2];
+
+            var texStore = new Texture2D(4, 4, TextureFormat.R16, mipChain: true, linear: true);
+            var texRaw = new Texture2D(4, 4, TextureFormat.R16, mipChain: true, linear: true);
+            var texApply = new Texture2D(4, 4, TextureFormat.R16, mipChain: true, linear: true);
+            try
+            {
+                texStore.m_Raw = (byte[])shortRaw.Clone();
+                Assert.Throws<UnityException>(() => texStore.GetPixelData<ushort>(0));
+
+                texRaw.m_Raw = (byte[])shortRaw.Clone();
+                Assert.Throws<UnityException>(() => texRaw.GetRawTextureData());
+
+                texApply.m_Raw = (byte[])shortRaw.Clone();
+                Assert.Throws<UnityException>(() => texApply.Apply(updateMipmaps: false, makeNoLongerReadable: true));
+            }
+            finally
+            {
+                Object.DestroyImmediate(texStore);
+                Object.DestroyImmediate(texRaw);
+                Object.DestroyImmediate(texApply);
             }
         }
     }

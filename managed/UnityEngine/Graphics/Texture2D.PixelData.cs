@@ -75,6 +75,7 @@ namespace UnityEngine
             }
             else
             {
+                if (m_Raw != null) DecodeRaw();
                 data = new byte[offsets[^1]];
                 for (int mip = 0; mip < m_MipCount; mip++) EncodeLevel(mip).CopyTo(data, offsets[mip]);
             }
