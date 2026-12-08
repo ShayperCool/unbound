@@ -1804,6 +1804,7 @@ namespace Unbound.Runtime
             shader.m_FallbackParsed = fallbackParsed;
             shader.m_SourceInstancing = sourceInstancing;
             shader.m_SourceTangentChannel = sourceTangentChannel;
+            shader.m_Properties.Clear();
             shader.m_Properties.AddRange(props);
             shader.PropertiesChanged();
             Shader.Register(shader);
