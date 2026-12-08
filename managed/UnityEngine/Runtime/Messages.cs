@@ -87,7 +87,7 @@ namespace Unbound.Runtime
             MethodInfo onPostRender = null, onRenderObject = null, onDrawGizmos = null;
             MethodInfo onDrawGizmosSelected = null, onBecameVisible = null, onBecameInvisible = null;
             MethodInfo onWillRenderObject = null, onApplicationPause = null, onApplicationFocus = null;
-            MethodInfo onRenderImage = null, start = null;
+            MethodInfo image = null, start = null;
             bool hasParticleUpdateNoParams = false;
             bool hasParticleUpdateWithParams = false;
 
@@ -180,11 +180,11 @@ namespace Unbound.Runtime
                             }
                             break;
                         case "OnRenderImage":
-                            if (onRenderImage == null)
+                            if (image == null)
                             {
                                 var p = method.GetParameters();
                                 if (p.Length == 2 && p[0].ParameterType == typeof(RenderTexture) && p[1].ParameterType == typeof(RenderTexture))
-                                    onRenderImage = method;
+                                    image = method;
                             }
                             break;
                         case "OnParticleUpdateJobScheduled":
@@ -216,11 +216,11 @@ namespace Unbound.Runtime
             if (onBecameInvisible != null) m.OnBecameInvisible = Compile<Action<MonoBehaviour>>(onBecameInvisible, typeof(void));
             if (onWillRenderObject != null) m.OnWillRenderObject = Compile<Action<MonoBehaviour>>(onWillRenderObject, typeof(void));
             if (onApplicationPause != null) m.OnApplicationPause = Compile<Action<MonoBehaviour, bool>>(onApplicationPause, typeof(void), typeof(bool));
-            if (onRenderImage != null)
+            if (image != null)
             {
                 m.OnRenderImage = Compile<Action<MonoBehaviour, RenderTexture, RenderTexture>>(
-                    onRenderImage, typeof(void), typeof(RenderTexture), typeof(RenderTexture));
-                m.OpaqueImageEffect = onRenderImage.IsDefined(typeof(ImageEffectOpaque), false);
+                    image, typeof(void), typeof(RenderTexture), typeof(RenderTexture));
+                m.OpaqueImageEffect = image.IsDefined(typeof(ImageEffectOpaque), false);
             }
             if (onApplicationFocus != null) m.OnApplicationFocus = Compile<Action<MonoBehaviour, bool>>(onApplicationFocus, typeof(void), typeof(bool));
             if (start != null)
