@@ -12,13 +12,50 @@ namespace UnityEngine
     /// </summary>
     public partial class Object
     {
+        const byte FlagAssetUnloaded = 1 << 0;
+        const byte FlagPendingDestroy = 1 << 1;
+        const byte FlagEngineDestroyRequestNotified = 1 << 2;
+        const byte FlagDestroyAtScriptingPoint = 1 << 3;
+        const byte FlagPersistentAsset = 1 << 4;
+        const byte FlagInNativeFile = 1 << 5;
+        const byte FlagHasSharedIdentity = 1 << 6;
+
         internal int m_InstanceID;
         string m_LocalName = "";
-        SharedIdentity m_SharedIdentity;
+        HideFlags m_HideFlags;
+        byte m_ObjectFlags;
+
+        static ConditionalWeakTable<Object, SharedIdentity> s_SharedIdentities;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        bool GetFlag(byte mask) => (m_ObjectFlags & mask) != 0;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void SetFlag(byte mask, bool value)
+        {
+            if (value) m_ObjectFlags |= mask;
+            else m_ObjectFlags &= (byte)~mask;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        SharedIdentity GetSharedIdentity() =>
+            (m_ObjectFlags & FlagHasSharedIdentity) != 0 ? LookupSharedIdentity() : null;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        SharedIdentity LookupSharedIdentity() =>
+            s_SharedIdentities != null && s_SharedIdentities.TryGetValue(this, out var shared) ? shared : null;
+
         internal string m_Name
         {
-            get => m_SharedIdentity?.Name ?? m_LocalName;
-            set { if (m_SharedIdentity == null) m_LocalName = value; else m_SharedIdentity.Name = value; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetSharedIdentity()?.Name ?? m_LocalName;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set
+            {
+                var shared = GetSharedIdentity();
+                if (shared == null) m_LocalName = value;
+                else shared.Name = value;
+            }
         }
 
         // Old and current asset wrappers name the same engine object. Weak membership avoids
@@ -33,7 +70,6 @@ namespace UnityEngine
         }
         sealed class AliasMarker { }
         static readonly AliasMarker s_AliasMarker = new AliasMarker();
-        bool m_AssetUnloaded;
 
         /// <summary>True while a persistent asset has been unloaded via Resources.UnloadAsset and
         /// has not been loaded again: hidden from Resources.FindObjectsOfTypeAll and
@@ -41,24 +77,36 @@ namespace UnityEngine
         /// Editor, tests/projects/unloadassetkinds).</summary>
         internal bool IsAssetUnloaded
         {
-            get => m_SharedIdentity != null ? m_SharedIdentity.AssetUnloaded : m_AssetUnloaded;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get
+            {
+                var shared = GetSharedIdentity();
+                return shared != null ? shared.AssetUnloaded : GetFlag(FlagAssetUnloaded);
+            }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set
             {
-                if (m_SharedIdentity == null) m_AssetUnloaded = value;
-                else m_SharedIdentity.AssetUnloaded = value;
+                var shared = GetSharedIdentity();
+                if (shared == null) SetFlag(FlagAssetUnloaded, value);
+                else shared.AssetUnloaded = value;
             }
         }
 
         internal Object CreateReloadWrapper()
         {
-            if (m_SharedIdentity == null)
+            var table = s_SharedIdentities ??= new ConditionalWeakTable<Object, SharedIdentity>();
+            var shared = GetSharedIdentity();
+            if (shared == null)
             {
-                m_SharedIdentity = new SharedIdentity { Name = m_LocalName, Flags = m_HideFlags, AssetUnloaded = m_AssetUnloaded };
-                m_SharedIdentity.Wrappers.Add(this, s_AliasMarker);
+                shared = new SharedIdentity { Name = m_LocalName, Flags = m_HideFlags, AssetUnloaded = GetFlag(FlagAssetUnloaded) };
+                SetFlag(FlagHasSharedIdentity, true);
+                table.AddOrUpdate(this, shared);
+                shared.Wrappers.Add(this, s_AliasMarker);
             }
             var wrapper = (Object)MemberwiseClone();
-            m_SharedIdentity.Wrappers.Add(wrapper, s_AliasMarker);
-            m_SharedIdentity.Current = wrapper;
+            table.AddOrUpdate(wrapper, shared);
+            shared.Wrappers.Add(wrapper, s_AliasMarker);
+            shared.Current = wrapper;
             ObjectRegistry.ReplaceWrapper(wrapper);
             return wrapper;
         }
@@ -73,19 +121,38 @@ namespace UnityEngine
         /// <summary>The engine side of the object is gone: destroyed, or never created.</summary>
         internal bool m_Destroyed
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get => m_CachedPtr == IntPtr.Zero;
             set
             {
                 var pointer = value ? IntPtr.Zero : (IntPtr)1;
-                if (m_SharedIdentity == null) m_CachedPtr = pointer;
-                else foreach (var member in m_SharedIdentity.Wrappers) member.Key.m_CachedPtr = pointer;
+                var shared = GetSharedIdentity();
+                if (shared == null) m_CachedPtr = pointer;
+                else foreach (var member in shared.Wrappers) member.Key.m_CachedPtr = pointer;
             }
         }
         /// <summary>Destroy() was called; teardown awaits a player-loop delivery point.</summary>
-        internal bool m_PendingDestroy;
-        bool m_EngineDestroyRequestNotified;
-        internal bool m_DestroyAtScriptingPoint;
-        HideFlags m_HideFlags;
+        internal bool m_PendingDestroy
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetFlag(FlagPendingDestroy);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetFlag(FlagPendingDestroy, value);
+        }
+        bool m_EngineDestroyRequestNotified
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetFlag(FlagEngineDestroyRequestNotified);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetFlag(FlagEngineDestroyRequestNotified, value);
+        }
+        internal bool m_DestroyAtScriptingPoint
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetFlag(FlagDestroyAtScriptingPoint);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetFlag(FlagDestroyAtScriptingPoint, value);
+        }
 
         public Object()
         {
@@ -95,8 +162,13 @@ namespace UnityEngine
             // creates an engine object when constructed with `new`: both are uncreated wrappers
             // whose name and hideFlags throw NullReferenceException (matches the Unity 6000.0.71f1
             // Editor, tests/projects/defaultstate and tests/projects/objectnew).
-            if (Compat.UncreatedObjectWrappersMeasured && IsUncreatedDirectObjectType(GetType()) && !ObjectConstruction.TakeBacking(this))
-                MarkUncreated();
+            if (Compat.UncreatedObjectWrappersMeasured)
+            {
+                var type = GetType();
+                if ((type == typeof(Object) || (type.Assembly != typeof(Object).Assembly && IsUncreatedDirectObjectType(type)))
+                    && !ObjectConstruction.TakeBacking(this))
+                    MarkUncreated();
+            }
         }
 
         /// <summary>True for <see cref="Object"/> itself and any non-engine class whose nearest
@@ -158,16 +230,17 @@ namespace UnityEngine
                 ThrowIfUncreated();
                 MainThreadCheck.Check("get_hideFlags");
                 ThrowIfDestroyed();
-                return m_SharedIdentity?.Flags ?? m_HideFlags;
+                return GetSharedIdentity()?.Flags ?? m_HideFlags;
             }
             set
             {
                 ThrowIfUncreated();
                 MainThreadCheck.Check("set_hideFlags");
                 ThrowIfDestroyed();
-                var previous = m_SharedIdentity?.Flags ?? m_HideFlags;
-                if (m_SharedIdentity == null) m_HideFlags = value;
-                else m_SharedIdentity.Flags = value;
+                var shared = GetSharedIdentity();
+                var previous = shared?.Flags ?? m_HideFlags;
+                if (shared == null) m_HideFlags = value;
+                else shared.Flags = value;
                 OnHideFlagsChanged(previous);
             }
         }
@@ -175,7 +248,11 @@ namespace UnityEngine
         internal virtual void OnHideFlagsChanged(HideFlags previous) { }
 
         /// <summary>The flags for the engine's own reads, also of a destroyed object.</summary>
-        internal HideFlags HideFlagsNoThrow => m_SharedIdentity?.Flags ?? m_HideFlags;
+        internal HideFlags HideFlagsNoThrow
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetSharedIdentity()?.Flags ?? m_HideFlags;
+        }
 
         /// <summary>Sets the flags without what setting <see cref="hideFlags"/> does besides (a
         /// GameObject passing them to its components): for copies that take each object's own.</summary>
@@ -185,8 +262,9 @@ namespace UnityEngine
         /// loaded object takes its file's).</summary>
         internal void SetHideFlagsQuietly(HideFlags flags)
         {
-            if (m_SharedIdentity == null) m_HideFlags = flags;
-            else m_SharedIdentity.Flags = flags;
+            var shared = GetSharedIdentity();
+            if (shared == null) m_HideFlags = flags;
+            else shared.Flags = flags;
         }
 
         public int GetInstanceID()
@@ -377,11 +455,23 @@ namespace UnityEngine
         }
 
         /// <summary>Loaded from an asset file (not a scene or runtime object).</summary>
-        internal bool IsPersistentAsset;
+        internal bool IsPersistentAsset
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetFlag(FlagPersistentAsset);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetFlag(FlagPersistentAsset, value);
+        }
 
         /// <summary>Read from a native asset file (.asset, .mat: text or binary serialized objects;
         /// not a prefab), not imported from a source file.</summary>
-        internal bool m_InNativeFile;
+        internal bool m_InNativeFile
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetFlag(FlagInNativeFile);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetFlag(FlagInNativeFile, value);
+        }
 
         /// <summary>An asset of a native asset file, read or made this session: what a rename or a
         /// texture's sampler setting dirties (measured on such files: tests/projects/tmpatlas; an
@@ -432,16 +522,23 @@ namespace UnityEngine
                 sorted: sortMode == FindObjectsSortMode.InstanceID));
         }
 
-        [global::System.@ObsoleteAttribute("Object.FindObjectsOfType has been deprecated. Use Object.FindObjectsByType instead which lets you decide whether you need the results sorted or not.  FindObjectsOfType sorts the results by InstanceID but if you do not need this using FindObjectSortMode.None is considerably faster.", false)] public static T[] FindObjectsOfType<T>() where T : Object => Cast<T>(FindObjectsOfType(typeof(T), false));
+        [global::System.@ObsoleteAttribute("Object.FindObjectsOfType has been deprecated. Use Object.FindObjectsByType instead which lets you decide whether you need the results sorted or not.  FindObjectsOfType sorts the results by InstanceID but if you do not need this using FindObjectSortMode.None is considerably faster.", false)] public static T[] FindObjectsOfType<T>() where T : Object => FindObjectsOfType<T>(false);
 
-        [global::System.@ObsoleteAttribute("Object.FindObjectsOfType has been deprecated. Use Object.FindObjectsByType instead which lets you decide whether you need the results sorted or not.  FindObjectsOfType sorts the results by InstanceID but if you do not need this using FindObjectSortMode.None is considerably faster.", false)] public static T[] FindObjectsOfType<T>(bool includeInactive) where T : Object =>
-            Cast<T>(FindObjectsOfType(typeof(T), includeInactive));
+        [global::System.@ObsoleteAttribute("Object.FindObjectsOfType has been deprecated. Use Object.FindObjectsByType instead which lets you decide whether you need the results sorted or not.  FindObjectsOfType sorts the results by InstanceID but if you do not need this using FindObjectSortMode.None is considerably faster.", false)] public static T[] FindObjectsOfType<T>(bool includeInactive) where T : Object
+        {
+            MainThreadCheck.Check("FindObjectsByType");
+            return ObjectRegistry.FindSceneObjects<T>(includeInactive, sorted: true);
+        }
 
         public static T[] FindObjectsByType<T>(FindObjectsSortMode sortMode) where T : Object =>
-            Cast<T>(FindObjectsByType(typeof(T), FindObjectsInactive.Exclude, sortMode));
+            FindObjectsByType<T>(FindObjectsInactive.Exclude, sortMode);
 
-        public static T[] FindObjectsByType<T>(FindObjectsInactive findObjectsInactive, FindObjectsSortMode sortMode) where T : Object =>
-            Cast<T>(FindObjectsByType(typeof(T), findObjectsInactive, sortMode));
+        public static T[] FindObjectsByType<T>(FindObjectsInactive findObjectsInactive, FindObjectsSortMode sortMode) where T : Object
+        {
+            MainThreadCheck.Check("FindObjectsByType");
+            return ObjectRegistry.FindSceneObjects<T>(findObjectsInactive == FindObjectsInactive.Include,
+                sorted: sortMode == FindObjectsSortMode.InstanceID);
+        }
 
         [global::System.@ObsoleteAttribute("Object.FindObjectOfType has been deprecated. Use Object.FindFirstObjectByType instead or if finding any instance is acceptable the faster Object.FindAnyObjectByType", false)] public static Object FindObjectOfType(Type type) => FindObjectOfType(type, false);
 
@@ -454,20 +551,23 @@ namespace UnityEngine
             return ObjectRegistry.FindFirstSceneObject(type, includeInactive);
         }
 
-        [global::System.@ObsoleteAttribute("Object.FindObjectOfType has been deprecated. Use Object.FindFirstObjectByType instead or if finding any instance is acceptable the faster Object.FindAnyObjectByType", false)] public static T FindObjectOfType<T>() where T : Object => (T)FindObjectOfType(typeof(T), false);
+        [global::System.@ObsoleteAttribute("Object.FindObjectOfType has been deprecated. Use Object.FindFirstObjectByType instead or if finding any instance is acceptable the faster Object.FindAnyObjectByType", false)] public static T FindObjectOfType<T>() where T : Object => FindObjectOfType<T>(false);
 
-        [global::System.@ObsoleteAttribute("Object.FindObjectOfType has been deprecated. Use Object.FindFirstObjectByType instead or if finding any instance is acceptable the faster Object.FindAnyObjectByType", false)] public static T FindObjectOfType<T>(bool includeInactive) where T : Object =>
-            (T)FindObjectOfType(typeof(T), includeInactive);
+        [global::System.@ObsoleteAttribute("Object.FindObjectOfType has been deprecated. Use Object.FindFirstObjectByType instead or if finding any instance is acceptable the faster Object.FindAnyObjectByType", false)] public static T FindObjectOfType<T>(bool includeInactive) where T : Object
+        {
+            MainThreadCheck.Check("FindObjectsByType");
+            return ObjectRegistry.FindFirstSceneObject<T>(includeInactive);
+        }
 
-        public static T FindFirstObjectByType<T>() where T : Object => (T)FindObjectOfType(typeof(T), false);
+        public static T FindFirstObjectByType<T>() where T : Object => FindObjectOfType<T>(false);
 
-        public static T FindAnyObjectByType<T>() where T : Object => (T)FindObjectOfType(typeof(T), false);
+        public static T FindAnyObjectByType<T>() where T : Object => FindObjectOfType<T>(false);
 
         public static T FindFirstObjectByType<T>(FindObjectsInactive findObjectsInactive) where T : Object =>
-            (T)FindObjectOfType(typeof(T), findObjectsInactive == FindObjectsInactive.Include);
+            FindObjectOfType<T>(findObjectsInactive == FindObjectsInactive.Include);
 
         public static T FindAnyObjectByType<T>(FindObjectsInactive findObjectsInactive) where T : Object =>
-            (T)FindObjectOfType(typeof(T), findObjectsInactive == FindObjectsInactive.Include);
+            FindObjectOfType<T>(findObjectsInactive == FindObjectsInactive.Include);
 
         public static Object FindFirstObjectByType(Type type) => FindObjectOfType(type, false);
 
@@ -484,14 +584,6 @@ namespace UnityEngine
 
         [global::System.@ObsoleteAttribute("use Resources.FindObjectsOfTypeAll instead.")]
         public static Object[] FindObjectsOfTypeIncludingAssets(Type type) => Resources.FindObjectsOfTypeAll(type);
-
-        static T[] Cast<T>(Object[] objects) where T : Object
-        {
-            var result = new T[objects.Length];
-            for (int i = 0; i < objects.Length; i++)
-                result[i] = (T)objects[i];
-            return result;
-        }
 
         /// <summary>Unity's check of a null reference (an object reference, not Unity's null): a
         /// destroyed or placeholder object passes it and fails the engine's own argument check

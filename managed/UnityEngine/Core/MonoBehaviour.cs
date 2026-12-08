@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using Unbound.Runtime;
 
@@ -7,13 +8,78 @@ namespace UnityEngine
 {
     public partial class MonoBehaviour : Behaviour
     {
-        internal bool m_DidAwake;
+        const byte MbFlagDidAwake = 1 << 0;
+        const byte MbFlagEnabledState = 1 << 1;
+        const byte MbFlagDestroyDisableSent = 1 << 2;
+        const byte MbFlagDidStart = 1 << 3;
+        const byte MbFlagTrackedWillRender = 1 << 4;
+        const byte MbFlagUseGUILayout = 1 << 5;
+        const byte MbFlagRunInEditMode = 1 << 6;
+        const byte MbFlagHasDestroyToken = 1 << 7;
+
+        byte m_MbFlags = MbFlagUseGUILayout;
+        static ConditionalWeakTable<MonoBehaviour, CancellationTokenSource> s_DestroyTokens;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        bool GetMbFlag(byte mask) => (m_MbFlags & mask) != 0;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void SetMbFlag(byte mask, bool value)
+        {
+            if (value) m_MbFlags |= mask;
+            else m_MbFlags &= (byte)~mask;
+        }
+
+        internal bool m_DidAwake
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetMbFlag(MbFlagDidAwake);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetMbFlag(MbFlagDidAwake, value);
+        }
         /// <summary>OnEnable ran and OnDisable has not: the only state in which Unity sends OnDisable.</summary>
-        internal bool m_EnabledState;
-        internal bool m_DestroyDisableSent;
-        internal bool m_DidStart;
-        bool m_TrackedWillRender;
-        CancellationTokenSource m_CancellationTokenSource;
+        internal bool m_EnabledState
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetMbFlag(MbFlagEnabledState);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetMbFlag(MbFlagEnabledState, value);
+        }
+        internal bool m_DestroyDisableSent
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetMbFlag(MbFlagDestroyDisableSent);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetMbFlag(MbFlagDestroyDisableSent, value);
+        }
+        internal bool m_DidStart
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetMbFlag(MbFlagDidStart);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetMbFlag(MbFlagDidStart, value);
+        }
+        bool m_TrackedWillRender
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetMbFlag(MbFlagTrackedWillRender);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetMbFlag(MbFlagTrackedWillRender, value);
+        }
+        bool m_UseGUILayout
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetMbFlag(MbFlagUseGUILayout);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetMbFlag(MbFlagUseGUILayout, value);
+        }
+        bool m_RunInEditMode
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetMbFlag(MbFlagRunInEditMode);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetMbFlag(MbFlagRunInEditMode, value);
+        }
 
         internal override void OnAttached()
         {
@@ -32,8 +98,6 @@ namespace UnityEngine
                 Renderer.s_WillRenderScriptCount--;
             }
         }
-
-        bool m_UseGUILayout = true, m_RunInEditMode;
 
         public MonoBehaviour()
         {
@@ -78,16 +142,22 @@ namespace UnityEngine
             {
                 if (m_Destroyed)
                     throw new MissingReferenceException($"DestroyCancellation token should be called atleast once before destroying the monobehaviour object");
-                m_CancellationTokenSource ??= new CancellationTokenSource();
-                return m_CancellationTokenSource.Token;
+                var table = s_DestroyTokens ??= new ConditionalWeakTable<MonoBehaviour, CancellationTokenSource>();
+                if (!table.TryGetValue(this, out var cts))
+                {
+                    cts = new CancellationTokenSource();
+                    table.AddOrUpdate(this, cts);
+                    m_MbFlags |= MbFlagHasDestroyToken;
+                }
+                return cts.Token;
             }
         }
 
         internal void CancelDestroyToken()
         {
-            if (m_CancellationTokenSource != null)
+            if ((m_MbFlags & MbFlagHasDestroyToken) != 0 && s_DestroyTokens != null && s_DestroyTokens.TryGetValue(this, out var cts))
             {
-                try { m_CancellationTokenSource.Cancel(); }
+                try { cts.Cancel(); }
                 catch (Exception e) { Debug.LogException(e); }
             }
         }

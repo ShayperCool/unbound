@@ -1,5 +1,8 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Threading;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -12,15 +15,365 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class ObjectRegistry
     {
-        static readonly Dictionary<int, WeakReference<Object>> s_Objects = new Dictionary<int, WeakReference<Object>>();
+        // Dense slot arrays for the two monotonic even-ID sequences (assets: 2, 4, ...; runtime: -2, -4, ...)
+        // with a lazy overflow dictionary for odd or sparse reassigned IDs. Implements IDictionary so
+        // test fixtures that save/restore `s_Objects` via reflection keep working unchanged.
+        static readonly SlotMap s_Objects = new SlotMap();
         static int s_NextRuntimeId = -2;
         static int s_NextAssetId = 2;
         static long s_GameObjectCreationOrder;
         [ThreadStatic] static bool t_RegisterAsAsset;
 
+        sealed class SlotMap : IDictionary
+        {
+            const int MaxDenseSlot = 4_000_000;
+            const int MaxSparseGap = 4096;
+
+            WeakReference<Object>[] m_Assets = Array.Empty<WeakReference<Object>>();
+            WeakReference<Object>[] m_Runtime = Array.Empty<WeakReference<Object>>();
+            int m_AssetLimit;
+            int m_RuntimeLimit;
+            Dictionary<int, WeakReference<Object>> m_Overflow;
+            int m_HasOverflow;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal WeakReference<Object> FindFast(int id)
+            {
+                if (id > 0 && (id & 1) == 0)
+                {
+                    int slot = (id >> 1) - 1;
+                    var arr = Volatile.Read(ref m_Assets);
+                    if ((uint)slot < (uint)arr.Length)
+                    {
+                        var wr = Volatile.Read(ref arr[slot]);
+                        if (wr != null) return wr;
+                    }
+                }
+                else if (id < 0 && id != int.MinValue && (id & 1) == 0)
+                {
+                    int slot = ((-id) >> 1) - 1;
+                    var arr = Volatile.Read(ref m_Runtime);
+                    if ((uint)slot < (uint)arr.Length)
+                    {
+                        var wr = Volatile.Read(ref arr[slot]);
+                        if (wr != null) return wr;
+                    }
+                }
+                if (Volatile.Read(ref m_HasOverflow) == 0) return null;
+                lock (this)
+                    return m_Overflow != null && m_Overflow.TryGetValue(id, out var found) ? found : null;
+            }
+
+            internal void Set(int id, WeakReference<Object> value)
+            {
+                if (id > 0 && (id & 1) == 0)
+                {
+                    int slot = (id >> 1) - 1;
+                    if (slot <= MaxDenseSlot && (slot < m_Assets.Length || slot <= m_AssetLimit + MaxSparseGap))
+                    {
+                        SetDense(ref m_Assets, ref m_AssetLimit, slot, value);
+                        RemoveOverflow(id);
+                        return;
+                    }
+                }
+                else if (id < 0 && id != int.MinValue && (id & 1) == 0)
+                {
+                    int slot = ((-id) >> 1) - 1;
+                    if (slot <= MaxDenseSlot && (slot < m_Runtime.Length || slot <= m_RuntimeLimit + MaxSparseGap))
+                    {
+                        SetDense(ref m_Runtime, ref m_RuntimeLimit, slot, value);
+                        RemoveOverflow(id);
+                        return;
+                    }
+                }
+                m_Overflow ??= new Dictionary<int, WeakReference<Object>>();
+                m_Overflow[id] = value;
+                Volatile.Write(ref m_HasOverflow, 1);
+            }
+
+            static void SetDense(ref WeakReference<Object>[] array, ref int limit, int slot, WeakReference<Object> value)
+            {
+                var arr = array;
+                if (slot >= arr.Length)
+                {
+                    int nextLen = arr.Length == 0 ? 64 : arr.Length;
+                    while (nextLen <= slot)
+                        nextLen = nextLen >= MaxDenseSlot / 2 ? MaxDenseSlot + 1 : nextLen * 2;
+                    var grown = new WeakReference<Object>[nextLen];
+                    if (arr.Length > 0) Array.Copy(arr, grown, arr.Length);
+                    grown[slot] = value;
+                    Volatile.Write(ref array, grown);
+                }
+                else
+                {
+                    Volatile.Write(ref arr[slot], value);
+                }
+                if (slot + 1 > limit) limit = slot + 1;
+            }
+
+            internal void RemoveId(int id)
+            {
+                if (id > 0 && (id & 1) == 0)
+                {
+                    int slot = (id >> 1) - 1;
+                    if ((uint)slot < (uint)m_Assets.Length)
+                    {
+                        Volatile.Write(ref m_Assets[slot], null);
+                        if (slot + 1 == m_AssetLimit) TrimLimit(m_Assets, ref m_AssetLimit);
+                    }
+                }
+                else if (id < 0 && id != int.MinValue && (id & 1) == 0)
+                {
+                    int slot = ((-id) >> 1) - 1;
+                    if ((uint)slot < (uint)m_Runtime.Length)
+                    {
+                        Volatile.Write(ref m_Runtime[slot], null);
+                        if (slot + 1 == m_RuntimeLimit) TrimLimit(m_Runtime, ref m_RuntimeLimit);
+                    }
+                }
+                RemoveOverflow(id);
+            }
+
+            void RemoveOverflow(int id)
+            {
+                if (m_Overflow != null && m_Overflow.Remove(id) && m_Overflow.Count == 0)
+                    Volatile.Write(ref m_HasOverflow, 0);
+            }
+
+            static void TrimLimit(WeakReference<Object>[] arr, ref int limit)
+            {
+                int i = limit;
+                while (i > 0 && arr[i - 1] == null) i--;
+                limit = i;
+            }
+
+            internal void CollectMatching(Type type, List<Object> result)
+            {
+                CollectArray(m_Assets, m_AssetLimit, type, result);
+                CollectArray(m_Runtime, m_RuntimeLimit, type, result);
+                if (m_Overflow != null)
+                {
+                    foreach (var weak in m_Overflow.Values)
+                        if (weak.TryGetTarget(out var obj) && !obj.m_Destroyed && type.IsInstanceOfType(obj))
+                            result.Add(obj);
+                }
+            }
+
+            static void CollectArray(WeakReference<Object>[] arr, int limit, Type type, List<Object> result)
+            {
+                int count = Math.Min(limit, arr.Length);
+                for (int i = 0; i < count; i++)
+                {
+                    var weak = arr[i];
+                    if (weak != null && weak.TryGetTarget(out var obj) && !obj.m_Destroyed && type.IsInstanceOfType(obj))
+                        result.Add(obj);
+                }
+            }
+
+            internal void CollectMatching<T>(List<T> result) where T : Object
+            {
+                CollectArray<T>(m_Assets, m_AssetLimit, result);
+                CollectArray<T>(m_Runtime, m_RuntimeLimit, result);
+                if (m_Overflow != null)
+                {
+                    foreach (var weak in m_Overflow.Values)
+                        if (weak.TryGetTarget(out var obj) && !obj.m_Destroyed && obj is T typed)
+                            result.Add(typed);
+                }
+            }
+
+            static void CollectArray<T>(WeakReference<Object>[] arr, int limit, List<T> result) where T : Object
+            {
+                int count = Math.Min(limit, arr.Length);
+                for (int i = 0; i < count; i++)
+                {
+                    var weak = arr[i];
+                    if (weak != null && weak.TryGetTarget(out var obj) && !obj.m_Destroyed && obj is T typed)
+                        result.Add(typed);
+                }
+            }
+
+            internal void RemoveDomainObjects(System.Runtime.Loader.AssemblyLoadContext oldContext, List<Object> removed)
+            {
+                RemoveDomainArray(m_Assets, ref m_AssetLimit, oldContext, removed);
+                RemoveDomainArray(m_Runtime, ref m_RuntimeLimit, oldContext, removed);
+                if (m_Overflow != null && m_Overflow.Count > 0)
+                {
+                    List<int> overflowIds = null;
+                    foreach (var pair in m_Overflow)
+                    {
+                        if (pair.Value.TryGetTarget(out var obj) && GameDomain.BelongsTo(obj.GetType(), oldContext))
+                        {
+                            (overflowIds ??= new List<int>()).Add(pair.Key);
+                            removed.Add(obj);
+                        }
+                    }
+                    if (overflowIds != null)
+                    {
+                        foreach (var id in overflowIds) m_Overflow.Remove(id);
+                        if (m_Overflow.Count == 0) Volatile.Write(ref m_HasOverflow, 0);
+                    }
+                }
+            }
+
+            static void RemoveDomainArray(WeakReference<Object>[] arr, ref int limit, System.Runtime.Loader.AssemblyLoadContext oldContext, List<Object> removed)
+            {
+                int count = Math.Min(limit, arr.Length);
+                for (int i = 0; i < count; i++)
+                {
+                    var weak = arr[i];
+                    if (weak != null && weak.TryGetTarget(out var obj) && GameDomain.BelongsTo(obj.GetType(), oldContext))
+                    {
+                        Volatile.Write(ref arr[i], null);
+                        removed.Add(obj);
+                    }
+                }
+                TrimLimit(arr, ref limit);
+            }
+
+            internal void CompactDead()
+            {
+                CompactArray(m_Assets, ref m_AssetLimit);
+                CompactArray(m_Runtime, ref m_RuntimeLimit);
+                if (m_Overflow != null && m_Overflow.Count > 0)
+                {
+                    List<int> dead = null;
+                    foreach (var pair in m_Overflow)
+                        if (!pair.Value.TryGetTarget(out _)) (dead ??= new List<int>()).Add(pair.Key);
+                    if (dead != null)
+                    {
+                        foreach (var id in dead) m_Overflow.Remove(id);
+                        if (m_Overflow.Count == 0) Volatile.Write(ref m_HasOverflow, 0);
+                    }
+                }
+            }
+
+            static void CompactArray(WeakReference<Object>[] arr, ref int limit)
+            {
+                int count = Math.Min(limit, arr.Length);
+                int newLimit = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    var weak = arr[i];
+                    if (weak == null) continue;
+                    if (!weak.TryGetTarget(out _))
+                        Volatile.Write(ref arr[i], null);
+                    else
+                        newLimit = i + 1;
+                }
+                limit = newLimit;
+            }
+
+            // ------------------------------------------------------------------ IDictionary (test fixture save/restore)
+
+            public void Clear()
+            {
+                lock (this)
+                {
+                    Volatile.Write(ref m_Assets, Array.Empty<WeakReference<Object>>());
+                    Volatile.Write(ref m_Runtime, Array.Empty<WeakReference<Object>>());
+                    m_AssetLimit = 0;
+                    m_RuntimeLimit = 0;
+                    m_Overflow?.Clear();
+                    Volatile.Write(ref m_HasOverflow, 0);
+                }
+            }
+
+            public object this[object key]
+            {
+                get => key is int id ? FindFast(id) : null;
+                set
+                {
+                    lock (this) Set((int)key, (WeakReference<Object>)value);
+                }
+            }
+
+            public void Add(object key, object value)
+            {
+                lock (this) Set((int)key, (WeakReference<Object>)value);
+            }
+
+            public void Remove(object key)
+            {
+                if (key is int id) lock (this) RemoveId(id);
+            }
+
+            public bool Contains(object key) => key is int id && FindFast(id) != null;
+
+            List<DictionaryEntry> SnapshotEntries()
+            {
+                var list = new List<DictionaryEntry>();
+                lock (this)
+                {
+                    int assetCount = Math.Min(m_AssetLimit, m_Assets.Length);
+                    for (int i = 0; i < assetCount; i++)
+                        if (m_Assets[i] != null) list.Add(new DictionaryEntry((i + 1) * 2, m_Assets[i]));
+                    int runtimeCount = Math.Min(m_RuntimeLimit, m_Runtime.Length);
+                    for (int i = 0; i < runtimeCount; i++)
+                        if (m_Runtime[i] != null) list.Add(new DictionaryEntry(-((i + 1) * 2), m_Runtime[i]));
+                    if (m_Overflow != null)
+                        foreach (var pair in m_Overflow)
+                            list.Add(new DictionaryEntry(pair.Key, pair.Value));
+                }
+                return list;
+            }
+
+            public int Count => SnapshotEntries().Count;
+
+            public ICollection Keys
+            {
+                get
+                {
+                    var entries = SnapshotEntries();
+                    var keys = new object[entries.Count];
+                    for (int i = 0; i < entries.Count; i++) keys[i] = entries[i].Key;
+                    return keys;
+                }
+            }
+
+            public ICollection Values
+            {
+                get
+                {
+                    var entries = SnapshotEntries();
+                    var vals = new object[entries.Count];
+                    for (int i = 0; i < entries.Count; i++) vals[i] = entries[i].Value;
+                    return vals;
+                }
+            }
+
+            public bool IsFixedSize => false;
+            public bool IsReadOnly => false;
+            public bool IsSynchronized => false;
+            public object SyncRoot => this;
+
+            public void CopyTo(Array array, int index)
+            {
+                var entries = SnapshotEntries();
+                for (int i = 0; i < entries.Count; i++) array.SetValue(entries[i], index + i);
+            }
+
+            public IDictionaryEnumerator GetEnumerator() => new EntryEnumerator(SnapshotEntries());
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+            sealed class EntryEnumerator : IDictionaryEnumerator
+            {
+                readonly List<DictionaryEntry> m_Entries;
+                int m_Index = -1;
+                internal EntryEnumerator(List<DictionaryEntry> entries) { m_Entries = entries; }
+                public DictionaryEntry Entry => m_Entries[m_Index];
+                public object Key => m_Entries[m_Index].Key;
+                public object Value => m_Entries[m_Index].Value;
+                public object Current => m_Entries[m_Index];
+                public bool MoveNext() => ++m_Index < m_Entries.Count;
+                public void Reset() => m_Index = -1;
+            }
+        }
+
         internal static int Register(Object obj)
         {
             int id;
+            var weak = new WeakReference<Object>(obj);
             lock (s_Objects)
             {
                 if (obj is GameObject go) go.m_CreationOrder = ++s_GameObjectCreationOrder;
@@ -34,7 +387,7 @@ namespace Unbound.Runtime
                     id = s_NextRuntimeId;
                     s_NextRuntimeId -= 2;
                 }
-                s_Objects[id] = new WeakReference<Object>(obj);
+                s_Objects.Set(id, weak);
             }
             return id;
         }
@@ -99,18 +452,20 @@ namespace Unbound.Runtime
 
         internal static void ReplaceWrapper(Object obj)
         {
-            lock (s_Objects) s_Objects[obj.m_InstanceID] = new WeakReference<Object>(obj);
+            var weak = new WeakReference<Object>(obj);
+            lock (s_Objects) s_Objects.Set(obj.m_InstanceID, weak);
         }
 
         internal static void ReassignId(Object obj, int id)
         {
             int oldId = obj.m_InstanceID;
             if (oldId == id) return;
+            var weak = new WeakReference<Object>(obj);
             lock (s_Objects)
             {
-                s_Objects.Remove(oldId);
+                s_Objects.RemoveId(oldId);
                 obj.m_InstanceID = id;
-                s_Objects[id] = new WeakReference<Object>(obj);
+                s_Objects.Set(id, weak);
             }
             if (obj is Transform tr) tr.SyncInstanceIdToNative(id);
             ObjectDispatch.IdReassigned(obj, oldId, id);
@@ -119,31 +474,27 @@ namespace Unbound.Runtime
         internal static void Unregister(Object obj)
         {
             Gizmos.Untrack(obj);
-            lock (s_Objects) s_Objects.Remove(obj.m_InstanceID);
+            lock (s_Objects) s_Objects.RemoveId(obj.m_InstanceID);
         }
 
         internal static void UnregisterDomainObjects(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             if (oldContext == null) return;
-            var toRemove = new List<(int Id, Object Obj)>();
-            lock (s_Objects)
+            var removed = new List<Object>();
+            lock (s_Objects) s_Objects.RemoveDomainObjects(oldContext, removed);
+            for (int i = 0; i < removed.Count; i++)
             {
-                foreach (var pair in s_Objects)
-                    if (pair.Value.TryGetTarget(out var obj) && GameDomain.BelongsTo(obj.GetType(), oldContext))
-                        toRemove.Add((pair.Key, obj));
-                foreach (var (id, _) in toRemove) s_Objects.Remove(id);
-            }
-            foreach (var (_, obj) in toRemove)
-            {
+                var obj = removed[i];
                 UnityEditor.EditorUtility.ClearDirty(obj);
                 Gizmos.Untrack(obj);
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static Object FindById(int id)
         {
-            lock (s_Objects)
-                return s_Objects.TryGetValue(id, out var weak) && weak.TryGetTarget(out var obj) && !obj.m_Destroyed ? obj : null;
+            var weak = s_Objects.FindFast(id);
+            return weak != null && weak.TryGetTarget(out var obj) && !obj.m_Destroyed ? obj : null;
         }
 
         /// <summary>The objects as the array Unity's native side makes for a query by type: its
@@ -161,12 +512,15 @@ namespace Unbound.Runtime
         internal static List<Object> All(Type type)
         {
             var result = new List<Object>();
-            lock (s_Objects)
-            {
-                foreach (var weak in s_Objects.Values)
-                    if (weak.TryGetTarget(out var obj) && !obj.m_Destroyed && type.IsInstanceOfType(obj))
-                        result.Add(obj);
-            }
+            lock (s_Objects) s_Objects.CollectMatching(type, result);
+            result.Sort((a, b) => a.m_InstanceID.CompareTo(b.m_InstanceID));
+            return result;
+        }
+
+        internal static List<T> All<T>() where T : Object
+        {
+            var result = new List<T>();
+            lock (s_Objects) s_Objects.CollectMatching(result);
             result.Sort((a, b) => a.m_InstanceID.CompareTo(b.m_InstanceID));
             return result;
         }
@@ -181,8 +535,10 @@ namespace Unbound.Runtime
                 foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
                 {
                     if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
-                    foreach (var c in go.m_Components)
+                    var comps = go.m_Components;
+                    for (int i = 0; i < comps.Count; i++)
                     {
+                        var c = comps[i];
                         if (!c.m_Destroyed && type.IsInstanceOfType(c))
                             result.Add(c);
                     }
@@ -190,13 +546,17 @@ namespace Unbound.Runtime
             }
             else if (type == typeof(GameObject) || type == typeof(Object))
             {
+                bool includeComponents = type == typeof(Object);
                 foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
                 {
                     if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
                     result.Add(go);
-                    if (type == typeof(Object))
-                        foreach (var c in go.m_Components)
-                            if (!c.m_Destroyed) result.Add(c);
+                    if (includeComponents)
+                    {
+                        var comps = go.m_Components;
+                        for (int i = 0; i < comps.Count; i++)
+                            if (!comps[i].m_Destroyed) result.Add(comps[i]);
+                    }
                 }
             }
             else
@@ -210,22 +570,119 @@ namespace Unbound.Runtime
             return result;
         }
 
+        /// <summary>Generic fast path for FindObjectsByType&lt;T&gt; / FindObjectsOfType&lt;T&gt;:
+        /// avoids Type.IsInstanceOfType and the extra Array.CreateInstance + Cast&lt;T&gt; copy.</summary>
+        internal static T[] FindSceneObjects<T>(bool includeInactive, bool sorted) where T : Object
+        {
+            var result = new List<T>();
+            if (typeof(Component).IsAssignableFrom(typeof(T)) || typeof(T).IsInterface)
+            {
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
+                {
+                    if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                    var comps = go.m_Components;
+                    for (int i = 0; i < comps.Count; i++)
+                    {
+                        var c = comps[i];
+                        if (!c.m_Destroyed && c is T typed)
+                            result.Add(typed);
+                    }
+                }
+            }
+            else if (typeof(T) == typeof(GameObject) || typeof(T) == typeof(Object))
+            {
+                bool includeComponents = typeof(T) == typeof(Object);
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
+                {
+                    if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                    result.Add((T)(Object)go);
+                    if (includeComponents)
+                    {
+                        var comps = go.m_Components;
+                        for (int i = 0; i < comps.Count; i++)
+                            if (!comps[i].m_Destroyed) result.Add((T)(Object)comps[i]);
+                    }
+                }
+            }
+            else
+            {
+                foreach (var obj in All<T>())
+                    if (!(obj is GameObject) && !(obj is Component) && !(Compat.UnloadAssetKindsMeasured && obj.IsAssetUnloaded))
+                        result.Add(obj);
+            }
+            if (result.Count == 0) return Array.Empty<T>();
+            if (sorted) result.Sort((a, b) => a.m_InstanceID.CompareTo(b.m_InstanceID));
+            return result.ToArray();
+        }
+
         internal static Object FindFirstSceneObject(Type type, bool includeInactive)
         {
-            var all = FindSceneObjects(type, includeInactive, sorted: false);
-            return all.Count > 0 ? all[0] : null;
+            if (typeof(Component).IsAssignableFrom(type) || type.IsInterface)
+            {
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
+                {
+                    if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                    var comps = go.m_Components;
+                    for (int i = 0; i < comps.Count; i++)
+                    {
+                        var c = comps[i];
+                        if (!c.m_Destroyed && type.IsInstanceOfType(c))
+                            return c;
+                    }
+                }
+                return null;
+            }
+            if (type == typeof(GameObject) || type == typeof(Object))
+            {
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
+                {
+                    if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                    return go;
+                }
+                return null;
+            }
+            foreach (var obj in All(type))
+                if (!(obj is GameObject) && !(obj is Component) && !(Compat.UnloadAssetKindsMeasured && obj.IsAssetUnloaded))
+                    return obj;
+            return null;
+        }
+
+        internal static T FindFirstSceneObject<T>(bool includeInactive) where T : Object
+        {
+            if (typeof(Component).IsAssignableFrom(typeof(T)) || typeof(T).IsInterface)
+            {
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
+                {
+                    if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                    var comps = go.m_Components;
+                    for (int i = 0; i < comps.Count; i++)
+                    {
+                        var c = comps[i];
+                        if (!c.m_Destroyed && c is T typed)
+                            return typed;
+                    }
+                }
+                return null;
+            }
+            if (typeof(T) == typeof(GameObject) || typeof(T) == typeof(Object))
+            {
+                foreach (var go in SceneRegistry.AllGameObjects(includeInactive))
+                {
+                    if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                    return (T)(Object)go;
+                }
+                return null;
+            }
+            foreach (var obj in All<T>())
+                if (!(obj is GameObject) && !(obj is Component) && !(Compat.UnloadAssetKindsMeasured && obj.IsAssetUnloaded))
+                    return obj;
+            return null;
         }
 
         /// <summary>Drops entries of collected objects; called on scene unloads.</summary>
         internal static void Compact()
         {
-            lock (s_Objects)
-            {
-                var dead = new List<int>();
-                foreach (var pair in s_Objects)
-                    if (!pair.Value.TryGetTarget(out _)) dead.Add(pair.Key);
-                foreach (var id in dead) s_Objects.Remove(id);
-            }
+            lock (s_Objects) s_Objects.CompactDead();
         }
     }
 }

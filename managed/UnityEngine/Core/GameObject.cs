@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Unbound.Runtime;
 using UnityEngine.SceneManagement;
 
@@ -7,6 +8,24 @@ namespace UnityEngine
 {
     public sealed partial class GameObject : Object
     {
+        const byte GoFlagHasRenderWorldComponent = 1 << 0;
+        const byte GoFlagHasTagIndex = 1 << 1;
+        const byte GoFlagIsActive = 1 << 2;
+        const byte GoFlagAwaitingSceneAwake = 1 << 3;
+        const byte GoFlagIsPrefabAsset = 1 << 4;
+        const byte GoFlagHasRareData = 1 << 5;
+        const byte GoFlagInActivationTransition = 1 << 6;
+
+        sealed class RareData
+        {
+            internal Texture2D Icon;
+            internal uint NavMeshLayer;
+            internal int MissingScriptCount;
+        }
+
+        static ConditionalWeakTable<GameObject, RareData> s_RareData;
+        static Dictionary<GameObject, int> s_ActivationDepth;
+
         internal readonly List<Component> m_Components = new List<Component>(4);
         // The Unity component-list allocation grows independently of the managed list's capacity.
         // Zero means this object's construction path was not measured (gameobjectmemory).
@@ -17,10 +36,143 @@ namespace UnityEngine
         /// of the public instance ID and retained when the source scene is unloaded.</summary>
         internal long m_CreationOrder;
         internal int m_Layer;
-        internal bool m_HasRenderWorldComponent;
         internal string m_Tag = "Untagged";
         internal uint m_TagIndex;
-        internal bool m_HasTagIndex = true;
+        /// <summary>The serialized StaticEditorFlags (m_StaticEditorFlags): ContributeGI (1)
+        /// places a renderer in the realtime GI precompute.</summary>
+        internal uint m_StaticEditorFlags;
+        internal SceneHandle m_Scene;
+        byte m_GoFlags = GoFlagHasTagIndex | GoFlagIsActive;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        bool GetGoFlag(byte mask) => (m_GoFlags & mask) != 0;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void SetGoFlag(byte mask, bool value)
+        {
+            if (value) m_GoFlags |= mask;
+            else m_GoFlags &= (byte)~mask;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        RareData GetRareData() =>
+            (m_GoFlags & GoFlagHasRareData) != 0 ? LookupRareData() : null;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        RareData LookupRareData() =>
+            s_RareData != null && s_RareData.TryGetValue(this, out var data) ? data : null;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        RareData GetOrCreateRareData()
+        {
+            var table = s_RareData ??= new ConditionalWeakTable<GameObject, RareData>();
+            if ((m_GoFlags & GoFlagHasRareData) != 0 && table.TryGetValue(this, out var existing))
+                return existing;
+            var created = new RareData();
+            table.AddOrUpdate(this, created);
+            m_GoFlags |= GoFlagHasRareData;
+            return created;
+        }
+
+        internal bool m_HasRenderWorldComponent
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetGoFlag(GoFlagHasRenderWorldComponent);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetGoFlag(GoFlagHasRenderWorldComponent, value);
+        }
+
+        internal bool m_HasTagIndex
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetGoFlag(GoFlagHasTagIndex);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetGoFlag(GoFlagHasTagIndex, value);
+        }
+
+        internal bool m_IsActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetGoFlag(GoFlagIsActive);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetGoFlag(GoFlagIsActive, value);
+        }
+
+        // Scene-authored objects are loaded but inactive during BeforeSceneLoad.
+        internal bool m_AwaitingSceneAwake
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetGoFlag(GoFlagAwaitingSceneAwake);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetGoFlag(GoFlagAwaitingSceneAwake, value);
+        }
+
+        /// <summary>A GameObject of an asset (a prefab's contents): never awake, never in a scene.</summary>
+        internal bool m_IsPrefabAsset
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetGoFlag(GoFlagIsPrefabAsset);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => SetGoFlag(GoFlagIsPrefabAsset, value);
+        }
+
+        internal uint m_NavMeshLayer
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetRareData()?.NavMeshLayer ?? 0u;
+            set
+            {
+                if (value == 0u && (m_GoFlags & GoFlagHasRareData) == 0) return;
+                GetOrCreateRareData().NavMeshLayer = value;
+            }
+        }
+
+        internal Texture2D m_Icon
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetRareData()?.Icon;
+            set
+            {
+                if (ReferenceEquals(value, null) && (m_GoFlags & GoFlagHasRareData) == 0) return;
+                GetOrCreateRareData().Icon = value;
+            }
+        }
+
+        internal int m_MissingScriptCount
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => GetRareData()?.MissingScriptCount ?? 0;
+            set
+            {
+                if (value == 0 && (m_GoFlags & GoFlagHasRareData) == 0) return;
+                GetOrCreateRareData().MissingScriptCount = value;
+            }
+        }
+
+        internal int m_ActivationTransitionDepth
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (m_GoFlags & GoFlagInActivationTransition) != 0 ? LookupActivationDepth() : 0;
+            set => SetActivationDepth(value);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        int LookupActivationDepth() =>
+            s_ActivationDepth != null && s_ActivationDepth.TryGetValue(this, out int depth) ? depth : 0;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        void SetActivationDepth(int value)
+        {
+            if (value == 0)
+            {
+                m_GoFlags &= unchecked((byte)~GoFlagInActivationTransition);
+                s_ActivationDepth?.Remove(this);
+                return;
+            }
+            var map = s_ActivationDepth ??= new Dictionary<GameObject, int>(ReferenceEqualityComparer.Instance);
+            map[this] = value;
+            m_GoFlags |= GoFlagInActivationTransition;
+        }
 
         internal void AssignSerializedTag(string tag)
         {
@@ -48,19 +200,6 @@ namespace UnityEngine
             }
             return TagManager.UndefinedTagIndex;
         }
-        internal bool m_IsActive = true;
-        /// <summary>The serialized StaticEditorFlags (m_StaticEditorFlags): ContributeGI (1)
-        /// places a renderer in the realtime GI precompute.</summary>
-        internal uint m_StaticEditorFlags;
-        internal uint m_NavMeshLayer;
-        internal Texture2D m_Icon;
-        internal int m_MissingScriptCount;
-        [NonSerialized] internal int m_ActivationTransitionDepth;
-        // Scene-authored objects are loaded but inactive during BeforeSceneLoad.
-        internal bool m_AwaitingSceneAwake;
-        internal SceneHandle m_Scene;
-        /// <summary>A GameObject of an asset (a prefab's contents): never awake, never in a scene.</summary>
-        internal bool m_IsPrefabAsset;
 
         public GameObject(string name)
         {
