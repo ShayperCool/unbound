@@ -136,8 +136,17 @@ namespace UnityEngine.Rendering
         public void DrawProcedural(Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, int vertexCount, int instanceCount, MaterialPropertyBlock properties)
         {
             if (material == null) throw new ArgumentNullException(nameof(material));
-            var values = properties != null && !properties.isEmpty ? new Dictionary<int, object>(properties.m_Values) : null;
-            Add(c => ProceduralMeshes.Draw(matrix, material, shaderPass, topology, vertexCount, instanceCount, values), 92);
+            AddCmd(new Cmd
+            {
+                Kind = CmdKind.DrawProcedural,
+                Obj0 = material,
+                Obj1 = SnapshotProperties(properties),
+                Int0 = AddMatrix(matrix),
+                Int1 = shaderPass,
+                Int2 = vertexCount,
+                Int3 = instanceCount,
+                Byte0 = (byte)topology,
+            }, 92);
         }
 
         public void DrawProcedural(Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, int vertexCount, int instanceCount) =>

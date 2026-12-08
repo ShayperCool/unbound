@@ -776,18 +776,18 @@ namespace UnityEngine
             bool outside = !FrameBuilder.CameraRendering;
             var saved = GfxStream.Current;
             if (outside) GfxStream.Camera(Immediate.ModelView, Immediate.Projection, saved.Flags);
-            var context = new CommandBuffer.Context
-            {
-                MeasureImmediateMaterialDraws = outside && GraphicsSettings.currentRenderPipeline == null
-                    && RenderPipelineManager.currentPipeline == null,
-            };
+            var context = CommandBuffer.Context.Rent(
+                measureImmediateMaterialDraws: outside && GraphicsSettings.currentRenderPipeline == null
+                    && RenderPipelineManager.currentPipeline == null);
             try
             {
                 buffer.Execute(context);
             }
             finally
             {
-                if (context.BoundTargets && Compat.RenderingMeasured && GraphicsDeviceProfile.Current.RestoreCommandBufferTargets)
+                bool boundTargets = context.BoundTargets;
+                CommandBuffer.Context.Return(context);
+                if (boundTargets && Compat.RenderingMeasured && GraphicsDeviceProfile.Current.RestoreCommandBufferTargets)
                     GfxStream.BindTargets(saved);
                 if (outside) GfxStream.RestoreCamera(saved);
                 RenderTexture.RestoreActive(active);

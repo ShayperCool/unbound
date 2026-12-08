@@ -184,32 +184,27 @@ namespace UnityEngine.Rendering
 {
     public partial class CommandBuffer
     {
-        public void EnableKeyword(in GlobalKeyword keyword) { var name = keyword.name; Add(c => Shader.EnableKeyword(name), 12); }
-        public void DisableKeyword(in GlobalKeyword keyword) { var name = keyword.name; Add(c => Shader.DisableKeyword(name), 12); }
+        public void EnableKeyword(in GlobalKeyword keyword) => AddCmd(new Cmd { Kind = CmdKind.EnableGlobalKeyword, Obj0 = keyword.name }, 12);
+        public void DisableKeyword(in GlobalKeyword keyword) => AddCmd(new Cmd { Kind = CmdKind.DisableGlobalKeyword, Obj0 = keyword.name }, 12);
 
-        public void SetKeyword(in GlobalKeyword keyword, bool value)
-        {
-            var name = keyword.name;
-            Add(c => { if (value) Shader.EnableKeyword(name); else Shader.DisableKeyword(name); }, 12);
-        }
+        public void SetKeyword(in GlobalKeyword keyword, bool value) =>
+            AddCmd(new Cmd { Kind = value ? CmdKind.EnableGlobalKeyword : CmdKind.DisableGlobalKeyword, Obj0 = keyword.name }, 12);
 
-        public void EnableKeyword(Material material, in LocalKeyword keyword) { var name = keyword.name; Add(c => material.EnableKeyword(name), 12); }
-        public void DisableKeyword(Material material, in LocalKeyword keyword) { var name = keyword.name; Add(c => material.DisableKeyword(name), 12); }
+        public void EnableKeyword(Material material, in LocalKeyword keyword) =>
+            AddCmd(new Cmd { Kind = CmdKind.EnableMaterialKeyword, Obj0 = material, Obj1 = keyword.name }, 12);
+        public void DisableKeyword(Material material, in LocalKeyword keyword) =>
+            AddCmd(new Cmd { Kind = CmdKind.DisableMaterialKeyword, Obj0 = material, Obj1 = keyword.name }, 12);
 
-        public void SetKeyword(Material material, in LocalKeyword keyword, bool value)
-        {
-            var name = keyword.name;
-            Add(c => { if (value) material.EnableKeyword(name); else material.DisableKeyword(name); }, 12);
-        }
+        public void SetKeyword(Material material, in LocalKeyword keyword, bool value) =>
+            AddCmd(new Cmd { Kind = value ? CmdKind.EnableMaterialKeyword : CmdKind.DisableMaterialKeyword, Obj0 = material, Obj1 = keyword.name }, 12);
 
-        public void EnableKeyword(ComputeShader computeShader, in LocalKeyword keyword) { var name = keyword.name; Add(c => computeShader.EnableKeyword(name), 12); }
-        public void DisableKeyword(ComputeShader computeShader, in LocalKeyword keyword) { var name = keyword.name; Add(c => computeShader.DisableKeyword(name), 12); }
+        public void EnableKeyword(ComputeShader computeShader, in LocalKeyword keyword) =>
+            AddCmd(new Cmd { Kind = CmdKind.EnableComputeKeyword, Obj0 = computeShader, Obj1 = keyword.name }, 12);
+        public void DisableKeyword(ComputeShader computeShader, in LocalKeyword keyword) =>
+            AddCmd(new Cmd { Kind = CmdKind.DisableComputeKeyword, Obj0 = computeShader, Obj1 = keyword.name }, 12);
 
-        public void SetKeyword(ComputeShader computeShader, in LocalKeyword keyword, bool value)
-        {
-            var name = keyword.name;
-            Add(c => { if (value) computeShader.EnableKeyword(name); else computeShader.DisableKeyword(name); }, 12);
-        }
+        public void SetKeyword(ComputeShader computeShader, in LocalKeyword keyword, bool value) =>
+            AddCmd(new Cmd { Kind = value ? CmdKind.EnableComputeKeyword : CmdKind.DisableComputeKeyword, Obj0 = computeShader, Obj1 = keyword.name }, 12);
 
         // Profiler samples: nothing a game observes (no profiler is attached) but their size
         // (measured: tests/projects/runtimeapis size.*_sample_marker).
@@ -220,48 +215,21 @@ namespace UnityEngine.Rendering
 
         /// <summary>When executed, the texture's <c>updateCount</c> goes up (only a texture object
         /// has one to read; temporaries and built-in targets have none).</summary>
-        public void IncrementUpdateCount(RenderTargetIdentifier dest) => Add(c =>
-        {
-            if (dest.InstanceID != 0 && Unbound.Runtime.ObjectRegistry.FindById(dest.InstanceID) is Texture texture)
-                texture.IncrementUpdateCount();
-        }, 16);
+        public void IncrementUpdateCount(RenderTargetIdentifier dest) =>
+            AddCmd(new Cmd { Kind = CmdKind.IncrementUpdateCount, Int0 = AddTarget(dest) }, 16);
 
-        public void SetShadowSamplingMode(RenderTargetIdentifier shadowmap, ShadowSamplingMode mode) => Add(c =>
-        {
-            if (!RenderTexture.ShadowSamplingMeasured)
-            {
-                Unbound.Runtime.Stubs.Ignored("CommandBuffer.SetShadowSamplingMode", "is not honoured yet: the shadow map keeps its sampling mode");
-                return;
-            }
-            var resolved = Resolve(shadowmap, c);
-            if (resolved == null) return;
-            if (resolved is not RenderTexture rt)
-            {
-                Debug.LogError($"PPtr cast failed when dereferencing! Casting from {resolved.GetType().Name} to RenderTexture!");
-                return;
-            }
-            if (!rt.IsDepthOnly)
-            {
-                Debug.LogWarning("CommandBuffer.SetShadowSamplingMode should be used on a depth-only texture.", rt);
-                return;
-            }
-            if (!c.KeepShadowSamplingMode && c.ModifiedShadowMap != null && c.ModifiedShadowMap != rt)
-            {
-                Unbound.Runtime.Stubs.Ignored(
-                    "CommandBuffer.SetShadowSamplingMode (multiple shadow maps)",
-                    "changing more than one shadow map in a single CommandBuffer is unmeasured; only the last modified shadow map is restored");
-            }
-            c.ModifiedShadowMap = rt;
-            c.SavedShadowFilterMode = rt.filterMode;
-            rt.ApplyShadowSamplingState(mode, mode == ShadowSamplingMode.RawDepth ? FilterMode.Point : (FilterMode?)null);
-        });
+        public void SetShadowSamplingMode(RenderTargetIdentifier shadowmap, ShadowSamplingMode mode) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetShadowSamplingMode, Int0 = AddTarget(shadowmap), Int1 = (int)mode });
 
         /// <summary>Draws a renderer list (made by ScriptableRenderContext.CreateRendererList).</summary>
-        public void DrawRendererList(RendererList rendererList) => Add(c => Unbound.Runtime.RendererLists.Draw(rendererList), 32);
+        public void DrawRendererList(RendererList rendererList) =>
+            AddCmd(new Cmd { Kind = CmdKind.DrawRendererList, Int0 = AddRendererList(rendererList) }, 32);
 
-        public void SetupCameraProperties(Camera camera) => Add(c => ScriptableRenderContext.SetupCamera(camera, bindTarget: false));
+        public void SetupCameraProperties(Camera camera) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetupCameraProperties, Obj0 = camera });
 
-        public void InvokeOnRenderObjectCallbacks() => Add(c => Unbound.Runtime.FrameBuilder.InvokeOnRenderObject());
+        public void InvokeOnRenderObjectCallbacks() =>
+            AddCmd(new Cmd { Kind = CmdKind.InvokeOnRenderObjectCallbacks });
 
         /// <summary>The binding's colors and depth target at the given level, whatever level its
         /// identifiers carry; a negative slice is slice 0 (measured, tests/projects/cmdbuffers
@@ -288,7 +256,7 @@ namespace UnityEngine.Rendering
                 throw new ArgumentException($"The number of color store actions provided ({colors.Length}) does not match the number of color render targets ({colors.Length})");
             foreach (var action in loads) RefuseClearLoad(action);
             RefuseClearLoad(binding.depthLoadAction);
-            SetColorTargets((RenderTargetIdentifier[])colors.Clone(), binding.depthRenderTarget, mipLevel,
+            SetColorTargets(colors, binding.depthRenderTarget, mipLevel,
                 cubemapFace != CubemapFace.Unknown ? (int)cubemapFace : System.Math.Max(depthSlice, 0));
         }
 
@@ -303,17 +271,30 @@ namespace UnityEngine.Rendering
         public void BeginRenderPass(int width, int height, int volumeDepth, int samples, Unity.Collections.NativeArray<AttachmentDescriptor> attachments, int depthAttachmentIndex,
             Unity.Collections.NativeArray<SubPassDescriptor> subPasses, System.ReadOnlySpan<byte> debugNameUtf8)
         {
-            // The arrays are the caller's (often temporary): the command keeps copies.
-            var a = new Unity.Collections.NativeArray<AttachmentDescriptor>(attachments.ToArray(), Unity.Collections.Allocator.Persistent);
-            var s = new Unity.Collections.NativeArray<SubPassDescriptor>(subPasses.ToArray(), Unity.Collections.Allocator.Persistent);
-            Add(c =>
+            // Copy into per-buffer pooled lists so the caller's temporary NativeArrays may be disposed
+            // immediately without allocating managed arrays or persistent NativeArrays each frame.
+            m_PassAttachments ??= new List<AttachmentDescriptor>();
+            m_PassSubPasses ??= new List<SubPassDescriptor>();
+            m_PassMetas ??= new List<RenderPassMeta>();
+            int attStart = m_PassAttachments.Count;
+            int attCount = attachments.IsCreated ? attachments.Length : 0;
+            for (int i = 0; i < attCount; i++) m_PassAttachments.Add(attachments[i]);
+            int subStart = m_PassSubPasses.Count;
+            int subCount = subPasses.IsCreated ? subPasses.Length : 0;
+            for (int i = 0; i < subCount; i++) m_PassSubPasses.Add(subPasses[i]);
+            int metaIndex = m_PassMetas.Count;
+            m_PassMetas.Add(new RenderPassMeta
             {
-                m_SubPasses = s;
-                m_SubPass = 0;
-                Unbound.Runtime.RenderPasses.Begin(a, depthAttachmentIndex, s, width, height, samples);
+                Width = width,
+                Height = height,
+                Samples = samples,
+                DepthIndex = depthAttachmentIndex,
+                AttStart = attStart,
+                AttCount = attCount,
+                SubStart = subStart,
+                SubCount = subCount,
             });
-            m_OwnedArrays.Add(a);
-            m_OwnedSubPasses.Add(s);
+            AddCmd(new Cmd { Kind = CmdKind.BeginRenderPass, Int0 = metaIndex });
         }
 
         public void BeginRenderPass(int width, int height, int volumeDepth, int samples, Unity.Collections.NativeArray<AttachmentDescriptor> attachments, int depthAttachmentIndex,
@@ -328,22 +309,22 @@ namespace UnityEngine.Rendering
             Unity.Collections.NativeArray<SubPassDescriptor> subPasses, System.ReadOnlySpan<byte> debugNameUtf8) =>
             BeginRenderPass(width, height, 1, samples, attachments, depthAttachmentIndex, subPasses, default);
 
-        public void NextSubPass() => Add(c => Unbound.Runtime.RenderPasses.Next(m_SubPasses, ref m_SubPass));
+        public void NextSubPass() => AddCmd(new Cmd { Kind = CmdKind.NextSubPass });
 
-        public void EndRenderPass() => Add(c => Unbound.Runtime.RenderPasses.End());
+        public void EndRenderPass() => AddCmd(new Cmd { Kind = CmdKind.EndRenderPass });
 
-        Unity.Collections.NativeArray<SubPassDescriptor> m_SubPasses;
-        int m_SubPass;
-        readonly List<Unity.Collections.NativeArray<AttachmentDescriptor>> m_OwnedArrays = new List<Unity.Collections.NativeArray<AttachmentDescriptor>>();
-        readonly List<Unity.Collections.NativeArray<SubPassDescriptor>> m_OwnedSubPasses = new List<Unity.Collections.NativeArray<SubPassDescriptor>>();
+        int m_ActiveSubPassStart, m_ActiveSubPassCount, m_SubPass;
+        List<AttachmentDescriptor> m_PassAttachments;
+        List<SubPassDescriptor> m_PassSubPasses;
+        List<RenderPassMeta> m_PassMetas;
 
-        /// <summary>Frees the arrays render pass commands keep (on Clear and Dispose).</summary>
+        /// <summary>Clears the render pass descriptor lists (on Clear and Dispose).</summary>
         void ReleaseOwnedArrays()
         {
-            foreach (var a in m_OwnedArrays) if (a.IsCreated) a.Dispose();
-            foreach (var s in m_OwnedSubPasses) if (s.IsCreated) s.Dispose();
-            m_OwnedArrays.Clear();
-            m_OwnedSubPasses.Clear();
+            m_PassAttachments?.Clear();
+            m_PassSubPasses?.Clear();
+            m_PassMetas?.Clear();
+            m_ActiveSubPassStart = m_ActiveSubPassCount = m_SubPass = 0;
         }
     }
 }

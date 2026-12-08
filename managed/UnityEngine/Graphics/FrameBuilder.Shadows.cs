@@ -666,9 +666,10 @@ namespace Unbound.Runtime
             RenderTexture.SetActiveQuietly(active);
             foreach (var buffer in buffers)
             {
-                var context = new CommandBuffer.Context { Camera = camera, CameraTarget = camera.targetTexture };
+                var context = CommandBuffer.Context.Rent(camera, camera.targetTexture);
                 try { buffer.ExecuteIn(context); }
                 catch (Exception e) { Debug.LogException(e); }
+                finally { CommandBuffer.Context.Return(context); }
             }
             GfxStream.Restore(saved);
             RenderTexture.RestoreActive(previous);

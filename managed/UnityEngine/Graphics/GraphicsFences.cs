@@ -341,7 +341,7 @@ namespace UnityEngine.Rendering
         {
             EnsureNotDisposed();
             var fence = GraphicsFences.Create(fenceType, m_Name);
-            Add(c => GraphicsFences.Ran(fence), 24);
+            AddCmd(new Cmd { Kind = CmdKind.CreateGraphicsFence, Int0 = AddFence(fence) }, 24);
             return fence;
         }
 
@@ -363,7 +363,7 @@ namespace UnityEngine.Rendering
             GraphicsFences.CheckCommandBufferWait(fence);
             EnsureNotDisposed();
             if (!Compat.RenderingMeasured || fence.IsFencePending())
-                Add(c => GraphicsFences.WaitExecuted(fence), 24);
+                AddCmd(new Cmd { Kind = CmdKind.WaitOnAsyncGraphicsFence, Int0 = AddFence(fence) }, 24);
         }
 
         [Unbound.EditorFaithful("measured: tests/projects/graphicsfences (deprecated no-op returning default GPUFence)")]

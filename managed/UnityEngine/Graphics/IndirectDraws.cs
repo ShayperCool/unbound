@@ -146,8 +146,17 @@ namespace UnityEngine.Rendering
         void ProceduralIndirect(Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, ulong args, int argsOffset, MaterialPropertyBlock properties)
         {
             if (material == null) throw new ArgumentNullException(nameof(material));
-            var values = Immediate.Values(properties);
-            Add(c => ProceduralMeshes.DrawIndirect(matrix, material, shaderPass, topology, args, argsOffset, values), 92);
+            AddCmd(new Cmd
+            {
+                Kind = CmdKind.DrawProceduralIndirect,
+                Obj0 = material,
+                Obj1 = SnapshotProperties(properties),
+                Int0 = AddMatrix(matrix),
+                Int1 = shaderPass,
+                Int2 = argsOffset,
+                Int3 = AddUlong(args),
+                Byte0 = (byte)topology,
+            }, 92);
         }
 
         public void DrawProceduralIndirect(Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, ComputeBuffer bufferWithArgs, int argsOffset, MaterialPropertyBlock properties) =>
@@ -167,9 +176,17 @@ namespace UnityEngine.Rendering
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh));
             if (material == null) throw new ArgumentNullException(nameof(material));
-            var values = Immediate.Values(properties);
             var setup = new DrawSetup { Instances = 1, Args = args, Offset = (uint)argsOffset, Indexed = true };
-            Add(c => IndirectArgs.Mesh(mesh, submeshIndex, material, shaderPass, setup, values), 28);
+            AddCmd(new Cmd
+            {
+                Kind = CmdKind.DrawMeshIndirect,
+                Obj0 = mesh,
+                Obj1 = material,
+                Obj2 = SnapshotProperties(properties),
+                Int0 = submeshIndex,
+                Int1 = shaderPass,
+                Int2 = AddDrawSetup(setup),
+            }, 28);
         }
 
         // ------------------------------------------------------------ indexed procedural draws
@@ -180,9 +197,17 @@ namespace UnityEngine.Rendering
             if (material == null) throw new ArgumentNullException(nameof(material));
             int count = IndexedDraws.Count(indexBuffer, indexCount);
             if (count <= 0 || !ProceduralMeshes.TryResolveIndexedInstances(ref instanceCount) || !IndexedDraws.Supported(indexBuffer, topology, "CommandBuffer.DrawProcedural")) return;
-            var values = Immediate.Values(properties);
             var setup = IndexedDraws.Direct(indexBuffer, 0, count, instanceCount);
-            Add(c => IndexedDraws.Draw(matrix, material, shaderPass, topology, setup, values));
+            AddCmd(new Cmd
+            {
+                Kind = CmdKind.DrawIndexedProcedural,
+                Obj0 = material,
+                Obj1 = SnapshotProperties(properties),
+                Int0 = AddMatrix(matrix),
+                Int1 = shaderPass,
+                Int2 = AddDrawSetup(setup),
+                Byte0 = (byte)topology,
+            });
         }
 
         public void DrawProcedural(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, int indexCount, int instanceCount) =>
@@ -190,25 +215,38 @@ namespace UnityEngine.Rendering
         public void DrawProcedural(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, int indexCount) =>
             DrawProcedural(indexBuffer, matrix, material, shaderPass, topology, indexCount, 1, null);
 
-        void IndexedIndirect(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, Func<ulong> args, int argsOffset, MaterialPropertyBlock properties)
+        void IndexedIndirect(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, ulong handle, int argsOffset, MaterialPropertyBlock properties)
+        {
+            if (!IndexedDraws.Supported(indexBuffer, topology, "CommandBuffer.DrawProceduralIndirect")) return;
+            var setup = IndexedDraws.Indirect(indexBuffer, handle, argsOffset);
+            AddCmd(new Cmd
+            {
+                Kind = CmdKind.DrawIndexedProcedural,
+                Obj0 = material,
+                Obj1 = SnapshotProperties(properties),
+                Int0 = AddMatrix(matrix),
+                Int1 = shaderPass,
+                Int2 = AddDrawSetup(setup),
+                Byte0 = (byte)topology,
+            });
+        }
+
+        public void DrawProceduralIndirect(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, ComputeBuffer bufferWithArgs, int argsOffset, MaterialPropertyBlock properties)
         {
             if (indexBuffer == null) throw new ArgumentNullException(nameof(indexBuffer));
             if (material == null) throw new ArgumentNullException(nameof(material));
-            ulong handle = args();
-            if (!IndexedDraws.Supported(indexBuffer, topology, "CommandBuffer.DrawProceduralIndirect")) return;
-            var values = Immediate.Values(properties);
-            var setup = IndexedDraws.Indirect(indexBuffer, handle, argsOffset);
-            Add(c => IndexedDraws.Draw(matrix, material, shaderPass, topology, setup, values));
+            IndexedIndirect(indexBuffer, matrix, material, shaderPass, topology, IndirectArgs.Of(bufferWithArgs), argsOffset, properties);
         }
-
-        public void DrawProceduralIndirect(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, ComputeBuffer bufferWithArgs, int argsOffset, MaterialPropertyBlock properties) =>
-            IndexedIndirect(indexBuffer, matrix, material, shaderPass, topology, () => IndirectArgs.Of(bufferWithArgs), argsOffset, properties);
         public void DrawProceduralIndirect(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, ComputeBuffer bufferWithArgs, int argsOffset) =>
             DrawProceduralIndirect(indexBuffer, matrix, material, shaderPass, topology, bufferWithArgs, argsOffset, null);
         public void DrawProceduralIndirect(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, ComputeBuffer bufferWithArgs) =>
             DrawProceduralIndirect(indexBuffer, matrix, material, shaderPass, topology, bufferWithArgs, 0, null);
-        public void DrawProceduralIndirect(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, GraphicsBuffer bufferWithArgs, int argsOffset, MaterialPropertyBlock properties) =>
-            IndexedIndirect(indexBuffer, matrix, material, shaderPass, topology, () => IndirectArgs.Of(bufferWithArgs), argsOffset, properties);
+        public void DrawProceduralIndirect(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, GraphicsBuffer bufferWithArgs, int argsOffset, MaterialPropertyBlock properties)
+        {
+            if (indexBuffer == null) throw new ArgumentNullException(nameof(indexBuffer));
+            if (material == null) throw new ArgumentNullException(nameof(material));
+            IndexedIndirect(indexBuffer, matrix, material, shaderPass, topology, IndirectArgs.Of(bufferWithArgs), argsOffset, properties);
+        }
         public void DrawProceduralIndirect(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, GraphicsBuffer bufferWithArgs, int argsOffset) =>
             DrawProceduralIndirect(indexBuffer, matrix, material, shaderPass, topology, bufferWithArgs, argsOffset, null);
         public void DrawProceduralIndirect(GraphicsBuffer indexBuffer, Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, GraphicsBuffer bufferWithArgs) =>
@@ -245,27 +283,20 @@ namespace UnityEngine.Rendering
             if (matrices == null) throw new NullReferenceException("Object reference not set to an instance of an object");
             if (count < 0 || count > matrices.Length) throw new ArgumentOutOfRangeException(nameof(count), $"Count must be in the range of 0 to {matrices.Length}.");
             if (count == 0) return;
-            var copies = new Matrix4x4[count];
-            Array.Copy(matrices, copies, count);
+            m_Matrices ??= new List<Matrix4x4>();
+            int start = m_Matrices.Count;
+            for (int i = 0; i < count; i++) m_Matrices.Add(matrices[i]);
             var values = Graphics.InstanceProperties(properties);
-            Add(c =>
+            AddCmd(new Cmd
             {
-                if (shaderPass >= material.passCount)
-                {
-                    Debug.LogError($"RenderingCommandBuffer: shader {material.shader?.name}: invalid pass index {shaderPass} in DrawMeshInstanced");
-                    return;
-                }
-                ulong meshHandle = mesh.Sync(), materialHandle = material.Sync();
-                int pass = shaderPass < 0 ? GfxStream.AllPasses : shaderPass;
-                uint call = Unbound.Runtime.Profiling.RenderStats.NewInstancingCall();
-                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, submeshIndex, 1, out long tris, out long verts);
-                for (int i = 0; i < count; i++)
-                {
-                    GfxStream.MeshInstance((uint)i, (uint)count, call);
-                    if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
-                    Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(tris, verts);
-                    GfxStream.Draw(meshHandle, submeshIndex, materialHandle, pass, copies[i], Color.white, properties: values);
-                }
+                Kind = CmdKind.DrawMeshInstanced,
+                Obj0 = mesh,
+                Obj1 = material,
+                Obj2 = values,
+                Int0 = submeshIndex,
+                Int1 = shaderPass,
+                Int2 = start,
+                Int3 = count,
             }, 20);
         }
 
@@ -284,9 +315,17 @@ namespace UnityEngine.Rendering
                 if (Compat.DrawMeshInstancedProceduralRejectsNonPositiveCount) throw new ArgumentOutOfRangeException(nameof(count));
                 return;
             }
-            var values = Immediate.Values(properties);
             var setup = new DrawSetup { Instances = (uint)count };
-            Add(c => IndirectArgs.Mesh(mesh, submeshIndex, material, shaderPass, setup, values), 24);
+            AddCmd(new Cmd
+            {
+                Kind = CmdKind.DrawMeshIndirect,
+                Obj0 = mesh,
+                Obj1 = material,
+                Obj2 = SnapshotProperties(properties),
+                Int0 = submeshIndex,
+                Int1 = shaderPass,
+                Int2 = AddDrawSetup(setup),
+            }, 24);
         }
     }
 }

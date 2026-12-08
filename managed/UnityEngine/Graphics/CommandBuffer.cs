@@ -138,13 +138,43 @@ namespace UnityEngine.Rendering
                 if (MeasureImmediateMaterialDraws) material.RealizeProfilerPropertyStorage();
                 else material.MarkProfilerDrawEmitted();
             }
+
+            static readonly Stack<Context> s_Pool = new Stack<Context>();
+
+            internal static Context Rent(Camera camera = null, RenderTexture cameraTarget = null, bool screen = false,
+                bool measureImmediateMaterialDraws = false, bool keepShadowSamplingMode = false)
+            {
+                var ctx = s_Pool.Count > 0 ? s_Pool.Pop() : new Context();
+                ctx.Camera = camera;
+                ctx.CameraTarget = cameraTarget;
+                ctx.Screen = screen;
+                ctx.BoundTargets = false;
+                ctx.MeasureImmediateMaterialDraws = measureImmediateMaterialDraws;
+                ctx.KeepShadowSamplingMode = keepShadowSamplingMode;
+                ctx.ModifiedShadowMap = null;
+                ctx.SavedShadowFilterMode = default;
+                return ctx;
+            }
+
+            internal static void Return(Context ctx)
+            {
+                ctx.Camera = null;
+                ctx.CameraTarget = null;
+                ctx.ModifiedShadowMap = null;
+                ctx.Screen = false;
+                ctx.BoundTargets = false;
+                ctx.MeasureImmediateMaterialDraws = false;
+                ctx.KeepShadowSamplingMode = false;
+                s_Pool.Push(ctx);
+            }
+
+            internal static void ClearDomainState() => s_Pool.Clear();
         }
 
         /// <summary>Temporaries made by GetTemporaryRT, by property id, until released or the end
         /// of the camera's rendering (or of Graphics.ExecuteCommandBuffer).</summary>
         internal static readonly Dictionary<int, RenderTexture> NamedTemporaries = new Dictionary<int, RenderTexture>();
 
-        readonly List<Action<Context>> m_Commands = new List<Action<Context>>();
         /// <summary>The name a new buffer has in Unity 6000.0.71f1 (tests/projects/defaultcontrols
         /// cmd.*; other releases unmeasured, empty).</summary>
         const string DefaultName = "Unnamed command buffer";
@@ -193,6 +223,7 @@ namespace UnityEngine.Rendering
             m_Commands.Clear();
             m_Size = 0;
             m_ColorClears = m_OtherClears = m_GlobalFloats = 0;
+            ClearStorage();
             ReleaseOwnedArrays();
         }
 
@@ -209,16 +240,12 @@ namespace UnityEngine.Rendering
             if (m_Disposed) throw new NullReferenceException();
         }
 
-        void Add(Action<Context> command, int size = UnmeasuredCommandSize)
-        {
-            m_Commands.Add(command);
-            Grow(size);
-        }
+        void Add(Action<Context> command, int size = UnmeasuredCommandSize) =>
+            AddCmd(new Cmd { Kind = CmdKind.Delegate, Obj0 = command }, size);
 
         /// <summary>Records a command that does nothing on this device (it still takes space in the
         /// buffer).</summary>
-        internal void AddWithoutEffect(int size) => Add(s_WithoutEffect, size);
-        static readonly Action<Context> s_WithoutEffect = _ => { };
+        internal void AddWithoutEffect(int size) => AddCmd(new Cmd { Kind = CmdKind.WithoutEffect }, size);
 
         /// <summary>Runs the commands now (Graphics.ExecuteCommandBuffer): temporaries it does not
         /// release are released after.</summary>
@@ -234,9 +261,10 @@ namespace UnityEngine.Rendering
             context.ModifiedShadowMap = null;
             try
             {
-                foreach (var command in m_Commands)
+                for (int i = 0; i < m_Commands.Count; i++)
                 {
-                    try { command(context); }
+                    var cmd = m_Commands[i];
+                    try { ExecuteCommand(in cmd, context); }
                     catch (InvalidOperationException) when (GraphicsFences.IsDeadlockException) { throw; }
                     catch (Exception e) { Debug.LogException(e); }
                 }
@@ -347,10 +375,12 @@ namespace UnityEngine.Rendering
         }
 
         void SetTarget(RenderTargetIdentifier rt, int mipLevel, CubemapFace cubemapFace, int depthSlice) =>
-            Add(c =>
+            AddCmd(new Cmd
             {
-                BindTarget(Resolve(rt, c), mipLevel, cubemapFace != CubemapFace.Unknown ? (int)cubemapFace : depthSlice);
-                c.BoundTargets = true;
+                Kind = CmdKind.SetTarget,
+                Int0 = AddTarget(rt),
+                Int1 = mipLevel,
+                Int2 = cubemapFace != CubemapFace.Unknown ? (int)cubemapFace : depthSlice,
             }, 36);
 
         /// <summary>Draws go into <paramref name="color"/> (null: the screen) and its own depth
@@ -379,20 +409,14 @@ namespace UnityEngine.Rendering
             SetTargets(color, depth, mipLevel, cubemapFace, depthSlice);
         }
 
-        void SetTargets(RenderTargetIdentifier color, RenderTargetIdentifier depth, int mipLevel, CubemapFace cubemapFace, int depthSlice) => Add(c =>
-        {
-            c.BoundTargets = true;
-            if (color.Type == BuiltinRenderTextureType.None || depth.Type == BuiltinRenderTextureType.None)
+        void SetTargets(RenderTargetIdentifier color, RenderTargetIdentifier depth, int mipLevel, CubemapFace cubemapFace, int depthSlice) =>
+            AddCmd(new Cmd
             {
-                BindNothing();
-                return;
-            }
-            var colorTexture = Resolve(color, c);
-            ulong colorHandle = TextureHandles.Of(colorTexture);
-            ulong depthHandle = depth == color ? 0 : TextureHandles.Of(Resolve(depth, c));
-            RenderTexture.SetActiveQuietly(colorTexture as RenderTexture);
-            GfxStream.SetTarget(colorHandle, depthHandle, mipLevel, cubemapFace != CubemapFace.Unknown ? (int)cubemapFace : depthSlice, GfxStream.LayersOf(colorTexture));
-        }, TargetsCommandSize);
+                Kind = CmdKind.SetTargets,
+                Int0 = AddTargets(color, depth),
+                Int1 = mipLevel,
+                Int2 = cubemapFace != CubemapFace.Unknown ? (int)cubemapFace : depthSlice,
+            }, TargetsCommandSize);
 
         /// <summary>A color or depth target of <see cref="BuiltinRenderTextureType.None"/> given with
         /// the other (a binding, an array, a color with a depth target) binds nothing: later draws
@@ -425,10 +449,10 @@ namespace UnityEngine.Rendering
         {
             CheckThrowOnSetRenderTarget();
             if (colors == null || colors.Length == 0) throw new ArgumentException("colors must not be empty");
-            SetColorTargets((RenderTargetIdentifier[])colors.Clone(), depth, mipLevel, cubemapFace != CubemapFace.Unknown ? (int)cubemapFace : depthSlice);
+            SetColorTargets(colors, depth, mipLevel, cubemapFace != CubemapFace.Unknown ? (int)cubemapFace : depthSlice);
         }
 
-        /// <summary>Records a binding of <paramref name="colors"/> (the command's own copy) and
+        /// <summary>Records a binding of <paramref name="colors"/> (copied into buffer storage) and
         /// <paramref name="depth"/> at one level: a draw writes each fragment output into its
         /// color (measured, tests/projects/cmdbuffers bind.colors.*). A None color or depth binds
         /// nothing (<see cref="BindNothing"/>); a depth identifier that is the first color's is
@@ -436,21 +460,22 @@ namespace UnityEngine.Rendering
         void SetColorTargets(RenderTargetIdentifier[] colors, RenderTargetIdentifier depth, int mipLevel, int slice)
         {
             bool none = depth.Type == BuiltinRenderTextureType.None;
-            foreach (var color in colors) none |= color.Type == BuiltinRenderTextureType.None;
-            var handles = new ulong[colors.Length];
-            Add(c =>
+            m_Targets ??= new List<RenderTargetIdentifier>();
+            int start = m_Targets.Count;
+            for (int i = 0; i < colors.Length; i++)
             {
-                c.BoundTargets = true;
-                if (none)
-                {
-                    BindNothing();
-                    return;
-                }
-                var first = Resolve(colors[0], c);
-                for (int i = 0; i < colors.Length; i++) handles[i] = TextureHandles.Of(Resolve(colors[i], c));
-                ulong depthHandle = depth == colors[0] ? 0 : TextureHandles.Of(Resolve(depth, c));
-                RenderTexture.SetActiveQuietly(first as RenderTexture);
-                GfxStream.SetTargets(handles, depthHandle, mipLevel, slice, GfxStream.LayersOf(first));
+                none |= colors[i].Type == BuiltinRenderTextureType.None;
+                m_Targets.Add(colors[i]);
+            }
+            m_Targets.Add(depth);
+            AddCmd(new Cmd
+            {
+                Kind = CmdKind.SetColorTargets,
+                Byte0 = none ? (byte)1 : (byte)0,
+                Int0 = start,
+                Int1 = colors.Length,
+                Int2 = mipLevel,
+                Int3 = slice,
             }, TargetsCommandSize);
         }
 
@@ -464,12 +489,13 @@ namespace UnityEngine.Rendering
         {
             if (clearFlags == RTClearFlags.Color) m_ColorClears++;
             else if (clearFlags != 0) m_OtherClears++;
-            Add(c =>
+            AddCmd(new Cmd
             {
-                byte flags = (byte)(((clearFlags & RTClearFlags.Color) != 0 ? GfxStream.ClearColor : 0)
-                    | ((clearFlags & RTClearFlags.Depth) != 0 ? GfxStream.ClearDepth : 0)
-                    | ((clearFlags & RTClearFlags.Stencil) != 0 ? GfxStream.ClearStencil : 0));
-                if (flags != 0) GfxStream.Clear(flags, backgroundColor, depth, stencil);
+                Kind = CmdKind.ClearRenderTarget,
+                Int0 = (int)clearFlags,
+                Int1 = (int)stencil,
+                Int2 = BitConverter.SingleToInt32Bits(depth),
+                Vec = new Vector4(backgroundColor.r, backgroundColor.g, backgroundColor.b, backgroundColor.a),
             }, 148);
         }
 
@@ -478,27 +504,26 @@ namespace UnityEngine.Rendering
             // The Editor dereferences null and accepts one through eight colors at record time.
             if (backgroundColors.Length < 1 || backgroundColors.Length > 8)
                 throw new ArgumentException("The number of background colors must be between 1 and 8.", nameof(backgroundColors));
-            var colors = (Color[])backgroundColors.Clone();
+            m_ClearColors ??= new List<Color>();
+            int start = m_ClearColors.Count;
+            for (int i = 0; i < backgroundColors.Length; i++) m_ClearColors.Add(backgroundColors[i]);
             if ((clearFlags & RTClearFlags.All) != RTClearFlags.None) m_OtherClears++;
-            Add(c =>
+            AddCmd(new Cmd
             {
-                if (colors.Length < (GfxStream.Current.Colors?.Length ?? 1))
-                {
-                    Debug.LogError("ClearRenderTarget: not enough background colors for the active render targets.");
-                    return;
-                }
-                byte flags = (byte)(((clearFlags & RTClearFlags.Color) != 0 ? GfxStream.ClearColor : 0)
-                    | ((clearFlags & RTClearFlags.Depth) != 0 ? GfxStream.ClearDepth : 0)
-                    | ((clearFlags & RTClearFlags.Stencil) != 0 ? GfxStream.ClearStencil : 0));
-                if (flags != 0) GfxStream.Clear(flags, colors, depth, stencil);
+                Kind = CmdKind.ClearRenderTargetMulti,
+                Byte0 = (byte)backgroundColors.Length,
+                Int0 = (int)clearFlags,
+                Int1 = (int)stencil,
+                Int2 = BitConverter.SingleToInt32Bits(depth),
+                Int3 = start,
             });
         }
 
-        public void SetViewport(Rect pixelRect) => Add(c => GfxStream.Viewport(pixelRect), 20);
+        public void SetViewport(Rect pixelRect) => AddCmd(new Cmd { Kind = CmdKind.SetViewport, Vec = new Vector4(pixelRect.x, pixelRect.y, pixelRect.width, pixelRect.height) }, 20);
 
-        public void EnableScissorRect(Rect scissor) => Add(c => GfxStream.Scissor(scissor), 20);
+        public void EnableScissorRect(Rect scissor) => AddCmd(new Cmd { Kind = CmdKind.EnableScissorRect, Vec = new Vector4(scissor.x, scissor.y, scissor.width, scissor.height) }, 20);
 
-        public void DisableScissorRect() => Add(c => GfxStream.Scissor(null), 4);
+        public void DisableScissorRect() => AddCmd(new Cmd { Kind = CmdKind.DisableScissorRect }, 4);
 
         static uint CameraMatrixFlags(Context c, in Matrix4x4 view)
         {
@@ -508,9 +533,12 @@ namespace UnityEngine.Rendering
                 | Camera.CubeFaceInvertFlag(cam, view);
         }
 
-        public void SetViewProjectionMatrices(Matrix4x4 view, Matrix4x4 proj) => Add(c => GfxStream.Camera(view, proj, CameraMatrixFlags(c, view)), 136);
-        public void SetViewMatrix(Matrix4x4 view) => Add(c => GfxStream.Camera(view, GfxStream.Current.Projection, CameraMatrixFlags(c, view), GfxStream.Current.NearClip, GfxStream.Current.FarClip, GfxStream.Current.HasClipPlanes), 136);
-        public void SetProjectionMatrix(Matrix4x4 proj) => Add(c => GfxStream.Camera(GfxStream.Current.View, proj, CameraMatrixFlags(c, GfxStream.Current.View)), 136);
+        public void SetViewProjectionMatrices(Matrix4x4 view, Matrix4x4 proj) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetViewProjectionMatrices, Int0 = AddMatrices(view, proj) }, 136);
+        public void SetViewMatrix(Matrix4x4 view) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetViewMatrix, Int0 = AddMatrix(view) }, 136);
+        public void SetProjectionMatrix(Matrix4x4 proj) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetProjectionMatrix, Int0 = AddMatrix(proj) }, 136);
 
         // ------------------------------------------------------------ temporaries
 
@@ -527,17 +555,14 @@ namespace UnityEngine.Rendering
         }
 
         /// <summary>A negative width or height divides the camera's pixel size.</summary>
-        public void GetTemporaryRT(int nameID, RenderTextureDescriptor desc, [Internal.DefaultValue("FilterMode.Point")] FilterMode filter) => Add(c =>
-        {
-            var d = desc;
-            if (d.width < 0) d.width = Math.Max(1, (c.Camera != null ? c.Camera.pixelWidth : Screen.width) / -d.width);
-            if (d.height < 0) d.height = Math.Max(1, (c.Camera != null ? c.Camera.pixelHeight : Screen.height) / -d.height);
-            if (NamedTemporaries.TryGetValue(nameID, out var previous)) ReleaseTemporaryForContext(c, previous);
-            var rt = RenderTexture.GetTemporary(d);
-            rt.filterMode = filter;
-            NamedTemporaries[nameID] = rt;
-            Shader.SetGlobalTexture(nameID, rt);
-        }, 68);
+        public void GetTemporaryRT(int nameID, RenderTextureDescriptor desc, [Internal.DefaultValue("FilterMode.Point")] FilterMode filter) =>
+            AddCmd(new Cmd
+            {
+                Kind = CmdKind.GetTemporaryRT,
+                Int0 = nameID,
+                Int1 = AddDescriptor(desc),
+                Int2 = (int)filter,
+            }, 68);
 
         public void GetTemporaryRT(int nameID, RenderTextureDescriptor desc) => GetTemporaryRT(nameID, desc, FilterMode.Point);
 
@@ -641,33 +666,26 @@ namespace UnityEngine.Rendering
             GetTemporaryRTArray(nameID, width, height, slices, depthBuffer, FilterMode.Point);
         public void GetTemporaryRTArray(int nameID, int width, int height, int slices) => GetTemporaryRTArray(nameID, width, height, slices, 0, FilterMode.Point);
 
-        public void ReleaseTemporaryRT(int nameID) => Add(c =>
-        {
-            if (NamedTemporaries.TryGetValue(nameID, out var rt))
-            {
-                ReleaseTemporaryForContext(c, rt);
-                NamedTemporaries.Remove(nameID);
-            }
-        }, 8);
+        public void ReleaseTemporaryRT(int nameID) => AddCmd(new Cmd { Kind = CmdKind.ReleaseTemporaryRT, Int0 = nameID }, 8);
 
         // ------------------------------------------------------------ drawing
 
         public void DrawMesh(Mesh mesh, Matrix4x4 matrix, Material material, int submeshIndex, int shaderPass, MaterialPropertyBlock properties) =>
-            DrawMeshCommand(mesh, matrix, material, submeshIndex, shaderPass, properties, 84);
+            DrawMeshCommand(mesh, matrix, material, submeshIndex, shaderPass, SnapshotProperties(properties), 84);
 
-        void DrawMeshCommand(Mesh mesh, Matrix4x4 matrix, Material material, int submeshIndex, int shaderPass, MaterialPropertyBlock properties, int size)
+        void DrawMeshCommand(Mesh mesh, Matrix4x4 matrix, Material material, int submeshIndex, int shaderPass, Dictionary<int, object> values, int size)
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh));
             if (material == null) throw new ArgumentNullException(nameof(material));
-            var values = properties != null && !properties.isEmpty ? new Dictionary<int, object>(properties.m_Values) : null;
-            Add(c =>
+            AddCmd(new Cmd
             {
-                ulong meshHandle = mesh.Sync();
-                ulong materialHandle = material.Sync(profileDraw: false);
-                c.ObserveMaterialDraw(material);
-                if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
-                Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, submeshIndex);
-                GfxStream.Draw(meshHandle, submeshIndex, materialHandle, shaderPass < 0 ? GfxStream.AllPasses : shaderPass, matrix, Color.white, properties: values, rawWinding: Unbound.Runtime.Compat.ImmediateMeshKeepsWinding);
+                Kind = CmdKind.DrawMesh,
+                Obj0 = mesh,
+                Obj1 = material,
+                Obj2 = values,
+                Int0 = submeshIndex,
+                Int1 = shaderPass,
+                Int2 = AddMatrix(matrix),
             }, size);
         }
 
@@ -681,17 +699,14 @@ namespace UnityEngine.Rendering
             if (material == null) throw new ArgumentNullException(nameof(material));
             if (count < 0 || count > matrices.Length || count > meshes.Length || count > subsetIndices.Length)
                 throw new ArgumentOutOfRangeException(nameof(count), "count exceeds the arrays' lengths.");
+            var values = SnapshotProperties(properties);
             // One command: 16 bytes and 72 for each mesh (measured: tests/projects/runtimeapis size.draw_multiple*).
             for (int i = 0; i < count; i++)
-                if (meshes[i] != null) DrawMeshCommand(meshes[i], matrices[i], material, subsetIndices[i], shaderPass, properties, 0);
+                if (meshes[i] != null) DrawMeshCommand(meshes[i], matrices[i], material, subsetIndices[i], shaderPass, values, 0);
             Grow(16 + 72 * count);
         }
 
-        public void GenerateMips(RenderTargetIdentifier rt) => Add(c =>
-        {
-            if (Resolve(rt, c) is RenderTexture texture) texture.GenerateMips();
-            else Debug.LogError("CommandBuffer.GenerateMips: the target is not a render texture.");
-        }, 16);
+        public void GenerateMips(RenderTargetIdentifier rt) => AddCmd(new Cmd { Kind = CmdKind.GenerateMips, Int0 = AddTarget(rt) }, 16);
 
         public void GenerateMips(RenderTexture rt)
         {
@@ -707,42 +722,13 @@ namespace UnityEngine.Rendering
         {
             if (renderer == null) throw new ArgumentNullException(nameof(renderer));
             if (material == null) throw new ArgumentNullException(nameof(material));
-            Add(c =>
+            AddCmd(new Cmd
             {
-                // The draw's properties are copied into the stream at once: pooled copies serve.
-                using var pooled = Unbound.Runtime.DrawPropertyPool.Begin();
-                int pass = shaderPass < 0 ? GfxStream.AllPasses : shaderPass;
-                bool srp = GraphicsSettings.currentRenderPipeline != null;
-                var mesh = renderer.DrawGeometry(out var model);
-                if (mesh != null)
-                {
-                    ulong meshHandle = mesh.Sync();
-                    ulong materialHandle = material.Sync(profileDraw: false);
-                    c.ObserveMaterialDraw(material);
-                    if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
-                    Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, submeshIndex);
-                    GfxStream.Draw(meshHandle, submeshIndex, materialHandle, pass, model, Color.white,
-                        properties: Unbound.Runtime.FrameBuilder.WithRenderingLayer(renderer.renderingLayerMask, renderer.BlockFor(submeshIndex)?.m_Values, srp), flipWinding: renderer.DrawFlipWinding(model));
-                    return;
-                }
-                // Other renderers (sprites, lines, ...) draw the geometry they draw for a camera,
-                // with their texture and color, in the given material (URP's 2D shadows unshadow
-                // a caster's sprite so).
-                var camera = Camera.current ?? Camera.main;
-                if (camera == null) return;
-                var items = new List<Unbound.Runtime.FrameBuilder.DrawItem>();
-                renderer.CollectDraws(Unbound.Runtime.FrameBuilder.ContextOf(camera), items);
-                ulong handle = material.Sync(profileDraw: false);
-                for (int i = 0; i < items.Count; i++)
-                {
-                    var item = items[i];
-                    if (items.Count > 1 && i != submeshIndex) continue;
-                    material.MarkProfilerDrawEmitted();
-                    if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
-                    Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(item.Triangles, item.Vertices);
-                    GfxStream.Draw(item.Mesh, item.Submesh, handle, pass, item.Model, item.Color, item.MainTexture, item.ClipEnabled ? item.Clip : (Rect?)null,
-                        Unbound.Runtime.FrameBuilder.WithRenderingLayer(renderer.renderingLayerMask, item.Properties, srp), tint: item.Tint);
-                }
+                Kind = CmdKind.DrawRenderer,
+                Obj0 = renderer,
+                Obj1 = material,
+                Int0 = submeshIndex,
+                Int1 = shaderPass,
             });
         }
 
@@ -760,23 +746,19 @@ namespace UnityEngine.Rendering
         /// the screen's rows as stored (upside down on Vulkan: tests/projects/rtdepth vulkan
         /// target.screen.*.blit{Cam,Active}.out).</summary>
         void BlitCommand(RenderTargetIdentifier? source, Texture sourceTexture, RenderTargetIdentifier dest, Material mat, int pass, Vector2 scale, Vector2 offset,
-            int sourceSlice = -1, int destSlice = 0) => Add(c =>
-        {
-            var texture = sourceTexture ?? (source.HasValue ? Resolve(source.Value, c) : null);
-            var properties = new Dictionary<int, object>();
-            if (mat == null && sourceSlice < 0 && Immediate.ArraySlices(texture) > 0) texture = Immediate.HalfGray;
-            if (texture != null) properties[s_MainTex] = texture;
-            if (scale != Vector2.one || offset != Vector2.zero) properties[s_MainTexST] = new Vector4(scale.x, scale.y, offset.x, offset.y);
-            var target = Resolve(dest, c);
-            c.BoundTargets = true;
-            if (mat == null && Immediate.BlitArraySlice(texture, target, Math.Max(0, sourceSlice), destSlice, scale, offset))
+            int sourceSlice = -1, int destSlice = 0) =>
+            AddCmd(new Cmd
             {
-                RenderTexture.SetActiveQuietly(target as RenderTexture);
-                return;
-            }
-            Immediate.BlitWith(TextureHandles.Of(target), mat ?? Immediate.BlitCopy, pass, properties, destSlice, layers: GfxStream.LayersOf(target));
-            RenderTexture.SetActiveQuietly(target as RenderTexture);
-        }, 60);
+                Kind = CmdKind.Blit,
+                Byte0 = source.HasValue ? (byte)1 : (byte)0,
+                Int0 = source.HasValue ? AddTargets(source.Value, dest) : AddTarget(dest),
+                Int1 = pass,
+                Int2 = sourceSlice,
+                Int3 = destSlice,
+                Vec = new Vector4(scale.x, scale.y, offset.x, offset.y),
+                Obj0 = sourceTexture,
+                Obj1 = mat,
+            }, 60);
 
         public void Blit(Texture source, RenderTargetIdentifier dest) => BlitCommand(null, source, dest, null, -1, Vector2.one, Vector2.zero);
         public void Blit(Texture source, RenderTargetIdentifier dest, Vector2 scale, Vector2 offset) => BlitCommand(null, source, dest, null, -1, scale, offset);
@@ -801,11 +783,7 @@ namespace UnityEngine.Rendering
                 return;
             }
             if (rt == null) throw new ArgumentNullException(nameof(rt));
-            Add(context =>
-            {
-                if (rt != null)
-                    rt.WriteCommandResolve(target, context);
-            }, ResolveSurfaceCommandSize);
+            AddCmd(new Cmd { Kind = CmdKind.ResolveAntiAliasedSurface, Obj0 = rt, Obj1 = target }, ResolveSurfaceCommandSize);
         }
 
         public void CopyTexture(RenderTargetIdentifier src, RenderTargetIdentifier dst) => CopyTexture(src, 0, 0, -1, -1, -1, -1, dst, 0, 0, 0, 0);
@@ -814,48 +792,26 @@ namespace UnityEngine.Rendering
             CopyTexture(src, srcElement, srcMip, -1, -1, -1, -1, dst, dstElement, dstMip, 0, 0);
 
         public void CopyTexture(RenderTargetIdentifier src, int srcElement, int srcMip, int srcX, int srcY, int srcWidth, int srcHeight,
-            RenderTargetIdentifier dst, int dstElement, int dstMip, int dstX, int dstY) => Add(c =>
+            RenderTargetIdentifier dst, int dstElement, int dstMip, int dstX, int dstY)
         {
-            var sourceTexture = Resolve(src, c);
-            var destinationTexture = Resolve(dst, c);
-            Texture.WarnCopyUnderMipmapLimit("CommandBuffer.CopyTexture", sourceTexture);
-            Texture.WarnCopyUnderMipmapLimit("CommandBuffer.CopyTexture", destinationTexture);
-            // The screen is no texture to copy: CameraTarget of a camera drawing to the screen (and
-            // outside cameras) names none, nor does the texture standing for it (measured on the
-            // macOS Editor's Metal device, in batch mode and windowed in Play mode's Game view:
-            // tests/projects/nativegfx metal.jsonl and metal-windowed.jsonl screencopy.*,
-            // screencamera.*; the copy is skipped with these errors).
-            if (sourceTexture == null || sourceTexture == RenderTexture.ScreenStandIn)
+            m_CopyArgs ??= new List<CopyTextureArgs>();
+            int argsIdx = m_CopyArgs.Count;
+            m_CopyArgs.Add(new CopyTextureArgs
             {
-                Debug.LogError("Graphics.CopyTexture called with null source texture");
-                return;
-            }
-            if (destinationTexture == null || destinationTexture == RenderTexture.ScreenStandIn)
+                SrcElement = srcElement, SrcMip = srcMip, SrcX = srcX, SrcY = srcY, SrcWidth = srcWidth, SrcHeight = srcHeight,
+                DstElement = dstElement, DstMip = dstMip, DstX = dstX, DstY = dstY,
+            });
+            AddCmd(new Cmd
             {
-                Debug.LogError("Graphics.CopyTexture called with null destination texture");
-                return;
-            }
-            if (sourceTexture is Texture2D source2D && destinationTexture is Texture2D destination2D)
-            {
-                if (!Texture2D.ValidateBlockCopy(source2D, srcMip, srcX, srcY, srcWidth, srcHeight, destination2D, dstMip, dstX, dstY)) return;
-                bool blocks = BlockFormats.BlockBytes(source2D.format) > 0 || BlockFormats.BlockBytes(destination2D.format) > 0;
-                if (blocks && srcWidth < 0 && srcElement == 0 && dstElement == 0)
-                    Texture2D.CopyBlockData(source2D, srcMip, destination2D, dstMip);
-                // Two readable textures copy their CPU data too, a region as well as a whole level
-                // (the 6000.0 Scripting API's CommandBuffer.CopyTexture; the macOS Editor,
-                // tests/projects/cmdbuffers metal.jsonl `metal.copy.bgra32.rgba32.cpu`).
-                else if (!blocks && srcElement == 0 && dstElement == 0 && source2D.isReadable && destination2D.isReadable)
-                    Texture2D.CopyRetained(source2D, srcMip, srcX, srcY, srcWidth, srcHeight, destination2D, dstMip, dstX, dstY);
-            }
-            if (!Graphics.ValidateDepthCopy(sourceTexture, srcMip, srcX, srcY, srcWidth, srcHeight, destinationTexture, dstMip, dstX, dstY))
-                return;
-            ulong source = TextureHandles.Of(sourceTexture), destination = TextureHandles.Of(destinationTexture);
-            GfxStream.CopyTexture(source, srcElement, srcMip, new RectInt(srcX, srcY, srcWidth, srcHeight), destination, dstElement, dstMip, dstX, dstY);
-        }, 72);
+                Kind = CmdKind.CopyTexture,
+                Int0 = AddTargets(src, dst),
+                Int1 = argsIdx,
+            }, 72);
+        }
 
         public void ConvertTexture(RenderTargetIdentifier src, RenderTargetIdentifier dst) => ConvertTexture(src, 0, dst, 0);
         public void ConvertTexture(RenderTargetIdentifier src, int srcElement, RenderTargetIdentifier dst, int dstElement) =>
-            Add(c => Graphics.ConvertTexture(Resolve(src, c), srcElement, Resolve(dst, c), dstElement), 20);
+            AddCmd(new Cmd { Kind = CmdKind.ConvertTexture, Int0 = AddTargets(src, dst), Int1 = srcElement, Int2 = dstElement }, 20);
 
         // ------------------------------------------------------------ random write targets
 
@@ -872,11 +828,12 @@ namespace UnityEngine.Rendering
         {
             RandomWriteTargets.CheckCommandIndex(index);
             if (buffer == null) throw new ArgumentNullException("uav");
-            Add(c =>
+            AddCmd(new Cmd
             {
-                if (storage.Released) return;
-                if (!preserveCounterValue) GpuBufferOps.SetCounter(storage, 0);
-                RandomWriteTargets.Set(index, storage.Handle);
+                Kind = CmdKind.SetRandomWriteTargetBuffer,
+                Obj0 = storage,
+                Int0 = index,
+                Byte0 = preserveCounterValue ? (byte)1 : (byte)0,
             }, 16);
         }
 
@@ -885,68 +842,57 @@ namespace UnityEngine.Rendering
         public void SetRandomWriteTarget(int index, RenderTargetIdentifier rt)
         {
             RandomWriteTargets.CheckCommandIndex(index);
-            Add(c =>
-            {
-                if (Resolve(rt, c) is RenderTexture texture)
-                {
-                    if (!texture.enableRandomWrite)
-                        Debug.LogError($"CommandBuffer: RenderTexture '{texture.name}' cannot be used with SetRandomWriteTarget because it does not have random write enabled");
-                    else
-                        RandomWriteTargets.SetTexture(index, texture.IsCreated() ? texture.m_NativeHandle : 0);
-                }
-                else RandomWriteTargets.Set(index, 0);
-            }, 20);
+            AddCmd(new Cmd { Kind = CmdKind.SetRandomWriteTargetRT, Int0 = AddTarget(rt), Int1 = index }, 20);
         }
 
-        public void ClearRandomWriteTargets() => Add(c => RandomWriteTargets.Clear(), 4);
+        public void ClearRandomWriteTargets() => AddCmd(new Cmd { Kind = CmdKind.ClearRandomWriteTargets }, 4);
 
         // ------------------------------------------------------------ compute
 
-        public void SetComputeFloatParam(ComputeShader computeShader, int nameID, float val) => Add(c => computeShader.SetFloat(nameID, val), ComputeParamSize + 4);
+        public void SetComputeFloatParam(ComputeShader computeShader, int nameID, float val) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeFloatParam, Obj0 = computeShader, Int0 = nameID, Vec = new Vector4(val, 0, 0, 0) }, ComputeParamSize + 4);
         public void SetComputeFloatParam(ComputeShader computeShader, string name, float val) => SetComputeFloatParam(computeShader, Shader.PropertyToID(name), val);
-        public void SetComputeIntParam(ComputeShader computeShader, int nameID, int val) => Add(c => computeShader.SetInt(nameID, val), ComputeParamSize + 4);
+        public void SetComputeIntParam(ComputeShader computeShader, int nameID, int val) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeIntParam, Obj0 = computeShader, Int0 = nameID, Int1 = val }, ComputeParamSize + 4);
         public void SetComputeIntParam(ComputeShader computeShader, string name, int val) => SetComputeIntParam(computeShader, Shader.PropertyToID(name), val);
-        public void SetComputeVectorParam(ComputeShader computeShader, int nameID, Vector4 val) => Add(c => computeShader.SetVector(nameID, val), ComputeParamSize + 16);
+        public void SetComputeVectorParam(ComputeShader computeShader, int nameID, Vector4 val) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeVectorParam, Obj0 = computeShader, Int0 = nameID, Vec = val }, ComputeParamSize + 16);
         public void SetComputeVectorParam(ComputeShader computeShader, string name, Vector4 val) => SetComputeVectorParam(computeShader, Shader.PropertyToID(name), val);
-        public void SetComputeMatrixParam(ComputeShader computeShader, int nameID, Matrix4x4 val) => Add(c => computeShader.SetMatrix(nameID, val), ComputeParamSize + 64);
+        public void SetComputeMatrixParam(ComputeShader computeShader, int nameID, Matrix4x4 val) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeMatrixParam, Obj0 = computeShader, Int0 = nameID, Int1 = AddMatrix(val) }, ComputeParamSize + 64);
         public void SetComputeMatrixParam(ComputeShader computeShader, string name, Matrix4x4 val) => SetComputeMatrixParam(computeShader, Shader.PropertyToID(name), val);
         public void SetComputeFloatParams(ComputeShader computeShader, int nameID, params float[] values)
         {
             var copy = (float[])values.Clone();
-            Add(c => computeShader.SetFloats(nameID, copy), ComputeParamSize + 4 * copy.Length);
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeFloatParams, Obj0 = computeShader, Obj1 = copy, Int0 = nameID }, ComputeParamSize + 4 * copy.Length);
         }
         public void SetComputeFloatParams(ComputeShader computeShader, string name, params float[] values) => SetComputeFloatParams(computeShader, Shader.PropertyToID(name), values);
         public void SetComputeIntParams(ComputeShader computeShader, int nameID, params int[] values)
         {
             var copy = (int[])values.Clone();
-            Add(c => computeShader.SetInts(nameID, copy), ComputeParamSize + 4 * copy.Length);
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeIntParams, Obj0 = computeShader, Obj1 = copy, Int0 = nameID }, ComputeParamSize + 4 * copy.Length);
         }
         public void SetComputeIntParams(ComputeShader computeShader, string name, params int[] values) => SetComputeIntParams(computeShader, Shader.PropertyToID(name), values);
         public void SetComputeVectorArrayParam(ComputeShader computeShader, int nameID, Vector4[] values)
         {
             var copy = (Vector4[])values.Clone();
-            Add(c => computeShader.SetVectorArray(nameID, copy), ComputeParamSize + 16 * copy.Length);
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeVectorArrayParam, Obj0 = computeShader, Obj1 = copy, Int0 = nameID }, ComputeParamSize + 16 * copy.Length);
         }
         public void SetComputeVectorArrayParam(ComputeShader computeShader, string name, Vector4[] values) => SetComputeVectorArrayParam(computeShader, Shader.PropertyToID(name), values);
         public void SetComputeMatrixArrayParam(ComputeShader computeShader, int nameID, Matrix4x4[] values)
         {
             var copy = (Matrix4x4[])values.Clone();
-            Add(c => computeShader.SetMatrixArray(nameID, copy), ComputeParamSize + 64 * copy.Length);
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeMatrixArrayParam, Obj0 = computeShader, Obj1 = copy, Int0 = nameID }, ComputeParamSize + 64 * copy.Length);
         }
         public void SetComputeMatrixArrayParam(ComputeShader computeShader, string name, Matrix4x4[] values) => SetComputeMatrixArrayParam(computeShader, Shader.PropertyToID(name), values);
 
         public void SetComputeTextureParam(ComputeShader computeShader, int kernelIndex, int nameID, RenderTargetIdentifier rt, int mipLevel) =>
-            Add(c => computeShader.SetTexture(kernelIndex, nameID, Resolve(rt, c), mipLevel), 36);
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeTextureParam, Obj0 = computeShader, Int0 = kernelIndex, Int1 = nameID, Int2 = AddTarget(rt), Int3 = mipLevel, Byte0 = 0 }, 36);
         public void SetComputeTextureParam(ComputeShader computeShader, int kernelIndex, int nameID, RenderTargetIdentifier rt) => SetComputeTextureParam(computeShader, kernelIndex, nameID, rt, 0);
         // The identifier names a render texture (whose element applies) only when the command runs,
         // so the element reaches ComputeShader.SetTexture then; another texture is bound as itself.
         public void SetComputeTextureParam(ComputeShader computeShader, int kernelIndex, int nameID, RenderTargetIdentifier rt, int mipLevel, RenderTextureSubElement element) =>
-            Add(c =>
-            {
-                var texture = Resolve(rt, c);
-                if (texture is RenderTexture target) computeShader.SetTexture(kernelIndex, nameID, target, mipLevel, element);
-                else computeShader.SetTexture(kernelIndex, nameID, texture, mipLevel);
-            }, 36);
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeTextureParam, Obj0 = computeShader, Int0 = kernelIndex, Int1 = nameID, Int2 = AddTarget(rt), Int3 = mipLevel, Byte0 = 1, Byte1 = (byte)element }, 36);
         public void SetComputeTextureParam(ComputeShader computeShader, int kernelIndex, string name, RenderTargetIdentifier rt) =>
             SetComputeTextureParam(computeShader, kernelIndex, Shader.PropertyToID(name), rt, 0);
         public void SetComputeTextureParam(ComputeShader computeShader, int kernelIndex, string name, RenderTargetIdentifier rt, int mipLevel) =>
@@ -954,41 +900,48 @@ namespace UnityEngine.Rendering
         public void SetComputeTextureParam(ComputeShader computeShader, int kernelIndex, string name, RenderTargetIdentifier rt, int mipLevel, RenderTextureSubElement element) =>
             SetComputeTextureParam(computeShader, kernelIndex, Shader.PropertyToID(name), rt, mipLevel, element);
 
-        public void SetComputeBufferParam(ComputeShader computeShader, int kernelIndex, int nameID, ComputeBuffer buffer) => Add(c => computeShader.SetBuffer(kernelIndex, nameID, buffer), 20);
+        public void SetComputeBufferParam(ComputeShader computeShader, int kernelIndex, int nameID, ComputeBuffer buffer) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeBufferParamCompute, Obj0 = computeShader, Obj1 = buffer, Int0 = kernelIndex, Int1 = nameID }, 20);
         public void SetComputeBufferParam(ComputeShader computeShader, int kernelIndex, string name, ComputeBuffer buffer) => SetComputeBufferParam(computeShader, kernelIndex, Shader.PropertyToID(name), buffer);
-        public void SetComputeBufferParam(ComputeShader computeShader, int kernelIndex, int nameID, GraphicsBuffer buffer) => Add(c => computeShader.SetBuffer(kernelIndex, nameID, buffer), 20);
+        public void SetComputeBufferParam(ComputeShader computeShader, int kernelIndex, int nameID, GraphicsBuffer buffer) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeBufferParamGraphics, Obj0 = computeShader, Obj1 = buffer, Int0 = kernelIndex, Int1 = nameID }, 20);
         public void SetComputeBufferParam(ComputeShader computeShader, int kernelIndex, string name, GraphicsBuffer buffer) => SetComputeBufferParam(computeShader, kernelIndex, Shader.PropertyToID(name), buffer);
-        public void SetComputeBufferParam(ComputeShader computeShader, int kernelIndex, int nameID, GraphicsBufferHandle bufferHandle) => Add(c => computeShader.SetBuffer(kernelIndex, nameID, bufferHandle), 20);
+        public void SetComputeBufferParam(ComputeShader computeShader, int kernelIndex, int nameID, GraphicsBufferHandle bufferHandle) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeBufferParamHandle, Obj0 = computeShader, Int0 = kernelIndex, Int1 = nameID, Int2 = (int)bufferHandle.value }, 20);
         public void SetComputeBufferParam(ComputeShader computeShader, int kernelIndex, string name, GraphicsBufferHandle bufferHandle) => SetComputeBufferParam(computeShader, kernelIndex, Shader.PropertyToID(name), bufferHandle);
-        public void SetComputeConstantBufferParam(ComputeShader computeShader, int nameID, ComputeBuffer buffer, int offset, int size) => Add(c => computeShader.SetConstantBuffer(nameID, buffer, offset, size), 24);
+        public void SetComputeConstantBufferParam(ComputeShader computeShader, int nameID, ComputeBuffer buffer, int offset, int size) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeConstantBufferCompute, Obj0 = computeShader, Obj1 = buffer, Int0 = nameID, Int1 = offset, Int2 = size }, 24);
         public void SetComputeConstantBufferParam(ComputeShader computeShader, string name, ComputeBuffer buffer, int offset, int size) => SetComputeConstantBufferParam(computeShader, Shader.PropertyToID(name), buffer, offset, size);
-        public void SetComputeConstantBufferParam(ComputeShader computeShader, int nameID, GraphicsBuffer buffer, int offset, int size) => Add(c => computeShader.SetConstantBuffer(nameID, buffer, offset, size), 24);
+        public void SetComputeConstantBufferParam(ComputeShader computeShader, int nameID, GraphicsBuffer buffer, int offset, int size) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetComputeConstantBufferGraphics, Obj0 = computeShader, Obj1 = buffer, Int0 = nameID, Int1 = offset, Int2 = size }, 24);
         public void SetComputeConstantBufferParam(ComputeShader computeShader, string name, GraphicsBuffer buffer, int offset, int size) => SetComputeConstantBufferParam(computeShader, Shader.PropertyToID(name), buffer, offset, size);
 
         public void DispatchCompute(ComputeShader computeShader, int kernelIndex, int threadGroupsX, int threadGroupsY, int threadGroupsZ) =>
-            Add(c => computeShader.Dispatch(kernelIndex, threadGroupsX, threadGroupsY, threadGroupsZ), 32);
+            AddCmd(new Cmd { Kind = CmdKind.DispatchCompute, Obj0 = computeShader, Int0 = kernelIndex, Int1 = threadGroupsX, Int2 = threadGroupsY, Int3 = threadGroupsZ }, 32);
 
-        public void SetGlobalBuffer(int nameID, ComputeBuffer value) => Add(c => Shader.SetGlobalBuffer(nameID, value), 12);
+        public void SetGlobalBuffer(int nameID, ComputeBuffer value) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalBufferCompute, Obj0 = value, Int0 = nameID }, 12);
         public void SetGlobalBuffer(string name, ComputeBuffer value) => SetGlobalBuffer(Shader.PropertyToID(name), value);
-        public void SetGlobalBuffer(int nameID, GraphicsBuffer value) => Add(c => Shader.SetGlobalBuffer(nameID, value), 12);
+        public void SetGlobalBuffer(int nameID, GraphicsBuffer value) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalBufferGraphics, Obj0 = value, Int0 = nameID }, 12);
         public void SetGlobalBuffer(string name, GraphicsBuffer value) => SetGlobalBuffer(Shader.PropertyToID(name), value);
-        public void SetGlobalConstantBuffer(ComputeBuffer buffer, int nameID, int offset, int size) => Add(c => Shader.SetGlobalConstantBuffer(nameID, buffer, offset, size), 20);
+        public void SetGlobalConstantBuffer(ComputeBuffer buffer, int nameID, int offset, int size) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetGlobalConstantBufferCompute, Obj0 = buffer, Int0 = nameID, Int1 = offset, Int2 = size }, 20);
         public void SetGlobalConstantBuffer(ComputeBuffer buffer, string name, int offset, int size) => SetGlobalConstantBuffer(buffer, Shader.PropertyToID(name), offset, size);
-        public void SetGlobalConstantBuffer(GraphicsBuffer buffer, int nameID, int offset, int size) => Add(c => Shader.SetGlobalConstantBuffer(nameID, buffer, offset, size), 20);
+        public void SetGlobalConstantBuffer(GraphicsBuffer buffer, int nameID, int offset, int size) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetGlobalConstantBufferGraphics, Obj0 = buffer, Int0 = nameID, Int1 = offset, Int2 = size }, 20);
         public void SetGlobalConstantBuffer(GraphicsBuffer buffer, string name, int offset, int size) => SetGlobalConstantBuffer(buffer, Shader.PropertyToID(name), offset, size);
 
         // The data is checked and copied when recorded, written when the command runs.
         void SetBufferData(GpuBufferStorage buffer, Array data, int start, int bufferStart, int count, GpuBufferStorage.Names names)
         {
             var (offset, bytes) = buffer.Prepare(data, start, bufferStart, count, names);
-            Add(c => buffer.Write(offset, bytes), BufferDataSize + bytes.Length);
+            AddCmd(new Cmd { Kind = CmdKind.SetBufferData, Obj0 = buffer, Obj1 = bytes, Int0 = AddUlong((ulong)offset) }, BufferDataSize + bytes.Length);
         }
 
         unsafe void SetBufferData<T>(GpuBufferStorage buffer, NativeArray<T> data, int start, int bufferStart, int count, GpuBufferStorage.Names names) where T : struct
         {
             var (offset, bytes) = buffer.Prepare(Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(data), data.Length,
                 Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<T>(), start, bufferStart, count, names);
-            Add(c => buffer.Write(offset, bytes), BufferDataSize + bytes.Length);
+            AddCmd(new Cmd { Kind = CmdKind.SetBufferData, Obj0 = buffer, Obj1 = bytes, Int0 = AddUlong((ulong)offset) }, BufferDataSize + bytes.Length);
         }
 
         static readonly GpuBufferStorage.Names s_GraphicsNames = GpuBufferStorage.Commands;
@@ -1013,20 +966,21 @@ namespace UnityEngine.Rendering
         public void SetBufferData<T>(ComputeBuffer buffer, NativeArray<T> data, int nativeBufferStartIndex, int graphicsBufferStartIndex, int count) where T : struct =>
             SetBufferData(buffer.Storage, data, nativeBufferStartIndex, graphicsBufferStartIndex, count, s_ComputeNames);
 
-        public void SetBufferCounterValue(ComputeBuffer buffer, uint counterValue) => Add(c => buffer.SetCounterValue(counterValue), 12);
-        public void SetBufferCounterValue(GraphicsBuffer buffer, uint counterValue) => Add(c => buffer.SetCounterValue(counterValue), 12);
+        public void SetBufferCounterValue(ComputeBuffer buffer, uint counterValue) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetBufferCounterValueCompute, Obj0 = buffer, Int0 = (int)counterValue }, 12);
+        public void SetBufferCounterValue(GraphicsBuffer buffer, uint counterValue) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetBufferCounterValueGraphics, Obj0 = buffer, Int0 = (int)counterValue }, 12);
         public void CopyCounterValue(ComputeBuffer src, ComputeBuffer dst, uint dstOffsetBytes) => CopyCounterValue(src?.Storage, dst?.Storage, dstOffsetBytes);
         public void CopyCounterValue(GraphicsBuffer src, ComputeBuffer dst, uint dstOffsetBytes) => CopyCounterValue(src?.Storage, dst?.Storage, dstOffsetBytes);
         public void CopyCounterValue(ComputeBuffer src, GraphicsBuffer dst, uint dstOffsetBytes) => CopyCounterValue(src?.Storage, dst?.Storage, dstOffsetBytes);
         public void CopyCounterValue(GraphicsBuffer src, GraphicsBuffer dst, uint dstOffsetBytes) => CopyCounterValue(src?.Storage, dst?.Storage, dstOffsetBytes);
-        void CopyCounterValue(GpuBufferStorage src, GpuBufferStorage dst, uint offset) => Add(c => GpuBufferOps.CopyCount(src, dst, offset), 16);
+        void CopyCounterValue(GpuBufferStorage src, GpuBufferStorage dst, uint offset) =>
+            AddCmd(new Cmd { Kind = CmdKind.CopyCounterValue, Obj0 = src, Obj1 = dst, Int0 = (int)offset }, 16);
 
         public void CopyBuffer(GraphicsBuffer source, GraphicsBuffer dest)
         {
             GpuBufferOps.ValidateCopy(source, dest);
-            var sourceStorage = source.Storage;
-            var destStorage = dest.Storage;
-            Add(c => GpuBufferOps.CopyChecked(sourceStorage, destStorage), 12);
+            AddCmd(new Cmd { Kind = CmdKind.CopyBuffer, Obj0 = source.Storage, Obj1 = dest.Storage }, 12);
         }
 
         public void DispatchCompute(ComputeShader computeShader, int kernelIndex, ComputeBuffer indirectBuffer, uint argsOffset) =>
@@ -1035,11 +989,11 @@ namespace UnityEngine.Rendering
             DispatchCompute(computeShader, kernelIndex, indirectBuffer?.Storage, argsOffset);
 
         void DispatchCompute(ComputeShader shader, int kernel, GpuBufferStorage args, uint offset) =>
-            Add(c => shader.DispatchIndirect(kernel, args, offset, null), 32);
+            AddCmd(new Cmd { Kind = CmdKind.DispatchComputeIndirect, Obj0 = shader, Obj1 = args, Int0 = kernel, Int1 = (int)offset }, 32);
 
         // ------------------------------------------------------------ readbacks
 
-        public void WaitAllAsyncReadbackRequests() => Add(c => AsyncGPUReadback.WaitAllRequests(), 4);
+        public void WaitAllAsyncReadbackRequests() => AddCmd(new Cmd { Kind = CmdKind.WaitAllAsyncReadbackRequests }, 4);
         public void RequestAsyncReadback(ComputeBuffer src, Action<AsyncGPUReadbackRequest> callback) => RequestAsyncReadback(src?.Storage, (int)(src?.Storage?.Size ?? 0), 0, callback);
         public void RequestAsyncReadback(GraphicsBuffer src, Action<AsyncGPUReadbackRequest> callback) => RequestAsyncReadback(src?.Storage, (int)(src?.Storage?.Size ?? 0), 0, callback);
         public void RequestAsyncReadback(ComputeBuffer src, int size, int offset, Action<AsyncGPUReadbackRequest> callback) => RequestAsyncReadback(src?.Storage, size, offset, callback);
@@ -1132,35 +1086,37 @@ namespace UnityEngine.Rendering
         public void SetGlobalFloat(int nameID, float value)
         {
             m_GlobalFloats++;
-            Add(c => Shader.SetGlobalFloat(nameID, value), 12);
+            AddCmd(new Cmd { Kind = CmdKind.SetGlobalFloat, Int0 = nameID, Vec = new Vector4(value, 0, 0, 0) }, 12);
         }
         public void SetGlobalFloat(string name, float value) => SetGlobalFloat(Shader.PropertyToID(name), value);
-        public void SetGlobalInt(int nameID, int value) => Add(c => Shader.SetGlobalInt(nameID, value), 12);
+        public void SetGlobalInt(int nameID, int value) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalInt, Int0 = nameID, Int1 = value }, 12);
         public void SetGlobalInt(string name, int value) => SetGlobalInt(Shader.PropertyToID(name), value);
-        public void SetGlobalInteger(int nameID, int value) => Add(c => Shader.SetGlobalInteger(nameID, value), 12);
+        public void SetGlobalInteger(int nameID, int value) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalInteger, Int0 = nameID, Int1 = value }, 12);
         public void SetGlobalInteger(string name, int value) => SetGlobalInteger(Shader.PropertyToID(name), value);
-        public void SetGlobalVector(int nameID, Vector4 value) => Add(c => Shader.SetGlobalVector(nameID, value), 24);
+        public void SetGlobalVector(int nameID, Vector4 value) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalVector, Int0 = nameID, Vec = value }, 24);
         public void SetGlobalVector(string name, Vector4 value) => SetGlobalVector(Shader.PropertyToID(name), value);
-        public void SetGlobalColor(int nameID, Color value) => Add(c => Shader.SetGlobalColor(nameID, value), 24);
+        public void SetGlobalColor(int nameID, Color value) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetGlobalColor, Int0 = nameID, Vec = new Vector4(value.r, value.g, value.b, value.a) }, 24);
         public void SetGlobalColor(string name, Color value) => SetGlobalColor(Shader.PropertyToID(name), value);
-        public void SetGlobalMatrix(int nameID, Matrix4x4 value) => Add(c => Shader.SetGlobalMatrix(nameID, value), 72);
+        public void SetGlobalMatrix(int nameID, Matrix4x4 value) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalMatrix, Int0 = nameID, Int1 = AddMatrix(value) }, 72);
         public void SetGlobalMatrix(string name, Matrix4x4 value) => SetGlobalMatrix(Shader.PropertyToID(name), value);
-        public void SetGlobalFloatArray(int nameID, float[] values) => Add(c => Shader.SetGlobalFloatArray(nameID, values), 12 + 4 * (values?.Length ?? 0));
+        public void SetGlobalFloatArray(int nameID, float[] values) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalFloatArray, Int0 = nameID, Obj0 = values }, 12 + 4 * (values?.Length ?? 0));
         public void SetGlobalFloatArray(string propertyName, float[] values) => SetGlobalFloatArray(Shader.PropertyToID(propertyName), values);
         public void SetGlobalFloatArray(int nameID, List<float> values) => SetGlobalFloatArray(nameID, values.ToArray());
         public void SetGlobalFloatArray(string propertyName, List<float> values) => SetGlobalFloatArray(Shader.PropertyToID(propertyName), values.ToArray());
-        public void SetGlobalVectorArray(int nameID, Vector4[] values) => Add(c => Shader.SetGlobalVectorArray(nameID, values), 12 + 16 * (values?.Length ?? 0));
+        public void SetGlobalVectorArray(int nameID, Vector4[] values) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalVectorArray, Int0 = nameID, Obj0 = values }, 12 + 16 * (values?.Length ?? 0));
         public void SetGlobalVectorArray(string propertyName, Vector4[] values) => SetGlobalVectorArray(Shader.PropertyToID(propertyName), values);
         public void SetGlobalVectorArray(int nameID, List<Vector4> values) => SetGlobalVectorArray(nameID, values.ToArray());
         public void SetGlobalVectorArray(string propertyName, List<Vector4> values) => SetGlobalVectorArray(Shader.PropertyToID(propertyName), values.ToArray());
-        public void SetGlobalMatrixArray(int nameID, Matrix4x4[] values) => Add(c => Shader.SetGlobalMatrixArray(nameID, values), 12 + 64 * (values?.Length ?? 0));
+        public void SetGlobalMatrixArray(int nameID, Matrix4x4[] values) => AddCmd(new Cmd { Kind = CmdKind.SetGlobalMatrixArray, Int0 = nameID, Obj0 = values }, 12 + 64 * (values?.Length ?? 0));
         public void SetGlobalMatrixArray(string propertyName, Matrix4x4[] values) => SetGlobalMatrixArray(Shader.PropertyToID(propertyName), values);
         public void SetGlobalMatrixArray(int nameID, List<Matrix4x4> values) => SetGlobalMatrixArray(nameID, values.ToArray());
         public void SetGlobalMatrixArray(string propertyName, List<Matrix4x4> values) => SetGlobalMatrixArray(Shader.PropertyToID(propertyName), values.ToArray());
 
         public void SetGlobalTexture(int nameID, RenderTargetIdentifier value) => SetGlobalTexture(nameID, value, RenderTextureSubElement.Default);
         public void SetGlobalTexture(string name, RenderTargetIdentifier value) => SetGlobalTexture(Shader.PropertyToID(name), value);
-        public void SetGlobalTexture(int nameID, RenderTargetIdentifier value, RenderTextureSubElement element) => Add(c => GlobalTexture(nameID, value, element, c), 24);
+        public void SetGlobalTexture(int nameID, RenderTargetIdentifier value, RenderTextureSubElement element) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetGlobalTexture, Int0 = nameID, Int1 = AddTarget(value), Int2 = (int)element }, 24);
         public void SetGlobalTexture(string name, RenderTargetIdentifier value, RenderTextureSubElement element) => SetGlobalTexture(Shader.PropertyToID(name), value, element);
 
         /// <summary>A global texture from a target identifier, as Unity binds it (measured:
@@ -1197,16 +1153,17 @@ namespace UnityEngine.Rendering
         static readonly HashSet<int> s_WarnedDepthMode = new HashSet<int>();
         static readonly HashSet<string> s_NotFoundWarned = new HashSet<string>();
 
-        public void EnableShaderKeyword(string keyword) => Add(c => Shader.EnableKeyword(keyword), 12);
-        public void DisableShaderKeyword(string keyword) => Add(c => Shader.DisableKeyword(keyword), 12);
+        public void EnableShaderKeyword(string keyword) => AddCmd(new Cmd { Kind = CmdKind.EnableGlobalKeyword, Obj0 = keyword }, 12);
+        public void DisableShaderKeyword(string keyword) => AddCmd(new Cmd { Kind = CmdKind.DisableGlobalKeyword, Obj0 = keyword }, 12);
 
-        public void SetGlobalDepthBias(float bias, float slopeBias) => Add(c => GfxStream.DepthBias(bias, slopeBias), 12);
+        public void SetGlobalDepthBias(float bias, float slopeBias) =>
+            AddCmd(new Cmd { Kind = CmdKind.SetGlobalDepthBias, Vec = new Vector4(bias, slopeBias, 0, 0) }, 12);
 
-        public void SetInvertCulling(bool invertCulling) => Add(c => GL.invertCulling = invertCulling, 5);
-        public void SetWireframe(bool enable) => Add(c => GL.wireframe = enable, 5);
+        public void SetInvertCulling(bool invertCulling) => AddCmd(new Cmd { Kind = CmdKind.SetInvertCulling, Byte0 = invertCulling ? (byte)1 : (byte)0 }, 5);
+        public void SetWireframe(bool enable) => AddCmd(new Cmd { Kind = CmdKind.SetWireframe, Byte0 = enable ? (byte)1 : (byte)0 }, 5);
         [Unbound.EditorFaithful("records CommandBufferExecutionFlags for Graphics.ExecuteCommandBufferAsync validation (measured: tests/projects/graphicsfences)")]
         public void SetExecutionFlags(CommandBufferExecutionFlags flags) => m_ExecutionFlags = flags;
-        public void SetInstanceMultiplier(uint multiplier) => Add(c => GfxStream.InstanceMultiplier(multiplier), 8);
+        public void SetInstanceMultiplier(uint multiplier) => AddCmd(new Cmd { Kind = CmdKind.SetInstanceMultiplier, Int0 = (int)multiplier }, 8);
         // Profiler samples: nothing a game observes (no profiler is attached) but their size.
         public void BeginSample(string name) => Grow(16);
         public void EndSample(string name) => Grow(16);
@@ -1214,21 +1171,13 @@ namespace UnityEngine.Rendering
         public void IssuePluginEvent(IntPtr callback, int eventID)
         {
             if (callback == IntPtr.Zero) throw new ArgumentException("Null callback specified.");
-            Add(c =>
-            {
-                BindActiveOutsideCamera(c);
-                GfxStream.PluginEvent(callback, eventID);
-            });
+            AddCmd(new Cmd { Kind = CmdKind.IssuePluginEvent, Int0 = AddPtr(callback), Int1 = eventID });
         }
 
         public void IssuePluginEventAndData(IntPtr callback, int eventID, IntPtr data)
         {
             if (callback == IntPtr.Zero) throw new ArgumentException("Null callback specified.");
-            Add(c =>
-            {
-                BindActiveOutsideCamera(c);
-                GfxStream.PluginEventAndData(callback, eventID, data);
-            });
+            AddCmd(new Cmd { Kind = CmdKind.IssuePluginEventAndData, Int0 = AddPtrs(callback, data), Int1 = eventID });
         }
 
         /// <summary>A plugin callback of a buffer executed outside a camera
@@ -1247,27 +1196,16 @@ namespace UnityEngine.Rendering
         /// <summary>The plugin's blit into <paramref name="dest"/>, bound as the target. A source that
         /// is not a render texture is refused when it runs, as in the Editor: an error, source 0
         /// and the destination not bound (tests/projects/nativegfx blit.*).</summary>
-        public void IssuePluginCustomBlit(IntPtr callback, uint command, RenderTargetIdentifier source, RenderTargetIdentifier dest, uint commandParam, uint commandFlags) => Add(c =>
-        {
-            var sourceTexture = Resolve(source, c);
-            var destination = Resolve(dest, c) as RenderTexture;
-            var buffer = NativePlugins.RenderBufferPointer(destination, false);
-            if (sourceTexture != null && sourceTexture is not RenderTexture)
+        public void IssuePluginCustomBlit(IntPtr callback, uint command, RenderTargetIdentifier source, RenderTargetIdentifier dest, uint commandParam, uint commandFlags) =>
+            AddCmd(new Cmd
             {
-                BindActiveOutsideCamera(c);
-                Debug.LogError($"PPtr cast failed when dereferencing! Casting from {sourceTexture.GetType().Name} to RenderTexture!");
-                GfxStream.PluginCustomBlit(callback, command, 0, buffer, commandParam, commandFlags);
-                return;
-            }
-            var previous = GfxStream.Current;
-            var previousActive = RenderTexture.SaveActive();
-            ulong handle = TextureHandles.Of(destination);
-            RenderTexture.SetActiveQuietly(destination);
-            GfxStream.SetTarget(handle, 0, 0, 0, GfxStream.LayersOf(destination));
-            GfxStream.PluginCustomBlit(callback, command, NativePlugins.TextureId(TextureHandles.Of(sourceTexture)), buffer, commandParam, commandFlags);
-            RenderTexture.RestoreActive(previousActive);
-            GfxStream.Restore(previous);
-        });
+                Kind = CmdKind.IssuePluginCustomBlit,
+                Int0 = AddPtr(callback),
+                Int1 = AddTargets(source, dest),
+                Int2 = (int)command,
+                Int3 = (int)commandParam,
+                Vec = new Vector4(BitConverter.Int32BitsToSingle((int)commandFlags), 0, 0, 0),
+            });
 
 #pragma warning disable 618
         [global::System.@ObsoleteAttribute("Use IssuePluginCustomTextureUpdateV2 to register TextureUpdate callbacks instead. Callbacks will be passed event IDs kUnityRenderingExtEventUpdateTextureBeginV2 or kUnityRenderingExtEventUpdateTextureEndV2, and data parameter of type UnityRenderingExtTextureUpdateParamsV2.", false)] public void IssuePluginCustomTextureUpdate(IntPtr callback, Texture targetTexture, uint userData) => TextureUpdate(callback, targetTexture, userData, false);
@@ -1286,10 +1224,15 @@ namespace UnityEngine.Rendering
             bool srgb = texture.isDataSRGB && QualitySettings.activeColorSpace == ColorSpace.Linear;
             if (!NativePlugins.UpdateFormat(texture.format, srgb, out var format, out var bytesPerPixel))
                 throw new NotSupportedException($"Unbound: plugin texture updates of a {texture.format} texture are not supported.");
-            Add(c =>
+            AddCmd(new Cmd
             {
-                BindActiveOutsideCamera(c);
-                GfxStream.PluginTextureUpdate(callback, TextureHandles.Of(texture), userData, v2, format, bytesPerPixel);
+                Kind = CmdKind.IssuePluginTextureUpdate,
+                Obj0 = texture,
+                Int0 = AddPtr(callback),
+                Int1 = (int)userData,
+                Int2 = (int)format,
+                Int3 = (int)bytesPerPixel,
+                Byte0 = v2 ? (byte)1 : (byte)0,
             });
         }
     }

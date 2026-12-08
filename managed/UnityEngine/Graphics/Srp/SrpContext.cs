@@ -1226,7 +1226,9 @@ namespace UnityEngine.Rendering
         public void ExecuteCommandBuffer(CommandBuffer commandBuffer)
         {
             if (commandBuffer == null) throw new ArgumentNullException(nameof(commandBuffer));
-            commandBuffer.ExecuteIn(new CommandBuffer.Context { Camera = s_Camera, CameraTarget = s_Camera != null ? s_Camera.targetTexture : null, KeepShadowSamplingMode = true });
+            var ctx = CommandBuffer.Context.Rent(s_Camera, s_Camera != null ? s_Camera.targetTexture : null, keepShadowSamplingMode: true);
+            try { commandBuffer.ExecuteIn(ctx); }
+            finally { CommandBuffer.Context.Return(ctx); }
         }
 
         public void ExecuteCommandBufferAsync(CommandBuffer commandBuffer, ComputeQueueType queueType) => ExecuteCommandBuffer(commandBuffer);
@@ -1441,6 +1443,8 @@ namespace Unbound.Runtime
         /// <summary>The camera's frustum cut at the shadow distance (inward planes), found once per
         /// culling for the cascades' caster selection.</summary>
         internal Plane[] ShadowFrustum;
+        /// <summary>Reusable 6-plane backing storage for <see cref="ShadowFrustum"/> across pooled cullings.</summary>
+        internal Plane[] ShadowFrustumStorage;
         internal bool ShadowFrustumKnown;
         /// <summary>Snapshot of <see cref="Camera.layerCullDistances"/> and
         /// <see cref="Camera.layerCullSpherical"/> captured at <see cref="Culling.Cull"/> time
@@ -2067,6 +2071,7 @@ namespace Unbound.Runtime
         {
             EndFrame();
             RenderPasses.End();
+            RendererLists.ClearDomainState();
             ScriptableRenderContext.ClearDomainState();
             s_VisibleLights.Clear();
             s_LocalLights.Clear();
@@ -2081,9 +2086,9 @@ namespace Unbound.Runtime
     /// the list (the draws pick passes by LightMode, sorted as the drawing settings say).</summary>
     internal static class RendererLists
     {
-        enum Kind { Renderers, Skybox, UIOverlay, Empty, Shadows }
+        enum Kind : byte { Renderers, Skybox, UIOverlay, Empty, Shadows }
 
-        sealed class Entry
+        struct Entry
         {
             internal Kind Kind;
             internal RendererListParams Params;
@@ -2100,8 +2105,11 @@ namespace Unbound.Runtime
         }
 
         static readonly List<Entry> s_Lists = new List<Entry>();
+        static readonly List<TaggedStates> s_TaggedPool = new List<TaggedStates>();
+        static int s_TaggedUsed;
+        static readonly Stack<List<ShaderTagId>> s_PassNamePool = new Stack<List<ShaderTagId>>();
 
-        static RendererList Add(Entry entry)
+        static RendererList Add(in Entry entry)
         {
             s_Lists.Add(entry);
             return new RendererList(UIntPtr.Zero, (uint)(s_Lists.Count - 1));
@@ -2132,6 +2140,16 @@ namespace Unbound.Runtime
             return Add(new Entry { Kind = Kind.Shadows, ShadowSettings = settings, Split = split });
         }
 
+        static TaggedStates RentTagged(ShaderTagId tag, bool passTag, NativeArray<ShaderTagId> values, NativeArray<RenderStateBlock> blocks)
+        {
+            TaggedStates state;
+            if (s_TaggedUsed < s_TaggedPool.Count) state = s_TaggedPool[s_TaggedUsed];
+            else s_TaggedPool.Add(state = new TaggedStates());
+            s_TaggedUsed++;
+            state.Set(tag, passTag, values, blocks);
+            return state;
+        }
+
         internal static RendererList Create(RendererListParams p, RenderStateBlock? stateBlock = null)
         {
             if (p == RendererListParams.Invalid) return RendererList.nullRendererList;
@@ -2141,7 +2159,7 @@ namespace Unbound.Runtime
                 // Without tag values the first block is every draw's; with them, each draw takes
                 // the block of its tag (the arrays may be disposed once the list is made).
                 if (p.tagValues.HasValue && p.tagValues.Value.IsCreated && p.tagName != ShaderTagId.none)
-                    tagged = new TaggedStates(p.tagName, p.isPassTagName, p.tagValues.Value.ToArray(), p.stateBlocks.Value.ToArray());
+                    tagged = RentTagged(p.tagName, p.isPassTagName, p.tagValues.Value, p.stateBlocks.Value);
                 else
                     stateBlock = p.stateBlocks.Value[0];
             }
@@ -2155,11 +2173,14 @@ namespace Unbound.Runtime
         /// matches has no override (inferred: unmeasured).</summary>
         internal sealed class TaggedStates
         {
-            readonly string m_Tag;
-            readonly ShaderTagId m_TagId;
-            readonly string[] m_Values;
-            readonly RenderStateBlock[] m_Blocks;
-            internal readonly bool PassTag;
+            string m_Tag;
+            ShaderTagId m_TagId;
+            string[] m_Values = Array.Empty<string>();
+            RenderStateBlock[] m_Blocks = Array.Empty<RenderStateBlock>();
+            int m_Count;
+            internal bool PassTag;
+
+            internal TaggedStates() { }
 
             internal TaggedStates(ShaderTagId tag, bool passTag, ShaderTagId[] values, RenderStateBlock[] blocks)
             {
@@ -2167,6 +2188,7 @@ namespace Unbound.Runtime
                 m_TagId = tag;
                 PassTag = passTag;
                 int n = Math.Min(values.Length, blocks.Length);
+                m_Count = n;
                 m_Values = new string[n];
                 m_Blocks = new RenderStateBlock[n];
                 for (int i = 0; i < n; i++)
@@ -2176,11 +2198,41 @@ namespace Unbound.Runtime
                 }
             }
 
+            internal void Set(ShaderTagId tag, bool passTag, NativeArray<ShaderTagId> values, NativeArray<RenderStateBlock> blocks)
+            {
+                m_Tag = tag.name;
+                m_TagId = tag;
+                PassTag = passTag;
+                int n = Math.Min(values.Length, blocks.Length);
+                m_Count = n;
+                if (m_Values.Length < n)
+                {
+                    m_Values = new string[n];
+                    m_Blocks = new RenderStateBlock[n];
+                }
+                for (int i = 0; i < n; i++)
+                {
+                    m_Values[i] = values[i].name ?? "";
+                    m_Blocks[i] = blocks[i];
+                }
+            }
+
+            internal void Reset()
+            {
+                m_Tag = null;
+                m_TagId = default;
+                Array.Clear(m_Values, 0, m_Count);
+                m_Count = 0;
+                PassTag = false;
+            }
+
             /// <summary>The index of the first of <paramref name="values"/> that is
             /// <paramref name="value"/> or empty (any draw's); -1 for none.</summary>
-            internal static int Match(string value, string[] values)
+            internal static int Match(string value, string[] values) => Match(value, values, values.Length);
+
+            static int Match(string value, string[] values, int count)
             {
-                for (int i = 0; i < values.Length; i++)
+                for (int i = 0; i < count; i++)
                     if (values[i].Length == 0 || values[i] == value) return i;
                 return -1;
             }
@@ -2193,11 +2245,11 @@ namespace Unbound.Runtime
                 string value = PassTag
                     ? (pass >= 0 && material.shader != null ? material.shader.FindPassTagValue(pass, m_TagId).name ?? "" : "")
                     : material.DrawnSubShaderTag(m_Tag) ?? "";
-                return Match(value, m_Values);
+                return Match(value, m_Values, m_Count);
             }
 
             internal RenderStateBlock? Block(int index) =>
-                index >= 0 && m_Blocks[index].mask != RenderStateMask.Nothing ? m_Blocks[index] : null;
+                index >= 0 && index < m_Count && m_Blocks[index].mask != RenderStateMask.Nothing ? m_Blocks[index] : null;
         }
 
         internal static RendererListStatus Status(RendererList list)
@@ -2213,7 +2265,19 @@ namespace Unbound.Runtime
             return RendererListStatus.kRendererListPopulated;
         }
 
-        internal static void EndFrame() => s_Lists.Clear();
+        internal static void EndFrame()
+        {
+            s_Lists.Clear();
+            for (int i = 0; i < s_TaggedUsed; i++) s_TaggedPool[i].Reset();
+            s_TaggedUsed = 0;
+        }
+
+        internal static void ClearDomainState()
+        {
+            EndFrame();
+            s_TaggedPool.Clear();
+            s_PassNamePool.Clear();
+        }
 
         internal static void DrawUIOverlay(Camera camera, UISubset subset = UISubset.All) => FrameBuilder.DrawOverlayCanvases(camera, subset);
 
@@ -2224,7 +2288,7 @@ namespace Unbound.Runtime
             var e = s_Lists[(int)list.index];
             switch (e.Kind)
             {
-                case Kind.Renderers: DrawRenderers(e); break;
+                case Kind.Renderers: DrawRenderers(in e); break;
                 case Kind.UIOverlay: DrawUIOverlay(e.Camera, e.UISubset); break;
                 case Kind.Skybox: FrameBuilder.DrawSkybox(e.Camera); break;
                 case Kind.Shadows: DrawShadowCasters(e.ShadowSettings, e.Split); break;
@@ -2232,6 +2296,7 @@ namespace Unbound.Runtime
         }
 
         static readonly ShaderTagId s_ShadowCaster = new ShaderTagId("ShadowCaster");
+        static readonly List<ShaderTagId> s_ShadowCasterPassNames = new List<ShaderTagId> { s_ShadowCaster };
 
         /// <summary>A light's shadow casters: the culled renderers that cast shadows, with their
         /// ShadowCaster pass (front to back, by queue).</summary>
@@ -2252,10 +2317,10 @@ namespace Unbound.Runtime
                 renderingLayerMask = renderingMask,
                 batchLayerMask = Compat.RenderingMeasured ? settings.batchLayerMask : uint.MaxValue,
             };
-            FrameBuilder.DrawRendererList(data, drawing, filtering, new List<ShaderTagId> { s_ShadowCaster }, shadows: settings.objectsFilter, shadowLight: settings.lightIndex, shadowSplit: split, shadowCulling: settings.splitData);
+            FrameBuilder.DrawRendererList(data, drawing, filtering, s_ShadowCasterPassNames, shadows: settings.objectsFilter, shadowLight: settings.lightIndex, shadowSplit: split, shadowCulling: settings.splitData);
         }
 
-        static void DrawRenderers(Entry e)
+        static void DrawRenderers(in Entry e)
         {
             var data = e.Params.cullingResults.Data;
             if (data == null || data.Camera == null) return;
@@ -2263,9 +2328,18 @@ namespace Unbound.Runtime
             if (block.HasValue) GfxStream.StateOverride(block);
             var drawing = e.Params.drawSettings;
             var filtering = e.Params.filteringSettings;
-            var passNames = drawing.PassNames();
-            FrameBuilder.DrawRendererList(data, drawing, filtering, passNames, tagged: e.Tagged);
-            if (block.HasValue) GfxStream.StateOverride(null);
+            var passNames = s_PassNamePool.Count > 0 ? s_PassNamePool.Pop() : new List<ShaderTagId>(4);
+            try
+            {
+                drawing.FillPassNames(passNames);
+                FrameBuilder.DrawRendererList(data, drawing, filtering, passNames, tagged: e.Tagged);
+            }
+            finally
+            {
+                passNames.Clear();
+                s_PassNamePool.Push(passNames);
+                if (block.HasValue) GfxStream.StateOverride(null);
+            }
         }
     }
 
@@ -2309,7 +2383,10 @@ namespace Unbound.Runtime
             return handles;
         }
 
-        internal static void Begin(NativeArray<AttachmentDescriptor> attachments, int depthAttachmentIndex, int width, int height, int samples = 1)
+        internal static void Begin(NativeArray<AttachmentDescriptor> attachments, int depthAttachmentIndex, int width, int height, int samples = 1) =>
+            Begin(attachments.IsCreated ? attachments.AsReadOnlySpan() : ReadOnlySpan<AttachmentDescriptor>.Empty, depthAttachmentIndex, width, height, samples);
+
+        internal static void Begin(ReadOnlySpan<AttachmentDescriptor> attachments, int depthAttachmentIndex, int width, int height, int samples = 1)
         {
             ReleaseTransient();
             if (s_Attachments.Length < attachments.Length)
@@ -2317,7 +2394,7 @@ namespace Unbound.Runtime
                 s_Attachments = new AttachmentDescriptor[attachments.Length];
                 s_Transient = new RenderTexture[attachments.Length];
             }
-            for (int i = 0; i < attachments.Length; i++) s_Attachments[i] = attachments[i];
+            attachments.CopyTo(s_Attachments);
             s_AttachmentCount = attachments.Length;
             s_Depth = depthAttachmentIndex;
             s_Cleared = 0;
@@ -2326,16 +2403,25 @@ namespace Unbound.Runtime
             s_Samples = Math.Max(samples, 1);
         }
 
-        internal static void Begin(NativeArray<AttachmentDescriptor> attachments, int depthAttachmentIndex, NativeArray<SubPassDescriptor> subPasses, int width, int height, int samples)
+        internal static void Begin(NativeArray<AttachmentDescriptor> attachments, int depthAttachmentIndex, NativeArray<SubPassDescriptor> subPasses, int width, int height, int samples) =>
+            Begin(attachments.IsCreated ? attachments.AsReadOnlySpan() : ReadOnlySpan<AttachmentDescriptor>.Empty,
+                depthAttachmentIndex,
+                subPasses.IsCreated ? subPasses.AsReadOnlySpan() : ReadOnlySpan<SubPassDescriptor>.Empty,
+                width, height, samples);
+
+        internal static void Begin(ReadOnlySpan<AttachmentDescriptor> attachments, int depthAttachmentIndex, ReadOnlySpan<SubPassDescriptor> subPasses, int width, int height, int samples)
         {
             Begin(attachments, depthAttachmentIndex, width, height, samples);
-            if (subPasses.IsCreated && subPasses.Length > 0) SubPass(subPasses[0].colorOutputs, subPasses[0].inputs);
+            if (subPasses.Length > 0) SubPass(subPasses[0].colorOutputs, subPasses[0].inputs);
         }
 
-        internal static void Next(NativeArray<SubPassDescriptor> subPasses, ref int index)
+        internal static void Next(NativeArray<SubPassDescriptor> subPasses, ref int index) =>
+            Next(subPasses.IsCreated ? subPasses.AsReadOnlySpan() : ReadOnlySpan<SubPassDescriptor>.Empty, ref index);
+
+        internal static void Next(ReadOnlySpan<SubPassDescriptor> subPasses, ref int index)
         {
             index++;
-            if (subPasses.IsCreated && index < subPasses.Length) SubPass(subPasses[index].colorOutputs, subPasses[index].inputs);
+            if (index < subPasses.Length) SubPass(subPasses[index].colorOutputs, subPasses[index].inputs);
         }
 
         static void SubPass(in AttachmentIndexArray colors, in AttachmentIndexArray inputs)

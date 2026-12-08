@@ -237,12 +237,19 @@ namespace UnityEngine.Rendering
         internal List<ShaderTagId> PassNames()
         {
             var names = new List<ShaderTagId>();
+            FillPassNames(names);
+            return names;
+        }
+
+        /// <summary>Fills <paramref name="into"/> with the pass names set, in order, without allocating.</summary>
+        internal void FillPassNames(List<ShaderTagId> into)
+        {
+            into.Clear();
             for (int i = 0; i < 16; i++)
             {
                 var tag = GetShaderPassName(i);
-                if (tag.id > 0) names.Add(tag);
+                if (tag.id > 0) into.Add(tag);
             }
-            return names;
         }
 
         public unsafe bool Equals(DrawingSettings other)
