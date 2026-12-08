@@ -162,8 +162,9 @@ namespace UnityEngine.Tests
                     new NativeBoneTransform[1], binds, 1, identity, false, identity, identity, true, mats, null, true, out _));
                 Assert.False(SkinningNative.TryAssembleBoneMatricesFromSkeleton(
                     mats, new[] { 0 }, binds, 1, identity, identity, false, identity, identity, mats, null, true, out _));
+                Assert.False(SkinningNative.HasBatch);
                 Assert.False(SkinningNative.TrySkinMesh(
-                    1, true, pos, pos, null, null, null, null, new BoneWeight[1], null, mats, mats, 1, identity, identity, 4, null, 0, out _));
+                    1, true, true, pos, pos, null, null, null, null, new BoneWeight[1], null, mats, mats, 1, identity, identity, 4, null, 0, out _));
                 Assert.False(SkinningNative.TrySkinBatch(new NativeSkinJob[1], 1));
                 Assert.False(SkinningNative.TryApplyBlendShapes(1, pos, null, null, new ManagedBlendShapeTerm[1], 1));
                 Assert.False(SkinningNative.TryTransformVertices(1, identity, pos, pos, null, null, null, null, out _));

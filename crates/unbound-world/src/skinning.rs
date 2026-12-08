@@ -621,8 +621,8 @@ unsafe fn add_scaled_vec3_avx2(
 
     let count = end - start;
     let total_floats = count * 3;
-    let mut dp = unsafe { (dst.add(start)) as *mut f32 };
-    let mut sp = unsafe { (src.add(start)) as *const f32 };
+    let dp = unsafe { (dst.add(start)) as *mut f32 };
+    let sp = unsafe { (src.add(start)) as *const f32 };
     let vw = _mm256_set1_ps(w);
     let mut f = 0usize;
     while f + 16 <= total_floats {
@@ -650,7 +650,6 @@ unsafe fn add_scaled_vec3_avx2(
         }
         f += 1;
     }
-    let _ = (&mut dp, &mut sp);
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -2328,12 +2327,13 @@ unsafe fn execute_chunk(
     }
 
     let variable = (job.flags & SKIN_FLAG_VARIABLE_WEIGHTS) != 0;
-    let same_nm = (job.flags & SKIN_FLAG_SAME_NORMAL_MAT) != 0 || job.normal_matrices.is_null();
+    let same_nm = (job.flags & SKIN_FLAG_SAME_NORMAL_MAT) != 0;
 
-    // Defensive guard: if bone matrices pointer is null, clamp effective bone_count to 0 so
-    // fallback transforms handle every vertex cleanly without null dereference.
+    // Defensive guard: if required bone matrix pointers are null, clamp effective bone_count to 0
+    // so every vertex uses `fallback` / `normal_fallback` cleanly without null dereference while
+    // preserving distinct `normal_fallback` when `!same_nm`.
     let mut sanitized = *job;
-    if sanitized.matrices.is_null() {
+    if sanitized.matrices.is_null() || (!same_nm && sanitized.normal_matrices.is_null()) {
         sanitized.bone_count = 0;
     }
 
@@ -2661,6 +2661,7 @@ pub unsafe fn transform_vertices(
 
     let has_n = !src_normals.is_null() && !dst_normals.is_null();
     let has_t = !src_tangents.is_null() && !dst_tangents.is_null();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let use_avx2 = cpu_has_avx2();
     let mat = *matrix;
 
@@ -2754,7 +2755,14 @@ pub unsafe fn transform_vertices(
 
     let num_chunks = count.div_ceil(CHUNK_VERTS);
     let bounds = if force_single_thread || count < PARALLEL_VERTEX_THRESHOLD || num_chunks <= 1 {
-        run_range(0, count)
+        let mut acc = NativeSkinBounds::default();
+        for c in 0..num_chunks {
+            let start = c * CHUNK_VERTS;
+            let end = (start + CHUNK_VERTS).min(count);
+            let b = run_range(start, end);
+            acc = if c == 0 { b } else { merge_bounds(acc, b) };
+        }
+        acc
     } else {
         const STACK_CHUNKS: usize = 128;
         unbound_jobs::run_on_pool(|| {

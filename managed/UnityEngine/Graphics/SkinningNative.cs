@@ -146,6 +146,8 @@ namespace Unbound.Runtime
 
         internal static bool HasNative => s_Api != null;
         internal static bool Enabled => s_Api != null && !ForceManagedFallback;
+        internal static bool HasBatch => Enabled && s_Api->SkinBatch != null;
+        internal static bool HasTransformVertices => Enabled && s_Api->TransformVertices != null;
 
         internal static void Install(void* table)
         {
@@ -182,6 +184,22 @@ namespace Unbound.Runtime
             return buf;
         }
 
+        internal static void GrowManagedTerms(ref ManagedBlendShapeTerm[] dst, int preserveCount, int required)
+        {
+            int target = Math.Max(required, 16);
+            if (dst == null)
+            {
+                dst = EnsureManagedTerms(target);
+                return;
+            }
+            if (dst.Length >= target) return;
+            int nextLen = Math.Max(target, dst.Length * 2);
+            bool isThreadBuf = ReferenceEquals(dst, t_ManagedTerms);
+            Array.Resize(ref dst, nextLen);
+            if (isThreadBuf) t_ManagedTerms = dst;
+            _ = preserveCount;
+        }
+
         internal static NativeBlendShapeTerm[] EnsureNativeTerms(int required)
         {
             var buf = t_NativeTerms;
@@ -202,8 +220,16 @@ namespace Unbound.Runtime
         internal static T* PinArray<T>(T[] array, ref GCHandle[] pins, ref int pinCount) where T : unmanaged
         {
             if (array == null || array.Length == 0) return null;
-            if (pinCount >= pins.Length)
-                pins = EnsurePins(pins.Length * 2);
+            if (pins == null || pins.Length == 0)
+            {
+                pins = EnsurePins(Math.Max(pinCount + 1, 64));
+            }
+            else if (pinCount >= pins.Length)
+            {
+                bool isThreadBuf = ReferenceEquals(pins, t_Pins);
+                Array.Resize(ref pins, Math.Max(pins.Length * 2, 64));
+                if (isThreadBuf) t_Pins = pins;
+            }
             var h = GCHandle.Alloc(array, GCHandleType.Pinned);
             pins[pinCount++] = h;
             return (T*)h.AddrOfPinnedObject();
@@ -211,10 +237,13 @@ namespace Unbound.Runtime
 
         internal static void FreePins(GCHandle[] pins, int pinCount)
         {
-            for (int i = 0; i < pinCount; i++)
+            if (pins == null) return;
+            int limit = Math.Min(pinCount, pins.Length);
+            for (int i = 0; i < limit; i++)
             {
                 if (pins[i].IsAllocated)
                     pins[i].Free();
+                pins[i] = default;
             }
         }
 
@@ -299,6 +328,10 @@ namespace Unbound.Runtime
                 changed = !checkChanged;
                 return true;
             }
+            if (bones == null || bones.Length < boneCount || bindposes.Length < boneCount
+                || outMatrices == null || outMatrices.Length < boneCount
+                || (rooted && (outNormalMatrices == null || outNormalMatrices.Length < boneCount)))
+                return false;
             Matrix4x4 r2w = rendererToWorld;
             Matrix4x4 tr = toRoot;
             Matrix4x4 ntr = normalToRoot;
@@ -347,6 +380,10 @@ namespace Unbound.Runtime
                 changed = !checkChanged;
                 return true;
             }
+            if (skinNodes == null || skinNodes.Length < boneCount || bindposes.Length < boneCount
+                || outMatrices == null || outMatrices.Length < boneCount
+                || (rooted && (outNormalMatrices == null || outNormalMatrices.Length < boneCount)))
+                return false;
             Matrix4x4 tw = toWorld;
             Matrix4x4 r2w = rendererToWorld;
             Matrix4x4 tr = toRoot;
@@ -378,6 +415,7 @@ namespace Unbound.Runtime
         internal static bool TrySkinMesh(
             int vertexCount,
             bool isSkinned,
+            bool sameNormalMat,
             Vector3[] srcPositions, Vector3[] dstPositions,
             Vector3[] srcNormals, Vector3[] dstNormals,
             Vector4[] srcTangents, Vector4[] dstTangents,
@@ -394,16 +432,47 @@ namespace Unbound.Runtime
                 return false;
             if (vertexCount <= 0)
                 return true;
+            if (srcPositions == null || dstPositions == null
+                || srcPositions.Length < vertexCount || dstPositions.Length < vertexCount)
+                return false;
+            if (blendTermCount > 0 && (blendTerms == null || blendTerms.Length < blendTermCount))
+                return false;
 
             bool hasNormals = srcNormals != null && dstNormals != null;
             bool hasTangents = srcTangents != null && dstTangents != null;
-            bool sameNormMat = ReferenceEquals(matrices, normalMatrices);
+            if (hasNormals && (srcNormals.Length < vertexCount || dstNormals.Length < vertexCount))
+                return false;
+            if (hasTangents && (srcTangents.Length < vertexCount || dstTangents.Length < vertexCount))
+                return false;
+
             bool variable = isSkinned && varWeights != null;
+            int clampedBoneCount = 0;
+            if (isSkinned)
+            {
+                if (variable)
+                {
+                    if (varWeights.Offsets == null || varWeights.Offsets.Length < vertexCount)
+                        return false;
+                }
+                else
+                {
+                    if (fixedWeights == null || fixedWeights.Length < vertexCount)
+                        return false;
+                }
+                clampedBoneCount = Math.Max(0, boneCount);
+                if (matrices == null || matrices.Length < clampedBoneCount)
+                    clampedBoneCount = matrices != null ? matrices.Length : 0;
+                if (!sameNormalMat)
+                {
+                    if (normalMatrices == null || normalMatrices.Length < clampedBoneCount)
+                        clampedBoneCount = normalMatrices != null ? normalMatrices.Length : 0;
+                }
+            }
 
             uint flags = FlagComputeBounds;
             if (isSkinned) flags |= FlagIsSkinned;
             if (variable) flags |= FlagVariableWeights;
-            if (sameNormMat) flags |= FlagSameNormalMat;
+            if (sameNormalMat) flags |= FlagSameNormalMat;
             if (ForceSingleThread) flags |= FlagForceSingleThread;
 
             NativeSkinBounds nativeBounds = default;
@@ -411,7 +480,7 @@ namespace Unbound.Runtime
             job.VertexCount = (uint)vertexCount;
             job.Flags = flags;
             job.MaxBones = (uint)Math.Max(0, maxBones);
-            job.BoneCount = (uint)Math.Max(0, boneCount);
+            job.BoneCount = (uint)clampedBoneCount;
             job.Fallback = fallback;
             job.NormalFallback = normalFallback;
             job.OutBounds = &nativeBounds;
@@ -423,8 +492,8 @@ namespace Unbound.Runtime
             fixed (byte* pVarCounts = variable ? varWeights.Counts : null)
             fixed (int* pVarOffsets = variable ? varWeights.Offsets : null)
             fixed (BoneWeight1* pVarInf = variable ? varWeights.Weights : null)
-            fixed (Matrix4x4* pMat = isSkinned ? matrices : null)
-            fixed (Matrix4x4* pNormMat = isSkinned && !sameNormMat ? normalMatrices : null)
+            fixed (Matrix4x4* pMat = isSkinned && clampedBoneCount > 0 ? matrices : null)
+            fixed (Matrix4x4* pNormMat = isSkinned && clampedBoneCount > 0 && !sameNormalMat ? normalMatrices : null)
             {
                 job.SrcPositions = pSrcPos;
                 job.DstPositions = pDstPos;
@@ -439,7 +508,7 @@ namespace Unbound.Runtime
                 job.VarOffsets = pVarOffsets;
                 job.VarInfluences = pVarInf;
                 job.Matrices = pMat;
-                job.NormalMatrices = sameNormMat ? pMat : pNormMat;
+                job.NormalMatrices = sameNormalMat ? pMat : pNormMat;
 
                 if (blendTermCount <= 0)
                 {
@@ -508,6 +577,8 @@ namespace Unbound.Runtime
                 return false;
             if (jobCount <= 0)
                 return true;
+            if (jobs == null || jobs.Length < jobCount)
+                return false;
             fixed (NativeSkinJob* pJobs = jobs)
             {
                 api->SkinBatch(pJobs, (uint)jobCount);
@@ -528,6 +599,12 @@ namespace Unbound.Runtime
                 return false;
             if (vertexCount <= 0 || blendTermCount <= 0)
                 return true;
+            if (dstPositions == null || dstPositions.Length < vertexCount
+                || blendTerms == null || blendTerms.Length < blendTermCount)
+                return false;
+            if ((dstNormals != null && dstNormals.Length < vertexCount)
+                || (dstTangents != null && dstTangents.Length < vertexCount))
+                return false;
 
             bool hasNormals = dstNormals != null;
             bool hasTangents = dstTangents != null;
@@ -600,9 +677,16 @@ namespace Unbound.Runtime
                 return false;
             if (vertexCount <= 0)
                 return true;
+            if (srcPositions == null || dstPositions == null
+                || srcPositions.Length < vertexCount || dstPositions.Length < vertexCount)
+                return false;
 
             bool hasNormals = srcNormals != null && dstNormals != null;
             bool hasTangents = srcTangents != null && dstTangents != null;
+            if (hasNormals && (srcNormals.Length < vertexCount || dstNormals.Length < vertexCount))
+                return false;
+            if (hasTangents && (srcTangents.Length < vertexCount || dstTangents.Length < vertexCount))
+                return false;
             Matrix4x4 mat = matrix;
             NativeSkinBounds nativeBounds = default;
 

@@ -166,7 +166,7 @@ namespace UnityEngine
                 bool multiFromNegative = frames.Count > 1 && first.Weight < 0f;
                 if (w == 0f && !multiFromNegative) continue;
                 if (dst == null || termCount >= dst.Length)
-                    dst = SkinningNative.EnsureManagedTerms(Math.Max(termCount + 1, shapeCount));
+                    SkinningNative.GrowManagedTerms(ref dst, termCount, Math.Max(termCount + 1, shapeCount));
                 if (frames.Count == 1 || w <= first.Weight)
                 {
                     if (first.Weight != 0f)

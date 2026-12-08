@@ -1,8 +1,12 @@
 using System;
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using Unity.Collections;
+using UnityEngine.Animations;
+using UnityEngine.Playables;
 using Xunit;
 using Xunit.Abstractions;
 using static UnityEngine.Tests.AllocationMeasurement;
@@ -556,15 +560,17 @@ namespace UnityEngine.Tests
                     double Measure(bool managedFallback, bool batched, out long allocBytes)
                     {
                         SkinningNative.ForceManagedFallback = managedFallback;
-                        // Warmup 2 frames
-                        for (int w = 0; w < 2; w++)
+                        // Warmup across both single-frame (<=50) and two-frame (>50) blend-shape ranges
+                        // so thread-static pin and term scratch arrays reach steady-state capacity first.
+                        for (int w = 0; w < 3; w++)
                         {
                             SkinnedMeshTests.NextSkinningFrame();
                             var q = Quaternion.Euler(0f, w * 5f, w * 3f);
+                            float wbw = w switch { 0 => 25f, 1 => 75f, _ => 110f };
                             for (int r = 0; r < rigCount; r++)
                             {
                                 bones[r][1].localRotation = q;
-                                if (blendShapes > 0) smrs[r].SetBlendShapeWeight(0, (w * 17f) % 100f);
+                                if (blendShapes > 0) smrs[r].SetBlendShapeWeight(0, wbw);
                             }
                             if (batched) SkinnedMeshRenderer.SkinBatch(smrs);
                             else for (int r = 0; r < rigCount; r++) smrs[r].DrawGeometry(out _);
@@ -593,18 +599,18 @@ namespace UnityEngine.Tests
 
                     double managedMs = Measure(managedFallback: true, batched: false, out long managedAlloc);
                     double nativeSeqMs = Measure(managedFallback: false, batched: false, out long nativeSeqAlloc);
-                    double nativeBatchMs = testBatch ? Measure(managedFallback: false, batched: true, out long nativeBatchAlloc) : 0.0;
-                    if (!testBatch) nativeBatchMs = nativeSeqMs;
-                    long batchAllocOut = 0;
-                    if (testBatch) Measure(managedFallback: false, batched: true, out batchAllocOut);
+                    long nativeBatchAlloc = 0;
+                    double nativeBatchMs = testBatch
+                        ? Measure(managedFallback: false, batched: true, out nativeBatchAlloc)
+                        : nativeSeqMs;
 
                     m_Output.WriteLine(
                         $"[O037 Microbench] {name}: managed={managedMs:F3} ms/f ({managedAlloc} B), " +
                         $"native_seq={nativeSeqMs:F3} ms/f ({nativeSeqAlloc} B, {managedMs / nativeSeqMs:F2}x), " +
-                        $"native_batch={nativeBatchMs:F3} ms/f ({batchAllocOut} B, {managedMs / nativeBatchMs:F2}x)");
+                        $"native_batch={nativeBatchMs:F3} ms/f ({nativeBatchAlloc} B, {managedMs / nativeBatchMs:F2}x)");
 
                     Assert.Equal(0L, nativeSeqAlloc);
-                    if (testBatch) Assert.Equal(0L, batchAllocOut);
+                    if (testBatch) Assert.Equal(0L, nativeBatchAlloc);
                 }
                 finally
                 {
@@ -620,6 +626,437 @@ namespace UnityEngine.Tests
             RunCase("A: 200x5000v (4-bone + 2 blend shapes)", 200, 5000, 2, 10, testBatch: true);
             RunCase("B: 1x50000v (4-bone + 2 blend shapes)", 1, 50000, 2, 20, testBatch: false);
             RunCase("C: 200x128v tiny (4-bone)", 200, 128, 0, 20, testBatch: true);
+        }
+
+        [Fact]
+        public void PinArrayGrowthPreservesAndFreesAllHandlesWithoutLeaking()
+        {
+            var pins = new GCHandle[2];
+            int pinCount = 0;
+            var arrays = new Vector3[16][];
+            for (int i = 0; i < arrays.Length; i++) arrays[i] = new Vector3[4];
+            try
+            {
+                unsafe
+                {
+                    for (int i = 0; i < arrays.Length; i++)
+                    {
+                        var ptr = SkinningNative.PinArray(arrays[i], ref pins, ref pinCount);
+                        Assert.True(ptr != null);
+                    }
+                }
+                Assert.Equal(arrays.Length, pinCount);
+                Assert.True(pins.Length >= arrays.Length);
+                for (int i = 0; i < pinCount; i++)
+                    Assert.True(pins[i].IsAllocated, $"Pin {i} was lost during array growth");
+            }
+            finally
+            {
+                SkinningNative.FreePins(pins, pinCount);
+            }
+            for (int i = 0; i < pinCount; i++)
+                Assert.False(pins[i].IsAllocated, $"Pin {i} was not freed");
+        }
+
+        [Fact]
+        public void GrowingBindposeCountAfterPriorBoneDestructionRefreshesNativeBoneCache()
+        {
+            Assert.True(SkinningNative.HasNative);
+            var (rootA, bonesA, mesh4, smr) = BuildRig(32, 4, blendShapeCount: 0);
+            var rootB = new GameObject("rig-B");
+            var bonesB = new Transform[4];
+            var bind2 = new Matrix4x4[2];
+            var bind4 = new Matrix4x4[4];
+            for (int b = 0; b < 4; b++)
+            {
+                var bone = new GameObject($"boneB-{b}").transform;
+                bone.SetParent(b == 0 ? rootB.transform : bonesB[b - 1], false);
+                bone.localPosition = new Vector3(b + 1f, 0.5f, 0f);
+                bonesB[b] = bone;
+                if (b < 2) bind2[b] = bone.worldToLocalMatrix;
+                bind4[b] = bone.worldToLocalMatrix;
+            }
+            var mesh2 = (Mesh)Object.Instantiate(mesh4);
+            mesh2.bindposes = bind2;
+            var mesh4B = (Mesh)Object.Instantiate(mesh4);
+            mesh4B.bindposes = bind4;
+            try
+            {
+                // 1. Skin with bone array A (4 bones) -> m_NativeBoneRefs populated with A[0..4].
+                SkinnedMeshTests.NextSkinningFrame();
+                smr.DrawGeometry(out _);
+
+                // 2. Swap to bone array B (4 bones) with 2-bindpose mesh, then destroy A's bone hierarchies.
+                smr.bones = bonesB;
+                smr.rootBone = bonesB[0];
+                smr.sharedMesh = mesh2;
+                for (int b = 3; b >= 0; b--)
+                    if (bonesA[b] != null) Object.DestroyImmediate(bonesA[b].gameObject);
+                SkinnedMeshTests.NextSkinningFrame();
+                smr.DrawGeometry(out _);
+
+                // 3. Grow bindposes back to 4 with NO transform topology change: must use B[2..4], never freed A[2..4].
+                bonesB[2].localPosition += new Vector3(0f, 5f, 0f);
+                bonesB[3].localPosition += new Vector3(0f, 0f, -4f);
+                smr.sharedMesh = mesh4B;
+
+                SkinningNative.ForceManagedFallback = false;
+                SkinnedMeshTests.NextSkinningFrame();
+                var nativeVerts = (Vector3[])smr.DrawGeometry(out _).m_Vertices.Clone();
+
+                SkinningNative.ForceManagedFallback = true;
+                smr.m_Skinned = null;
+                SkinnedMeshTests.NextSkinningFrame();
+                var managedVerts = (Vector3[])smr.DrawGeometry(out _).m_Vertices.Clone();
+
+                AssertVec3Close(managedVerts, nativeVerts, 1e-5f, "growingBindposes.positions");
+            }
+            finally
+            {
+                SkinningNative.ForceManagedFallback = false;
+                Object.DestroyImmediate(rootA);
+                Object.DestroyImmediate(rootB);
+                Object.DestroyImmediate(mesh4);
+                Object.DestroyImmediate(mesh2);
+                Object.DestroyImmediate(mesh4B);
+            }
+        }
+
+        [Fact]
+        public unsafe void SkinBatchWithPartialSkinningApiFallsBackCleanly()
+        {
+            var (rootA, bonesA, meshA, smrA) = BuildRig(64, 4);
+            var (rootB, bonesB, meshB, smrB) = BuildRig(64, 4);
+            var apiField = typeof(SkinningNative).GetField("s_Api", BindingFlags.Static | BindingFlags.NonPublic);
+            var prevApi = apiField.GetValue(null);
+            try
+            {
+                PoseBones(bonesA, 0.8f);
+                PoseBones(bonesB, 1.4f);
+
+                // Reference skin via full native API.
+                SkinnedMeshTests.NextSkinningFrame();
+                var refA = (Vector3[])smrA.DrawGeometry(out _).m_Vertices.Clone();
+                var refB = (Vector3[])smrB.DrawGeometry(out _).m_Vertices.Clone();
+
+                // Install partial SkinningApi with null SkinBatch pointer.
+                var partial = new SkinningApi
+                {
+                    Version = SkinningApi.CurrentVersion,
+                    BoneWeightSize = (uint)Unsafe.SizeOf<BoneWeight>(),
+                    BoneWeight1Size = (uint)Unsafe.SizeOf<BoneWeight1>(),
+                    BoneTransformSize = (uint)Unsafe.SizeOf<NativeBoneTransform>(),
+                    BlendTermSize = (uint)Unsafe.SizeOf<NativeBlendShapeTerm>(),
+                    SkinJobSize = (uint)Unsafe.SizeOf<NativeSkinJob>(),
+                    BoundsSize = (uint)Unsafe.SizeOf<NativeSkinBounds>(),
+                };
+                SkinningNative.Install(&partial);
+                Assert.False(SkinningNative.HasBatch);
+
+                smrA.m_Skinned = null;
+                smrB.m_Skinned = null;
+                SkinnedMeshTests.NextSkinningFrame();
+                SkinnedMeshRenderer.SkinBatch(new[] { smrA, smrB });
+
+                AssertVec3Close(refA, smrA.DrawGeometry(out _).m_Vertices, 1e-5f, "partialBatch.A");
+                AssertVec3Close(refB, smrB.DrawGeometry(out _).m_Vertices, 1e-5f, "partialBatch.B");
+            }
+            finally
+            {
+                apiField.SetValue(null, prevApi);
+                Object.DestroyImmediate(rootA);
+                Object.DestroyImmediate(rootB);
+                Object.DestroyImmediate(meshA);
+                Object.DestroyImmediate(meshB);
+            }
+        }
+
+        [Fact]
+        public void BakeMeshReusingTargetWithExistingNormalsAndTangentsMatchesManaged()
+        {
+            Assert.True(SkinningNative.HasNative);
+            var (root, bones, meshWithAttribs, smr) = BuildRig(32, 4);
+            var meshPosOnly = new Mesh
+            {
+                vertices = meshWithAttribs.vertices,
+                boneWeights = meshWithAttribs.boneWeights,
+                bindposes = meshWithAttribs.bindposes,
+            };
+            meshPosOnly.SetTriangles(meshWithAttribs.GetTriangles(0), 0);
+            var targetNative = new Mesh();
+            var targetManaged = new Mesh();
+            try
+            {
+                PoseBones(bones, 0.7f);
+                // First bake populates normals & tangents on both targets.
+                smr.BakeMesh(targetNative, useScale: false);
+                smr.BakeMesh(targetManaged, useScale: false);
+                Assert.NotNull(targetNative.m_Normals);
+                Assert.NotNull(targetNative.m_Tangents);
+
+                // Second bake uses a position-only source mesh: kept layout behavior must match managed identically.
+                smr.sharedMesh = meshPosOnly;
+                SkinningNative.ForceManagedFallback = false;
+                smr.BakeMesh(targetNative, useScale: false);
+                SkinningNative.ForceManagedFallback = true;
+                smr.BakeMesh(targetManaged, useScale: false);
+
+                AssertVec3Close(targetManaged.m_Vertices, targetNative.m_Vertices, 1e-5f, "bakeKept.verts");
+                Assert.Equal(targetManaged.m_Normals != null, targetNative.m_Normals != null);
+                Assert.Equal(targetManaged.m_Tangents != null, targetNative.m_Tangents != null);
+                if (targetManaged.m_Normals != null)
+                    AssertVec3BitEqual(targetManaged.m_Normals, targetNative.m_Normals, "bakeKept.norms");
+                if (targetManaged.m_Tangents != null)
+                    AssertVec4BitEqual(targetManaged.m_Tangents, targetNative.m_Tangents, "bakeKept.tans");
+            }
+            finally
+            {
+                SkinningNative.ForceManagedFallback = false;
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(meshWithAttribs);
+                Object.DestroyImmediate(meshPosOnly);
+                Object.DestroyImmediate(targetNative);
+                Object.DestroyImmediate(targetManaged);
+            }
+        }
+
+        [Fact]
+        public void OptimizedHierarchyAnimatorSkeletonNativeMatchesManaged()
+        {
+            Assert.True(SkinningNative.HasNative);
+            GameObject MakeOptRig(out Animator anim, out SkinnedMeshRenderer smr)
+            {
+                var root = new GameObject("opt-root");
+                var rig = new GameObject("Rig");
+                rig.transform.SetParent(root.transform, false);
+                var hips = new GameObject("Hips");
+                hips.transform.SetParent(rig.transform, false);
+                hips.transform.localPosition = new Vector3(0f, 1f, 0f);
+                var spine = new GameObject("Spine");
+                spine.transform.SetParent(hips.transform, false);
+                spine.transform.localPosition = new Vector3(0f, 1f, 0f);
+                var hand = new GameObject("Hand");
+                hand.transform.SetParent(spine.transform, false);
+                hand.transform.localPosition = new Vector3(1f, 0f, 0f);
+
+                var body = new GameObject("Body");
+                body.transform.SetParent(root.transform, false);
+                smr = body.AddComponent<SkinnedMeshRenderer>();
+                var mesh = new Mesh
+                {
+                    vertices = new[] { new Vector3(0, 1, 0), new Vector3(0, 2, 0), new Vector3(1, 2, 0), new Vector3(0.5f, 1.5f, 0.2f) },
+                    normals = new[] { Vector3.up, Vector3.up, Vector3.right, Vector3.forward },
+                    tangents = new[] { new Vector4(1, 0, 0, 1), new Vector4(1, 0, 0, -1), new Vector4(0, 1, 0, 1), new Vector4(0, 0, 1, -1) },
+                    triangles = new[] { 0, 1, 2, 1, 2, 3 },
+                    boneWeights = new[]
+                    {
+                        new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                        new BoneWeight { boneIndex0 = 1, weight0 = 1f },
+                        new BoneWeight { boneIndex0 = 2, weight0 = 1f },
+                        new BoneWeight { boneIndex0 = 0, weight0 = 0.5f, boneIndex1 = 2, weight1 = 0.5f },
+                    },
+                    bindposes = new[] { hips.transform.worldToLocalMatrix, spine.transform.worldToLocalMatrix, hand.transform.worldToLocalMatrix },
+                };
+                smr.sharedMesh = mesh;
+                smr.bones = new[] { hips.transform, spine.transform, hand.transform };
+                smr.rootBone = hips.transform;
+                anim = root.AddComponent<Animator>();
+                anim.avatar = AvatarBuilder.BuildGenericAvatar(root, "");
+                return root;
+            }
+
+            var clip = new AnimationClip();
+            clip.SetCurve("Rig/Hips", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 3f));
+            clip.SetCurve("Rig/Hips/Spine", typeof(Transform), "m_LocalPosition.y", AnimationCurve.Linear(0f, 1f, 1f, 2.5f));
+
+            var optA = MakeOptRig(out var animA, out var smrA);
+            var optB = MakeOptRig(out var animB, out var smrB);
+            optA.transform.SetPositionAndRotation(new Vector3(2f, -1f, 3f), Quaternion.Euler(0f, 25f, 0f));
+            optB.transform.SetPositionAndRotation(new Vector3(2f, -1f, 3f), Quaternion.Euler(0f, 25f, 0f));
+            var gA = PlayableGraph.Create("optA");
+            var gB = PlayableGraph.Create("optB");
+            try
+            {
+                AnimationPlayableOutput.Create(gA, "a", animA).SetSourcePlayable(AnimationClipPlayable.Create(gA, clip));
+                AnimationPlayableOutput.Create(gB, "b", animB).SetSourcePlayable(AnimationClipPlayable.Create(gB, clip));
+                AnimatorUtility.OptimizeTransformHierarchy(optA, new[] { "Rig/Hips/Spine/Hand" });
+                AnimatorUtility.OptimizeTransformHierarchy(optB, new[] { "Rig/Hips/Spine/Hand" });
+                gA.Evaluate(0.5f);
+                gB.Evaluate(0.5f);
+
+                SkinningNative.ForceManagedFallback = false;
+                SkinnedMeshTests.NextSkinningFrame();
+                var mNative = smrA.DrawGeometry(out _);
+
+                SkinningNative.ForceManagedFallback = true;
+                SkinnedMeshTests.NextSkinningFrame();
+                var mManaged = smrB.DrawGeometry(out _);
+
+                AssertVec3Close(mManaged.m_Vertices, mNative.m_Vertices, 1e-5f, "optSkel.pos");
+                AssertVec3Close(mManaged.m_Normals, mNative.m_Normals, 1e-5f, "optSkel.norm");
+                AssertVec4Close(mManaged.m_Tangents, mNative.m_Tangents, 1e-5f, "optSkel.tan");
+            }
+            finally
+            {
+                SkinningNative.ForceManagedFallback = false;
+                gA.Destroy();
+                gB.Destroy();
+                Object.DestroyImmediate(optA);
+                Object.DestroyImmediate(optB);
+                Object.DestroyImmediate(clip);
+            }
+        }
+
+        [Fact]
+        public void RectTransformBoneHierarchyNativeMatchesManaged()
+        {
+            Assert.True(SkinningNative.HasNative);
+            var (rootA, bonesA, meshA, smrA) = BuildRig(32, 3);
+            var (rootB, bonesB, meshB, smrB) = BuildRig(32, 3);
+            var rectA = new GameObject("rect-bone-A", typeof(RectTransform)).GetComponent<RectTransform>();
+            var rectB = new GameObject("rect-bone-B", typeof(RectTransform)).GetComponent<RectTransform>();
+            try
+            {
+                rectA.SetParent(bonesA[0], false);
+                rectB.SetParent(bonesB[0], false);
+                rectA.anchoredPosition = new Vector2(12f, -7f);
+                rectB.anchoredPosition = new Vector2(12f, -7f);
+                bonesA[1] = rectA;
+                bonesB[1] = rectB;
+                smrA.bones = bonesA;
+                smrB.bones = bonesB;
+
+                SkinningNative.ForceManagedFallback = false;
+                SkinnedMeshTests.NextSkinningFrame();
+                var mNative = smrA.DrawGeometry(out _);
+
+                SkinningNative.ForceManagedFallback = true;
+                SkinnedMeshTests.NextSkinningFrame();
+                var mManaged = smrB.DrawGeometry(out _);
+
+                AssertVec3Close(mManaged.m_Vertices, mNative.m_Vertices, 1e-5f, "rectBone.pos");
+                AssertVec3Close(mManaged.m_Normals, mNative.m_Normals, 1e-5f, "rectBone.norm");
+            }
+            finally
+            {
+                SkinningNative.ForceManagedFallback = false;
+                Object.DestroyImmediate(rootA);
+                Object.DestroyImmediate(rootB);
+                Object.DestroyImmediate(meshA);
+                Object.DestroyImmediate(meshB);
+            }
+        }
+
+        [Fact]
+        public void BlendShapeOnlyNegativeFrameAndLegacyClampNativeMatchesManaged()
+        {
+            Assert.True(SkinningNative.HasNative);
+            Mesh BuildShapeMesh()
+            {
+                var m = new Mesh
+                {
+                    vertices = new[] { Vector3.zero, Vector3.right, Vector3.up, Vector3.forward },
+                    normals = new[] { Vector3.up, Vector3.up, Vector3.up, Vector3.up },
+                    tangents = new[] { new Vector4(1, 0, 0, 1), new Vector4(1, 0, 0, -1), new Vector4(1, 0, 0, 1), new Vector4(1, 0, 0, -1) },
+                    triangles = new[] { 0, 1, 2, 1, 2, 3 },
+                };
+                var dNeg = new[] { new Vector3(-1, 0, 0), new Vector3(0, -1, 0), new Vector3(0, 0, -1), new Vector3(-0.5f, 0.5f, 0) };
+                var dPos = new[] { new Vector3(2, 0, 0), new Vector3(0, 2, 0), new Vector3(0, 0, 2), new Vector3(1, -1, 0.5f) };
+                var dn = new[] { new Vector3(0.1f, 0, 0), new Vector3(0, 0.1f, 0), new Vector3(0, 0, 0.1f), new Vector3(0.05f, 0.05f, 0) };
+                m.AddBlendShapeFrame("NegToPos", -50f, dNeg, dn, null);
+                m.AddBlendShapeFrame("NegToPos", 100f, dPos, null, dn);
+                return m;
+            }
+
+            var goA = new GameObject("bs-only-A");
+            var goB = new GameObject("bs-only-B");
+            var mA = BuildShapeMesh();
+            var mB = BuildShapeMesh();
+            var smrA = goA.AddComponent<SkinnedMeshRenderer>();
+            var smrB = goB.AddComponent<SkinnedMeshRenderer>();
+            smrA.sharedMesh = mA;
+            smrB.sharedMesh = mB;
+            bool prevClamp = UnityEditor.PlayerSettings.legacyClampBlendShapeWeights;
+            try
+            {
+                foreach (bool clamp in new[] { false, true })
+                {
+                    UnityEditor.PlayerSettings.legacyClampBlendShapeWeights = clamp;
+                    foreach (float w in new[] { -75f, 0f, 40f, 150f })
+                    {
+                        smrA.SetBlendShapeWeight(0, w);
+                        smrB.SetBlendShapeWeight(0, w);
+
+                        SkinningNative.ForceManagedFallback = false;
+                        SkinnedMeshTests.NextSkinningFrame();
+                        var outNative = smrA.DrawGeometry(out _);
+
+                        SkinningNative.ForceManagedFallback = true;
+                        SkinnedMeshTests.NextSkinningFrame();
+                        var outManaged = smrB.DrawGeometry(out _);
+
+                        AssertVec3Close(outManaged.m_Vertices, outNative.m_Vertices, 1e-5f, $"bsOnly(clamp={clamp},w={w}).pos");
+                        AssertVec3Close(outManaged.m_Normals, outNative.m_Normals, 1e-5f, $"bsOnly(clamp={clamp},w={w}).norm");
+                        AssertVec4Close(outManaged.m_Tangents, outNative.m_Tangents, 1e-5f, $"bsOnly(clamp={clamp},w={w}).tan");
+                        Assert.True((outManaged.bounds.center - outNative.bounds.center).magnitude < 1e-5f);
+                    }
+                }
+            }
+            finally
+            {
+                UnityEditor.PlayerSettings.legacyClampBlendShapeWeights = prevClamp;
+                SkinningNative.ForceManagedFallback = false;
+                Object.DestroyImmediate(goA);
+                Object.DestroyImmediate(goB);
+                Object.DestroyImmediate(mA);
+                Object.DestroyImmediate(mB);
+            }
+        }
+
+        [Fact]
+        public void SkinningPassBatchesMultipleBufferUsersWithAlternationAndStaticDirtyRefresh()
+        {
+            Assert.True(SkinningNative.HasNative);
+            var (root1, bones1, mesh1, smr1) = BuildRig(64, 6, blendShapeCount: 2, negativeScale: true);
+            var (root2, bones2, mesh2, smr2) = BuildRig(64, 6, blendShapeCount: 2, negativeScale: false);
+            try
+            {
+                // Advance past birth pass so GetVertexBuffer registers both in s_BufferUsers.
+                SkinnedMeshTests.NextSkinningFrame();
+                using (smr1.GetVertexBuffer()) { }
+                using (smr2.GetVertexBuffer()) { }
+
+                // Pass 1: move both rigs and mark motion vectors drawn.
+                PoseBones(bones1, 0.5f);
+                PoseBones(bones2, 1.1f);
+                smr1.SetBlendShapeWeight(0, 65f);
+                smr2.SetBlendShapeWeight(0, 80f);
+                SkinnedMeshTests.NextSkinningFrame();
+                var pos1Pass1 = (Vector3[])smr1.m_Skinned.m_Vertices.Clone();
+                smr1.m_MotionEpoch = SkinnedMeshRenderer.SkinPass;
+                smr2.m_MotionEpoch = SkinnedMeshRenderer.SkinPass;
+
+                // Pass 2: move bones1 only; bones2 stays static. Both alternate buffers; smr1's previous == pass1!
+                PoseBones(bones1, 1.8f);
+                SkinnedMeshTests.NextSkinningFrame();
+                Assert.NotNull(smr1.m_SkinnedPrevious);
+                AssertVec3BitEqual(pos1Pass1, smr1.m_SkinnedPrevious.m_Vertices, "pass.prev");
+                Assert.NotEqual(pos1Pass1[1], smr1.m_Skinned.m_Vertices[1]);
+
+                // Pass 3: no motion vectors drawn, static pose on both -> rooted GPU dirty refresh must still fire!
+                smr1.m_Skinned.Sync();
+                smr2.m_Skinned.Sync();
+                SkinnedMeshTests.NextSkinningFrame();
+                Assert.True(smr1.m_Skinned.HasPendingGraphicsVertexUpload);
+                Assert.True(smr2.m_Skinned.HasPendingGraphicsVertexUpload);
+            }
+            finally
+            {
+                Object.DestroyImmediate(root1);
+                Object.DestroyImmediate(root2);
+                Object.DestroyImmediate(mesh1);
+                Object.DestroyImmediate(mesh2);
+            }
         }
     }
 }
