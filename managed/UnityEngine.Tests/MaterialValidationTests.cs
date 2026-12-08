@@ -735,11 +735,11 @@ namespace UnityEngine.Tests
                 + "        _DetailAlbedoMap (\"Detail\", 2D) = \"grey\" {}\n        _DetailNormalMap (\"Detail Normal\", 2D) = \"bump\" {}\n"
                 + "        _ParallaxMap (\"Height\", 2D) = \"black\" {}\n        _MetallicGlossMap (\"Metallic Map\", 2D) = \"white\" {}\n"
                 + "        _Metallic (\"Metallic\", Range(0,1)) = 0\n        _SmoothnessTextureChannel (\"Channel\", Float) = 0\n"
-                + "    }\n    SubShader { Pass { HLSLPROGRAM\n#include \"Includes/Helper.hlsl\"\nENDHLSL } }\n    CustomEditor \"StandardShaderGUI\"\n}\n";
+                + "    }\n    SubShader { Pass { HLSLPROGRAM\n#include \"Includes\\Helper.hlsl\"\nENDHLSL } }\n    CustomEditor \"StandardShaderGUI\"\n}\n";
             File.WriteAllText(shaderPhysical, shaderSource);
-            string unresolvedShaderSource = shaderSource.Replace("Includes/Helper.hlsl", "Includes/DoesNotExist.hlsl", StringComparison.Ordinal);
+            string unresolvedShaderSource = shaderSource.Replace("Includes\\Helper.hlsl", "Includes/DoesNotExist.hlsl", StringComparison.Ordinal);
             File.WriteAllText(unresolvedShaderPhysical, unresolvedShaderSource);
-            string macroIncludeShaderSource = shaderSource.Replace("#include \"Includes/Helper.hlsl\"", "#include MY_DYNAMIC_INCLUDE", StringComparison.Ordinal);
+            string macroIncludeShaderSource = shaderSource.Replace("#include \"Includes\\Helper.hlsl\"", "#include MY_DYNAMIC_INCLUDE", StringComparison.Ordinal);
             File.WriteAllText(macroIncludeShaderPhysical, macroIncludeShaderSource);
 
             string cleanGuid = Guid.NewGuid().ToString("N");

@@ -30,7 +30,7 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class MaterialValidation
     {
-        internal const int CacheFormatVersion = 3;
+        internal const int CacheFormatVersion = 4;
         const string CacheFileName = "material-validation-cache.json";
         const int MaxVariantChainDepth = 16;
         const int MaxPipelineAssetDepth = 8;
@@ -1463,18 +1463,18 @@ namespace Unbound.Runtime
                 }
                 if (!string.IsNullOrEmpty(currentDir))
                 {
-                    string relative = Path.Combine(currentDir, includePath);
+                    string relative = Path.Combine(currentDir, normalized);
                     if (File.Exists(relative)) return Path.GetFullPath(relative);
                 }
                 if (!string.IsNullOrEmpty(rootDir) && !string.Equals(rootDir, currentDir, StringComparison.Ordinal))
                 {
-                    string fromRoot = Path.Combine(rootDir, includePath);
+                    string fromRoot = Path.Combine(rootDir, normalized);
                     if (File.Exists(fromRoot)) return Path.GetFullPath(fromRoot);
                 }
                 var dataPath = UnityInstallInfo.DataPath;
                 if (!string.IsNullOrEmpty(dataPath))
                 {
-                    string builtinInclude = Path.Combine(dataPath, "CGIncludes", includePath);
+                    string builtinInclude = Path.Combine(dataPath, "CGIncludes", normalized);
                     if (File.Exists(builtinInclude)) return Path.GetFullPath(builtinInclude);
                 }
                 authoritativeAbsent = !string.IsNullOrEmpty(dataPath);
