@@ -28,7 +28,11 @@ namespace UnityEditor
         IncludeInBuildDelegate m_IncludeInBuildDelegate;
 
         /// <summary>Decides whether the plugin goes into a build instead of the importer's settings.</summary>
-        public void SetIncludeInBuildDelegate(IncludeInBuildDelegate includeInBuildDelegate) => m_IncludeInBuildDelegate = includeInBuildDelegate;
+        public void SetIncludeInBuildDelegate(IncludeInBuildDelegate includeInBuildDelegate)
+        {
+            m_IncludeInBuildDelegate = includeInBuildDelegate;
+            if (includeInBuildDelegate != null) PromoteCached();
+        }
 
         internal void ClearDomainIncludeInBuildDelegate(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {

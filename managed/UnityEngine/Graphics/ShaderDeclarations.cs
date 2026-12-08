@@ -1,5 +1,9 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
 using System.Text.Json;
 using UnityEngine;
 
@@ -31,6 +35,72 @@ namespace Unbound.Runtime
     /// </summary>
     internal sealed class ShaderDeclarations
     {
+        /// <summary>Compact read-on-demand storage for shader pass source strings: passes with
+        /// substantial HLSL/CG source are stored as UTF-8 Deflate bytes and inflated on access so
+        /// <see cref="s_Kept"/> does not retain tens of megabytes of uncompressed UTF-16 source text.</summary>
+        internal sealed class CompressedSourceList : IReadOnlyList<string>
+        {
+            const int CompressThresholdChars = 128;
+            readonly List<object> m_Entries = new List<object>();
+
+            public int Count => m_Entries.Count;
+
+            internal void Add(string source)
+            {
+                if (source == null || source.Length < CompressThresholdChars)
+                {
+                    m_Entries.Add(source);
+                    return;
+                }
+                var utf8 = Encoding.UTF8.GetBytes(source);
+                using var ms = new MemoryStream(Math.Max(64, utf8.Length / 4));
+                using (var deflate = new DeflateStream(ms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                    deflate.Write(utf8, 0, utf8.Length);
+                var compressed = ms.ToArray();
+                // Keep compressed bytes only when they beat UTF-16 string storage.
+                m_Entries.Add(compressed.Length < source.Length * 2 ? (object)compressed : source);
+            }
+
+            public string this[int index]
+            {
+                get
+                {
+                    var entry = m_Entries[index];
+                    if (entry is null) return null;
+                    if (entry is string s) return s;
+                    return Decompress((byte[])entry);
+                }
+            }
+
+            static string Decompress(byte[] data)
+            {
+                using var input = new MemoryStream(data, writable: false);
+                using var deflate = new DeflateStream(input, CompressionMode.Decompress);
+                using var output = new MemoryStream(data.Length * 4);
+                deflate.CopyTo(output);
+                return Encoding.UTF8.GetString(output.GetBuffer(), 0, (int)output.Length);
+            }
+
+            public IEnumerator<string> GetEnumerator()
+            {
+                for (int i = 0; i < m_Entries.Count; i++)
+                    yield return this[i];
+            }
+
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+            internal long StoredBytesForTests()
+            {
+                long total = 0;
+                for (int i = 0; i < m_Entries.Count; i++)
+                {
+                    if (m_Entries[i] is byte[] b) total += b.Length;
+                    else if (m_Entries[i] is string s) total += s.Length * 2L;
+                }
+                return total;
+            }
+        }
+
         internal sealed class SubShader
         {
             internal readonly Dictionary<string, string> Tags = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -52,7 +122,7 @@ namespace Unbound.Runtime
             /// <summary>Per pass: whether the pass is a GrabPass.</summary>
             internal readonly List<bool> IsGrabPass = new List<bool>();
             /// <summary>Per pass: raw ShaderLab CG/HLSL source code (null when none or unknown).</summary>
-            internal readonly List<string> SourceCodes = new List<string>();
+            internal readonly CompressedSourceList SourceCodes = new CompressedSourceList();
             /// <summary>Per pass: bitmask of shader stages (bit 0=Vertex, 1=Fragment, 2=Geometry, 3=Hull, 4=Domain; null when unknown).</summary>
             internal readonly List<byte?> Stages = new List<byte?>();
             /// <summary>Per pass: declared keywords with stage bitmasks (0x7F = all stages; null when unknown).</summary>

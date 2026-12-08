@@ -897,6 +897,7 @@ namespace UnityEditor
             int id = target.GetInstanceID();
             s_DirtyCounts[id] = (s_DirtyCounts.TryGetValue(id, out var n) ? n : 0) + 1;
             s_Dirty.Add(id);
+            if (target is AssetImporter importer) importer.PromoteCached();
             // An object of a scene dirties its scene in Edit mode (Scripting API, SetDirty;
             // measured: tests/projects/scenesave second.setDirty).
             if (!EditorApplication.isPlaying && !target.IsPersistentAsset)
@@ -940,6 +941,7 @@ namespace UnityEditor
             int id = target.GetInstanceID();
             s_DirtyCounts[id] = (s_DirtyCounts.TryGetValue(id, out var n) ? n : 0) + 1;
             s_Dirty.Add(id);
+            if (target is AssetImporter importer) importer.PromoteCached();
         }
 
         static readonly HashSet<int> s_Dirty = new HashSet<int>();

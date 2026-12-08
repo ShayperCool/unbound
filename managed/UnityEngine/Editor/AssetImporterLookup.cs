@@ -10,7 +10,12 @@ namespace UnityEditor
 {
     [global::UnityEngine.@ExcludeFromObjectFactoryAttribute] public partial class AssetImporter
     {
-        static readonly Dictionary<string, AssetImporter> s_ByPath = new Dictionary<string, AssetImporter>(StringComparer.Ordinal);
+        /// <summary>Cached importers by normalized path. Values are <c>null</c> (known missing),
+        /// an <see cref="AssetImporter"/> (strongly retained while clean before post-boot demotion
+        /// or while carrying unsaved edits), or a <see cref="WeakReference{AssetImporter}"/> (clean
+        /// importer demoted after boot so unreferenced startup importers and their YAML trees can
+        /// be collected while preserving reference identity for live callers).</summary>
+        static readonly Dictionary<string, object> s_ByPath = new Dictionary<string, object>(StringComparer.Ordinal);
 
         /// <summary>The importers importing their assets now, by path.</summary>
         static readonly Dictionary<string, AssetImporter> s_Importing = new Dictionary<string, AssetImporter>(StringComparer.Ordinal);
@@ -56,7 +61,12 @@ namespace UnityEditor
             if (string.IsNullOrEmpty(path)) return null;
             path = path.Replace('\\', '/');
             if (s_Importing.TryGetValue(path, out var importing)) return importing;
-            if (s_ByPath.TryGetValue(path, out var cached)) return cached;
+            if (s_ByPath.TryGetValue(path, out var entry))
+            {
+                if (entry is null) return null;
+                if (entry is AssetImporter strong) return strong;
+                if (entry is WeakReference<AssetImporter> weak && weak.TryGetTarget(out var live)) return live;
+            }
             if (!Native.IsReady) return null;
             var guid = AssetDatabase.AssetPathToGUID(path);
             AssetImporter importer = null;
@@ -74,7 +84,9 @@ namespace UnityEditor
             if (string.IsNullOrEmpty(path)) return null;
             path = path.Replace('\\', '/');
             if (s_Importing.TryGetValue(path, out var importing)) return importing;
-            return s_ByPath.TryGetValue(path, out var cached) ? cached : null;
+            if (!s_ByPath.TryGetValue(path, out var entry) || entry is null) return null;
+            if (entry is AssetImporter strong) return strong;
+            return entry is WeakReference<AssetImporter> weak && weak.TryGetTarget(out var live) ? live : null;
         }
 
         internal static void Evict(string path)
@@ -83,15 +95,82 @@ namespace UnityEditor
             s_ByPath.Remove(path.Replace('\\', '/'));
         }
 
+        /// <summary>Promotes a weak-cached importer back to a strong entry when it is mutated, so
+        /// unsaved edits are never collected before being written or reimported.</summary>
+        internal void PromoteCached()
+        {
+            if (string.IsNullOrEmpty(m_AssetPath)) return;
+            var key = m_AssetPath.Replace('\\', '/');
+            if (s_ByPath.TryGetValue(key, out var entry) && entry is WeakReference<AssetImporter> weak
+                && weak.TryGetTarget(out var live) && ReferenceEquals(live, this))
+            {
+                s_ByPath[key] = this;
+            }
+        }
+
+        /// <summary>Whether this importer holds unsaved or runtime-only edits that must stay pinned.</summary>
+        internal virtual bool HasPendingInMemoryEdits =>
+            m_SettingsChanged || m_UserDataChanged || m_BundleFieldsChanged || EditorUtility.IsDirty(this);
+
+        /// <summary>Demotes clean, unmodified built-in importers in <see cref="s_ByPath"/> to weak
+        /// references and removes dead weak entries so startup-only importers and their YAML trees
+        /// can be collected while preserving dirty/edited importers, <see cref="ScriptedImporter"/>
+        /// subclasses, and reference identity for live handles.</summary>
+        internal static int DemoteCleanCached()
+        {
+            if (s_ByPath.Count == 0) return 0;
+            int demoted = 0;
+            var toDemote = new List<(string Key, AssetImporter Importer)>();
+            var toRemove = new List<string>();
+            foreach (var pair in s_ByPath)
+            {
+                if (pair.Value is WeakReference<AssetImporter> weak)
+                {
+                    if (!weak.TryGetTarget(out _)) toRemove.Add(pair.Key);
+                    continue;
+                }
+                if (pair.Value is not AssetImporter importer) continue;
+                if (s_Importing.ContainsKey(pair.Key)) continue;
+                if (importer is AssetImporters.ScriptedImporter) continue;
+                if (importer.HasPendingInMemoryEdits) continue;
+                toDemote.Add((pair.Key, importer));
+            }
+            foreach (var key in toRemove) s_ByPath.Remove(key);
+            foreach (var (key, importer) in toDemote)
+            {
+                s_ByPath[key] = new WeakReference<AssetImporter>(importer);
+                demoted++;
+            }
+            return demoted;
+        }
+
+        internal static void CacheForTests(string path, AssetImporter importer)
+        {
+            s_ByPath[path.Replace('\\', '/')] = importer;
+        }
+
+        internal static bool IsStronglyCachedForTests(string path) =>
+            s_ByPath.TryGetValue(path.Replace('\\', '/'), out var entry) && entry is AssetImporter;
+
         internal static void EvictDomainImporters(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             if (oldContext == null) return;
             var remove = new List<string>();
             foreach (var pair in s_ByPath)
             {
-                if (pair.Value is null) continue;
-                if (GameDomain.BelongsTo(pair.Value.GetType(), oldContext)) remove.Add(pair.Key);
-                else if (pair.Value is PluginImporter pi) pi.ClearDomainIncludeInBuildDelegate(oldContext);
+                AssetImporter importer;
+                if (pair.Value is AssetImporter strong) importer = strong;
+                else if (pair.Value is WeakReference<AssetImporter> weak)
+                {
+                    if (!weak.TryGetTarget(out importer))
+                    {
+                        remove.Add(pair.Key);
+                        continue;
+                    }
+                }
+                else continue;
+                if (GameDomain.BelongsTo(importer.GetType(), oldContext)) remove.Add(pair.Key);
+                else if (importer is PluginImporter pi) pi.ClearDomainIncludeInBuildDelegate(oldContext);
             }
             foreach (var key in remove) s_ByPath.Remove(key);
             remove.Clear();
@@ -244,6 +323,22 @@ namespace UnityEditor
         bool m_IsOverridable;
         bool m_IsExplicitlyReferenced;
         string[] m_DefineConstraints = Array.Empty<string>();
+        bool m_InMemoryEdited;
+
+        internal override bool HasPendingInMemoryEdits =>
+            base.HasPendingInMemoryEdits || m_InMemoryEdited || m_IncludeInBuildDelegate != null;
+
+        internal override void ClearModifiedState()
+        {
+            base.ClearModifiedState();
+            m_InMemoryEdited = false;
+        }
+
+        void MarkInMemoryEdited()
+        {
+            m_InMemoryEdited = true;
+            PromoteCached();
+        }
 
         public PluginImporter() { }
 
@@ -317,7 +412,7 @@ namespace UnityEditor
 
         public bool GetCompatibleWithAnyPlatform() => Enabled("Any");
 
-        public void SetCompatibleWithAnyPlatform(bool enable) => PlatformOf("Any", true).Enabled = enable;
+        public void SetCompatibleWithAnyPlatform(bool enable) { PlatformOf("Any", true).Enabled = enable; MarkInMemoryEdited(); }
 
         /// <summary>The "Exclude &lt;platform&gt;" setting of "Any Platform", read as a .meta flag
         /// (1 or true; crates/unbound-project/src/plugins.rs `compatible_with` reads it so too).</summary>
@@ -326,8 +421,7 @@ namespace UnityEditor
 
         public bool GetExcludeFromAnyPlatform(BuildTarget platform) => GetExcludeFromAnyPlatform(NameOf(platform));
 
-        public void SetExcludeFromAnyPlatform(string platformName, bool excludedFromAny) =>
-            PlatformOf("Any", true).Settings["Exclude " + platformName] = excludedFromAny ? "1" : "0";
+        public void SetExcludeFromAnyPlatform(string platformName, bool excludedFromAny) { PlatformOf("Any", true).Settings["Exclude " + platformName] = excludedFromAny ? "1" : "0"; MarkInMemoryEdited(); }
 
         public void SetExcludeFromAnyPlatform(BuildTarget platform, bool excludedFromAny) => SetExcludeFromAnyPlatform(NameOf(platform), excludedFromAny);
 
@@ -339,7 +433,7 @@ namespace UnityEditor
 
         public bool GetCompatibleWithPlatform(BuildTarget platform) => GetCompatibleWithPlatform(NameOf(platform));
 
-        public void SetCompatibleWithPlatform(string platformName, bool enable) => PlatformOf(platformName, true).Enabled = enable;
+        public void SetCompatibleWithPlatform(string platformName, bool enable) { PlatformOf(platformName, true).Enabled = enable; MarkInMemoryEdited(); }
 
         public void SetCompatibleWithPlatform(BuildTarget platform, bool enable) => SetCompatibleWithPlatform(NameOf(platform), enable);
 
@@ -362,7 +456,7 @@ namespace UnityEditor
 
         public string GetPlatformData(BuildTarget platform, string key) => GetPlatformData(NameOf(platform), key);
 
-        public void SetPlatformData(string platformName, string key, string value) => PlatformOf(platformName, true).Settings[key] = value;
+        public void SetPlatformData(string platformName, string key, string value) { PlatformOf(platformName, true).Settings[key] = value; MarkInMemoryEdited(); }
 
         public void SetPlatformData(BuildTarget platform, string key, string value) => SetPlatformData(NameOf(platform), key, value);
 
@@ -370,7 +464,7 @@ namespace UnityEditor
 
         public void SetEditorData(string key, string value) => SetPlatformData("Editor", key, value);
 
-        public void ClearSettings() => m_Platforms.Clear();
+        public void ClearSettings() { m_Platforms.Clear(); MarkInMemoryEdited(); }
 
         /// <summary>A package's plug-in, which one of the same name in the project overrides (its
         /// .meta's setting; tests/projects/plugindefaults `*.flags` overridable).</summary>
@@ -389,13 +483,13 @@ namespace UnityEditor
         public bool isPreloaded
         {
             get { CheckImporterState("get_isPreloaded"); return m_IsPreloaded; }
-            set { CheckImporterState("set_isPreloaded"); m_IsPreloaded = value; }
+            set { CheckImporterState("set_isPreloaded"); m_IsPreloaded = value; MarkInMemoryEdited(); }
         }
 
         public string[] DefineConstraints
         {
             get { CheckImporterState("get_DefineConstraints"); return m_DefineConstraints; }
-            set { CheckImporterState("set_DefineConstraints"); m_DefineConstraints = value ?? Array.Empty<string>(); }
+            set { CheckImporterState("set_DefineConstraints"); m_DefineConstraints = value ?? Array.Empty<string>(); MarkInMemoryEdited(); }
         }
 
         /// <summary>Not a .NET assembly: a native library (.so, .a, .aar, a native .dll, ...).</summary>
