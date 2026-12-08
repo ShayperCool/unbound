@@ -20,6 +20,14 @@ pub struct Document {
     pub body: Value,
 }
 
+impl Document {
+    /// Releases excess heap capacity held by `type_name` and `body`.
+    pub fn shrink_to_fit(&mut self) {
+        self.type_name.shrink_to_fit();
+        self.body.shrink_to_fit();
+    }
+}
+
 /// Parses a plain YAML block (a `.meta` file, `manifest`-like text without document headers).
 pub fn parse_value(text: &str) -> Result<Value> {
     let mut parser = parse::Parser::new(text, 0, false);
@@ -94,7 +102,10 @@ fn normalize_tag_manager_sorting(sorting: &mut Value) {
     // A mapping in this array field supplies its values in source order, just like sequence items.
     let entries = match sorting {
         Value::Seq(entries) => std::mem::take(entries),
-        Value::Map(map) => std::mem::take(&mut map.0).into_iter().map(|(_, value)| value).collect(),
+        Value::Map(map) => std::mem::take(&mut map.0)
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect(),
         _ => return,
     };
     let mut layers = Vec::with_capacity(entries.len());
@@ -126,10 +137,13 @@ fn normalize_tag_manager_sorting(sorting: &mut Value) {
     if !has_default {
         layers.insert(
             0,
-            Value::Map(vec![
-                ("name".into(), Value::Scalar("Default".into())),
-                ("uniqueID".into(), Value::Scalar("0".into())),
-            ].into()),
+            Value::Map(
+                vec![
+                    ("name".into(), Value::Scalar("Default".into())),
+                    ("uniqueID".into(), Value::Scalar("0".into())),
+                ]
+                .into(),
+            ),
         );
     }
     *sorting = Value::Seq(layers);

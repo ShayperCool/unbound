@@ -1140,3 +1140,57 @@ fn document_end_marker_edge_cases_in_scalars_and_invalid_lines() {
     assert!(parse_value("a: 1\n...#notcomment\n").is_err());
     assert!(parse_value("a: 1\n... trailing\n").is_err());
 }
+
+#[test]
+fn value_size_and_parsed_collection_capacities_are_compact() {
+    assert!(
+        std::mem::size_of::<Value>() <= 40,
+        "Value grew to {} bytes",
+        std::mem::size_of::<Value>()
+    );
+    let ref_val = parse_value("ref: {fileID: 12345}\nvec: {x: 1, y: 2, z: 3}\nempty: {}\nnested: {a: [1, 2], b: \"x,y,z\", c: 'p,''q'}\nlist:\n  - one\n  - two\n").unwrap();
+    let Value::Map(root) = &ref_val else {
+        panic!("expected root map");
+    };
+    assert_eq!(root.0.capacity(), root.0.len());
+    let Value::Map(r) = root.get("ref").unwrap() else {
+        panic!("expected ref map");
+    };
+    assert_eq!(r.0.len(), 1);
+    assert_eq!(r.0.capacity(), 1);
+    let Value::Map(v) = root.get("vec").unwrap() else {
+        panic!("expected vec map");
+    };
+    assert_eq!(v.0.len(), 3);
+    assert_eq!(v.0.capacity(), 3);
+    let Value::Map(empty) = root.get("empty").unwrap() else {
+        panic!("expected empty map");
+    };
+    assert_eq!(empty.0.capacity(), 0);
+    let Value::Map(nested) = root.get("nested").unwrap() else {
+        panic!("expected nested map");
+    };
+    assert_eq!(nested.0.len(), 3);
+    assert_eq!(nested.0.capacity(), 3);
+    let Value::Seq(list) = root.get("list").unwrap() else {
+        panic!("expected seq");
+    };
+    assert_eq!(list.len(), 2);
+    assert_eq!(list.capacity(), 2);
+
+    let mut overgrown = Value::Map(Map::from(Vec::with_capacity(64)));
+    if let Value::Map(m) = &mut overgrown {
+        let mut s = String::with_capacity(128);
+        s.push_str("hi");
+        m.0.push(("k".into(), Value::Scalar(s)));
+    }
+    overgrown.shrink_to_fit();
+    let Value::Map(m) = &overgrown else {
+        panic!("expected map");
+    };
+    assert_eq!(m.0.capacity(), 1);
+    let Value::Scalar(s) = &m.0[0].1 else {
+        panic!("expected scalar");
+    };
+    assert_eq!(s.capacity(), 2);
+}

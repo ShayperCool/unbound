@@ -249,6 +249,7 @@ impl<'a> Parser<'a> {
             };
             map.0.push((key, value));
         }
+        map.0.shrink_to_fit();
         Ok(Value::Map(map))
     }
 
@@ -382,6 +383,7 @@ impl<'a> Parser<'a> {
             };
             items.push(item);
         }
+        items.shrink_to_fit();
         Ok(Value::Seq(items))
     }
 
@@ -1214,7 +1216,8 @@ impl Flow<'_> {
         match self.chars.get(self.pos) {
             Some(b'{') => {
                 self.pos += 1;
-                let mut map = Map::default();
+                let cap = count_flow_entries(self.chars, self.pos, b'}');
+                let mut map = Map::from(Vec::with_capacity(cap));
                 loop {
                     self.skip_ws();
                     match self.chars.get(self.pos) {
@@ -1247,11 +1250,13 @@ impl Flow<'_> {
                     }
                     map.0.push((key, value));
                 }
+                map.0.shrink_to_fit();
                 Ok(Value::Map(map))
             }
             Some(b'[') => {
                 self.pos += 1;
-                let mut items = Vec::new();
+                let cap = count_flow_entries(self.chars, self.pos, b']');
+                let mut items = Vec::with_capacity(cap);
                 let mut implicit_items = false;
                 loop {
                     self.skip_ws();
@@ -1293,6 +1298,7 @@ impl Flow<'_> {
                         }
                     }
                 }
+                items.shrink_to_fit();
                 Ok(Value::Seq(items))
             }
             Some(&q @ (b'\'' | b'"')) => {
@@ -1374,4 +1380,76 @@ fn read_tag_manager_flow_names(plain: &str, items: &mut Vec<Value>, keep_invalid
     if !name.is_empty() {
         items.push(Value::Scalar(name));
     }
+}
+
+/// Counts top-level entries inside a flow mapping or sequence starting right after `{` or `[`,
+/// so small Unity flow collections (`{fileID: 0}`, `{x: 0, y: 0, z: 0}`) allocate exact capacity.
+fn count_flow_entries(bytes: &[u8], mut pos: usize, close: u8) -> usize {
+    let mut depth = 0usize;
+    let mut entries = 0usize;
+    let mut has_token = false;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                pos += 1;
+            }
+            b'"' => {
+                has_token = true;
+                pos += 1;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\\' {
+                        pos = (pos + 2).min(bytes.len());
+                    } else if bytes[pos] == b'"' {
+                        pos += 1;
+                        break;
+                    } else {
+                        pos += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                has_token = true;
+                pos += 1;
+                while pos < bytes.len() {
+                    if bytes[pos] == b'\'' {
+                        pos += 1;
+                        if bytes.get(pos) == Some(&b'\'') {
+                            pos += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        pos += 1;
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                has_token = true;
+                depth += 1;
+                pos += 1;
+            }
+            b if b == close && depth == 0 => {
+                if has_token {
+                    entries += 1;
+                }
+                return entries;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                pos += 1;
+            }
+            b',' if depth == 0 => {
+                if has_token {
+                    entries += 1;
+                    has_token = false;
+                }
+                pos += 1;
+            }
+            _ => {
+                has_token = true;
+                pos += 1;
+            }
+        }
+    }
+    if has_token { entries + 1 } else { entries }
 }

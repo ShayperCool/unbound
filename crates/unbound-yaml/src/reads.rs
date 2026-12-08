@@ -73,10 +73,10 @@ impl FieldReads {
     fn track_at(&self, value: &mut Value, prefix: &str) {
         match value {
             Value::Map(map) => {
-                map.1 = Some(TrackedMap {
+                map.1 = Some(Box::new(TrackedMap {
                     prefix: prefix.into(),
                     reads: self.clone(),
-                });
+                }));
                 for (name, child) in &mut map.0 {
                     self.track_at(child, &field_path(prefix, name));
                 }

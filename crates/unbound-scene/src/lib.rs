@@ -7,7 +7,7 @@ pub mod path;
 pub use encode::{BINARY_FORMAT_VERSION, BINARY_MAGIC, encode_documents, encode_value};
 pub use flatten::{
     ADDED_COMPONENT_LAYERS, MISSING_PREFAB_NAME, MISSING_PREFAB_ROOT, MissingPrefab, PrefabSource,
-    flatten, read_prefab_inputs, root_is_missing_prefab,
+    flatten, flatten_owned, read_prefab_inputs, root_is_missing_prefab,
 };
 
 use anyhow::{Context, Result};
@@ -50,7 +50,7 @@ struct PrefabCache {
 }
 
 /// The budget of [`PrefabCache`], in heap bytes of documents.
-pub const PREFAB_CACHE_BYTES: usize = 64 << 20;
+pub const PREFAB_CACHE_BYTES: usize = 16 << 20;
 
 impl PrefabCache {
     fn get(&mut self, guid: &Guid) -> Option<Arc<Vec<Document>>> {
@@ -133,7 +133,7 @@ where
             None => read_documents(&file)?,
         };
         stack.push(guid);
-        let expanded = flatten(&docs, self, stack);
+        let expanded = flatten_owned(docs, self, stack);
         stack.pop();
         let mut expanded = expanded.with_context(|| format!("expanding {}", file.display()))?;
         if is_prefab && !root_is_missing_prefab(&expanded) {
@@ -152,7 +152,7 @@ where
     pub fn load(&self, file: &std::path::Path) -> Result<Vec<Document>> {
         let docs = read_documents(file)?;
         let mut stack = Vec::new();
-        let mut expanded = flatten(&docs, self, &mut stack)
+        let mut expanded = flatten_owned(docs, self, &mut stack)
             .with_context(|| format!("expanding {}", file.display()))?;
         let prefab = is_prefab_file(file);
         if prefab && root_is_missing_prefab(&expanded) {
@@ -218,6 +218,10 @@ where
             if is_prefab {
                 name_prefab_root(&mut expanded, &file);
             }
+        }
+        expanded.shrink_to_fit();
+        for d in &mut expanded {
+            d.shrink_to_fit();
         }
         let expanded = Arc::new(expanded);
         self.prefabs.lock().unwrap().insert(guid, expanded.clone());

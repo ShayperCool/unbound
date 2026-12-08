@@ -31,14 +31,35 @@ impl Value {
             }
         }
     }
+    /// Releases excess capacity held by strings, sequences, and maps across this tree.
+    pub fn shrink_to_fit(&mut self) {
+        match self {
+            Value::Null => {}
+            Value::Scalar(s) => s.shrink_to_fit(),
+            Value::Seq(items) => {
+                items.shrink_to_fit();
+                for item in items {
+                    item.shrink_to_fit();
+                }
+            }
+            Value::Map(map) => {
+                map.0.shrink_to_fit();
+                for (k, v) in &mut map.0 {
+                    k.shrink_to_fit();
+                    v.shrink_to_fit();
+                }
+            }
+        }
+    }
 }
 
 /// A mapping in source order. Unity mappings are small; a linear scan beats hashing.
+/// `TrackedMap` is boxed so ordinary untracked maps keep `Value` compact (40 bytes instead of 64).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Map(
     pub Vec<(String, Value)>,
-    #[serde(skip)] pub(crate) Option<crate::reads::TrackedMap>,
+    #[serde(skip)] pub(crate) Option<Box<crate::reads::TrackedMap>>,
 );
 
 impl From<Vec<(String, Value)>> for Map {

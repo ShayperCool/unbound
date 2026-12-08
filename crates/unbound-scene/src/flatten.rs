@@ -133,31 +133,48 @@ pub fn flatten(
     prefabs: &dyn PrefabSource,
     stack: &mut Vec<Guid>,
 ) -> Result<Vec<Document>> {
-    let mut out: Vec<Document> = docs.iter().filter(|d| !d.stripped).cloned().collect();
+    flatten_owned(docs.to_vec(), prefabs, stack)
+}
+
+/// Expands every prefab instance of a file's documents, taking ownership of `docs` so non-stripped
+/// scene documents are moved rather than cloned during expansion.
+pub fn flatten_owned(
+    docs: Vec<Document>,
+    prefabs: &dyn PrefabSource,
+    stack: &mut Vec<Guid>,
+) -> Result<Vec<Document>> {
+    let mut out: Vec<Document> = Vec::with_capacity(docs.len());
+    let mut stripped_docs: Vec<Document> = Vec::new();
 
     // Ids the file gave instance objects it references (legacy files keep explicit ones),
     // grouped by PrefabInstance id so instances without stripped entries avoid hashing per ref.
     let mut stripped: HashMap<i64, HashMap<i64, i64>> = HashMap::new();
-    for d in docs.iter().filter(|d| d.stripped) {
-        let instance = file_id(d.body.get("m_PrefabInstance"));
-        let source = file_id(d.body.get("m_CorrespondingSourceObject"));
-        if instance != 0 && source != 0 {
-            stripped
-                .entry(instance)
-                .or_default()
-                .insert(source, d.file_id);
+    for d in docs {
+        if d.stripped {
+            let instance = file_id(d.body.get("m_PrefabInstance"));
+            let source = file_id(d.body.get("m_CorrespondingSourceObject"));
+            if instance != 0 && source != 0 {
+                stripped
+                    .entry(instance)
+                    .or_default()
+                    .insert(source, d.file_id);
+            }
+            stripped_docs.push(d);
+        } else {
+            out.push(d);
         }
     }
 
+    let initial_len = out.len();
     // Built at the first instance whose source does not load.
-    let mut index: Option<PlaceholderIndex> = None;
+    let mut index: Option<PlaceholderIndex<'_>> = None;
     let mut source_id_sets: HashMap<Guid, HashSet<i64>> = HashMap::new();
-    for instance in docs
-        .iter()
-        .filter(|d| d.class_id == PREFAB_INSTANCE && !d.stripped)
-    {
-        let p = instance.file_id;
-        let source_guid = instance_source(&instance.body);
+    for idx in 0..initial_len {
+        if out[idx].class_id != PREFAB_INSTANCE {
+            continue;
+        }
+        let p = out[idx].file_id;
+        let source_guid = instance_source(&out[idx].body);
         if source_guid.is_zero() {
             continue;
         }
@@ -168,22 +185,24 @@ pub fn flatten(
             Ok(source) => source,
             Err(error) => {
                 let missing = error.downcast_ref::<MissingPrefab>().is_some();
-                let index = index.get_or_insert_with(|| PlaceholderIndex::new(docs));
+                let index = index.get_or_insert_with(|| {
+                    PlaceholderIndex::new(&out[..initial_len], &stripped_docs)
+                });
                 let name = if missing {
                     tracing::warn!("prefab instance {p}: {error:#}");
-                    missing_instance_name(&instance.body, source_guid)
+                    missing_instance_name(&out[idx].body, source_guid)
                 } else {
                     // Not the Editor's missing prefab: the source exists, Unbound could not load it.
                     tracing::error!(
                         "prefab instance {p}: {error:#}; its objects are placeholders (unsupported content)"
                     );
-                    first_target(&instance.body, |path| path == "m_Name")
+                    first_target(&out[idx].body, |path| path == "m_Name")
                         .and_then(|m| m.get("value"))
                         .and_then(Value::as_str)
                         .map(String::from)
                         .unwrap_or_else(|| format!("Unloaded Prefab with guid: {source_guid}"))
                 };
-                let placeholders = missing_prefab_placeholder(instance, index, source_guid, &name);
+                let placeholders = missing_prefab_placeholder(&out[idx], index, source_guid, &name);
                 if missing
                     && let Some(map) = index
                         .instances
@@ -217,7 +236,7 @@ pub fn flatten(
             link_to_source(&mut d.body, source_id, &source_guid_str, &instance_str);
             objects.push(d);
         }
-        apply_instance(&mut objects, instance_modification(&instance.body), &map_id);
+        apply_instance(&mut objects, instance_modification(&out[idx].body), &map_id);
         out.extend(objects);
     }
 
@@ -330,18 +349,20 @@ struct PlaceholderIndex<'a> {
 }
 
 impl<'a> PlaceholderIndex<'a> {
-    fn new(docs: &'a [Document]) -> Self {
+    fn new(live_docs: &[Document], stripped_docs: &'a [Document]) -> Self {
         let mut index = Self {
             stripped: HashMap::new(),
             children: HashMap::new(),
             owners: HashMap::new(),
             instances: HashMap::new(),
         };
-        for d in docs {
-            if d.stripped {
-                let instance = file_id(d.body.get("m_PrefabInstance"));
-                index.stripped.entry(instance).or_default().push(d);
-                continue;
+        for d in stripped_docs {
+            let instance = file_id(d.body.get("m_PrefabInstance"));
+            index.stripped.entry(instance).or_default().push(d);
+        }
+        for (i, d) in live_docs.iter().enumerate() {
+            if d.class_id == PREFAB_INSTANCE {
+                index.instances.insert(d.file_id, i);
             }
             if is_transform(d.class_id) {
                 let father = file_id(d.body.get("m_Father"));
@@ -350,12 +371,6 @@ impl<'a> PlaceholderIndex<'a> {
             let owner = file_id(d.body.get("m_GameObject"));
             if owner != 0 {
                 index.owners.insert(d.file_id, owner);
-            }
-        }
-        // The positions of the PrefabInstance documents among the non-stripped ones (`out`).
-        for (i, d) in docs.iter().filter(|d| !d.stripped).enumerate() {
-            if d.class_id == PREFAB_INSTANCE {
-                index.instances.insert(d.file_id, i);
             }
         }
         for list in index.stripped.values_mut() {
