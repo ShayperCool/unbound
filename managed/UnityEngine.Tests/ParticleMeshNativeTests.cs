@@ -1054,5 +1054,90 @@ namespace UnityEngine.Tests
             Assert.False(ok);
             Assert.Equal(0, drawn);
         }
+
+        [Fact]
+        public void ReusedGeometrySwitchingFromUvToZeroUvStreamAndGrowingDoesNotThrow()
+        {
+            // Regression test: a UV-bearing build (<= 64 verts) followed by a 0-UV stream build
+            // (> 64 verts) on the exact same non-streaming Geometry must not copy from a smaller
+            // m_PackedUvs[0] array into Uvs.
+            var (ps, r) = CreateSystem("uv_to_zero_uv", 12);
+            var view = PerspectiveView();
+            var sharedGeom = new ParticleSystemRenderer.Geometry();
+
+            r.SetActiveVertexStreams(new List<ParticleSystemVertexStream>
+            {
+                ParticleSystemVertexStream.Position,
+                ParticleSystemVertexStream.Normal,
+                ParticleSystemVertexStream.Color,
+                ParticleSystemVertexStream.UV,
+            });
+            ParticleNative.ForceManagedMeshFallback = false;
+            Assert.True(sharedGeom.Build(r, ps, view));
+            Assert.Equal(48, sharedGeom.VertexCount);
+
+            ps.Emit(20);
+            ps.Simulate(0.1f, true, false, false);
+            r.SetActiveVertexStreams(new List<ParticleSystemVertexStream>
+            {
+                ParticleSystemVertexStream.Position,
+                ParticleSystemVertexStream.Color,
+            });
+            Assert.True(sharedGeom.Build(r, ps, view));
+            Assert.True(sharedGeom.VertexCount > 64);
+
+            var natMesh = Track(new Mesh());
+            sharedGeom.WriteTo(natMesh, Matrix4x4.identity);
+            Assert.Null(natMesh.m_UVs[0]);
+
+            var refGeom = new ParticleSystemRenderer.Geometry();
+            var refMesh = Track(new Mesh());
+            ParticleNative.ForceManagedMeshFallback = true;
+            Assert.True(refGeom.Build(r, ps, view));
+            refGeom.WriteTo(refMesh, Matrix4x4.identity);
+            AssertMeshesMatch(refMesh, natMesh);
+
+            // Same regression check for trails on a reused Geometry.
+            var (tps, _) = CreateSystem("trail_uv_to_zero_uv", 0);
+            var tr = tps.trails;
+            tr.enabled = true;
+            tr.mode = ParticleSystemTrailMode.PerParticle;
+            tr.lifetime = 2.0f;
+            tr.minVertexDistance = 0.05f;
+            tps.Emit(2);
+            tps.Simulate(0.12f, true, false, false);
+
+            var sharedTrailGeom = new ParticleSystemRenderer.Geometry();
+            var withUv = new List<ParticleSystemVertexStream>
+            {
+                ParticleSystemVertexStream.Position,
+                ParticleSystemVertexStream.Color,
+                ParticleSystemVertexStream.UV,
+            };
+            var noUv = new List<ParticleSystemVertexStream>
+            {
+                ParticleSystemVertexStream.Position,
+                ParticleSystemVertexStream.Color,
+            };
+            ParticleNative.ForceManagedMeshFallback = false;
+            Assert.True(sharedTrailGeom.BuildTrails(tps, view, withUv));
+            int initialTrailCap = sharedTrailGeom.Positions.Length;
+
+            tps.Emit(30);
+            for (int s = 0; s < 5; s++) tps.Simulate(0.12f, true, false, false);
+            Assert.True(sharedTrailGeom.BuildTrails(tps, view, noUv));
+            Assert.True(sharedTrailGeom.VertexCount > initialTrailCap);
+
+            var natTrailMesh = Track(new Mesh());
+            sharedTrailGeom.WriteTo(natTrailMesh, Matrix4x4.identity);
+            Assert.Null(natTrailMesh.m_UVs[0]);
+
+            var refTrailGeom = new ParticleSystemRenderer.Geometry();
+            var refTrailMesh = Track(new Mesh());
+            ParticleNative.ForceManagedMeshFallback = true;
+            Assert.True(refTrailGeom.BuildTrails(tps, view, noUv));
+            refTrailGeom.WriteTo(refTrailMesh, Matrix4x4.identity);
+            AssertMeshesMatch(refTrailMesh, natTrailMesh);
+        }
     }
 }

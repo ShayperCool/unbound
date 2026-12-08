@@ -558,9 +558,9 @@ namespace UnityEngine
                     streamingMesh.m_IndicesVersion++;
                     streamingMesh.FinishStreamedWrite(VertexCount, IndexCount, streaming: true);
                 }
-                else if (fastDefaultUv && VertexCount > 0 && m_PackedUvs[0] != null)
+                else if (fastDefaultUv && VertexCount > 0 && outUv0 != null)
                 {
-                    Array.Copy(m_PackedUvs[0], Uvs, VertexCount);
+                    Array.Copy(outUv0, Uvs, VertexCount);
                 }
 
                 built = VertexCount > 0;
@@ -757,12 +757,13 @@ namespace UnityEngine
                 if (isStreaming)
                 {
                     if (VertexCount == 0) { built = false; return true; }
+                    streamingMesh.indexFormat = Index32 ? IndexFormat.UInt32 : IndexFormat.UInt16;
                     streamingMesh.m_IndicesVersion++;
                     streamingMesh.FinishStreamedWrite(VertexCount, IndexCount, streaming: true);
                 }
-                else if (fastDefaultUv && VertexCount > 0 && m_PackedUvs[0] != null)
+                else if (fastDefaultUv && VertexCount > 0 && outUv0 != null)
                 {
-                    Array.Copy(m_PackedUvs[0], Uvs, VertexCount);
+                    Array.Copy(outUv0, Uvs, VertexCount);
                 }
 
                 built = VertexCount > 0;
