@@ -107,7 +107,7 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class PlayerLoopDriver
     {
-        static int s_MainThreadId = -1;
+        internal static int s_MainThreadId = -1;
         static bool s_QuitRequested;
         static int s_ExitCode;
         static bool s_Booted;
@@ -123,7 +123,15 @@ namespace Unbound.Runtime
         static readonly Dictionary<Type, List<Action>> s_Engine = new Dictionary<Type, List<Action>>();
         static PlayerLoopSystem? s_Current;
 
-        internal static bool IsMainThread => s_MainThreadId < 0 || Environment.CurrentManagedThreadId == s_MainThreadId;
+        internal static bool IsMainThread
+        {
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+            get
+            {
+                int mainId = s_MainThreadId;
+                return mainId < 0 || MainThreadCheck.CurrentThreadId == mainId;
+            }
+        }
 
         internal static int MainThreadId => s_MainThreadId;
 

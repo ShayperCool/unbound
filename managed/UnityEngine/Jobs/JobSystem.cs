@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Unity.Collections;
@@ -110,24 +111,29 @@ namespace Unbound.Runtime.Jobs
         }
 
         [ThreadStatic] static JobRecord t_Executing;
-        [ThreadStatic] static int t_AnimationJobDepth;
         [ThreadStatic] static int t_ThreadIndex;
         [ThreadStatic] static Safety.TempScope t_JobScope;
         [ThreadStatic] static Stack<Safety.TempScope> t_FreeJobScopes;
 
-        internal static bool IsExecutingJob => t_Executing != null || t_AnimationJobDepth > 0;
+        internal static bool IsExecutingJob
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => MainThreadCheck.t_JobDepth > 0;
+        }
 
         internal static AnimationJobScope AnimationJob() => new AnimationJobScope(Compat.MainThreadContextsMeasured);
 
         internal readonly ref struct AnimationJobScope
         {
             readonly bool m_Entered;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal AnimationJobScope(bool entered)
             {
                 m_Entered = entered;
-                if (entered) t_AnimationJobDepth++;
+                if (entered) MainThreadCheck.EnterJob();
             }
-            public void Dispose() { if (m_Entered) t_AnimationJobDepth--; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void Dispose() { if (m_Entered) MainThreadCheck.ExitJob(); }
         }
         internal static int ThreadIndex => t_Executing != null ? t_ThreadIndex : 0;
 
@@ -720,6 +726,7 @@ namespace Unbound.Runtime.Jobs
             t_ThreadIndex = threadIndex != 0 || PlayerLoopDriver.IsMainThread ? threadIndex : 1;
             byte* data = record.Data;
             byte* copy = null;
+            MainThreadCheck.EnterJob();
             try
             {
                 if (record.Participants > 1 || record.Reflection.Layout.ThreadIndexOffsets.Count > 0)
@@ -742,6 +749,7 @@ namespace Unbound.Runtime.Jobs
                 t_JobScope.End();
                 t_FreeJobScopes.Push(t_JobScope);
                 if (copy != null) NativeMemory.AlignedFree(copy);
+                MainThreadCheck.ExitJob();
                 t_Executing = previous;
                 t_JobScope = previousScope;
                 t_ThreadIndex = previousIndex;
