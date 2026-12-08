@@ -1340,9 +1340,11 @@ namespace Unbound.Runtime
         }
 
         internal readonly Dictionary<ulong, Dictionary<string, string>> m_GroupEffectKinds = new Dictionary<ulong, Dictionary<string, string>>();
+        internal int GroupUpdateCount;
 
         internal override void UpdateGroup(UnityEngine.Audio.AudioMixerGroup group)
         {
+            GroupUpdateCount++;
             base.UpdateGroup(group);
             if (group != null && group.m_Handle != 0)
             {

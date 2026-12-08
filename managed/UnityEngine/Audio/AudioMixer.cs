@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Unbound.Runtime;
 using UnityEditor.Audio;
 
@@ -305,6 +306,9 @@ namespace UnityEngine.Audio
         /// <summary>Advances a snapshot transition (scaled or unscaled time, by update mode).</summary>
         internal void Tick(float scaledDelta, float unscaledDelta)
         {
+            if (m_PendingClears.Count == 0 && m_Overrides.Count == 0 && m_SubmittedOverrides.Count == 0
+                && m_InstantTarget == null && m_To == null)
+                return;
             foreach (var guid in m_PendingClears) m_Overrides.Remove(guid);
             m_PendingClears.Clear();
             m_SubmittedOverrides.Clear();
@@ -466,6 +470,167 @@ namespace UnityEngine.Audio
         internal readonly List<AudioMixerEffectController> m_Effects = new List<AudioMixerEffectController>();
         internal ulong m_Handle;
         internal bool m_ObserveOutput;
+
+        struct SyncState : IEquatable<SyncState>
+        {
+            internal AudioBackend Backend;
+            internal uint ResetGeneration;
+            internal ulong Handle, ParentHandle, MasterHandle;
+            internal int GainBits, PitchBits;
+            internal ulong Hash1, Hash2;
+
+            public bool Equals(SyncState other) =>
+                ReferenceEquals(Backend, other.Backend)
+                && ResetGeneration == other.ResetGeneration
+                && Handle == other.Handle
+                && ParentHandle == other.ParentHandle
+                && MasterHandle == other.MasterHandle
+                && GainBits == other.GainBits
+                && PitchBits == other.PitchBits
+                && Hash1 == other.Hash1
+                && Hash2 == other.Hash2;
+        }
+
+        bool m_HasSyncedState;
+        SyncState m_SyncedState;
+
+        static void Mix(ref ulong h1, ref ulong h2, ulong value)
+        {
+            h1 = (h1 ^ value) * 1099511628211UL;
+            h2 = ((h2 << 13) | (h2 >> 51)) ^ (value * 0x9E3779B97F4A7C15UL);
+        }
+
+        static ulong HashString(string value)
+        {
+            if (value == null) return 0UL;
+            return ((ulong)(uint)value.Length << 32) | (uint)string.GetHashCode(value, StringComparison.Ordinal);
+        }
+
+        static uint MixerCompatBits()
+        {
+            uint bits = 0;
+            if (Compat.MixerSidechainMeasured) bits |= 1u << 0;
+            if (Compat.MixerGraphStartupMeasured) bits |= 1u << 1;
+            if (Compat.MixerParameterGainMeasured) bits |= 1u << 2;
+            if (Compat.MixerStaticWetMeasured) bits |= 1u << 3;
+            if (Compat.MixerEffectTransitionsMeasured) bits |= 1u << 4;
+            if (Compat.AudioSurroundEffectsMeasured) bits |= 1u << 5;
+            if (Compat.MixerWetTransitionsMeasured) bits |= 1u << 6;
+            if (Compat.MixerCompressorParametersMeasured) bits |= 1u << 7;
+            if (Compat.MixerPitchShifterMeasured) bits |= 1u << 8;
+            if (Compat.MixerNormalizeMeasured) bits |= 1u << 9;
+            if (Compat.ModulatedDelayMeasured) bits |= 1u << 10;
+            if (Compat.DistortionMeasured) bits |= 1u << 11;
+            if (Compat.MixerTimedSidechainMeasured) bits |= 1u << 12;
+            if (Compat.AudioSpatializerPluginsMeasured) bits |= 1u << 13;
+            return bits;
+        }
+
+        /// <summary>Computes a zero-allocation snapshot of every input that can change this
+        /// group's backend gain/pitch or DSP configuration. Returns false when a handle still
+        /// needs lazy allocation or a native plugin effect must be re-evaluated.</summary>
+        bool TryComputeSyncState(AudioBackend backend, out SyncState state)
+        {
+            state = default;
+            m_Mixer?.Build();
+            var parent = m_Parent ?? m_Mixer?.m_OutputGroup;
+            if (parent != null && parent.m_Handle == 0) return false;
+            var master = m_Mixer?.m_MasterGroup;
+            if (master != null && master.m_Handle == 0) return false;
+
+            ulong h1 = 14695981039346656037UL;
+            ulong h2 = 0x243F6A8885A308D3UL;
+            Mix(ref h1, ref h2, MixerCompatBits());
+
+            bool enableSuspend = m_Parent == null && m_Mixer != null && m_Mixer.m_EnableSuspend;
+            float suspendThreshold = m_Mixer?.m_SuspendThreshold ?? -80f;
+            bool muted = m_Mute || (m_Mixer != null && m_Mixer.AnySolo && !InSoloPath());
+            uint flags = (enableSuspend ? 1u : 0u)
+                | (muted ? 2u : 0u)
+                | (m_BypassEffects ? 4u : 0u)
+                | (m_ObserveOutput ? 8u : 0u);
+            Mix(ref h1, ref h2, flags);
+            Mix(ref h1, ref h2, (uint)BitConverter.SingleToInt32Bits(suspendThreshold));
+            Mix(ref h1, ref h2, (uint)BitConverter.SingleToInt32Bits(m_Mixer?.Value(m_VolumeGuid) ?? 0f));
+            Mix(ref h1, ref h2, (ulong)m_Effects.Count);
+
+            for (int i = 0; i < m_Effects.Count; i++)
+            {
+                var effect = m_Effects[i];
+                if (effect == null) return false;
+                var rule = AudioMixerEffectController.Rule(effect.m_EffectName);
+                if (!rule.Supported) return false;
+                Mix(ref h1, ref h2, (uint)RuntimeHelpers.GetHashCode(effect));
+                Mix(ref h1, ref h2, HashString(effect.m_EffectId));
+                Mix(ref h1, ref h2, HashString(effect.m_EffectName));
+                Mix(ref h1, ref h2, (effect.m_Bypass ? 1UL : 0UL) | (effect.m_EnableWetMix ? 2UL : 0UL));
+                if (effect.m_MixLevelGuid != null)
+                {
+                    Mix(ref h1, ref h2, HashString(effect.m_MixLevelGuid));
+                    Mix(ref h1, ref h2, (uint)BitConverter.SingleToInt32Bits(m_Mixer?.Value(effect.m_MixLevelGuid) ?? 0f));
+                }
+                else
+                {
+                    Mix(ref h1, ref h2, 0xFFUL);
+                }
+                if (effect.m_EffectName == "Send")
+                {
+                    var target = effect.m_SendTarget;
+                    if (target != null && !target.IsReceive() && !target.IsDuckVolume()) return false;
+                    Mix(ref h1, ref h2, target != null ? (uint)RuntimeHelpers.GetHashCode(target) : 0UL);
+                    Mix(ref h1, ref h2, HashString(target?.m_EffectId));
+                    var targetGroup = target != null ? m_Mixer?.FindEffectGroup(target) : null;
+                    if (targetGroup != null && targetGroup.m_Handle == 0) return false;
+                    Mix(ref h1, ref h2, targetGroup?.m_Handle ?? 0UL);
+                }
+                Mix(ref h1, ref h2, (ulong)effect.m_ParameterGuids.Count);
+                foreach (var pair in effect.m_ParameterGuids)
+                {
+                    Mix(ref h1, ref h2, HashString(pair.Key));
+                    Mix(ref h1, ref h2, HashString(pair.Value));
+                    Mix(ref h1, ref h2, (uint)BitConverter.SingleToInt32Bits(m_Mixer?.Value(pair.Value) ?? 0f));
+                    Mix(ref h1, ref h2, m_Mixer != null && m_Mixer.HasDspOverride(pair.Value) ? 1UL : 0UL);
+                }
+            }
+
+            state = new SyncState
+            {
+                Backend = backend,
+                ResetGeneration = AudioSystem.s_ResetGeneration,
+                Handle = m_Handle,
+                ParentHandle = parent?.m_Handle ?? 0UL,
+                MasterHandle = master?.m_Handle ?? 0UL,
+                GainBits = BitConverter.SingleToInt32Bits(EffectiveGain(0)),
+                PitchBits = BitConverter.SingleToInt32Bits(EffectivePitch(0)),
+                Hash1 = h1,
+                Hash2 = h2,
+            };
+            return true;
+        }
+
+        /// <summary>Pushes this group to <paramref name="backend"/> only when its state changed
+        /// since the last successful submission, avoiding per-frame JSON/object allocations.</summary>
+        internal void SyncIfDirty(AudioBackend backend)
+        {
+            if (TryComputeSyncState(backend, out var state) && m_HasSyncedState && m_SyncedState.Equals(state))
+                return;
+            m_HasSyncedState = false;
+            backend.UpdateGroup(this);
+            MarkSynced(backend);
+        }
+
+        internal void MarkSynced(AudioBackend backend)
+        {
+            if (TryComputeSyncState(backend, out var state))
+            {
+                m_SyncedState = state;
+                m_HasSyncedState = true;
+            }
+            else
+            {
+                m_HasSyncedState = false;
+            }
+        }
 
         internal AudioMixerGroup() { }
 

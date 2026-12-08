@@ -258,16 +258,20 @@ namespace Unbound.Runtime
         {
             if (!s_Groups.Contains(group)) s_Groups.Add(group);
             if (group.m_Mixer != null) Add(group.m_Mixer);
-            AudioBackend.Current.UpdateGroup(group);
+            var backend = AudioBackend.Current;
+            backend.UpdateGroup(group);
+            group.MarkSynced(backend);
         }
 
         static ulong s_ClipResetEpoch;
+        internal static uint s_ResetGeneration;
 
         /// <summary>AudioSettings.Reset stopped every voice.</summary>
         internal static void OnReset()
         {
+            unchecked { s_ResetGeneration++; }
             s_HearingVelocity = Vector3.zero;
-            s_Listeners.RemoveAll(l => l == null);
+            RemoveNulls(s_Listeners);
             s_HearingPose = s_Listeners.Count > 0
                 ? AudioListenerPose.Of(s_Listeners[s_Listeners.Count - 1]) : AudioListenerPose.Identity;
             if (Compat.AudioSpatialStereoMeasured) s_HearingPosition = s_HearingPose.Position;
@@ -452,7 +456,7 @@ namespace Unbound.Runtime
                     catch (Exception e) { Debug.LogException(e, source); }
                 }
             }
-            s_Listeners.RemoveAll(l => l == null);
+            RemoveNulls(s_Listeners);
             if (s_Listeners.Count > 0)
             {
                 var listener = s_Listeners[s_Listeners.Count - 1];
@@ -468,9 +472,25 @@ namespace Unbound.Runtime
 
         // ------------------------------------------------------------------ the frame
 
+        static void RemoveNulls<T>(List<T> list) where T : UnityEngine.Object
+        {
+            int write = 0;
+            int count = list.Count;
+            for (int read = 0; read < count; read++)
+            {
+                var item = list[read];
+                if (item != null)
+                {
+                    if (write != read) list[write] = item;
+                    write++;
+                }
+            }
+            if (write < count) list.RemoveRange(write, count - write);
+        }
+
         static void SampleHearingMotion(bool fixedStep, double deltaTime)
         {
-            s_Listeners.RemoveAll(l => l == null);
+            RemoveNulls(s_Listeners);
             if (s_Listeners.Count == 0)
             {
                 s_HearingVelocity = Vector3.zero;
@@ -511,7 +531,7 @@ namespace Unbound.Runtime
                     s_Groups.RemoveAt(i);
                     continue;
                 }
-                backend.UpdateGroup(group);
+                group.SyncIfDirty(backend);
             }
 
             for (int i = s_Loading.Count - 1; i >= 0; i--)
@@ -529,7 +549,7 @@ namespace Unbound.Runtime
                 // from before the fixed listener sample (tests/projects/audioreverb).
                 previousListenerPose = s_HearingPose;
             }
-            s_Listeners.RemoveAll(l => l == null);
+            RemoveNulls(s_Listeners);
             if (s_Listeners.Count > 0)
             {
                 var hearing = s_Listeners[s_Listeners.Count - 1];
@@ -539,6 +559,7 @@ namespace Unbound.Runtime
             if (s_Snapshot.Length < n) s_Snapshot = new AudioSource[Math.Max(n, s_Snapshot.Length * 2)];
             s_Sources.CopyTo(s_Snapshot);
             int playing = 0;
+            bool needPlayingCount = s_Listeners.Count == 0 && !s_WarnedNoListener;
             for (int i = 0; i < n; i++)
             {
                 var source = s_Snapshot[i];
@@ -553,7 +574,7 @@ namespace Unbound.Runtime
                     source.Flush(always: true);
                     source.UpdateContainerRuntime();
                     source.m_ReconnectionPending = false;
-                    if (!source.m_Paused)
+                    if (needPlayingCount && playing == 0 && !source.m_Paused)
                     {
                         bool isPlayingVoice = source.IsContainerVoicePlaying;
                         if (!isPlayingVoice && source.m_Handle != 0)
@@ -606,7 +627,7 @@ namespace Unbound.Runtime
                     | (Compat.AudioSurroundEffectsMeasured ? AudioFrameFlags.SurroundEffects : 0),
                 ListenerMatrix = Matrix4x4.identity,
             };
-            s_Listeners.RemoveAll(l => l == null);
+            RemoveNulls(s_Listeners);
             if (Compat.AudioListenerChainMeasured) PrepareListenerConnections();
             int listeners = s_Listeners.Count;
             if (listeners > 0)
@@ -647,7 +668,7 @@ namespace Unbound.Runtime
                 Debug.LogWarning($"There are {listeners} audio listeners in the scene. Please ensure there is always exactly one audio listener in the scene.");
             s_WarnedListeners = Math.Max(1, listeners);
 
-            s_Zones.RemoveAll(z => z == null);
+            RemoveNulls(s_Zones);
             if (s_Zones.Count > 0 || (Compat.AudioZoneStartupMeasured && s_InitializedZones.Count > 0))
             {
                 frame.Zone.Kind = AudioFilterKind.Reverb;
@@ -676,6 +697,7 @@ namespace Unbound.Runtime
         /// <summary>Forgets everything (tests).</summary>
         internal static void ResetForTests()
         {
+            unchecked { s_ResetGeneration++; }
             s_HearingPose = AudioListenerPose.Identity;
             s_Sources.Clear();
             s_Listeners.Clear();
@@ -825,8 +847,28 @@ namespace Unbound.Runtime
             return count;
         }
 
+        static bool HasAnyActiveFilterScript(GameObject go)
+        {
+            if (go == null) return false;
+            var components = go.m_Components;
+            for (int i = 0; i < components.Count; i++)
+                if (IsFilterScript(components[i])) return true;
+            return false;
+        }
+
         internal static bool Update(ulong key, GameObject go)
         {
+            if (go != null && s_Filters.TryGetValue(key, out var current))
+            {
+                int index = 0;
+                if (SameScripts(current, go, ref index) && index == current.Length)
+                    return true;
+            }
+            else if (!HasAnyActiveFilterScript(go))
+            {
+                if (!s_Filters.IsEmpty) s_Filters.TryRemove(key, out _);
+                return false;
+            }
             List<Action<float[], int>> list = null;
             AppendScripts(go, ref list);
             return Publish(key, list);
@@ -853,6 +895,19 @@ namespace Unbound.Runtime
                 for (int i = 0; i < listeners.Count && same; i++)
                     same = SameScripts(scripts, listeners[i].m_GameObject, ref index);
                 same &= index == scripts.Length;
+            }
+            else
+            {
+                bool any = false;
+                for (int i = 0; i < listeners.Count; i++)
+                {
+                    if (HasAnyActiveFilterScript(listeners[i].m_GameObject))
+                    {
+                        any = true;
+                        break;
+                    }
+                }
+                if (!any) same = true;
             }
             if (!same)
             {
