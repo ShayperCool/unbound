@@ -361,6 +361,42 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void RoundTripsLargeOverTenMegabyteTexture2DWithoutFalseCorruption()
+        {
+            var guid = "a0000000000000000000000000000009";
+            var info = CreateAssetOnDisk("Assets/LargeAtlas.siactest", guid, "large-v1");
+
+            // 2048x2048 RGBA32 = 16,777,216 bytes (> 10 MB).
+            var big = Track(new Texture2D(2048, 2048, TextureFormat.RGBA32, mipChain: false, linear: false)
+            {
+                name = "LargeAtlas",
+                IsPersistentAsset = true,
+            });
+            var raw = new byte[2048 * 2048 * 4];
+            raw[0] = 0x11;
+            raw[raw.Length - 1] = 0xEE;
+            big.LoadRawTextureData(raw);
+            big.Apply(updateMipmaps: false, makeNoLongerReadable: false);
+
+            var srcFile = new LoadedFile { Guid = guid, Path = info.Path, MainObject = big };
+            srcFile.Objects[2800000] = big;
+
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(guid, info.Path))
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, srcFile, scope.Recorder);
+
+            Assert.True(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out var loaded));
+            TrackAll(loaded);
+            Assert.Equal(0, ScriptedImporterArtifactCache.CorruptRecoveries);
+            var restored = Assert.IsType<Texture2D>(loaded.MainObject);
+            Assert.Equal(2048, restored.width);
+            Assert.Equal(2048, restored.height);
+            var restoredRaw = restored.GetRawTextureData();
+            Assert.Equal(raw.Length, restoredRaw.Length);
+            Assert.Equal(0x11, restoredRaw[0]);
+            Assert.Equal(0xEE, restoredRaw[restoredRaw.Length - 1]);
+        }
+
+        [Fact]
         public void RoundTripsMeshHierarchyMaterialAndSpeedTreeWindAssets()
         {
             var guid = "a0000000000000000000000000000004";
