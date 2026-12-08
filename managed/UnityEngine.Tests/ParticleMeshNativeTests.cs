@@ -1139,5 +1139,66 @@ namespace UnityEngine.Tests
             refTrailGeom.WriteTo(refTrailMesh, Matrix4x4.identity);
             AssertMeshesMatch(refTrailMesh, natTrailMesh);
         }
+
+        [Fact]
+        public void StreamingTrailShrinkFromUInt32UpperBoundToUInt16PreservesIndicesAndFormat()
+        {
+            // Regression test: when trail upper-bound maxVerts > 65534 shrinks via ribbon
+            // point deduplication to actual VertexCount <= 65534, syncing indexFormat to UInt16
+            // (including when the streaming mesh previously held UInt32) must preserve the
+            // populated index buffer and match managed WriteTo.
+            const int ribbonParticles = 34000; // maxVerts = (34000 + 1) * 2 = 68002 > 65534
+            var (ps, r) = CreateSystem("trail_shrink_index_format", 0);
+            var main = ps.main;
+            main.maxParticles = ribbonParticles + 64;
+            main.startSpeed = 0f;
+            var shape = ps.shape;
+            shape.enabled = false;
+            var tr = ps.trails;
+            tr.enabled = true;
+            tr.mode = ParticleSystemTrailMode.Ribbon;
+            tr.ribbonCount = 1;
+            ps.Emit(ribbonParticles);
+            // First build with all 34,000 ribbon particles distinct so the streaming trail mesh
+            // naturally transitions to UInt32 (> 65534 vertices).
+            for (int i = 0; i < ps.m_Count; i++)
+                ps.m_Particles[i].m_Position = new Vector3(i * 0.1f, 0f, 0f);
+
+            var camRef = Track(new GameObject("shrink_cam_ref")).AddComponent<Camera>();
+            var camNat = Track(new GameObject("shrink_cam_nat")).AddComponent<Camera>();
+            var view = PerspectiveView();
+            var trailStreams = new List<ParticleSystemVertexStream>
+            {
+                ParticleSystemVertexStream.Position,
+                ParticleSystemVertexStream.Color,
+                ParticleSystemVertexStream.UV,
+            };
+
+            var gRef = new ParticleSystemRenderer.Geometry();
+            var gNat = new ParticleSystemRenderer.Geometry();
+
+            ParticleNative.ForceManagedMeshFallback = false;
+            Assert.True(gNat.BuildTrailsAndWriteStreaming(r, ps, view, trailStreams, camNat, out var mLarge));
+            Assert.Equal(IndexFormat.UInt32, mLarge.indexFormat);
+            Assert.True(mLarge.m_StreamVertexCount > 65534);
+
+            // Now collapse most particles to the origin so maxVerts stays > 65534 while ribbon
+            // deduplication shrinks actual vertices far below 65534, exercising UInt32 -> UInt16.
+            for (int i = 0; i < ps.m_Count; i++)
+                ps.m_Particles[i].m_Position = i < 10 ? new Vector3(i * 0.5f, 0f, 0f) : Vector3.zero;
+
+            ParticleNative.ForceManagedMeshFallback = true;
+            Assert.True(gRef.BuildTrailsAndWriteStreaming(r, ps, view, trailStreams, camRef, out var mRef));
+
+            ParticleNative.ForceManagedMeshFallback = false;
+            Assert.True(gNat.BuildTrailsAndWriteStreaming(r, ps, view, trailStreams, camNat, out var mNat));
+
+            Assert.Same(mLarge, mNat);
+            Assert.True(mNat.m_StreamVertexCount > 0 && mNat.m_StreamVertexCount <= 65534);
+            Assert.True(mNat.m_StreamIndexCount > 0);
+            Assert.Equal(IndexFormat.UInt16, mNat.indexFormat);
+            Assert.True(mNat.m_SubMeshes[0].Indices.Length >= mNat.m_StreamIndexCount);
+            AssertStreamingMeshesMatch(mRef, mNat);
+        }
     }
 }

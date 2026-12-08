@@ -20,7 +20,7 @@ namespace UnityEngine
                 return count;
             }
 
-            void PrepareStreamingMesh(Mesh mesh, int vertexCount, int indexCount, bool index32, out Mesh.SubMesh sub)
+            void PrepareStreamingMesh(Mesh mesh, int vertexCount, int indexCount, out Mesh.SubMesh sub)
             {
                 int length = Mesh.StreamCapacity(mesh.m_Vertices.Length, vertexCount);
                 if (mesh.m_Vertices.Length != length) mesh.m_Vertices = new Vector3[length];
@@ -59,7 +59,6 @@ namespace UnityEngine
                     mesh.m_UVDimensions[ch] = dim;
                 }
 
-                mesh.indexFormat = index32 ? IndexFormat.UInt32 : IndexFormat.UInt16;
                 if (mesh.m_SubMeshes.Count != 1)
                 {
                     mesh.m_SubMeshes.Clear();
@@ -70,6 +69,21 @@ namespace UnityEngine
                 if (sub.Indices.Length != idxLen) sub.Indices = new int[idxLen];
                 sub.Topology = MeshTopology.Triangles;
                 sub.BaseVertex = 0;
+            }
+
+            /// <summary>Updates <see cref="Mesh.indexFormat"/> to match the final emitted vertex count
+            /// without discarding the triangle indices already written into <paramref name="writtenIndices"/>.</summary>
+            static void SyncStreamingIndexFormat(Mesh mesh, int[] writtenIndices, bool index32)
+            {
+                var desired = index32 ? IndexFormat.UInt32 : IndexFormat.UInt16;
+                if (mesh.indexFormat != desired)
+                {
+                    mesh.indexFormat = desired;
+                    var sub = mesh.m_SubMeshes[0];
+                    sub.Indices = writtenIndices;
+                    sub.Topology = MeshTopology.Triangles;
+                    sub.BaseVertex = 0;
+                }
             }
 
             void PrepareGeometryUvBuffers(int channels, bool meshUv1)
@@ -475,9 +489,8 @@ namespace UnityEngine
                 if (isStreaming)
                 {
                     if (neededVerts == 0) { built = false; return true; }
-                    bool index32 = neededVerts > (Compat.ParticleTrailsAndBakeMeasured ? 65534 : 65535) || m_SourceIndex32;
                     streamingMesh = r.MeshFor(streamingCamera);
-                    PrepareStreamingMesh(streamingMesh, neededVerts, neededIndices, index32, out var sub);
+                    PrepareStreamingMesh(streamingMesh, neededVerts, neededIndices, out var sub);
                     outPos = streamingMesh.m_Vertices;
                     outNrm = streamingMesh.m_Normals;
                     outTan = streamingMesh.m_Tangents;
@@ -555,6 +568,7 @@ namespace UnityEngine
                 if (isStreaming)
                 {
                     if (VertexCount == 0) { built = false; return true; }
+                    SyncStreamingIndexFormat(streamingMesh, outIdx, Index32);
                     streamingMesh.m_IndicesVersion++;
                     streamingMesh.FinishStreamedWrite(VertexCount, IndexCount, streaming: true);
                 }
@@ -699,9 +713,8 @@ namespace UnityEngine
 
                 if (isStreaming)
                 {
-                    bool index32 = maxVerts > (Compat.ParticleTrailsAndBakeMeasured ? 65534 : 65535);
                     streamingMesh = r.TrailMeshFor(streamingCamera);
-                    PrepareStreamingMesh(streamingMesh, maxVerts, maxIndices, index32, out var sub);
+                    PrepareStreamingMesh(streamingMesh, maxVerts, maxIndices, out var sub);
                     outPos = streamingMesh.m_Vertices;
                     outNrm = streamingMesh.m_Normals;
                     outTan = streamingMesh.m_Tangents;
@@ -757,7 +770,7 @@ namespace UnityEngine
                 if (isStreaming)
                 {
                     if (VertexCount == 0) { built = false; return true; }
-                    streamingMesh.indexFormat = Index32 ? IndexFormat.UInt32 : IndexFormat.UInt16;
+                    SyncStreamingIndexFormat(streamingMesh, outIdx, Index32);
                     streamingMesh.m_IndicesVersion++;
                     streamingMesh.FinishStreamedWrite(VertexCount, IndexCount, streaming: true);
                 }
