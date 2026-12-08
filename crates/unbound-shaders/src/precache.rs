@@ -271,15 +271,15 @@ impl IncludeCache {
             }
             return None;
         };
-        if let Some(meta) = stable_meta
-            && let Some(parsed) = self
-                .entries
+        let cached_hit = stable_meta.and_then(|meta| {
+            self.entries
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(path)
                 .filter(|c| c.meta == Some(meta))
                 .map(|c| c.parsed.clone())
-        {
+        });
+        if let Some(parsed) = cached_hit {
             return Some(parsed);
         }
         let Ok(text) = std::fs::read_to_string(path) else {
@@ -297,14 +297,16 @@ impl IncludeCache {
             return None;
         };
         let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
-        if let Some(existing) = self
+        // Drop the read guard before acquiring the write lock below; holding a read guard in an
+        // `if let` scrutinee while taking `.write()` in the body self-deadlocks.
+        let existing = self
             .entries
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(path)
             .filter(|c| c.parsed.hash == hash)
-            .map(|c| c.parsed.clone())
-        {
+            .map(|c| c.parsed.clone());
+        if let Some(existing) = existing {
             if let Some(meta) = stable_meta {
                 self.entries
                     .write()
@@ -343,13 +345,13 @@ impl IncludeCache {
         wrap: impl FnOnce(&str) -> String,
     ) -> Option<Arc<ParsedInclude>> {
         let key = (path.to_path_buf(), content_hash.to_string(), srp);
-        if let Some(hit) = self
+        let hit = self
             .replay_entries
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
-            .cloned()
-        {
+            .cloned();
+        if let Some(hit) = hit {
             return Some(hit);
         }
         let text = std::fs::read_to_string(path).ok()?;
@@ -607,4 +609,64 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn include_cache_promotes_unstable_entry_to_stable_without_deadlock() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-include-cache-promote-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("common.hlsl");
+        std::fs::write(&file, "#define FOO 42\nfloat bar() { return FOO; }\n").unwrap();
+
+        let cache = IncludeCache::default();
+        // First read sees a newly written file (age < STABLE_AGE), storing meta: None.
+        let first = cache.get(&file).expect("first parse");
+        assert!(
+            cache
+                .entries
+                .read()
+                .unwrap()
+                .get(&file)
+                .unwrap()
+                .meta
+                .is_none()
+        );
+
+        // Age the file past STABLE_AGE without changing content, then hit the hash-matched
+        // metadata-promotion path concurrently from multiple threads.
+        let old = SystemTime::now() - (STABLE_AGE + Duration::from_secs(5));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let (a, b) = std::thread::scope(|s| {
+            let h = s.spawn(|| cache.get(&file).expect("thread A"));
+            let b = cache.get(&file).expect("thread B");
+            (h.join().unwrap(), b)
+        });
+        assert!(Arc::ptr_eq(&first, &a));
+        assert!(Arc::ptr_eq(&first, &b));
+        assert!(
+            cache
+                .entries
+                .read()
+                .unwrap()
+                .get(&file)
+                .unwrap()
+                .meta
+                .is_some()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
