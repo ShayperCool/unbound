@@ -1,0 +1,830 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
+using UnityEngine.Rendering;
+using Unbound.Runtime;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Frames")]
+    public class FrameBuilderDrawHotpathTests : IDisposable
+    {
+        readonly List<Object> m_Owned = new List<Object>();
+
+        T Track<T>(T obj) where T : Object
+        {
+            if (obj != null) m_Owned.Add(obj);
+            return obj;
+        }
+
+        public void Dispose()
+        {
+            for (int i = m_Owned.Count - 1; i >= 0; i--)
+                if (m_Owned[i] != null) Object.DestroyImmediate(m_Owned[i]);
+            m_Owned.Clear();
+            LightmapSettings.Reset();
+            Shader.DisableKeyword("LIGHTMAP_ON");
+            Shader.DisableKeyword("DIRLIGHTMAP_COMBINED");
+            Shader.DisableKeyword("LOD_FADE_CROSSFADE");
+            Shader.DisableKeyword("UNITY_UI_CLIP_RECT");
+            GfxStream.Flush();
+        }
+
+        static byte[] KeywordPattern(string name, bool enabled)
+        {
+            var utf8 = Encoding.UTF8.GetBytes(name);
+            var pattern = new byte[1 + 4 + utf8.Length + 1];
+            pattern[0] = 8; // GfxStream.KeywordOp
+            BitConverter.GetBytes((uint)utf8.Length).CopyTo(pattern, 1);
+            utf8.CopyTo(pattern, 5);
+            pattern[5 + utf8.Length] = enabled ? (byte)1 : (byte)0;
+            return pattern;
+        }
+
+        static int CountOccurrences(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> needle)
+        {
+            int count = 0;
+            int pos = 0;
+            while (pos <= haystack.Length - needle.Length)
+            {
+                int found = haystack.Slice(pos).IndexOf(needle);
+                if (found < 0) break;
+                count++;
+                pos += found + 1;
+            }
+            return count;
+        }
+
+        static int IndexOfPattern(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> needle, int start = 0)
+        {
+            int found = haystack.Slice(start).IndexOf(needle);
+            return found < 0 ? -1 : start + found;
+        }
+
+        Mesh MakeTriangleMesh()
+        {
+            var mesh = Track(new Mesh
+            {
+                vertices = new[] { Vector3.zero, Vector3.up, Vector3.right },
+                triangles = new[] { 0, 1, 2 },
+            });
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+
+        Material MakeForwardMaterial(out Shader shader, int queue = 2000)
+        {
+            shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/HotpathForward\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            return Track(new Material(shader) { renderQueue = queue });
+        }
+
+        IDisposable MockForwardPassInfo()
+        {
+            var prev = ShaderPassInfo.s_CallForTests;
+            ShaderPassInfo.ResetForTests();
+            ShaderPassInfo.s_CallForTests = name => System.Text.Json.JsonSerializer.Serialize(new
+            {
+                shader = name,
+                found = true,
+                tags = new Dictionary<string, string>(),
+                passes = new[]
+                {
+                    new { name = "ForwardLit", tags = new Dictionary<string, string> { ["LightMode"] = "UniversalForward" } },
+                },
+            });
+            return new CallbackDispose(() =>
+            {
+                ShaderPassInfo.ResetForTests();
+                ShaderPassInfo.s_CallForTests = prev;
+            });
+        }
+
+        sealed class CallbackDispose : IDisposable
+        {
+            readonly Action m_Action;
+            internal CallbackDispose(Action action) => m_Action = action;
+            public void Dispose() => m_Action();
+        }
+
+        [Fact]
+        public void KeywordCoalescing_ConsecutiveLightmappedDrawsEmitSingleTogglePair()
+        {
+            using var mock = MockForwardPassInfo();
+            var prevSources = FrameBuilder.Sources.ToArray();
+            var cam = Track(new GameObject("Cam")).AddComponent<Camera>();
+            var mesh = MakeTriangleMesh();
+            var mat = MakeForwardMaterial(out _);
+            var lmColor = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            var lmDir = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            LightmapSettings.lightmapsMode = LightmapsMode.CombinedDirectional;
+            LightmapSettings.lightmaps = new[] { new LightmapData { lightmapColor = lmColor, lightmapDir = lmDir } };
+
+            var data = new CullingData { Camera = cam };
+            try
+            {
+                FrameBuilder.Sources.Clear();
+                for (int i = 0; i < 4; i++)
+                {
+                    var go = Track(new GameObject("LM" + i));
+                    go.transform.position = new Vector3(0, 0, i + 1);
+                    go.AddComponent<MeshFilter>().sharedMesh = mesh;
+                    var r = go.AddComponent<MeshRenderer>();
+                    r.sharedMaterial = mat;
+                    r.lightmapIndex = 0;
+                    r.lightmapScaleOffset = new Vector4(1f, 1f, i * 0.1f, 0f);
+                    data.Visible.Add(r);
+                }
+
+                var tags = new List<ShaderTagId> { new ShaderTagId("UniversalForward") };
+                var drawing = new DrawingSettings(tags[0], new SortingSettings(cam) { criteria = SortingCriteria.CommonOpaque })
+                {
+                    perObjectData = PerObjectData.Lightmaps,
+                };
+                var filtering = new FilteringSettings(RenderQueueRange.all);
+
+                GfxStream.Flush();
+                FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
+                var recorded = GfxStream.Recorded;
+                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", true)));
+                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", false)));
+                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("DIRLIGHTMAP_COMBINED", true)));
+                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("DIRLIGHTMAP_COMBINED", false)));
+                Assert.False(Shader.IsKeywordEnabled("LIGHTMAP_ON"));
+
+                // Alternating lightmapped -> unlightmapped -> lightmapped emits 2 enable + 2 disable pairs.
+                data.Visible[1].lightmapIndex = -1;
+                data.Visible[2].lightmapIndex = -1;
+                GfxStream.Flush();
+                FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
+                recorded = GfxStream.Recorded;
+                Assert.Equal(2, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", true)));
+                Assert.Equal(2, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", false)));
+
+                // Control: globally enabled LIGHTMAP_ON emits zero stream toggles and remains enabled.
+                Shader.EnableKeyword("LIGHTMAP_ON");
+                GfxStream.Flush();
+                FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
+                recorded = GfxStream.Recorded;
+                Assert.Equal(0, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", true)));
+                Assert.Equal(0, CountOccurrences(recorded, KeywordPattern("LIGHTMAP_ON", false)));
+                Assert.True(Shader.IsKeywordEnabled("LIGHTMAP_ON"));
+            }
+            finally
+            {
+                data.Dispose();
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.AddRange(prevSources);
+            }
+        }
+
+        [Fact]
+        public unsafe void KeywordCoalescing_BrgCrossFadeAndOrdinaryRendererTransitions()
+        {
+            using var mock = MockForwardPassInfo();
+            var prevSources = FrameBuilder.Sources.ToArray();
+            var cam = Track(new GameObject("Cam")).AddComponent<Camera>();
+            var mesh = MakeTriangleMesh();
+            var mat = MakeForwardMaterial(out _);
+
+            var go = Track(new GameObject("Plain"));
+            go.transform.position = new Vector3(0, 0, 5);
+            go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var renderer = go.AddComponent<MeshRenderer>();
+            renderer.sharedMaterial = mat;
+
+            BatchMeshID meshId = default;
+            BatchMaterialID matId = default;
+            BatchID batchId = default;
+            BatchDrawCommandFlags cmd0Flags = BatchDrawCommandFlags.LODCrossFadeKeyword;
+            BatchDrawCommandFlags cmd1Flags = BatchDrawCommandFlags.LODCrossFadeKeyword;
+            BatchDrawCommandFlags cmd2Flags = BatchDrawCommandFlags.None;
+
+            using var buf = new GraphicsBuffer(GraphicsBuffer.Target.Raw, 64, 4);
+            using var group = new BatchRendererGroup((g, ctx, output, user) =>
+            {
+                var d = (BatchCullingOutputDrawCommands*)output.drawCommands.GetUnsafePtr();
+                d->drawCommandCount = 3;
+                d->drawCommands = (BatchDrawCommand*)UnsafeUtility.Malloc(3 * sizeof(BatchDrawCommand), 16, Allocator.TempJob);
+                d->visibleInstanceCount = 3;
+                d->visibleInstances = (int*)UnsafeUtility.Malloc(3 * sizeof(int), 16, Allocator.TempJob);
+                d->visibleInstances[0] = 0;
+                d->visibleInstances[1] = 1;
+                d->visibleInstances[2] = 2;
+                d->drawRangeCount = 1;
+                d->drawRanges = (BatchDrawRange*)UnsafeUtility.Malloc(sizeof(BatchDrawRange), 16, Allocator.TempJob);
+                d->drawRanges[0] = new BatchDrawRange
+                {
+                    drawCommandsType = BatchDrawCommandType.Direct,
+                    drawCommandsBegin = 0,
+                    drawCommandsCount = 3,
+                    filterSettings = new BatchFilterSettings
+                    {
+                        renderingLayerMask = 1,
+                        layer = 0,
+                        shadowCastingMode = ShadowCastingMode.Off,
+                        receiveShadows = true,
+                        sceneCullingMask = 1UL << 63,
+                    },
+                };
+                for (int i = 0; i < 3; i++)
+                {
+                    d->drawCommands[i] = new BatchDrawCommand
+                    {
+                        visibleOffset = (uint)i,
+                        visibleCount = 1,
+                        batchID = batchId,
+                        materialID = matId,
+                        meshID = meshId,
+                        submeshIndex = 0,
+                        flags = i == 0 ? cmd0Flags : i == 1 ? cmd1Flags : cmd2Flags,
+                        sortingPosition = -10 - i,
+                    };
+                }
+                return default;
+            }, IntPtr.Zero);
+
+            meshId = group.RegisterMesh(mesh);
+            matId = group.RegisterMaterial(mat);
+            using var meta = new NativeArray<MetadataValue>(0, Allocator.Temp);
+            batchId = BatchRendererGroup.BufferTarget == BatchBufferTarget.ConstantBuffer
+                ? group.AddBatch(meta, buf.bufferHandle, 0, 256)
+                : group.AddBatch(meta, buf.bufferHandle);
+            Assert.NotEqual(BatchID.Null, batchId);
+
+            var data = new CullingData { Camera = cam };
+            try
+            {
+                FrameBuilder.Sources.Clear();
+                data.Visible.Add(renderer);
+                cam.TryGetCullingParameters(out var cullParams);
+                BatchCulling.CullCamera(data, ref cullParams, cam);
+
+                var tags = new List<ShaderTagId> { new ShaderTagId("UniversalForward") };
+                var drawing = new DrawingSettings(tags[0], new SortingSettings(cam) { criteria = SortingCriteria.None });
+                var filtering = new FilteringSettings(RenderQueueRange.all);
+
+                // Global LOD_FADE_CROSSFADE OFF: 2 consecutive crossfade BRG draws coalesce into 1 ON + 1 OFF.
+                GfxStream.Flush();
+                FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
+                var recorded = GfxStream.Recorded;
+                if (Compat.RenderingMeasured)
+                {
+                    Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LOD_FADE_CROSSFADE", true)));
+                    Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LOD_FADE_CROSSFADE", false)));
+                }
+                else
+                {
+                    Assert.Equal(0, CountOccurrences(recorded, KeywordPattern("LOD_FADE_CROSSFADE", true)));
+                }
+
+                // Global LOD_FADE_CROSSFADE ON: plain renderer keeps it ON, cmd0/cmd1 keep it ON,
+                // cmd2 (non-crossfade BRG) turns it OFF once and list end restores it ON once.
+                Shader.EnableKeyword("LOD_FADE_CROSSFADE");
+                GfxStream.Flush();
+                FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
+                recorded = GfxStream.Recorded;
+                if (Compat.RenderingMeasured)
+                {
+                    Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LOD_FADE_CROSSFADE", false)));
+                    Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("LOD_FADE_CROSSFADE", true)));
+                }
+                Assert.True(Shader.IsKeywordEnabled("LOD_FADE_CROSSFADE"));
+            }
+            finally
+            {
+                BatchCulling.Release(data.Batches);
+                data.Dispose();
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.AddRange(prevSources);
+            }
+        }
+
+        sealed class CanvasAndPlainSource : FrameBuilder.IDrawSource
+        {
+            public Mesh Mesh;
+            public Material Material;
+            public void CollectCameraDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
+            {
+                ulong mh = Mesh.Sync();
+                for (int i = 0; i < 3; i++)
+                {
+                    into.Add(new FrameBuilder.DrawItem
+                    {
+                        Mesh = mh,
+                        Submesh = 0,
+                        Material = Material,
+                        Model = Matrix4x4.identity,
+                        Color = Color.white,
+                        Queue = Material.renderQueue,
+                        Sequence = FrameBuilder.NextSequence(),
+                        CanvasDraw = i < 2,
+                    });
+                }
+            }
+            public void CollectOverlayDraws(List<FrameBuilder.DrawItem> into) { }
+        }
+
+        [Fact]
+        public void KeywordCoalescing_CanvasDrawDisablesAndRestoresGlobalUiClipRectOnce()
+        {
+            using var mock = MockForwardPassInfo();
+            var prevSources = FrameBuilder.Sources.ToArray();
+            var cam = Track(new GameObject("Cam")).AddComponent<Camera>();
+            var mesh = MakeTriangleMesh();
+            var mat = MakeForwardMaterial(out _);
+            var data = new CullingData { Camera = cam };
+            try
+            {
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.Add(new CanvasAndPlainSource { Mesh = mesh, Material = mat });
+                Shader.EnableKeyword("UNITY_UI_CLIP_RECT");
+                var tags = new List<ShaderTagId> { new ShaderTagId("UniversalForward") };
+                var drawing = new DrawingSettings(tags[0], new SortingSettings(cam) { criteria = SortingCriteria.None });
+                GfxStream.Flush();
+                FrameBuilder.DrawRendererList(data, drawing, new FilteringSettings(RenderQueueRange.all), tags);
+                var recorded = GfxStream.Recorded;
+                // Two consecutive CanvasDraw items coalesce into a single OFF before item 0 and a single ON before item 2.
+                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("UNITY_UI_CLIP_RECT", false)));
+                Assert.Equal(1, CountOccurrences(recorded, KeywordPattern("UNITY_UI_CLIP_RECT", true)));
+                Assert.True(Shader.IsKeywordEnabled("UNITY_UI_CLIP_RECT"));
+            }
+            finally
+            {
+                data.Dispose();
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.AddRange(prevSources);
+            }
+        }
+
+        [Fact]
+        public void KeywordCoalescing_SpriteMaskInteractionFlushesBeforeMaskDraws()
+        {
+            using var mock = MockForwardPassInfo();
+            var prevSources = FrameBuilder.Sources.ToArray();
+            var cam = Track(new GameObject("Cam")).AddComponent<Camera>();
+            var mesh = MakeTriangleMesh();
+            var mat = MakeForwardMaterial(out _);
+            var lmColor = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            LightmapSettings.lightmapsMode = LightmapsMode.NonDirectional;
+            LightmapSettings.lightmaps = new[] { new LightmapData { lightmapColor = lmColor } };
+
+            var lmGo = Track(new GameObject("LM"));
+            lmGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var lmRenderer = lmGo.AddComponent<MeshRenderer>();
+            lmRenderer.sharedMaterial = mat;
+            lmRenderer.lightmapIndex = 0;
+
+            var tex = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            var sprite = Track(Sprite.Create(tex, new Rect(0, 0, 4, 4), new Vector2(0.5f, 0.5f)));
+            var maskGo = Track(new GameObject("Mask"));
+            var mask = maskGo.AddComponent<SpriteMask>();
+            mask.sprite = sprite;
+
+            var maskedGo = Track(new GameObject("Masked"));
+            var sr = maskedGo.AddComponent<SpriteRenderer>();
+            sr.sprite = sprite;
+            sr.sharedMaterial = mat;
+            sr.maskInteraction = SpriteMaskInteraction.VisibleInsideMask;
+
+            var data = new CullingData { Camera = cam };
+            try
+            {
+                FrameBuilder.Sources.Clear();
+                data.Visible.Add(lmRenderer);
+                data.Visible.Add(sr);
+                var tags = new List<ShaderTagId> { new ShaderTagId("UniversalForward") };
+                var drawing = new DrawingSettings(tags[0], new SortingSettings(cam) { criteria = SortingCriteria.None })
+                {
+                    perObjectData = PerObjectData.Lightmaps,
+                };
+                GfxStream.Flush();
+                FrameBuilder.DrawRendererList(data, drawing, new FilteringSettings(RenderQueueRange.all), tags);
+                var recorded = GfxStream.Recorded;
+                int lmOn = IndexOfPattern(recorded, KeywordPattern("LIGHTMAP_ON", true));
+                int lmOff = IndexOfPattern(recorded, KeywordPattern("LIGHTMAP_ON", false));
+                Assert.True(lmOn >= 0 && lmOff > lmOn);
+                // SpriteMasking emits StateOverrideOp (18), hasBlock=1, mask=RenderStateMask.Stencil (8)
+                // before drawing the mask / masked sprite; LIGHTMAP_ON must flush off first.
+                byte[] stencilOverridePattern = { 18, 1, 8, 0, 0, 0 };
+                int stateOverride = IndexOfPattern(recorded, stencilOverridePattern);
+                Assert.True(stateOverride > lmOff, "Draw-scoped LIGHTMAP_ON must flush before SpriteMasking.Before");
+            }
+            finally
+            {
+                data.Dispose();
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.AddRange(prevSources);
+            }
+        }
+
+        [Fact]
+        public void ReflectionProbes_GatedByPerObjectDataReflectionProbes()
+        {
+            using var mock = MockForwardPassInfo();
+            var prevSources = FrameBuilder.Sources.ToArray();
+            var cam = Track(new GameObject("Cam")).AddComponent<Camera>();
+            var mesh = MakeTriangleMesh();
+            var mat = MakeForwardMaterial(out _);
+            var cube = Track(new Cubemap(4, TextureFormat.RGBA32, false));
+            var probe = Track(new GameObject("Probe")).AddComponent<ReflectionProbe>();
+            probe.mode = ReflectionProbeMode.Baked;
+            probe.size = new Vector3(10f, 10f, 10f);
+            probe.bakedTexture = cube;
+
+            var go = Track(new GameObject("Cube"));
+            go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var r = go.AddComponent<MeshRenderer>();
+            r.sharedMaterial = mat;
+
+            var data = new CullingData { Camera = cam };
+            try
+            {
+                FrameBuilder.Sources.Clear();
+                data.Visible.Add(r);
+                var tags = new List<ShaderTagId> { new ShaderTagId("UniversalForward") };
+                var filtering = new FilteringSettings(RenderQueueRange.all);
+                byte[] specCube0 = Encoding.UTF8.GetBytes("unity_SpecCube0");
+
+                // PerObjectData.None (e.g., ShadowCaster / DepthOnly): no per-object reflection probe uniforms.
+                var drawingNone = new DrawingSettings(tags[0], new SortingSettings(cam)) { perObjectData = PerObjectData.None };
+                GfxStream.Flush();
+                FrameBuilder.DrawRendererList(data, drawingNone, filtering, tags);
+                Assert.Equal(0, CountOccurrences(GfxStream.Recorded, specCube0));
+
+                // Control: PerObjectData.ReflectionProbes binds unity_SpecCube0.
+                var drawingProbes = new DrawingSettings(tags[0], new SortingSettings(cam)) { perObjectData = PerObjectData.ReflectionProbes };
+                GfxStream.Flush();
+                FrameBuilder.DrawRendererList(data, drawingProbes, filtering, tags);
+                Assert.True(CountOccurrences(GfxStream.Recorded, specCube0) > 0);
+            }
+            finally
+            {
+                data.Dispose();
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.AddRange(prevSources);
+            }
+        }
+
+        [Fact]
+        public void PerObjectLights_PropertyBlockOverridesAndSharedZeroLightsStayIsolated()
+        {
+            var cam = Track(new GameObject("Cam")).AddComponent<Camera>();
+            var mesh = MakeTriangleMesh();
+            var mat = MakeForwardMaterial(out _);
+            var light = Track(new GameObject("Sun")).AddComponent<Light>();
+            light.type = LightType.Directional;
+
+            var plainA = Track(new GameObject("PlainA"));
+            plainA.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var rA = plainA.AddComponent<MeshRenderer>();
+            rA.sharedMaterial = mat;
+
+            var mpbGo = Track(new GameObject("WithBlock"));
+            mpbGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var rB = mpbGo.AddComponent<MeshRenderer>();
+            rB.sharedMaterial = mat;
+            var block = new MaterialPropertyBlock();
+            int lightDataId = Shader.PropertyToID("unity_LightData");
+            int lightIndicesId = Shader.PropertyToID("unity_LightIndices");
+            block.SetVector(lightDataId, new Vector4(9f, 7f, 0f, 0f));
+            block.SetVectorArray(lightIndicesId, new[] { new Vector4(3f, 2f, 1f, 0f), Vector4.zero });
+            rB.SetPropertyBlock(block);
+
+            var plainC = Track(new GameObject("PlainC"));
+            plainC.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var rC = plainC.AddComponent<MeshRenderer>();
+            rC.sharedMaterial = mat;
+            rC.renderingLayerMask = 1u << 3;
+
+            var data = new CullingData { Camera = cam };
+            data.Lights = new NativeArray<VisibleLight>(1, Allocator.Temp);
+            data.Lights[0] = new VisibleLight(light, default, false, false, false);
+            using var lightMap = new NativeArray<int>(new[] { -1 }, Allocator.Temp);
+            data.SetLightIndexMap(lightMap);
+            try
+            {
+                using var scope = DrawPropertyPool.Begin();
+                var items = new List<FrameBuilder.DrawItem>
+                {
+                    new FrameBuilder.DrawItem { Renderer = rA, Material = rA.DrawnMaterial(0, mat) },
+                    new FrameBuilder.DrawItem { Renderer = rB, Material = rB.DrawnMaterial(0, mat) },
+                    new FrameBuilder.DrawItem { Renderer = rC, Material = rC.DrawnMaterial(0, mat) },
+                };
+                FrameBuilder.ApplyPerObjectLights(data, items, mainLight: 0, lightmaps: false);
+
+                // Plain renderers A and C get mainLit=1, count=0.
+                Assert.Equal(new Vector4(0f, 0f, 1f, 0f), (Vector4)items[0].Properties[lightDataId]);
+                Assert.Equal(new Vector4(0f, 0f, 1f, 0f), (Vector4)items[2].Properties[lightDataId]);
+                // Renderer B's MaterialPropertyBlock overrides unity_LightData and unity_LightIndices.
+                Assert.Equal(new Vector4(9f, 7f, 0f, 0f), (Vector4)items[1].Properties[lightDataId]);
+                var bIndices = Assert.IsType<Vector4[]>(items[1].Properties[lightIndicesId]);
+                Assert.Equal(new Vector4(3f, 2f, 1f, 0f), bIndices[0]);
+
+                // Mutating C through WithRenderingLayer must copy instead of mutating shared zero-light dictionary.
+                bool owned = false;
+                var withRlm = FrameBuilder.WithRenderingLayer(rC.renderingLayerMask, items[2].Properties, ref owned, srp: true);
+                Assert.True(owned);
+                Assert.True(withRlm.ContainsKey(Shader.PropertyToID("unity_RenderingLayer")));
+                Assert.False(items[0].Properties.ContainsKey(Shader.PropertyToID("unity_RenderingLayer")));
+            }
+            finally
+            {
+                data.Dispose();
+            }
+        }
+
+        [Fact]
+        public void SortRendererList_MatchesCompareForListAcrossCriteriaTieBreaksAndNaN()
+        {
+            var items = new List<FrameBuilder.DrawItem>
+            {
+                new FrameBuilder.DrawItem { Queue = 2000, Distance = 10f, Sequence = 5, SortingLayer = 0, SortingOrder = 0 },
+                new FrameBuilder.DrawItem { Queue = 2000, Distance = 10f, Sequence = 2, SortingLayer = 0, SortingOrder = 0 },
+                new FrameBuilder.DrawItem { Queue = 2000, Distance = -0f, Sequence = 9, SortingLayer = 0, SortingOrder = 0 },
+                new FrameBuilder.DrawItem { Queue = 2000, Distance = 0f, Sequence = 4, SortingLayer = 0, SortingOrder = 0 },
+                new FrameBuilder.DrawItem { Queue = 2000, Distance = float.NaN, Sequence = 7, SortingLayer = 0, SortingOrder = 0 },
+                new FrameBuilder.DrawItem { Queue = 2000, Distance = float.NaN, Sequence = 1, SortingLayer = 0, SortingOrder = 0 },
+                new FrameBuilder.DrawItem { Queue = 1999, Distance = 50f, Sequence = 8, SortingLayer = 0, SortingOrder = 0 },
+                new FrameBuilder.DrawItem { Queue = 2450, Distance = 3f, Sequence = 3, SortingLayer = 0, SortingOrder = 0 },
+                new FrameBuilder.DrawItem { Queue = 2000, Distance = 10f, Sequence = 6, SortingLayer = 0, SortingOrder = 0 },
+            };
+
+            var criteriaSet = new[]
+            {
+                SortingCriteria.CommonOpaque,
+                SortingCriteria.CommonTransparent,
+                SortingCriteria.RenderQueue | SortingCriteria.QuantizedFrontToBack,
+                SortingCriteria.RenderQueue | SortingCriteria.BackToFront,
+                SortingCriteria.RenderQueue,
+                SortingCriteria.SortingLayer | SortingCriteria.RenderQueue,
+                SortingCriteria.SortingLayer | SortingCriteria.RendererPriority | SortingCriteria.RenderQueue | SortingCriteria.BackToFront,
+            };
+
+            foreach (var criteria in criteriaSet)
+            {
+                // Non-monotonic initial order & non-monotonic Sequence.
+                var actual = new[] { 8, 3, 0, 5, 2, 7, 1, 6, 4 };
+                var expected = (int[])actual.Clone();
+                FrameBuilder.SortRendererList(items, actual, criteria);
+                Array.Sort(expected, (a, b) => FrameBuilder.CompareForList(items[a], items[b], criteria));
+                Assert.Equal(expected, actual);
+            }
+
+            // Now with strictly monotonic Sequence and monotonic indices (triggers the 12-byte QueueDistKey fast path).
+            for (int i = 0; i < items.Count; i++)
+            {
+                var it = items[i];
+                it.Sequence = i + 1;
+                items[i] = it;
+            }
+            foreach (var criteria in criteriaSet)
+            {
+                var actual = new int[items.Count];
+                for (int i = 0; i < actual.Length; i++) actual[i] = i;
+                var expected = (int[])actual.Clone();
+                FrameBuilder.SortRendererList(items, actual, criteria);
+                Array.Sort(expected, (a, b) => FrameBuilder.CompareForList(items[a], items[b], criteria));
+                Assert.Equal(expected, actual);
+            }
+
+            // Now with non-zero SortingLayer/SortingOrder and SortingGroups (triggers GeneralSortKey and fallback).
+            var grouped = new List<FrameBuilder.DrawItem>
+            {
+                new FrameBuilder.DrawItem { Queue = 3000, Distance = 5f, Sequence = 1, SortingLayer = 1, SortingOrder = 2 },
+                new FrameBuilder.DrawItem { Queue = 3000, Distance = 10f, Sequence = 2, SortingLayer = 0, SortingOrder = 5 },
+                new FrameBuilder.DrawItem
+                {
+                    Queue = 3000, Distance = 1f, Sequence = 3, SortingLayer = 0, SortingOrder = 0,
+                    Groups = new[] { new FrameBuilder.SortLevel { Id = 10, SortingLayer = 1, SortingOrder = 1, Distance = 20f } },
+                },
+                new FrameBuilder.DrawItem
+                {
+                    Queue = 3000, Distance = 2f, Sequence = 4, SortingLayer = 0, SortingOrder = 1,
+                    Groups = new[] { new FrameBuilder.SortLevel { Id = 10, SortingLayer = 1, SortingOrder = 1, Distance = 20f } },
+                },
+            };
+            var gActual = new[] { 0, 1, 2, 3 };
+            var gExpected = new[] { 0, 1, 2, 3 };
+            FrameBuilder.SortRendererList(grouped, gActual, SortingCriteria.CommonTransparent);
+            Array.Sort(gExpected, (a, b) => FrameBuilder.CompareForList(grouped[a], grouped[b], SortingCriteria.CommonTransparent));
+            Assert.Equal(gExpected, gActual);
+
+            // Large N (> 16) exercises IntroSort partitioning, median-of-3, equal-distance ties, and NaN.
+            var large = new List<FrameBuilder.DrawItem>(96);
+            var rng = new System.Random(12345);
+            for (int i = 0; i < 96; i++)
+            {
+                float dist = (i % 13 == 0) ? float.NaN : (i % 7 == 0) ? 10f : (float)(rng.NextDouble() * 100.0 - 20.0);
+                large.Add(new FrameBuilder.DrawItem
+                {
+                    Queue = 2000 + (i % 4) * 100,
+                    Distance = dist,
+                    Sequence = i + 1,
+                    SortingLayer = i % 3 == 0 ? 1 : 0,
+                    SortingOrder = (i % 5) - 2,
+                });
+            }
+            foreach (var criteria in new[] { SortingCriteria.CommonOpaque, SortingCriteria.CommonTransparent, SortingCriteria.RenderQueue | SortingCriteria.RendererPriority | SortingCriteria.QuantizedFrontToBack })
+            {
+                var lActual = new int[large.Count];
+                for (int i = 0; i < lActual.Length; i++) lActual[i] = i;
+                var lExpected = (int[])lActual.Clone();
+                FrameBuilder.SortRendererList(large, lActual, criteria);
+                Array.Sort(lExpected, (a, b) => FrameBuilder.CompareForList(large[a], large[b], criteria));
+                Assert.Equal(lExpected, lActual);
+            }
+        }
+
+        [Fact]
+        public void DrawRendererList_SteadyStateZeroManagedAllocations()
+        {
+            using var mock = MockForwardPassInfo();
+            var prevSources = FrameBuilder.Sources.ToArray();
+            var cam = Track(new GameObject("Cam")).AddComponent<Camera>();
+            var mesh = MakeTriangleMesh();
+            var mat = MakeForwardMaterial(out _);
+            var lmColor = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            LightmapSettings.lightmapsMode = LightmapsMode.NonDirectional;
+            LightmapSettings.lightmaps = new[] { new LightmapData { lightmapColor = lmColor } };
+            var cube = Track(new Cubemap(4, TextureFormat.RGBA32, false));
+            var probe = Track(new GameObject("Probe")).AddComponent<ReflectionProbe>();
+            probe.mode = ReflectionProbeMode.Baked;
+            probe.size = new Vector3(50f, 50f, 50f);
+            probe.bakedTexture = cube;
+            var sun = Track(new GameObject("Sun")).AddComponent<Light>();
+            sun.type = LightType.Directional;
+
+            var data = new CullingData { Camera = cam };
+            data.Lights = new NativeArray<VisibleLight>(1, Allocator.Temp);
+            data.Lights[0] = new VisibleLight(sun, default, false, false, false);
+            using var lightMap = new NativeArray<int>(new[] { -1 }, Allocator.Temp);
+            data.SetLightIndexMap(lightMap);
+            try
+            {
+                FrameBuilder.Sources.Clear();
+                for (int i = 0; i < 16; i++)
+                {
+                    var go = Track(new GameObject("Obj" + i));
+                    go.transform.position = new Vector3(i * 0.5f, 0f, 5f + i);
+                    go.AddComponent<MeshFilter>().sharedMesh = mesh;
+                    var r = go.AddComponent<MeshRenderer>();
+                    r.sharedMaterial = mat;
+                    r.lightmapIndex = (i % 2 == 0) ? 0 : -1;
+                    r.lightmapScaleOffset = new Vector4(1f, 1f, i * 0.05f, 0f);
+                    r.renderingLayerMask = (i % 3 == 0) ? (1u << 2) : 1u;
+                    data.Visible.Add(r);
+                }
+
+                var tags = new List<ShaderTagId> { new ShaderTagId("UniversalForward") };
+                var drawing = new DrawingSettings(tags[0], new SortingSettings(cam) { criteria = SortingCriteria.CommonOpaque })
+                {
+                    perObjectData = PerObjectData.Lightmaps | PerObjectData.LightData | PerObjectData.LightIndices | PerObjectData.ReflectionProbes,
+                    mainLightIndex = 0,
+                };
+                var filtering = new FilteringSettings(RenderQueueRange.all);
+
+                // Warm up pools, caches, and GfxStream backing buffer.
+                for (int w = 0; w < 3; w++)
+                {
+                    FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
+                    GfxStream.Flush();
+                }
+
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int iter = 0; iter < 20; iter++)
+                {
+                    FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
+                    GfxStream.Flush();
+                }
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.Equal(0L, allocated);
+            }
+            finally
+            {
+                data.Dispose();
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.AddRange(prevSources);
+            }
+        }
+
+        [Fact]
+        public void TerrainRenderer_CachedPatchesFilterReuseAndInvalidation()
+        {
+            using var mock = MockForwardPassInfo();
+            var prevSources = FrameBuilder.Sources.ToArray();
+            var cam = Track(new GameObject("Cam")).AddComponent<Camera>();
+            cam.transform.position = new Vector3(0f, 20f, -10f);
+            var td = Track(new TerrainData { heightmapResolution = 33, size = new Vector3(64f, 10f, 64f) });
+            var mat = MakeForwardMaterial(out _, queue: 2000);
+            var tGo = Track(new GameObject("Terrain"));
+            var terrain = tGo.AddComponent<Terrain>();
+            terrain.terrainData = td;
+            terrain.materialTemplate = mat;
+            terrain.drawTreesAndFoliage = false;
+            terrain.basemapDistance = 500f;
+
+            var data = new CullingData { Camera = cam };
+            try
+            {
+                FrameBuilder.Sources.Clear();
+                var tr = terrain.Renderer;
+                Assert.NotNull(tr);
+                data.Visible.Add(tr);
+
+                // 1. Transparent list drops all opaque terrain patches via upfront material filter.
+                var tags = new List<ShaderTagId> { new ShaderTagId("UniversalForward") };
+                var drawing = new DrawingSettings(tags[0], new SortingSettings(cam) { criteria = SortingCriteria.CommonOpaque });
+                GfxStream.Flush();
+                FrameBuilder.DrawRendererList(data, drawing, new FilteringSettings(RenderQueueRange.transparent), tags);
+                Assert.Equal(0, CountOccurrences(GfxStream.Recorded, BitConverter.GetBytes(tr.PassesForTest[0].m_Handle)));
+
+                // 2. Opaque list draws patches and caches them across repeated passes in the same frame.
+                using var ctxScope = FrameBuilder.RentContext(cam);
+                var items1 = new List<FrameBuilder.DrawItem>();
+                tr.CollectDraws(ctxScope.Context, items1);
+                Assert.NotEmpty(items1);
+
+                var items2 = new List<FrameBuilder.DrawItem>();
+                tr.CollectDraws(ctxScope.Context, items2);
+                Assert.Equal(items1.Count, items2.Count);
+                for (int i = 0; i < items1.Count; i++)
+                    Assert.Equal(items1[i].Mesh, items2[i].Mesh);
+
+                // 3. Heightmap mutation invalidates cached patches and produces updated mesh handles.
+                var heights = td.GetHeights(0, 0, 33, 33);
+                heights[16, 16] = 0.8f;
+                td.SetHeights(0, 0, heights);
+                var items3 = new List<FrameBuilder.DrawItem>();
+                tr.CollectDraws(ctxScope.Context, items3);
+                Assert.NotEmpty(items3);
+                Assert.NotEqual(items1[0].Mesh, items3[0].Mesh);
+            }
+            finally
+            {
+                data.Dispose();
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.AddRange(prevSources);
+            }
+        }
+
+        [Fact]
+        public void BakedLighting_ApplyShadowmaskSetsKeywordsWithoutBoxingLightmapST()
+        {
+            var prevPipeline = GraphicsSettings.currentRenderPipeline;
+            GraphicsSettings.defaultRenderPipeline = null;
+            var prevMode = QualitySettings.shadowmaskMode;
+            var lmColor = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            var lmMask = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+            LightmapSettings.lightmaps = new[] { new LightmapData { lightmapColor = lmColor, shadowMask = lmMask } };
+            var go = Track(new GameObject("Obj"));
+            var r = go.AddComponent<MeshRenderer>();
+            r.lightmapIndex = 0;
+            r.lightmapScaleOffset = new Vector4(0.5f, 0.5f, 0.25f, 0.25f);
+            var light = Track(new GameObject("Light")).AddComponent<Light>();
+            light.type = LightType.Directional;
+            light.bakingOutput = new LightBakingOutput
+            {
+                isBaked = true,
+                lightmapBakeType = LightmapBakeType.Mixed,
+                mixedLightingMode = MixedLightingMode.Shadowmask,
+            };
+            try
+            {
+                QualitySettings.shadowmaskMode = ShadowmaskMode.Shadowmask;
+                var keywords = new List<string>();
+                using (DrawPropertyPool.Begin())
+                {
+                    var props = BakedLighting.ApplyShadowmask(r, light, lightmaps: false, null, keywords);
+                    Assert.Equal(new[] { "SHADOWS_SHADOWMASK", "LIGHTMAP_SHADOW_MIXING" }, keywords);
+                    Assert.Equal(new Vector4(0.5f, 0.5f, 0.25f, 0.25f), (Vector4)props[Shader.PropertyToID("unity_LightmapST")]);
+                }
+
+                // Steady-state allocation check inside DrawPropertyPool.Begin().
+                uint kwBits = 0;
+                bool owned = false;
+                using (DrawPropertyPool.Begin())
+                    BakedLighting.ApplyShadowmask(r, light, lightmaps: false, null, ref owned, ref kwBits);
+
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 20; i++)
+                {
+                    owned = false;
+                    kwBits = 0;
+                    using (DrawPropertyPool.Begin())
+                        BakedLighting.ApplyShadowmask(r, light, lightmaps: false, null, ref owned, ref kwBits);
+                }
+                Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
+                Assert.Equal(BakedLighting.KeywordShadowsShadowmask | BakedLighting.KeywordLightmapShadowMixing, kwBits);
+            }
+            finally
+            {
+                QualitySettings.shadowmaskMode = prevMode;
+                GraphicsSettings.defaultRenderPipeline = prevPipeline;
+            }
+        }
+    }
+}
