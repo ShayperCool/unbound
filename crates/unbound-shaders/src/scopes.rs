@@ -36,16 +36,20 @@ pub(crate) fn flatten_scopes(source: &str) -> String {
 }
 
 /// Applies all scope-flattening rewrites in place, lazily computing and reusing `toks` across
-/// sub-passes that leave the source unchanged.
+/// sub-passes that leave the source unchanged. Returns `true` when any rewrite that glslang
+/// requires (cbuffer static hoisting, namespace flattening, or out-of-line member inlining)
+/// modified the source.
 pub(crate) fn flatten_scopes_with_tokens(
     source: &mut std::borrow::Cow<'_, str>,
     toks: &mut Option<Vec<Token>>,
-) {
+) -> bool {
+    let mut must_rewrite = false;
     if source.contains("cbuffer") && source.contains("static") {
         let t = toks.get_or_insert_with(|| tokens(source));
         if let Some(next) = hoist_cbuffer_statics_with_tokens(source, t) {
             *source = std::borrow::Cow::Owned(next);
             *toks = None;
+            must_rewrite = true;
         }
     }
     if source.contains("namespace") {
@@ -53,6 +57,7 @@ pub(crate) fn flatten_scopes_with_tokens(
         if let Some(next) = flatten_namespaces_with_tokens(source, t) {
             *source = std::borrow::Cow::Owned(next);
             *toks = None;
+            must_rewrite = true;
         }
     }
     if source.contains("::") {
@@ -60,6 +65,7 @@ pub(crate) fn flatten_scopes_with_tokens(
         if let Some(next) = inline_member_definitions_with_tokens(source, t) {
             *source = std::borrow::Cow::Owned(next);
             *toks = None;
+            must_rewrite = true;
         }
     }
     if source.contains("struct") {
@@ -69,6 +75,7 @@ pub(crate) fn flatten_scopes_with_tokens(
             *toks = None;
         }
     }
+    must_rewrite
 }
 
 /// `static` declarations of cbuffers moved out of them, right after each block.

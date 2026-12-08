@@ -1253,60 +1253,91 @@ impl ShaderCompiler {
             "SHADER_STAGE_FRAGMENT",
         );
         let opengl_tex_macros = has_extra_stages && self.settings.opengl_shading_language;
-        let vertex = self.preprocess_stage_tracked(
-            program,
-            &vertex_defines,
-            opengl_tex_macros,
-            Some(&mut deps),
-        )?;
-        let hull_pp = match hull_entry.as_deref() {
-            Some(_) => {
-                let d = self.defines(program, &selected, &variant, linear, "SHADER_STAGE_HULL");
-                Some(self.preprocess_stage_tracked(
+        let (vertex, hull_pp, domain_pp, geometry_pp, fragment) = if !has_extra_stages {
+            let (v_res, f_res) = std::thread::scope(|s| {
+                let vh = s.spawn(|| {
+                    let mut d = precache::DepRecorder::default();
+                    let r = self.preprocess_stage_tracked(
+                        program,
+                        &vertex_defines,
+                        opengl_tex_macros,
+                        Some(&mut d),
+                    );
+                    (r, d)
+                });
+                let mut fd = precache::DepRecorder::default();
+                let fr = self.preprocess_stage_tracked(
                     program,
-                    &d,
+                    &fragment_defines,
                     opengl_tex_macros,
-                    Some(&mut deps),
-                )?)
-            }
-            None => None,
-        };
-        let domain_pp = match domain_entry.as_deref() {
-            Some(_) => {
-                let d = self.defines(program, &selected, &variant, linear, "SHADER_STAGE_DOMAIN");
-                Some(self.preprocess_stage_tracked(
-                    program,
-                    &d,
-                    opengl_tex_macros,
-                    Some(&mut deps),
-                )?)
-            }
-            None => None,
-        };
-        let geometry_pp = match geometry_entry.as_deref() {
-            Some(_) => {
-                let d = self.defines(
-                    program,
-                    &selected,
-                    &variant,
-                    linear,
-                    "SHADER_STAGE_GEOMETRY",
+                    Some(&mut fd),
                 );
-                Some(self.preprocess_stage_tracked(
-                    program,
-                    &d,
-                    opengl_tex_macros,
-                    Some(&mut deps),
-                )?)
-            }
-            None => None,
+                let (vr, vd) = vh.join().expect("vertex preprocessing thread panicked");
+                ((vr, vd), (fr, fd))
+            });
+            let vertex = v_res.0?;
+            let fragment = f_res.0?;
+            deps.merge(&v_res.1.into_deps());
+            deps.merge(&f_res.1.into_deps());
+            (vertex, None, None, None, fragment)
+        } else {
+            let vertex = self.preprocess_stage_tracked(
+                program,
+                &vertex_defines,
+                opengl_tex_macros,
+                Some(&mut deps),
+            )?;
+            let hull_pp = match hull_entry.as_deref() {
+                Some(_) => {
+                    let d = self.defines(program, &selected, &variant, linear, "SHADER_STAGE_HULL");
+                    Some(self.preprocess_stage_tracked(
+                        program,
+                        &d,
+                        opengl_tex_macros,
+                        Some(&mut deps),
+                    )?)
+                }
+                None => None,
+            };
+            let domain_pp = match domain_entry.as_deref() {
+                Some(_) => {
+                    let d =
+                        self.defines(program, &selected, &variant, linear, "SHADER_STAGE_DOMAIN");
+                    Some(self.preprocess_stage_tracked(
+                        program,
+                        &d,
+                        opengl_tex_macros,
+                        Some(&mut deps),
+                    )?)
+                }
+                None => None,
+            };
+            let geometry_pp = match geometry_entry.as_deref() {
+                Some(_) => {
+                    let d = self.defines(
+                        program,
+                        &selected,
+                        &variant,
+                        linear,
+                        "SHADER_STAGE_GEOMETRY",
+                    );
+                    Some(self.preprocess_stage_tracked(
+                        program,
+                        &d,
+                        opengl_tex_macros,
+                        Some(&mut deps),
+                    )?)
+                }
+                None => None,
+            };
+            let fragment = self.preprocess_stage_tracked(
+                program,
+                &fragment_defines,
+                opengl_tex_macros,
+                Some(&mut deps),
+            )?;
+            (vertex, hull_pp, domain_pp, geometry_pp, fragment)
         };
-        let fragment = self.preprocess_stage_tracked(
-            program,
-            &fragment_defines,
-            opengl_tex_macros,
-            Some(&mut deps),
-        )?;
         let mut instanced_set = vertex.instanced_properties.clone();
         for pp in [&hull_pp, &domain_pp, &geometry_pp].into_iter().flatten() {
             instanced_set.extend(pp.instanced_properties.iter().cloned());
@@ -1534,18 +1565,26 @@ impl ShaderCompiler {
                 opengl_spv,
             )?
         } else {
-            let vertex_spv = self.glslang(
-                &vertex_source,
-                shaderc::ShaderKind::Vertex,
-                &vertex_entry,
-                &program.file,
-            )?;
-            let fragment_spv = self.glslang(
-                &fragment_source,
-                shaderc::ShaderKind::Fragment,
-                &fragment_entry,
-                &program.file,
-            )?;
+            let (vertex_spv, fragment_spv) = std::thread::scope(|s| {
+                let vh = s.spawn(|| {
+                    self.glslang(
+                        &vertex_source,
+                        shaderc::ShaderKind::Vertex,
+                        &vertex_entry,
+                        &program.file,
+                    )
+                });
+                let frag = self.glslang(
+                    &fragment_source,
+                    shaderc::ShaderKind::Fragment,
+                    &fragment_entry,
+                    &program.file,
+                );
+                let vert = vh.join().expect("vertex glslang thread panicked");
+                (vert, frag)
+            });
+            let vertex_spv = vertex_spv?;
+            let fragment_spv = fragment_spv?;
             fit::fit(
                 &vertex_spv,
                 &fragment_spv,
@@ -1836,19 +1875,24 @@ impl ShaderCompiler {
         o.set_suppress_warnings();
         // Before either compile: glslang folds an integer literal cast to a float matrix into
         // another constant from one compile to the next ([`matrix_casts`]).
-        let source = &matrix_casts::matrix_literal_casts(source);
+        let source_cow = matrix_casts::matrix_literal_casts(source);
+        let source = source_cow.as_ref();
         let name = file
             .file_name()
             .map_or("shader".into(), |n| n.to_string_lossy().to_string());
-        // Macros expanded once: a program that calls frexp or has an `inout bool` parameter
-        // the rewrite splits compiles rewritten at once (glslang can crash on either, taking
-        // the process with it: [`exponents`], [`inout_parameters`]); others compile as they
-        // are first.
-        let expanded = self
-            .compiler
-            .preprocess(source, &name, entry, Some(&o))
-            .map_err(|e| anyhow!("{}: {e}", stage_name(kind)))?
-            .as_text();
+        // Macros expanded once: skip shaderc's C++ preprocessor when our preprocessor already
+        // stripped comments, line continuations, and non-`#pragma` directives.
+        let did_shaderc_preprocess = needs_shaderc_preprocess(source);
+        let expanded: std::borrow::Cow<'_, str> = if did_shaderc_preprocess {
+            std::borrow::Cow::Owned(
+                self.compiler
+                    .preprocess(source, &name, entry, Some(&o))
+                    .map_err(|e| anyhow!("{}: {e}", stage_name(kind)))?
+                    .as_text(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(source)
+        };
         // The rewrite with the first scope of `inout` parameters, then, for a program glslang
         // still rejects, with the second ([`inout_parameters::Scope`]): a program that compiles
         // with the first compiles as it did before the second existed. When glslang reports a
@@ -1867,46 +1911,56 @@ impl ShaderCompiler {
                 .compile_into_spirv(&widened, kind, &name, entry, Some(&o))
                 .ok()
         };
-        let compile_fixed = || {
-            let fixed = fxc_compatible(&expanded, inout_parameters::Scope::Bools);
-            self.compiler
-                .compile_into_spirv(&fixed, kind, &name, entry, Some(&o))
-                .or_else(|e| {
-                    if let Some(artifact) = compile_with_truncation(&fixed, &e) {
+        let handle_fixed_error =
+            |fixed: &str, e: shaderc::Error| -> Result<shaderc::CompilationArtifact> {
+                if let Some(artifact) = compile_with_truncation(fixed, &e) {
+                    return Ok(artifact);
+                }
+                let all = fxc_compatible_detail(&expanded, inout_parameters::Scope::All).text;
+                if all.as_ref() == fixed {
+                    dump_failed(fixed, &name, kind);
+                    return Err(anyhow!("{}: {e}", stage_name(kind)));
+                }
+                self.compiler
+                .compile_into_spirv(&all, kind, &name, entry, Some(&o))
+                .or_else(|retried| {
+                    if let Some(artifact) = compile_with_truncation(&all, &retried) {
                         return Ok(artifact);
                     }
-                    let all = fxc_compatible(&expanded, inout_parameters::Scope::All);
-                    if all == fixed {
-                        dump_failed(&fixed, &name, kind);
-                        return Err(anyhow!("{}: {e}", stage_name(kind)));
-                    }
-                    self.compiler
-                        .compile_into_spirv(&all, kind, &name, entry, Some(&o))
-                        .or_else(|retried| {
-                            if let Some(artifact) = compile_with_truncation(&all, &retried) {
-                                return Ok(artifact);
-                            }
-                            dump_failed(&fixed, &name, kind);
-                            dump_failed(&all, &format!("{name}.inout"), kind);
-                            Err(anyhow!(
-                                "{}: {e}; with every scalar and vector `inout` parameter split: {retried}",
-                                stage_name(kind)
-                            ))
-                        })
+                    dump_failed(fixed, &name, kind);
+                    dump_failed(&all, &format!("{name}.inout"), kind);
+                    Err(anyhow!(
+                        "{}: {e}; with every scalar and vector `inout` parameter split: {retried}",
+                        stage_name(kind)
+                    ))
                 })
-        };
+            };
         let crashes = exponents::calls_frexp(&expanded) || inout_parameters::splits(&expanded);
-        let prefer_fixed = buffer_members::has_rw_texture_member(&expanded);
+        let fixed_bools = fxc_compatible_detail(&expanded, inout_parameters::Scope::Bools);
+        let fixed_is_same_as_source =
+            !did_shaderc_preprocess && matches!(fixed_bools.text, std::borrow::Cow::Borrowed(_));
+        let prefer_fixed =
+            fixed_bools.must_rewrite || buffer_members::has_rw_texture_member(&expanded);
         let artifact = if crashes {
-            compile_fixed()?
+            self.compiler
+                .compile_into_spirv(&fixed_bools.text, kind, &name, entry, Some(&o))
+                .or_else(|e| handle_fixed_error(&fixed_bools.text, e))?
         } else if prefer_fixed {
-            match compile_fixed() {
+            match self
+                .compiler
+                .compile_into_spirv(&fixed_bools.text, kind, &name, entry, Some(&o))
+                .or_else(|e| handle_fixed_error(&fixed_bools.text, e))
+            {
                 Ok(artifact) => artifact,
                 Err(fixed_err) => self
                     .compiler
                     .compile_into_spirv(source, kind, &name, entry, Some(&o))
                     .map_err(|_| fixed_err)?,
             }
+        } else if fixed_is_same_as_source {
+            self.compiler
+                .compile_into_spirv(source, kind, &name, entry, Some(&o))
+                .or_else(|e| handle_fixed_error(source, e))?
         } else {
             match self
                 .compiler
@@ -1915,7 +1969,10 @@ impl ShaderCompiler {
                 Ok(artifact) => artifact,
                 // Code FXC (Unity's compiler) accepts and glslang does not: compile again with
                 // the macros expanded and those constructs rewritten.
-                Err(_) => compile_fixed()?,
+                Err(_) => self
+                    .compiler
+                    .compile_into_spirv(&fixed_bools.text, kind, &name, entry, Some(&o))
+                    .or_else(|e| handle_fixed_error(&fixed_bools.text, e))?,
             }
         };
         Ok(artifact.as_binary().to_vec())
@@ -2396,24 +2453,75 @@ const FRAMEBUFFER_INPUT_MACROS: &[&str] = &[
 /// arguments converted to scalar and vector `inout` parameters ([`inout_parameters`]),
 /// functions declared to return a `const` value ([`plain_returns`]), structs declared without
 /// members ([`empty_structs`]).
-fn fxc_compatible(source: &str, inout: inout_parameters::Scope) -> String {
+/// Whether `source` still contains comments, line continuations, or preprocessor directives
+/// other than `#pragma` (such as raw HLSL passed directly in tests) and therefore needs
+/// shaderc's C++ preprocessor before FXC-compatibility rewrites.
+fn needs_shaderc_preprocess(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut line_start = true;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            line_start = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && matches!(bytes.get(i + 1), Some(b'\n' | b'\r')) {
+            return true;
+        }
+        if b == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
+            return true;
+        }
+        if line_start {
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            line_start = false;
+            if b == b'#' {
+                let rest = source[i + 1..].trim_start_matches([' ', '\t']);
+                let is_pragma = rest
+                    .strip_prefix("pragma")
+                    .is_some_and(|after| after.is_empty() || !is_ident_byte(after.as_bytes()[0]));
+                if !is_pragma {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+struct FxcRewrite<'a> {
+    text: std::borrow::Cow<'a, str>,
+    /// True when a pass modified a construct that glslang rejects or miscompiles without the
+    /// rewrite, so compiling the rewritten source first avoids a wasted failing compile.
+    must_rewrite: bool,
+}
+
+fn fxc_compatible_detail<'a>(source: &'a str, inout: inout_parameters::Scope) -> FxcRewrite<'a> {
     use std::borrow::Cow;
     let mut text = Cow::Borrowed(source);
     let mut toks: Option<Vec<scopes::Token>> = None;
+    let mut must_rewrite = false;
 
     if text.contains("inout") && (inout == inout_parameters::Scope::All || text.contains("bool")) {
         let t = toks.get_or_insert_with(|| scopes::tokens(&text));
         if let Some(next) = inout_parameters::inout_parameters_with_tokens(&text, t, inout) {
             text = Cow::Owned(next);
             toks = None;
+            must_rewrite = true;
         }
     }
-    scopes::flatten_scopes_with_tokens(&mut text, &mut toks);
+    must_rewrite |= scopes::flatten_scopes_with_tokens(&mut text, &mut toks);
     if text.contains("struct") {
         let t = toks.get_or_insert_with(|| scopes::tokens(&text));
         if let Some(next) = opaque_members::opaque_members_with_tokens(&text, t) {
             text = Cow::Owned(next);
             toks = None;
+            must_rewrite = true;
         }
     }
     if text.contains("const") {
@@ -2428,30 +2536,39 @@ fn fxc_compatible(source: &str, inout: inout_parameters::Scope) -> String {
         if let Some(next) = buffer_parameters::buffer_parameters_with_tokens(&text, t) {
             text = Cow::Owned(next);
             toks = None;
+            must_rewrite = true;
         }
     }
     drop(toks);
 
     macro_rules! apply_cow {
-        ($func:path) => {
+        ($func:path, $required:expr) => {
             if let Cow::Owned(next) = $func(&text) {
                 text = Cow::Owned(next);
+                if $required {
+                    must_rewrite = true;
+                }
             }
         };
     }
 
-    apply_cow!(exponents::exponent_calls_cow);
-    apply_cow!(matrix_swizzles::matrix_swizzles_cow);
-    apply_cow!(half_literals_cow);
-    apply_cow!(drop_duplicate_overloads_cow);
-    apply_cow!(drop_empty_declarations_cow);
-    apply_cow!(rename_type_semantics_cow);
-    apply_cow!(flat_bool_varyings_cow);
-    apply_cow!(constructor_statements_cow);
-    apply_cow!(writable_globals_cow);
-    apply_cow!(buffer_members::buffer_members_cow);
-    apply_cow!(empty_structs::empty_structs_cow);
-    text.into_owned()
+    apply_cow!(exponents::exponent_calls_cow, true);
+    apply_cow!(matrix_swizzles::matrix_swizzles_cow, true);
+    apply_cow!(half_literals_cow, false);
+    apply_cow!(drop_duplicate_overloads_cow, true);
+    apply_cow!(drop_empty_declarations_cow, false);
+    apply_cow!(rename_type_semantics_cow, true);
+    apply_cow!(flat_bool_varyings_cow, true);
+    apply_cow!(constructor_statements_cow, true);
+    apply_cow!(writable_globals_cow, true);
+    apply_cow!(buffer_members::buffer_members_cow, true);
+    apply_cow!(empty_structs::empty_structs_cow, false);
+    FxcRewrite { text, must_rewrite }
+}
+
+#[cfg(test)]
+fn fxc_compatible(source: &str, inout: inout_parameters::Scope) -> String {
+    fxc_compatible_detail(source, inout).text.into_owned()
 }
 
 /// Functions declared to return a `const` value (`const StripData GetStripData(uint i) {..}`,
@@ -8106,5 +8223,16 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         assert!(deduped.contains("float Foo(float x)"));
         assert!(!deduped.contains("half Foo(half x)"));
         assert!(deduped.contains("float Bar(float x)"));
+
+        // `needs_shaderc_preprocess` skips clean preprocessed HLSL (even with `#pragma pack_matrix`),
+        // but triggers for comments, line continuations, or non-`#pragma` directives.
+        assert!(!needs_shaderc_preprocess(
+            "#pragma pack_matrix(row_major)\nfloat4 V(float4 p : POSITION) : SV_POSITION { return p; }\n"
+        ));
+        assert!(needs_shaderc_preprocess("// comment\nfloat x;\n"));
+        assert!(needs_shaderc_preprocess("/* block */\nfloat x;\n"));
+        assert!(needs_shaderc_preprocess("#define X 1\nfloat x = X;\n"));
+        assert!(needs_shaderc_preprocess("#line 5\nfloat x;\n"));
+        assert!(needs_shaderc_preprocess("float x = 1 + \\\n2;\n"));
     }
 }

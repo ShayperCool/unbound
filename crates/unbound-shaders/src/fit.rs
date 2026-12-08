@@ -2110,7 +2110,16 @@ pub(crate) fn fit(
         None => crate::samplers::own_samplers(stage),
         Some(_) => Ok(stage.to_vec()),
     };
-    let (vertex, fragment) = (own(vertex)?, own(fragment)?);
+    let (vertex, fragment) = if named_samplers.is_none() {
+        let (v, f) = std::thread::scope(|s| {
+            let vh = s.spawn(|| own(vertex));
+            let f = own(fragment);
+            (vh.join().expect("vertex samplers thread panicked"), f)
+        });
+        (v?, f?)
+    } else {
+        (own(vertex)?, own(fragment)?)
+    };
     // Drawn as OpenGL shading language, a texture the program still samples through several
     // samplers has a variable for each, the same in both stages (OpenGL's combined units).
     // Other backends bind textures and samplers apart: a texture is one binding whatever
@@ -2123,18 +2132,32 @@ pub(crate) fn fit(
         }
         false => HashMap::new(),
     };
-    let per_sampler = |stage: &[u32]| crate::samplers::one_sampler_per_texture(stage, &primary);
-    let vertex = unify_int_signedness(&pad_array_elements(&align_uniform_members(
-        &strip_relaxed_precision(&per_sampler(&vertex)?),
-    )?)?)?;
-    let fragment = front_facing(&unify_int_signedness(&pad_array_elements(
-        &align_uniform_members(&strip_relaxed_precision(&per_sampler(&fragment)?))?,
-    )?)?)?;
-    let vertex_scan = scan(&vertex, Stage::Vertex)?;
-    let mut fragment_scan = scan(&fragment, Stage::Fragment)?;
-    fragment_scan.words = fragment_position_w(&fragment_scan.words)?;
-    let mut vertex = parse(&vertex_scan.words, clip).context("vertex program")?;
-    let mut fragment = parse(&fragment_scan.words, clip).context("fragment program")?;
+    let (v_parsed, f_parsed) = std::thread::scope(|s| {
+        let vh = s.spawn(|| -> Result<(Scanned, Module)> {
+            let v = unify_int_signedness(&pad_array_elements(&align_uniform_members(
+                &strip_relaxed_precision(&crate::samplers::one_sampler_per_texture(
+                    &vertex, &primary,
+                )?),
+            )?)?)?;
+            let vertex_scan = scan(&v, Stage::Vertex)?;
+            let module = parse(&vertex_scan.words, clip).context("vertex program")?;
+            Ok((vertex_scan, module))
+        });
+        let f_res = (|| -> Result<Module> {
+            let f = front_facing(&unify_int_signedness(&pad_array_elements(
+                &align_uniform_members(&strip_relaxed_precision(
+                    &crate::samplers::one_sampler_per_texture(&fragment, &primary)?,
+                ))?,
+            )?)?)?;
+            let mut fragment_scan = scan(&f, Stage::Fragment)?;
+            fragment_scan.words = fragment_position_w(&fragment_scan.words)?;
+            parse(&fragment_scan.words, clip).context("fragment program")
+        })();
+        let v_res = vh.join().expect("vertex SPIR-V parse thread panicked");
+        (v_res, f_res)
+    });
+    let (vertex_scan, mut vertex) = v_parsed?;
+    let mut fragment = f_parsed?;
     pad_fragment_outputs(&mut fragment);
     if opengl_shading_language {
         loads_no_compared_texture(&vertex)?;
@@ -2519,14 +2542,21 @@ pub(crate) fn fit(
         _ => layout.bindings.clone(),
     };
 
-    name_deep_expressions(&mut vertex);
-    name_deep_expressions(&mut fragment);
-    order_types(&mut vertex);
-    order_types(&mut fragment);
-    let vertex_wgsl = to_wgsl(&vertex).context("vertex program")?;
-    let fragment_wgsl = to_wgsl(&fragment).context("fragment program")?;
-    let vertex_entry = wgsl_entry(&vertex_wgsl, naga::ShaderStage::Vertex)?;
-    let fragment_entry = wgsl_entry(&fragment_wgsl, naga::ShaderStage::Fragment)?;
+    let (v_out, f_out) = std::thread::scope(|s| {
+        let vh = s.spawn(|| -> Result<(String, String)> {
+            name_deep_expressions(&mut vertex);
+            order_types(&mut vertex);
+            to_wgsl_with_entry(&vertex, naga::ShaderStage::Vertex).context("vertex program")
+        });
+        name_deep_expressions(&mut fragment);
+        order_types(&mut fragment);
+        let f_res =
+            to_wgsl_with_entry(&fragment, naga::ShaderStage::Fragment).context("fragment program");
+        let v_res = vh.join().expect("vertex WGSL thread panicked");
+        (v_res, f_res)
+    });
+    let (vertex_wgsl, vertex_entry) = v_out?;
+    let (fragment_wgsl, fragment_entry) = f_out?;
     Ok(Compiled {
         vertex: vertex_wgsl,
         fragment: fragment_wgsl,
@@ -2740,38 +2770,35 @@ fn block_name(module: &Module, g: &naga::GlobalVariable) -> String {
 
 /// Collects the names of uniform struct members actually read by any stage in `modules`.
 ///
-/// Compacts a temporary clone of each module so dead functions and unused global-variable
-/// expressions emitted by the SPIR-V frontend are pruned first. Any uniform global referenced
-/// outside a direct `AccessIndex` (such as a whole-block load, dynamic `Access`, or passing the
-/// block pointer to a call) conservatively marks all of its struct's members as read.
+/// Walks only functions reachable from entry points and expressions reachable from non-`Emit`
+/// statements, avoiding cloning and compacting each module. Any uniform global referenced outside
+/// a direct `AccessIndex` (such as a whole-block load, dynamic `Access`, or passing the block
+/// pointer to a call) conservatively marks all of its struct's members as read.
 fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
-    fn mark_global_in_block(
+    fn collect_block_roots(
         block: &naga::Block,
-        global_exprs: &HashMap<Handle<Expression>, Handle<naga::GlobalVariable>>,
-        all_read: &mut HashSet<Handle<naga::GlobalVariable>>,
+        roots: &mut Vec<Handle<Expression>>,
+        calls: &mut Vec<Handle<naga::Function>>,
+        hit_ray_pipeline: &mut bool,
     ) {
-        let check = |eh: Handle<Expression>,
-                     all_read: &mut HashSet<Handle<naga::GlobalVariable>>| {
-            if let Some(&g) = global_exprs.get(&eh) {
-                all_read.insert(g);
-            }
-        };
         for stmt in block.iter() {
             match stmt {
-                naga::Statement::Block(b) => mark_global_in_block(b, global_exprs, all_read),
+                naga::Statement::Block(b) => {
+                    collect_block_roots(b, roots, calls, hit_ray_pipeline);
+                }
                 naga::Statement::If {
                     condition,
                     accept,
                     reject,
                 } => {
-                    check(*condition, all_read);
-                    mark_global_in_block(accept, global_exprs, all_read);
-                    mark_global_in_block(reject, global_exprs, all_read);
+                    roots.push(*condition);
+                    collect_block_roots(accept, roots, calls, hit_ray_pipeline);
+                    collect_block_roots(reject, roots, calls, hit_ray_pipeline);
                 }
                 naga::Statement::Switch { selector, cases } => {
-                    check(*selector, all_read);
+                    roots.push(*selector);
                     for c in cases {
-                        mark_global_in_block(&c.body, global_exprs, all_read);
+                        collect_block_roots(&c.body, roots, calls, hit_ray_pipeline);
                     }
                 }
                 naga::Statement::Loop {
@@ -2779,20 +2806,20 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
                     continuing,
                     break_if,
                 } => {
-                    mark_global_in_block(body, global_exprs, all_read);
-                    mark_global_in_block(continuing, global_exprs, all_read);
+                    collect_block_roots(body, roots, calls, hit_ray_pipeline);
+                    collect_block_roots(continuing, roots, calls, hit_ray_pipeline);
                     if let Some(b) = break_if {
-                        check(*b, all_read);
+                        roots.push(*b);
                     }
                 }
                 naga::Statement::Return { value } => {
                     if let Some(v) = value {
-                        check(*v, all_read);
+                        roots.push(*v);
                     }
                 }
                 naga::Statement::Store { pointer, value } => {
-                    check(*pointer, all_read);
-                    check(*value, all_read);
+                    roots.push(*pointer);
+                    roots.push(*value);
                 }
                 naga::Statement::ImageStore {
                     image,
@@ -2800,17 +2827,20 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
                     array_index,
                     value,
                 } => {
-                    check(*image, all_read);
-                    check(*coordinate, all_read);
+                    roots.push(*image);
+                    roots.push(*coordinate);
                     if let Some(a) = array_index {
-                        check(*a, all_read);
+                        roots.push(*a);
                     }
-                    check(*value, all_read);
+                    roots.push(*value);
                 }
-                naga::Statement::Call { arguments, .. } => {
-                    for &arg in arguments {
-                        check(arg, all_read);
-                    }
+                naga::Statement::Call {
+                    function,
+                    arguments,
+                    ..
+                } => {
+                    calls.push(*function);
+                    roots.extend_from_slice(arguments);
                 }
                 naga::Statement::Atomic {
                     pointer,
@@ -2818,34 +2848,34 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
                     fun,
                     ..
                 } => {
-                    check(*pointer, all_read);
-                    check(*value, all_read);
+                    roots.push(*pointer);
+                    roots.push(*value);
                     if let naga::AtomicFunction::Exchange { compare: Some(cmp) } = fun {
-                        check(*cmp, all_read);
+                        roots.push(*cmp);
                     }
                 }
-                naga::Statement::WorkGroupUniformLoad { pointer, .. } => check(*pointer, all_read),
+                naga::Statement::WorkGroupUniformLoad { pointer, .. } => roots.push(*pointer),
                 naga::Statement::RayQuery { query, fun } => {
-                    check(*query, all_read);
+                    roots.push(*query);
                     if let naga::RayQueryFunction::Initialize {
                         acceleration_structure,
                         descriptor,
                     } = fun
                     {
-                        check(*acceleration_structure, all_read);
-                        check(*descriptor, all_read);
+                        roots.push(*acceleration_structure);
+                        roots.push(*descriptor);
                     }
                 }
                 naga::Statement::SubgroupBallot { predicate, .. } => {
                     if let Some(p) = predicate {
-                        check(*p, all_read);
+                        roots.push(*p);
                     }
                 }
                 naga::Statement::SubgroupCollectiveOperation { argument, .. } => {
-                    check(*argument, all_read)
+                    roots.push(*argument);
                 }
                 naga::Statement::SubgroupGather { argument, mode, .. } => {
-                    check(*argument, all_read);
+                    roots.push(*argument);
                     match mode {
                         naga::GatherMode::BroadcastFirst => {}
                         naga::GatherMode::Broadcast(i)
@@ -2853,7 +2883,7 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
                         | naga::GatherMode::ShuffleDown(i)
                         | naga::GatherMode::ShuffleUp(i)
                         | naga::GatherMode::ShuffleXor(i)
-                        | naga::GatherMode::QuadBroadcast(i) => check(*i, all_read),
+                        | naga::GatherMode::QuadBroadcast(i) => roots.push(*i),
                         naga::GatherMode::QuadSwap(_) => {}
                     }
                 }
@@ -2864,18 +2894,18 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
                     value,
                     fun,
                 } => {
-                    check(*image, all_read);
-                    check(*coordinate, all_read);
+                    roots.push(*image);
+                    roots.push(*coordinate);
                     if let Some(a) = array_index {
-                        check(*a, all_read);
+                        roots.push(*a);
                     }
-                    check(*value, all_read);
+                    roots.push(*value);
                     if let naga::AtomicFunction::Exchange { compare: Some(cmp) } = fun {
-                        check(*cmp, all_read);
+                        roots.push(*cmp);
                     }
                 }
                 naga::Statement::RayPipelineFunction(_) => {
-                    all_read.extend(global_exprs.values().copied());
+                    *hit_ray_pipeline = true;
                 }
                 naga::Statement::Emit(_)
                 | naga::Statement::Break
@@ -2894,7 +2924,7 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
                 f(*base);
                 f(*index);
             }
-            Expression::AccessIndex { .. } => {}
+            Expression::AccessIndex { base, .. } => f(*base),
             Expression::Splat { value, .. } => f(*value),
             Expression::Swizzle { vector, .. } => f(*vector),
             Expression::Compose { components, .. } => {
@@ -3013,50 +3043,89 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
 
     let mut read_names: HashSet<String> = HashSet::new();
     for &module in modules {
-        let mut compact = module.clone();
-        naga::compact::compact(&mut compact, naga::compact::KeepUnused::No);
         let mut member_reads: HashMap<Handle<naga::GlobalVariable>, HashSet<u32>> = HashMap::new();
         let mut all_read: HashSet<Handle<naga::GlobalVariable>> = HashSet::new();
+        let mut worklist: Vec<Handle<Expression>> = Vec::new();
+        let mut expr_seen: Vec<bool> = Vec::new();
 
-        for func in compact
-            .functions
-            .iter()
-            .map(|(_, f)| f)
-            .chain(compact.entry_points.iter().map(|e| &e.function))
-        {
-            let mut global_exprs: HashMap<Handle<Expression>, Handle<naga::GlobalVariable>> =
-                HashMap::new();
-            for (eh, expr) in func.expressions.iter() {
-                if let Expression::GlobalVariable(g) = *expr
-                    && compact.global_variables[g].space == AddressSpace::Uniform
-                {
-                    global_exprs.insert(eh, g);
+        let mut scan_func = |func: &naga::Function, out_calls: &mut Vec<Handle<naga::Function>>| {
+            worklist.clear();
+            let mut hit_ray = false;
+            collect_block_roots(&func.body, &mut worklist, out_calls, &mut hit_ray);
+            if hit_ray {
+                for (_, expr) in func.expressions.iter() {
+                    if let Expression::GlobalVariable(g) = *expr
+                        && module.global_variables[g].space == AddressSpace::Uniform
+                    {
+                        all_read.insert(g);
+                    }
                 }
             }
-            if global_exprs.is_empty() {
+            let has_uniform_global = func.expressions.iter().any(|(_, expr)| {
+                matches!(
+                    *expr,
+                    Expression::GlobalVariable(g)
+                        if module.global_variables[g].space == AddressSpace::Uniform
+                )
+            });
+            if !has_uniform_global {
+                return;
+            }
+            expr_seen.clear();
+            expr_seen.resize(func.expressions.len(), false);
+            while let Some(eh) = worklist.pop() {
+                let idx = eh.index();
+                if expr_seen[idx] {
+                    continue;
+                }
+                expr_seen[idx] = true;
+                match &func.expressions[eh] {
+                    Expression::GlobalVariable(g)
+                        if module.global_variables[*g].space == AddressSpace::Uniform =>
+                    {
+                        all_read.insert(*g);
+                    }
+                    Expression::AccessIndex { base, index } => {
+                        if let Expression::GlobalVariable(g) = func.expressions[*base]
+                            && module.global_variables[g].space == AddressSpace::Uniform
+                        {
+                            member_reads.entry(g).or_default().insert(*index);
+                        } else if !expr_seen[base.index()] {
+                            worklist.push(*base);
+                        }
+                    }
+                    other => {
+                        visit_non_field_access_children(other, |child| {
+                            if !expr_seen[child.index()] {
+                                worklist.push(child);
+                            }
+                        });
+                    }
+                }
+            }
+        };
+
+        let mut pending_calls: Vec<Handle<naga::Function>> = Vec::new();
+        let mut visited_funcs = vec![false; module.functions.len()];
+        for ep in &module.entry_points {
+            scan_func(&ep.function, &mut pending_calls);
+        }
+        let mut cursor = 0usize;
+        while cursor < pending_calls.len() {
+            let fh = pending_calls[cursor];
+            cursor += 1;
+            if visited_funcs[fh.index()] {
                 continue;
             }
-            for (_, expr) in func.expressions.iter() {
-                if let Expression::AccessIndex { base, index } = *expr {
-                    if let Some(&g) = global_exprs.get(&base) {
-                        member_reads.entry(g).or_default().insert(index);
-                    }
-                } else {
-                    visit_non_field_access_children(expr, |child| {
-                        if let Some(&g) = global_exprs.get(&child) {
-                            all_read.insert(g);
-                        }
-                    });
-                }
-            }
-            mark_global_in_block(&func.body, &global_exprs, &mut all_read);
+            visited_funcs[fh.index()] = true;
+            scan_func(&module.functions[fh], &mut pending_calls);
         }
 
-        for (g_handle, g) in compact.global_variables.iter() {
+        for (g_handle, g) in module.global_variables.iter() {
             if g.space != AddressSpace::Uniform {
                 continue;
             }
-            let TypeInner::Struct { members, .. } = &compact.types[g.ty].inner else {
+            let TypeInner::Struct { members, .. } = &module.types[g.ty].inner else {
                 continue;
             };
             if all_read.contains(&g_handle) {
@@ -4109,8 +4178,18 @@ fn name_deep_expressions(module: &mut Module) {
     fn name(function: &mut naga::Function) {
         let mut depth: Vec<u32> = Vec::with_capacity(function.expressions.len());
         for (handle, expression) in function.expressions.iter() {
-            let children: Vec<Handle<Expression>> = match *expression {
-                Expression::Binary { left, right, .. } => vec![left, right],
+            let mut max_child: Option<u32> = None;
+            let mut consider = |c: Handle<Expression>| {
+                if c.index() < depth.len() && !function.named_expressions.contains_key(&c) {
+                    let cd = depth[c.index()];
+                    max_child = Some(max_child.map_or(cd, |m| m.max(cd)));
+                }
+            };
+            match *expression {
+                Expression::Binary { left, right, .. } => {
+                    consider(left);
+                    consider(right);
+                }
                 Expression::Unary { expr, .. }
                 | Expression::As { expr, .. }
                 | Expression::Load { pointer: expr }
@@ -4118,33 +4197,46 @@ fn name_deep_expressions(module: &mut Module) {
                 | Expression::Swizzle { vector: expr, .. }
                 | Expression::AccessIndex { base: expr, .. }
                 | Expression::Derivative { expr, .. }
-                | Expression::Relational { argument: expr, .. } => vec![expr],
-                Expression::Access { base, index } => vec![base, index],
+                | Expression::Relational { argument: expr, .. } => consider(expr),
+                Expression::Access { base, index } => {
+                    consider(base);
+                    consider(index);
+                }
                 Expression::Select {
                     condition,
                     accept,
                     reject,
-                } => vec![condition, accept, reject],
+                } => {
+                    consider(condition);
+                    consider(accept);
+                    consider(reject);
+                }
                 Expression::Math {
                     arg,
                     arg1,
                     arg2,
                     arg3,
                     ..
-                } => [Some(arg), arg1, arg2, arg3]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
-                Expression::Compose { ref components, .. } => components.clone(),
-                _ => Vec::new(),
-            };
-            let named = |h: Handle<Expression>| function.named_expressions.contains_key(&h);
-            let d = children
-                .iter()
-                .filter(|c| c.index() < depth.len() && !named(**c))
-                .map(|c| depth[c.index()])
-                .max()
-                .map_or(0, |d| d + 1);
+                } => {
+                    consider(arg);
+                    if let Some(a) = arg1 {
+                        consider(a);
+                    }
+                    if let Some(a) = arg2 {
+                        consider(a);
+                    }
+                    if let Some(a) = arg3 {
+                        consider(a);
+                    }
+                }
+                Expression::Compose { ref components, .. } => {
+                    for &c in components {
+                        consider(c);
+                    }
+                }
+                _ => {}
+            }
+            let d = max_child.map_or(0, |m| m + 1);
             if d >= EVERY && !expression.needs_pre_emit() {
                 function
                     .named_expressions
@@ -4314,7 +4406,7 @@ fn fitted_capabilities() -> naga::valid::Capabilities {
 
 /// WGSL for a fitted module, checked by reading it back: validation, and the uniform block at
 /// the offsets the uniforms are filled at.
-fn to_wgsl(module: &Module) -> Result<String> {
+fn to_wgsl_checked(module: &Module) -> Result<(String, Module)> {
     let info =
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), fitted_capabilities())
             .validate(module)
@@ -4354,7 +4446,23 @@ fn to_wgsl(module: &Module) -> Result<String> {
             }
         }
     }
-    Ok(wgsl)
+    Ok((wgsl, back))
+}
+
+#[cfg(test)]
+fn to_wgsl(module: &Module) -> Result<String> {
+    to_wgsl_checked(module).map(|(wgsl, _)| wgsl)
+}
+
+fn to_wgsl_with_entry(module: &Module, stage: naga::ShaderStage) -> Result<(String, String)> {
+    let (wgsl, back) = to_wgsl_checked(module)?;
+    let entry = back
+        .entry_points
+        .iter()
+        .find(|e| e.stage == stage)
+        .map(|e| e.name.clone())
+        .ok_or_else(|| anyhow!("no {stage:?} entry point in emitted WGSL"))?;
+    Ok((wgsl, entry))
 }
 
 /// Integer varyings (vertex outputs and fragment inputs at locations) interpolate flat, as HLSL
@@ -4719,8 +4827,7 @@ pub(crate) fn without_depth_output(wgsl: &str) -> Result<Option<(String, String)
             false => Rewrap::Keep,
         }
     });
-    let wgsl = to_wgsl(&module)?;
-    let entry = wgsl_entry(&wgsl, naga::ShaderStage::Fragment)?;
+    let (wgsl, entry) = to_wgsl_with_entry(&module, naga::ShaderStage::Fragment)?;
     Ok(Some((wgsl, entry)))
 }
 
@@ -5006,5 +5113,27 @@ mod tests {
         assert_eq!(l.binding("$Global"), Some(1));
         assert_eq!(l.bindings[1].size, 70000);
         assert_eq!(l.bindings[1].offset, 256);
+    }
+
+    #[test]
+    fn read_uniform_names_matches_compacted_module() {
+        let wgsl = "
+            struct Globals {
+                used_a: vec4<f32>,
+                dead_b: vec4<f32>,
+                via_helper: vec4<f32>,
+            }
+            @group(0) @binding(0) var<uniform> g: Globals;
+            fn live_helper() -> vec4<f32> { return g.via_helper; }
+            fn dead_helper() -> vec4<f32> { return g.dead_b; }
+            @fragment fn main() -> @location(0) vec4<f32> {
+                return g.used_a + live_helper();
+            }
+        ";
+        let module = naga::front::wgsl::parse_str(wgsl).unwrap();
+        let reads = read_uniform_names(&[&module]);
+        assert!(reads.contains("used_a"));
+        assert!(reads.contains("via_helper"));
+        assert!(!reads.contains("dead_b"));
     }
 }
