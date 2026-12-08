@@ -3,12 +3,43 @@
 //! calls all become these commands; the renderer keeps their state (target, viewport, matrices,
 //! global properties and keywords) from one command to the next, across submissions and frames.
 //!
-//! Encoding (little endian), one command after another: `u8 opcode` and its fields. Strings are
-//! `u32 length` and UTF-8 bytes; matrices are 16 `f32`s, column-major as Unity's `Matrix4x4`.
-use crate::render_protocol::{handle, owned::PropertyValue};
+//! Encoding (little endian), one command after another: `u8 opcode` and its fields. Repeated
+//! names (property names, keywords, pass tags, pipeline tags, compute paths/kernels) are defined
+//! once per stream via [`op::DEFINE_STRING`] (`u32 id`, `u32 utf8_len`, UTF-8 bytes) and referenced
+//! by their `u32` stream-local ID; matrices are 16 `f32`s, column-major as Unity's `Matrix4x4`.
+use crate::render_protocol::{PropName, handle, owned::PropertyValue};
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// A texture handle meaning "none" (no depth attachment).
 pub const NO_TEXTURE: u64 = u64::MAX;
+
+/// A contiguous `[start, start + len)` slice inside one of [`CommandBatch`]'s flat arenas.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArenaRange {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl ArenaRange {
+    pub const EMPTY: ArenaRange = ArenaRange { start: 0, len: 0 };
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    fn as_usize_range(self) -> std::ops::Range<usize> {
+        let start = self.start as usize;
+        start..start + self.len as usize
+    }
+}
 
 /// `Clear` flags.
 pub mod clear {
@@ -85,7 +116,7 @@ impl DrawTint {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Draw {
     pub mesh: u64,
     pub submesh: i32,
@@ -106,8 +137,9 @@ pub struct Draw {
     pub raw_winding: bool,
     /// A model reflection already baked into the submitted vertices.
     pub flip_winding: bool,
-    /// Per-draw properties over the material's (`MaterialPropertyBlock`).
-    pub properties: Vec<(String, PropertyValue)>,
+    /// Per-draw properties over the material's (`MaterialPropertyBlock`), stored in
+    /// [`CommandBatch::properties`].
+    pub properties: ArenaRange,
 }
 
 /// Mesh-owned GPU streams and the layout used to translate them for drawing.
@@ -175,17 +207,19 @@ pub mod state_mask {
     pub const ENGINE_STENCIL: u32 = 32;
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Dispatch {
     /// The `.compute` file, as the engine's working directory sees it.
-    pub file: String,
-    pub kernel: String,
-    pub keywords: Vec<String>,
+    pub file: PropName,
+    pub kernel: PropName,
+    /// Keyword names stored in [`CommandBatch::names`].
+    pub keywords: ArenaRange,
     pub groups: [u32; 3],
     /// The thread group counts read on the GPU instead: three `u32`s of a buffer (its handle)
     /// at a byte offset (`ComputeShader.DispatchIndirect`, render protocol 7).
     pub indirect: Option<(u64, u32)>,
-    pub properties: Vec<(String, PropertyValue)>,
+    /// Dispatch properties stored in [`CommandBatch::properties`].
+    pub properties: ArenaRange,
 }
 
 /// [`Draw::pass`]: the passes the built-in forward renderer draws.
@@ -196,7 +230,7 @@ pub const ALL_PASSES: i32 = -2;
 pub const TAGGED_PASSES: i32 = -3;
 
 /// A BatchRendererGroup draw's DOTS instancing state ([`Command::DotsDraw`]).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct DotsDraw {
     /// What the shader library reads of the draw from the `z` and `w` of the first four visible
     /// instance elements, in that order: the rendering layer mask, the DOTS instancing flags
@@ -208,9 +242,8 @@ pub struct DotsDraw {
     /// `unity_DOTSInstancing_IndirectInstanceVisibility` with bit 31 set, which the shader library
     /// reads from the first visible instance element's `y`; 0 for a direct command.
     pub indirect: u32,
-    /// The visible instances' indices in the batch, one per instance drawn (none for an indirect
-    /// command, whose instance count the arguments buffer gives).
-    pub visible: Vec<u32>,
+    /// The visible instances' indices in the batch, stored in [`CommandBatch::visible`].
+    pub visible: ArenaRange,
 }
 
 /// The instances one draw takes: the length of the visible instance array DOTS instancing
@@ -264,14 +297,15 @@ pub enum Command {
     EndFrame,
     /// Draws go into `color` (0: the screen; [`NO_TEXTURE`]: nowhere, as a None target binds
     /// nothing) and `depth` (0: the color target's own depth buffer, [`NO_TEXTURE`]: none), and
-    /// into `extra` colors at the next outputs (multiple render targets: a fragment program's
-    /// SV_Target1, ...). The viewport becomes the whole target.
+    /// into `extra` colors (stored in [`CommandBatch::targets`]) at the next outputs (multiple
+    /// render targets: a fragment program's SV_Target1, ...). The viewport becomes the whole
+    /// target.
     SetTarget {
         color: u64,
         depth: u64,
         mip: i32,
         slice: i32,
-        extra: Vec<u64>,
+        extra: ArenaRange,
     },
     /// How the next `Draw` runs: `instances` instances, or with its counts read on the GPU from
     /// `args` (a buffer handle; 0: none) at `offset` — indexed (index count, instance count, first
@@ -341,15 +375,15 @@ pub enum Command {
         clip_planes: Option<[f32; 2]>,
     },
     /// A global shader property (`Shader.SetGlobal*`).
-    Global(String, PropertyValue),
+    Global(PropName, PropertyValue),
     /// A global shader keyword on or off.
-    Keyword(String, bool),
+    Keyword(PropName, bool),
     /// The active render pipeline's tag (`Shader.globalRenderPipeline`, empty for the built-in
     /// one): materials draw with the first SubShader whose `RenderPipeline` tag is it or absent.
-    RenderPipeline(String),
-    /// The `LightMode` tags that [`Draw`]s with pass [`TAGGED_PASSES`] draw the passes of, in
-    /// order (an untagged pass is `SRPDefaultUnlit`).
-    PassTags(Vec<String>),
+    RenderPipeline(PropName),
+    /// The `LightMode` tags (stored in [`CommandBatch::names`]) that [`Draw`]s with pass
+    /// [`TAGGED_PASSES`] draw the passes of, in order (an untagged pass is `SRPDefaultUnlit`).
+    PassTags(ArenaRange),
     /// `CommandBuffer.SetGlobalDepthBias`: depth bias units and slope factor added to every
     /// draw's `Offset` until changed (reset each frame).
     DepthBias {
@@ -387,7 +421,7 @@ pub enum Command {
     /// Signals a GPU graphics fence sequence (`GraphicsFence` / `CommandBuffer.CreateGraphicsFence`)
     /// in stream order once every earlier GPU command has completed on the device queue.
     SignalFence(u64),
-    Draw(Box<Draw>),
+    Draw(Draw),
     /// A buffer (GraphicsBuffer, ComputeBuffer) of `size` bytes, zeroed; [`buffer`] usage flags.
     MeshBuffers(Box<MeshBuffers>),
     CreateBuffer {
@@ -395,11 +429,11 @@ pub enum Command {
         size: u64,
         usage: u32,
     },
-    /// Bytes written into a buffer at an offset.
+    /// Bytes written into a buffer at an offset, stored in [`CommandBatch::bytes`].
     BufferData {
         handle: u64,
         offset: u64,
-        data: Vec<u8>,
+        data: ArenaRange,
     },
     ReleaseBuffer(u64),
     /// Copies `size` bytes from one buffer to another (`Graphics.CopyBuffer`, render protocol 7).
@@ -425,7 +459,7 @@ pub enum Command {
     },
     /// Runs a compute kernel of a `.compute` file over thread groups, with the dispatch's
     /// properties (uniform values, buffers, textures, RW texture mips) over the global ones.
-    Dispatch(Box<Dispatch>),
+    Dispatch(Dispatch),
     /// Copies texels: a rectangle (x, y, width, height; a negative width: the whole level) of a
     /// slice and mip of `source` to `destination` at (x, y).
     CopyTexture {
@@ -489,6 +523,293 @@ pub enum PluginCall {
     },
 }
 
+/// A decoded rendering command batch owning flat arenas for variable-length command payloads.
+///
+/// Backing vectors are recycled across frames through a bounded pool when dropped, avoiding
+/// per-command heap allocations on the game thread and corresponding remote frees on the render
+/// thread in steady state.
+#[derive(Default)]
+pub struct CommandBatch {
+    commands: Vec<Command>,
+    properties: Vec<(PropName, PropertyValue)>,
+    names: Vec<PropName>,
+    visible: Vec<u32>,
+    targets: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+struct PooledStorage {
+    commands: Vec<Command>,
+    properties: Vec<(PropName, PropertyValue)>,
+    names: Vec<PropName>,
+    visible: Vec<u32>,
+    targets: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+const MAX_POOLED_BATCHES: usize = 8;
+const MAX_POOL_COMMANDS: usize = 65_536;
+const MAX_POOL_PROPERTIES: usize = 262_144;
+const MAX_POOL_NAMES: usize = 8_192;
+const MAX_POOL_VISIBLE: usize = 65_536;
+const MAX_POOL_TARGETS: usize = 1_024;
+const MAX_POOL_BYTES: usize = 4 * 1024 * 1024;
+
+fn batch_pool() -> &'static Mutex<Vec<PooledStorage>> {
+    static POOL: OnceLock<Mutex<Vec<PooledStorage>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_POOLED_BATCHES)))
+}
+
+impl CommandBatch {
+    /// Creates an empty batch without touching the recycling pool.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquires a recycled batch from the pool (or an empty one if none is cached).
+    pub fn acquire() -> Self {
+        let pooled = batch_pool().lock().unwrap_or_else(|e| e.into_inner()).pop();
+        match pooled {
+            Some(s) => Self {
+                commands: s.commands,
+                properties: s.properties,
+                names: s.names,
+                visible: s.visible,
+                targets: s.targets,
+                bytes: s.bytes,
+            },
+            None => Self::new(),
+        }
+    }
+
+    #[inline]
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    #[inline]
+    pub fn properties(&self, range: ArenaRange) -> &[(PropName, PropertyValue)] {
+        &self.properties[range.as_usize_range()]
+    }
+
+    #[inline]
+    pub fn names(&self, range: ArenaRange) -> &[PropName] {
+        &self.names[range.as_usize_range()]
+    }
+
+    #[inline]
+    pub fn visible(&self, range: ArenaRange) -> &[u32] {
+        &self.visible[range.as_usize_range()]
+    }
+
+    #[inline]
+    pub fn targets(&self, range: ArenaRange) -> &[u64] {
+        &self.targets[range.as_usize_range()]
+    }
+
+    #[inline]
+    pub fn bytes(&self, range: ArenaRange) -> &[u8] {
+        &self.bytes[range.as_usize_range()]
+    }
+
+    #[inline]
+    pub fn push(&mut self, command: Command) {
+        self.commands.push(command);
+    }
+
+    pub fn push_properties(
+        &mut self,
+        props: impl IntoIterator<Item = (PropName, PropertyValue)>,
+    ) -> ArenaRange {
+        let start = self.properties.len() as u32;
+        self.properties.extend(props);
+        let len = (self.properties.len() as u32) - start;
+        ArenaRange { start, len }
+    }
+
+    pub fn push_names(&mut self, names: impl IntoIterator<Item = PropName>) -> ArenaRange {
+        let start = self.names.len() as u32;
+        self.names.extend(names);
+        let len = (self.names.len() as u32) - start;
+        ArenaRange { start, len }
+    }
+
+    pub fn push_visible(&mut self, visible: &[u32]) -> ArenaRange {
+        let start = self.visible.len() as u32;
+        self.visible.extend_from_slice(visible);
+        ArenaRange {
+            start,
+            len: visible.len() as u32,
+        }
+    }
+
+    pub fn push_targets(&mut self, targets: &[u64]) -> ArenaRange {
+        let start = self.targets.len() as u32;
+        self.targets.extend_from_slice(targets);
+        ArenaRange {
+            start,
+            len: targets.len() as u32,
+        }
+    }
+
+    pub fn push_bytes(&mut self, data: &[u8]) -> ArenaRange {
+        let start = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(data);
+        ArenaRange {
+            start,
+            len: data.len() as u32,
+        }
+    }
+}
+
+impl std::ops::Deref for CommandBatch {
+    type Target = [Command];
+
+    #[inline]
+    fn deref(&self) -> &[Command] {
+        &self.commands
+    }
+}
+
+impl From<Vec<Command>> for CommandBatch {
+    fn from(commands: Vec<Command>) -> Self {
+        Self {
+            commands,
+            properties: Vec::new(),
+            names: Vec::new(),
+            visible: Vec::new(),
+            targets: Vec::new(),
+            bytes: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for CommandBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.commands, f)
+    }
+}
+
+impl PartialEq for CommandBatch {
+    fn eq(&self, other: &Self) -> bool {
+        if self.commands.len() != other.commands.len() {
+            return false;
+        }
+        self.commands
+            .iter()
+            .zip(&other.commands)
+            .all(|(a, b)| match (a, b) {
+                (
+                    Command::SetTarget {
+                        color: c1,
+                        depth: d1,
+                        mip: m1,
+                        slice: s1,
+                        extra: e1,
+                    },
+                    Command::SetTarget {
+                        color: c2,
+                        depth: d2,
+                        mip: m2,
+                        slice: s2,
+                        extra: e2,
+                    },
+                ) => {
+                    c1 == c2
+                        && d1 == d2
+                        && m1 == m2
+                        && s1 == s2
+                        && self.targets(*e1) == other.targets(*e2)
+                }
+                (Command::DotsDraw(d1), Command::DotsDraw(d2)) => {
+                    d1.header == d2.header
+                        && d1.window_offset == d2.window_offset
+                        && d1.window_size == d2.window_size
+                        && d1.indirect == d2.indirect
+                        && self.visible(d1.visible) == other.visible(d2.visible)
+                }
+                (Command::PassTags(t1), Command::PassTags(t2)) => {
+                    self.names(*t1) == other.names(*t2)
+                }
+                (Command::Draw(d1), Command::Draw(d2)) => {
+                    d1.mesh == d2.mesh
+                        && d1.submesh == d2.submesh
+                        && d1.material == d2.material
+                        && d1.pass == d2.pass
+                        && d1.model == d2.model
+                        && d1.color == d2.color
+                        && d1.tint == d2.tint
+                        && d1.main_texture == d2.main_texture
+                        && d1.clip == d2.clip
+                        && d1.raw_winding == d2.raw_winding
+                        && d1.flip_winding == d2.flip_winding
+                        && self.properties(d1.properties) == other.properties(d2.properties)
+                }
+                (
+                    Command::BufferData {
+                        handle: h1,
+                        offset: o1,
+                        data: d1,
+                    },
+                    Command::BufferData {
+                        handle: h2,
+                        offset: o2,
+                        data: d2,
+                    },
+                ) => h1 == h2 && o1 == o2 && self.bytes(*d1) == other.bytes(*d2),
+                (Command::Dispatch(d1), Command::Dispatch(d2)) => {
+                    d1.file == d2.file
+                        && d1.kernel == d2.kernel
+                        && d1.groups == d2.groups
+                        && d1.indirect == d2.indirect
+                        && self.names(d1.keywords) == other.names(d2.keywords)
+                        && self.properties(d1.properties) == other.properties(d2.properties)
+                }
+                _ => a == b,
+            })
+    }
+}
+
+impl Drop for CommandBatch {
+    fn drop(&mut self) {
+        if self.commands.capacity() == 0
+            && self.properties.capacity() == 0
+            && self.names.capacity() == 0
+            && self.visible.capacity() == 0
+            && self.targets.capacity() == 0
+            && self.bytes.capacity() == 0
+        {
+            return;
+        }
+        self.commands.clear();
+        self.properties.clear();
+        self.names.clear();
+        self.visible.clear();
+        self.targets.clear();
+        self.bytes.clear();
+        fn take_bounded<T>(v: &mut Vec<T>, max: usize) -> Vec<T> {
+            let taken = std::mem::take(v);
+            if taken.capacity() > max {
+                Vec::new()
+            } else {
+                taken
+            }
+        }
+        let storage = PooledStorage {
+            commands: take_bounded(&mut self.commands, MAX_POOL_COMMANDS),
+            properties: take_bounded(&mut self.properties, MAX_POOL_PROPERTIES),
+            names: take_bounded(&mut self.names, MAX_POOL_NAMES),
+            visible: take_bounded(&mut self.visible, MAX_POOL_VISIBLE),
+            targets: take_bounded(&mut self.targets, MAX_POOL_TARGETS),
+            bytes: take_bounded(&mut self.bytes, MAX_POOL_BYTES),
+        };
+        let mut pool = batch_pool().lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < MAX_POOLED_BATCHES {
+            pool.push(storage);
+        }
+    }
+}
+
 /// [`Command::Plugin`]'s kinds on the wire.
 mod plugin_kind {
     pub const EVENT: u8 = 0;
@@ -532,6 +853,7 @@ mod op {
     // Render protocol 9 (NativeApi 19).
     pub const COPY_DEPTH: u8 = 29;
     pub const MESH_INSTANCE: u8 = 30;
+    pub const MESH_BUFFERS: u8 = 31;
     pub const INSTANCE_MULTIPLIER: u8 = 32;
     // NativeApi 39.
     pub const RESOLVE_TEXTURE: u8 = 33;
@@ -555,7 +877,10 @@ mod op {
     pub const SIGNAL_FENCE: u8 = 42;
     // NativeApi 112.
     pub const COPY_TEXTURE_ALPHA: u8 = 43;
-    pub const MESH_BUFFERS: u8 = 31;
+    /// Stream-local string definition (`u32 id`, `u32 utf8_len`, UTF-8 bytes); IDs count densely
+    /// from `0` in each submitted stream and are referenced by `u32` in later commands of the same
+    /// stream.
+    pub const DEFINE_STRING: u8 = 44;
 }
 
 /// The sizes of a `DrawIndices` index on the wire: 16-bit indices, and 32-bit ones from render
@@ -588,14 +913,69 @@ mod kind {
     pub const ARRAY_REF: u8 = 9;
 }
 
+#[derive(Default)]
+struct ReaderScratch {
+    arrays: Vec<(u32, Arc<[f32]>)>,
+    string_table: Vec<PropName>,
+}
+
+thread_local! {
+    static READER_SCRATCH: RefCell<ReaderScratch> = RefCell::new(ReaderScratch::default());
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
     /// The stream's shared arrays, by id ([`kind::SHARED_ARRAY`]).
-    arrays: Vec<(u32, std::sync::Arc<[f32]>)>,
+    arrays: Vec<(u32, Arc<[f32]>)>,
+    /// The stream's interned names, by stream-local id ([`op::DEFINE_STRING`]; id 0 is always `""`).
+    string_table: Vec<PropName>,
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        self.arrays.clear();
+        self.string_table.clear();
+        let arrays = std::mem::take(&mut self.arrays);
+        let string_table = std::mem::take(&mut self.string_table);
+        let _ = READER_SCRATCH.try_with(|cell| {
+            if let Ok(mut scratch) = cell.try_borrow_mut() {
+                if arrays.capacity() <= 16_384 {
+                    scratch.arrays = arrays;
+                }
+                if string_table.capacity() <= 16_384 {
+                    scratch.string_table = string_table;
+                }
+            }
+        });
+    }
 }
 
 impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        let (arrays, mut string_table) = READER_SCRATCH
+            .try_with(|cell| {
+                if let Ok(mut scratch) = cell.try_borrow_mut() {
+                    (
+                        std::mem::take(&mut scratch.arrays),
+                        std::mem::take(&mut scratch.string_table),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                }
+            })
+            .unwrap_or_default();
+        // Stream-local id 0 is always the empty string.
+        string_table.push(PropName::EMPTY);
+        Self {
+            bytes,
+            at: 0,
+            arrays,
+            string_table,
+        }
+    }
+
+    #[inline]
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self.at.checked_add(n).filter(|&e| e <= self.bytes.len());
         let Some(end) = end else {
@@ -609,23 +989,32 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    #[inline]
     fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
     }
 
+    #[inline]
     fn u32(&mut self) -> Result<u32, String> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline]
     fn i32(&mut self) -> Result<i32, String> {
         Ok(self.u32()? as i32)
     }
 
+    #[inline]
     fn u64(&mut self) -> Result<u64, String> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
 
     /// A target's depth, or a single target's color: plain, or [`NO_TEXTURE`] for none.
+    #[inline]
     fn target_handle(&mut self, what: &str) -> Result<u64, String> {
         match self.u64()? {
             NO_TEXTURE => Ok(NO_TEXTURE),
@@ -633,55 +1022,89 @@ impl<'a> Reader<'a> {
         }
     }
 
+    #[inline]
     fn f32(&mut self) -> Result<f32, String> {
         Ok(f32::from_bits(self.u32()?))
     }
 
+    #[inline]
     fn floats<const N: usize>(&mut self) -> Result<[f32; N], String> {
-        let mut out = [0.0; N];
-        for v in &mut out {
-            *v = self.f32()?;
+        let bytes = self.take(N * 4)?;
+        let mut out = [0.0f32; N];
+        for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+            *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         Ok(out)
     }
 
-    fn string(&mut self) -> Result<String, String> {
+    fn define_string(&mut self) -> Result<(), String> {
+        let id = self.u32()?;
+        if id as usize != self.string_table.len() {
+            return Err(format!(
+                "string {id} defined where {} was next",
+                self.string_table.len()
+            ));
+        }
         let n = self.u32()? as usize;
-        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "a string is not UTF-8".into())
+        let raw = self.take(n)?;
+        let s = std::str::from_utf8(raw).map_err(|_| "a string is not UTF-8".to_string())?;
+        self.string_table.push(PropName::intern(s));
+        Ok(())
+    }
+
+    #[inline]
+    fn interned_string(&mut self) -> Result<PropName, String> {
+        let id = self.u32()?;
+        self.string_table
+            .get(id as usize)
+            .copied()
+            .ok_or_else(|| format!("string {id} is not defined in this stream"))
     }
 
     /// A texture handle used as itself (no element bits).
+    #[inline]
     fn texture(&mut self, what: &str) -> Result<u64, String> {
         handle::plain(self.u64()?, what)
     }
 
     /// An array's components per element and its floats.
-    fn array(&mut self) -> Result<(u32, std::sync::Arc<[f32]>), String> {
+    fn array(&mut self) -> Result<(u32, Arc<[f32]>), String> {
         let components = self.u32()?;
         let n = self.u32()? as usize;
         let bytes = self.take(n.checked_mul(4).ok_or("an array's length overflows")?)?;
         let data = bytes
             .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
         Ok((components, data))
     }
 
     /// A property; `sampled`: draw, global and compute texture bindings may name an element.
-    fn property(&mut self, sampled: bool) -> Result<(String, PropertyValue), String> {
-        let name = self.string()?;
+    #[inline]
+    fn property(&mut self, sampled: bool) -> Result<(PropName, PropertyValue), String> {
+        let name = self.interned_string()?;
         let value = match self.u8()? {
             kind::FLOAT => PropertyValue::Float(self.f32()?),
             kind::VECTOR => PropertyValue::Vector(self.floats()?),
             kind::TEXTURE => {
                 let raw = self.u64()?;
-                let what = format!("texture property `{name}`");
-                PropertyValue::Texture {
-                    handle: if sampled {
-                        handle::sampled(raw, &what)?
+                let handle = if sampled {
+                    if raw & handle::RESERVED & !handle::DEPTH_ELEMENT == 0
+                        && raw != handle::DEPTH_ELEMENT
+                    {
+                        raw
                     } else {
-                        handle::plain(raw, &what)?
-                    },
+                        let what = format!("texture property `{name}`");
+                        handle::sampled(raw, &what)?
+                    }
+                } else if raw & handle::RESERVED == 0 {
+                    raw
+                } else {
+                    let what = format!("texture property `{name}`");
+                    handle::plain(raw, &what)?
+                };
+                PropertyValue::Texture {
+                    handle,
                     st: self.floats()?,
                 }
             }
@@ -724,16 +1147,17 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decodes a stream; an unknown opcode or a truncated command is an error.
-pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
-    let mut r = Reader {
-        bytes,
-        at: 0,
-        arrays: Vec::new(),
-    };
-    let mut out = Vec::new();
+/// Decodes a stream into a pooled [`CommandBatch`]; an unknown opcode or a truncated command is an
+/// error.
+pub fn parse(bytes: &[u8]) -> Result<CommandBatch, String> {
+    let mut r = Reader::new(bytes);
+    let mut out = CommandBatch::acquire();
     while r.at < bytes.len() {
         let opcode = r.u8()?;
+        if opcode == op::DEFINE_STRING {
+            r.define_string()?;
+            continue;
+        }
         let command = match opcode {
             op::BEGIN_FRAME => Command::BeginFrame {
                 screen_width: r.i32()?,
@@ -747,27 +1171,31 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 depth: r.target_handle("a target's depth")?,
                 mip: r.i32()?,
                 slice: r.i32()?,
-                extra: Vec::new(),
+                extra: ArenaRange::EMPTY,
             },
             op::SET_TARGETS => {
                 let count = r.u32()? as usize;
                 if count == 0 || count > 8 {
                     return Err(format!("SetTargets with {count} colors"));
                 }
-                let mut colors = Vec::with_capacity(count);
-                for _ in 0..count {
-                    colors.push(r.texture("SetTargets color")?);
+                let color = r.texture("SetTargets color")?;
+                let extra_start = out.targets.len() as u32;
+                for _ in 1..count {
+                    out.targets.push(r.texture("SetTargets color")?);
                 }
+                let extra = ArenaRange {
+                    start: extra_start,
+                    len: (count - 1) as u32,
+                };
                 let depth = r.target_handle("a target's depth")?;
                 let mip = r.i32()?;
                 let slice = r.i32()?;
-                let color = colors.remove(0);
                 Command::SetTarget {
                     color,
                     depth,
                     mip,
                     slice,
-                    extra: colors,
+                    extra,
                 }
             }
             op::MESH_INSTANCE => Command::MeshInstance {
@@ -785,16 +1213,23 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 let window_size = r.u32()?;
                 let indirect = r.u32()?;
                 let count = r.u32()? as usize;
-                let mut visible = Vec::with_capacity(count.min(MAX_DOTS_INSTANCES));
-                for _ in 0..count {
-                    visible.push(r.u32()?);
+                let vis_bytes =
+                    r.take(count.checked_mul(4).ok_or("DotsDraw visible overflows")?)?;
+                let start = out.visible.len() as u32;
+                out.visible.reserve(count);
+                for chunk in vis_bytes.chunks_exact(4) {
+                    out.visible
+                        .push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                 }
                 Command::DotsDraw(DotsDraw {
                     header,
                     window_offset,
                     window_size,
                     indirect,
-                    visible,
+                    visible: ArenaRange {
+                        start,
+                        len: count as u32,
+                    },
                 })
             }
             op::DRAW_SETUP => Command::DrawSetup {
@@ -871,15 +1306,20 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 let (name, value) = r.property(true)?;
                 Command::Global(name, value)
             }
-            op::KEYWORD => Command::Keyword(r.string()?, r.u8()? != 0),
-            op::RENDER_PIPELINE => Command::RenderPipeline(r.string()?),
+            op::KEYWORD => Command::Keyword(r.interned_string()?, r.u8()? != 0),
+            op::RENDER_PIPELINE => Command::RenderPipeline(r.interned_string()?),
             op::PASS_TAGS => {
                 let count = r.u32()? as usize;
-                let mut tags = Vec::with_capacity(count.min(64));
+                let start = out.names.len() as u32;
+                let max_possible = (bytes.len() - r.at) / 4;
+                out.names.reserve(count.min(max_possible));
                 for _ in 0..count {
-                    tags.push(r.string()?);
+                    out.names.push(r.interned_string()?);
                 }
-                Command::PassTags(tags)
+                Command::PassTags(ArenaRange {
+                    start,
+                    len: count as u32,
+                })
             }
             op::COLOR_SPACE => Command::ColorSpace(r.i32()?),
             op::ANISOTROPY => Command::Anisotropy {
@@ -917,9 +1357,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
             } else {
                 let mask = r.u32()?;
                 let mut blend = [0u8; 7];
-                for b in &mut blend {
-                    *b = r.u8()?;
-                }
+                blend.copy_from_slice(r.take(7)?);
                 let cull = r.u8()?;
                 let offset_units = r.i32()?;
                 let offset_factor = r.f32()?;
@@ -931,9 +1369,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 let stencil_read_mask = r.u8()?;
                 let stencil_write_mask = r.u8()?;
                 let mut stencil = [0u8; 8];
-                for b in &mut stencil {
-                    *b = r.u8()?;
-                }
+                stencil.copy_from_slice(r.take(8)?);
                 Some(StateOverride {
                     mask,
                     blend,
@@ -961,11 +1397,14 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 let draw_flags = r.u8()?;
                 let clip: [f32; 4] = r.floats()?;
                 let count = r.u32()? as usize;
-                let mut properties = Vec::with_capacity(count.min(64));
+                let prop_start = out.properties.len() as u32;
+                // Each property is at least 9 bytes (4B string id + 1B kind + 4B payload).
+                let max_possible = (bytes.len() - r.at) / 9;
+                out.properties.reserve(count.min(max_possible));
                 for _ in 0..count {
-                    properties.push(r.property(true)?);
+                    out.properties.push(r.property(true)?);
                 }
-                Command::Draw(Box::new(Draw {
+                Command::Draw(Draw {
                     mesh,
                     submesh,
                     material,
@@ -977,8 +1416,11 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                     raw_winding: draw_flags & 2 != 0,
                     flip_winding: draw_flags & 4 != 0,
                     tint: DrawTint::from_flags(draw_flags),
-                    properties,
-                }))
+                    properties: ArenaRange {
+                        start: prop_start,
+                        len: count as u32,
+                    },
+                })
             }
             op::MESH_BUFFERS => {
                 let mesh = r.u64()?;
@@ -996,7 +1438,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 if count > 14 {
                     return Err("too many mesh attributes".into());
                 }
-                let mut attributes = Vec::new();
+                let mut attributes = Vec::with_capacity(count as usize);
                 for _ in 0..count {
                     let d = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
                     if d[0] > 13 || d[1] > 11 || !(1..=4).contains(&d[2]) || d[3] > 3 {
@@ -1010,8 +1452,8 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                     return Err("invalid mesh index size".into());
                 }
                 let index_count = r.u32()?;
-                let count = r.u32()?;
-                let mut submeshes = Vec::new();
+                let count = r.u32()? as usize;
+                let mut submeshes = Vec::with_capacity(count.min((bytes.len() - r.at) / 12));
                 for _ in 0..count {
                     submeshes.push([r.u32()?, r.u32()?, r.u32()?]);
                 }
@@ -1037,10 +1479,16 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 let handle = r.u64()?;
                 let offset = r.u64()?;
                 let n = r.u32()? as usize;
+                let slice = r.take(n)?;
+                let start = out.bytes.len() as u32;
+                out.bytes.extend_from_slice(slice);
                 Command::BufferData {
                     handle,
                     offset,
-                    data: r.take(n)?.to_vec(),
+                    data: ArenaRange {
+                        start,
+                        len: n as u32,
+                    },
                 }
             }
             op::RELEASE_BUFFER => Command::ReleaseBuffer(r.u64()?),
@@ -1066,23 +1514,37 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 } else {
                     None
                 };
-                let file = r.string()?;
-                let kernel = r.string()?;
-                let keywords = r.string()?.split_whitespace().map(String::from).collect();
+                let file = r.interned_string()?;
+                let kernel = r.interned_string()?;
+                let kw_count = r.u32()? as usize;
+                let kw_start = out.names.len() as u32;
+                let max_kw = (bytes.len() - r.at) / 4;
+                out.names.reserve(kw_count.min(max_kw));
+                for _ in 0..kw_count {
+                    out.names.push(r.interned_string()?);
+                }
                 let groups = [r.u32()?, r.u32()?, r.u32()?];
                 let count = r.u32()? as usize;
-                let mut properties = Vec::with_capacity(count.min(64));
+                let prop_start = out.properties.len() as u32;
+                let max_props = (bytes.len() - r.at) / 9;
+                out.properties.reserve(count.min(max_props));
                 for _ in 0..count {
-                    properties.push(r.property(true)?);
+                    out.properties.push(r.property(true)?);
                 }
-                Command::Dispatch(Box::new(Dispatch {
+                Command::Dispatch(Dispatch {
                     file,
                     kernel,
-                    keywords,
+                    keywords: ArenaRange {
+                        start: kw_start,
+                        len: kw_count as u32,
+                    },
                     groups,
                     indirect,
-                    properties,
-                }))
+                    properties: ArenaRange {
+                        start: prop_start,
+                        len: count as u32,
+                    },
+                })
             }
             op::RESOLVE_TEXTURE => Command::ResolveTexture {
                 texture: r.texture("ResolveTexture")?,
@@ -1163,7 +1625,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
             },
             other => return Err(format!("unknown command {other} at byte {}", r.at - 1)),
         };
-        out.push(command);
+        out.commands.push(command);
     }
     Ok(out)
 }
@@ -1172,6 +1634,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
 #[derive(Default)]
 pub struct Writer {
     pub bytes: Vec<u8>,
+    string_table: rustc_hash::FxHashMap<PropName, u32>,
 }
 
 impl Writer {
@@ -1189,13 +1652,28 @@ impl Writer {
         }
     }
 
-    fn string(&mut self, s: &str) {
+    /// Ensures `name` has a stream-local ID, emitting [`op::DEFINE_STRING`] on first use.
+    /// Empty string is always built-in ID 0. Must be called before starting any command that
+    /// references the returned ID.
+    fn intern(&mut self, name: PropName) -> u32 {
+        if name == PropName::EMPTY {
+            return 0;
+        }
+        if let Some(&id) = self.string_table.get(&name) {
+            return id;
+        }
+        let id = self.string_table.len() as u32 + 1;
+        self.string_table.insert(name, id);
+        let s = name.as_str();
+        self.bytes.push(op::DEFINE_STRING);
+        self.u32(id);
         self.u32(s.len() as u32);
         self.bytes.extend_from_slice(s.as_bytes());
+        id
     }
 
-    fn property(&mut self, name: &str, value: &PropertyValue) {
-        self.string(name);
+    fn write_property_body(&mut self, id: u32, value: &PropertyValue) {
+        self.u32(id);
         match value {
             PropertyValue::Float(f) => {
                 self.bytes.push(kind::FLOAT);
@@ -1236,7 +1714,21 @@ impl Writer {
         }
     }
 
+    /// Encodes every command in `batch`.
+    pub fn write_batch(&mut self, batch: &CommandBatch) {
+        for command in batch.commands() {
+            self.write_in(command, batch);
+        }
+    }
+
+    /// Encodes a standalone command that carries no non-empty [`ArenaRange`] payloads.
     pub fn write(&mut self, command: &Command) {
+        let empty = CommandBatch::new();
+        self.write_in(command, &empty);
+    }
+
+    /// Encodes `command`, resolving its [`ArenaRange`] payloads from `batch`.
+    pub fn write_in(&mut self, command: &Command, batch: &CommandBatch) {
         match command {
             Command::BeginFrame {
                 screen_width,
@@ -1258,6 +1750,7 @@ impl Writer {
                 slice,
                 extra,
             } => {
+                let extra = batch.targets(*extra);
                 if extra.is_empty() {
                     self.bytes.push(op::SET_TARGET);
                 } else {
@@ -1281,6 +1774,7 @@ impl Writer {
                 self.u64(*texture);
             }
             Command::DotsDraw(d) => {
+                let visible = batch.visible(d.visible);
                 self.bytes.push(op::DOTS_DRAW);
                 for word in d.header {
                     self.u32(word);
@@ -1288,8 +1782,8 @@ impl Writer {
                 self.u32(d.window_offset);
                 self.u32(d.window_size);
                 self.u32(d.indirect);
-                self.u32(d.visible.len() as u32);
-                for v in &d.visible {
+                self.u32(visible.len() as u32);
+                for v in visible {
                     self.u32(*v);
                 }
             }
@@ -1368,23 +1862,28 @@ impl Writer {
                 }
             }
             Command::Global(name, value) => {
+                let id = self.intern(*name);
                 self.bytes.push(op::GLOBAL);
-                self.property(name, value);
+                self.write_property_body(id, value);
             }
             Command::Keyword(name, on) => {
+                let id = self.intern(*name);
                 self.bytes.push(op::KEYWORD);
-                self.string(name);
+                self.u32(id);
                 self.bytes.push(*on as u8);
             }
             Command::RenderPipeline(tag) => {
+                let id = self.intern(*tag);
                 self.bytes.push(op::RENDER_PIPELINE);
-                self.string(tag);
+                self.u32(id);
             }
-            Command::PassTags(tags) => {
+            Command::PassTags(range) => {
+                let tags = batch.names(*range);
+                let ids: Vec<u32> = tags.iter().map(|&tag| self.intern(tag)).collect();
                 self.bytes.push(op::PASS_TAGS);
-                self.u32(tags.len() as u32);
-                for tag in tags {
-                    self.string(tag);
+                self.u32(ids.len() as u32);
+                for id in ids {
+                    self.u32(id);
                 }
             }
             Command::DepthBias { bias, slope } => {
@@ -1491,6 +1990,7 @@ impl Writer {
                 offset,
                 data,
             } => {
+                let data = batch.bytes(*data);
                 self.bytes.push(op::BUFFER_DATA);
                 self.u64(*handle);
                 self.u64(*offset);
@@ -1529,6 +2029,12 @@ impl Writer {
                 self.u32(*offset);
             }
             Command::Dispatch(d) => {
+                let file_id = self.intern(d.file);
+                let kernel_id = self.intern(d.kernel);
+                let keywords = batch.names(d.keywords);
+                let kw_ids: Vec<u32> = keywords.iter().map(|&k| self.intern(k)).collect();
+                let props = batch.properties(d.properties);
+                let prop_ids: Vec<u32> = props.iter().map(|(name, _)| self.intern(*name)).collect();
                 match d.indirect {
                     Some((args, offset)) => {
                         self.bytes.push(op::DISPATCH_INDIRECT);
@@ -1537,15 +2043,18 @@ impl Writer {
                     }
                     None => self.bytes.push(op::DISPATCH),
                 }
-                self.string(&d.file);
-                self.string(&d.kernel);
-                self.string(&d.keywords.join(" "));
+                self.u32(file_id);
+                self.u32(kernel_id);
+                self.u32(kw_ids.len() as u32);
+                for id in kw_ids {
+                    self.u32(id);
+                }
                 for g in d.groups {
                     self.u32(g);
                 }
-                self.u32(d.properties.len() as u32);
-                for (name, value) in &d.properties {
-                    self.property(name, value);
+                self.u32(props.len() as u32);
+                for (id, (_, value)) in prop_ids.into_iter().zip(props) {
+                    self.write_property_body(id, value);
                 }
             }
             Command::ResolveTexture {
@@ -1675,6 +2184,8 @@ impl Writer {
                 self.u32(*destination_slice as u32);
             }
             Command::Draw(d) => {
+                let props = batch.properties(d.properties);
+                let prop_ids: Vec<u32> = props.iter().map(|(name, _)| self.intern(*name)).collect();
                 self.bytes.push(op::DRAW);
                 self.u64(d.mesh);
                 self.u32(d.submesh as u32);
@@ -1690,9 +2201,9 @@ impl Writer {
                         | d.tint.flags(),
                 );
                 self.floats(&d.clip.unwrap_or_default());
-                self.u32(d.properties.len() as u32);
-                for (name, value) in &d.properties {
-                    self.property(name, value);
+                self.u32(props.len() as u32);
+                for (id, (_, value)) in prop_ids.into_iter().zip(props) {
+                    self.write_property_body(id, value);
                 }
             }
         }
@@ -1703,292 +2214,309 @@ impl Writer {
 mod tests {
     use super::*;
 
+    fn define_string_bytes(id: u32, s: &str) -> Vec<u8> {
+        let mut b = vec![op::DEFINE_STRING];
+        b.extend_from_slice(&id.to_le_bytes());
+        b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+        b
+    }
+
     #[test]
     fn round_trip() {
-        let commands = vec![
-            Command::Plugin(PluginCall::Event {
-                callback: 0x7f00_0000_1000,
-                id: 12,
-            }),
-            Command::Plugin(PluginCall::EventAndData {
-                callback: 0x7f00_0000_1000,
-                id: -3,
-                data: 0x55aa,
-            }),
-            Command::Plugin(PluginCall::TextureUpdate {
-                callback: 1,
-                texture: 7,
-                user_data: 13,
-                v2: true,
-                format: 8,
-                bytes_per_pixel: 4,
-            }),
-            Command::Plugin(PluginCall::TextureUpdate {
-                callback: 1,
-                texture: 7,
-                user_data: 12,
-                v2: false,
-                format: 4,
-                bytes_per_pixel: 4,
-            }),
-            Command::Plugin(PluginCall::CustomBlit {
-                callback: 2,
-                command: 3,
-                source: 9,
-                destination: 0x5500_0000_0000_0011,
-                param: 77,
-                flags: 5,
-            }),
-            Command::ResolveTexture {
-                texture: 42,
-                destination: 42,
-            },
-            Command::ResolveFramebuffer {
-                source: 0,
-                destination: 42,
-                retained: true,
-                screen_camera: true,
-                screen_rect: Some([4, -5, 24, 18]),
-            },
-            Command::GenerateMips { texture: 42 },
-            Command::BeginFrame {
-                screen_width: 960,
-                screen_height: 540,
-                color_space: 1,
-                fixed_game_view: true,
-            },
-            Command::SetTarget {
-                color: 0,
-                depth: 0,
-                mip: 0,
-                slice: 0,
-                extra: Vec::new(),
-            },
-            Command::SetTarget {
-                color: 5,
-                depth: 7,
-                mip: 0,
-                slice: 0,
-                extra: vec![6, 8],
-            },
-            Command::Clear {
-                flags: clear::COLOR | clear::DEPTH,
-                color: [0.1, 0.2, 0.3, 1.0],
-                depth: 1.0,
-                stencil: 0,
-            },
-            Command::Viewport([0.0, 0.0, 480.0, 540.0]),
-            Command::Camera {
-                view: [1.0; 16],
-                projection: [2.0; 16],
-                flags: camera::OVERLAY,
-                clip_planes: None,
-            },
-            Command::Camera {
-                view: [1.0; 16],
-                projection: [2.0; 16],
-                flags: camera::PROPERTIES | camera::CLIP_PLANES,
-                clip_planes: Some([0.3, 1000.0]),
-            },
-            Command::Global("_Tint".into(), PropertyValue::Vector([1.0, 0.5, 0.25, 1.0])),
-            Command::Keyword("FOG_LINEAR".into(), true),
-            Command::MeshInstance { index: 7, count: 9 },
-            Command::InstanceMultiplier(0),
-            Command::InstanceMultiplier(3),
-            Command::ScreenStandIn(42),
-            Command::ScreenStandIn(0),
-            Command::DotsDraw(DotsDraw {
-                header: [
-                    1,
-                    17,
-                    0x3f80_0000,
-                    0,
-                    0,
-                    0x3f00_0000,
-                    0x3f00_0000,
-                    0x3f00_0000,
-                ],
-                window_offset: 256,
-                window_size: 16384,
-                indirect: 0,
-                visible: vec![3, 1, 2],
-            }),
-            Command::DotsDraw(DotsDraw {
-                header: [0; DOTS_HEADER_WORDS],
-                window_offset: 0,
-                window_size: 0,
-                indirect: 0x8000_0040,
-                visible: vec![],
-            }),
-            Command::DrawShape {
-                topology: DRAW_SHAPE_LINES,
-                base_vertex: -4,
-                count: 0,
-            },
-            Command::DrawShape {
-                topology: DRAW_SHAPE_MESH_TOPOLOGY,
-                base_vertex: 65536,
-                count: 7,
-            },
-            Command::RenderPipeline("UniversalPipeline".into()),
-            Command::PassTags(vec!["UniversalForward".into(), "SRPDefaultUnlit".into()]),
-            Command::DepthBias {
-                bias: 1.0,
-                slope: 2.5,
-            },
-            Command::StateOverride(Some(StateOverride {
-                mask: state_mask::DEPTH | state_mask::STENCIL,
-                blend: [15, 1, 0, 1, 0, 0, 0],
-                cull: 2,
-                offset_units: -1,
-                offset_factor: 0.5,
-                conservative: true,
-                zwrite: false,
-                ztest: 4,
-                stencil_enabled: true,
-                stencil_ref: 3,
-                stencil_read_mask: 255,
-                stencil_write_mask: 7,
-                stencil: [3, 2, 0, 0, 8, 0, 0, 0],
-            })),
-            Command::StateOverride(None),
-            Command::ColorSpace(1),
-            Command::Anisotropy {
-                mode: 2,
-                forced_min: 9,
-                global_max: 16,
-            },
-            Command::MipmapLimit(2),
-            Command::SetShadowSamplingMode {
-                texture: 42,
-                compare: false,
-                filter: Some(0),
-            },
-            Command::SetShadowSamplingMode {
-                texture: 42,
-                compare: true,
-                filter: None,
-            },
-            Command::DefaultRenderingLayer(0),
-            Command::DefaultRenderingLayer(1),
-            Command::SignalFence(1),
-            Command::SignalFence(42),
-            Command::Draw(Box::new(Draw {
-                mesh: 7,
-                submesh: 1,
-                material: 9,
-                pass: -1,
-                model: [3.0; 16],
-                color: [1.0; 4],
-                main_texture: 0,
-                clip: Some([1.0, 2.0, 3.0, 4.0]),
-                raw_winding: true,
-                flip_winding: true,
-                tint: DrawTint::Vertices,
-                properties: vec![
-                    ("_Glow".into(), PropertyValue::Float(2.0)),
-                    ("_M".into(), PropertyValue::Matrix([4.0; 16])),
-                    (
-                        "_Tex".into(),
-                        PropertyValue::Texture {
-                            handle: 5,
-                            st: [1.0, 1.0, 0.0, 0.0],
-                        },
-                    ),
-                ],
-            })),
-            Command::CopyTexture {
-                source: 3,
-                source_slice: 0,
-                source_mip: 1,
-                source_rect: [1, 2, -1, 4],
-                destination: 4,
-                destination_slice: 2,
-                destination_mip: 0,
-                destination_x: 5,
-                destination_y: 6,
-            },
-            Command::CopyDepth {
-                source: 0,
-                destination: 4,
-            },
-            Command::CopyTextureAlpha {
-                source: 3,
-                destination: 5,
-                destination_slice: 2,
-            },
-            Command::MeshBuffers(Box::new(MeshBuffers {
-                mesh: 7,
-                source_slot: 0,
-                vertex_mask: u32::MAX,
-                vertices: 4,
-                streams: [(8, 12), (0, 0), (0, 0), (0, 0)],
-                attributes: vec![[0, 0, 3, 0]],
-                indices: 9,
-                index_size: 2,
-                index_count: 6,
-                submeshes: vec![[2, 4, 2]],
-            })),
-            Command::CreateBuffer {
-                handle: 8,
-                size: 64,
-                usage: buffer::STRUCTURED,
-            },
-            Command::BufferData {
-                handle: 8,
-                offset: 4,
-                data: vec![1, 2, 3, 4],
-            },
-            Command::Dispatch(Box::new(Dispatch {
-                file: "Assets/A.compute".into(),
-                kernel: "CSMain".into(),
-                keywords: vec!["ON".into()],
-                groups: [2, 3, 1],
-                indirect: None,
-                properties: vec![
-                    ("_Values".into(), PropertyValue::Buffer(8)),
-                    (
-                        "_W".into(),
-                        PropertyValue::Array {
-                            components: 4,
-                            data: vec![1.0; 8].into(),
-                        },
-                    ),
-                    ("_Out".into(), PropertyValue::Image { handle: 3, mip: 1 }),
-                ],
-            })),
-            Command::CopyBuffer {
-                source: 8,
-                source_offset: 4,
-                destination: 9,
-                destination_offset: 12,
-                size: 16,
-            },
-            Command::SetCounter {
-                buffer: 8,
-                value: 7,
-            },
-            Command::CopyCounter {
-                source: 8,
-                destination: 9,
-                offset: 4,
-            },
-            Command::Dispatch(Box::new(Dispatch {
-                file: "Assets/A.compute".into(),
-                kernel: "CSMain".into(),
-                keywords: Vec::new(),
-                groups: [0, 0, 0],
-                indirect: Some((9, 12)),
-                properties: vec![("_Values".into(), PropertyValue::Buffer(8))],
-            })),
-            Command::ReleaseBuffer(8),
-            Command::EndFrame,
-        ];
+        let mut batch = CommandBatch::new();
+        batch.push(Command::Plugin(PluginCall::Event {
+            callback: 0x7f00_0000_1000,
+            id: 12,
+        }));
+        batch.push(Command::Plugin(PluginCall::EventAndData {
+            callback: 0x7f00_0000_1000,
+            id: -3,
+            data: 0x55aa,
+        }));
+        batch.push(Command::Plugin(PluginCall::TextureUpdate {
+            callback: 1,
+            texture: 7,
+            user_data: 13,
+            v2: true,
+            format: 8,
+            bytes_per_pixel: 4,
+        }));
+        batch.push(Command::Plugin(PluginCall::TextureUpdate {
+            callback: 1,
+            texture: 7,
+            user_data: 12,
+            v2: false,
+            format: 4,
+            bytes_per_pixel: 4,
+        }));
+        batch.push(Command::Plugin(PluginCall::CustomBlit {
+            callback: 2,
+            command: 3,
+            source: 9,
+            destination: 0x5500_0000_0000_0011,
+            param: 77,
+            flags: 5,
+        }));
+        batch.push(Command::ResolveTexture {
+            texture: 42,
+            destination: 42,
+        });
+        batch.push(Command::ResolveFramebuffer {
+            source: 0,
+            destination: 42,
+            retained: true,
+            screen_camera: true,
+            screen_rect: Some([4, -5, 24, 18]),
+        });
+        batch.push(Command::GenerateMips { texture: 42 });
+        batch.push(Command::BeginFrame {
+            screen_width: 960,
+            screen_height: 540,
+            color_space: 1,
+            fixed_game_view: true,
+        });
+        batch.push(Command::SetTarget {
+            color: 0,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: ArenaRange::EMPTY,
+        });
+        let extra = batch.push_targets(&[6, 8]);
+        batch.push(Command::SetTarget {
+            color: 5,
+            depth: 7,
+            mip: 0,
+            slice: 0,
+            extra,
+        });
+        batch.push(Command::Clear {
+            flags: clear::COLOR | clear::DEPTH,
+            color: [0.1, 0.2, 0.3, 1.0],
+            depth: 1.0,
+            stencil: 0,
+        });
+        batch.push(Command::Viewport([0.0, 0.0, 480.0, 540.0]));
+        batch.push(Command::Camera {
+            view: [1.0; 16],
+            projection: [2.0; 16],
+            flags: camera::OVERLAY,
+            clip_planes: None,
+        });
+        batch.push(Command::Camera {
+            view: [1.0; 16],
+            projection: [2.0; 16],
+            flags: camera::PROPERTIES | camera::CLIP_PLANES,
+            clip_planes: Some([0.3, 1000.0]),
+        });
+        batch.push(Command::Global(
+            "_Tint".into(),
+            PropertyValue::Vector([1.0, 0.5, 0.25, 1.0]),
+        ));
+        batch.push(Command::Keyword("FOG_LINEAR".into(), true));
+        batch.push(Command::MeshInstance { index: 7, count: 9 });
+        batch.push(Command::InstanceMultiplier(0));
+        batch.push(Command::InstanceMultiplier(3));
+        batch.push(Command::ScreenStandIn(42));
+        batch.push(Command::ScreenStandIn(0));
+        let vis = batch.push_visible(&[3, 1, 2]);
+        batch.push(Command::DotsDraw(DotsDraw {
+            header: [
+                1,
+                17,
+                0x3f80_0000,
+                0,
+                0,
+                0x3f00_0000,
+                0x3f00_0000,
+                0x3f00_0000,
+            ],
+            window_offset: 256,
+            window_size: 16384,
+            indirect: 0,
+            visible: vis,
+        }));
+        batch.push(Command::DotsDraw(DotsDraw {
+            header: [0; DOTS_HEADER_WORDS],
+            window_offset: 0,
+            window_size: 0,
+            indirect: 0x8000_0040,
+            visible: ArenaRange::EMPTY,
+        }));
+        batch.push(Command::DrawShape {
+            topology: DRAW_SHAPE_LINES,
+            base_vertex: -4,
+            count: 0,
+        });
+        batch.push(Command::DrawShape {
+            topology: DRAW_SHAPE_MESH_TOPOLOGY,
+            base_vertex: 65536,
+            count: 7,
+        });
+        batch.push(Command::RenderPipeline("UniversalPipeline".into()));
+        let tags = batch.push_names(["UniversalForward".into(), "SRPDefaultUnlit".into()]);
+        batch.push(Command::PassTags(tags));
+        batch.push(Command::DepthBias {
+            bias: 1.0,
+            slope: 2.5,
+        });
+        batch.push(Command::StateOverride(Some(StateOverride {
+            mask: state_mask::DEPTH | state_mask::STENCIL,
+            blend: [15, 1, 0, 1, 0, 0, 0],
+            cull: 2,
+            offset_units: -1,
+            offset_factor: 0.5,
+            conservative: true,
+            zwrite: false,
+            ztest: 4,
+            stencil_enabled: true,
+            stencil_ref: 3,
+            stencil_read_mask: 255,
+            stencil_write_mask: 7,
+            stencil: [3, 2, 0, 0, 8, 0, 0, 0],
+        })));
+        batch.push(Command::StateOverride(None));
+        batch.push(Command::ColorSpace(1));
+        batch.push(Command::Anisotropy {
+            mode: 2,
+            forced_min: 9,
+            global_max: 16,
+        });
+        batch.push(Command::MipmapLimit(2));
+        batch.push(Command::SetShadowSamplingMode {
+            texture: 42,
+            compare: false,
+            filter: Some(0),
+        });
+        batch.push(Command::SetShadowSamplingMode {
+            texture: 42,
+            compare: true,
+            filter: None,
+        });
+        batch.push(Command::DefaultRenderingLayer(0));
+        batch.push(Command::DefaultRenderingLayer(1));
+        batch.push(Command::SignalFence(1));
+        batch.push(Command::SignalFence(42));
+        let draw_props = batch.push_properties([
+            ("_Glow".into(), PropertyValue::Float(2.0)),
+            ("_M".into(), PropertyValue::Matrix([4.0; 16])),
+            (
+                "_Tex".into(),
+                PropertyValue::Texture {
+                    handle: 5,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            ),
+        ]);
+        batch.push(Command::Draw(Draw {
+            mesh: 7,
+            submesh: 1,
+            material: 9,
+            pass: -1,
+            model: [3.0; 16],
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: Some([1.0, 2.0, 3.0, 4.0]),
+            raw_winding: true,
+            flip_winding: true,
+            tint: DrawTint::Vertices,
+            properties: draw_props,
+        }));
+        batch.push(Command::CopyTexture {
+            source: 3,
+            source_slice: 0,
+            source_mip: 1,
+            source_rect: [1, 2, -1, 4],
+            destination: 4,
+            destination_slice: 2,
+            destination_mip: 0,
+            destination_x: 5,
+            destination_y: 6,
+        });
+        batch.push(Command::CopyDepth {
+            source: 0,
+            destination: 4,
+        });
+        batch.push(Command::CopyTextureAlpha {
+            source: 3,
+            destination: 5,
+            destination_slice: 2,
+        });
+        batch.push(Command::MeshBuffers(Box::new(MeshBuffers {
+            mesh: 7,
+            source_slot: 0,
+            vertex_mask: u32::MAX,
+            vertices: 4,
+            streams: [(8, 12), (0, 0), (0, 0), (0, 0)],
+            attributes: vec![[0, 0, 3, 0]],
+            indices: 9,
+            index_size: 2,
+            index_count: 6,
+            submeshes: vec![[2, 4, 2]],
+        })));
+        batch.push(Command::CreateBuffer {
+            handle: 8,
+            size: 64,
+            usage: buffer::STRUCTURED,
+        });
+        let data = batch.push_bytes(&[1, 2, 3, 4]);
+        batch.push(Command::BufferData {
+            handle: 8,
+            offset: 4,
+            data,
+        });
+        let d_kw = batch.push_names(["ON".into()]);
+        let d_props = batch.push_properties([
+            ("_Values".into(), PropertyValue::Buffer(8)),
+            (
+                "_W".into(),
+                PropertyValue::Array {
+                    components: 4,
+                    data: vec![1.0; 8].into(),
+                },
+            ),
+            ("_Out".into(), PropertyValue::Image { handle: 3, mip: 1 }),
+        ]);
+        batch.push(Command::Dispatch(Dispatch {
+            file: "Assets/A.compute".into(),
+            kernel: "CSMain".into(),
+            keywords: d_kw,
+            groups: [2, 3, 1],
+            indirect: None,
+            properties: d_props,
+        }));
+        batch.push(Command::CopyBuffer {
+            source: 8,
+            source_offset: 4,
+            destination: 9,
+            destination_offset: 12,
+            size: 16,
+        });
+        batch.push(Command::SetCounter {
+            buffer: 8,
+            value: 7,
+        });
+        batch.push(Command::CopyCounter {
+            source: 8,
+            destination: 9,
+            offset: 4,
+        });
+        let d2_props = batch.push_properties([("_Values".into(), PropertyValue::Buffer(8))]);
+        batch.push(Command::Dispatch(Dispatch {
+            file: "Assets/A.compute".into(),
+            kernel: "CSMain".into(),
+            keywords: ArenaRange::EMPTY,
+            groups: [0, 0, 0],
+            indirect: Some((9, 12)),
+            properties: d2_props,
+        }));
+        batch.push(Command::ReleaseBuffer(8));
+        batch.push(Command::EndFrame);
+
         let mut w = Writer::default();
-        for c in &commands {
-            w.write(c);
-        }
-        assert_eq!(parse(&w.bytes).unwrap(), commands);
+        w.write_batch(&batch);
+        assert_eq!(parse(&w.bytes).unwrap(), batch);
         assert!(parse(&w.bytes[..w.bytes.len() - 2]).is_err());
     }
 
@@ -2020,7 +2548,7 @@ mod tests {
             depth,
             mip: 0,
             slice: 0,
-            extra: Vec::new(),
+            extra: ArenaRange::EMPTY,
         };
         assert!(encode(set_target(7, NO_TEXTURE)).is_ok());
         // A None target binds nothing.
@@ -2051,29 +2579,31 @@ mod tests {
             })
             .is_err()
         );
-        let dispatch = |h| {
-            Command::Dispatch(Box::new(Dispatch {
+        let encode_dispatch = |prop: PropertyValue| {
+            let mut b = CommandBatch::new();
+            let props = b.push_properties([("_Src".into(), prop)]);
+            b.push(Command::Dispatch(Dispatch {
                 file: "k.compute".into(),
                 kernel: "Main".into(),
-                keywords: Vec::new(),
+                keywords: ArenaRange::EMPTY,
                 groups: [1, 1, 1],
                 indirect: None,
-                properties: vec![("_Src".into(), texture(h))],
-            }))
+                properties: props,
+            }));
+            let mut w = Writer::default();
+            w.write_batch(&b);
+            parse(&w.bytes)
         };
-        assert!(encode(dispatch(7)).is_ok());
-        assert!(encode(dispatch(depth)).is_ok());
-        assert!(encode(dispatch(handle::DEPTH_ELEMENT)).is_err());
-        assert!(encode(dispatch(7 | 1 << 63)).is_err());
-        let mut image = dispatch(7);
-        if let Command::Dispatch(d) = &mut image {
-            d.properties[0].1 = PropertyValue::Image {
+        assert!(encode_dispatch(texture(7)).is_ok());
+        assert!(encode_dispatch(texture(depth)).is_ok());
+        assert!(encode_dispatch(texture(handle::DEPTH_ELEMENT)).is_err());
+        assert!(encode_dispatch(texture(7 | 1 << 63)).is_err());
+        assert!(
+            encode_dispatch(PropertyValue::Image {
                 handle: depth,
                 mip: 0,
-            };
-        }
-        assert!(
-            encode(image).is_err(),
+            })
+            .is_err(),
             "writable images require a plain handle"
         );
         assert_eq!(handle::split(depth), (7, true));
@@ -2116,9 +2646,7 @@ mod tests {
             "DrawIndices { buffer: 7, size: 2, first: 6, count: 12 }"
         );
         let mut again = Writer::default();
-        for c in &commands {
-            again.write(c);
-        }
+        again.write_batch(&commands);
         assert_eq!(again.bytes, w.bytes);
         assert_eq!(w.bytes[at..at + 18], draw_indices_bytes(7, 2, 6, 12)[..]);
         // The last index a range can end at.
@@ -2132,10 +2660,9 @@ mod tests {
         );
     }
 
-    fn global_array_bytes(name: &str, kind: u8, id: u32, data: Option<&[f32]>) -> Vec<u8> {
+    fn global_array_bytes(string_id: u32, kind: u8, id: u32, data: Option<&[f32]>) -> Vec<u8> {
         let mut b = vec![op::GLOBAL];
-        b.extend((name.len() as u32).to_le_bytes());
-        b.extend(name.as_bytes());
+        b.extend(string_id.to_le_bytes());
         b.push(kind);
         b.extend(id.to_le_bytes());
         if let Some(data) = data {
@@ -2154,8 +2681,10 @@ mod tests {
     #[test]
     fn shared_arrays_are_referenced_without_copies() {
         let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let mut bytes = global_array_bytes("_A", kind::SHARED_ARRAY, 0, Some(&values));
-        bytes.extend(global_array_bytes("_B", kind::ARRAY_REF, 0, None));
+        let mut bytes = define_string_bytes(1, "_A");
+        bytes.extend(define_string_bytes(2, "_B"));
+        bytes.extend(global_array_bytes(1, kind::SHARED_ARRAY, 0, Some(&values)));
+        bytes.extend(global_array_bytes(2, kind::ARRAY_REF, 0, None));
         let commands = parse(&bytes).unwrap();
         let [
             Command::Global(
@@ -2172,36 +2701,150 @@ mod tests {
                     data: second,
                 },
             ),
-        ] = commands.as_slice()
+        ] = commands.commands()
         else {
             panic!("{commands:?}");
         };
         assert_eq!((a.as_str(), b.as_str()), ("_A", "_B"));
         assert_eq!(&first[..], &values);
-        assert!(std::sync::Arc::ptr_eq(first, second));
-        assert!(parse(&global_array_bytes("_B", kind::ARRAY_REF, 0, None)).is_err());
-        assert!(
-            parse(&global_array_bytes(
-                "_A",
-                kind::SHARED_ARRAY,
-                1,
-                Some(&values)
-            ))
-            .is_err()
-        );
+        assert!(Arc::ptr_eq(first, second));
+        let mut bad_ref = define_string_bytes(1, "_B");
+        bad_ref.extend(global_array_bytes(1, kind::ARRAY_REF, 0, None));
+        assert!(parse(&bad_ref).is_err());
+        let mut bad_def = define_string_bytes(1, "_A");
+        bad_def.extend(global_array_bytes(1, kind::SHARED_ARRAY, 1, Some(&values)));
+        assert!(parse(&bad_def).is_err());
         // Each stream numbers its own arrays.
-        let mut twice = global_array_bytes("_A", kind::SHARED_ARRAY, 0, Some(&values));
+        let mut twice = define_string_bytes(1, "_A");
+        twice.extend(define_string_bytes(2, "_B"));
+        twice.extend(global_array_bytes(1, kind::SHARED_ARRAY, 0, Some(&values)));
         twice.extend(global_array_bytes(
-            "_A",
+            1,
             kind::SHARED_ARRAY,
             1,
             Some(&values[..4]),
         ));
-        twice.extend(global_array_bytes("_B", kind::ARRAY_REF, 1, None));
+        twice.extend(global_array_bytes(2, kind::ARRAY_REF, 1, None));
         let commands = parse(&twice).unwrap();
         assert!(
             matches!(&commands[2], Command::Global(_, PropertyValue::Array { data, .. }) if data.len() == 4)
         );
+    }
+
+    /// Stream-local string interning resets cleanly per stream, supports empty/Unicode/long names,
+    /// deduplicates repeated names on the wire, and rejects undefined, duplicate/out-of-order,
+    /// truncated, or non-UTF-8 string definitions.
+    #[test]
+    fn string_interning_resets_per_stream_and_validates_malformed_inputs() {
+        let long_name = "_".to_string() + &"LongPropName".repeat(40);
+        let unicode_name = "_Цвет_日本語_🔥";
+        let names = ["", unicode_name, long_name.as_str(), "_Repeated"];
+
+        // Session 1: repeated uses emit DEFINE_STRING only once per unique non-empty name
+        // (empty string is always built-in id 0 and emits no definition).
+        let mut batch1 = CommandBatch::new();
+        for _ in 0..4 {
+            for &name in &names {
+                batch1.push(Command::Global(name.into(), PropertyValue::Float(1.5)));
+            }
+        }
+        let mut w1 = Writer::default();
+        w1.write_batch(&batch1);
+        let parsed1 = parse(&w1.bytes).unwrap();
+        assert_eq!(parsed1, batch1);
+        // Wire size: 3 unique non-empty definitions + 16 compact Global commands (10 bytes each).
+        let expected_def_bytes: usize = names
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| 1 + 4 + 4 + s.len())
+            .sum();
+        assert_eq!(w1.bytes.len(), expected_def_bytes + 16 * (1 + 4 + 1 + 4));
+
+        // Session 2 (independent stream / domain reload): local ID 1 maps to a different string.
+        let mut batch2 = CommandBatch::new();
+        batch2.push(Command::Keyword("SHADOWS_DEPTH".into(), true));
+        batch2.push(Command::RenderPipeline("UniversalPipeline".into()));
+        let tags = batch2.push_names(["UniversalForward".into(), unicode_name.into()]);
+        batch2.push(Command::PassTags(tags));
+        let mut w2 = Writer::default();
+        w2.write_batch(&batch2);
+        let parsed2 = parse(&w2.bytes).unwrap();
+        assert_eq!(parsed2, batch2);
+
+        // Built-in ID 0 always resolves to "" without any DEFINE_STRING.
+        let empty_rp = [op::RENDER_PIPELINE, 0, 0, 0, 0];
+        let parsed_empty = parse(&empty_rp).unwrap();
+        assert_eq!(
+            parsed_empty.commands(),
+            &[Command::RenderPipeline(PropName::EMPTY)]
+        );
+
+        // Undefined string ID in Keyword and RenderPipeline.
+        let undef_kw = [op::KEYWORD, 1, 0, 0, 0, 1];
+        assert!(parse(&undef_kw).is_err());
+        let undef_rp = [op::RENDER_PIPELINE, 1, 0, 0, 0];
+        assert!(parse(&undef_rp).is_err());
+
+        // Out-of-order DEFINE_STRING ID (0 or 2 where 1 expected).
+        assert!(parse(&define_string_bytes(0, "_Zero")).is_err());
+        assert!(parse(&define_string_bytes(2, "_Bad")).is_err());
+
+        // Duplicate DEFINE_STRING ID (1 defined twice).
+        let mut dup = define_string_bytes(1, "_A");
+        dup.extend(define_string_bytes(1, "_B"));
+        assert!(parse(&dup).is_err());
+
+        // Invalid UTF-8 in DEFINE_STRING.
+        let mut bad_utf8 = vec![op::DEFINE_STRING];
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]);
+        assert!(parse(&bad_utf8).is_err());
+
+        // Truncated DEFINE_STRING.
+        let good_def = define_string_bytes(1, "_Hello");
+        for end in 1..good_def.len() {
+            assert!(parse(&good_def[..end]).is_err(), "truncated at {end}");
+        }
+    }
+
+    /// Dropping a parsed `CommandBatch` returns its backing buffers to the pool so steady-state
+    /// parses reuse memory without re-growing per frame.
+    #[test]
+    fn command_batch_pool_recycles_capacities() {
+        let mut src = CommandBatch::new();
+        let props = src.push_properties([
+            ("_A".into(), PropertyValue::Float(1.0)),
+            ("_B".into(), PropertyValue::Vector([1.0, 2.0, 3.0, 4.0])),
+        ]);
+        for i in 0..64u64 {
+            src.push(Command::Draw(Draw {
+                mesh: i + 1,
+                submesh: 0,
+                material: 1,
+                pass: 0,
+                model: [0.0; 16],
+                color: [1.0; 4],
+                tint: DrawTint::None,
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                properties: props,
+            }));
+        }
+        let mut w = Writer::default();
+        w.write_batch(&src);
+
+        let first = parse(&w.bytes).unwrap();
+        assert_eq!(first.len(), 64);
+        assert_eq!(first.properties.len(), 128);
+        drop(first);
+
+        let second = parse(&w.bytes).unwrap();
+        assert_eq!(second, src);
+        assert!(second.commands.capacity() >= 64);
+        assert!(second.properties.capacity() >= 128);
     }
 
     /// A malformed or truncated `DrawIndices` is an error, never a draw: no buffer, indices of
@@ -2244,11 +2887,11 @@ mod tests {
         let good = shape(DRAW_SHAPE_POINTS);
         assert_eq!(
             parse(&good).unwrap(),
-            vec![Command::DrawShape {
+            CommandBatch::from(vec![Command::DrawShape {
                 topology: DRAW_SHAPE_POINTS,
                 base_vertex: 4,
                 count: 9
-            }]
+            }])
         );
         for end in 1..good.len() {
             assert!(parse(&good[..end]).is_err(), "truncated at {end}");
@@ -2266,13 +2909,6 @@ mod tests {
         }
     }
 
-    /// `DrawIndices` is decoded from NativeApi 18 on, the version render protocol 8 has with the
-    /// audio filter descriptors (17 was render protocol 8 alone, 16 the audio descriptors alone);
-    /// 19 adds render protocol 9's `CopyDepth`, 20 the AudioReverbFilter descriptors, 21 the reverb
-    /// zone, 22 render protocols 10/11's 32-bit indices and logical instance IDs, 23 the
-    /// Distortion filter kind, 28 render protocol 12's shared arrays and 31 the imported texture's
-    /// reported format; 35 adds deferred render-target mips, 36 listener pose snapshots and 37 the downloaded audio decoder;
-    /// 41 the native plugin calls, 42 glyph bearings, 43 zone startup and 44 Pitch Shifter Max channels, 45 precomputed realtime GI, 46 driver capabilities, 48 the realtime GI update threshold, 49 realtime GI light probes, 50 the screen's stand-in, 51 the realtime GI environment, 52 directional realtime lightmaps, 53 the realtime GI lights' falloff, 60 BatchRendererGroup draws, 63 TextCore glyph loads, 65 mesh instances' call counts, 73 BatchRendererGroup indirect draws, 81 a texture's size before dynamic scaling, 82 screen-ordered textures, 83 the virtual audio clock's frame-start advance, 84 the scripted frame step, 85 a draw's topology and base vertex (`DrawShape`), 86 a target binding nothing, 87 packed targets' channel bits, 88 a draw's renderer color flags, 89 generated textures, 90 the engine's stencil bits in a state override, 91 B8G8R8A8 textures' flag, 92 the job system, 93 automatic realtime UV ways, 94 the frame input's known pointer and 95 resolving the framebuffer.
     #[test]
     fn draw_indices_need_native_api_18() {
         assert_eq!(crate::native_api::NATIVE_API_VERSION, 116);

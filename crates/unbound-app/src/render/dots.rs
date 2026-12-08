@@ -20,7 +20,7 @@
 //!   name to the whole buffer.
 
 use unbound_runtime::render_commands::{DOTS_HEADER_WORDS, DotsDraw};
-use unbound_runtime::render_protocol::owned::PropertyValue;
+use unbound_runtime::render_protocol::{PropName, owned::PropertyValue};
 use unbound_shaders::Compiled;
 
 /// The buffer an indirect command's visible instances are read from. A direct command leaves it
@@ -42,8 +42,8 @@ const VISIBLE_STRIDE: usize = 16;
 pub struct DotsLayout {
     /// Each metadata uniform: its byte offset and the property name it is the metadata of.
     metadata: Vec<(u32, Box<str>)>,
-    /// Pre-indexed metadata offsets keyed by `"<DOTS><property>"` for O(O) draw-time lookup.
-    metadata_by_key: rustc_hash::FxHashMap<Box<str>, Vec<u32>>,
+    /// Pre-indexed metadata offsets keyed by interned `"<DOTS><property>"` for O(O) draw-time lookup.
+    metadata_by_key: rustc_hash::FxHashMap<PropName, Vec<u32>>,
     /// The visible instance array's byte range.
     visibility: Option<(u32, u32)>,
     /// The instance data cbuffer's byte range (uniform buffer mode).
@@ -69,14 +69,14 @@ impl DotsLayout {
         metadata_property(name).is_some()
     }
 
-    fn index_metadata(metadata: &[(u32, Box<str>)]) -> rustc_hash::FxHashMap<Box<str>, Vec<u32>> {
-        let mut by_key: rustc_hash::FxHashMap<Box<str>, Vec<u32>> = Default::default();
+    fn index_metadata(metadata: &[(u32, Box<str>)]) -> rustc_hash::FxHashMap<PropName, Vec<u32>> {
+        let mut by_key: rustc_hash::FxHashMap<PropName, Vec<u32>> = Default::default();
         for (offset, prop) in metadata {
             let mut key = String::with_capacity(METADATA_PREFIX.len() + prop.len());
             key.push_str(METADATA_PREFIX);
             key.push_str(prop);
             by_key
-                .entry(key.into_boxed_str())
+                .entry(PropName::intern(&key))
                 .or_default()
                 .push(*offset);
         }
@@ -166,17 +166,21 @@ pub fn window_mapped(
 pub fn write(
     layout: &DotsLayout,
     draw: &DotsDraw,
-    overrides: &[(String, PropertyValue)],
+    visible: &[u32],
+    overrides: &[(PropName, PropertyValue)],
     out: &mut [u8],
 ) {
-    write_mapped(layout, draw, overrides, out, |offset| Some(offset as usize));
+    write_mapped(layout, draw, visible, overrides, out, |offset| {
+        Some(offset as usize)
+    });
 }
 
 /// Like [`write`], mapping each logical byte offset to its physical offset in `out`.
 pub fn write_mapped(
     layout: &DotsLayout,
     draw: &DotsDraw,
-    overrides: &[(String, PropertyValue)],
+    visible: &[u32],
+    overrides: &[(PropName, PropertyValue)],
     out: &mut [u8],
     map: impl Fn(u32) -> Option<usize>,
 ) {
@@ -189,8 +193,7 @@ pub fn write_mapped(
         // Forward scan overwrites earlier duplicates, matching last-wins semantics in O(O).
         for (name, value) in overrides {
             if let PropertyValue::Int(v) = value
-                && name.starts_with(METADATA_PREFIX)
-                && let Some(offsets) = layout.metadata_by_key.get(name.as_str())
+                && let Some(offsets) = layout.metadata_by_key.get(name)
             {
                 for &offset in offsets {
                     if let Some(at) = map(offset) {
@@ -209,7 +212,7 @@ pub fn write_mapped(
             put(out, offset, 0);
             put(out, offset + 4, draw.indirect);
         }
-        for (i, index) in draw.visible.iter().take(elements).enumerate() {
+        for (i, index) in visible.iter().take(elements).enumerate() {
             let at = offset + i * VISIBLE_STRIDE;
             put(out, at, *index);
             put(out, at + 4, 0);
@@ -286,25 +289,25 @@ mod tests {
     fn writes_metadata_visibility_and_window() {
         let overrides = vec![
             (
-                "<DOTS>unity_ObjectToWorld".to_string(),
+                PropName::from("<DOTS>unity_ObjectToWorld"),
                 PropertyValue::Int(0x8000_0060u32 as i32),
             ),
             (
-                "<DOTS>_BaseColor".to_string(),
+                PropName::from("<DOTS>_BaseColor"),
                 PropertyValue::Int(0x8000_0420u32 as i32),
             ),
             // A material property of the same name is no metadata.
-            ("_Missing".to_string(), PropertyValue::Int(7)),
+            (PropName::from("_Missing"), PropertyValue::Int(7)),
         ];
         let draw = DotsDraw {
             header: [3, 0x11, 10, 11, 12, 13, 14, 15],
             window_offset: 16,
             window_size: 24,
             indirect: 0,
-            visible: vec![5, 9, 11],
+            visible: Default::default(),
         };
         let mut out = vec![0xAAu8; 80];
-        write(&layout(), &draw, &overrides, &mut out);
+        write(&layout(), &draw, &[5, 9, 11], &overrides, &mut out);
         let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
         assert_eq!(word(0), 0x8000_0060, "exact metadata past 2^24");
         assert_eq!(word(4), 0x8000_0420);
@@ -326,7 +329,7 @@ mod tests {
             window_offset,
             window_size,
             indirect: 0,
-            visible: vec![0],
+            visible: Default::default(),
         };
         // No window size: the cbuffer's 32 bytes, or what the buffer holds past the offset.
         assert_eq!(window(&layout(), &draw(0, 0), 64), Some((48, 0, 32)));
@@ -348,10 +351,10 @@ mod tests {
             window_offset: 0,
             window_size: 0,
             indirect: 0x8000_0007,
-            visible: vec![],
+            visible: Default::default(),
         };
         let mut out = vec![0xAAu8; 80];
-        write(&layout(), &draw, &[], &mut out);
+        write(&layout(), &draw, &[], &[], &mut out);
         let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
         assert_eq!(
             [word(16), word(20), word(24), word(28)],
@@ -366,7 +369,7 @@ mod tests {
         assert!(!plain.instanced());
         assert!(layout().instanced());
         let mut out = vec![0xAAu8; 16];
-        write(&plain, &DotsDraw::default(), &[], &mut out);
+        write(&plain, &DotsDraw::default(), &[], &[], &mut out);
         assert!(out.iter().all(|b| *b == 0xAA));
     }
 
@@ -383,7 +386,7 @@ mod tests {
             window_offset: 16,
             window_size: 24,
             indirect: 0,
-            visible: vec![5, 9],
+            visible: Default::default(),
         };
         // Logical 0..48 mapped to physical 256..304; logical 48..80 mapped to physical 512..544.
         let map = |logical: u32| {
@@ -394,7 +397,7 @@ mod tests {
             }
         };
         let mut out = vec![0xAAu8; 600];
-        write_mapped(&layout(), &draw, &[], &mut out, map);
+        write_mapped(&layout(), &draw, &[5, 9], &[], &mut out, map);
         let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
         assert_eq!([word(256 + 16), word(256 + 24)], [5, 3]);
         assert!(out[512..544].iter().all(|&b| b == 0));

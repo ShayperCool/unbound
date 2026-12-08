@@ -232,20 +232,21 @@ fn frame_commands(
     color_space: i32,
     cameras: &[CameraPacket],
     draws: &[DrawPacket],
-) -> Vec<Command> {
-    let mut out = vec![Command::BeginFrame {
+) -> commands::CommandBatch {
+    let mut out = commands::CommandBatch::new();
+    out.push(Command::BeginFrame {
         fixed_game_view: false,
         screen_width: width,
         screen_height: height,
         color_space,
-    }];
+    });
     for c in cameras {
         out.push(Command::SetTarget {
             color: c.target_texture,
             depth: 0,
             mip: 0,
             slice: 0,
-            extra: Vec::new(),
+            extra: commands::ArenaRange::EMPTY,
         });
         let v = c.viewport;
         out.push(Command::Viewport([v.x, v.y, v.width, v.height]));
@@ -275,7 +276,7 @@ fn frame_commands(
         });
         let first = c.first_draw.max(0) as usize;
         for d in &draws[first..first + c.draw_count.max(0) as usize] {
-            out.push(Command::Draw(Box::new(commands::Draw {
+            out.push(Command::Draw(commands::Draw {
                 mesh: d.mesh,
                 submesh: d.submesh,
                 material: d.material,
@@ -292,8 +293,8 @@ fn frame_commands(
                 raw_winding: false,
                 tint: Default::default(),
                 flip_winding: false,
-                properties: Vec::new(),
-            })));
+                properties: commands::ArenaRange::EMPTY,
+            }));
         }
     }
     out.push(Command::EndFrame);

@@ -8,7 +8,10 @@ use crate::shaderlab::{PropertyDefault, ShaderLab};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 use unbound_assets::color::gamma_to_linear;
-use unbound_runtime::render_protocol::owned::{Material, PropertyValue};
+use unbound_runtime::render_protocol::{
+    PropName,
+    owned::{Material, PropertyValue},
+};
 use unbound_shaders::{Compiled, Program, Scalar, Settings, ShaderCompiler, TextureDim};
 
 /// Per-binding metadata precomputed once per compiled program for packing draw uniforms and
@@ -19,8 +22,9 @@ struct BindingPlan {
     /// Byte size of this binding.
     size: u32,
     /// If this binding holds exactly one cbuffer starting at `offset` and is not written per draw
-    /// by DOTS instancing, its name so a constant buffer bound to it can be shared across draws.
-    standalone_block: Option<String>,
+    /// by DOTS instancing, its interned name so a constant buffer bound to it can be shared across
+    /// draws.
+    standalone_block: Option<PropName>,
     /// Indices into `Compiled::blocks` lying in this binding.
     blocks: Vec<u32>,
     /// Indices into `Compiled::uniforms` that are arrays (`stride > 0`) lying in this binding.
@@ -39,28 +43,41 @@ struct BindingPlan {
 }
 
 /// Per-property override metadata precomputed once per compiled program so each draw override
-/// resolves its affected binding mask, direct uniform target, and `_ST`/`_TexelSize` derivation
-/// flag in a single hash lookup.
+/// resolves its affected binding mask, direct uniform target, and `_ST`/`_TexelSize` derived
+/// uniform indices in a single integer-ID hash lookup without string formatting.
 #[derive(Clone, Copy, Debug)]
 struct OverrideTarget {
     /// Bitmask of uniform bindings affected by an override of this property name.
     binding_mask: u8,
     /// Index into `Compiled::uniforms` for a direct read non-array uniform (`u32::MAX` if none).
     direct_uniform: u32,
-    /// True if `<name>_ST` or `<name>_TexelSize` is a read uniform in this program.
-    is_tex_derived_base: bool,
+    /// Index into `Compiled::uniforms` for a read `<name>_ST` uniform (`u32::MAX` if none).
+    tex_st_uniform: u32,
+    /// Index into `Compiled::uniforms` for a read `<name>_TexelSize` uniform (`u32::MAX` if none).
+    tex_size_uniform: u32,
+}
+
+impl OverrideTarget {
+    #[inline]
+    fn is_tex_derived_base(self) -> bool {
+        self.tex_st_uniform != u32::MAX || self.tex_size_uniform != u32::MAX
+    }
 }
 
 /// How a program's uniforms and cbuffers map onto its uniform bindings.
 struct ProgramBindings {
     bindings: Vec<BindingPlan>,
+    /// Interned name for each entry of `Compiled::uniforms`.
+    uniform_names: Vec<PropName>,
+    /// Interned name for each entry of `Compiled::blocks`.
+    block_names: Vec<PropName>,
     /// By uniform index: which binding it lies in.
     uniform_binding: Vec<u8>,
     /// By uniform index: byte offset relative to its binding's start.
     uniform_local_offset: Vec<u32>,
-    /// Single-lookup override resolution table keyed by read uniform name and by stripped
+    /// Single-lookup override resolution table keyed by interned read uniform name and by stripped
     /// `_ST`/`_TexelSize` texture base name.
-    override_targets: rustc_hash::FxHashMap<String, OverrideTarget>,
+    override_targets: rustc_hash::FxHashMap<PropName, OverrideTarget>,
 }
 
 impl ProgramBindings {
@@ -105,6 +122,11 @@ impl ProgramBindings {
                 .position(|b| offset >= b.offset && offset < b.offset + b.size)
         };
 
+        let block_names: Vec<PropName> = program
+            .blocks
+            .iter()
+            .map(|b| PropName::intern(&b.name))
+            .collect();
         for (i, block) in program.blocks.iter().enumerate() {
             if let Some(k) = binding_for(&bindings, block.offset) {
                 bindings[k].blocks.push(i as u32);
@@ -115,18 +137,25 @@ impl ProgramBindings {
         }
         for b in &mut bindings {
             if b.blocks.len() == 1 {
-                let block = &program.blocks[b.blocks[0] as usize];
+                let bi = b.blocks[0] as usize;
+                let block = &program.blocks[bi];
                 if block.offset == b.offset && !super::dots::DotsLayout::uses_block(&block.name) {
-                    b.standalone_block = Some(block.name.clone());
+                    b.standalone_block = Some(block_names[bi]);
                 }
             }
         }
 
+        let uniform_names: Vec<PropName> = program
+            .uniforms
+            .iter()
+            .map(|u| PropName::intern(&u.name))
+            .collect();
         let mut uniform_binding = Vec::with_capacity(program.uniforms.len());
         let mut uniform_local_offset = Vec::with_capacity(program.uniforms.len());
-        let mut override_targets: rustc_hash::FxHashMap<String, OverrideTarget> =
+        let mut override_targets: rustc_hash::FxHashMap<PropName, OverrideTarget> =
             Default::default();
         for (i, u) in program.uniforms.iter().enumerate() {
+            let prop = uniform_names[i];
             let k = binding_for(&bindings, u.offset).unwrap_or(0);
             let local = bindings
                 .get(k)
@@ -134,8 +163,19 @@ impl ProgramBindings {
             uniform_binding.push(k as u8);
             uniform_local_offset.push(local);
             if u.unread {
-                if let Some(entry) = override_targets.get_mut(&u.name) {
+                if let Some(entry) = override_targets.get_mut(&prop) {
                     entry.direct_uniform = u32::MAX;
+                }
+                if let Some(base) = u.name.strip_suffix("_ST")
+                    && let Some(base_prop) = PropName::try_get(base)
+                    && let Some(entry) = override_targets.get_mut(&base_prop)
+                {
+                    entry.tex_st_uniform = u32::MAX;
+                } else if let Some(base) = u.name.strip_suffix("_TexelSize")
+                    && let Some(base_prop) = PropName::try_get(base)
+                    && let Some(entry) = override_targets.get_mut(&base_prop)
+                {
+                    entry.tex_size_uniform = u32::MAX;
                 }
                 continue;
             }
@@ -149,13 +189,12 @@ impl ProgramBindings {
             } else {
                 u32::MAX
             };
-            let entry = override_targets
-                .entry(u.name.clone())
-                .or_insert(OverrideTarget {
-                    binding_mask: 0,
-                    direct_uniform: u32::MAX,
-                    is_tex_derived_base: false,
-                });
+            let entry = override_targets.entry(prop).or_insert(OverrideTarget {
+                binding_mask: 0,
+                direct_uniform: u32::MAX,
+                tex_st_uniform: u32::MAX,
+                tex_size_uniform: u32::MAX,
+            });
             entry.binding_mask |= bit;
             entry.direct_uniform = direct;
             if let Some(b) = bindings.get_mut(k) {
@@ -185,7 +224,8 @@ impl ProgramBindings {
                     .strip_suffix("_ST")
                     .or_else(|| u.name.strip_suffix("_TexelSize"))
                 {
-                    if u.name.ends_with("_TexelSize") {
+                    let is_texel_size = u.name.ends_with("_TexelSize");
+                    if is_texel_size {
                         b.has_texel_size = true;
                     }
                     if base == "_MainTex" {
@@ -200,20 +240,27 @@ impl ProgramBindings {
                     }
                     let base_entry =
                         override_targets
-                            .entry(base.to_string())
+                            .entry(PropName::intern(base))
                             .or_insert(OverrideTarget {
                                 binding_mask: 0,
                                 direct_uniform: u32::MAX,
-                                is_tex_derived_base: false,
+                                tex_st_uniform: u32::MAX,
+                                tex_size_uniform: u32::MAX,
                             });
                     base_entry.binding_mask |= bit;
-                    base_entry.is_tex_derived_base = true;
+                    if is_texel_size {
+                        base_entry.tex_size_uniform = i as u32;
+                    } else {
+                        base_entry.tex_st_uniform = i as u32;
+                    }
                 }
             }
         }
 
         ProgramBindings {
             bindings,
+            uniform_names,
+            block_names,
             uniform_binding,
             uniform_local_offset,
             override_targets,
@@ -235,10 +282,13 @@ struct ProgramGpu {
     program: Arc<Compiled>,
     /// Where each of the program's uniforms comes from, decided once (see [`Source`]).
     plan: Vec<Source>,
-    /// The uniforms by name.
-    by_name: rustc_hash::FxHashMap<String, u32>,
     /// Precomputed per-binding layout for packing and sharing constant buffers.
     bindings: ProgramBindings,
+    /// Interned names for `Compiled::textures`, `Compiled::buffers`, and
+    /// `Compiled::storage_textures` so draw-time bind group lookups compare `u32` IDs.
+    texture_names: Vec<PropName>,
+    buffer_names: Vec<PropName>,
+    storage_texture_names: Vec<PropName>,
     vertex: wgpu::ShaderModule,
     fragment: wgpu::ShaderModule,
     /// Native SPIR-V graphics stages for geometry/tessellation shaders (`None` for WGSL passes).
@@ -561,8 +611,6 @@ struct UniformCaches {
     template_data: Vec<u8>,
     /// Shared zeroed `DRAW_SLOT` in `data` for programs without uniform bindings.
     empty_slot: Option<u32>,
-    /// A uniform name being built (an override's `_ST` / `_TexelSize`), reused from draw to draw.
-    name: String,
     /// Reusable per-draw scratch of `(override_index, OverrideTarget)` populated in one pass.
     override_scratch: Vec<(u32, OverrideTarget)>,
 }
@@ -639,13 +687,13 @@ pub struct DrawValues<'a, 'buffers> {
     pub material: &'a Material,
     /// The draw's own properties (a MaterialPropertyBlock, per-renderer lights and probes), over
     /// the material's: the last of a name wins.
-    pub overrides: &'a [(String, PropertyValue)],
+    pub overrides: &'a [(PropName, PropertyValue)],
     /// A property of the draw's own the program does not take (a renderer's constant it reads
     /// elsewhere): left out wherever `overrides` are read.
-    pub hidden: Option<&'static str>,
+    pub hidden: Option<PropName>,
     pub lab: &'a ShaderLab,
     /// Global shader properties (`Shader.SetGlobal*`, lights, ambient).
-    pub globals: &'a [(String, PropertyValue)],
+    pub globals: &'a [(PropName, PropertyValue)],
     /// Where each global property is in `globals`.
     pub globals_index: &'a unbound_runtime::render_protocol::owned::NameIndex,
     /// Monotonic revision incremented whenever `globals` changes.
@@ -655,9 +703,9 @@ pub struct DrawValues<'a, 'buffers> {
     /// The draw's resolved `_MainTex` handle (for caching bindings with `_MainTex_ST`/`_TexelSize`).
     pub main_texture_handle: u64,
     /// A texture property's texture size (width, height), when one is bound.
-    pub texture_size: &'a dyn Fn(&str) -> Option<(u32, u32)>,
+    pub texture_size: &'a dyn Fn(PropName) -> Option<(u32, u32)>,
     /// The constant buffer bound to a cbuffer's name, when one is.
-    pub constant_buffer: &'buffers dyn Fn(&str) -> Option<ConstantBufferRef<'buffers>>,
+    pub constant_buffer: &'buffers dyn Fn(PropName) -> Option<ConstantBufferRef<'buffers>>,
     /// The draw is this instance of a mesh-instancing call (`MeshInstance`): its scalar
     /// uniforms take this element of the draw's arrays of their name.
     pub instance: Option<u32>,
@@ -665,39 +713,50 @@ pub struct DrawValues<'a, 'buffers> {
     /// and instanced properties read zero (no instance data was written for it).
     pub instance_empty: bool,
     /// One uniform's selected element, over the draw's other values (see [`write_uniform`]).
-    pub element: Option<(&'a str, &'a PropertyValue)>,
+    pub element: Option<(PropName, &'a PropertyValue)>,
 }
 
 impl DrawValues<'_, '_> {
     /// A property of the draw, else of its material.
     pub fn get(&self, name: &str) -> Option<&PropertyValue> {
+        if let Some(prop) = PropName::try_get(name) {
+            return self.get_prop(prop);
+        }
+        self.material.get(name)
+    }
+
+    /// A property of the draw, else of its material, keyed by interned [`PropName`].
+    #[inline]
+    pub fn get_prop(&self, name: PropName) -> Option<&PropertyValue> {
         if let Some((n, value)) = self.element
             && n == name
         {
             return Some(value);
         }
-        self.override_of(name).or_else(|| self.material.get(name))
+        self.override_of_prop(name)
+            .or_else(|| self.material.get_prop(name))
     }
 
     /// The draw's own property of a name (the last one).
-    fn override_of(&self, name: &str) -> Option<&PropertyValue> {
+    #[inline]
+    fn override_of_prop(&self, name: PropName) -> Option<&PropertyValue> {
         if self.hidden == Some(name) {
             return None;
         }
         self.overrides
             .iter()
             .rev()
-            .find(|(n, _)| n == name)
+            .find(|(n, _)| *n == name)
             .map(|(_, v)| v)
     }
 
     /// The draw's own properties the program takes (all but [`DrawValues::hidden`]).
     #[cfg(test)]
-    fn taken_overrides(&self) -> impl Iterator<Item = &(String, PropertyValue)> {
+    fn taken_overrides(&self) -> impl Iterator<Item = &(PropName, PropertyValue)> {
         let hidden = self.hidden;
         self.overrides
             .iter()
-            .filter(move |(n, _)| hidden != Some(n.as_str()))
+            .filter(move |(n, _)| hidden != Some(*n))
     }
 }
 
@@ -1081,13 +1140,22 @@ impl CompiledPrograms {
         let gpu = ProgramGpu {
             shader: shader.into(),
             plan,
-            by_name: program
-                .uniforms
-                .iter()
-                .enumerate()
-                .map(|(i, u)| (u.name.clone(), i as u32))
-                .collect(),
             bindings,
+            texture_names: program
+                .textures
+                .iter()
+                .map(|t| PropName::intern(t))
+                .collect(),
+            buffer_names: program
+                .buffers
+                .iter()
+                .map(|b| PropName::intern(&b.name))
+                .collect(),
+            storage_texture_names: program
+                .storage_textures
+                .iter()
+                .map(|s| PropName::intern(&s.name))
+                .collect(),
             vertex_inputs: program.vertex_inputs,
             sprite_color: program.uniforms.iter().any(|u| u.name == SPRITE_COLOR),
             dots: super::dots::DotsLayout::of(&program),
@@ -1117,6 +1185,18 @@ impl CompiledPrograms {
 
     pub fn program(&self, id: u32) -> &Arc<Compiled> {
         &self.programs[id as usize].program
+    }
+
+    pub fn texture_names(&self, id: u32) -> &[PropName] {
+        &self.programs[id as usize].texture_names
+    }
+
+    pub fn buffer_names(&self, id: u32) -> &[PropName] {
+        &self.programs[id as usize].buffer_names
+    }
+
+    pub fn storage_texture_names(&self, id: u32) -> &[PropName] {
+        &self.programs[id as usize].storage_texture_names
     }
 
     /// Whether program `id`'s vertex program reads vertex inputs (its pipelines bind vertex
@@ -1305,7 +1385,6 @@ impl CompiledPrograms {
             id,
             &gpu.program,
             &gpu.plan,
-            &gpu.by_name,
             &gpu.bindings,
             block,
             values,
@@ -1328,13 +1407,15 @@ impl CompiledPrograms {
         id: u32,
         offsets: &DrawOffsets,
         draw: &unbound_runtime::render_commands::DotsDraw,
-        overrides: &[(String, PropertyValue)],
+        visible: &[u32],
+        overrides: &[(PropName, PropertyValue)],
         buffer_size: u64,
     ) -> Option<(u64, u64, u64)> {
         let gpu = &self.programs[id as usize];
         super::dots::write_mapped(
             &gpu.dots,
             draw,
+            visible,
             overrides,
             &mut self.caches.data,
             |logical| gpu.bindings.map_offset(offsets, logical),
@@ -1376,9 +1457,15 @@ impl CompiledPrograms {
         program
             .uniforms
             .iter()
+            .enumerate()
             .zip(&gpu.plan)
-            .map(
-                |(u, source)| match value(&u.name, *source, values, &program.textures) {
+            .map(|((i, u), source)| {
+                match value(
+                    gpu.bindings.uniform_names[i],
+                    *source,
+                    values,
+                    &program.textures,
+                ) {
                     Some(v) if u.count == 1 => format!(
                         "{}={:?}",
                         u.name,
@@ -1386,8 +1473,8 @@ impl CompiledPrograms {
                     ),
                     Some(_) => format!("{}=[array]", u.name),
                     None => format!("{}=-", u.name),
-                },
-            )
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -1843,7 +1930,7 @@ impl Value {
     }
 }
 
-fn value(name: &str, source: Source, v: &DrawValues, textures: &[String]) -> Option<Value> {
+fn value(name: PropName, source: Source, v: &DrawValues, textures: &[String]) -> Option<Value> {
     let vec = |a: [f32; 4]| Some(Value::Vector(a));
     let mat = |m: Mat| Some(Value::Matrix(m));
     let which = match source {
@@ -1855,7 +1942,7 @@ fn value(name: &str, source: Source, v: &DrawValues, textures: &[String]) -> Opt
             // Per-renderer values the engine computed for this draw (lights, probes) come with
             // the draw's own properties and win over the defaults below.
             if properties_first {
-                match v.get(name) {
+                match v.get_prop(name) {
                     Some(PropertyValue::Vector(x)) => return vec(*x),
                     Some(PropertyValue::Float(f)) => return vec([*f; 4]),
                     Some(PropertyValue::Matrix(m)) => return mat(*m),
@@ -1871,7 +1958,7 @@ fn value(name: &str, source: Source, v: &DrawValues, textures: &[String]) -> Opt
 /// A built-in variable's value (past the draw's and material's properties of its name).
 fn builtin_value(
     which: Builtin,
-    name: &str,
+    name: PropName,
     v: &DrawValues,
     textures: &[String],
     cam: Option<&CachedCamera>,
@@ -1989,17 +2076,18 @@ fn builtin_value(
 
 /// A uniform no built-in variable fills: the draw's or material's property, the shader's default,
 /// a global property, or what Unity derives from a texture's name.
-fn named_value(name: &str, v: &DrawValues, textures: &[String]) -> Option<Value> {
+fn named_value(name: PropName, v: &DrawValues, textures: &[String]) -> Option<Value> {
     let vec = |a: [f32; 4]| Some(Value::Vector(a));
     let mat = |m: Mat| Some(Value::Matrix(m));
-    let found = v.get(name);
+    let found = v.get_prop(name);
     if let Some(PropertyValue::Matrix(m)) = found {
         return mat(*m);
     }
-    if let Some(value) = property_of(found, v.lab, name, v.linear) {
+    if let Some(value) = property_of(found, v.lab, name.as_str(), v.linear) {
         return vec(value);
     }
-    global_value(v.globals_index.find(v.globals, name)).or_else(|| derived_value(name, v, textures))
+    global_value(v.globals_index.find(v.globals, name))
+        .or_else(|| derived_value(name.as_str(), v, textures))
 }
 
 /// A global property's value as a uniform's: a number, vector or matrix.
@@ -2027,8 +2115,10 @@ fn derived_value(name: &str, v: &DrawValues, textures: &[String]) -> Option<Valu
         // A texture nothing binds and the program doesn't sample has no size: Unity
         // leaves the vector zero (URP's UberPost reads `_BloomTexture_TexelSize`, which
         // nothing sets, to clamp nothing).
-        let size = (v.texture_size)(texture).or_else(|| {
-            (textures.iter().any(|t| t == texture) || v.get(texture).is_some()).then_some((4, 4))
+        let tex_prop = PropName::intern(texture);
+        let size = (v.texture_size)(tex_prop).or_else(|| {
+            (textures.iter().any(|t| t == texture) || v.get_prop(tex_prop).is_some())
+                .then_some((4, 4))
         })?;
         let (w, h) = size;
         let (w, h) = (w.max(1) as f32, h.max(1) as f32);
@@ -2117,16 +2207,16 @@ struct GlobalSlot(std::sync::atomic::AtomicU64);
 impl GlobalSlot {
     fn find<'g>(
         &self,
-        globals: &'g [(String, PropertyValue)],
+        globals: &'g [(PropName, PropertyValue)],
         index: &unbound_runtime::render_protocol::owned::NameIndex,
-        name: &str,
+        name: PropName,
     ) -> Option<&'g PropertyValue> {
         use std::sync::atomic::Ordering::Relaxed;
         let packed = self.0.load(Relaxed);
         let (length, at) = ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize);
         if at > 0 {
             if let Some((n, value)) = globals.get(at - 1)
-                && n == name
+                && *n == name
             {
                 return Some(value);
             }
@@ -2181,6 +2271,7 @@ fn write_uniform(program: &Compiled, plan: &[Source], i: usize, v: &DrawValues, 
     write_uniform_at(
         program,
         plan,
+        PropName::intern(&program.uniforms[i].name),
         i,
         program.uniforms[i].offset as usize,
         v,
@@ -2191,6 +2282,7 @@ fn write_uniform(program: &Compiled, plan: &[Source], i: usize, v: &DrawValues, 
 fn write_uniform_at(
     program: &Compiled,
     plan: &[Source],
+    u_name: PropName,
     i: usize,
     offset: usize,
     v: &DrawValues,
@@ -2202,13 +2294,17 @@ fn write_uniform_at(
     }
     let instanced = || program.instanced_properties.contains(&u.name);
     if v.instance_empty
-        && (instanced() || matches!(v.override_of(&u.name), Some(PropertyValue::Array { .. })))
+        && (instanced()
+            || matches!(
+                v.override_of_prop(u_name),
+                Some(PropertyValue::Array { .. })
+            ))
     {
         write_value_at(u, offset, &Value::Matrix([0.0; 16]), out);
         return;
     }
     let element;
-    let material_only = match (v.instance, v.override_of(&u.name)) {
+    let material_only = match (v.instance, v.override_of_prop(u_name)) {
         (Some(index), Some(PropertyValue::Array { components, data })) => {
             element = array_element(*components, data, index);
             true
@@ -2231,12 +2327,12 @@ fn write_uniform_at(
     let value = if material_only {
         let selected = DrawValues {
             overrides: &[],
-            element: element.as_ref().map(|e| (u.name.as_str(), e)),
+            element: element.as_ref().map(|e| (u_name, e)),
             ..*v
         };
-        value(&u.name, plan[i], &selected, &program.textures)
+        value(u_name, plan[i], &selected, &program.textures)
     } else {
-        value(&u.name, plan[i], v, &program.textures)
+        value(u_name, plan[i], v, &program.textures)
     };
     if let Some(value) = value {
         write_value_at(u, offset, &value, out);
@@ -2403,6 +2499,7 @@ fn material_block(
 fn write_dynamic_list(
     program: &Compiled,
     plan: &[Source],
+    uniform_names: &[PropName],
     dynamics: &[DynamicUniform],
     values: &DrawValues,
     cam: &CachedCamera,
@@ -2411,24 +2508,25 @@ fn write_dynamic_list(
     for entry in dynamics {
         let i = entry.index as usize;
         let u = &program.uniforms[i];
+        let u_name = uniform_names[i];
         let local = entry.local_offset as usize;
         let val = match entry.shared {
             Shared::Builtin(which) => {
-                builtin_value(which, &u.name, values, &program.textures, Some(cam))
+                builtin_value(which, u_name, values, &program.textures, Some(cam))
             }
             Shared::Global => global_value(entry.global_slot.find(
                 values.globals,
                 values.globals_index,
-                &u.name,
+                u_name,
             ))
-            .or_else(|| derived_value(&u.name, values, &program.textures)),
+            .or_else(|| derived_value(u_name.as_str(), values, &program.textures)),
             Shared::GlobalOnly => global_value(entry.global_slot.find(
                 values.globals,
                 values.globals_index,
-                &u.name,
+                u_name,
             )),
             Shared::Draw => {
-                write_uniform_at(program, plan, i, local, values, out);
+                write_uniform_at(program, plan, u_name, i, local, values, out);
                 continue;
             }
         };
@@ -2439,10 +2537,16 @@ fn write_dynamic_list(
 }
 
 /// Copies any bound constant buffers belonging to binding `bp` into `out`.
-fn write_binding_blocks(program: &Compiled, bp: &BindingPlan, values: &DrawValues, out: &mut [u8]) {
+fn write_binding_blocks(
+    program: &Compiled,
+    block_names: &[PropName],
+    bp: &BindingPlan,
+    values: &DrawValues,
+    out: &mut [u8],
+) {
     for &bi in &bp.blocks {
         let b = &program.blocks[bi as usize];
-        let Some(cb) = (values.constant_buffer)(&b.name) else {
+        let Some(cb) = (values.constant_buffer)(block_names[bi as usize]) else {
             continue;
         };
         let start = b.offset.saturating_sub(bp.offset) as usize;
@@ -2457,7 +2561,7 @@ fn write_binding_blocks(program: &Compiled, bp: &BindingPlan, values: &DrawValue
 /// Computes the [`SharedBindingKey`] (and `cbuffers_hash`) for binding `k` of `program_id`.
 fn binding_cache_key(
     program_id: u32,
-    program: &Compiled,
+    block_names: &[PropName],
     k: usize,
     bp: &BindingPlan,
     block: &MaterialBlock,
@@ -2469,8 +2573,7 @@ fn binding_cache_key(
     if !bp.blocks.is_empty() {
         let mut hasher: Option<rustc_hash::FxHasher> = None;
         for &bi in &bp.blocks {
-            let b = &program.blocks[bi as usize];
-            if let Some(cb) = (values.constant_buffer)(&b.name) {
+            if let Some(cb) = (values.constant_buffer)(block_names[bi as usize]) {
                 let h = hasher.get_or_insert_with(Default::default);
                 bi.hash(h);
                 cb.handle.hash(h);
@@ -2522,7 +2625,6 @@ fn push_program_uniforms(
     program_id: u32,
     program: &Compiled,
     plan: &[Source],
-    by_name: &rustc_hash::FxHashMap<String, u32>,
     layout: &ProgramBindings,
     block: Option<&MaterialBlock>,
     values: &DrawValues,
@@ -2544,8 +2646,8 @@ fn push_program_uniforms(
         return DrawOffsets { offsets, count: 0 };
     }
 
-    // Resolve all taken draw overrides against `layout.override_targets` in one pass so later
-    // stages avoid re-hashing every override name.
+    // Resolve all taken draw overrides against `layout.override_targets` in one pass using integer
+    // `PropName` IDs so later stages avoid re-hashing every override name.
     caches.override_scratch.clear();
     let mut override_mask = 0u8;
     let mut simple_overrides =
@@ -2554,10 +2656,10 @@ fn push_program_uniforms(
     if block.is_some() && !values.overrides.is_empty() {
         let hidden = values.hidden;
         for (idx, (property, value)) in values.overrides.iter().enumerate() {
-            if hidden == Some(property.as_str()) {
+            if hidden == Some(*property) {
                 continue;
             }
-            if let Some(&target) = layout.override_targets.get(property.as_str()) {
+            if let Some(&target) = layout.override_targets.get(property) {
                 override_mask |= target.binding_mask;
                 if !matches!(
                     value,
@@ -2568,7 +2670,7 @@ fn push_program_uniforms(
                 ) {
                     simple_overrides = false;
                 }
-                if target.is_tex_derived_base && !matches!(value, PropertyValue::Texture { .. }) {
+                if target.is_tex_derived_base() && !matches!(value, PropertyValue::Texture { .. }) {
                     any_non_tex_derived = true;
                 }
                 caches.override_scratch.push((idx as u32, target));
@@ -2613,7 +2715,7 @@ fn push_program_uniforms(
 
         // Fast path 1: standalone bound constant buffer (shared across programs by buffer revision).
         if (override_mask & bit) == 0
-            && let Some(ref block_name) = bp.standalone_block
+            && let Some(block_name) = bp.standalone_block
             && let Some(cb) = (values.constant_buffer)(block_name)
             && cb.bytes.len() >= bp.size as usize
         {
@@ -2635,7 +2737,7 @@ fn push_program_uniforms(
             && can_cache_draw
         {
             let (key, cbuffers_hash) =
-                binding_cache_key(program_id, program, k, bp, block, values, cam);
+                binding_cache_key(program_id, &layout.block_names, k, bp, block, values, cam);
             if cbuffers_hash != 0 {
                 cb_present_mask |= bit;
             }
@@ -2750,7 +2852,7 @@ fn push_program_uniforms(
                 && (override_mask & bit) != 0
                 && bp.arrays.iter().any(|&i| {
                     values
-                        .override_of(&program.uniforms[i as usize].name)
+                        .override_of_prop(layout.uniform_names[i as usize])
                         .is_some()
                 });
             if !has_array_override {
@@ -2768,11 +2870,12 @@ fn push_program_uniforms(
                         let out = &mut caches.template_data[start..start + bp.size as usize];
                         for &i in &bp.arrays {
                             let u = &program.uniforms[i as usize];
-                            let val = match shared_values.material.get(&u.name) {
+                            let u_name = layout.uniform_names[i as usize];
+                            let val = match shared_values.material.get_prop(u_name) {
                                 Some(v @ PropertyValue::Array { .. }) => Some(v),
                                 _ => shared_values
                                     .globals_index
-                                    .find(shared_values.globals, &u.name)
+                                    .find(shared_values.globals, u_name)
                                     .filter(|v| matches!(v, PropertyValue::Array { .. })),
                             };
                             if let Some(PropertyValue::Array { components, data }) = val {
@@ -2788,10 +2891,18 @@ fn push_program_uniforms(
                         if let Some(dynamics) = block.binding_shared_dynamic.get(k)
                             && !dynamics.is_empty()
                         {
-                            write_dynamic_list(program, plan, dynamics, &shared_values, cam, out);
+                            write_dynamic_list(
+                                program,
+                                plan,
+                                &layout.uniform_names,
+                                dynamics,
+                                &shared_values,
+                                cam,
+                                out,
+                            );
                         }
                         if cbuffers_hash != 0 {
-                            write_binding_blocks(program, bp, values, out);
+                            write_binding_blocks(program, &layout.block_names, bp, values, out);
                         }
                         (start as u32, alloc as u32)
                     });
@@ -2845,11 +2956,12 @@ fn push_program_uniforms(
         let out = &mut caches.data[binding_range(k)];
         for &i in &bp.arrays {
             let u = &program.uniforms[i as usize];
-            let value = match values.get(&u.name) {
+            let u_name = layout.uniform_names[i as usize];
+            let value = match values.get_prop(u_name) {
                 Some(value @ PropertyValue::Array { .. }) => Some(value),
                 _ => values
                     .globals_index
-                    .find(values.globals, &u.name)
+                    .find(values.globals, u_name)
                     .filter(|value| matches!(value, PropertyValue::Array { .. })),
             };
             if let Some(PropertyValue::Array { components, data }) = value {
@@ -2882,12 +2994,28 @@ fn push_program_uniforms(
                 if templated_mask & bit == 0 {
                     let shared_dyn = &block.binding_shared_dynamic[k];
                     if !shared_dyn.is_empty() {
-                        write_dynamic_list(program, plan, shared_dyn, &shared_values, cam, out);
+                        write_dynamic_list(
+                            program,
+                            plan,
+                            &layout.uniform_names,
+                            shared_dyn,
+                            &shared_values,
+                            cam,
+                            out,
+                        );
                     }
                 }
                 let per_draw_dyn = &block.binding_per_draw_dynamic[k];
                 if !per_draw_dyn.is_empty() {
-                    write_dynamic_list(program, plan, per_draw_dyn, &shared_values, cam, out);
+                    write_dynamic_list(
+                        program,
+                        plan,
+                        &layout.uniform_names,
+                        per_draw_dyn,
+                        &shared_values,
+                        cam,
+                        out,
+                    );
                     if templated_mask & bit != 0 && cb_present_mask & bit != 0 {
                         templated_cb_dirty |= bit;
                     }
@@ -2898,41 +3026,42 @@ fn push_program_uniforms(
             // derive from the texture property's name) before the bound constant buffers; each
             // uniform of an override's name, and the `_ST` / `_TexelSize` of a texture override,
             // after them.
-            let name = &mut caches.name;
             let data = &mut caches.data;
-            let mut redo_suffix =
-                |data: &mut [u8], property: &str, suffix: &str, texture: bool| -> u8 {
-                    name.clear();
-                    name.push_str(property);
-                    name.push_str(suffix);
-                    if let Some(&i) = by_name.get(name.as_str())
-                        && !program.uniforms[i as usize].unread
-                        && (texture || block.is_dynamic[i as usize])
-                    {
-                        let k = layout.uniform_binding[i as usize] as usize;
-                        let bit = if k < MAX_UNIFORM_BINDINGS {
-                            1u8 << k
-                        } else {
-                            0
-                        };
-                        if shared_mask & bit == 0 {
-                            let local = layout.uniform_local_offset[i as usize] as usize;
-                            let out = &mut data[binding_range(k)];
-                            write_uniform_at(program, plan, i as usize, local, values, out);
-                            return bit;
-                        }
+            let redo_derived = |data: &mut [u8], i: u32, texture: bool| -> u8 {
+                if i != u32::MAX && (texture || block.is_dynamic[i as usize]) {
+                    let k = layout.uniform_binding[i as usize] as usize;
+                    let bit = if k < MAX_UNIFORM_BINDINGS {
+                        1u8 << k
+                    } else {
+                        0
+                    };
+                    if shared_mask & bit == 0 {
+                        let local = layout.uniform_local_offset[i as usize] as usize;
+                        let out = &mut data[binding_range(k)];
+                        write_uniform_at(
+                            program,
+                            plan,
+                            layout.uniform_names[i as usize],
+                            i as usize,
+                            local,
+                            values,
+                            out,
+                        );
+                        return bit;
                     }
-                    0
-                };
+                }
+                0
+            };
             if any_non_tex_derived {
                 for &(idx, target) in caches.override_scratch.iter() {
-                    if target.is_tex_derived_base {
-                        let (property, value) = &values.overrides[idx as usize];
-                        if !matches!(value, PropertyValue::Texture { .. }) {
-                            for suffix in TEXTURE_SUFFIXES {
-                                templated_cb_dirty |= redo_suffix(data, property, suffix, false);
-                            }
-                        }
+                    if target.is_tex_derived_base()
+                        && !matches!(
+                            values.overrides[idx as usize].1,
+                            PropertyValue::Texture { .. }
+                        )
+                    {
+                        templated_cb_dirty |= redo_derived(data, target.tex_st_uniform, false);
+                        templated_cb_dirty |= redo_derived(data, target.tex_size_uniform, false);
                     }
                 }
             }
@@ -2953,7 +3082,7 @@ fn push_program_uniforms(
                     continue;
                 }
                 let out = &mut data[binding_range(k)];
-                write_binding_blocks(program, bp, values, out);
+                write_binding_blocks(program, &layout.block_names, bp, values, out);
             }
             if !caches.override_scratch.is_empty() {
                 if simple_overrides {
@@ -3008,7 +3137,15 @@ fn push_program_uniforms(
                         if let Some(val) = direct {
                             write_value_at(u, local, &val, out);
                         } else {
-                            write_uniform_at(program, plan, i, local, values, out);
+                            write_uniform_at(
+                                program,
+                                plan,
+                                layout.uniform_names[i],
+                                i,
+                                local,
+                                values,
+                                out,
+                            );
                         }
                     }
                 } else {
@@ -3019,16 +3156,25 @@ fn push_program_uniforms(
                             if shared_mask & (1 << k) == 0 {
                                 let local = layout.uniform_local_offset[i] as usize;
                                 let out = &mut data[binding_range(k)];
-                                write_uniform_at(program, plan, i, local, values, out);
+                                write_uniform_at(
+                                    program,
+                                    plan,
+                                    layout.uniform_names[i],
+                                    i,
+                                    local,
+                                    values,
+                                    out,
+                                );
                             }
                         }
-                        if target.is_tex_derived_base {
-                            let (property, value) = &values.overrides[idx as usize];
-                            if matches!(value, PropertyValue::Texture { .. }) {
-                                for suffix in TEXTURE_SUFFIXES {
-                                    redo_suffix(data, property, suffix, true);
-                                }
-                            }
+                        if target.is_tex_derived_base()
+                            && matches!(
+                                values.overrides[idx as usize].1,
+                                PropertyValue::Texture { .. }
+                            )
+                        {
+                            redo_derived(data, target.tex_st_uniform, true);
+                            redo_derived(data, target.tex_size_uniform, true);
                         }
                     }
                 }
@@ -3043,14 +3189,22 @@ fn push_program_uniforms(
                 }
                 let local = layout.uniform_local_offset[i] as usize;
                 let out = &mut data[binding_range(k)];
-                write_uniform_at(program, plan, i, local, values, out);
+                write_uniform_at(
+                    program,
+                    plan,
+                    layout.uniform_names[i],
+                    i,
+                    local,
+                    values,
+                    out,
+                );
             }
             for (k, bp) in layout.bindings.iter().enumerate() {
                 if shared_mask & (1 << k) != 0 {
                     continue;
                 }
                 let out = &mut data[binding_range(k)];
-                write_binding_blocks(program, bp, values, out);
+                write_binding_blocks(program, &layout.block_names, bp, values, out);
             }
         }
     }
@@ -3081,6 +3235,7 @@ fn push_program_uniforms(
 }
 
 /// The uniforms a texture property's name gives: its scale and offset, and its size.
+#[cfg(test)]
 const TEXTURE_SUFFIXES: [&str; 2] = ["_ST", "_TexelSize"];
 
 /// Writes a program's uniform block for a draw into one contiguous buffer (tests).
@@ -3097,11 +3252,12 @@ fn fill(program: &Compiled, plan: &[Source], v: &DrawValues, out: &mut [u8]) {
 #[cfg(test)]
 fn fill_arrays(program: &Compiled, v: &DrawValues, out: &mut [u8]) {
     for u in program.uniforms.iter().filter(|u| u.stride > 0) {
-        let value = match v.get(&u.name) {
+        let u_name = PropName::intern(&u.name);
+        let value = match v.get_prop(u_name) {
             Some(value @ PropertyValue::Array { .. }) => Some(value),
             _ => v
                 .globals_index
-                .find(v.globals, &u.name)
+                .find(v.globals, u_name)
                 .filter(|value| matches!(value, PropertyValue::Array { .. })),
         };
         if let Some(PropertyValue::Array { components, data }) = value {
@@ -3114,7 +3270,7 @@ fn fill_arrays(program: &Compiled, v: &DrawValues, out: &mut [u8]) {
 #[cfg(test)]
 fn fill_constant_buffers(program: &Compiled, v: &DrawValues, out: &mut [u8]) {
     for block in &program.blocks {
-        let Some(cb) = (v.constant_buffer)(&block.name) else {
+        let Some(cb) = (v.constant_buffer)(PropName::intern(&block.name)) else {
             continue;
         };
         let start = block.offset as usize;
@@ -3450,7 +3606,7 @@ mod tests {
                     write_uniform(program, plan, i as usize, values, out);
                 }
             };
-            redo(name);
+            redo(name.as_str());
             if matches!(value, PropertyValue::Texture { .. }) {
                 redo(&format!("{name}_ST"));
                 redo(&format!("{name}_TexelSize"));
@@ -3591,7 +3747,7 @@ mod tests {
             .collect();
         let layout = ProgramBindings::of(&program, &plan);
         assert_eq!(
-            layout.bindings[1].standalone_block.as_deref(),
+            layout.bindings[1].standalone_block.map(PropName::as_str),
             Some("Tiles")
         );
         assert_eq!(layout.bindings[2].arrays.len(), 1);
@@ -3646,19 +3802,19 @@ mod tests {
             model[i * 5] = 1.0;
         }
         model[12] = 5.0;
-        let size = |name: &str| (name == "_MainTex").then_some((64, 32));
+        let size = |name: PropName| (name == "_MainTex").then_some((64, 32));
         let globals_index = Default::default();
         let globals = [
             (
-                "_Palette".to_string(),
+                PropName::from("_Palette"),
                 PropertyValue::Array {
                     components: 4,
                     data: vec![0.5; 8].into(),
                 },
             ),
-            ("_Global".to_string(), PropertyValue::Float(3.0)),
+            (PropName::from("_Global"), PropertyValue::Float(3.0)),
             (
-                "unity_SHAr".to_string(),
+                PropName::from("unity_SHAr"),
                 PropertyValue::Vector([0.1, 0.2, 0.3, 0.4]),
             ),
         ];
@@ -3667,7 +3823,7 @@ mod tests {
             components: 4,
             data: (0..8).map(|i| a + i as f32).collect::<Vec<_>>().into(),
         };
-        let cases: Vec<Vec<(String, PropertyValue)>> = vec![
+        let cases: Vec<Vec<(PropName, PropertyValue)>> = vec![
             vec![],
             // Arrays by override, in a bound block and in a binding of its own.
             vec![
@@ -3716,15 +3872,19 @@ mod tests {
         let instances = [None, Some(0), Some(1), Some(2)];
         // A hidden override (a renderer constant the program reads elsewhere): every path fills
         // what it fills without that override, and the others still apply.
-        let hiddens = [None, Some("_Color"), Some("_Cut")];
+        let hiddens = [
+            None,
+            Some(PropName::from("_Color")),
+            Some(PropName::from("_Cut")),
+        ];
         for ((overrides, instance), hidden) in cases
             .iter()
             .flat_map(|o| instances.iter().map(move |i| (o, *i)))
             .flat_map(|c| hiddens.iter().map(move |h| (c, *h)))
         {
-            let kept: Vec<(String, PropertyValue)> = overrides
+            let kept: Vec<(PropName, PropertyValue)> = overrides
                 .iter()
-                .filter(|(n, _)| Some(n.as_str()) != hidden)
+                .filter(|(n, _)| Some(*n) != hidden)
                 .cloned()
                 .collect();
             let values = DrawValues {
@@ -3781,7 +3941,6 @@ mod tests {
                 0,
                 program,
                 &plan,
-                &by_name,
                 &layout,
                 Some(&block),
                 &values,
@@ -3802,11 +3961,11 @@ mod tests {
                     by_name.get(name).is_some_and(|&i| {
                         layout.bindings[layout.uniform_binding[i as usize] as usize]
                             .standalone_block
-                            .as_deref()
+                            .map(PropName::as_str)
                             == Some(bound_name)
                     })
                 };
-                in_bound(n)
+                in_bound(n.as_str())
                     || matches!(v, PropertyValue::Texture { .. })
                         && TEXTURE_SUFFIXES
                             .iter()
@@ -3816,19 +3975,19 @@ mod tests {
                 >= layout
                     .bindings
                     .iter()
-                    .find(|b| b.standalone_block.as_deref() == Some(bound_name))
+                    .find(|b| b.standalone_block.map(PropName::as_str) == Some(bound_name))
                     .map_or(u32::MAX, |b| b.size);
             // Never shared under an override that reaches it; always without overrides (other
             // overrides may keep a per-draw copy: that costs a copy, not a value).
             let bound_bit = layout
                 .bindings
                 .iter()
-                .position(|b| b.standalone_block.as_deref() == Some(bound_name))
+                .position(|b| b.standalone_block.map(PropName::as_str) == Some(bound_name))
                 .map_or(0, |k| 1u8 << k);
             let reached = values.taken_overrides().any(|(n, _)| {
                 layout
                     .override_targets
-                    .get(n.as_str())
+                    .get(n)
                     .is_some_and(|target| target.binding_mask & bound_bit != 0)
             });
             if targets_bound || !shares {
@@ -3867,24 +4026,25 @@ mod tests {
     fn a_global_slot_follows_the_globals_as_they_are_added_and_set() {
         use unbound_runtime::render_protocol::owned::NameIndex;
         let slot = GlobalSlot::default();
-        let mut globals: Vec<(String, PropertyValue)> = Vec::new();
+        let mut globals: Vec<(PropName, PropertyValue)> = Vec::new();
         let mut index = NameIndex::default();
         let float = |v: Option<&PropertyValue>| match v {
             Some(PropertyValue::Float(f)) => Some(*f),
             _ => None,
         };
-        assert_eq!(float(slot.find(&globals, &index, "_G")), None);
+        let g = PropName::from("_G");
+        assert_eq!(float(slot.find(&globals, &index, g)), None);
         globals.push(("_Other".into(), PropertyValue::Float(1.0)));
         index.refresh(&globals);
-        assert_eq!(float(slot.find(&globals, &index, "_G")), None);
-        globals.push(("_G".into(), PropertyValue::Float(2.0)));
+        assert_eq!(float(slot.find(&globals, &index, g)), None);
+        globals.push((g, PropertyValue::Float(2.0)));
         index.refresh(&globals);
-        assert_eq!(float(slot.find(&globals, &index, "_G")), Some(2.0));
+        assert_eq!(float(slot.find(&globals, &index, g)), Some(2.0));
         globals[1].1 = PropertyValue::Float(3.0);
         globals.push(("_More".into(), PropertyValue::Float(4.0)));
         index.refresh(&globals);
-        assert_eq!(float(slot.find(&globals, &index, "_G")), Some(3.0));
-        assert_eq!(float(slot.find(&globals, &index, "_G")), Some(3.0));
+        assert_eq!(float(slot.find(&globals, &index, g)), Some(3.0));
+        assert_eq!(float(slot.find(&globals, &index, g)), Some(3.0));
     }
 
     #[test]
@@ -3949,7 +4109,7 @@ mod tests {
             native_fragment_outputs: 0,
             native_fragment_output_kinds: Vec::new(),
         };
-        let size = |name: &str| (name == "_MainTex").then_some((64, 32));
+        let size = |name: PropName| (name == "_MainTex").then_some((64, 32));
         let globals_index = Default::default();
         let values = DrawValues {
             gizmo_draw: false,
@@ -3973,7 +4133,7 @@ mod tests {
             linear: true,
             material: &material,
             lab: &lab,
-            globals: &[("_Global".to_string(), PropertyValue::Float(3.0))],
+            globals: &[(PropName::from("_Global"), PropertyValue::Float(3.0))],
             globals_revision: 0,
             textures_generation: 0,
             main_texture_handle: 0,
@@ -4256,19 +4416,13 @@ mod tests {
             .iter()
             .map(|u| Source::of(&u.name))
             .collect();
-        let by_name: rustc_hash::FxHashMap<String, u32> = program
-            .uniforms
-            .iter()
-            .enumerate()
-            .map(|(i, u)| (u.name.clone(), i as u32))
-            .collect();
         let layout = ProgramBindings::of(&program, &plan);
         assert_eq!(
-            layout.bindings[0].standalone_block.as_deref(),
+            layout.bindings[0].standalone_block.map(PropName::as_str),
             Some("UnityPerDraw")
         );
         assert_eq!(
-            layout.bindings[1].standalone_block.as_deref(),
+            layout.bindings[1].standalone_block.map(PropName::as_str),
             Some("urp_TileBuffer")
         );
         let block = material_block(&program, &plan, &layout, &material, &lab, true);
@@ -4285,8 +4439,8 @@ mod tests {
         let mut model2 = [0.0f32; 16];
         model2[12] = 2.0;
         let globals_index = Default::default();
-        let size = |_: &str| None;
-        let none_cb = |_: &str| None;
+        let size = |_: PropName| None;
+        let none_cb = |_: PropName| None;
         let base = DrawValues {
             gizmo_draw: false,
             default_rendering_layer: 1,
@@ -4323,7 +4477,7 @@ mod tests {
         let mut caches = UniformCaches::default();
         let cam = CachedCamera::compute(1, CameraInput::from_values(&base), &base);
 
-        let cb1 = |name: &str| {
+        let cb1 = |name: PropName| {
             (name == "urp_TileBuffer").then_some(ConstantBufferRef {
                 handle: 42,
                 revision: 1,
@@ -4339,7 +4493,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &v1,
@@ -4356,7 +4509,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &v2,
@@ -4382,7 +4534,7 @@ mod tests {
         );
 
         // Updated revision allocates a new shared copy without mutating d1/d2's bytes.
-        let cb2 = |name: &str| {
+        let cb2 = |name: PropName| {
             (name == "urp_TileBuffer").then_some(ConstantBufferRef {
                 handle: 42,
                 revision: 2,
@@ -4398,7 +4550,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &v3,
@@ -4418,7 +4569,7 @@ mod tests {
         // Draw override targeting a uniform inside the standalone cbuffer falls back to per-draw
         // so the override applies without mutating the shared copy.
         let overrides = [(
-            "urp_Tiles".to_string(),
+            PropName::from("urp_Tiles"),
             PropertyValue::Vector([9.0, 8.0, 7.0, 6.0]),
         )];
         let v4 = DrawValues {
@@ -4431,7 +4582,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &v4,
@@ -4453,7 +4603,7 @@ mod tests {
         );
 
         // A buffer shorter than the binding falls back to per-draw so trailing bytes match.
-        let cb_short = |name: &str| {
+        let cb_short = |name: PropName| {
             (name == "urp_TileBuffer").then_some(ConstantBufferRef {
                 handle: 99,
                 revision: 1,
@@ -4469,7 +4619,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &v5,
@@ -4579,12 +4728,6 @@ mod tests {
             .iter()
             .map(|u| Source::of(&u.name))
             .collect();
-        let by_name: rustc_hash::FxHashMap<String, u32> = program
-            .uniforms
-            .iter()
-            .enumerate()
-            .map(|(i, u)| (u.name.clone(), i as u32))
-            .collect();
         let layout = ProgramBindings::of(&program, &plan);
         assert!(
             !layout.bindings[1].has_per_draw_builtin && !layout.bindings[2].has_per_draw_builtin
@@ -4594,36 +4737,36 @@ mod tests {
         let block_b = material_block(&program, &plan, &layout, &mat_b, &lab, true);
 
         let globals = vec![(
-            "_G".to_string(),
+            PropName::from("_G"),
             PropertyValue::Vector([4.0, 3.0, 2.0, 1.0]),
         )];
         let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
         globals_index.refresh(&globals);
-        let small = |name: &str| match name {
+        let small = |name: PropName| match name.as_str() {
             "_Detail" => Some((64, 32)),
             "_MainTex" => Some((128, 128)),
             _ => None,
         };
-        let resized = |name: &str| match name {
+        let resized = |name: PropName| match name.as_str() {
             "_Detail" => Some((256, 16)),
             "_MainTex" => Some((128, 128)),
             _ => None,
         };
-        let other_main = |name: &str| match name {
+        let other_main = |name: PropName| match name.as_str() {
             "_Detail" => Some((64, 32)),
             "_MainTex" => Some((32, 8)),
             _ => None,
         };
         let params_1 = 1.0f32.to_le_bytes().repeat(4);
         let params_2 = 7.0f32.to_le_bytes().repeat(4);
-        let bound_1 = |name: &str| {
+        let bound_1 = |name: PropName| {
             (name == "Params").then_some(ConstantBufferRef {
                 handle: 3,
                 revision: 1,
                 bytes: &params_1,
             })
         };
-        let bound_2 = |name: &str| {
+        let bound_2 = |name: PropName| {
             (name == "Params").then_some(ConstantBufferRef {
                 handle: 3,
                 revision: 2,
@@ -4677,7 +4820,6 @@ mod tests {
                 7,
                 &program,
                 &plan,
-                &by_name,
                 &layout,
                 Some(block),
                 values,
@@ -4865,12 +5007,6 @@ mod tests {
             .iter()
             .map(|u| Source::of(&u.name))
             .collect();
-        let by_name: rustc_hash::FxHashMap<String, u32> = program
-            .uniforms
-            .iter()
-            .enumerate()
-            .map(|(i, u)| (u.name.clone(), i as u32))
-            .collect();
         let layout = ProgramBindings::of(&program, &plan);
         assert!(layout.bindings[0].has_per_draw_builtin);
         assert!(!layout.bindings[1].has_per_draw_builtin && layout.bindings[1].has_camera_builtin);
@@ -4905,9 +5041,12 @@ mod tests {
         model2[12] = 20.0;
 
         let globals1 = vec![
-            ("_MainLightIntensity".to_string(), PropertyValue::Float(2.5)),
             (
-                "_AdditionalLightsColor".to_string(),
+                PropName::from("_MainLightIntensity"),
+                PropertyValue::Float(2.5),
+            ),
+            (
+                PropName::from("_AdditionalLightsColor"),
                 PropertyValue::Array {
                     components: 4,
                     data: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0].into(),
@@ -4916,8 +5055,8 @@ mod tests {
         ];
         let mut globals_index1 = unbound_runtime::render_protocol::owned::NameIndex::default();
         globals_index1.refresh(&globals1);
-        let size = |_: &str| None;
-        let none_cb = |_: &str| None;
+        let size = |_: PropName| None;
+        let none_cb = |_: PropName| None;
 
         let base = DrawValues {
             gizmo_draw: false,
@@ -4969,8 +5108,8 @@ mod tests {
             Builtin::SinTime,
             Builtin::CosTime,
         ] {
-            let a = builtin_value(which, "", &base, &[], None).unwrap();
-            let b = builtin_value(which, "", &base, &[], Some(&cam1)).unwrap();
+            let a = builtin_value(which, PropName::EMPTY, &base, &[], None).unwrap();
+            let b = builtin_value(which, PropName::EMPTY, &base, &[], Some(&cam1)).unwrap();
             assert_eq!(
                 a.as_slice().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                 b.as_slice().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
@@ -4985,7 +5124,6 @@ mod tests {
             7,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block_a),
             &base,
@@ -5004,7 +5142,6 @@ mod tests {
             7,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block_b),
             &v2,
@@ -5054,7 +5191,6 @@ mod tests {
             7,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block_a),
             &v3,
@@ -5072,9 +5208,12 @@ mod tests {
 
         // Globals revision change invalidates both binding 1 and binding 2.
         let globals2 = vec![
-            ("_MainLightIntensity".to_string(), PropertyValue::Float(9.0)),
             (
-                "_AdditionalLightsColor".to_string(),
+                PropName::from("_MainLightIntensity"),
+                PropertyValue::Float(9.0),
+            ),
+            (
+                PropName::from("_AdditionalLightsColor"),
                 PropertyValue::Array {
                     components: 4,
                     data: vec![9.0, 8.0, 7.0, 6.0].into(),
@@ -5093,7 +5232,6 @@ mod tests {
             7,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block_a),
             &v4,
@@ -5105,7 +5243,7 @@ mod tests {
 
         // Draw override targeting a uniform in binding 1 bypasses cache without poisoning d1.
         let overrides = [(
-            "_MainLightIntensity".to_string(),
+            PropName::from("_MainLightIntensity"),
             PropertyValue::Float(42.0),
         )];
         let v5 = DrawValues {
@@ -5116,7 +5254,6 @@ mod tests {
             7,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block_a),
             &v5,
@@ -5244,12 +5381,6 @@ mod tests {
             .iter()
             .map(|u| Source::of(&u.name))
             .collect();
-        let by_name: rustc_hash::FxHashMap<String, u32> = program
-            .uniforms
-            .iter()
-            .enumerate()
-            .map(|(i, u)| (u.name.clone(), i as u32))
-            .collect();
         let layout = ProgramBindings::of(&program, &plan);
         let lab = ShaderLab::default();
         let mat = Material {
@@ -5274,31 +5405,31 @@ mod tests {
         );
 
         let overrides = vec![
-            ("_Unused".to_string(), PropertyValue::Buffer(99)),
+            (PropName::from("_Unused"), PropertyValue::Buffer(99)),
             (
-                "_Color".to_string(),
+                PropName::from("_Color"),
                 PropertyValue::Vector([1.0, 0.0, 0.0, 1.0]),
             ),
             (
-                "_Color".to_string(),
+                PropName::from("_Color"),
                 PropertyValue::Vector([0.0, 1.0, 0.0, 1.0]),
             ),
             (
-                "_Spec".to_string(),
+                PropName::from("_Spec"),
                 PropertyValue::Vector([9.0, 9.0, 9.0, 9.0]),
             ),
             (
-                "_MainTex".to_string(),
+                PropName::from("_MainTex"),
                 PropertyValue::Texture {
                     handle: 5,
                     st: [2.0, 3.0, 0.5, 0.25],
                 },
             ),
         ];
-        let globals: Vec<(String, PropertyValue)> = Vec::new();
+        let globals: Vec<(PropName, PropertyValue)> = Vec::new();
         let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
-        let size = |_: &str| None;
-        let cb = |_: &str| None;
+        let size = |_: PropName| None;
+        let cb = |_: PropName| None;
         let values = DrawValues {
             model: [
                 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
@@ -5330,7 +5461,7 @@ mod tests {
             linear: false,
             material: &mat,
             overrides: &overrides,
-            hidden: Some("_Spec"),
+            hidden: Some(PropName::from("_Spec")),
             lab: &lab,
             globals: &globals,
             globals_index: &globals_index,
@@ -5349,7 +5480,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &values,
@@ -5382,8 +5512,8 @@ mod tests {
         let lab = ShaderLab::default();
         let globals = Vec::new();
         let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
-        let size = |_: &str| None;
-        let cb = |_: &str| None;
+        let size = |_: PropName| None;
+        let cb = |_: PropName| None;
         let base = DrawValues {
             model: identity,
             gizmo_draw: false,
@@ -5417,7 +5547,8 @@ mod tests {
             element: None,
         };
         let src = Source::of("unity_RenderingLayer");
-        let Some(Value::Vector(v0)) = value("unity_RenderingLayer", src, &base, &[]) else {
+        let layer_prop = PropName::from("unity_RenderingLayer");
+        let Some(Value::Vector(v0)) = value(layer_prop, src, &base, &[]) else {
             panic!("expected vector for unity_RenderingLayer");
         };
         assert_eq!(v0[0].to_bits(), 0);
@@ -5426,7 +5557,7 @@ mod tests {
             default_rendering_layer: 1,
             ..base
         };
-        let Some(Value::Vector(v1)) = value("unity_RenderingLayer", src, &srp, &[]) else {
+        let Some(Value::Vector(v1)) = value(layer_prop, src, &srp, &[]) else {
             panic!("expected vector for unity_RenderingLayer");
         };
         assert_eq!(v1[0].to_bits(), 1);
@@ -5445,7 +5576,7 @@ mod tests {
             material: &mat_override,
             ..base
         };
-        let Some(Value::Vector(vm)) = value("unity_RenderingLayer", src, &with_mat, &[]) else {
+        let Some(Value::Vector(vm)) = value(layer_prop, src, &with_mat, &[]) else {
             panic!("expected vector for unity_RenderingLayer");
         };
         assert_eq!(vm[0].to_bits(), 7);
@@ -5483,8 +5614,8 @@ mod tests {
         let lab = ShaderLab::default();
         let globals = Vec::new();
         let globals_index = Default::default();
-        let size = |_: &str| None;
-        let cb = |_: &str| None;
+        let size = |_: PropName| None;
+        let cb = |_: PropName| None;
         let v_exact = DrawValues {
             model: identity,
             gizmo_draw: false,
@@ -5539,7 +5670,7 @@ mod tests {
             ]
         );
         let Some(Value::Vector(uncached_pp)) = value(
-            "_ProjectionParams",
+            PropName::from("_ProjectionParams"),
             Source::of("_ProjectionParams"),
             &v_exact,
             &[],
@@ -5548,7 +5679,7 @@ mod tests {
         };
         assert_eq!(uncached_pp, cached.projection_params);
         let Some(Value::Vector(uncached_zb)) = value(
-            "_ZBufferParams",
+            PropName::from("_ZBufferParams"),
             Source::of("_ZBufferParams"),
             &v_exact,
             &[],
@@ -5600,12 +5731,6 @@ mod tests {
             .iter()
             .map(|u| Source::of(&u.name))
             .collect();
-        let by_name: rustc_hash::FxHashMap<String, u32> = program
-            .uniforms
-            .iter()
-            .enumerate()
-            .map(|(i, u)| (u.name.clone(), i as u32))
-            .collect();
         let layout = ProgramBindings::of(&program, &plan);
         let mut material = Material::default();
         material
@@ -5616,11 +5741,11 @@ mod tests {
             .push(("_Cut".into(), PropertyValue::Float(0.25)));
         let lab = ShaderLab::default();
         let block = material_block(&program, &plan, &layout, &material, &lab, false);
-        let globals = vec![("_Glob".into(), PropertyValue::Float(7.5))];
+        let globals = vec![(PropName::from("_Glob"), PropertyValue::Float(7.5))];
         let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
         globals_index.refresh(&globals);
-        let size = |_: &str| None;
-        let cb = |_: &str| None;
+        let size = |_: PropName| None;
+        let cb = |_: PropName| None;
         let ident = [
             1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
@@ -5676,7 +5801,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &base_values,
@@ -5687,7 +5811,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &inst0,
@@ -5698,7 +5821,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &inst1,
@@ -5717,8 +5839,8 @@ mod tests {
 
         // Simple override dedup (Fast Path 3): identical `_Glob` overrides share binding 1,
         // while a distinct override value gets its own binding 1 offset.
-        let ov_a = vec![("_Glob".into(), PropertyValue::Float(12.25))];
-        let ov_b = vec![("_Glob".into(), PropertyValue::Float(99.5))];
+        let ov_a = vec![(PropName::from("_Glob"), PropertyValue::Float(12.25))];
+        let ov_b = vec![(PropName::from("_Glob"), PropertyValue::Float(99.5))];
         let v_ov_a1 = DrawValues {
             overrides: &ov_a,
             ..base_values
@@ -5736,7 +5858,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &v_ov_a1,
@@ -5747,7 +5868,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &v_ov_a2,
@@ -5758,7 +5878,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &v_ov_b,
@@ -5843,21 +5962,15 @@ mod tests {
             .iter()
             .map(|u| Source::of(&u.name))
             .collect();
-        let by_name: rustc_hash::FxHashMap<String, u32> = program
-            .uniforms
-            .iter()
-            .enumerate()
-            .map(|(i, u)| (u.name.clone(), i as u32))
-            .collect();
         let layout = ProgramBindings::of(&program, &plan);
         let material = Material::default();
         let lab = ShaderLab::default();
         let block = material_block(&program, &plan, &layout, &material, &lab, false);
-        let globals = vec![("_Glob".into(), PropertyValue::Float(3.25))];
+        let globals = vec![(PropName::from("_Glob"), PropertyValue::Float(3.25))];
         let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
         globals_index.refresh(&globals);
-        let size = |_: &str| None;
-        let cb = |_: &str| None;
+        let size = |_: PropName| None;
+        let cb = |_: PropName| None;
         let ident = [
             1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
@@ -5902,7 +6015,6 @@ mod tests {
                 0,
                 &program,
                 &plan,
-                &by_name,
                 &layout,
                 Some(&block),
                 &values,
@@ -5967,12 +6079,6 @@ mod tests {
             .iter()
             .map(|u| Source::of(&u.name))
             .collect();
-        let by_name: rustc_hash::FxHashMap<String, u32> = program
-            .uniforms
-            .iter()
-            .enumerate()
-            .map(|(i, u)| (u.name.clone(), i as u32))
-            .collect();
         let layout = ProgramBindings::of(&program, &plan);
         let mut material = Material::default();
         material.properties.push((
@@ -5988,7 +6094,7 @@ mod tests {
         let lab = ShaderLab::default();
         let block = material_block(&program, &plan, &layout, &material, &lab, false);
         let globals = vec![(
-            "_Weights".into(),
+            PropName::from("_Weights"),
             PropertyValue::Array {
                 components: 4,
                 data: vec![20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0].into(),
@@ -5996,8 +6102,8 @@ mod tests {
         )];
         let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
         globals_index.refresh(&globals);
-        let size = |_: &str| None;
-        let cb = |_: &str| None;
+        let size = |_: PropName| None;
+        let cb = |_: PropName| None;
         let ident = [
             1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
@@ -6041,7 +6147,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &base_values,
@@ -6050,7 +6155,7 @@ mod tests {
         );
         // Shorter array override: elements 1..3 must be zero, not stale template bytes.
         let short_ov = vec![(
-            "_Weights".into(),
+            PropName::from("_Weights"),
             PropertyValue::Array {
                 components: 4,
                 data: vec![99.0, 98.0, 97.0, 96.0].into(),
@@ -6064,7 +6169,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &v_short,
@@ -6073,7 +6177,7 @@ mod tests {
         );
         // Non-Array override (Float): must fall back to globals (2 elements + 0 tail), not
         // retain the 3-element material array baked into the template.
-        let scalar_ov = vec![("_Weights".into(), PropertyValue::Float(42.0))];
+        let scalar_ov = vec![(PropName::from("_Weights"), PropertyValue::Float(42.0))];
         let v_scalar = DrawValues {
             overrides: &scalar_ov,
             ..base_values
@@ -6082,7 +6186,6 @@ mod tests {
             0,
             &program,
             &plan,
-            &by_name,
             &layout,
             Some(&block),
             &v_scalar,

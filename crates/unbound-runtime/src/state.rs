@@ -6308,7 +6308,7 @@ mod tests {
             fn release_texture(&self, _: u64) {}
             fn update_material(&self, _: u64, _: owned::Material) {}
             fn release_material(&self, _: u64) {}
-            fn submit_commands(&self, _: Vec<crate::render_commands::Command>) {}
+            fn submit_commands(&self, _: crate::render_commands::CommandBatch) {}
             fn shader_passes(&self, shader: &str) -> std::result::Result<String, String> {
                 Ok(format!("{{\"from\":\"backend\",\"shader\":\"{shader}\"}}"))
             }

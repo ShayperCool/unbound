@@ -83,8 +83,8 @@ use std::{
     time::Instant,
 };
 use unbound_runtime::render_protocol::{
-    TextureReadOptions,
-    commands::{self, Command},
+    PropName, TextureReadOptions,
+    commands::{self, Command, CommandBatch},
     handle, owned, texture_format,
 };
 use unbound_shaders::SampleKind;
@@ -236,16 +236,16 @@ impl GlobalTexSlot {
     #[inline]
     fn find_handle(
         &self,
-        globals: &[(String, owned::PropertyValue)],
+        globals: &[(PropName, owned::PropertyValue)],
         index: &owned::NameIndex,
-        name: &str,
+        name: PropName,
     ) -> u64 {
         use std::sync::atomic::Ordering::Relaxed;
         let packed = self.0.load(Relaxed);
         let (length, at) = ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize);
         if at > 0 {
             if let Some((n, value)) = globals.get(at - 1)
-                && n == name
+                && *n == name
             {
                 return match value {
                     owned::PropertyValue::Texture { handle, .. } => *handle,
@@ -271,6 +271,7 @@ impl GlobalTexSlot {
 /// Precomputed per-slot metadata for one `(GpuMaterial, program_id)` pair so steady-state
 /// `program_bind_group` calls skip repeated `ResolvedMaterial` property/declaration lookups.
 struct MaterialTextureSlot {
+    name: PropName,
     material_handle: u64,
     default_tag: u8,
     default_name: Arc<str>,
@@ -288,7 +289,11 @@ struct MaterialTexturePlan {
 }
 
 impl MaterialTexturePlan {
-    fn build(resolved: &ResolvedMaterial, program: &unbound_shaders::Compiled) -> Self {
+    fn build(
+        resolved: &ResolvedMaterial,
+        program: &unbound_shaders::Compiled,
+        texture_names: &[PropName],
+    ) -> Self {
         let mut slots = Vec::with_capacity(program.textures.len());
         let mut any_uncacheable = false;
         for (k, name) in program.textures.iter().enumerate() {
@@ -304,6 +309,10 @@ impl MaterialTexturePlan {
             }
             let is_2d = dim == unbound_shaders::TextureDim::D2;
             slots.push(MaterialTextureSlot {
+                name: texture_names
+                    .get(k)
+                    .copied()
+                    .unwrap_or_else(|| PropName::intern(name)),
                 material_handle,
                 default_tag: default_texture_tag(default),
                 default_name: Arc::from(default),
@@ -338,52 +347,66 @@ struct DrawPropertySummary {
 /// material's; 0 when that property is not a texture (whatever it is, a draw's own property of the
 /// name hides the material's).
 fn layered_texture(
-    overrides: &[(String, owned::PropertyValue)],
+    overrides: &[(PropName, owned::PropertyValue)],
     material: &owned::Material,
-    name: &str,
+    name: PropName,
 ) -> u64 {
     let value = overrides
         .iter()
         .rev()
-        .find(|(n, _)| n == name)
+        .find(|(n, _)| *n == name)
         .map(|(_, v)| v)
-        .or_else(|| material.get(name));
+        .or_else(|| material.get_prop(name));
     match value {
         Some(owned::PropertyValue::Texture { handle, .. }) => *handle,
         _ => 0,
     }
 }
 
-fn scan_draw_properties(properties: &[(String, owned::PropertyValue)]) -> DrawPropertySummary {
+#[inline]
+fn main_tex_prop() -> PropName {
+    static PROP: std::sync::OnceLock<PropName> = std::sync::OnceLock::new();
+    *PROP.get_or_init(|| PropName::intern("_MainTex"))
+}
+
+#[inline]
+fn mesh_batch_limits_prop() -> PropName {
+    static PROP: std::sync::OnceLock<PropName> = std::sync::OnceLock::new();
+    *PROP.get_or_init(|| PropName::intern("<MeshInstanceBatchLimits>"))
+}
+
+fn scan_draw_properties(properties: &[(PropName, owned::PropertyValue)]) -> DrawPropertySummary {
+    let main_tex = main_tex_prop();
+    let batch_limits = mesh_batch_limits_prop();
     let mut main_tex_override = None;
     let mut has_texture_override = false;
     let mut has_buffer_override = false;
     let mut has_mesh_batch_limits = false;
     let mut mesh_batch_limits = None;
-    for (name, value) in properties {
+    for &(name, ref value) in properties {
         match value {
             owned::PropertyValue::Texture { handle, .. } => {
                 has_texture_override = true;
-                if name == "_MainTex" {
+                if name == main_tex {
                     main_tex_override = Some(*handle);
                 }
             }
             owned::PropertyValue::Buffer(_) => {
                 has_buffer_override = true;
-                if name == "_MainTex" {
+                if name == main_tex {
                     main_tex_override = Some(0);
                 }
             }
-            owned::PropertyValue::Vector(v) if name == "<MeshInstanceBatchLimits>" => {
+            owned::PropertyValue::Vector(v) if name == batch_limits => {
                 has_mesh_batch_limits = true;
                 if mesh_batch_limits.is_none() {
                     mesh_batch_limits = Some(*v);
                 }
             }
             _ => {
-                if name == "_MainTex" {
+                if name == main_tex {
                     main_tex_override = Some(0);
-                } else if name == "<MeshInstanceBatchLimits>" {
+                } else if name == batch_limits {
                     has_mesh_batch_limits = true;
                 }
             }
@@ -1354,6 +1377,9 @@ struct State {
     mesh_instance: Option<MeshInstanceSlot>,
     /// The next draw is a BatchRendererGroup draw command's (`DotsDraw`).
     dots: Option<commands::DotsDraw>,
+    /// Copied visible instance indices for `dots` so a `DotsDraw` followed by `Draw` in a later
+    /// `CommandBatch` keeps its slice alive without per-draw allocation.
+    dots_visible: Vec<u32>,
     /// The next draw's indices from a buffer (`DrawIndices`): buffer, index size, first, count.
     draw_indices: Option<(u64, u8, u32, u32)>,
     /// How the next draw reads its indices (`DrawShape`).
@@ -1392,6 +1418,25 @@ const INSTANCING_KEYWORD: &str = "INSTANCING_ON";
 const RENDERER_COLOR: &str = "_RendererColor";
 /// The draw property (and byte address buffer) of a BatchRendererGroup batch's instance data.
 const DOTS_INSTANCE_DATA: &str = "unity_DOTSInstanceData";
+
+/// Pre-interned frequently checked shader property names.
+struct KnownProps {
+    main_tex: PropName,
+    renderer_color: PropName,
+    dots_instance_data: PropName,
+    random_write_targets: [PropName; 8],
+}
+
+impl KnownProps {
+    fn new() -> Self {
+        Self {
+            main_tex: main_tex_prop(),
+            renderer_color: PropName::intern(RENDERER_COLOR),
+            dots_instance_data: PropName::intern(DOTS_INSTANCE_DATA),
+            random_write_targets: RANDOM_WRITE_TARGET_NAMES.map(PropName::intern),
+        }
+    }
+}
 
 /// A dynamically scaled render texture's full-size allocation, kept while it is scaled, with what
 /// the renderer holds beside it: its pending automatic mips and its retained resolve.
@@ -1638,8 +1683,10 @@ pub struct UnityRenderer {
     /// QualitySettings.anisotropicFiltering: mode (0 off, 1 per texture, 2 forced), forced
     /// minimum, maximum level.
     anisotropy: [i32; 3],
+    /// Pre-interned frequently checked property names.
+    known_props: KnownProps,
     /// Global shader properties and keywords (`Shader.SetGlobal*`, `Shader.EnableKeyword`).
-    globals: Arc<Vec<(String, owned::PropertyValue)>>,
+    globals: Arc<Vec<(PropName, owned::PropertyValue)>>,
     /// Where each global property is (rebuilt when the list grows or shrinks).
     globals_index: owned::NameIndex,
     /// Monotonic revision incremented whenever `globals` changes.
@@ -1647,12 +1694,12 @@ pub struct UnityRenderer {
     /// Active random-write render texture handles bound at UAV registers `0..8` (0 when unbound
     /// or holding a buffer), mirrored from `globals` to keep per-draw checks allocation-free.
     uav_textures: [u64; 8],
-    keywords: Vec<String>,
+    keywords: Vec<PropName>,
     /// An id of the global keyword set (equal sets, equal ids): what variants are cached by.
     keyword_set: u32,
-    keyword_sets: rustc_hash::FxHashMap<Vec<String>, u32>,
+    keyword_sets: rustc_hash::FxHashMap<Vec<PropName>, u32>,
     /// The `LightMode` tags of tagged-pass draws (renderer lists) and their monotonic generation.
-    pass_tags: Vec<String>,
+    pass_tags: Vec<PropName>,
     pass_tags_gen: u64,
     state: State,
     presented: Arc<Mutex<Option<Presented>>>,
@@ -1815,6 +1862,7 @@ impl UnityRenderer {
             color_space: 0,
             default_rendering_layer: 1,
             anisotropy: [1, 9, 16],
+            known_props: KnownProps::new(),
             globals: Arc::new(Vec::new()),
             globals_index: Default::default(),
             globals_revision: 0,
@@ -1843,6 +1891,7 @@ impl UnityRenderer {
                 instance_multiplier: 1,
                 mesh_instance: None,
                 dots: None,
+                dots_visible: Vec::new(),
                 draw_indices: None,
                 draw_shape: None,
             },
@@ -2815,10 +2864,10 @@ impl UnityRenderer {
         &mut self,
         id: u32,
         shader: &str,
-        overrides: &[(String, owned::PropertyValue)],
+        overrides: &[(PropName, owned::PropertyValue)],
         has_buf_override: bool,
         material: &owned::Material,
-        globals: &[(String, owned::PropertyValue)],
+        globals: &[(PropName, owned::PropertyValue)],
         unread: Option<&str>,
     ) -> Result<Option<wgpu::BindGroup>, ()> {
         if self.compiled.buffer_layout(id).is_none() {
@@ -2826,19 +2875,20 @@ impl UnityRenderer {
         }
         let program = self.compiled.program(id).clone();
         let globals_index = &self.globals_index;
+        let rwt = self.known_props.random_write_targets;
         // The buffer bound to a slot: a random write target at its UAV register (a global the
         // managed Graphics.SetRandomWriteTarget sets; cleared to no buffer, 0) first, a released
         // one binding nothing; else one of its name.
-        let handle_of = |b: &unbound_shaders::BufferSlot| {
+        let handle_of = |b: &unbound_shaders::BufferSlot, prop_name: PropName| {
             let target = b.register.and_then(|r| {
-                let value = match RANDOM_WRITE_TARGET_NAMES.get(r as usize) {
-                    Some(&key) => globals_index.find(globals, key),
+                let key = match rwt.get(r as usize) {
+                    Some(&k) => k,
                     None => {
                         let key = format!("{RANDOM_WRITE_TARGET}{r}");
-                        globals_index.find(globals, &key)
+                        PropName::try_get(&key)?
                     }
                 };
-                match value {
+                match globals_index.find(globals, key) {
                     Some(owned::PropertyValue::Buffer(h)) if *h != 0 => Some(*h),
                     _ => None,
                 }
@@ -2846,16 +2896,16 @@ impl UnityRenderer {
             target.or_else(|| {
                 if has_buf_override
                     && let Some(h) = overrides.iter().rev().find_map(|(n, v)| match v {
-                        owned::PropertyValue::Buffer(h) if *n == b.name => Some(*h),
+                        owned::PropertyValue::Buffer(h) if *n == prop_name => Some(*h),
                         _ => None,
                     })
                 {
                     return Some(h);
                 }
-                if let Some(owned::PropertyValue::Buffer(h)) = material.get(&b.name) {
+                if let Some(owned::PropertyValue::Buffer(h)) = material.get_prop(prop_name) {
                     return Some(*h);
                 }
-                match globals_index.find(globals, &b.name) {
+                match globals_index.find(globals, prop_name) {
                     Some(owned::PropertyValue::Buffer(h)) => Some(*h),
                     _ => None,
                 }
@@ -2864,8 +2914,9 @@ impl UnityRenderer {
 
         self.buffer_slot_scratch.clear();
         let mut any_missing = false;
-        for b in &program.buffers {
-            let direct = handle_of(b);
+        for (k, b) in program.buffers.iter().enumerate() {
+            let prop_name = self.compiled.buffer_names(id)[k];
+            let direct = handle_of(b, prop_name);
             if !b.read_only
                 && let Some(buffer) = direct.and_then(|h| self.buffers.get_mut(&h))
             {
@@ -2877,8 +2928,9 @@ impl UnityRenderer {
                 let owner_handle = program
                     .buffers
                     .iter()
-                    .find(|o| o.name == owner)
-                    .and_then(&handle_of);
+                    .enumerate()
+                    .find(|(_, o)| o.name == owner)
+                    .and_then(|(ok, o)| handle_of(o, self.compiled.buffer_names(id)[ok]));
                 let has_counter = owner_handle
                     .and_then(|h| self.buffers.get_mut(&h))
                     .is_some_and(|g| {
@@ -2918,12 +2970,12 @@ impl UnityRenderer {
                 Some(&h) => (h != 0).then_some(h),
                 None => {
                     let key = format!("{RANDOM_WRITE_TARGET}{}", st.register);
-                    match globals_index.find(globals, &key) {
+                    PropName::try_get(&key).and_then(|k| match globals_index.find(globals, k) {
                         Some(owned::PropertyValue::Texture { handle, .. }) if *handle != 0 => {
                             Some(*handle)
                         }
                         _ => None,
-                    }
+                    })
                 }
             };
             let valid = tex_handle
@@ -3087,8 +3139,8 @@ impl UnityRenderer {
         handle: u64,
         id: u32,
         space: i32,
-        globals: &[(String, owned::PropertyValue)],
-        overrides: &[(String, owned::PropertyValue)],
+        globals: &[(PropName, owned::PropertyValue)],
+        overrides: &[(PropName, owned::PropertyValue)],
         has_texture_override: bool,
         main_override: u64,
     ) -> Option<wgpu::BindGroup> {
@@ -3116,7 +3168,11 @@ impl UnityRenderer {
             if let Some(p) = mat.texture_plans.get(&id) {
                 p.clone()
             } else {
-                let built = Arc::new(MaterialTexturePlan::build(&mat.resolved, &program));
+                let built = Arc::new(MaterialTexturePlan::build(
+                    &mat.resolved,
+                    &program,
+                    self.compiled.texture_names(id),
+                ));
                 mat.texture_plans.insert(id, built.clone());
                 built
             }
@@ -3140,9 +3196,8 @@ impl UnityRenderer {
         for (k, entry) in plan.slots.iter().enumerate() {
             let mut raw_h = entry.material_handle;
             if has_overrides {
-                let name = &program.textures[k];
                 for &idx in &self.texture_override_scratch {
-                    if overrides[idx].0 == *name
+                    if overrides[idx].0 == entry.name
                         && let owned::PropertyValue::Texture { handle: h, .. } = overrides[idx].1
                     {
                         raw_h = h;
@@ -3151,11 +3206,9 @@ impl UnityRenderer {
                 }
             }
             if raw_h == 0 && !entry.declares {
-                raw_h = entry.global_slot.find_handle(
-                    globals,
-                    &self.globals_index,
-                    &program.textures[k],
-                );
+                raw_h = entry
+                    .global_slot
+                    .find_handle(globals, &self.globals_index, entry.name);
             }
             // Typed 2D _MainTex slots use the program layout, but still receive a
             // renderer's main texture (a sprite's, for example).
@@ -5079,7 +5132,7 @@ impl UnityRenderer {
     }
 
     /// Executes commands: plans them, then encodes and queues the work.
-    pub fn execute(&mut self, commands: Vec<Command>) {
+    pub fn execute(&mut self, batch: CommandBatch) {
         // Bound each GL context-pin burst so long warmup shader compiles still yield regularly
         // to the presenting thread well below wgpu-hal's context lock timeout.
         const GL_PIN_BURST: std::time::Duration = std::time::Duration::from_millis(50);
@@ -5090,7 +5143,7 @@ impl UnityRenderer {
         }
         let time = self.started.elapsed().as_secs_f32();
         let device = self.device.clone();
-        let pin_gles = self.is_gles && !commands.iter().any(|c| matches!(c, Command::Plugin(_)));
+        let pin_gles = self.is_gles && !batch.iter().any(|c| matches!(c, Command::Plugin(_)));
         let mut passes: Vec<Op> = std::mem::take(&mut self.deferred_passes);
         // Whether the last pass is still open for the current target.
         let mut open = std::mem::take(&mut self.deferred_open);
@@ -5106,28 +5159,35 @@ impl UnityRenderer {
         };
         // The instances an instance multiplier adds to a mesh-instancing call, drawn after its
         // last instance, from its draw, before the next command (`multiplied_instances`).
-        let mut added: Option<(MeshInstanceSlot, Box<commands::Draw>)> = None;
-        let mut commands = commands.into_iter();
+        let mut added: Option<(MeshInstanceSlot, commands::Draw)> = None;
+        let mut cursor = 0usize;
+        let command_len = batch.len();
         let mut run_burst = |deadline: Option<std::time::Instant>| -> bool {
             loop {
                 if deadline.is_some_and(|until| std::time::Instant::now() >= until) {
                     return false;
                 }
-                let command = match added.take() {
+                let added_cmd;
+                let command: &Command = match added.take() {
                     Some((slot, draw)) => {
                         self.state.mesh_instance = Some(slot);
-                        Command::Draw(draw)
+                        added_cmd = Command::Draw(draw);
+                        &added_cmd
                     }
-                    None => match commands.next() {
-                        Some(command) => command,
-                        None => break,
-                    },
+                    None => {
+                        if cursor >= command_len {
+                            break;
+                        }
+                        let cmd = &batch[cursor];
+                        cursor += 1;
+                        cmd
+                    }
                 };
                 if !matches!(command, Command::Plugin(_)) {
                     self.plugin_pass_open = false;
                 }
                 match command {
-                    Command::BeginFrame {
+                    &Command::BeginFrame {
                         screen_width,
                         screen_height,
                         color_space,
@@ -5199,7 +5259,7 @@ impl UnityRenderer {
                         self.state.state_override = None;
                         open = false;
                     }
-                    Command::ResolveTexture {
+                    &Command::ResolveTexture {
                         texture,
                         destination,
                     } => {
@@ -5234,7 +5294,7 @@ impl UnityRenderer {
                         }
                         open = false;
                     }
-                    Command::ResolveFramebuffer {
+                    &Command::ResolveFramebuffer {
                         source,
                         destination,
                         retained,
@@ -5270,7 +5330,7 @@ impl UnityRenderer {
                         }
                         open = false;
                     }
-                    Command::GenerateMips { texture } => {
+                    &Command::GenerateMips { texture } => {
                         self.mark_pending_texture(texture);
                         self.process_packed(&mut passes);
                         if let Some(t) = self.textures.get(&texture) {
@@ -5315,7 +5375,7 @@ impl UnityRenderer {
                         // Whether the current target's pass was drawing: a plugin event that does not
                         // care where it runs runs inside it on the Vulkan device.
                         self.plugin_pass_open |= open;
-                        self.run_plugin(&call);
+                        self.run_plugin(call);
                         open = false;
                         // What the callback drew into a multisampled target's samples reaches the
                         // resolved image through a pass that draws nothing.
@@ -5352,13 +5412,14 @@ impl UnityRenderer {
                             end_frames_seen += 1;
                         }
                     }
-                    Command::SetTarget {
+                    &Command::SetTarget {
                         color,
                         depth,
                         mip,
                         slice,
                         extra,
                     } => {
+                        let extra = batch.targets(extra);
                         let before_ops = passes.len();
                         #[cfg(target_os = "macos")]
                         {
@@ -5372,7 +5433,7 @@ impl UnityRenderer {
                             self.textures.get(h).is_some_and(|t| t.depth_copy.is_some())
                         });
                         depth_mark = self.op_position(&passes);
-                        let changed = !self.same_target(color, depth, mip, slice, &extra);
+                        let changed = !self.same_target(color, depth, mip, slice, extra);
                         let keep_open = !changed
                             && open
                             && self.conventions.native_metal_packed
@@ -5381,7 +5442,7 @@ impl UnityRenderer {
                         self.framebuffer_dirty |= changed;
                         self.target_handles = (color, depth);
                         self.target_extra_handles.clear();
-                        self.target_extra_handles.extend_from_slice(&extra);
+                        self.target_extra_handles.extend_from_slice(extra);
                         self.mark_active_target_textures();
                         self.plugins.target = (mip, slice);
                         self.state.target = self.resolve_target(color, depth, mip, slice);
@@ -5400,7 +5461,7 @@ impl UnityRenderer {
                             .map(|t| (t.width, t.height, t.samples));
                         if let Some((width, height, samples)) = size.filter(|_| !extra.is_empty()) {
                             let mut further = Vec::new();
-                            for e in &extra {
+                            for e in extra {
                                 // Each further color as a target of its own, without depth.
                                 let Some(t) =
                                     self.resolve_target(*e, commands::NO_TEXTURE, mip, slice)
@@ -5439,8 +5500,8 @@ impl UnityRenderer {
                         }
                         open = keep_open && passes.len() == before_ops;
                     }
-                    Command::Viewport(v) => self.state.viewport = v,
-                    Command::MeshInstance { index, count } => {
+                    &Command::Viewport(v) => self.state.viewport = v,
+                    &Command::MeshInstance { index, count } => {
                         self.state.mesh_instance = Some(MeshInstanceSlot {
                             index,
                             count,
@@ -5448,24 +5509,30 @@ impl UnityRenderer {
                             mirrored: false,
                         })
                     }
-                    Command::InstanceMultiplier(multiplier) => {
+                    &Command::InstanceMultiplier(multiplier) => {
                         self.state.instance_multiplier = multiplier.max(1)
                     }
-                    Command::ScreenStandIn(texture) => self.screen_stand_in = texture,
-                    Command::DotsDraw(dots) => self.state.dots = Some(dots),
-                    Command::DrawSetup {
+                    &Command::ScreenStandIn(texture) => self.screen_stand_in = texture,
+                    &Command::DotsDraw(dots) => {
+                        self.state.dots_visible.clear();
+                        self.state
+                            .dots_visible
+                            .extend_from_slice(batch.visible(dots.visible));
+                        self.state.dots = Some(dots);
+                    }
+                    &Command::DrawSetup {
                         instances,
                         args,
                         offset,
                         indexed,
                     } => self.state.draw_setup = Some((instances, args, offset, indexed)),
-                    Command::DrawIndices {
+                    &Command::DrawIndices {
                         buffer,
                         size,
                         first,
                         count,
                     } => self.state.draw_indices = Some((buffer, size, first, count)),
-                    Command::DrawShape {
+                    &Command::DrawShape {
                         topology,
                         base_vertex,
                         count,
@@ -5477,7 +5544,7 @@ impl UnityRenderer {
                             index16: false,
                         });
                     }
-                    Command::Camera {
+                    &Command::Camera {
                         view,
                         projection,
                         flags,
@@ -5505,28 +5572,34 @@ impl UnityRenderer {
                         }
                     }
                     Command::Global(name, value) => {
-                        if let Some(r) = random_write_target_register(&name) {
-                            self.uav_textures[r] = match &value {
+                        let name = *name;
+                        if let Some(r) = self
+                            .known_props
+                            .random_write_targets
+                            .iter()
+                            .position(|&k| k == name)
+                        {
+                            self.uav_textures[r] = match value {
                                 owned::PropertyValue::Texture { handle, .. } => *handle,
                                 _ => 0,
                             };
                         }
                         let globals = Arc::make_mut(&mut self.globals);
-                        match self.globals_index.position(globals, &name) {
+                        match self.globals_index.position(globals, name) {
                             Some(i) => {
-                                if !same_property_value(&globals[i].1, &value) {
-                                    globals[i].1 = value;
+                                if !same_property_value(&globals[i].1, value) {
+                                    globals[i].1 = value.clone();
                                     self.globals_revision = self.globals_revision.wrapping_add(1);
                                 }
                             }
                             None => {
-                                globals.push((name, value));
+                                globals.push((name, value.clone()));
                                 self.globals_revision = self.globals_revision.wrapping_add(1);
                             }
                         }
                     }
-                    Command::RenderPipeline(tag) => {
-                        if self.resolver.set_pipeline(&tag) {
+                    &Command::RenderPipeline(tag) => {
+                        if self.resolver.set_pipeline(tag.as_str()) {
                             // Materials draw with the SubShader the new pipeline runs.
                             self.error_program = None;
                             let handles: Vec<u64> = self.materials.keys().copied().collect();
@@ -5537,13 +5610,15 @@ impl UnityRenderer {
                             }
                         }
                     }
-                    Command::PassTags(tags) => {
-                        if self.pass_tags != tags {
-                            self.pass_tags = tags;
+                    &Command::PassTags(tags) => {
+                        let tags = batch.names(tags);
+                        if self.pass_tags.as_slice() != tags {
+                            self.pass_tags.clear();
+                            self.pass_tags.extend_from_slice(tags);
                             self.pass_tags_gen = self.pass_tags_gen.wrapping_add(1).max(1);
                         }
                     }
-                    Command::DepthBias { bias, slope } => {
+                    &Command::DepthBias { bias, slope } => {
                         // Toward the far plane in the device's depth direction.
                         let sign = if self.conventions.reversed_z {
                             -1.0
@@ -5552,16 +5627,16 @@ impl UnityRenderer {
                         };
                         self.state.depth_bias = [bias * sign, slope * sign];
                     }
-                    Command::StateOverride(o) => self.state.state_override = o,
-                    Command::ColorSpace(space) => self.color_space = space.clamp(0, 1),
-                    Command::DefaultRenderingLayer(bits) => self.default_rendering_layer = bits,
-                    Command::SignalFence(sequence) => {
+                    &Command::StateOverride(o) => self.state.state_override = o,
+                    &Command::ColorSpace(space) => self.color_space = space.clamp(0, 1),
+                    &Command::DefaultRenderingLayer(bits) => self.default_rendering_layer = bits,
+                    &Command::SignalFence(sequence) => {
                         if sequence > 0 {
                             let flushed = self.flush_ops(&mut passes, &mut open, &mut depth_mark);
                             self.signal_graphics_fence(sequence, !flushed);
                         }
                     }
-                    Command::MipmapLimit(limit) => {
+                    &Command::MipmapLimit(limit) => {
                         let limit = limit.max(0) as u32;
                         if limit != self.mipmap_limit {
                             self.mipmap_limit = limit;
@@ -5576,7 +5651,7 @@ impl UnityRenderer {
                             }
                         }
                     }
-                    Command::SetShadowSamplingMode {
+                    &Command::SetShadowSamplingMode {
                         texture,
                         compare,
                         filter,
@@ -5598,7 +5673,7 @@ impl UnityRenderer {
                             t.bind_groups = [None, None];
                         }
                     }
-                    Command::Anisotropy {
+                    &Command::Anisotropy {
                         mode,
                         forced_min,
                         global_max,
@@ -5621,7 +5696,7 @@ impl UnityRenderer {
                             self.depth_main_groups.clear();
                         }
                     }
-                    Command::Keyword(name, on) => {
+                    &Command::Keyword(name, on) => {
                         let present = self.keywords.iter().position(|k| *k == name);
                         let changed = match (present, on) {
                             (None, true) => {
@@ -5636,12 +5711,12 @@ impl UnityRenderer {
                         };
                         if changed {
                             let mut set = self.keywords.clone();
-                            set.sort();
+                            set.sort_unstable();
                             let next = self.keyword_sets.len() as u32 + 1;
                             self.keyword_set = *self.keyword_sets.entry(set).or_insert(next);
                         }
                     }
-                    Command::Clear {
+                    &Command::Clear {
                         flags,
                         color,
                         depth,
@@ -5782,7 +5857,8 @@ impl UnityRenderer {
                             }
                         }
                     }
-                    Command::Draw(mut draw) => {
+                    Command::Draw(draw) => {
+                        let mut draw = *draw;
                         #[cfg(target_os = "macos")]
                         {
                             self.plugin_target_drawn = true;
@@ -5799,6 +5875,11 @@ impl UnityRenderer {
                         let mesh_instance = self.state.mesh_instance.take();
                         let first_instance = mesh_instance.map_or(0, |m| m.index);
                         let dots = self.state.dots.take();
+                        let dots_visible = if dots.is_some() {
+                            std::mem::take(&mut self.state.dots_visible)
+                        } else {
+                            Vec::new()
+                        };
                         // Taken first: a draw's indices and shape never pass to a later draw.
                         let indices = self.state.draw_indices.take();
                         let shape = DrawShape {
@@ -5806,6 +5887,9 @@ impl UnityRenderer {
                             ..self.state.draw_shape.take().unwrap_or_default()
                         };
                         let Some(target) = self.state.target.clone() else {
+                            if dots.is_some() {
+                                self.state.dots_visible = dots_visible;
+                            }
                             if self.target_handles.0 != commands::NO_TEXTURE {
                                 self.warn_once("draw-no-target".into(), || {
                                     "a draw came before any render target was set: skipped".into()
@@ -5833,27 +5917,31 @@ impl UnityRenderer {
                         self.pre_copies.clear();
                         let mut planned = std::mem::take(&mut self.planned_scratch);
                         planned.clear();
+                        let overrides = batch.properties(draw.properties);
                         let mesh_batch_limits = self.plan_draw(
                             &draw,
+                            overrides,
                             &target,
                             time,
                             mesh_instance,
-                            dots.as_ref(),
+                            dots.as_ref().map(|d| (d, dots_visible.as_slice())),
                             shape,
                             &mut planned,
                         );
                         if let Some(dots) = &dots {
                             // One instance per visible instance (an empty command draws nothing); an
                             // indirect command's count comes from its arguments buffer (DrawSetup).
+                            let visible_len = dots_visible.len();
+                            self.state.dots_visible = dots_visible;
                             if dots.indirect == 0 {
-                                if dots.visible.is_empty() {
+                                if visible_len == 0 {
                                     planned.clear();
                                     self.planned_scratch = planned;
                                     continue;
                                 }
                                 for p in &mut planned {
                                     if let Planned::Draw(p) = p {
-                                        p.instances = dots.visible.len() as u32;
+                                        p.instances = visible_len as u32;
                                     }
                                 }
                             }
@@ -6096,8 +6184,8 @@ impl UnityRenderer {
                                 .map(|slot| (slot, draw));
                         }
                     }
-                    Command::MeshBuffers(binding) => self.bind_mesh_buffers(*binding),
-                    Command::CreateBuffer {
+                    Command::MeshBuffers(binding) => self.bind_mesh_buffers((**binding).clone()),
+                    &Command::CreateBuffer {
                         handle,
                         size,
                         usage,
@@ -6106,7 +6194,7 @@ impl UnityRenderer {
                         // references to any earlier buffer of this handle.
                         self.create_buffer(handle, size, usage);
                     }
-                    Command::BufferData {
+                    &Command::BufferData {
                         handle,
                         offset,
                         data,
@@ -6114,13 +6202,13 @@ impl UnityRenderer {
                         self.write_buffer_staged(
                             handle,
                             offset,
-                            &data,
+                            batch.bytes(data),
                             &mut passes,
                             &mut open,
                             &mut depth_mark,
                         );
                     }
-                    Command::ReleaseBuffer(handle) => {
+                    &Command::ReleaseBuffer(handle) => {
                         // Unsubmitted ops hold cloned `wgpu::Buffer` references until `encode()`.
                         self.release_buffer(handle);
                     }
@@ -6128,7 +6216,11 @@ impl UnityRenderer {
                         self.process_packed(&mut passes);
                         open = false;
                         self.dispatch_reads_depth_target = false;
-                        let planned = self.plan_dispatch(&d);
+                        let planned = self.plan_dispatch(
+                            d,
+                            batch.names(d.keywords),
+                            batch.properties(d.properties),
+                        );
                         for texture in std::mem::take(&mut self.dispatch_fills) {
                             if let Some(copy) = self.depth_copy_op(texture) {
                                 passes.push(Op::DepthCopy(copy));
@@ -6145,7 +6237,7 @@ impl UnityRenderer {
                             }
                         }
                     }
-                    Command::CopyBuffer {
+                    &Command::CopyBuffer {
                         source,
                         source_offset,
                         destination,
@@ -6189,7 +6281,7 @@ impl UnityRenderer {
                             }
                         }
                     }
-                    Command::SetCounter { buffer, value } => {
+                    &Command::SetCounter { buffer, value } => {
                         self.set_counter_staged(
                             buffer,
                             value,
@@ -6198,7 +6290,7 @@ impl UnityRenderer {
                             &mut depth_mark,
                         );
                     }
-                    Command::CopyCounter {
+                    &Command::CopyCounter {
                         source,
                         destination,
                         offset,
@@ -6213,7 +6305,7 @@ impl UnityRenderer {
                             passes.push(op);
                         }
                     }
-                    Command::CopyTexture {
+                    &Command::CopyTexture {
                         source,
                         source_slice,
                         source_mip,
@@ -6251,7 +6343,7 @@ impl UnityRenderer {
                             }
                         }
                     }
-                    Command::CopyTextureAlpha {
+                    &Command::CopyTextureAlpha {
                         source,
                         destination,
                         destination_slice,
@@ -6274,7 +6366,7 @@ impl UnityRenderer {
                             passes.push(Op::Copy(copy));
                         }
                     }
-                    Command::CopyDepth {
+                    &Command::CopyDepth {
                         source,
                         destination,
                     } => {
@@ -6499,10 +6591,11 @@ impl UnityRenderer {
     fn plan_draw(
         &mut self,
         draw: &commands::Draw,
+        overrides: &[(PropName, owned::PropertyValue)],
         target: &Target,
         time: f32,
         mesh_instance: Option<MeshInstanceSlot>,
-        dots: Option<&commands::DotsDraw>,
+        dots: Option<(&commands::DotsDraw, &[u32])>,
         shape: DrawShape,
         planned: &mut Vec<Planned>,
     ) -> Option<[f32; 4]> {
@@ -6609,7 +6702,7 @@ impl UnityRenderer {
                     let mut chosen_all = Vec::new();
                     let mut errors: Vec<(usize, String)> = Vec::new();
                     for tag in &self.pass_tags {
-                        let Some(i) = resolved.lab.tagged_pass(tag) else {
+                        let Some(i) = resolved.lab.tagged_pass(tag.as_str()) else {
                             continue;
                         };
                         if chosen_all.contains(&i) {
@@ -6683,10 +6776,9 @@ impl UnityRenderer {
         }
         // Single scan of the draw's per-draw properties (`MaterialPropertyBlock`, per-renderer
         // overrides, mesh-instancing limits).
-        let overrides: &[(String, owned::PropertyValue)] = &draw.properties;
         let prop_summary = scan_draw_properties(overrides);
         let material_props: &owned::Material = &resolved.material;
-        let texture_of = |name: &str| layered_texture(overrides, material_props, name);
+        let texture_of = |name: PropName| layered_texture(overrides, material_props, name);
         // `_MainTex`: the renderer's (a sprite's texture), else the draw override's, else the
         // material's, else a global one when the shader does not declare it.
         let layered_main = prop_summary
@@ -6694,7 +6786,10 @@ impl UnityRenderer {
             .unwrap_or(mat_main_tex_handle);
         let main_handle = match (draw.main_texture, layered_main) {
             (0, 0) if !mat_declares_main_tex => {
-                match self.globals_index.find(&self.globals, "_MainTex") {
+                match self
+                    .globals_index
+                    .find(&self.globals, self.known_props.main_tex)
+                {
                     Some(owned::PropertyValue::Texture { handle, .. }) => *handle,
                     _ => 0,
                 }
@@ -6790,7 +6885,7 @@ impl UnityRenderer {
                 None => {
                     let layout = self.pipelines.texture_layout.clone();
                     let mut keywords = resolved.material.keywords.clone();
-                    keywords.extend(self.keywords.iter().cloned());
+                    keywords.extend(self.keywords.iter().map(|k| k.as_str().to_owned()));
                     // The draw decides the instancing variant: a material's INSTANCING_ON
                     // selects nothing (tests/projects/shadertargets `BuiltinKeywords`; a global
                     // one is taken alike, unmeasured).
@@ -6885,7 +6980,7 @@ impl UnityRenderer {
             };
             // A draw command with FlipWinding draws mirrored instances (its matrices are in the
             // batch's buffer, not the draw's).
-            let flip = dots.is_some_and(|d| {
+            let flip = dots.is_some_and(|(d, _)| {
                 d.header[commands::DOTS_HEADER_FLAGS] & commands::DOTS_FLAG_FLIP_WINDING != 0
             });
             // An added mesh instance keeps its call's winding (`multiplied_instances`).
@@ -7028,7 +7123,7 @@ impl UnityRenderer {
                 id,
                 space,
                 &globals,
-                &draw.properties,
+                overrides,
                 prop_summary.has_texture_override,
                 draw.main_texture,
             ) else {
@@ -7063,7 +7158,7 @@ impl UnityRenderer {
             }
             // A direct DOTS draw does not read the indirect visible instances.
             let unread = dots
-                .filter(|d| d.indirect == 0)
+                .filter(|(d, _)| d.indirect == 0)
                 .map(|_| super::dots::INDIRECT_VISIBILITY_BUFFER);
             let Ok(buffers_bg) = self.buffer_bind_group(
                 id,
@@ -7078,8 +7173,9 @@ impl UnityRenderer {
             };
             let textures = &self.textures;
             let globals_index = &self.globals_index;
-            let size = |name: &str| {
-                let mut handle = if name == "_MainTex" {
+            let main_tex_prop = self.known_props.main_tex;
+            let size = |name: PropName| {
+                let mut handle = if name == main_tex_prop {
                     main_handle
                 } else {
                     texture_of(name)
@@ -7087,7 +7183,7 @@ impl UnityRenderer {
                 // `<name>_TexelSize` of a global texture too, as Unity provides it (of the
                 // texture the slot reads: a declared property never reads a global one).
                 if handle == 0
-                    && !resolved.declares(name)
+                    && !resolved.declares(name.as_str())
                     && let Some(owned::PropertyValue::Texture { handle: h, .. }) =
                         globals_index.find(&globals, name)
                 {
@@ -7102,16 +7198,16 @@ impl UnityRenderer {
             // A buffer bound by a cbuffer's name: the draw's, the material's, else a global one.
             let draw_has_buffer = prop_summary.has_buffer_override;
             let buffers = &self.buffers;
-            let constant_buffer = |name: &str| -> Option<compiled::ConstantBufferRef<'_>> {
+            let constant_buffer = |name: PropName| -> Option<compiled::ConstantBufferRef<'_>> {
                 let handle = if draw_has_buffer {
-                    draw.properties.iter().rev().find_map(|(n, v)| match v {
-                        owned::PropertyValue::Buffer(h) if n == name => Some(*h),
+                    overrides.iter().rev().find_map(|(n, v)| match v {
+                        owned::PropertyValue::Buffer(h) if *n == name => Some(*h),
                         _ => None,
                     })
                 } else {
                     None
                 }
-                .or_else(|| match material_props.get(name) {
+                .or_else(|| match material_props.get_prop(name) {
                     Some(owned::PropertyValue::Buffer(h)) => Some(*h),
                     _ => match globals_index.find(&globals, name) {
                         Some(owned::PropertyValue::Buffer(h)) => Some(*h),
@@ -7156,7 +7252,7 @@ impl UnityRenderer {
                 // spriteshape.urprenderercolor); the draw's other properties are.
                 hidden: (draw.tint == commands::DrawTint::Constant
                     && self.compiled.declares_sprite_color(id))
-                .then_some(RENDERER_COLOR),
+                .then_some(self.known_props.renderer_color),
                 lab: draw_lab,
                 globals: &globals,
                 globals_index,
@@ -7202,9 +7298,10 @@ impl UnityRenderer {
             };
             let program_offsets = self.compiled.push(id, &values, Some(&block));
             let mut window = None;
-            if let Some(dots) = dots {
-                let data_handle = draw.properties.iter().rev().find_map(|(n, v)| match v {
-                    owned::PropertyValue::Buffer(h) if n == DOTS_INSTANCE_DATA => Some(*h),
+            if let Some((dots, visible)) = dots {
+                let dots_data_prop = self.known_props.dots_instance_data;
+                let data_handle = overrides.iter().rev().find_map(|(n, v)| match v {
+                    owned::PropertyValue::Buffer(h) if *n == dots_data_prop => Some(*h),
                     _ => None,
                 });
                 if let Some(h) = data_handle {
@@ -7214,7 +7311,7 @@ impl UnityRenderer {
                 let size = data.map_or(0, |b| b.size);
                 window = self
                     .compiled
-                    .write_dots(id, &program_offsets, dots, &draw.properties, size)
+                    .write_dots(id, &program_offsets, dots, visible, overrides, size)
                     .zip(data)
                     .map(|((offset, source_offset, size), b)| WindowCopy {
                         source: b.buffer.clone(),
@@ -7268,6 +7365,7 @@ impl UnityRenderer {
 
     /// Sets the global texture `name` (0: none, the slots read their defaults).
     fn set_global_texture(&mut self, name: &str, handle: u64) {
+        let key = PropName::intern(name);
         if let Some(r) = random_write_target_register(name) {
             self.uav_textures[r] = handle;
         }
@@ -7276,15 +7374,15 @@ impl UnityRenderer {
             st: [1.0, 1.0, 0.0, 0.0],
         };
         let globals = Arc::make_mut(&mut self.globals);
-        match globals.iter_mut().find(|(n, _)| n == name) {
-            Some(slot) => {
-                if !same_property_value(&slot.1, &value) {
-                    slot.1 = value;
+        match self.globals_index.position(globals, key) {
+            Some(i) => {
+                if !same_property_value(&globals[i].1, &value) {
+                    globals[i].1 = value;
                     self.globals_revision = self.globals_revision.wrapping_add(1);
                 }
             }
             None => {
-                globals.push((name.to_string(), value));
+                globals.push((key, value));
                 self.globals_revision = self.globals_revision.wrapping_add(1);
             }
         }
@@ -7430,10 +7528,10 @@ impl UnityRenderer {
             width as f32,
             height as f32,
         ];
-        let texel_size = |n: &str| n.strip_prefix(name) == Some("_TexelSize");
+        let texel_size = |n: PropName| n.as_str().strip_prefix(name) == Some("_TexelSize");
         let value = owned::PropertyValue::Vector(texel);
         let globals = Arc::make_mut(&mut self.globals);
-        match globals.iter_mut().find(|(n, _)| texel_size(n)) {
+        match globals.iter_mut().find(|(n, _)| texel_size(*n)) {
             Some(slot) => {
                 if !same_property_value(&slot.1, &value) {
                     slot.1 = value;
@@ -7441,7 +7539,7 @@ impl UnityRenderer {
                 }
             }
             None => {
-                globals.push((format!("{name}_TexelSize"), value));
+                globals.push((PropName::intern(&format!("{name}_TexelSize")), value));
                 self.globals_revision = self.globals_revision.wrapping_add(1);
             }
         }
@@ -10422,10 +10520,11 @@ mod tests {
     #[test]
     fn global_tex_slot_tracks_additions_and_in_place_updates() {
         let slot = GlobalTexSlot::default();
-        let mut globals: Vec<(String, owned::PropertyValue)> = Vec::new();
+        let cam_depth = PropName::intern("_CameraDepthTexture");
+        let mut globals: Vec<(PropName, owned::PropertyValue)> = Vec::new();
         let mut index = owned::NameIndex::default();
         index.refresh(&globals);
-        assert_eq!(slot.find_handle(&globals, &index, "_CameraDepthTexture"), 0);
+        assert_eq!(slot.find_handle(&globals, &index, cam_depth), 0);
 
         globals.push((
             "_Other".into(),
@@ -10435,38 +10534,34 @@ mod tests {
             },
         ));
         index.refresh(&globals);
-        assert_eq!(slot.find_handle(&globals, &index, "_CameraDepthTexture"), 0);
+        assert_eq!(slot.find_handle(&globals, &index, cam_depth), 0);
 
         globals.push((
-            "_CameraDepthTexture".into(),
+            cam_depth,
             owned::PropertyValue::Texture {
                 handle: 42,
                 st: [1.0, 1.0, 0.0, 0.0],
             },
         ));
         index.refresh(&globals);
-        assert_eq!(
-            slot.find_handle(&globals, &index, "_CameraDepthTexture"),
-            42
-        );
+        assert_eq!(slot.find_handle(&globals, &index, cam_depth), 42);
 
         // In-place update is observed immediately via the cached position.
         globals[1].1 = owned::PropertyValue::Texture {
             handle: 99,
             st: [1.0, 1.0, 0.0, 0.0],
         };
-        assert_eq!(
-            slot.find_handle(&globals, &index, "_CameraDepthTexture"),
-            99
-        );
+        assert_eq!(slot.find_handle(&globals, &index, cam_depth), 99);
 
         // Overwriting with a non-texture returns 0.
         globals[1].1 = owned::PropertyValue::Float(1.0);
-        assert_eq!(slot.find_handle(&globals, &index, "_CameraDepthTexture"), 0);
+        assert_eq!(slot.find_handle(&globals, &index, cam_depth), 0);
     }
 
     #[test]
     fn a_draw_property_of_a_texture_name_hides_the_material_texture_whatever_its_type() {
+        let detail = PropName::intern("_DetailTex");
+        let other = PropName::intern("_OtherTex");
         let texture = |handle| owned::PropertyValue::Texture {
             handle,
             st: [1.0, 1.0, 0.0, 0.0],
@@ -10475,15 +10570,12 @@ mod tests {
             properties: vec![("_DetailTex".into(), texture(5))],
             ..Default::default()
         };
-        assert_eq!(layered_texture(&[], &material, "_DetailTex"), 5);
-        let float = [("_DetailTex".to_string(), owned::PropertyValue::Float(1.0))];
-        assert_eq!(layered_texture(&float, &material, "_DetailTex"), 0);
-        let last = [
-            ("_DetailTex".to_string(), texture(7)),
-            ("_DetailTex".to_string(), texture(9)),
-        ];
-        assert_eq!(layered_texture(&last, &material, "_DetailTex"), 9);
-        assert_eq!(layered_texture(&float, &material, "_OtherTex"), 0);
+        assert_eq!(layered_texture(&[], &material, detail), 5);
+        let float = [(detail, owned::PropertyValue::Float(1.0))];
+        assert_eq!(layered_texture(&float, &material, detail), 0);
+        let last = [(detail, texture(7)), (detail, texture(9))];
+        assert_eq!(layered_texture(&last, &material, detail), 9);
+        assert_eq!(layered_texture(&float, &material, other), 0);
     }
 
     #[test]
@@ -10495,7 +10587,7 @@ mod tests {
         assert!(!empty.has_mesh_batch_limits);
         assert_eq!(empty.mesh_batch_limits, None);
 
-        let props = vec![
+        let props: Vec<(PropName, owned::PropertyValue)> = vec![
             (
                 "_MainTex".into(),
                 owned::PropertyValue::Texture {
@@ -10527,7 +10619,7 @@ mod tests {
         assert_eq!(s.mesh_batch_limits, Some([511.0, 1023.0, 16384.0, 0.0]));
 
         // Trailing non-texture `_MainTex` masks an earlier texture override.
-        let masked = vec![
+        let masked: Vec<(PropName, owned::PropertyValue)> = vec![
             (
                 "_MainTex".into(),
                 owned::PropertyValue::Texture {
@@ -10610,41 +10702,42 @@ mod tests {
 
         // Interleave multiple execute() batches, CPU material/sampler updates, buffer creates,
         // repeated WAR/WAW BufferData writes, CopyBuffer, and ReleaseBuffer within one frame.
-        renderer.execute(vec![
-            Command::BeginFrame {
-                screen_width: 32,
-                screen_height: 32,
-                color_space: 1,
-                fixed_game_view: false,
-            },
-            Command::CreateBuffer {
-                handle: 1,
-                size: 16,
-                usage: 0,
-            },
-            Command::CreateBuffer {
-                handle: 2,
-                size: 16,
-                usage: 0,
-            },
-            Command::CreateBuffer {
-                handle: 3,
-                size: 16,
-                usage: 0,
-            },
-            Command::BufferData {
-                handle: 1,
-                offset: 0,
-                data: vec![1, 2, 3, 4, 5, 6, 7, 8],
-            },
-            Command::CopyBuffer {
-                source: 1,
-                source_offset: 0,
-                destination: 2,
-                destination_offset: 0,
-                size: 8,
-            },
-        ]);
+        let mut b1 = CommandBatch::new();
+        b1.push(Command::BeginFrame {
+            screen_width: 32,
+            screen_height: 32,
+            color_space: 1,
+            fixed_game_view: false,
+        });
+        b1.push(Command::CreateBuffer {
+            handle: 1,
+            size: 16,
+            usage: 0,
+        });
+        b1.push(Command::CreateBuffer {
+            handle: 2,
+            size: 16,
+            usage: 0,
+        });
+        b1.push(Command::CreateBuffer {
+            handle: 3,
+            size: 16,
+            usage: 0,
+        });
+        let data1 = b1.push_bytes(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        b1.push(Command::BufferData {
+            handle: 1,
+            offset: 0,
+            data: data1,
+        });
+        b1.push(Command::CopyBuffer {
+            source: 1,
+            source_offset: 0,
+            destination: 2,
+            destination_offset: 0,
+            size: 8,
+        });
+        renderer.execute(b1);
         // Mid-frame material and sampler mutations must not trigger a GPU submission.
         renderer.apply(Upload::UpdateMaterial(10, owned::Material::default()));
         renderer.apply(Upload::TextureSampler(99, [1, 0, 0, 0, 1]));
@@ -10655,22 +10748,23 @@ mod tests {
         );
 
         // Overwrite buffer 1 AFTER CopyBuffer(1 -> 2), then copy updated buffer 1 into buffer 3.
-        renderer.execute(vec![
-            Command::BufferData {
-                handle: 1,
-                offset: 0,
-                data: vec![10, 20, 30, 40, 50, 60, 70, 80],
-            },
-            Command::CopyBuffer {
-                source: 1,
-                source_offset: 0,
-                destination: 3,
-                destination_offset: 0,
-                size: 8,
-            },
-            Command::ReleaseBuffer(1),
-            Command::EndFrame,
-        ]);
+        let mut b2 = CommandBatch::new();
+        let data2 = b2.push_bytes(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        b2.push(Command::BufferData {
+            handle: 1,
+            offset: 0,
+            data: data2,
+        });
+        b2.push(Command::CopyBuffer {
+            source: 1,
+            source_offset: 0,
+            destination: 3,
+            destination_offset: 0,
+            size: 8,
+        });
+        b2.push(Command::ReleaseBuffer(1));
+        b2.push(Command::EndFrame);
+        renderer.execute(b2);
 
         assert_eq!(
             renderer.submit_count(),
@@ -10698,23 +10792,24 @@ mod tests {
         // Direct non-hazard buffer write with no EndFrame requires zero extra submissions and
         // is visible to synchronous read_buffer.
         let before_write = renderer.submit_count();
-        renderer.execute(vec![
-            Command::CreateBuffer {
-                handle: 11,
-                size: 16,
-                usage: 0,
-            },
-            Command::CreateBuffer {
-                handle: 12,
-                size: 16,
-                usage: 0,
-            },
-            Command::BufferData {
-                handle: 11,
-                offset: 0,
-                data: vec![0xAA, 0xBB, 0xCC, 0xDD],
-            },
-        ]);
+        let mut b1 = CommandBatch::new();
+        b1.push(Command::CreateBuffer {
+            handle: 11,
+            size: 16,
+            usage: 0,
+        });
+        b1.push(Command::CreateBuffer {
+            handle: 12,
+            size: 16,
+            usage: 0,
+        });
+        let data1 = b1.push_bytes(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        b1.push(Command::BufferData {
+            handle: 11,
+            offset: 0,
+            data: data1,
+        });
+        renderer.execute(b1);
         assert_eq!(
             renderer.submit_count(),
             before_write,
@@ -10727,21 +10822,22 @@ mod tests {
 
         // SignalFence must flush queued ops and in-batch StageCopy hazards ahead of the fence.
         let before_fence = renderer.submit_count();
-        renderer.execute(vec![
-            Command::CopyBuffer {
-                source: 11,
-                source_offset: 0,
-                destination: 12,
-                destination_offset: 0,
-                size: 4,
-            },
-            Command::BufferData {
-                handle: 11,
-                offset: 0,
-                data: vec![9, 8, 7, 6],
-            },
-            Command::SignalFence(1),
-        ]);
+        let mut b2 = CommandBatch::new();
+        b2.push(Command::CopyBuffer {
+            source: 11,
+            source_offset: 0,
+            destination: 12,
+            destination_offset: 0,
+            size: 4,
+        });
+        let data2 = b2.push_bytes(&[9, 8, 7, 6]);
+        b2.push(Command::BufferData {
+            handle: 11,
+            offset: 0,
+            data: data2,
+        });
+        b2.push(Command::SignalFence(1));
+        renderer.execute(b2);
         assert_eq!(
             renderer.submit_count(),
             before_fence + 1,
@@ -10801,35 +10897,38 @@ mod tests {
         renderer.flush_deferred();
 
         let before = renderer.submit_count();
-        renderer.execute(vec![
-            Command::BeginFrame {
-                screen_width: 16,
-                screen_height: 16,
-                color_space: 1,
-                fixed_game_view: false,
-            },
-            Command::SetTarget {
-                color: 0,
-                depth: 0,
-                mip: 0,
-                slice: 0,
-                extra: vec![],
-            },
-            Command::Draw(Box::new(commands::Draw {
-                mesh: 1,
-                submesh: 0,
-                material: 1,
-                pass: 0,
-                model: IDENTITY,
-                color: [1.0; 4],
-                main_texture: 0,
-                clip: None,
-                raw_winding: false,
-                flip_winding: false,
-                tint: commands::DrawTint::None,
-                properties: vec![],
-            })),
-        ]);
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 16,
+                    screen_height: 16,
+                    color_space: 1,
+                    fixed_game_view: false,
+                },
+                Command::SetTarget {
+                    color: 0,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Draw(commands::Draw {
+                    mesh: 1,
+                    submesh: 0,
+                    material: 1,
+                    pass: 0,
+                    model: IDENTITY,
+                    color: [1.0; 4],
+                    main_texture: 0,
+                    clip: None,
+                    raw_winding: false,
+                    flip_winding: false,
+                    tint: commands::DrawTint::None,
+                    properties: commands::ArenaRange::EMPTY,
+                }),
+            ]
+            .into(),
+        );
         assert_eq!(renderer.submit_count(), before);
 
         // Uploading unreferenced mesh 2 must NOT flush the deferred draw of mesh 1.
@@ -10863,35 +10962,38 @@ mod tests {
         // Draw/clear into mipmapped target 10, switch away to 11, then release 10 mid-frame.
         // ReleaseTexture must flush before tearing down `self.mipmaps` levels for target 10.
         let before = renderer.submit_count();
-        renderer.execute(vec![
-            Command::BeginFrame {
-                screen_width: 16,
-                screen_height: 16,
-                color_space: 1,
-                fixed_game_view: false,
-            },
-            Command::SetTarget {
-                color: 10,
-                depth: 0,
-                mip: 0,
-                slice: 0,
-                extra: vec![],
-            },
-            Command::Clear {
-                flags: commands::clear::COLOR,
-                color: [1.0, 0.0, 0.0, 1.0],
-                depth: 1.0,
-                stencil: 0,
-            },
-            Command::GenerateMips { texture: 10 },
-            Command::SetTarget {
-                color: 11,
-                depth: 0,
-                mip: 0,
-                slice: 0,
-                extra: vec![],
-            },
-        ]);
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 16,
+                    screen_height: 16,
+                    color_space: 1,
+                    fixed_game_view: false,
+                },
+                Command::SetTarget {
+                    color: 10,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [1.0, 0.0, 0.0, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::GenerateMips { texture: 10 },
+                Command::SetTarget {
+                    color: 11,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+            ]
+            .into(),
+        );
         assert_eq!(renderer.submit_count(), before);
 
         renderer.apply(Upload::ReleaseTexture(10));
@@ -10900,7 +11002,7 @@ mod tests {
             before + 1,
             "ReleaseTexture must flush pending Op::Mips / auto_mips referencing handle 10"
         );
-        renderer.execute(vec![Command::EndFrame]);
+        renderer.execute(vec![Command::EndFrame].into());
     }
 
     #[test]
@@ -10924,46 +11026,52 @@ mod tests {
 
         // Batch 1 renders into deferred-mip target 20 and flushes via SignalFence, clearing
         // `pending_texture_handles` while `pending_mips` still retains target 20's storage.
-        renderer.execute(vec![
-            Command::BeginFrame {
-                screen_width: 16,
-                screen_height: 16,
-                color_space: 1,
-                fixed_game_view: false,
-            },
-            Command::SetTarget {
-                color: 20,
-                depth: 0,
-                mip: 0,
-                slice: 0,
-                extra: vec![],
-            },
-            Command::Clear {
-                flags: commands::clear::COLOR,
-                color: [0.0, 1.0, 0.0, 1.0],
-                depth: 1.0,
-                stencil: 0,
-            },
-            Command::SignalFence(1),
-        ]);
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 16,
+                    screen_height: 16,
+                    color_space: 1,
+                    fixed_game_view: false,
+                },
+                Command::SetTarget {
+                    color: 20,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.0, 1.0, 0.0, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::SignalFence(1),
+            ]
+            .into(),
+        );
 
         // Batch 2 switches to 21 and clears it, draining 20's `Op::Mips` into `deferred_passes`.
         let before = renderer.submit_count();
-        renderer.execute(vec![
-            Command::SetTarget {
-                color: 21,
-                depth: 0,
-                mip: 0,
-                slice: 0,
-                extra: vec![],
-            },
-            Command::Clear {
-                flags: commands::clear::COLOR,
-                color: [0.0, 0.0, 1.0, 1.0],
-                depth: 1.0,
-                stencil: 0,
-            },
-        ]);
+        renderer.execute(
+            vec![
+                Command::SetTarget {
+                    color: 21,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.0, 0.0, 1.0, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+            ]
+            .into(),
+        );
         assert_eq!(renderer.submit_count(), before);
 
         // Releasing 20 must see its storage in `pending_texture_storage` and flush first.
@@ -10973,7 +11081,7 @@ mod tests {
             before + 1,
             "ReleaseTexture must flush cross-batch Op::Mips drained from pending_mips"
         );
-        renderer.execute(vec![Command::EndFrame]);
+        renderer.execute(vec![Command::EndFrame].into());
     }
 
     #[test]
@@ -10997,31 +11105,37 @@ mod tests {
 
         let before = renderer.submit_count();
         // Offscreen batch without EndFrame writes into depth-only target 30.
-        renderer.execute(vec![
-            Command::SetTarget {
-                color: 30,
-                depth: 0,
-                mip: 0,
-                slice: 0,
-                extra: vec![],
-            },
-            Command::Clear {
-                flags: commands::clear::DEPTH,
-                color: [0.0; 4],
-                depth: 0.5,
-                stencil: 0,
-            },
-        ]);
+        renderer.execute(
+            vec![
+                Command::SetTarget {
+                    color: 30,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::DEPTH,
+                    color: [0.0; 4],
+                    depth: 0.5,
+                    stencil: 0,
+                },
+            ]
+            .into(),
+        );
         assert_eq!(renderer.submit_count(), before);
 
         // Next frame's BeginFrame coalesces the prior offscreen batch and its depth copy into the
         // new frame's single CommandEncoder/submission instead of splitting the queue.
-        renderer.execute(vec![Command::BeginFrame {
-            screen_width: 16,
-            screen_height: 16,
-            color_space: 1,
-            fixed_game_view: false,
-        }]);
+        renderer.execute(
+            vec![Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 1,
+                fixed_game_view: false,
+            }]
+            .into(),
+        );
         assert_eq!(
             renderer.submit_count(),
             before,
@@ -11036,7 +11150,7 @@ mod tests {
             "BeginFrame must enqueue the depth copy before clearing depth_target"
         );
 
-        renderer.execute(vec![Command::EndFrame]);
+        renderer.execute(vec![Command::EndFrame].into());
         assert_eq!(
             renderer.submit_count(),
             before + 1,
@@ -11046,37 +11160,43 @@ mod tests {
         // Control: when an unended prior frame already touched the screen, BeginFrame MUST flush
         // it so two screen frames are never merged into one submission.
         let before_screen_flush = renderer.submit_count();
-        renderer.execute(vec![
-            Command::BeginFrame {
-                screen_width: 16,
-                screen_height: 16,
-                color_space: 1,
-                fixed_game_view: false,
-            },
-            Command::SetTarget {
-                color: 0,
-                depth: 0,
-                mip: 0,
-                slice: 0,
-                extra: vec![],
-            },
-            Command::Clear {
-                flags: commands::clear::COLOR,
-                color: [1.0, 0.0, 0.0, 1.0],
-                depth: 1.0,
-                stencil: 0,
-            },
-        ]);
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 16,
+                    screen_height: 16,
+                    color_space: 1,
+                    fixed_game_view: false,
+                },
+                Command::SetTarget {
+                    color: 0,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [1.0, 0.0, 0.0, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+            ]
+            .into(),
+        );
         assert_eq!(renderer.submit_count(), before_screen_flush);
-        renderer.execute(vec![
-            Command::BeginFrame {
-                screen_width: 16,
-                screen_height: 16,
-                color_space: 1,
-                fixed_game_view: false,
-            },
-            Command::EndFrame,
-        ]);
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 16,
+                    screen_height: 16,
+                    color_space: 1,
+                    fixed_game_view: false,
+                },
+                Command::EndFrame,
+            ]
+            .into(),
+        );
         assert_eq!(
             renderer.submit_count(),
             before_screen_flush + 2,
@@ -11091,18 +11211,20 @@ mod tests {
         };
         let hub = renderer.readback_hub();
         let before = renderer.submit_count();
-        renderer.execute(vec![
-            Command::CreateBuffer {
-                handle: 101,
-                size: 16,
-                usage: 0,
-            },
-            Command::BufferData {
-                handle: 101,
-                offset: 0,
-                data: (1u8..=16).collect(),
-            },
-        ]);
+        let mut b1 = CommandBatch::new();
+        b1.push(Command::CreateBuffer {
+            handle: 101,
+            size: 16,
+            usage: 0,
+        });
+        let init_data: Vec<u8> = (1u8..=16).collect();
+        let data1 = b1.push_bytes(&init_data);
+        b1.push(Command::BufferData {
+            handle: 101,
+            offset: 0,
+            data: data1,
+        });
+        renderer.execute(b1);
 
         // Enqueue readback 1 before overwriting and releasing buffer 101.
         let id1 = hub.allocate_queued();
@@ -11123,11 +11245,15 @@ mod tests {
         ));
 
         // Overwrite buffer 101 (must stage-copy AFTER readback 1), enqueue readback 2, then release.
-        renderer.execute(vec![Command::BufferData {
+        let mut b2 = CommandBatch::new();
+        let overwrite_data: Vec<u8> = (100u8..=115).collect();
+        let data2 = b2.push_bytes(&overwrite_data);
+        b2.push(Command::BufferData {
             handle: 101,
             offset: 0,
-            data: (100u8..=115).collect(),
-        }]);
+            data: data2,
+        });
+        renderer.execute(b2);
         let id2 = hub.allocate_queued();
         renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Buffer {
             id: id2,
@@ -11135,7 +11261,7 @@ mod tests {
             offset: 0,
             size: 4,
         });
-        renderer.execute(vec![Command::ReleaseBuffer(101), Command::EndFrame]);
+        renderer.execute(vec![Command::ReleaseBuffer(101), Command::EndFrame].into());
         assert_eq!(
             renderer.submit_count(),
             before + 1,
@@ -11153,18 +11279,19 @@ mod tests {
         );
 
         // Reuse a pooled staging buffer via non-blocking poll + try_take.
-        renderer.execute(vec![
-            Command::CreateBuffer {
-                handle: 102,
-                size: 16,
-                usage: 0,
-            },
-            Command::BufferData {
-                handle: 102,
-                offset: 0,
-                data: vec![0xDE, 0xAD, 0xBE, 0xEF],
-            },
-        ]);
+        let mut b3 = CommandBatch::new();
+        b3.push(Command::CreateBuffer {
+            handle: 102,
+            size: 16,
+            usage: 0,
+        });
+        let data3 = b3.push_bytes(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        b3.push(Command::BufferData {
+            handle: 102,
+            offset: 0,
+            data: data3,
+        });
+        renderer.execute(b3);
         let id3 = hub.allocate_queued();
         renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Buffer {
             id: id3,
@@ -11172,7 +11299,7 @@ mod tests {
             offset: 0,
             size: 4,
         });
-        renderer.execute(vec![Command::EndFrame]);
+        renderer.execute(vec![Command::EndFrame].into());
         let mut polled = None;
         for _ in 0..2000 {
             hub.poll_nonblocking();
@@ -11233,18 +11360,19 @@ mod tests {
         ));
 
         // Same-frame WaitForCompletion (before EndFrame) must flush deferred_passes and return data.
-        renderer.execute(vec![
-            Command::CreateBuffer {
-                handle: 103,
-                size: 8,
-                usage: 0,
-            },
-            Command::BufferData {
-                handle: 103,
-                offset: 0,
-                data: vec![7, 8, 9, 10],
-            },
-        ]);
+        let mut b = CommandBatch::new();
+        b.push(Command::CreateBuffer {
+            handle: 103,
+            size: 8,
+            usage: 0,
+        });
+        let data = b.push_bytes(&[7, 8, 9, 10]);
+        b.push(Command::BufferData {
+            handle: 103,
+            offset: 0,
+            data,
+        });
+        renderer.execute(b);
         let same_frame = hub.allocate_queued();
         renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Buffer {
             id: same_frame,
@@ -11267,7 +11395,7 @@ mod tests {
             size: 4,
         });
         hub.cancel(cancel_queued);
-        renderer.execute(vec![Command::EndFrame]);
+        renderer.execute(vec![Command::EndFrame].into());
         assert!(matches!(
             hub.try_take(cancel_queued),
             unbound_runtime::render_protocol::AsyncReadbackPoll::Error
@@ -11280,7 +11408,7 @@ mod tests {
             offset: 0,
             size: 4,
         });
-        renderer.execute(vec![Command::EndFrame]);
+        renderer.execute(vec![Command::EndFrame].into());
         hub.cancel(cancel_mapped);
         assert_eq!(hub.in_flight_count(), 0);
     }
@@ -11318,7 +11446,7 @@ mod tests {
         });
         // Release the texture immediately after enqueueing; the queued copy must still succeed.
         renderer.apply(Upload::ReleaseTexture(201));
-        renderer.execute(vec![Command::EndFrame]);
+        renderer.execute(vec![Command::EndFrame].into());
         let actual = hub
             .wait(id, || renderer.flush_deferred())
             .expect("async texture readback");
@@ -11334,26 +11462,30 @@ mod tests {
         };
         let backend = crate::backend::GpuBackend::new();
         backend.install(renderer);
-        backend.submit_commands(vec![
-            Command::CreateBuffer {
-                handle: 301,
-                size: 16,
-                usage: 0,
-            },
-            Command::BufferData {
-                handle: 301,
-                offset: 0,
-                data: vec![11, 22, 33, 44, 55, 66, 77, 88],
-            },
-        ]);
+        let mut b1 = CommandBatch::new();
+        b1.push(Command::CreateBuffer {
+            handle: 301,
+            size: 16,
+            usage: 0,
+        });
+        let data1 = b1.push_bytes(&[11, 22, 33, 44, 55, 66, 77, 88]);
+        b1.push(Command::BufferData {
+            handle: 301,
+            offset: 0,
+            data: data1,
+        });
+        backend.submit_commands(b1);
         let id1 = backend.read_buffer_async(301, 0, 4);
         assert_ne!(id1, 0);
         // Overwrite buffer immediately on game thread before waiting on id1.
-        backend.submit_commands(vec![Command::BufferData {
+        let mut b2 = CommandBatch::new();
+        let data2 = b2.push_bytes(&[99, 98, 97, 96]);
+        b2.push(Command::BufferData {
             handle: 301,
             offset: 0,
-            data: vec![99, 98, 97, 96],
-        }]);
+            data: data2,
+        });
+        backend.submit_commands(b2);
         let id2 = backend.read_buffer_async(301, 0, 4);
         assert_ne!(id2, 0);
         // Waiting on id1 before any EndFrame must flush in FIFO order without deadlocking.
@@ -11412,21 +11544,24 @@ mod tests {
         assert!(renderer.fill_depth_copy(401));
 
         // Draw into depth-only target 401 so `depth_target` is active and dirty.
-        renderer.execute(vec![
-            Command::SetTarget {
-                color: 401,
-                depth: 0,
-                mip: 0,
-                slice: 0,
-                extra: vec![],
-            },
-            Command::Clear {
-                flags: commands::clear::DEPTH,
-                color: [0.0; 4],
-                depth: 0.5,
-                stencil: 0,
-            },
-        ]);
+        renderer.execute(
+            vec![
+                Command::SetTarget {
+                    color: 401,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::DEPTH,
+                    color: [0.0; 4],
+                    depth: 0.5,
+                    stencil: 0,
+                },
+            ]
+            .into(),
+        );
         assert_eq!(renderer.depth_target, Some(401));
 
         let ids: Vec<u64> = (0..3)
@@ -11457,7 +11592,7 @@ mod tests {
             renderer.encoded_ops + renderer.deferred_passes.len(),
             "deferred_depth_mark must advance past non-depth-writing Op::AsyncReadback entries"
         );
-        renderer.execute(vec![Command::EndFrame]);
+        renderer.execute(vec![Command::EndFrame].into());
         for id in ids {
             assert!(hub.wait(id, || renderer.flush_deferred()).is_some());
         }
@@ -11469,44 +11604,48 @@ mod tests {
             return;
         };
         const BYTES: usize = 16 * 1024;
-        renderer.execute(vec![
-            Command::CreateBuffer {
-                handle: 501,
-                size: BYTES as u64,
-                usage: 0,
-            },
-            Command::CreateBuffer {
-                handle: 502,
-                size: BYTES as u64,
-                usage: 0,
-            },
-        ]);
+        renderer.execute(
+            vec![
+                Command::CreateBuffer {
+                    handle: 501,
+                    size: BYTES as u64,
+                    usage: 0,
+                },
+                Command::CreateBuffer {
+                    handle: 502,
+                    size: BYTES as u64,
+                    usage: 0,
+                },
+            ]
+            .into(),
+        );
 
         for frame in 1u32..=12 {
             let payload: Vec<u8> = (0..BYTES / 4)
                 .flat_map(|i| (frame * 10_000 + i as u32).to_le_bytes())
                 .collect();
-            renderer.execute(vec![
-                Command::BeginFrame {
-                    screen_width: 16,
-                    screen_height: 16,
-                    color_space: 0,
-                    fixed_game_view: false,
-                },
-                Command::BufferData {
-                    handle: 501,
-                    offset: 0,
-                    data: payload.clone(),
-                },
-                Command::CopyBuffer {
-                    source: 501,
-                    source_offset: 0,
-                    destination: 502,
-                    destination_offset: 0,
-                    size: BYTES as u64,
-                },
-                Command::EndFrame,
-            ]);
+            let mut b = CommandBatch::new();
+            b.push(Command::BeginFrame {
+                screen_width: 16,
+                screen_height: 16,
+                color_space: 0,
+                fixed_game_view: false,
+            });
+            let data = b.push_bytes(&payload);
+            b.push(Command::BufferData {
+                handle: 501,
+                offset: 0,
+                data,
+            });
+            b.push(Command::CopyBuffer {
+                source: 501,
+                source_offset: 0,
+                destination: 502,
+                destination_offset: 0,
+                size: BYTES as u64,
+            });
+            b.push(Command::EndFrame);
+            renderer.execute(b);
             let readback = renderer
                 .read_buffer(502, 0, BYTES as u64)
                 .expect("readback destination buffer");
@@ -11528,48 +11667,54 @@ mod tests {
             return;
         };
         let hub = renderer.readback_hub();
-        renderer.execute(vec![
-            Command::CreateBuffer {
-                handle: 601,
-                size: 16,
-                usage: 0,
-            },
-            Command::CreateBuffer {
-                handle: 602,
-                size: 16,
-                usage: 0,
-            },
-            Command::CreateBuffer {
-                handle: 603,
-                size: 16,
-                usage: 0,
-            },
-        ]);
+        renderer.execute(
+            vec![
+                Command::CreateBuffer {
+                    handle: 601,
+                    size: 16,
+                    usage: 0,
+                },
+                Command::CreateBuffer {
+                    handle: 602,
+                    size: 16,
+                    usage: 0,
+                },
+                Command::CreateBuffer {
+                    handle: 603,
+                    size: 16,
+                    usage: 0,
+                },
+            ]
+            .into(),
+        );
 
         // Complete frame 1 touching the screen so `screen_touched == true`, while
         // `screen_in_pending_batch` resets to `false` on flush.
-        renderer.execute(vec![
-            Command::BeginFrame {
-                screen_width: 16,
-                screen_height: 16,
-                color_space: 0,
-                fixed_game_view: false,
-            },
-            Command::SetTarget {
-                color: 0,
-                depth: 0,
-                mip: 0,
-                slice: 0,
-                extra: vec![],
-            },
-            Command::Clear {
-                flags: commands::clear::COLOR,
-                color: [0.25, 0.5, 0.75, 1.0],
-                depth: 1.0,
-                stencil: 0,
-            },
-            Command::EndFrame,
-        ]);
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 16,
+                    screen_height: 16,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::SetTarget {
+                    color: 0,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::COLOR,
+                    color: [0.25, 0.5, 0.75, 1.0],
+                    depth: 1.0,
+                    stencil: 0,
+                },
+                Command::EndFrame,
+            ]
+            .into(),
+        );
         assert!(renderer.screen_touched);
         assert!(!renderer.screen_in_pending_batch);
         let submits_after_f1 = renderer.submit_count();
@@ -11579,38 +11724,42 @@ mod tests {
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();
-        renderer.execute(vec![
-            Command::BufferData {
-                handle: 601,
-                offset: 0,
-                data: pattern.clone(),
-            },
-            Command::CopyBuffer {
-                source: 601,
-                source_offset: 0,
-                destination: 602,
-                destination_offset: 0,
-                size: 16,
-            },
-        ]);
+        let mut b_off = CommandBatch::new();
+        let data = b_off.push_bytes(&pattern);
+        b_off.push(Command::BufferData {
+            handle: 601,
+            offset: 0,
+            data,
+        });
+        b_off.push(Command::CopyBuffer {
+            source: 601,
+            source_offset: 0,
+            destination: 602,
+            destination_offset: 0,
+            size: 16,
+        });
+        renderer.execute(b_off);
         assert_eq!(renderer.submit_count(), submits_after_f1);
 
         // Frame 2 begins, chains a copy from 602 -> 603, enqueues async readback, and ends.
-        renderer.execute(vec![
-            Command::BeginFrame {
-                screen_width: 16,
-                screen_height: 16,
-                color_space: 0,
-                fixed_game_view: false,
-            },
-            Command::CopyBuffer {
-                source: 602,
-                source_offset: 0,
-                destination: 603,
-                destination_offset: 0,
-                size: 16,
-            },
-        ]);
+        renderer.execute(
+            vec![
+                Command::BeginFrame {
+                    screen_width: 16,
+                    screen_height: 16,
+                    color_space: 0,
+                    fixed_game_view: false,
+                },
+                Command::CopyBuffer {
+                    source: 602,
+                    source_offset: 0,
+                    destination: 603,
+                    destination_offset: 0,
+                    size: 16,
+                },
+            ]
+            .into(),
+        );
         assert_eq!(
             renderer.submit_count(),
             submits_after_f1,
@@ -11623,7 +11772,7 @@ mod tests {
             offset: 0,
             size: 16,
         });
-        renderer.execute(vec![Command::EndFrame]);
+        renderer.execute(vec![Command::EndFrame].into());
         assert_eq!(
             renderer.submit_count(),
             submits_after_f1 + 1,

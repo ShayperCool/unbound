@@ -165,8 +165,8 @@ impl BindingCache {
         pre_stage_copies: &mut Vec<super::StageCopy>,
         gpu: &KernelGpu,
         bindings: &[(u32, Bound)],
-        properties: &[(String, PropertyValue)],
-        globals: &[(String, PropertyValue)],
+        properties: &[(unbound_runtime::render_protocol::PropName, PropertyValue)],
+        globals: &[(unbound_runtime::render_protocol::PropName, PropertyValue)],
         reversed_z: bool,
         vulkan_strict_shadow_compare: bool,
     ) -> wgpu::BindGroup {
@@ -297,16 +297,19 @@ pub(super) struct KernelKey {
 struct KernelLookup<'a> {
     file: &'a str,
     kernel: &'a str,
-    keywords: &'a [String],
+    keywords: &'a [unbound_runtime::render_protocol::PropName],
     formats: &'a [(usize, &'static str)],
-    properties: &'a [(String, PropertyValue)],
+    properties: &'a [(unbound_runtime::render_protocol::PropName, PropertyValue)],
 }
 
 impl std::hash::Hash for KernelLookup<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.file.hash(state);
         self.kernel.hash(state);
-        self.keywords.hash(state);
+        self.keywords.len().hash(state);
+        for kw in self.keywords {
+            kw.as_str().hash(state);
+        }
         self.formats.len().hash(state);
         for (index, format) in self.formats {
             (self.properties[*index].0.as_str(), *format).hash(state);
@@ -318,14 +321,19 @@ impl hashbrown::Equivalent<KernelKey> for KernelLookup<'_> {
     fn equivalent(&self, key: &KernelKey) -> bool {
         key.file == self.file
             && key.kernel == self.kernel
-            && key.keywords.as_slice() == self.keywords
+            && key.keywords.len() == self.keywords.len()
+            && key
+                .keywords
+                .iter()
+                .zip(self.keywords)
+                .all(|(a, b)| a.as_str() == b.as_str())
             && key.formats.len() == self.formats.len()
             && key
                 .formats
                 .iter()
                 .zip(self.formats)
                 .all(|((name, format), (index, expected))| {
-                    name == &self.properties[*index].0 && format == expected
+                    name.as_str() == self.properties[*index].0.as_str() && format == expected
                 })
     }
 }
@@ -1025,8 +1033,12 @@ fn main() {
         kernel: &str,
         keywords: &[String],
     ) -> Result<[u32; 3], String> {
+        let interned: Vec<unbound_runtime::render_protocol::PropName> = keywords
+            .iter()
+            .map(|k| unbound_runtime::render_protocol::PropName::intern(k))
+            .collect();
         Ok(self
-            .kernel(file, kernel, keywords, &[], &[])?
+            .kernel(file, kernel, &interned, &[], &[])?
             .kernel
             .workgroup_size)
     }
@@ -1035,9 +1047,9 @@ fn main() {
         &mut self,
         file: &str,
         kernel: &str,
-        keywords: &[String],
+        keywords: &[unbound_runtime::render_protocol::PropName],
         formats: &[(usize, &'static str)],
-        properties: &[(String, PropertyValue)],
+        properties: &[(unbound_runtime::render_protocol::PropName, PropertyValue)],
     ) -> Result<Arc<KernelGpu>, String> {
         let lookup = KernelLookup {
             file,
@@ -1049,16 +1061,19 @@ fn main() {
         if let Some(found) = self.kernels.get(&lookup) {
             return found.clone();
         }
+        let owned_keywords: Vec<String> = keywords.iter().map(|k| k.as_str().to_string()).collect();
         let key = KernelKey {
             file: file.into(),
             kernel: kernel.into(),
-            keywords: keywords.to_vec(),
+            keywords: owned_keywords,
             formats: formats
                 .iter()
-                .map(|(index, format)| (properties[*index].0.clone(), (*format).into()))
+                .map(|(index, format)| {
+                    (properties[*index].0.as_str().to_string(), (*format).into())
+                })
                 .collect(),
         };
-        let built = self.build_kernel(file, kernel, keywords, &key.formats);
+        let built = self.build_kernel(file, kernel, &key.keywords, &key.formats);
         if let Err(e) = &built {
             tracing::error!("compute kernel `{kernel}` of {file} cannot run: {e}");
         }
@@ -1251,23 +1266,29 @@ fn main() {
 
     /// A property of a dispatch: its own, else the global one.
     fn dispatch_value<'a>(
-        properties: &'a [(String, PropertyValue)],
-        globals: &'a [(String, PropertyValue)],
+        properties: &'a [(unbound_runtime::render_protocol::PropName, PropertyValue)],
+        globals: &'a [(unbound_runtime::render_protocol::PropName, PropertyValue)],
         name: &str,
     ) -> Option<&'a PropertyValue> {
+        let prop = unbound_runtime::render_protocol::PropName::try_get(name)?;
         properties
             .iter()
             .chain(globals.iter())
-            .find(|(n, _)| n == name)
+            .find(|(n, _)| *n == prop)
             .map(|(_, v)| v)
     }
 
     /// The pipeline and bindings of a dispatch, or `None` (logged) when it cannot run.
-    pub(super) fn plan_dispatch(&mut self, d: &commands::Dispatch) -> Option<Op> {
+    pub(super) fn plan_dispatch(
+        &mut self,
+        d: &commands::Dispatch,
+        keywords: &[unbound_runtime::render_protocol::PropName],
+        properties: &[(unbound_runtime::render_protocol::PropName, PropertyValue)],
+    ) -> Option<Op> {
         // RW textures compile in the formats of the textures bound to them.
         let mut formats = std::mem::take(&mut self.compute_bindings.formats);
         formats.clear();
-        for (index, (_, value)) in d.properties.iter().enumerate() {
+        for (index, (_, value)) in properties.iter().enumerate() {
             if let PropertyValue::Image { handle, .. } = value
                 && let Some(t) = self.textures.get(handle)
                 && let Some(f) = storage_format_name(t.texture.format())
@@ -1276,9 +1297,15 @@ fn main() {
             }
         }
         formats.sort_unstable_by(|(a, af), (b, bf)| {
-            (&d.properties[*a].0, af).cmp(&(&d.properties[*b].0, bf))
+            (properties[*a].0.as_str(), af).cmp(&(properties[*b].0.as_str(), bf))
         });
-        let gpu = self.kernel(&d.file, &d.kernel, &d.keywords, &formats, &d.properties);
+        let gpu = self.kernel(
+            d.file.as_str(),
+            d.kernel.as_str(),
+            keywords,
+            &formats,
+            properties,
+        );
         self.compute_bindings.formats = formats;
         let gpu = gpu.ok()?;
         let space = self.color_space;
@@ -1290,11 +1317,10 @@ fn main() {
             {
                 // Bind the original GPU buffer so earlier GPU writes remain ordered and visible.
                 if let Some(PropertyValue::Buffer(handle)) =
-                    Self::dispatch_value(&d.properties, &self.globals, &block.name)
+                    Self::dispatch_value(properties, &self.globals, &block.name)
                 {
                     let integer =
-                        |name: &str| match Self::dispatch_value(&d.properties, &self.globals, name)
-                        {
+                        |name: &str| match Self::dispatch_value(properties, &self.globals, name) {
                             Some(PropertyValue::Int(value)) => (*value).max(0) as u64,
                             _ => 0,
                         };
@@ -1321,16 +1347,16 @@ fn main() {
                 }
             }
             for (resource_index, r) in gpu.kernel.resources.iter().enumerate() {
-                let value = Self::dispatch_value(&d.properties, &self.globals, &r.name);
+                let value = Self::dispatch_value(properties, &self.globals, &r.name);
                 match &r.kind {
                     ResourceKind::Buffer { .. } if r.name.ends_with(COUNTER_SUFFIX) => {
                         // The hidden counter of the buffer bound to the name before the suffix.
                         let owner = &r.name[..r.name.len() - COUNTER_SUFFIX.len()];
-                        let bound_to =
-                            match Self::dispatch_value(&d.properties, &self.globals, owner) {
-                                Some(PropertyValue::Buffer(h)) => Some(*h),
-                                _ => None,
-                            };
+                        let bound_to = match Self::dispatch_value(properties, &self.globals, owner)
+                        {
+                            Some(PropertyValue::Buffer(h)) => Some(*h),
+                            _ => None,
+                        };
                         let counter =
                             bound_to
                                 .and_then(|h| self.buffers.get_mut(&h))
@@ -1542,15 +1568,13 @@ fn main() {
                         unfiltered,
                     } => {
                         let texture = texture.as_ref().and_then(|t| {
-                            match Self::dispatch_value(&d.properties, &self.globals, t).or_else(
-                                || {
-                                    gpu.sampler_alternates[resource_index].as_ref().and_then(
-                                        |name| {
-                                            Self::dispatch_value(&d.properties, &self.globals, name)
-                                        },
-                                    )
-                                },
-                            ) {
+                            match Self::dispatch_value(properties, &self.globals, t).or_else(|| {
+                                gpu.sampler_alternates[resource_index]
+                                    .as_ref()
+                                    .and_then(|name| {
+                                        Self::dispatch_value(properties, &self.globals, name)
+                                    })
+                            }) {
                                 Some(
                                     PropertyValue::Texture { handle, .. }
                                     | PropertyValue::Image { handle, .. },
@@ -1635,7 +1659,7 @@ fn main() {
                 &mut self.pre_stage_copies,
                 &gpu,
                 &bound,
-                &d.properties,
+                properties,
                 &self.globals,
                 self.conventions.reversed_z,
                 self.vulkan_strict_shadow_compare,
@@ -1766,14 +1790,26 @@ mod tests {
             },
             17,
         );
-        let keywords = vec!["QUALITY".into()];
+        let keywords = vec![unbound_runtime::render_protocol::PropName::from("QUALITY")];
         let first = vec![
-            ("Bias".into(), PropertyValue::Float(1.0)),
-            ("Target".into(), PropertyValue::Image { handle: 3, mip: 0 }),
+            (
+                unbound_runtime::render_protocol::PropName::from("Bias"),
+                PropertyValue::Float(1.0),
+            ),
+            (
+                unbound_runtime::render_protocol::PropName::from("Target"),
+                PropertyValue::Image { handle: 3, mip: 0 },
+            ),
         ];
         let second = vec![
-            ("Target".into(), PropertyValue::Image { handle: 9, mip: 1 }),
-            ("Bias".into(), PropertyValue::Float(2.0)),
+            (
+                unbound_runtime::render_protocol::PropName::from("Target"),
+                PropertyValue::Image { handle: 9, mip: 1 },
+            ),
+            (
+                unbound_runtime::render_protocol::PropName::from("Bias"),
+                PropertyValue::Float(2.0),
+            ),
         ];
         for (properties, index) in [(&first, 1), (&second, 0)] {
             let formats = [(index, "R32Float")];

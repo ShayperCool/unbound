@@ -21,7 +21,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use unbound_runtime::render_protocol::{
-    AsyncReadbackPoll, RenderBackend, ShaderWarmupRequest, TextureReadOptions, commands::Command,
+    AsyncReadbackPoll, RenderBackend, ShaderWarmupRequest, TextureReadOptions,
+    commands::{Command, CommandBatch},
     owned,
 };
 
@@ -32,14 +33,14 @@ const MAX_IN_FLIGHT_FRAMES: usize = 1;
 
 enum Pending {
     Upload(Upload),
-    Commands(Vec<Command>),
+    Commands(CommandBatch),
     Warmup(ShaderWarmupRequest),
 }
 
 /// What the render thread drives: the renderer (a stand-in in tests).
 trait Rendering: Send + 'static {
     fn apply(&mut self, upload: Upload);
-    fn execute(&mut self, commands: Vec<Command>);
+    fn execute(&mut self, commands: CommandBatch);
     fn flush_deferred(&mut self) {}
     fn shader_warmup(&mut self, request: ShaderWarmupRequest) -> Result<String, String>;
     #[cfg(target_os = "macos")]
@@ -62,7 +63,7 @@ impl Rendering for UnityRenderer {
         UnityRenderer::apply(self, upload);
     }
 
-    fn execute(&mut self, commands: Vec<Command>) {
+    fn execute(&mut self, commands: CommandBatch) {
         UnityRenderer::execute(self, commands);
     }
 
@@ -97,7 +98,7 @@ impl Rendering for UnityRenderer {
 enum RenderMsg<R> {
     Upload(Upload),
     Commands {
-        commands: Vec<Command>,
+        commands: CommandBatch,
         end_frames: usize,
     },
     AsyncReadback(AsyncReadbackRequest),
@@ -149,7 +150,7 @@ impl<R> RenderQueue<R> {
         true
     }
 
-    fn push_commands(&self, commands: Vec<Command>, end_frames: usize) -> bool {
+    fn push_commands(&self, commands: CommandBatch, end_frames: usize) -> bool {
         let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if end_frames > 0 {
             while q.in_flight_frames >= MAX_IN_FLIGHT_FRAMES && !q.closed {
@@ -566,7 +567,7 @@ impl<R: Rendering> Backend<R> {
 
     /// A command batch: queued for the render thread, or run on the caller once direct (a batch
     /// with a plugin event makes it direct first).
-    fn submit(&self, commands: Vec<Command>) {
+    fn submit(&self, commands: CommandBatch) {
         let end_frames = commands
             .iter()
             .filter(|c| matches!(c, Command::EndFrame))
@@ -705,7 +706,7 @@ impl RenderBackend for GpuBackend {
         self.0.upload(Upload::ReleaseMaterial(handle));
     }
 
-    fn submit_commands(&self, commands: Vec<Command>) {
+    fn submit_commands(&self, commands: CommandBatch) {
         // The game thread keeps the plugins' OpenGL context current between script calls.
         crate::render::gl_interop::mark_render_thread();
         self.0.submit(commands);
@@ -1014,7 +1015,7 @@ SubShader {
     #[test]
     fn startup_warmup_keeps_command_order_and_does_not_fake_statistics() {
         let backend = GpuBackend::new();
-        backend.submit_commands(vec![Command::ColorSpace(1)]);
+        backend.submit_commands(vec![Command::ColorSpace(1)].into());
         backend
             .shader_warmup(ShaderWarmupRequest {
                 shader: "Test/Warm".into(),
@@ -1030,7 +1031,7 @@ SubShader {
                 })
                 .is_err()
         );
-        backend.submit_commands(vec![Command::ColorSpace(0)]);
+        backend.submit_commands(vec![Command::ColorSpace(0)].into());
         let inner = backend.0.inner.lock().unwrap();
         assert!(matches!(
             &inner.pending[..],
@@ -1053,7 +1054,7 @@ SubShader {
             names(&backend.shader_passes("Test/Pipelines").unwrap()),
             ["Builtin"]
         );
-        backend.submit_commands(vec![Command::RenderPipeline("UniversalPipeline".into())]);
+        backend.submit_commands(vec![Command::RenderPipeline("UniversalPipeline".into())].into());
         assert_eq!(
             names(&backend.shader_passes("Test/Pipelines").unwrap()),
             ["First", "Second"]
@@ -1074,14 +1075,14 @@ SubShader {
 
         let queue = RenderQueue::<UnityRenderer>::new();
         // Frame 1 Enqueues immediately (0 -> 1 in flight) and mid-frame chunks do not block.
-        assert!(queue.push_commands(vec![Command::ColorSpace(1)], 0));
-        assert!(queue.push_commands(vec![Command::EndFrame], 1));
+        assert!(queue.push_commands(vec![Command::ColorSpace(1)].into(), 0));
+        assert!(queue.push_commands(vec![Command::EndFrame].into(), 1));
 
         let pushed_second = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&pushed_second);
         let q2 = Arc::clone(&queue);
         let producer = std::thread::spawn(move || {
-            assert!(q2.push_commands(vec![Command::EndFrame], 1));
+            assert!(q2.push_commands(vec![Command::EndFrame].into(), 1));
             flag.store(true, Ordering::SeqCst);
         });
 
@@ -1117,11 +1118,11 @@ SubShader {
         let (take_tx, take_rx) = mpsc::sync_channel(1);
         let (_return_tx, return_rx) = mpsc::sync_channel(1);
         assert!(queue.push(RenderMsg::Lend { take_tx, return_rx }));
-        assert!(queue.push_commands(vec![Command::EndFrame], 1));
+        assert!(queue.push_commands(vec![Command::EndFrame].into(), 1));
 
         let q2 = Arc::clone(&queue);
         let blocked_producer =
-            std::thread::spawn(move || q2.push_commands(vec![Command::EndFrame], 1));
+            std::thread::spawn(move || q2.push_commands(vec![Command::EndFrame].into(), 1));
 
         std::thread::sleep(Duration::from_millis(25));
         queue.close();
@@ -1148,9 +1149,9 @@ SubShader {
                 .push(("upload".into(), std::thread::current().id()));
         }
 
-        fn execute(&mut self, commands: Vec<Command>) {
-            for command in commands {
-                if let Command::ColorSpace(n) = command {
+        fn execute(&mut self, commands: CommandBatch) {
+            for command in commands.commands() {
+                if let Command::ColorSpace(n) = *command {
                     assert_ne!(n, 99, "test panic on the render thread");
                     self.0
                         .lock()
@@ -1204,10 +1205,10 @@ SubShader {
     fn a_plugin_event_moves_rendering_to_the_caller() {
         let (backend, log) = recording();
         backend.upload(Upload::ReleaseMesh(1));
-        backend.submit(vec![Command::ColorSpace(1)]);
-        backend.submit(vec![plugin_event(), Command::ColorSpace(2)]);
+        backend.submit(vec![Command::ColorSpace(1)].into());
+        backend.submit(vec![plugin_event(), Command::ColorSpace(2)].into());
         backend.upload(Upload::ReleaseMesh(2));
-        backend.submit(vec![Command::ColorSpace(3)]);
+        backend.submit(vec![Command::ColorSpace(3)].into());
         backend.flush();
         assert_eq!(
             ran(&log),
@@ -1226,10 +1227,10 @@ SubShader {
     #[test]
     fn a_native_pointer_moves_rendering_to_the_caller() {
         let (backend, log) = recording();
-        backend.submit(vec![Command::ColorSpace(1)]);
+        backend.submit(vec![Command::ColorSpace(1)].into());
         assert_eq!(backend.lend(|_| 7), Some(7));
         backend.upload(Upload::ReleaseMesh(1));
-        backend.submit(vec![Command::ColorSpace(2)]);
+        backend.submit(vec![Command::ColorSpace(2)].into());
         backend.flush();
         assert_eq!(
             ran(&log),
@@ -1245,7 +1246,7 @@ SubShader {
     #[test]
     fn a_plugin_context_moves_rendering_to_the_caller() {
         let (backend, log) = recording();
-        backend.submit(vec![Command::ColorSpace(1)]);
+        backend.submit(vec![Command::ColorSpace(1)].into());
         // The plugin's work starts after what was queued before it has run.
         let mut seen = Vec::new();
         // On OpenGL Core the plugin context goes through gl_interop::with.
@@ -1255,7 +1256,7 @@ SubShader {
         backend.plugin_context(&mut || seen = ran(&log));
         drop(pending);
         assert_eq!(seen, on(&[("commands 1", false)]));
-        backend.submit(vec![Command::ColorSpace(2)]);
+        backend.submit(vec![Command::ColorSpace(2)].into());
         backend.flush();
         assert_eq!(
             ran(&log),
@@ -1269,10 +1270,10 @@ SubShader {
     fn a_plugin_event_before_the_renderer_moves_its_rendering_to_the_caller() {
         let log = Log::default();
         let backend = Backend::default();
-        backend.submit(vec![plugin_event(), Command::ColorSpace(1)]);
+        backend.submit(vec![plugin_event(), Command::ColorSpace(1)].into());
         backend.install(Recorder(Arc::clone(&log)));
         backend.upload(Upload::ReleaseMesh(1));
-        backend.submit(vec![Command::ColorSpace(2)]);
+        backend.submit(vec![Command::ColorSpace(2)].into());
         backend.flush();
         assert_eq!(
             ran(&log),
@@ -1289,8 +1290,8 @@ SubShader {
         let backend = Backend::default();
         backend.multithreaded.set(true).unwrap();
         backend.install(Recorder(Arc::clone(&log)));
-        backend.submit(vec![Command::ColorSpace(1)]);
-        backend.submit(vec![plugin_event(), Command::ColorSpace(2)]);
+        backend.submit(vec![Command::ColorSpace(1)].into());
+        backend.submit(vec![plugin_event(), Command::ColorSpace(2)].into());
         backend.upload(Upload::ReleaseMesh(1));
         let mut seen = Vec::new();
         // On OpenGL Core the plugin context goes through gl_interop::with.
@@ -1308,10 +1309,10 @@ SubShader {
             ])
         );
         assert_eq!(
-            backend.lend(|r| r.execute(vec![Command::ColorSpace(3)])),
+            backend.lend(|r| r.execute(vec![Command::ColorSpace(3)].into())),
             Some(())
         );
-        backend.submit(vec![Command::ColorSpace(4)]);
+        backend.submit(vec![Command::ColorSpace(4)].into());
         backend.flush();
         assert_eq!(
             ran(&log),
@@ -1330,7 +1331,7 @@ SubShader {
     fn without_plugins_rendering_stays_on_the_render_thread() {
         let (backend, log) = recording();
         backend.upload(Upload::ReleaseMesh(1));
-        backend.submit(vec![Command::ColorSpace(1)]);
+        backend.submit(vec![Command::ColorSpace(1)].into());
         backend.flush();
         assert_eq!(ran(&log), on(&[("upload", false), ("commands 1", false)]));
     }
@@ -1342,12 +1343,20 @@ SubShader {
         let log = Arc::new(Mutex::new(Vec::new()));
         let worker = Worker::spawn(Recorder(Arc::clone(&log)));
         assert!(worker.queue.push(RenderMsg::Upload(Upload::ReleaseMesh(1))));
-        assert!(worker.queue.push_commands(vec![Command::ColorSpace(1)], 0));
+        assert!(
+            worker
+                .queue
+                .push_commands(vec![Command::ColorSpace(1)].into(), 0)
+        );
         let caller = std::thread::current().id();
         worker
-            .with_renderer_on_caller(|r| r.execute(vec![Command::ColorSpace(2)]))
+            .with_renderer_on_caller(|r| r.execute(vec![Command::ColorSpace(2)].into()))
             .unwrap();
-        assert!(worker.queue.push_commands(vec![Command::ColorSpace(3)], 0));
+        assert!(
+            worker
+                .queue
+                .push_commands(vec![Command::ColorSpace(3)].into(), 0)
+        );
         worker.flush();
         let log = log.lock().unwrap().clone();
         let names: Vec<&str> = log.iter().map(|(name, _)| name.as_str()).collect();
@@ -1365,7 +1374,9 @@ SubShader {
         const CHILD: &str = "UNBOUND_RENDER_PANIC_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let worker = Worker::spawn(Recorder(Arc::new(Mutex::new(Vec::new()))));
-            worker.queue.push_commands(vec![Command::ColorSpace(99)], 0);
+            worker
+                .queue
+                .push_commands(vec![Command::ColorSpace(99)].into(), 0);
             worker.flush();
             // Not reached: the process aborts before the flush returns.
             std::process::exit(0);
