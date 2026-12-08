@@ -41,6 +41,8 @@ namespace Unbound.Runtime
 
         /// <summary>Optional test-only resolver for scripted assets when <see cref="Native.IsReady"/> is false.</summary>
         internal static Func<string, (AssetDatabaseRuntime.AssetInfo Info, Type ImporterType)?> TestScriptedResolver;
+        /// <summary>Optional test-only delete override to exercise failed-delete fallback paths deterministically.</summary>
+        internal static Action<string> DeleteFileForTests;
 
         static readonly Dictionary<string, (long Length, long Ticks, string Hash)> s_LargeFileHashes = new Dictionary<string, (long, long, string)>(StringComparer.Ordinal);
         const long LargeFileHashThreshold = 64 * 1024;
@@ -57,36 +59,16 @@ namespace Unbound.Runtime
             Saves = 0;
             Skips = 0;
             CorruptRecoveries = 0;
+            DeleteFileForTests = null;
             s_ForcedReimportGuids.Clear();
             ClearSessionMemo();
         }
 
-        [ThreadStatic] static int s_BypassDepth;
         [ThreadStatic] static Stack<DependencyRecorder> s_Recorders;
         static readonly HashSet<string> s_LoggedSkips = new HashSet<string>(StringComparer.Ordinal);
         static readonly HashSet<string> s_ForcedReimportGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        internal static bool IsBypassing => s_BypassDepth > 0 || !Enabled;
         internal static bool IsRecording => s_Recorders != null && s_Recorders.Count > 0;
-
-        internal static BypassHandle BypassScope()
-        {
-            s_BypassDepth++;
-            ClearSessionMemo();
-            return new BypassHandle(true);
-        }
-
-        internal struct BypassHandle : IDisposable
-        {
-            bool m_Active;
-            internal BypassHandle(bool active) => m_Active = active;
-            public void Dispose()
-            {
-                if (!m_Active) return;
-                m_Active = false;
-                s_BypassDepth--;
-            }
-        }
 
         internal sealed class DependencyRecorder
         {
@@ -219,33 +201,42 @@ namespace Unbound.Runtime
             return Path.Combine(root, prefix, $"{clean}_{(int)EditorUserBuildSettingsInfo.ActiveBuildTarget}.bin");
         }
 
+        /// <summary>Deletes the cached artifact for <paramref name="guid"/> on disk. If the file
+        /// still exists after deletion fails, records <paramref name="guid"/> in
+        /// <see cref="s_ForcedReimportGuids"/> until a later deletion or <see cref="TrySave"/>
+        /// overwrite succeeds.</summary>
         internal static bool InvalidateAsset(string guid)
         {
             ClearSessionMemo();
+            if (string.IsNullOrEmpty(guid)) return true;
             var path = CacheFilePath(guid);
-            if (string.IsNullOrEmpty(path)) return true;
-            try
+            if (string.IsNullOrEmpty(path))
             {
-                if (File.Exists(path)) File.Delete(path);
+                s_ForcedReimportGuids.Remove(guid);
                 return true;
             }
-            catch (Exception)
+            try
             {
-                return !File.Exists(path);
+                if (File.Exists(path))
+                {
+                    if (DeleteFileForTests != null) DeleteFileForTests(path);
+                    else File.Delete(path);
+                }
             }
+            catch (Exception) { }
+            if (!File.Exists(path))
+            {
+                s_ForcedReimportGuids.Remove(guid);
+                return true;
+            }
+            s_ForcedReimportGuids.Add(guid);
+            return false;
         }
 
-        /// <summary>Invalidates <paramref name="guid"/> on disk for an explicit reimport (e.g.
+        /// <summary>Invalidates <paramref name="guid"/> for an explicit reimport (e.g.
         /// <see cref="AssetImporter.SaveAndReimport"/>, <see cref="AssetImporterEditor.SaveChanges"/>,
-        /// or <see cref="AssetDatabase.ImportAsset(string, ImportAssetOptions)"/>). If removing the
-        /// on-disk cache file fails, records a one-shot in-memory bypass so the next load still
-        /// executes <see cref="ScriptedImporter.OnImportAsset"/>.</summary>
-        internal static void InvalidateForReimport(string guid)
-        {
-            if (string.IsNullOrEmpty(guid)) return;
-            if (!InvalidateAsset(guid))
-                s_ForcedReimportGuids.Add(guid);
-        }
+        /// or <see cref="AssetDatabase.ImportAsset(string, ImportAssetOptions)"/>).</summary>
+        internal static void InvalidateForReimport(string guid) => InvalidateAsset(guid);
 
         internal static int ImporterVersionOf(Type importerType)
         {
@@ -335,10 +326,9 @@ namespace Unbound.Runtime
         internal static bool TryLoad(AssetDatabaseRuntime.AssetInfo info, Type importerType, out LoadedFile file)
         {
             file = null;
-            bool forced = !string.IsNullOrEmpty(info?.Guid) && s_ForcedReimportGuids.Remove(info.Guid);
-            if (IsBypassing || info == null || importerType == null || string.IsNullOrEmpty(info.Guid) || string.IsNullOrEmpty(info.File))
+            if (!Enabled || info == null || importerType == null || string.IsNullOrEmpty(info.Guid) || string.IsNullOrEmpty(info.File))
                 return false;
-            if (forced)
+            if (s_ForcedReimportGuids.Contains(info.Guid))
             {
                 Misses++;
                 return false;
@@ -400,8 +390,6 @@ namespace Unbound.Runtime
             LoadedFile file,
             DependencyRecorder recorded)
         {
-            if (info != null && !string.IsNullOrEmpty(info.Guid))
-                s_ForcedReimportGuids.Remove(info.Guid);
             if (!Enabled || info == null || importerType == null || file == null || recorded == null)
                 return;
             if (string.IsNullOrEmpty(info.Guid) || string.IsNullOrEmpty(info.File))
@@ -498,6 +486,7 @@ namespace Unbound.Runtime
                 }
                 File.Move(tempPath, cachePath, overwrite: true);
                 tempPath = null;
+                s_ForcedReimportGuids.Remove(info.Guid);
                 Saves++;
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)

@@ -221,8 +221,14 @@ namespace Unbound.Runtime
 
         static VisualEffectResource ReloadResource(string guid, string path, LoadedFile file)
         {
-            var documents = Native.LoadDocuments(guid);
-            var fresh = ObjectGraphBuilder.Build(documents, path, guid, ObjectGraphBuilder.Kind.Asset, null, null);
+            LoadedFile fresh;
+            ScriptedImporterArtifactCache.DependencyRecorder recorded;
+            using (var recordScope = ScriptedImporterArtifactCache.BeginRecording(guid, path))
+            {
+                recorded = recordScope.Recorder;
+                var documents = Native.LoadDocuments(guid);
+                fresh = ObjectGraphBuilder.Build(documents, path, guid, ObjectGraphBuilder.Kind.Asset, null, null);
+            }
             var resource = FindResource(fresh);
             if (resource == null) return FindResource(file);
 
@@ -239,6 +245,8 @@ namespace Unbound.Runtime
                     file.Objects[pair.Key] = pair.Value;
             file.SourceObjects = new HashSet<Object>(contents, ReferenceEqualityComparer.Instance) { resource };
             AssetDatabaseRuntime.RefreshObjects(file, s_NoRemoved);
+            if (main != null && !(main is VisualEffectAsset))
+                s_SubgraphObservedDeps[guid] = new HashSet<string>(recorded.ArtifactGuids, StringComparer.OrdinalIgnoreCase);
             return resource;
         }
 
@@ -295,10 +303,9 @@ namespace Unbound.Runtime
                 return true;
             }
             AssetDatabase.InvalidateDependencyHash(guid, path);
-            VisualEffectCompiledCache.Invalidate(guid);
-            s_SubgraphObservedDeps.Remove(guid);
             if (resource.m_Object is VisualEffectAsset asset)
             {
+                VisualEffectCompiledCache.InvalidateForReimport(guid);
                 var removed = new List<long>();
                 Build(resource, asset, file, removed);
                 AssetDatabaseRuntime.RefreshObjects(file, removed);

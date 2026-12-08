@@ -611,10 +611,6 @@ namespace UnityEngine.Tests
             Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
             SetColorSpace(m_PrevColorSpace);
 
-            // 11. BypassScope (used by AssetDatabase.ImportAsset ForceUpdate) forces a miss.
-            using (ScriptedImporterArtifactCache.BypassScope())
-                Assert.False(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out _));
-
             // Confirm still valid when restored.
             Assert.True(ScriptedImporterArtifactCache.TryLoad(info, typeof(TestImporterV1), out var hit3));
             TrackAll(hit3);
@@ -1154,6 +1150,185 @@ namespace UnityEngine.Tests
             finally
             {
                 VisualEffectResource.onCompileResource = prevCompileHook;
+            }
+        }
+
+        [Fact]
+        public void FailedDeleteFallbackGuardPersistsAcrossThrowingImportUntilOverwriteOrDeleteSucceeds()
+        {
+            const string guidA = "d0000000000000000000000000000006";
+            const string guidB = "d0000000000000000000000000000007";
+            const string guidVfx = "d0000000000000000000000000000008";
+            var infoA = CreateAssetOnDisk("Assets/LockedA.siaccount", guidA, "locked-a");
+            var infoB = CreateAssetOnDisk("Assets/DependentB.siaccount", guidB, "dep-b");
+            var infoVfx = CreateAssetOnDisk("Assets/LockedVfx.vfx", guidVfx, "%YAML 1.1\n# locked\n");
+            infoVfx.Kind = "vfx";
+
+            var map = new Dictionary<string, (AssetDatabaseRuntime.AssetInfo, Type)>(StringComparer.OrdinalIgnoreCase)
+            {
+                [guidA] = (infoA, typeof(CountingScriptedImporter)),
+                [guidB] = (infoB, typeof(TestImporterV1)),
+            };
+            ScriptedImporterArtifactCache.TestScriptedResolver = g => map.TryGetValue(g, out var v) ? v : null;
+
+            CountingScriptedImporter impA;
+            using (ObjectRegistry.AsAssets())
+                impA = (CountingScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(CountingScriptedImporter));
+            Track(impA);
+            impA.m_AssetPath = infoA.Path;
+
+            var prevCompileHook = VisualEffectResource.onCompileResource;
+            VisualEffectResource.onCompileResource = _ => { };
+            try
+            {
+                // Populate cache for A, transitive dependent B, and VFX asset.
+                ImportOrLoadCached(infoA, impA);
+                Assert.Equal(1, impA.ImportCount);
+                var cachePathA = ScriptedImporterArtifactCache.CacheFilePath(guidA);
+                Assert.True(File.Exists(cachePathA));
+
+                var txtB = Track(new TextAsset("dep-b-v1") { name = "DependentB", IsPersistentAsset = true });
+                var fileB = new LoadedFile { Guid = guidB, Path = infoB.Path, MainObject = txtB };
+                fileB.Objects[1] = txtB;
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidB, infoB.Path))
+                {
+                    ScriptedImporterArtifactCache.RecordArtifactGuid(guidA);
+                    ScriptedImporterArtifactCache.TrySave(infoB, typeof(TestImporterV1), null, fileB, scope.Recorder);
+                }
+                Assert.True(ScriptedImporterArtifactCache.TryLoad(infoB, typeof(TestImporterV1), out var hitB1));
+                TrackAll(hitB1);
+
+                var vfxData = new VisualEffectCompiledData { CompiledVersion = 4 };
+                vfxData.Seal();
+                var vfxAsset = Track(VisualEffectAsset.Create());
+                vfxAsset.name = "LockedVfx";
+                vfxAsset.IsPersistentAsset = true;
+                vfxAsset.m_Data = vfxData;
+                vfxAsset.m_Imported = Array.Empty<Object>();
+                var vfxRes = Track(new VisualEffectResource { m_Object = vfxAsset, m_AssetGuid = guidVfx });
+                EditorUtility.ClearDirty(vfxRes);
+                var vfxFile = new LoadedFile { Guid = guidVfx, Path = infoVfx.Path, MainObject = vfxAsset };
+                vfxFile.Objects[VisualEffectImports.AssetFileId] = vfxAsset;
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidVfx, infoVfx.Path))
+                    VisualEffectCompiledCache.TrySave(infoVfx, vfxRes, vfxAsset, vfxFile, scope.Recorder);
+                Assert.True(VisualEffectCompiledCache.TryLoad(infoVfx, out var hitVfx1));
+                TrackAll(hitVfx1);
+
+                // Simulate failed File.Delete during explicit reimport invalidation.
+                ScriptedImporterArtifactCache.DeleteFileForTests = _ => throw new IOException("simulated lock");
+                VisualEffectCompiledCache.DeleteFileForTests = _ => throw new IOException("simulated lock");
+
+                Assert.False(ScriptedImporterArtifactCache.InvalidateAsset(guidA));
+                Assert.False(VisualEffectCompiledCache.Invalidate(guidVfx));
+                Assert.True(File.Exists(cachePathA));
+
+                // Early-return guards (e.g. cache disabled or null importerType) must NOT consume the guard.
+                ScriptedImporterArtifactCache.Enabled = false;
+                Assert.False(ScriptedImporterArtifactCache.TryLoad(infoA, typeof(CountingScriptedImporter), out _));
+                ScriptedImporterArtifactCache.Enabled = true;
+                Assert.False(ScriptedImporterArtifactCache.TryLoad(infoA, null, out _));
+
+                // Repeated TryLoad calls (e.g. when OnImportAsset throws before TrySave) MUST keep missing!
+                Assert.False(ScriptedImporterArtifactCache.TryLoad(infoA, typeof(CountingScriptedImporter), out _));
+                Assert.False(ScriptedImporterArtifactCache.TryLoad(infoA, typeof(CountingScriptedImporter), out _));
+
+                // Transitive dependent B MUST also miss while A's stale file remains un-overwritten.
+                Assert.False(ScriptedImporterArtifactCache.TryLoad(infoB, typeof(TestImporterV1), out _));
+
+                // A TrySave that skips on import error while delete still fails MUST keep the guard active.
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidA, infoA.Path))
+                {
+                    ScriptedImporterArtifactCache.RecordImportError();
+                    ScriptedImporterArtifactCache.TrySave(infoA, typeof(CountingScriptedImporter), impA, fileB, scope.Recorder);
+                }
+                Assert.False(ScriptedImporterArtifactCache.TryLoad(infoA, typeof(CountingScriptedImporter), out _));
+
+                // Same invariant for VFX: dirty skip and repeated TryLoad keep the guard active until overwrite.
+                VisualEffectCompiledCache.Enabled = false;
+                Assert.False(VisualEffectCompiledCache.TryLoad(infoVfx, out _));
+                VisualEffectCompiledCache.Enabled = true;
+                Assert.False(VisualEffectCompiledCache.TryLoad(infoVfx, out _));
+                Assert.False(VisualEffectCompiledCache.TryLoad(infoVfx, out _));
+                EditorUtility.SetDirty(vfxRes);
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidVfx, infoVfx.Path))
+                    VisualEffectCompiledCache.TrySave(infoVfx, vfxRes, vfxAsset, vfxFile, scope.Recorder);
+                EditorUtility.ClearDirty(vfxRes);
+                Assert.False(VisualEffectCompiledCache.TryLoad(infoVfx, out _));
+
+                // Once a clean TrySave overwrites the cache file, the guard clears and warm hits resume.
+                var refreshedA = ImportOrLoadCached(infoA, impA);
+                Assert.Equal(2, impA.ImportCount);
+                Assert.Equal("import-2", Assert.IsType<TextAsset>(refreshedA.MainObject).text);
+                var warmA = ImportOrLoadCached(infoA, impA);
+                Assert.Equal(2, impA.ImportCount);
+                Assert.Equal("import-2", Assert.IsType<TextAsset>(warmA.MainObject).text);
+
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidVfx, infoVfx.Path))
+                    VisualEffectCompiledCache.TrySave(infoVfx, vfxRes, vfxAsset, vfxFile, scope.Recorder);
+                Assert.True(VisualEffectCompiledCache.TryLoad(infoVfx, out var hitVfx2));
+                TrackAll(hitVfx2);
+            }
+            finally
+            {
+                ScriptedImporterArtifactCache.DeleteFileForTests = null;
+                VisualEffectCompiledCache.DeleteFileForTests = null;
+                VisualEffectResource.onCompileResource = prevCompileHook;
+            }
+        }
+
+        [Fact]
+        public void ReimportInPlaceInvalidatesLoadedTargetCacheWithoutInvalidatingUnrelatedAsset()
+        {
+            const string guidLoaded = "d0000000000000000000000000000009";
+            const string guidOther = "d000000000000000000000000000000a";
+            const string pathLoaded = "Assets/LoadedInPlace.siaccount";
+            const string pathOther = "Assets/OtherCached.siaccount";
+
+            var infoLoaded = CreateAssetOnDisk(pathLoaded, guidLoaded, "loaded-src");
+            var infoOther = CreateAssetOnDisk(pathOther, guidOther, "other-src");
+
+            CountingScriptedImporter impLoaded, impOther;
+            using (ObjectRegistry.AsAssets())
+            {
+                impLoaded = (CountingScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(CountingScriptedImporter));
+                impOther = (CountingScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(CountingScriptedImporter));
+            }
+            Track(impLoaded);
+            Track(impOther);
+            impLoaded.m_AssetPath = pathLoaded;
+            impOther.m_AssetPath = pathOther;
+
+            try
+            {
+                var firstLoaded = ImportOrLoadCached(infoLoaded, impLoaded);
+                ImportOrLoadCached(infoOther, impOther);
+                var loadedMain = Assert.IsType<TextAsset>(firstLoaded.MainObject);
+                AssetDatabaseRuntime.Adopt(guidLoaded, pathLoaded, loadedMain, 49000001);
+                // Adopt invalidates; re-populate disk cache to model an already-loaded cached scripted asset.
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(guidLoaded, pathLoaded))
+                    ScriptedImporterArtifactCache.TrySave(infoLoaded, typeof(CountingScriptedImporter), impLoaded, firstLoaded, scope.Recorder);
+                Assert.True(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guidLoaded)));
+
+                // Calling ReimportInPlace on the loaded asset invalidates its persisted cache (even when
+                // Native.IsReady is false so ReadFileAgain returns null) while keeping Other's cache intact.
+                AssetDatabaseRuntime.ReimportInPlace(guidLoaded, changed: false);
+                Assert.False(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guidLoaded)));
+                Assert.True(File.Exists(ScriptedImporterArtifactCache.CacheFilePath(guidOther)));
+
+                var secondLoaded = ImportOrLoadCached(infoLoaded, impLoaded);
+                Assert.Equal(2, impLoaded.ImportCount);
+                Assert.Equal("import-2", Assert.IsType<TextAsset>(secondLoaded.MainObject).text);
+
+                int hitsBeforeOther = ScriptedImporterArtifactCache.Hits;
+                var cachedOther = ImportOrLoadCached(infoOther, impOther);
+                Assert.Equal(1, impOther.ImportCount);
+                Assert.Equal(hitsBeforeOther + 1, ScriptedImporterArtifactCache.Hits);
+                Assert.Equal("import-1", Assert.IsType<TextAsset>(cachedOther.MainObject).text);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.Invalidate(guidLoaded);
+                AssetDatabaseRuntime.Invalidate(guidOther);
             }
         }
     }
