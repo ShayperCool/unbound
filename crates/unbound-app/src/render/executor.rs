@@ -2044,64 +2044,33 @@ impl UnityRenderer {
                 .is_some_and(|f| self.pending_texture_storage.contains(&f.gpu.texture))
     }
 
-    /// Appends 4-byte-aligned `data` to `self.staging_uploads` when it fits within the coalesced
-    /// upload budget, returning the corresponding [`StageCopy`].
-    fn stage_copy_bytes(
-        &mut self,
-        destination: &wgpu::Buffer,
-        destination_offset: u64,
-        data: &[u8],
-    ) -> Option<StageCopy> {
-        let aligned = data.len().next_multiple_of(4);
-        if aligned == 0
-            || aligned > MAX_COALESCED_UPLOAD_BYTES
-            || self.staging_uploads.len() + aligned > MAX_STAGING_BATCH_BYTES
-        {
-            return None;
-        }
-        Some(StageCopy::append(
-            &mut self.staging_uploads,
-            destination,
-            destination_offset,
-            data,
-            aligned,
-        ))
+    fn texture_upload_needs_flush(&self, handle: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        let vulkan_shared = self
+            .vulkan_plugins
+            .as_ref()
+            .is_some_and(|p| p.has_shared(handle));
+        #[cfg(not(target_os = "linux"))]
+        let vulkan_shared = false;
+        #[cfg(target_os = "macos")]
+        let metal_shared = self
+            .metal_plugins
+            .as_ref()
+            .is_some_and(|p| p.has_shared(handle));
+        #[cfg(not(target_os = "macos"))]
+        let metal_shared = false;
+        self.pending_texture_handles.contains(&handle)
+            || self.texture_storage_pending(handle)
+            || self.target_handles.0 == handle
+            || self.target_handles.1 == handle
+            || self.target_extra_handles.contains(&handle)
+            || self.depth_target == Some(handle)
+            || self.plugins.has_shared(handle)
+            || vulkan_shared
+            || metal_shared
     }
 
-    /// Grows or reuses a mesh vertex/index buffer and writes its bytes directly through
-    /// `queue.write_buffer` (ordered before the next submission; `upload_needs_flush` already
-    /// flushes if any pending op references the mesh handle).
-    fn write_mesh_buffer(
-        &mut self,
-        device: &wgpu::Device,
-        existing: Option<wgpu::Buffer>,
-        data: &[u8],
-        usage: wgpu::BufferUsages,
-        label: &str,
-    ) -> wgpu::Buffer {
-        let size = (data.len() as u64).max(16).next_multiple_of(4);
-        let buffer = match existing {
-            Some(b) if b.size() >= size => b,
-            _ => device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: size.next_power_of_two(),
-                usage: usage | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-        };
-        if !data.is_empty() {
-            if data.len().is_multiple_of(4) {
-                self.queue.write_buffer(&buffer, 0, data);
-            } else {
-                let mut padded = data.to_vec();
-                padded.resize(data.len().next_multiple_of(4), 0);
-                self.queue.write_buffer(&buffer, 0, &padded);
-            }
-        }
-        buffer
-    }
-
-    /// Encodes and submits any unsubmitted deferred passes and coalesced staging copies.
+    /// Encodes and submits any unsubmitted deferred passes.
     pub fn flush_deferred(&mut self) {
         if !self.has_pending_work() {
             return;
@@ -2132,31 +2101,8 @@ impl UnityRenderer {
             | Upload::TextureMipLimit(_, _, _)
             | Upload::TextureSampler(_, _) => false,
             Upload::UploadMesh(handle, _) => self.pending_mesh_handles.contains(handle),
-            Upload::UploadTexture(handle, _) => {
-                self.pending_texture_handles.contains(handle)
-                    || self.texture_storage_pending(*handle)
-                    || self.target_handles.0 == *handle
-                    || self.target_handles.1 == *handle
-                    || self.target_extra_handles.contains(handle)
-                    || self.depth_target == Some(*handle)
-                    || self.plugins.has_shared(*handle)
-            }
-            Upload::ReleaseTexture(handle) => {
-                let referenced = self.pending_texture_handles.contains(handle)
-                    || self.texture_storage_pending(*handle)
-                    || self.target_handles.0 == *handle
-                    || self.target_handles.1 == *handle
-                    || self.target_extra_handles.contains(handle)
-                    || self.depth_target == Some(*handle)
-                    || self.plugins.has_shared(*handle);
-                #[cfg(target_os = "linux")]
-                let external_vulkan = self
-                    .vulkan_plugins
-                    .as_ref()
-                    .is_some_and(|p| p.has_external(*handle));
-                #[cfg(not(target_os = "linux"))]
-                let external_vulkan = false;
-                referenced || external_vulkan
+            Upload::UploadTexture(handle, _) | Upload::ReleaseTexture(handle) => {
+                self.texture_upload_needs_flush(*handle)
             }
         }
     }
@@ -2188,16 +2134,18 @@ impl UnityRenderer {
                     None => (None, None, None),
                 };
                 let extra = extra_vertices.map(|e| {
-                    self.write_mesh_buffer(
+                    resources::write_buffer(
                         &device,
+                        &self.queue,
                         old_extra,
                         bytemuck::cast_slice(&e),
                         wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
                         "unbound extra vertices",
                     )
                 });
-                let vertex = self.write_mesh_buffer(
+                let vertex = resources::write_buffer(
                     &device,
+                    &self.queue,
                     old_vertex,
                     bytemuck::cast_slice(&vertices),
                     wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
@@ -2211,8 +2159,9 @@ impl UnityRenderer {
                 let index = if keep_gpu_indices {
                     old_index.unwrap()
                 } else {
-                    self.write_mesh_buffer(
+                    resources::write_buffer(
                         &device,
+                        &self.queue,
                         old_index,
                         bytemuck::cast_slice(&indices),
                         wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,

@@ -147,9 +147,12 @@ namespace Unbound.Runtime
         static readonly HashSet<ulong> s_PendingTextures = new HashSet<ulong>();
         static bool s_PendingDrawOrDispatch;
         static bool s_PendingPipelineChange;
+        static bool s_HasExternalTextures;
         static long s_FlushCount;
 
         internal static long FlushCount => s_FlushCount;
+        internal static void MarkExternalTextureCreated() => s_HasExternalTextures = true;
+        internal static void ResetExternalTexturesForTests() => s_HasExternalTextures = false;
 
         static void TrackTexture(ulong handle)
         {
@@ -184,11 +187,16 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Flushes buffered commands only when they could observe a change to texture
-        /// <paramref name="handle"/> (any pending draw/dispatch, or a direct target/copy/global reference).</summary>
+        /// <paramref name="handle"/> (any pending draw/dispatch, any pending texture reference
+        /// once an external texture alias exists, or a direct target/copy/global reference).</summary>
         internal static void FlushForTexture(ulong handle)
         {
             if (s_Length == 0) return;
-            if (s_PendingDrawOrDispatch) { Flush(); return; }
+            if (s_PendingDrawOrDispatch || (s_HasExternalTextures && s_PendingTextures.Count > 0))
+            {
+                Flush();
+                return;
+            }
             ulong plain = handle & TextureHandleMask;
             if (plain != 0 && s_PendingTextures.Contains(plain))
                 Flush();

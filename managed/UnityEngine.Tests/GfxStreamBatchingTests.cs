@@ -12,6 +12,7 @@ namespace Unbound.Tests
     {
         static void ResetStream()
         {
+            GfxStream.ResetExternalTexturesForTests();
             GfxStream.Flush();
             GfxStream.SetTarget(0, 0);
             GfxStream.Flush();
@@ -98,6 +99,30 @@ namespace Unbound.Tests
             GfxStream.Draw(mesh: 1, submesh: 0, material: 10, pass: 0, Matrix4x4.identity, Color.white);
             GfxStream.FlushForTexture(300);
             Assert.Equal(before + 3, GfxStream.FlushCount);
+        }
+
+        [Fact]
+        public void ExternalTextureAliasCausesTextureMutationToFlushPendingTextureOps()
+        {
+            ResetStream();
+            GfxStream.ResetExternalTexturesForTests();
+            try
+            {
+                long before = GfxStream.FlushCount;
+                GfxStream.MarkExternalTextureCreated();
+
+                // A non-draw texture command referencing alias handle 501 must flush before
+                // mutating source handle 500 when external texture aliasing is active.
+                GfxStream.GenerateMips(501);
+                GfxStream.FlushForTexture(500);
+
+                Assert.Equal(before + 1, GfxStream.FlushCount);
+                Assert.False(GfxStream.Pending);
+            }
+            finally
+            {
+                GfxStream.ResetExternalTexturesForTests();
+            }
         }
     }
 }

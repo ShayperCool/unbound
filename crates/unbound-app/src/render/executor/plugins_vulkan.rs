@@ -1898,8 +1898,12 @@ impl UnityRenderer {
 }
 
 impl VulkanPlugins {
-    pub(super) fn has_external(&self, handle: u64) -> bool {
+    /// Whether `handle` is an imported external texture or was exposed to native plugins (and
+    /// may therefore be aliased by another handle sharing the same underlying `wgpu::Texture`).
+    pub(super) fn has_shared(&self, handle: u64) -> bool {
         self.external.contains(&handle)
+            || self.slots.contains_key(&(handle, false))
+            || self.slots.contains_key(&(handle, true))
     }
 }
 

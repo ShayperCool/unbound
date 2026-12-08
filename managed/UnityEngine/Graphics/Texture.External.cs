@@ -15,6 +15,7 @@ namespace UnityEngine
         internal void BindExternalTexture(IntPtr pointer, TextureFormat format, bool linear, int depth = 1)
         {
             m_ExternalActive = true;
+            GfxStream.MarkExternalTextureCreated();
             m_ExternalTexture = pointer;
             m_ExternalDescription = new ExternalTextureInfo
             {

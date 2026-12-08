@@ -566,9 +566,8 @@ impl UnityRenderer {
             self.queue.write_buffer(&counter, 0, &bytes);
             return;
         }
-        let copy = self
-            .stage_copy_bytes(&counter, 0, &bytes)
-            .expect("4-byte counter write fits in staging batch");
+        let copy =
+            super::StageCopy::append(&mut self.staging_uploads, &counter, 0, &bytes, bytes.len());
         passes.push(Op::StageCopy(copy));
         *open = false;
     }
@@ -893,6 +892,7 @@ fn main() {
     pub fn graphics_fence(&mut self, insert: bool) -> Result<u64, String> {
         use std::sync::atomic::Ordering;
         if insert {
+            self.flush_deferred();
             self.fence_issued += 1;
             let sequence = self.fence_issued;
             self.signal_graphics_fence(sequence);

@@ -761,6 +761,14 @@ impl MetalPlugins {
         })
     }
 
+    /// Whether `handle` has been exposed as a native `MTLTexture` (and may therefore be aliased
+    /// by an external texture handle sharing the same underlying `wgpu::Texture`).
+    pub(super) fn has_shared(&self, handle: u64) -> bool {
+        self.natives.contains_key(&(handle, Which::Color))
+            || self.natives.contains_key(&(handle, Which::Depth))
+            || self.natives.contains_key(&(handle, Which::Resolved))
+    }
+
     /// What plugins saw of a texture goes with it.
     pub fn release(&mut self, handle: u64) {
         for which in [Which::Color, Which::Depth, Which::Resolved] {
