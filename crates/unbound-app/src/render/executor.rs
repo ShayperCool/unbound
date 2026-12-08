@@ -13066,7 +13066,7 @@ mod tests {
             return;
         };
 
-        struct TempDirGuard(PathBuf);
+        struct TempDirGuard(std::path::PathBuf);
         impl Drop for TempDirGuard {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
