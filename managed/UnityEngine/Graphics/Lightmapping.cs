@@ -307,6 +307,7 @@ namespace UnityEngine
         };
 
         static readonly object s_ZeroVector = Vector4.zero;
+        static readonly object s_ZeroShC = new Vector4(0f, 0f, 0f, 1f);
 
         internal static void AppendKeywordBits(uint bits, List<string> keywords, bool realtimeDirFirst = false)
         {
@@ -773,7 +774,7 @@ namespace UnityEngine
             properties[s_ShIds[3]] = s_ZeroVector;
             properties[s_ShIds[4]] = s_ZeroVector;
             properties[s_ShIds[5]] = s_ZeroVector;
-            properties[s_ShIds[6]] = s_ZeroVector;
+            properties[s_ShIds[6]] = s_ZeroShC;
         }
 
         /// <summary>The probe's ShadeSH9 constants on a mutable copy of <paramref name="properties"/>.</summary>

@@ -530,11 +530,40 @@ namespace UnityEngine.Tests
                 Assert.True(owned);
                 Assert.True(withRlm.ContainsKey(Shader.PropertyToID("unity_RenderingLayer")));
                 Assert.False(items[0].Properties.ContainsKey(Shader.PropertyToID("unity_RenderingLayer")));
+                // Lightmapped renderer in SRP gets zero SH with unity_SHC.w == 1 (matching
+                // default(SphericalHarmonicsL2).ShaderConstants).
+                var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+                var fakePipeline = Track(ScriptableObject.CreateInstance<DummyPipelineAsset>());
+                GraphicsSettings.defaultRenderPipeline = fakePipeline;
+                try
+                {
+                    var lmGo = Track(new GameObject("LmShCheck"));
+                    lmGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+                    var lmR = lmGo.AddComponent<MeshRenderer>();
+                    lmR.sharedMaterial = mat;
+                    lmR.lightmapIndex = 0;
+                    var lmTex = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
+                    LightmapSettings.lightmaps = new[] { new LightmapData { lightmapColor = lmTex } };
+                    var kw = new List<string>();
+                    var lmProps = BakedLighting.Apply(lmR, null, kw, lightmaps: true, probes: true);
+                    Assert.Equal(Vector4.zero, (Vector4)lmProps[Shader.PropertyToID("unity_SHAr")]);
+                    Assert.Equal(Vector4.zero, (Vector4)lmProps[Shader.PropertyToID("unity_SHBb")]);
+                    Assert.Equal(new Vector4(0f, 0f, 0f, 1f), (Vector4)lmProps[Shader.PropertyToID("unity_SHC")]);
+                }
+                finally
+                {
+                    GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                }
             }
             finally
             {
                 data.Dispose();
             }
+        }
+
+        sealed class DummyPipelineAsset : RenderPipelineAsset
+        {
+            protected override RenderPipeline CreatePipeline() => null;
         }
 
         [Fact]
