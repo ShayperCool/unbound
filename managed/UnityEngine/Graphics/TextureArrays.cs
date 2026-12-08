@@ -1025,6 +1025,7 @@ namespace UnityEngine
         internal override void OnEngineDestroy()
         {
             m_Pixels?.Release();
+            m_Pixels = null;
             if (m_NativeHandle != 0) Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;
         }
@@ -1205,6 +1206,7 @@ namespace UnityEngine
         internal override void OnEngineDestroy()
         {
             m_Pixels?.Release();
+            m_Pixels = null;
             if (m_NativeHandle != 0) Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;
         }
@@ -1509,6 +1511,7 @@ namespace UnityEngine
         internal override void OnEngineDestroy()
         {
             m_Pixels?.Release();
+            m_Pixels = null;
             if (m_NativeHandle != 0) Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;
         }

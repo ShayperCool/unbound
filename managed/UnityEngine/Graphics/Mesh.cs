@@ -1799,7 +1799,25 @@ namespace UnityEngine
         public void UploadMeshData(bool markNoLongerReadable)
         {
             Sync();
-            if (markNoLongerReadable) m_IsReadable = false;
+            if (markNoLongerReadable)
+            {
+                m_IsReadable = false;
+                ReleaseCachedScratchArrays();
+            }
+        }
+
+        void ReleaseCachedScratchArrays()
+        {
+            m_CachedVertices = null;
+            m_CachedNormals = null;
+            m_CachedTangents = null;
+            m_CachedColors = null;
+            m_CachedUVs = null;
+            m_SpareSubMeshes = null;
+            m_CachedFloatColorBytes = null;
+            m_CachedFloatColorChannel = null;
+            for (int i = 0; i < m_SubMeshes.Count; i++)
+                m_SubMeshes[i].CachedIndices = null;
         }
 
         public void CombineMeshes(CombineInstance[] combine) => CombineMeshes(combine, true, true, false);
@@ -1819,11 +1837,19 @@ namespace UnityEngine
                 Debug.LogError($"Cannot combine into mesh that does not allow access: {name}");
                 return;
             }
-            var positions = new List<Vector3>();
-            var normals = new List<Vector3>();
-            var uvs = new List<Vector4>();
-            var colors = new List<Color32>();
+            int totalVertices = 0;
+            foreach (var c in combine)
+            {
+                if (c.mesh == null || !c.mesh.ScriptsCanRead) continue;
+                c.mesh.EnsureModelLoaded();
+                totalVertices += c.mesh.m_Vertices.Length;
+            }
+            var positions = new Vector3[totalVertices];
+            var normals = new Vector3[totalVertices];
+            var uvs = new Vector4[totalVertices];
+            var colors = new Color32[totalVertices];
             var submeshes = new List<List<int>>();
+            int offset = 0;
             foreach (var c in combine)
             {
                 if (c.mesh == null) continue;
@@ -1832,42 +1858,47 @@ namespace UnityEngine
                     Debug.LogWarning($"Cannot combine mesh that does not allow access: {c.mesh.name}");
                     continue;
                 }
-                int offset = positions.Count;
                 var m = useMatrices ? c.transform : Matrix4x4.identity;
                 var src = c.mesh;
                 src.EnsureModelLoaded();
-                foreach (var v in src.m_Vertices) positions.Add(m.MultiplyPoint3x4(v));
-                for (int i = 0; i < src.m_Vertices.Length; i++)
+                var srcVerts = src.m_Vertices;
+                var srcNormals = src.m_Normals;
+                var srcUv0 = src.m_UVs[0];
+                var srcColors = src.m_Colors;
+                for (int i = 0; i < srcVerts.Length; i++)
                 {
-                    normals.Add(src.m_Normals != null ? m.MultiplyVector(src.m_Normals[i]).normalized : Vector3.up);
-                    uvs.Add(src.m_UVs[0] != null ? src.m_UVs[0][i] : Vector4.zero);
-                    colors.Add(src.m_Colors != null ? src.m_Colors[i] : new Color32(255, 255, 255, 255));
+                    int dst = offset + i;
+                    positions[dst] = m.MultiplyPoint3x4(srcVerts[i]);
+                    normals[dst] = srcNormals != null ? m.MultiplyVector(srcNormals[i]).normalized : Vector3.up;
+                    uvs[dst] = srcUv0 != null ? srcUv0[i] : Vector4.zero;
+                    colors[dst] = srcColors != null ? srcColors[i] : new Color32(255, 255, 255, 255);
                 }
                 int sub = Math.Max(0, c.subMeshIndex);
                 int part = Math.Min(sub, src.subMeshCount - 1);
                 var tris = src.CanAccessSubmesh(part, triangles: true) ? src.TrianglesOf(part, true) : Array.Empty<int>();
                 if (mergeSubMeshes || submeshes.Count == 0)
                 {
-                    if (submeshes.Count == 0) submeshes.Add(new List<int>());
+                    if (submeshes.Count == 0) submeshes.Add(new List<int>(tris.Length));
                 }
-                var target = mergeSubMeshes ? submeshes[0] : NewList(submeshes);
+                var target = mergeSubMeshes ? submeshes[0] : NewList(submeshes, tris.Length);
                 foreach (var t in tris) target.Add(t + offset);
+                offset += srcVerts.Length;
             }
             Clear(false);
             m_PackedChannels = null;
-            m_Vertices = positions.ToArray();
-            m_Normals = normals.ToArray();
-            m_UVs[0] = uvs.ToArray();
+            m_Vertices = positions;
+            m_Normals = normals;
+            m_UVs[0] = uvs;
             m_UVDimensions[0] = 2;
-            m_Colors = colors.ToArray();
+            m_Colors = colors;
             subMeshCount = Math.Max(1, submeshes.Count);
             for (int i = 0; i < submeshes.Count; i++) SetTriangles(submeshes[i], i);
             UpdateBounds();
         }
 
-        static List<int> NewList(List<List<int>> into)
+        static List<int> NewList(List<List<int>> into, int capacity = 0)
         {
-            var list = new List<int>();
+            var list = new List<int>(capacity);
             into.Add(list);
             return list;
         }
@@ -2014,7 +2045,10 @@ namespace UnityEngine
         }
 
         // Index and submesh packets reused by every upload (main thread; ThreadStatic for safety).
-        [ThreadStatic] static uint[] s_UploadIndices;
+        // Oversized one-off uploads (>256 KB) are released after Sync so they do not pin LOH memory.
+        const int MaxRetainedUploadIndices = 65536;
+        const int MaxRetainedUploadSubmeshes = 64;
+        [ThreadStatic] internal static uint[] s_UploadIndices;
         [ThreadStatic] static SubMeshPacket[] s_UploadSubmeshes;
 
         /// <summary>Sends the mesh to the renderer when it changed; returns its handle.</summary>
@@ -2125,6 +2159,10 @@ namespace UnityEngine
                 };
                 Native.UploadMesh(m_Handle, &packet);
             }
+            if (s_UploadIndices != null && s_UploadIndices.Length > MaxRetainedUploadIndices)
+                s_UploadIndices = null;
+            if (s_UploadSubmeshes != null && s_UploadSubmeshes.Length > MaxRetainedUploadSubmeshes)
+                s_UploadSubmeshes = null;
             SyncGraphicsBinding();
             return m_Handle;
         }
@@ -2403,14 +2441,17 @@ namespace UnityEngine
 
         internal override void OnEngineDestroy()
         {
-            m_CachedVertices = null;
-            m_CachedNormals = null;
-            m_CachedTangents = null;
-            m_CachedColors = null;
-            m_CachedUVs = null;
-            m_SpareSubMeshes = null;
-            m_CachedFloatColorBytes = null;
-            m_CachedFloatColorChannel = null;
+            ReleaseCachedScratchArrays();
+            m_Vertices = Array.Empty<Vector3>();
+            m_Normals = null;
+            m_Tangents = null;
+            m_Colors = null;
+            for (int i = 0; i < m_UVs.Length; i++) m_UVs[i] = null;
+            m_SubMeshes.Clear();
+            m_IndexBuffer = null;
+            m_BoneWeights = null;
+            m_BlendShapes.Clear();
+            m_PackedChannels = null;
             EndBindposeViews();
             InvalidateBoneWeightArrays();
             ReleaseBoneWeightBuffers();

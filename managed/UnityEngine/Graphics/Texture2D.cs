@@ -1561,6 +1561,16 @@ namespace UnityEngine
         {
             TextureStreamingManager.RemoveTexture(this);
             ReleaseStore();
+            m_Pixels = null;
+            m_Hdr = null;
+            m_Raw = null;
+            m_UnreadableRaw = null;
+            m_SourceRaw = null;
+            m_MipPixels = null;
+            m_MipHdr = null;
+            m_GpuTexels = null;
+            m_BlockCellHashes = null;
+            ResetCrunch();
             Native.ReleaseTexture(m_NativeHandle);
             m_NativeHandle = 0;
             // A generated texture's texels exist nowhere else.
