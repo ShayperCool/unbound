@@ -230,7 +230,6 @@ namespace UnityEngine.Tests
             AudioSystem.Update();
             Assert.Equal(afterPushFail + 1, m_Backend.GroupUpdateCount);
 
-            m_Backend.ValidateGroupDsp = true;
             int beforeFail = m_Backend.GroupUpdateCount;
             var badEffect = new AudioMixerEffectController("UnsupportedEffect") { m_EffectId = "fx_bad" };
             sfx.m_Effects.Add(badEffect);

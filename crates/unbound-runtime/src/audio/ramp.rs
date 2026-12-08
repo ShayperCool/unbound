@@ -96,23 +96,33 @@ impl ParameterRamp {
         self.advance(target, frames, true)
     }
 
+    pub(crate) fn is_steady(&self, target: f32) -> bool {
+        self.value == target && self.target == target && self.step == 0.0
+    }
+
+    pub(crate) fn position(&self) -> u32 {
+        self.position
+    }
+
+    pub(crate) fn set_position(&mut self, position: u32) {
+        self.position = position;
+    }
+
     /// Advances `count` frames of [`Self::next`] in O(1) once steady, preserving exact per-frame
     /// ramp transitions across at most two active periods.
     pub(crate) fn advance_by(&mut self, target: f32, frames: u32, mut count: usize) {
         let period = frames.max(1) as usize;
-        if !target.is_finite() {
-            if count > 0 {
-                self.value = target;
-                self.target = target;
-                self.step = f32::NAN;
-                self.position = ((self.position as usize + count) % period) as u32;
-            }
-            return;
-        }
         while count > 0 {
-            if self.position == 0 && self.target == target {
-                self.value = target;
-                self.step = 0.0;
+            if self.position == 0
+                && (self.target == target || (self.target.is_nan() && target.is_nan()))
+            {
+                if target.is_nan() {
+                    self.value = f32::NAN;
+                    self.step = f32::NAN;
+                } else {
+                    self.value = target;
+                    self.step = 0.0;
+                }
                 self.position = (count % period) as u32;
                 return;
             }
@@ -288,6 +298,28 @@ mod tests {
                 assert_eq!(jumped.position, stepped.position);
                 assert_eq!(jumped.target, stepped.target);
                 assert_eq!(jumped.next(target, period), stepped.next(target, period));
+            }
+
+            // Mid-period NaN target must not contaminate the in-flight finite period, and must
+            // stay O(1) across long spans once NaN settles.
+            let mut stepped_nan = ParameterRamp::new(0.25);
+            let mut jumped_nan = ParameterRamp::new(0.25);
+            for (target, count) in [
+                (0.75f32, 10usize),
+                (f32::NAN, 10),
+                (f32::NAN, period as usize * 5 + 3),
+                (f32::INFINITY, period as usize * 3 + 7),
+            ] {
+                for _ in 0..count {
+                    stepped_nan.next(target, period);
+                }
+                jumped_nan.advance_by(target, period, count);
+                assert_eq!(jumped_nan.value.is_nan(), stepped_nan.value.is_nan());
+                if !stepped_nan.value.is_nan() {
+                    assert_eq!(jumped_nan.value, stepped_nan.value);
+                }
+                assert_eq!(jumped_nan.position, stepped_nan.position);
+                assert_eq!(jumped_nan.target.is_nan(), stepped_nan.target.is_nan());
             }
         }
     }

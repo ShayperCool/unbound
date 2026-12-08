@@ -1822,6 +1822,37 @@ pub struct Mixer {
     dsp_queue_pos: usize,
     dsp_queue_len: usize,
     dsp_deferred: DeferredListenerReturn,
+    saved_voices: Vec<SavedVoiceState>,
+    saved_frontiers: Vec<(u64, u64)>,
+    saved_groups: Vec<SavedGroupState>,
+    saved_effects: Vec<SavedEffectState>,
+}
+
+struct SavedVoiceState {
+    source: u64,
+    one_shot: Option<usize>,
+    position: f64,
+    matrix: Matrix,
+    fresh: bool,
+    fade_frames: u32,
+    fade_delta: Matrix,
+    fade_matrix: Matrix,
+    rendered: bool,
+}
+
+struct SavedGroupState {
+    handle: u64,
+    rendered: usize,
+    last_active: u64,
+    energy: f64,
+}
+
+struct SavedEffectState {
+    group: u64,
+    lane: Option<usize>,
+    index: usize,
+    frames: u64,
+    ramp_position: u32,
 }
 
 /// Children before their parents, and a group with a Send before the group of its target unit;
@@ -2015,6 +2046,10 @@ impl Mixer {
             dsp_queue_pos: 0,
             dsp_queue_len: 0,
             dsp_deferred: DeferredListenerReturn::default(),
+            saved_voices: Vec::new(),
+            saved_frontiers: Vec::new(),
+            saved_groups: Vec::new(),
+            saved_effects: Vec::new(),
         }
     }
 
@@ -3899,8 +3934,68 @@ impl Mixer {
             * buffer
     }
 
+    /// True when any suspendable mixer root (`enable_suspend && suspend_threshold > 0`) either
+    /// carries mid-window RMS energy or has an unmuted routed source that can emit samples
+    /// (including through nested `outputAudioMixerGroup` ancestors).
+    fn suspendable_roots_need_mix(&self) -> bool {
+        if self.group_nodes.is_empty() {
+            return false;
+        }
+        let mut any_suspendable = false;
+        for (&handle, node) in &self.group_nodes {
+            if node.spec.mixer != handle
+                || !node.spec.enable_suspend
+                || node.spec.suspend_threshold <= 0.0
+            {
+                continue;
+            }
+            if !node.suspended && node.energy > 0.0 {
+                return true;
+            }
+            any_suspendable = true;
+        }
+        if !any_suspendable {
+            return false;
+        }
+        let t0 = self.frames;
+        for source in self.sources.values() {
+            if source.params.group == 0 {
+                continue;
+            }
+            let flags = source.params.flags;
+            let filter = flags & source_flags::FILTER != 0;
+            let has_audio = source.main.is_some()
+                || !source.one_shots.is_empty()
+                || (!filter && source.filtered_offset < source.filtered.len())
+                || source.chain_tail.is_some_and(|end| t0 < end)
+                || (filter && source.filter_started);
+            if !has_audio {
+                continue;
+            }
+            let mut handle = source.params.group;
+            for _ in 0..self.group_nodes.len() {
+                let Some(node) = self.group_nodes.get(&handle) else {
+                    break;
+                };
+                if node.spec.muted {
+                    break;
+                }
+                if handle == node.spec.mixer
+                    && node.spec.enable_suspend
+                    && node.spec.suspend_threshold > 0.0
+                    && (!node.suspended || source.active())
+                {
+                    return true;
+                }
+                handle = node.spec.parent;
+            }
+        }
+        false
+    }
+
     /// True when mixed audio samples must be computed for the device, listener scripts/filters,
-    /// listener output reads, reverb zones, or stateful/observed mixer groups.
+    /// listener output reads, reverb zones, stateful/observed mixer groups, or active suspendable
+    /// mixer roots that evaluate RMS thresholds.
     fn needs_mix(&self) -> bool {
         !self.catching_up
             && (!self.discard_output
@@ -3908,7 +4003,8 @@ impl Mixer {
                 || !self.listener_chain.filters.is_empty()
                 || self.listener_output_wanted
                 || self.zone.is_some()
-                || self.groups_need_mix)
+                || self.groups_need_mix
+                || self.suspendable_roots_need_mix())
     }
 
     /// Advances the clock by `frames` without an output device.
@@ -3932,6 +4028,9 @@ impl Mixer {
         if !self.needs_mix() && self.try_advance_fast(frames) {
             return;
         }
+        if self.try_advance_suspendable_final_window(frames) {
+            return;
+        }
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(BLOCK);
@@ -3940,22 +4039,391 @@ impl Mixer {
         }
     }
 
+    /// When output is discarded and only Attenuation-only suspendable roots require RMS tracking
+    /// across multiple aligned DSP windows, analytically skips `[t0, last_w)` when all active
+    /// voices and Attenuation gains are steady over `[t0, t1)`, then runs exact `render_block` on
+    /// the final DSP window `[last_w, t1)`. If every active non-suspended suspendable root reaches
+    /// its RMS threshold in `[last_w, t1)`, `last_active == last_w` and `energy == 0.0` are
+    /// bit-exact; otherwise restores the pre-prefix snapshot and returns `false` for full rendering.
+    fn try_advance_suspendable_final_window(&mut self, frames: usize) -> bool {
+        if !self.discard_output
+            || self.catching_up
+            || self.listener_paused
+            || self.groups_need_mix
+            || self.zone.is_some()
+            || self.listener_output_wanted
+            || (self.listener_filter && self.callback.is_some())
+            || !self.listener_chain.filters.is_empty()
+            || self.group_nodes.is_empty()
+        {
+            return false;
+        }
+        let dsp_frames = self.config.buffer_size.max(1) as u64;
+        let t0 = self.frames;
+        let t1 = t0 + frames as u64;
+        if t0 % dsp_frames != 0
+            || frames < 2 * dsp_frames as usize
+            || frames % dsp_frames as usize != 0
+        {
+            return false;
+        }
+
+        // Match `render_block`'s initial activation/wake at `t0`.
+        self.activate_and_wake_mixers();
+
+        let fade_done_at = self.input_fade_curve.len().max(dsp_frames as usize);
+        for (&handle, node) in &self.group_nodes {
+            let root = node.spec.mixer;
+            let root_node = self.group_nodes.get(&root);
+            if root_node.is_some_and(|r| r.suspended)
+                || (root != 0 && !self.activated_mixers.contains(&root))
+            {
+                continue;
+            }
+            if root == handle
+                && node.spec.enable_suspend
+                && node.spec.suspend_threshold > 0.0
+                && node.energy > 0.0
+            {
+                return false;
+            }
+            if node.input_fade {
+                let fade_start = if node.spec.input_fade_from_mixer {
+                    root_node.map_or(node.rendered, |r| r.rendered)
+                } else {
+                    node.rendered
+                };
+                if fade_start < fade_done_at {
+                    return false;
+                }
+            }
+            if !node.is_attenuation_steady() {
+                return false;
+            }
+        }
+
+        let out_rate = self.config.sample_rate.max(1);
+        let listener = self.listener;
+        let listener_volume = self.listener_volume;
+        let has_listener = self.has_listener;
+        let config = self.config;
+        let speakers = self.speakers;
+        let multichannel_voices = self.output_rules.multichannel_voices;
+        let stream_completion = self.output_rules.stream_completion;
+
+        for source in self.sources.values() {
+            let flags = source.params.flags;
+            let filter = flags & source_flags::FILTER != 0;
+            let has_voices = source.main.is_some() || !source.one_shots.is_empty();
+            let has_queued = !filter && source.filtered_offset < source.filtered.len();
+            let tail = !has_voices && source.chain_tail.is_some_and(|end| t0 < end);
+            if !has_voices && !tail && !(filter && source.filter_started) && !has_queued {
+                continue;
+            }
+            if !is_simple_unheard_source(source, filter, has_queued, tail) {
+                return false;
+            }
+            let s = source_spatial(&source.params, &listener, config, speakers.as_ref());
+            let (pitch, gains) = source_playback_params(
+                source,
+                &s,
+                &self.groups,
+                &self.group_nodes,
+                listener_volume,
+                has_listener,
+                config,
+                speakers,
+                multichannel_voices,
+            );
+            let looping = flags & source_flags::LOOP != 0;
+            let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
+            let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
+            let steady_voice = |voice: &Voice, voice_looping: bool| -> bool {
+                let Some(clip) = self.clips.get(&voice.clip) else {
+                    return false;
+                };
+                if clip.frames == 0 || voice_target(&gains, Some(clip)).is_none() {
+                    return false;
+                }
+                if voice.paused {
+                    return true;
+                }
+                if !voice.submitted
+                    || voice.start_pending
+                    || voice.start_at > t0
+                    || voice.end_at < t1
+                {
+                    return false;
+                }
+                let step = pitch.for_clip(clip, stream_completion).step(
+                    clip.rate,
+                    out_rate,
+                    measured_matrix && voice.stream.is_none(),
+                    measured_resampling && voice.stream.is_none(),
+                );
+                if !step.is_finite() {
+                    return false;
+                }
+                if !voice_looping {
+                    let end_pos = voice.position + step * frames as f64;
+                    if step > 0.0 && end_pos >= clip.frames as f64 - 1.0 {
+                        return false;
+                    }
+                    if step < 0.0 && end_pos <= 1.0 {
+                        return false;
+                    }
+                }
+                true
+            };
+            if let Some(main) = &source.main
+                && !steady_voice(main, looping)
+            {
+                return false;
+            }
+            for shot in &source.one_shots {
+                if !steady_voice(shot, false) {
+                    return false;
+                }
+            }
+        }
+
+        // Snapshot reversible state before advancing `[t0, last_w)`.
+        let prefix = frames - dsp_frames as usize;
+        let last_w = t1 - dsp_frames;
+        #[cfg(test)]
+        let saved_mixed_frames = self.mixed_frames;
+
+        self.saved_voices.clear();
+        self.saved_frontiers.clear();
+        self.saved_groups.clear();
+        self.saved_effects.clear();
+
+        let Self {
+            sources,
+            clips,
+            groups,
+            group_nodes,
+            group_order,
+            activated_mixers,
+            saved_voices,
+            saved_frontiers,
+            saved_groups,
+            saved_effects,
+            ..
+        } = self;
+
+        for (&handle, source) in sources.iter_mut() {
+            let has_voices = source.main.is_some() || !source.one_shots.is_empty();
+            if !has_voices {
+                continue;
+            }
+            saved_frontiers.push((handle, source.completion_frontier));
+            let flags = source.params.flags;
+            let s = source_spatial(&source.params, &listener, config, speakers.as_ref());
+            let (pitch, gains) = source_playback_params(
+                source,
+                &s,
+                groups,
+                group_nodes,
+                listener_volume,
+                has_listener,
+                config,
+                speakers,
+                multichannel_voices,
+            );
+            let looping = flags & source_flags::LOOP != 0;
+            let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
+            let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
+            if let Some(main) = &mut source.main {
+                saved_voices.push(SavedVoiceState {
+                    source: handle,
+                    one_shot: None,
+                    position: main.position,
+                    matrix: main.matrix,
+                    fresh: main.fresh,
+                    fade_frames: main.fade_frames,
+                    fade_delta: main.fade_delta,
+                    fade_matrix: main.fade_matrix,
+                    rendered: main.rendered,
+                });
+                let clip = clips.get(&main.clip);
+                let (target, entries, _) = voice_target(&gains, clip).unwrap();
+                let _ = advance_unheard_voice(
+                    main,
+                    clip,
+                    prefix,
+                    t0,
+                    pitch,
+                    out_rate,
+                    target,
+                    entries,
+                    looping,
+                    measured_resampling,
+                    measured_matrix,
+                    stream_completion,
+                );
+            }
+            for (idx, shot) in source.one_shots.iter_mut().enumerate() {
+                saved_voices.push(SavedVoiceState {
+                    source: handle,
+                    one_shot: Some(idx),
+                    position: shot.position,
+                    matrix: shot.matrix,
+                    fresh: shot.fresh,
+                    fade_frames: shot.fade_frames,
+                    fade_delta: shot.fade_delta,
+                    fade_matrix: shot.fade_matrix,
+                    rendered: shot.rendered,
+                });
+                let clip = clips.get(&shot.clip);
+                let (target, entries, _) = voice_target(&gains, clip).unwrap();
+                let _ = advance_unheard_voice(
+                    shot,
+                    clip,
+                    prefix,
+                    t0,
+                    pitch,
+                    out_rate,
+                    target,
+                    entries,
+                    false,
+                    measured_resampling,
+                    measured_matrix,
+                    stream_completion,
+                );
+            }
+            source.completion_frontier = last_w;
+        }
+
+        let prev_window_start = last_w - dsp_frames;
+        for &handle in group_order.iter() {
+            let root = group_nodes[&handle].spec.mixer;
+            if group_nodes.get(&root).is_some_and(|node| node.suspended)
+                || (root != 0 && !activated_mixers.contains(&root))
+            {
+                continue;
+            }
+            let node = group_nodes.get_mut(&handle).unwrap();
+            saved_groups.push(SavedGroupState {
+                handle,
+                rendered: node.rendered,
+                last_active: node.last_active,
+                energy: node.energy,
+            });
+            for (idx, effect) in node.effects.iter().enumerate() {
+                let (frames, ramp_position) = effect.steady_state();
+                saved_effects.push(SavedEffectState {
+                    group: handle,
+                    lane: None,
+                    index: idx,
+                    frames,
+                    ramp_position,
+                });
+            }
+            for (lane_idx, lane) in node.lanes.iter().enumerate() {
+                for (idx, effect) in lane.effects.iter().enumerate() {
+                    let (frames, ramp_position) = effect.steady_state();
+                    saved_effects.push(SavedEffectState {
+                        group: handle,
+                        lane: Some(lane_idx),
+                        index: idx,
+                        frames,
+                        ramp_position,
+                    });
+                }
+            }
+            node.rendered += prefix;
+            node.advance_attenuation_only(prefix);
+            if root == handle {
+                if node.spec.suspend_threshold <= 0.0 {
+                    node.last_active = prev_window_start;
+                }
+                node.energy = 0.0;
+            }
+        }
+        self.frames = last_w;
+
+        // Render the final single DSP window `[last_w, t1)` with exact `render_block`.
+        let mut done = 0;
+        while done < dsp_frames as usize {
+            let n = (dsp_frames as usize - done).min(BLOCK);
+            self.render_block(n);
+            done += n;
+        }
+
+        // Confirm that every active non-suspended suspendable root reached its RMS threshold in
+        // `[last_w, t1)`. If so, no earlier window in `[t0, last_w)` can change `last_active`.
+        let all_confirmed = self.active_roots.iter().all(|root_handle| {
+            self.group_nodes.get(root_handle).is_none_or(|node| {
+                node.suspended
+                    || !node.spec.enable_suspend
+                    || node.spec.suspend_threshold <= 0.0
+                    || node.last_active == last_w
+            })
+        });
+        if all_confirmed {
+            return true;
+        }
+
+        // Roll back to `t0` so the caller runs exact `render_block` across `[t0, t1)`.
+        self.frames = t0;
+        #[cfg(test)]
+        {
+            self.mixed_frames = saved_mixed_frames;
+        }
+        for saved in &self.saved_voices {
+            if let Some(source) = self.sources.get_mut(&saved.source) {
+                let voice = match saved.one_shot {
+                    None => source.main.as_mut(),
+                    Some(idx) => source.one_shots.get_mut(idx),
+                };
+                if let Some(voice) = voice {
+                    voice.position = saved.position;
+                    voice.matrix = saved.matrix;
+                    voice.fresh = saved.fresh;
+                    voice.fade_frames = saved.fade_frames;
+                    voice.fade_delta = saved.fade_delta;
+                    voice.fade_matrix = saved.fade_matrix;
+                    voice.rendered = saved.rendered;
+                }
+            }
+        }
+        for &(handle, frontier) in &self.saved_frontiers {
+            if let Some(source) = self.sources.get_mut(&handle) {
+                source.completion_frontier = frontier;
+            }
+        }
+        for saved in &self.saved_groups {
+            if let Some(node) = self.group_nodes.get_mut(&saved.handle) {
+                node.rendered = saved.rendered;
+                node.last_active = saved.last_active;
+                node.energy = saved.energy;
+            }
+        }
+        for saved in &self.saved_effects {
+            if let Some(node) = self.group_nodes.get_mut(&saved.group) {
+                let effect = match saved.lane {
+                    None => node.effects.get_mut(saved.index),
+                    Some(lane_idx) => node
+                        .lanes
+                        .get_mut(lane_idx)
+                        .and_then(|l| l.effects.get_mut(saved.index)),
+                };
+                if let Some(effect) = effect {
+                    effect.restore_steady_state(saved.frames, saved.ramp_position);
+                }
+            }
+        }
+        false
+    }
+
     /// Advances all unheard decoded voices and Attenuation-only mixer groups across `frames` in
-    /// one O(sources + groups) pass when no PCM output, filter, stream, plugin, or stateful graph
-    /// effect needs block-by-block rendering. Returns `false` without mutating state if any source
-    /// requires full block rendering.
+    /// one O(sources + groups) pass when no PCM output, filter, stream, plugin, stateful graph
+    /// effect, or active suspendable mixer RMS window needs block-by-block rendering. Returns
+    /// `false` without mutating state if any source requires full block rendering.
     fn try_advance_fast(&mut self, frames: usize) -> bool {
         let t0 = self.frames;
         let dsp_frames = self.config.buffer_size.max(1) as u64;
-        let has_suspendable_root = !self.catching_up
-            && self.group_nodes.iter().any(|(&h, n)| {
-                n.spec.mixer == h && n.spec.enable_suspend && n.spec.suspend_threshold > 0.0
-            });
-        // Partial DSP windows on a suspendable mixer retain or accumulate mid-window RMS energy
-        // across calls; fall back to block rendering there to keep suspension state bit-exact.
-        if has_suspendable_root && (t0 % dsp_frames != 0 || frames % dsp_frames as usize != 0) {
-            return false;
-        }
         for source in self.sources.values() {
             let flags = source.params.flags;
             let filter = flags & source_flags::FILTER != 0;
@@ -3993,9 +4461,6 @@ impl Mixer {
             ..
         } = self;
 
-        // Pass 1: clean up idle sources and spatialize active sources once for the entire span.
-        // When a suspendable root exists, partition real vs virtual before advancing voices so
-        // only real voices can update root suspension activity.
         voice_priority.clear();
         for (&handle, source) in sources.iter_mut() {
             source.is_virtual = false;
@@ -4019,85 +4484,21 @@ impl Mixer {
             source.spatializer_pre_attn = 1.0;
             source.spatializer_post_attn = 1.0;
             source.spatial = s;
-            if has_suspendable_root && source.active() {
-                voice_priority.push((
-                    handle,
-                    source.params.priority,
-                    s.audibility * source.params.volume,
-                ));
-            }
-        }
-        if has_suspendable_root && voice_priority.len() > config.real_voices {
-            voice_priority.select_nth_unstable_by(config.real_voices, |a, b| {
-                a.1.cmp(&b.1).then(b.2.total_cmp(&a.2)).then(a.0.cmp(&b.0))
-            });
-            for (index, &(handle, _, _)) in voice_priority.iter().enumerate() {
-                sources.get_mut(&handle).unwrap().is_virtual = index >= config.real_voices;
-            }
-        }
-
-        // Pass 2: advance all active voices analytically in O(1) and refresh suspendable roots.
-        voice_priority.clear();
-        for (&handle, source) in sources.iter_mut() {
-            let has_voices = source.main.is_some() || !source.one_shots.is_empty();
-            if !has_voices {
-                source.is_virtual = false;
-                continue;
-            }
-            let flags = source.params.flags;
-            let s = source.spatial;
-            let was_virtual = source.is_virtual;
-            source.is_virtual = false;
-            if !(listener_paused && flags & source_flags::IGNORE_LISTENER_PAUSE == 0) {
-                let group = match source.params.group {
-                    0 => Group {
-                        gain: 1.0,
-                        pitch: 1.0,
-                    },
-                    g => groups.get(&g).copied().unwrap_or(Group {
-                        gain: 1.0,
-                        pitch: 1.0,
-                    }),
-                };
-                let routed = group_nodes.contains_key(&source.params.group);
-                let mut volume =
-                    source.params.volume.max(0.0) * if routed { 1.0 } else { group.gain };
-                if flags & source_flags::MUTE != 0 || !has_listener {
-                    volume = 0.0;
-                }
-                if flags & source_flags::IGNORE_LISTENER_VOLUME == 0 {
-                    volume *= listener_volume;
-                }
-                let pitch = PlaybackPitch {
-                    source: source.params.pitch,
-                    group: group.pitch,
-                    doppler: s.pitch,
-                };
-                let gains =
-                    source_voice_gains(source, &s, volume, config, speakers, multichannel_voices);
+            if has_voices && !(listener_paused && flags & source_flags::IGNORE_LISTENER_PAUSE == 0)
+            {
+                let (pitch, gains) = source_playback_params(
+                    source,
+                    &s,
+                    groups,
+                    group_nodes,
+                    listener_volume,
+                    has_listener,
+                    config,
+                    speakers,
+                    multichannel_voices,
+                );
                 let looping = flags & source_flags::LOOP != 0;
                 source.completion_frontier = t1.div_ceil(dsp_frames) * dsp_frames;
-                let suspend_route =
-                    if has_suspendable_root && !was_virtual && routed && volume > 0.0 {
-                        suspendable_route_gain(group_nodes, source.params.group)
-                    } else {
-                        None
-                    };
-                let mut root_ctx = suspend_route.map(|(root_handle, chain_gain)| {
-                    let root_node = &group_nodes[&root_handle];
-                    let channels = if root_node.lanes.is_empty() {
-                        2
-                    } else {
-                        config.output_channels() as u64
-                    };
-                    SuspendProbe {
-                        root_handle,
-                        chain_gain,
-                        threshold_sq: (root_node.spec.suspend_threshold as f64).powi(2)
-                            * (dsp_frames * channels) as f64,
-                        last_active: root_node.last_active,
-                    }
-                });
                 advance_unheard_source_voices(
                     source,
                     clips,
@@ -4109,15 +4510,7 @@ impl Mixer {
                     &gains,
                     looping,
                     stream_completion,
-                    root_ctx.as_mut(),
                 );
-                if let Some(ctx) = root_ctx {
-                    if let Some(root_node) = group_nodes.get_mut(&ctx.root_handle)
-                        && ctx.last_active > root_node.last_active
-                    {
-                        root_node.last_active = ctx.last_active;
-                    }
-                }
             }
             if source.active() {
                 voice_priority.push((
@@ -4653,7 +5046,6 @@ impl Mixer {
                     &gains,
                     looping,
                     stream_completion,
-                    None,
                 );
                 continue;
             }
@@ -6843,131 +7235,44 @@ fn is_simple_unheard_source(source: &Source, filter: bool, has_queued: bool, tai
     source.one_shots.iter().all(|v| v.stream.is_none())
 }
 
-/// Walks an Attenuation-only group chain to its mixer root. Returns `Some((root_handle, gain))`
-/// when the route is unmuted and its root is active, non-suspended, and uses auto-suspension with
-/// a positive RMS threshold.
-fn suspendable_route_gain(group_nodes: &HashMap<u64, GroupNode>, group: u64) -> Option<(u64, f32)> {
-    let mut handle = group;
-    let mut gain = 1.0f32;
-    for _ in 0..group_nodes.len() {
-        let node = group_nodes.get(&handle)?;
-        if node.spec.muted {
-            return None;
-        }
-        for effect in &node.effects {
-            if effect.kind() == Some(EffectKind::Attenuation) {
-                gain *= effect.attenuation_peak_gain();
-            }
-        }
-        if handle == node.spec.mixer {
-            if !node.suspended
-                && node.spec.enable_suspend
-                && node.spec.suspend_threshold > 0.0
-                && gain > 0.0
-            {
-                return Some((handle, gain));
-            }
-            return None;
-        }
-        handle = node.spec.parent;
-    }
-    None
-}
-
-struct SuspendProbe {
-    root_handle: u64,
-    chain_gain: f32,
-    threshold_sq: f64,
-    last_active: u64,
-}
-
-/// Checks whether a voice active during `[play_start, play_end)` reaches the suspendable root's
-/// RMS threshold in any completed DSP window later than `probe.last_active`. Walks backwards from
-/// the last overlapped window and exits early on the first sample batch meeting the threshold.
 #[allow(clippy::too_many_arguments)]
-fn update_suspend_activity_for_voice(
-    probe: &mut SuspendProbe,
-    clip: &Clip,
-    start_pos: f64,
-    step: f64,
-    looping: bool,
-    play_start: u64,
-    play_end: u64,
-    dsp_frames: u64,
-    target: &Matrix,
-    entries: usize,
-    inputs: usize,
-    volume_scale: f32,
-) {
-    if play_end <= play_start || clip.frames == 0 || !step.is_finite() {
-        return;
+fn source_playback_params(
+    source: &Source,
+    s: &spatial::Spatialized,
+    groups: &HashMap<u64, Group>,
+    group_nodes: &HashMap<u64, GroupNode>,
+    listener_volume: f32,
+    has_listener: bool,
+    config: MixerConfig,
+    speakers: Option<SpeakerLayout>,
+    multichannel_voices: bool,
+) -> (PlaybackPitch, VoiceGains) {
+    let flags = source.params.flags;
+    let group = match source.params.group {
+        0 => Group {
+            gain: 1.0,
+            pitch: 1.0,
+        },
+        g => groups.get(&g).copied().unwrap_or(Group {
+            gain: 1.0,
+            pitch: 1.0,
+        }),
+    };
+    let routed = group_nodes.contains_key(&source.params.group);
+    let mut volume = source.params.volume.max(0.0) * if routed { 1.0 } else { group.gain };
+    if flags & source_flags::MUTE != 0 || !has_listener {
+        volume = 0.0;
     }
-    let scale = (volume_scale * probe.chain_gain).abs() as f64;
-    let scale_sq = scale * scale;
-    if scale_sq == 0.0 {
-        return;
+    if flags & source_flags::IGNORE_LISTENER_VOLUME == 0 {
+        volume *= listener_volume;
     }
-    let out_channels = (entries / inputs.max(1)).max(2);
-    let mut has_nonzero_gain = false;
-    for &g in &target[..entries.min(target.len())] {
-        if g != 0.0 {
-            has_nonzero_gain = true;
-            break;
-        }
-    }
-    if !has_nonzero_gain {
-        return;
-    }
-    let first_w = (play_start / dsp_frames) * dsp_frames;
-    let last_w = ((play_end - 1) / dsp_frames) * dsp_frames;
-    if last_w <= probe.last_active {
-        return;
-    }
-    let clip_frames = clip.frames as f64;
-    let clip_channels = clip.channels.max(1);
-    let mut w = last_w;
-    loop {
-        if w <= probe.last_active {
-            break;
-        }
-        let seg_start = w.max(play_start);
-        let seg_end = (w + dsp_frames).min(play_end);
-        let mut energy = 0.0f64;
-        let mut pos = start_pos + (seg_start - play_start) as f64 * step;
-        for _ in seg_start..seg_end {
-            let p = if looping {
-                let r = pos.rem_euclid(clip_frames);
-                if r >= clip_frames { 0.0 } else { r }
-            } else {
-                pos.clamp(0.0, clip_frames - 1.0)
-            };
-            let idx = (p.floor() as usize).min(clip.frames - 1);
-            let base = idx * clip_channels;
-            if let Some(samples) = clip.samples.get(base..base + clip_channels) {
-                let mut frame_energy = 0.0f64;
-                for out_ch in 0..out_channels {
-                    let row = out_ch * inputs;
-                    let mut acc = 0.0f64;
-                    for i in 0..inputs {
-                        acc += samples[i.min(clip_channels - 1)] as f64 * target[row + i] as f64;
-                    }
-                    frame_energy += acc * acc;
-                }
-                if frame_energy > 0.0 {
-                    energy += frame_energy * scale_sq;
-                    if energy >= probe.threshold_sq {
-                        probe.last_active = w;
-                        return;
-                    }
-                }
-            }
-            pos += step;
-        }
-        if w == first_w || w < dsp_frames {
-            break;
-        }
-        w -= dsp_frames;
-    }
+    let pitch = PlaybackPitch {
+        source: source.params.pitch,
+        group: group.pitch,
+        doppler: s.pitch,
+    };
+    let gains = source_voice_gains(source, s, volume, config, speakers, multichannel_voices);
+    (pitch, gains)
 }
 
 fn source_voice_gains(
@@ -7024,11 +7329,9 @@ fn advance_unheard_source_voices(
     gains: &VoiceGains,
     looping: bool,
     stream_completion: bool,
-    mut suspend_probe: Option<&mut SuspendProbe>,
 ) {
     let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
     let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
-    let t1 = t0 + n as u64;
     let main_target = source
         .main
         .as_ref()
@@ -7047,21 +7350,9 @@ fn advance_unheard_source_voices(
     }
     if let Some(main) = &mut source.main
         && main.clip != 0
-        && let Some((target, entries, inputs)) = main_target
+        && let Some((target, entries, _inputs)) = main_target
     {
         let clip = clips.get(&main.clip);
-        let can_play = !main.paused && main.submitted;
-        let start_pos = main.position;
-        let start_at = main.start_at;
-        let volume_scale = main.volume_scale;
-        let step = clip.map_or(0.0, |c| {
-            pitch.for_clip(c, stream_completion).step(
-                c.rate,
-                out_rate,
-                measured_matrix && main.stream.is_none(),
-                measured_resampling && main.stream.is_none(),
-            )
-        });
         let finished = advance_unheard_voice(
             main,
             clip,
@@ -7076,24 +7367,6 @@ fn advance_unheard_source_voices(
             measured_matrix,
             stream_completion,
         );
-        if can_play && let (Some(probe), Some(c)) = (suspend_probe.as_deref_mut(), clip) {
-            let play_start = t0.max(start_at);
-            let play_end = finished.map_or(t1, |(end, _)| end);
-            update_suspend_activity_for_voice(
-                probe,
-                c,
-                start_pos,
-                step,
-                looping,
-                play_start,
-                play_end,
-                dsp_frames,
-                &target,
-                entries,
-                inputs,
-                volume_scale,
-            );
-        }
         if let Some((_end, ended_dsp)) = finished {
             let end_position = if stream_completion {
                 main.completion_position(clip)
@@ -7117,7 +7390,7 @@ fn advance_unheard_source_voices(
         }
     }
     source.one_shots.retain_mut(|voice| {
-        let Some((target, entries, inputs)) = voice_target(gains, clips.get(&voice.clip)) else {
+        let Some((target, entries, _inputs)) = voice_target(gains, clips.get(&voice.clip)) else {
             source.input_rejected = true;
             if voice.stream_token != 0 {
                 source.completed_shots.push(CompletedVoice {
@@ -7130,18 +7403,6 @@ fn advance_unheard_source_voices(
             return false;
         };
         let clip = clips.get(&voice.clip);
-        let can_play = !voice.paused && voice.submitted;
-        let start_pos = voice.position;
-        let start_at = voice.start_at;
-        let volume_scale = voice.volume_scale;
-        let step = clip.map_or(0.0, |c| {
-            pitch.for_clip(c, stream_completion).step(
-                c.rate,
-                out_rate,
-                measured_matrix && voice.stream.is_none(),
-                measured_resampling && voice.stream.is_none(),
-            )
-        });
         let finished = advance_unheard_voice(
             voice,
             clip,
@@ -7156,24 +7417,6 @@ fn advance_unheard_source_voices(
             measured_matrix,
             stream_completion,
         );
-        if can_play && let (Some(probe), Some(c)) = (suspend_probe.as_deref_mut(), clip) {
-            let play_start = t0.max(start_at);
-            let play_end = finished.map_or(t1, |(end, _)| end);
-            update_suspend_activity_for_voice(
-                probe,
-                c,
-                start_pos,
-                step,
-                false,
-                play_start,
-                play_end,
-                dsp_frames,
-                &target,
-                entries,
-                inputs,
-                volume_scale,
-            );
-        }
         if let Some((_end, ended_dsp)) = finished {
             if source.component_playback {
                 source.completed_shots.push(CompletedVoice {
@@ -13180,6 +13423,35 @@ mod tests {
             elapsed < std::time::Duration::from_millis(500),
             "100 frames of 500-voice advance_virtual(3072) took {elapsed:?}"
         );
+
+        // Repeat with Unity's default auto-suspend mixer (enable_suspend = true, -80 dB threshold):
+        // multi-window advances skip the steady prefix and mix only the final DSP window with 0 allocs.
+        let mut root_spec = filter_group(100, 0, "Attenuation");
+        root_spec.mixer = 100;
+        root_spec.enable_suspend = true;
+        root_spec.suspend_threshold = 0.0001;
+        root_spec.effects[0].gain = 1.0;
+        root_spec.effects[0].gain_immediate = true;
+        m.configure_group(root_spec).unwrap();
+        m.update_suspension();
+        m.advance_virtual(3072);
+
+        let susp_start = std::time::Instant::now();
+        crate::audio::tests::allocations::start();
+        for _ in 0..100 {
+            m.advance_virtual(3072);
+        }
+        let susp_allocs = crate::audio::tests::allocations::finish();
+        let susp_elapsed = susp_start.elapsed();
+        assert_eq!(
+            susp_allocs, 0,
+            "suspendable advance_virtual must not allocate"
+        );
+        assert_eq!(m.group_nodes[&100].last_active, m.frames() - 1024);
+        assert!(
+            susp_elapsed < std::time::Duration::from_millis(500),
+            "100 frames of 500-voice suspendable advance_virtual(3072) took {susp_elapsed:?}"
+        );
     }
 
     #[test]
@@ -13302,7 +13574,8 @@ mod tests {
             r3.group_nodes[&100].suspended
         );
 
-        // 4. Mid-window partial energy from prior non-discarded render is preserved across virtual advance.
+        // 4a. Mid-window partial energy from prior non-discarded render is preserved across virtual
+        // advance (source stopped after 512 frames).
         let mut r4 = make(false);
         let mut f4 = make(false);
         for m in [&mut r4, &mut f4] {
@@ -13326,6 +13599,135 @@ mod tests {
             r4.group_nodes[&100].last_active
         );
         assert_eq!(f4.group_nodes[&100].energy, r4.group_nodes[&100].energy);
+
+        // 4b. Mid-window partial render while source keeps playing across 512..1536 preserves both
+        // completed-window last_active and trailing partial-window energy bit-for-bit.
+        let mut r4b = make(false);
+        let mut f4b = make(false);
+        for m in [&mut r4b, &mut f4b] {
+            source_with(m, 1, 1, |p| p.group = 100);
+            play(m, 1, command::PLAY, 0.0);
+            m.update_suspension();
+            m.render(&mut vec![0.0; 512 * 2], 2);
+        }
+        f4b.discard_output = true;
+        r4b.advance(1024);
+        f4b.advance_virtual(1024);
+        assert_eq!(
+            f4b.group_nodes[&100].last_active,
+            r4b.group_nodes[&100].last_active
+        );
+        assert_eq!(f4b.group_nodes[&100].energy, r4b.group_nodes[&100].energy);
+        assert!(f4b.group_nodes[&100].energy > 0.0);
+
+        // 5. Nested mixers (child mixer routed into suspendable parent mixer) plus an unrelated
+        // filtered source and constructive two-voice summation match full mix bit-for-bit.
+        let mut r5 = make(false);
+        let mut f5 = make(true);
+        for m in [&mut r5, &mut f5] {
+            let mut child = filter_group(200, 100, "Attenuation");
+            child.mixer = 200;
+            child.enable_suspend = false;
+            child.suspend_threshold = 0.0;
+            child.effects[0].gain = 1.0;
+            child.effects[0].gain_immediate = true;
+            m.configure_group(child).unwrap();
+            // Each sub-threshold voice has amplitude 0.00008 (< 0.0001), sum is 0.00016 (> 0.0001).
+            m.add_clip(3, Clip::new(2, 48_000, vec![0.00008; 4096 * 2]));
+            source_with(m, 1, 3, |p| {
+                p.group = 200;
+                p.flags = source_flags::LOOP;
+            });
+            source_with(m, 2, 3, |p| {
+                p.group = 200;
+                p.flags = source_flags::LOOP;
+            });
+            // Unrelated source with KEEP_OUTPUT forces non-fast-path block rendering.
+            source_with(m, 3, 2, |p| {
+                p.group = 0;
+                p.flags = source_flags::LOOP | source_flags::KEEP_OUTPUT;
+            });
+            play(m, 1, command::PLAY, 0.0);
+            play(m, 2, command::PLAY, 0.0);
+            play(m, 3, command::PLAY, 0.0);
+            m.update_suspension();
+        }
+        r5.advance(4096);
+        f5.advance_virtual(4096);
+        assert_eq!(
+            f5.group_nodes[&100].last_active,
+            r5.group_nodes[&100].last_active
+        );
+        assert_eq!(f5.group_nodes[&100].last_active, 3072);
+        assert_eq!(f5.group_nodes[&100].energy, r5.group_nodes[&100].energy);
+
+        // 6. Idle suspendable root (no routed active voices, energy == 0) uses try_advance_fast
+        // without mixing while advancing unrouted voices in O(1).
+        let mut f6 = make(true);
+        source_with(&mut f6, 1, 1, |p| {
+            p.group = 0;
+            p.flags = source_flags::LOOP;
+        });
+        play(&mut f6, 1, command::PLAY, 0.0);
+        f6.update_suspension();
+        f6.mixed_frames = 0;
+        f6.advance_virtual(4096);
+        assert_eq!(f6.mixed_frames, 0);
+        assert_eq!(f6.group_nodes[&100].energy, 0.0);
+
+        // 7. Speculative final-window skip confirms in 1 DSP window when final window is loud,
+        // and rolls back cleanly to exact `last_active` when only an earlier window was loud.
+        let mut r7 = make(false);
+        let mut f7 = make(true);
+        for m in [&mut r7, &mut f7] {
+            let mut pulse = vec![0.0f32; 4096 * 2];
+            for s in &mut pulse[..1024 * 2] {
+                *s = 0.5;
+            }
+            m.add_clip(4, Clip::new(2, 48_000, pulse));
+            source_with(m, 1, 4, |p| {
+                p.group = 100;
+                p.flags = source_flags::LOOP;
+            });
+            play(m, 1, command::PLAY, 0.0);
+            m.update_suspension();
+        }
+        r7.advance(4096);
+        f7.advance_virtual(4096);
+        assert_eq!(
+            f7.group_nodes[&100].last_active,
+            r7.group_nodes[&100].last_active
+        );
+        assert_eq!(f7.group_nodes[&100].last_active, 0);
+        assert_eq!(f7.source_state(1).position, r7.source_state(1).position);
+
+        // Loud steady looping voice across 8 DSP windows skips prefix and mixes only the final
+        // 1024-frame window (with 0 heap allocations).
+        let mut r8 = make(false);
+        let mut f8 = make(true);
+        for m in [&mut r8, &mut f8] {
+            source_with(m, 1, 1, |p| {
+                p.group = 100;
+                p.flags = source_flags::LOOP;
+            });
+            play(m, 1, command::PLAY, 0.0);
+            m.update_suspension();
+            // Warm one multi-window advance so scratch vectors are reserved.
+            m.advance_virtual(2048);
+        }
+        f8.mixed_frames = 0;
+        crate::audio::tests::allocations::start();
+        f8.advance_virtual(8 * 1024);
+        let allocs = crate::audio::tests::allocations::finish();
+        r8.advance(8 * 1024);
+        assert_eq!(allocs, 0);
+        assert_eq!(f8.mixed_frames, 1024);
+        assert_eq!(
+            f8.group_nodes[&100].last_active,
+            r8.group_nodes[&100].last_active
+        );
+        assert_eq!(f8.group_nodes[&100].energy, r8.group_nodes[&100].energy);
+        assert_eq!(f8.source_state(1).position, r8.source_state(1).position);
     }
 
     #[test]

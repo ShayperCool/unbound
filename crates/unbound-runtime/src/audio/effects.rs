@@ -2003,8 +2003,21 @@ impl Effect {
         }
     }
 
-    pub fn attenuation_peak_gain(&self) -> f32 {
-        self.spec.gain.abs().max(self.gain.abs())
+    pub fn is_attenuation_steady(&self) -> bool {
+        if self.kind != Some(EffectKind::Attenuation) {
+            return false;
+        }
+        let measured_ramp = self.spec.gain_ramp_measured && !self.spec.gain_immediate;
+        self.gain == self.spec.gain && (!measured_ramp || self.gain_ramp.is_steady(self.spec.gain))
+    }
+
+    pub fn steady_state(&self) -> (u64, u32) {
+        (self.frames, self.gain_ramp.position())
+    }
+
+    pub fn restore_steady_state(&mut self, frames: u64, ramp_position: u32) {
+        self.frames = frames;
+        self.gain_ramp.set_position(ramp_position);
     }
 
     fn advance_attenuation_only(&mut self, frames: usize, bypass: bool) {
@@ -2246,6 +2259,15 @@ impl GroupNode {
                 .effects
                 .iter()
                 .any(|e| e.kind() != Some(EffectKind::Attenuation) || e.spec.mix_level.is_some())
+    }
+
+    /// True when every effect in this group and its extra surround lanes is a settled Attenuation.
+    pub fn is_attenuation_steady(&self) -> bool {
+        self.effects.iter().all(Effect::is_attenuation_steady)
+            && self
+                .lanes
+                .iter()
+                .all(|lane| lane.effects.iter().all(Effect::is_attenuation_steady))
     }
 
     /// Advances an Attenuation-only group's gain ramps and frame counters by `frames` without
