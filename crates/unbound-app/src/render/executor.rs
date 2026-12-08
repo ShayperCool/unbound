@@ -23,6 +23,7 @@ pub use plugins_vulkan::provide_interfaces as provide_vulkan_plugin_interfaces;
 pub use plugins_vulkan::provide_interfaces_elsewhere as provide_vulkan_plugin_interfaces_elsewhere;
 pub(crate) mod readback;
 pub(super) mod staging;
+pub(crate) mod vulkan_timing;
 mod warmup;
 
 use super::{
@@ -1582,6 +1583,8 @@ pub struct UnityRenderer {
     /// Metal command-queue handle for GPU graphics fence completion signaling.
     #[cfg(target_os = "macos")]
     metal_fence_queue: Option<metal_timing::MetalFenceSignaler>,
+    /// Non-blocking Vulkan `TIMESTAMP_QUERY` GPU frame timing (`vulkan_timing`).
+    vulkan_timing: Option<vulkan_timing::VulkanFrameTiming>,
     /// The Editor's Metal encoder over the current target exists: something was drawn into it
     /// since it was set, or a plugin's encoder was left begun, and no plugin ended it since
     /// (`plugins_metal`).
@@ -1600,6 +1603,7 @@ pub struct UnityRenderer {
     fence_completed: Arc<std::sync::atomic::AtomicU64>,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    pipeline_cache: Option<Arc<super::vulkan_pipeline_cache::VulkanPipelineCache>>,
     resolver: Resolver,
     pipelines: Pipelines,
     mipmaps: mipmaps::Mipmaps,
@@ -1855,6 +1859,7 @@ pub struct UnityRenderer {
 }
 
 impl UnityRenderer {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         adapter: wgpu::Adapter,
         device: wgpu::Device,
@@ -1864,9 +1869,12 @@ impl UnityRenderer {
         presented: Arc<Mutex<Option<Presented>>>,
         conventions: DeviceConventions,
         rendering_measured: bool,
+        pipeline_cache: Option<Arc<super::vulkan_pipeline_cache::VulkanPipelineCache>>,
     ) -> Self {
         let adapter_info = adapter.get_info();
-        let pipelines = Pipelines::new(&device);
+        let vulkan_timing = vulkan_timing::VulkanFrameTiming::new(&device, &queue, &adapter_info);
+        let pipelines = Pipelines::new(&device, pipeline_cache.clone());
+        let mipmaps = mipmaps::Mipmaps::with_pipeline_cache(pipeline_cache.clone());
         let defaults = resources::default_textures(&device, &queue);
         UnityRenderer {
             plugins: Default::default(),
@@ -1891,6 +1899,7 @@ impl UnityRenderer {
                 .flatten(),
             #[cfg(target_os = "macos")]
             metal_fence_queue: metal_timing::MetalFenceSignaler::new(&queue),
+            vulkan_timing,
             frames_completed: Default::default(),
             plugin_pass_open: false,
             conventions,
@@ -1901,11 +1910,12 @@ impl UnityRenderer {
             readback_hub: readback::AsyncReadbackHub::new(device.clone()),
             device,
             queue,
+            pipeline_cache,
             resolver,
             pipelines,
             fence_issued: 0,
             fence_completed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            mipmaps: Default::default(),
+            mipmaps,
             pending_mips: Default::default(),
             deferred_passes: Vec::new(),
             passes_scratch: Vec::new(),
@@ -4336,6 +4346,7 @@ impl UnityRenderer {
                     format,
                     native_packed,
                     &layouts[..count],
+                    self.pipeline_cache.as_deref(),
                 )
             })
             .clone();
@@ -4497,6 +4508,7 @@ impl UnityRenderer {
             target_format,
             kind.native_packed(),
             &[Some(&layout)],
+            self.pipeline_cache.as_deref(),
         );
         let result = (pipeline, layout);
         self.depth_copy_pipelines[index] = Some(result.clone());
@@ -4557,6 +4569,7 @@ impl UnityRenderer {
             target_format,
             native_packed,
             &[Some(&layout)],
+            self.pipeline_cache.as_deref(),
         );
         let result = (pipeline, layout);
         self.packed_bits_pipelines.insert(key, result.clone());
@@ -4585,6 +4598,7 @@ impl UnityRenderer {
         target_format: wgpu::TextureFormat,
         native_packed: wgpu::MetalPackedFormat,
         layouts: &[Option<&wgpu::BindGroupLayout>],
+        pipeline_cache: Option<&super::vulkan_pipeline_cache::VulkanPipelineCache>,
     ) -> wgpu::RenderPipeline {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("unbound texture copy"),
@@ -4618,7 +4632,8 @@ impl UnityRenderer {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache: pipeline_cache
+                .map(super::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create),
         };
         if native_packed != wgpu::MetalPackedFormat::None {
             device
@@ -4815,7 +4830,10 @@ impl UnityRenderer {
                 ..Default::default()
             },
             multiview_mask: None,
-            cache: None,
+            cache: self
+                .pipeline_cache
+                .as_deref()
+                .map(super::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create),
         });
         self.depth_blit_pipelines.insert(key, (pipeline, layout));
         self.depth_blit_pipelines[&key].clone()
@@ -5461,8 +5479,8 @@ impl UnityRenderer {
         // Whether the last pass is still open for the current target.
         let mut open = std::mem::take(&mut self.deferred_open);
         let mut end_frame = false;
-        #[cfg(target_os = "macos")]
         let mut end_frames_seen = 0usize;
+        let mut closed_in_encode = false;
         let mut draws = 0usize;
         // The position (`op_position`) where the ops into the depth target being drawn start.
         let mut depth_mark = if resuming {
@@ -5762,10 +5780,7 @@ impl UnityRenderer {
                         }
                         open = false;
                         end_frame = true;
-                        #[cfg(target_os = "macos")]
-                        {
-                            end_frames_seen += 1;
-                        }
+                        end_frames_seen += 1;
                     }
                     &Command::SetTarget {
                         color,
@@ -6815,7 +6830,7 @@ impl UnityRenderer {
             // A depth-only target still being drawn: read back before the next submission.
             self.copy_depth(&mut passes, depth_mark);
             self.process_packed(&mut passes);
-            self.encode(std::mem::take(&mut passes));
+            closed_in_encode = self.encode_frame(std::mem::take(&mut passes), end_frames_seen > 0);
             self.reset_pending_batch();
             self.deferred_depth_mark = self.encoded_ops;
             true
@@ -6849,6 +6864,14 @@ impl UnityRenderer {
                 timing.end_frame();
             }
         }
+        let remaining_end_frames = end_frames_seen.saturating_sub(usize::from(closed_in_encode));
+        if remaining_end_frames > 0
+            && let Some(timing) = self.vulkan_timing.as_mut()
+        {
+            for _ in 0..remaining_end_frames {
+                timing.end_frame(&self.device, &self.queue);
+            }
+        }
         #[cfg(target_os = "linux")]
         if end_frame && let Some(plugins) = self.vulkan_plugins.as_mut() {
             // What plugins used in frames the GPU finished is freed; when it finishes this one,
@@ -6865,6 +6888,12 @@ impl UnityRenderer {
         }
         if end_frame {
             let _ = self.device.poll(wgpu::PollType::Poll);
+            if let Some(timing) = self.vulkan_timing.as_mut() {
+                timing.poll_completed();
+            }
+            if let Some(cache) = self.pipeline_cache.as_ref() {
+                cache.maybe_periodic_flush();
+            }
             let slot = self.screen_slot;
             let space = self.color_space;
             let screen = self.ensure_screen(slot).view(space).0.clone();
@@ -8627,7 +8656,14 @@ impl UnityRenderer {
 
     /// Uploads the planned uniforms and staged writes through [`StagingRing`], encodes the passes
     /// into a single `CommandEncoder`, and submits once.
-    fn encode(&mut self, mut passes: Vec<Op>) {
+    fn encode(&mut self, passes: Vec<Op>) {
+        self.encode_frame(passes, false);
+    }
+
+    /// Encodes `passes` into a single `CommandEncoder` and submits once. When `closing_frame` is
+    /// true and Vulkan timestamp timing is active, brackets the closing timestamp and resolve
+    /// inside the same encoder and returns `true`.
+    fn encode_frame(&mut self, mut passes: Vec<Op>, closing_frame: bool) -> bool {
         if passes.is_empty() && self.pre_stage_copies.is_empty() {
             let mut upload = self.compiled.take_mapped_upload();
             for (buf, sz, frame) in upload.unused_mapped.drain(..) {
@@ -8643,7 +8679,7 @@ impl UnityRenderer {
                     ));
             }
             self.recycle_passes_scratch(passes);
-            return;
+            return false;
         }
         self.encoded_ops += passes.len();
         let device = self.device.clone();
@@ -8824,6 +8860,9 @@ impl UnityRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("unbound commands"),
         });
+        if let Some(timing) = self.vulkan_timing.as_mut() {
+            timing.begin_encoder(&mut encoder);
+        }
         if let Some(upload) = compiled_upload.as_ref()
             && let Some(dst_buf) = compiled_buffer.as_ref()
         {
@@ -8884,7 +8923,11 @@ impl UnityRenderer {
                     continue;
                 }
                 Op::Dispatch(d) => {
-                    compute::encode(&mut encoder, d);
+                    let timestamp_writes = self
+                        .vulkan_timing
+                        .as_mut()
+                        .and_then(|t| t.compute_pass_timestamp_writes());
+                    compute::encode(&mut encoder, d, timestamp_writes);
                     continue;
                 }
                 Op::IndirectArgs(copy) => {
@@ -8939,7 +8982,10 @@ impl UnityRenderer {
                                 },
                             ),
                         }),
-                        timestamp_writes: None,
+                        timestamp_writes: self
+                            .vulkan_timing
+                            .as_mut()
+                            .and_then(|t| t.render_pass_timestamp_writes()),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
@@ -8977,7 +9023,10 @@ impl UnityRenderer {
                             },
                         })],
                         depth_stencil_attachment: None,
-                        timestamp_writes: None,
+                        timestamp_writes: self
+                            .vulkan_timing
+                            .as_mut()
+                            .and_then(|t| t.render_pass_timestamp_writes()),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
@@ -9215,7 +9264,10 @@ impl UnityRenderer {
                             }),
                     }
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self
+                    .vulkan_timing
+                    .as_mut()
+                    .and_then(|t| t.render_pass_timestamp_writes()),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -9400,7 +9452,17 @@ impl UnityRenderer {
                 }
             }
         }
+        let closed_vulkan_frame = if closing_frame && let Some(timing) = self.vulkan_timing.as_mut()
+        {
+            timing.finish_encoder(&mut encoder);
+            true
+        } else {
+            false
+        };
         let submission_index = self.submit_timed([encoder.finish()]);
+        if closed_vulkan_frame && let Some(timing) = self.vulkan_timing.as_mut() {
+            timing.arm_submitted();
+        }
         if let Some(chunk) = ring_chunk.take() {
             self.staging_ring.recycle(chunk);
         }
@@ -9433,10 +9495,15 @@ impl UnityRenderer {
             }
         }
         self.recycle_passes_scratch(passes);
+        closed_vulkan_frame
     }
 
     pub(crate) fn readback_hub(&self) -> Arc<readback::AsyncReadbackHub> {
         Arc::clone(&self.readback_hub)
+    }
+
+    pub(crate) fn vulkan_timing_ring(&self) -> Option<Arc<vulkan_timing::VulkanGpuTimingRing>> {
+        self.vulkan_timing.as_ref().map(|t| t.ring())
     }
 
     #[cfg(target_os = "macos")]
@@ -9790,6 +9857,9 @@ impl Drop for UnityRenderer {
     fn drop(&mut self) {
         self.staging_ring.clear();
         self.readback_hub.clear();
+        if let Some(cache) = self.pipeline_cache.as_ref() {
+            cache.flush_and_log();
+        }
     }
 }
 
@@ -11238,6 +11308,7 @@ mod tests {
                 presented,
                 conventions,
                 true,
+                None,
             ),
             guard,
         ))
@@ -12958,5 +13029,130 @@ mod tests {
             renderer.pending_texture_handles.contains(&rt_b),
             "second SetTarget handle in the same batch must be marked pending"
         );
+    }
+
+    #[test]
+    fn vulkan_renderer_end_to_end_records_gpu_frame_time_and_populates_pipeline_cache() {
+        let _gpu_lock = crate::render::gpu_test_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Ok(adapter) = crate::render::device::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            },
+        )) else {
+            return;
+        };
+        let info = adapter.get_info();
+        let wanted = wgpu::Features::PIPELINE_CACHE
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        if !adapter.features().contains(wanted) {
+            return;
+        }
+        let Ok((device, queue)) =
+            crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("vulkan-e2e-timing-cache-test"),
+                required_features: wanted,
+                required_limits: adapter.limits(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                trace: wgpu::Trace::Off,
+            }))
+        else {
+            return;
+        };
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("unbound-vk-e2e-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cache_path = tmp_dir.join("vk-e2e.bin");
+        let pipeline_cache = Some(
+            crate::render::vulkan_pipeline_cache::VulkanPipelineCache::open_at(
+                &device,
+                &info,
+                cache_path.clone(),
+            ),
+        );
+        let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[]));
+        let compiled =
+            compiled::CompiledPrograms::new(None).with_pipeline_cache(pipeline_cache.clone());
+        let presented = Arc::new(Mutex::new(None));
+        let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+        let mut renderer = UnityRenderer::new(
+            adapter,
+            device.clone(),
+            queue,
+            resolver,
+            compiled,
+            presented,
+            conventions,
+            true,
+            pipeline_cache.clone(),
+        );
+        let ring = renderer
+            .vulkan_timing_ring()
+            .expect("Vulkan renderer should expose non-blocking GPU timing ring");
+
+        // Run 3 frames with a viewport clear (which compiles the viewport clear pipeline through
+        // `Pipelines::clear` using the shared `VulkanPipelineCache` and executes timed GPU work).
+        for _ in 0..3 {
+            let mut b = CommandBatch::new();
+            b.push(Command::BeginFrame {
+                screen_width: 64,
+                screen_height: 64,
+                color_space: 0,
+                fixed_game_view: false,
+            });
+            b.push(Command::SetTarget {
+                color: 0,
+                depth: 0,
+                mip: 0,
+                slice: 0,
+                extra: commands::ArenaRange::EMPTY,
+            });
+            b.push(Command::Viewport([0.0, 0.0, 0.5, 0.5]));
+            b.push(Command::Clear {
+                flags: 1,
+                color: [0.2, 0.4, 0.6, 1.0],
+                depth: 1.0,
+                stencil: 0,
+            });
+            b.push(Command::EndFrame);
+            renderer.execute(b);
+        }
+
+        // Non-blocking poll loop until all 3 frames complete on the GPU.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while (1..=3).any(|id| ring.gpu_frame_time_ns(id) == 0)
+            && std::time::Instant::now() < deadline
+        {
+            let _ = device.poll(wgpu::PollType::Poll);
+            if let Some(timing) = renderer.vulkan_timing.as_mut() {
+                timing.poll_completed();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for id in 1..=3 {
+            assert!(
+                ring.gpu_frame_time_ns(id) > 0,
+                "Vulkan renderer frame {id} should report > 0 ns GPU time"
+            );
+        }
+
+        let cache = pipeline_cache.unwrap();
+        assert!(
+            cache.stats().pipelines_created > 0,
+            "viewport clear should compile at least one pipeline through VulkanPipelineCache"
+        );
+        drop(renderer);
+        assert!(
+            cache_path.exists(),
+            "UnityRenderer::drop should persist VulkanPipelineCache to disk"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

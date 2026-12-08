@@ -828,13 +828,15 @@ fn main() {
         let pipeline = self
             .device
             .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("unbound unaligned count"),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            label: Some("unbound unaligned count"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: self.pipeline_cache.as_deref().map(
+                crate::render::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
+            ),
+        });
         self.unaligned_count = Some((pipeline.clone(), layout.clone()));
         (pipeline, layout)
     }
@@ -1207,13 +1209,15 @@ fn main() {
         let pipeline = self
             .device
             .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(kernel),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(&compiled.entry),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            label: Some(kernel),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some(&compiled.entry),
+            compilation_options: Default::default(),
+            cache: self.pipeline_cache.as_deref().map(
+                crate::render::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
+            ),
+        });
         tracing::info!(
             "compute kernel `{kernel}` of {file}: compiled ({})",
             if compiled.keywords.is_empty() {
@@ -1754,10 +1758,14 @@ fn texture_dimension(texture: &super::super::resources::GpuTexture) -> TextureDi
 }
 
 /// Encodes a planned dispatch.
-pub(super) fn encode(encoder: &mut wgpu::CommandEncoder, d: &DispatchOp) {
+pub(super) fn encode(
+    encoder: &mut wgpu::CommandEncoder,
+    d: &DispatchOp,
+    timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("unbound dispatch"),
-        timestamp_writes: None,
+        timestamp_writes,
     });
     pass.set_pipeline(&d.pipeline);
     pass.set_bind_group(0, &d.bind_group, &[]);

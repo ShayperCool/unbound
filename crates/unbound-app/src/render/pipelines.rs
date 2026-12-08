@@ -1,8 +1,10 @@
 //! Pipelines: a compiled program's per (Unity render state, topology, target), the viewport
 //! clear and the present blit. Unity's enums map to wgpu's here.
 use super::resources::{Topology, extra_vertex_layout, vertex_layout};
+use super::vulkan_pipeline_cache::VulkanPipelineCache;
 use crate::materials::RenderState;
 use rustc_hash::FxHashMap as HashMap;
+use std::sync::Arc;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 /// One draw's uniform slot (dynamic offset alignment).
@@ -51,6 +53,7 @@ pub struct Pipelines {
     pub blit_layout: wgpu::BindGroupLayout,
     blit_pipeline_layout: wgpu::PipelineLayout,
     blit_module: wgpu::ShaderModule,
+    pipeline_cache: Option<Arc<VulkanPipelineCache>>,
     clears: HashMap<ClearKey, wgpu::RenderPipeline>,
     blits: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
@@ -164,7 +167,10 @@ fn color_writes(mask: u8) -> wgpu::ColorWrites {
 }
 
 impl Pipelines {
-    pub fn new(device: &wgpu::Device) -> Pipelines {
+    pub fn new(
+        device: &wgpu::Device,
+        pipeline_cache: Option<Arc<VulkanPipelineCache>>,
+    ) -> Pipelines {
         let clear_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("unbound clear"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/clear.wgsl").into()),
@@ -203,6 +209,7 @@ impl Pipelines {
             blit_layout,
             blit_pipeline_layout,
             blit_module,
+            pipeline_cache,
             clears: HashMap::default(),
             blits: HashMap::default(),
         }
@@ -284,7 +291,10 @@ impl Pipelines {
                 targets: &clear_targets,
             }),
             multiview_mask: None,
-            cache: None,
+            cache: self
+                .pipeline_cache
+                .as_deref()
+                .map(VulkanPipelineCache::wgpu_cache_for_create),
         };
         let pipeline = if key
             .packed
@@ -336,7 +346,10 @@ impl Pipelines {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: self
+                .pipeline_cache
+                .as_deref()
+                .map(VulkanPipelineCache::wgpu_cache_for_create),
         });
         self.blits.insert(format, pipeline.clone());
         pipeline
@@ -354,6 +367,7 @@ pub fn create_pipeline(
     key: PipelineKey,
     vertex_buffers: usize,
     outputs: u8,
+    pipeline_cache: Option<&VulkanPipelineCache>,
 ) -> wgpu::RenderPipeline {
     create_pipeline_inner(
         device,
@@ -364,6 +378,7 @@ pub fn create_pipeline(
         vertex_buffers,
         outputs,
         None,
+        pipeline_cache,
     )
     .expect("ordinary pipeline creation always produces a pipeline")
 }
@@ -371,6 +386,7 @@ pub fn create_pipeline(
 /// Like [`create_pipeline`], but builds a multi-stage native SPIR-V pipeline (geometry and/or
 /// hull+domain tessellation stages) on OpenGL Core and Vulkan. Returns `None` if the active
 /// backend does not support native multi-stage pipelines.
+#[allow(clippy::too_many_arguments)]
 pub fn create_pipeline_native_stages(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -380,6 +396,7 @@ pub fn create_pipeline_native_stages(
     vertex_buffers: usize,
     outputs: u8,
     native: &wgpu::NativeGraphicsStages,
+    pipeline_cache: Option<&VulkanPipelineCache>,
 ) -> Option<wgpu::RenderPipeline> {
     create_pipeline_inner(
         device,
@@ -390,6 +407,7 @@ pub fn create_pipeline_native_stages(
         vertex_buffers,
         outputs,
         Some(native),
+        pipeline_cache,
     )
 }
 
@@ -403,6 +421,7 @@ fn create_pipeline_inner(
     vertex_buffers: usize,
     outputs: u8,
     native: Option<&wgpu::NativeGraphicsStages>,
+    pipeline_cache: Option<&VulkanPipelineCache>,
 ) -> Option<wgpu::RenderPipeline> {
     let s = key.state;
     let is_patch = native.is_some_and(|n| n.patch_control_points > 0);
@@ -578,7 +597,7 @@ fn create_pipeline_inner(
             targets: &targets,
         }),
         multiview_mask: None,
-        cache: None,
+        cache: pipeline_cache.map(VulkanPipelineCache::wgpu_cache_for_create),
     };
     if let Some(native) = native {
         device.create_render_pipeline_native_stages(&desc, native)

@@ -204,7 +204,9 @@ impl UnityRenderer {
                     module: &module,
                     entry_point: Some("main"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache: self.pipeline_cache.as_deref().map(
+                        crate::render::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create,
+                    ),
                 });
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("unbound mesh stream conversion"),

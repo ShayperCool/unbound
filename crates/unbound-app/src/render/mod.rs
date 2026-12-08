@@ -16,6 +16,7 @@ mod metal_cb_tests;
 pub mod metal_pso_cache;
 pub mod pipelines;
 pub mod resources;
+pub mod vulkan_pipeline_cache;
 
 use crate::backend::GpuBackend;
 use anyhow::Context;
@@ -151,10 +152,12 @@ pub fn install_renderer(
         resources.device.clone(),
         resources.queue.clone(),
         resolver,
-        compiled::CompiledPrograms::new(shader_compiler),
+        compiled::CompiledPrograms::new(shader_compiler)
+            .with_pipeline_cache(resources.pipeline_cache.clone()),
         captures.latest.clone(),
         conventions,
         rendering_measured,
+        resources.pipeline_cache.clone(),
     ));
     captures
 }
@@ -200,6 +203,7 @@ pub struct Presenter {
     capture_scratch: Vec<WindowCapture>,
     capture_pool: Arc<Mutex<Vec<CaptureResources>>>,
     capture_worker: Option<std::sync::mpsc::Sender<CaptureJob>>,
+    pipeline_cache: Option<Arc<vulkan_pipeline_cache::VulkanPipelineCache>>,
     pipelines: Pipelines,
     sampler: wgpu::Sampler,
     /// Per output kind (non-sRGB, sRGB): the present mode parameters.
@@ -210,10 +214,13 @@ pub struct Presenter {
     present_groups: [Option<(wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>; 3],
 }
 
-#[cfg(target_os = "macos")]
 impl Drop for Presenter {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
         metal_pso_cache::flush_device(&self.device);
+        if let Some(cache) = self.pipeline_cache.as_ref() {
+            cache.flush();
+        }
     }
 }
 
@@ -255,7 +262,7 @@ impl Presenter {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let pipelines = Pipelines::new(&resources.device);
+        let pipelines = Pipelines::new(&resources.device, resources.pipeline_cache.clone());
         Ok(Self {
             adapter: resources.adapter.clone(),
             device: resources.device.clone(),
@@ -270,6 +277,7 @@ impl Presenter {
             capture_scratch: Vec::new(),
             capture_pool: Arc::new(Mutex::new(Vec::new())),
             capture_worker: None,
+            pipeline_cache: resources.pipeline_cache.clone(),
             pipelines,
             sampler,
             params: [None, None],

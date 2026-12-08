@@ -49,6 +49,11 @@ trait Rendering: Send + 'static {
     ) -> Option<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>> {
         None
     }
+    fn vulkan_timing_ring(
+        &self,
+    ) -> Option<Arc<crate::render::executor::vulkan_timing::VulkanGpuTimingRing>> {
+        None
+    }
     fn graphics_fence_completed_atomic(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
         None
     }
@@ -80,6 +85,12 @@ impl Rendering for UnityRenderer {
         &self,
     ) -> Option<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>> {
         UnityRenderer::metal_timing_ring(self)
+    }
+
+    fn vulkan_timing_ring(
+        &self,
+    ) -> Option<Arc<crate::render::executor::vulkan_timing::VulkanGpuTimingRing>> {
+        UnityRenderer::vulkan_timing_ring(self)
     }
 
     fn graphics_fence_completed_atomic(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
@@ -414,6 +425,9 @@ struct Backend<R: Rendering> {
     #[cfg(target_os = "macos")]
     metal_timing:
         std::sync::OnceLock<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>>,
+    /// Lock-free Vulkan GPU frame timing ring shared with `UnityRenderer`.
+    vulkan_timing:
+        std::sync::OnceLock<Arc<crate::render::executor::vulkan_timing::VulkanGpuTimingRing>>,
     /// Lock-free GPU graphics fence completion sequence shared with `UnityRenderer`.
     fence_completed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
     /// Asynchronous GPU readback coordinator shared with `UnityRenderer`.
@@ -430,6 +444,7 @@ impl<R: Rendering> Default for Backend<R> {
             submitted_gpu_frames: std::sync::atomic::AtomicU64::new(0),
             #[cfg(target_os = "macos")]
             metal_timing: std::sync::OnceLock::new(),
+            vulkan_timing: std::sync::OnceLock::new(),
             fence_completed: std::sync::OnceLock::new(),
             readback_hub: std::sync::OnceLock::new(),
         }
@@ -517,6 +532,9 @@ impl<R: Rendering> Backend<R> {
         #[cfg(target_os = "macos")]
         if let Some(ring) = renderer.metal_timing_ring() {
             let _ = self.metal_timing.set(ring);
+        }
+        if let Some(ring) = renderer.vulkan_timing_ring() {
+            let _ = self.vulkan_timing.set(ring);
         }
         if let Some(fence_completed) = renderer.graphics_fence_completed_atomic() {
             let _ = self.fence_completed.set(fence_completed);
@@ -971,10 +989,13 @@ impl RenderBackend for GpuBackend {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    #[cfg(target_os = "macos")]
     fn gpu_frame_time_ns(&self, gpu_frame_id: u64) -> u64 {
+        #[cfg(target_os = "macos")]
+        if let Some(ring) = self.0.metal_timing.get() {
+            return ring.gpu_frame_time_ns(gpu_frame_id);
+        }
         self.0
-            .metal_timing
+            .vulkan_timing
             .get()
             .map_or(0, |ring| ring.gpu_frame_time_ns(gpu_frame_id))
     }

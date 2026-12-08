@@ -953,6 +953,8 @@ pub struct CompiledPrograms {
     /// Tiny placeholder WGSL shader module reused by native SPIR-V geometry/tessellation passes
     /// when calling `create_render_pipeline_native_stages`.
     native_placeholder: Option<wgpu::ShaderModule>,
+    /// Persistent Vulkan pipeline cache shared with the active device.
+    pipeline_cache: Option<Arc<super::vulkan_pipeline_cache::VulkanPipelineCache>>,
 }
 
 /// What a draw's uniform block is filled from.
@@ -1146,7 +1148,16 @@ impl CompiledPrograms {
             camera_cache: None,
             next_camera_id: 1,
             native_placeholder: None,
+            pipeline_cache: None,
         }
+    }
+
+    pub fn with_pipeline_cache(
+        mut self,
+        pipeline_cache: Option<Arc<super::vulkan_pipeline_cache::VulkanPipelineCache>>,
+    ) -> Self {
+        self.pipeline_cache = pipeline_cache;
+        self
     }
 
     /// Enumerate source keyword choices through the same compiler used for ordinary draws.
@@ -1671,6 +1682,7 @@ impl CompiledPrograms {
                 vertex_buffers,
                 gpu.program.native_fragment_outputs,
                 native,
+                self.pipeline_cache.as_deref(),
             )
             .ok_or_else(|| {
                 "the active graphics backend does not support native geometry/tessellation pipelines"
@@ -1734,6 +1746,7 @@ impl CompiledPrograms {
             key,
             vertex_buffers,
             super::pipelines::fragment_outputs(wgsl),
+            self.pipeline_cache.as_deref(),
         );
         gpu.pipelines.insert(key, pipeline.clone());
         gpu.last_pipelines[1] = gpu.last_pipelines[0].take();

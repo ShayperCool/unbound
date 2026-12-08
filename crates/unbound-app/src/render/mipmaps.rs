@@ -1,5 +1,7 @@
 //! GPU mip filtering, independent of a project's shaders and render pipeline.
+use crate::render::vulkan_pipeline_cache::VulkanPipelineCache;
 use rustc_hash::FxHashMap as HashMap;
+use std::sync::Arc;
 
 const FILTER: &str = r#"
 @group(0) @binding(0) var source: SOURCE_TYPE<f32>;
@@ -37,6 +39,7 @@ struct Vertex { @builtin(position) position: vec4<f32>, @location(0) @interpolat
 
 #[derive(Default)]
 pub struct Mipmaps {
+    pipeline_cache: Option<Arc<VulkanPipelineCache>>,
     pipelines: HashMap<(wgpu::TextureFormat, wgpu::MetalPackedFormat, bool), wgpu::RenderPipeline>,
     levels: HashMap<
         (
@@ -50,6 +53,13 @@ pub struct Mipmaps {
 }
 
 impl Mipmaps {
+    pub fn with_pipeline_cache(pipeline_cache: Option<Arc<VulkanPipelineCache>>) -> Self {
+        Self {
+            pipeline_cache,
+            ..Default::default()
+        }
+    }
+
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -138,7 +148,10 @@ impl Mipmaps {
                     depth_stencil: None,
                     multisample: Default::default(),
                     multiview_mask: None,
-                    cache: None,
+                    cache: self
+                        .pipeline_cache
+                        .as_deref()
+                        .map(VulkanPipelineCache::wgpu_cache_for_create),
                 };
                 if packed != wgpu::MetalPackedFormat::None {
                     device

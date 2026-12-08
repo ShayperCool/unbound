@@ -60,6 +60,7 @@ pub struct RenderResources {
     pub adapter_info: wgpu::AdapterInfo,
     pub adapter: wgpu::Adapter,
     pub instance: wgpu::Instance,
+    pub pipeline_cache: Option<std::sync::Arc<super::vulkan_pipeline_cache::VulkanPipelineCache>>,
 }
 
 /// The renderer's GPU device, made once by [`start`] before the game boots.
@@ -177,6 +178,8 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
 
     #[cfg(target_os = "macos")]
     super::metal_pso_cache::configure_device(&device);
+    let pipeline_cache =
+        super::vulkan_pipeline_cache::VulkanPipelineCache::open(&device, &adapter_info);
 
     tracing::debug!("configured wgpu adapter limits: {:#?}", device.limits());
     tracing::debug!("configured wgpu adapter features: {:#?}", device.features());
@@ -187,6 +190,7 @@ fn initialize_renderer(backends: wgpu::Backends) -> Option<RenderResources> {
         adapter_info,
         adapter,
         instance,
+        pipeline_cache,
     })
 }
 
