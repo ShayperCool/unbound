@@ -183,6 +183,7 @@ namespace UnityEngine.Tests
             Assert.Throws<ArgumentException>(() => gb.SetData(new List<NonBlittableWithBool> { new NonBlittableWithBool { Flag = true, Value = 1 } }));
             // Struct whose Marshal.SizeOf (8) disagrees with managed array stride (1) must be rejected.
             Assert.Throws<ArgumentException>(() => gb.SetData(new[] { new MarshaledSizeMismatch { Value = 1 } }));
+            Assert.Throws<ArgumentException>(() => gb.SetData(new List<MarshaledSizeMismatch> { new MarshaledSizeMismatch { Value = 1 } }));
             Assert.Throws<ArgumentException>(() => gb.GetData(new[] { new MarshaledSizeMismatch { Value = 1 } }));
 
             // Bounds and overflow checks
@@ -450,30 +451,30 @@ namespace UnityEngine.Tests
 
             var source = AudioClip.FromImport("shared-owner", "SharedOwner");
             m_Objects.Add(source);
-            // Make an independent unloaded clone first, then load source and make a clone sharing source's status.
-            var otherClone = Object.Instantiate(source);
-            m_Objects.Add(otherClone);
+            // Make an independent non-persistent clone while source is unloaded so ownerClone owns its own ClipLoadStatus.
+            var ownerClone = Object.Instantiate(source);
+            m_Objects.Add(ownerClone);
 
-            Assert.True(source.LoadAudioData());
-            var sharedClone = Object.Instantiate(source);
+            Assert.True(ownerClone.LoadAudioData());
+            // Cloning a loaded clip shares ownerClone's ClipLoadStatus with sharedClone.
+            var sharedClone = Object.Instantiate(ownerClone);
             m_Objects.Add(sharedClone);
             Assert.True(sharedClone.SetData(new[] { 0.8f, 0.9f }, 0));
 
-            // Destroy an owner of the shared status (clone2 created from a loaded clone, or source).
-            var sharedClone2 = Object.Instantiate(sharedClone);
-            m_Objects.Add(sharedClone2);
-            Object.DestroyImmediate(sharedClone);
+            // Destroy ownerClone (the actual owner of the shared ClipLoadStatus) while sharedClone is still alive.
+            Object.DestroyImmediate(ownerClone);
 
-            // Unloading the unrelated clone must NOT unload native PCM while sharedClone2 still holds the shared status.
-            Assert.True(otherClone.UnloadAudioData());
-            Assert.Equal(16L, m_Audio.ClipSampleBytes(sharedClone2.m_Handle));
+            // Unloading the unrelated source must NOT unload native PCM while sharedClone still holds the shared status.
+            Assert.True(source.UnloadAudioData());
+            Assert.Equal(16L, m_Audio.ClipSampleBytes(sharedClone.m_Handle));
             var read = new float[2];
-            Assert.True(sharedClone2.GetData(read, 0));
+            Assert.True(sharedClone.GetData(read, 0));
             Assert.Equal(new[] { 0.8f, 0.9f }, read);
 
-            // Once sharedClone2 and source both unload, PCM is released.
+            // Once sharedClone is also destroyed, ActiveLoadedStatuses drops to 0 and UnloadAudioData frees PCM.
+            Object.DestroyImmediate(sharedClone);
             Assert.True(source.UnloadAudioData());
-            Assert.Equal(0L, m_Audio.ClipSampleBytes(sharedClone2.m_Handle));
+            Assert.Equal(0L, m_Audio.ClipSampleBytes(source.m_Handle));
         }
 
         [Fact]

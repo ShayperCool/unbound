@@ -1835,7 +1835,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let mut cache = s.models.lock().unwrap();
             cache.mark_mesh_uploaded(guid, r.index);
             if cache.is_empty() {
-                s.models_non_empty.store(false, Ordering::Relaxed);
+                s.models_non_empty.store(false, Ordering::Release);
             }
             Ok("{}".to_string())
         }
@@ -2336,7 +2336,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 let mut cache = s.models.lock().unwrap();
                 cache.invalidate(guid);
                 if cache.is_empty() {
-                    s.models_non_empty.store(false, Ordering::Relaxed);
+                    s.models_non_empty.store(false, Ordering::Release);
                 }
             }
             s.loader.invalidate(Some(guid));
@@ -2358,7 +2358,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 let mut cache = s.models.lock().unwrap();
                 cache.invalidate(guid);
                 if cache.is_empty() {
-                    s.models_non_empty.store(false, Ordering::Relaxed);
+                    s.models_non_empty.store(false, Ordering::Release);
                 }
             }
             s.loader.invalidate(Some(guid));

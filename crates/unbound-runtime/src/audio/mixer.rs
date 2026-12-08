@@ -1812,7 +1812,7 @@ pub struct Mixer {
     /// Lossless bit-exact 16-bit PCM storage for hydrated backed clips whose samples round-trip
     /// identically through `i16` (`clip.samples` stays empty while resident here, halving RAM).
     clip_pcm16: HashMap<u64, Vec<i16>>,
-    /// Backing import key (asset GUID or `bundle:...`) for clips whose PCM can be loaded lazily
+    /// Backing asset GUID for project clips whose PCM can be loaded lazily
     /// and freed on `UnloadAudioData()` or stream completion.
     clip_backings: HashMap<u64, String>,
     sources: HashMap<u64, Source>,
@@ -2553,7 +2553,7 @@ impl Mixer {
         })
     }
 
-    /// Returns the backing import key when `handle` is an asset/bundle clip whose PCM samples
+    /// Returns the backing asset GUID when `handle` is an asset clip whose PCM samples
     /// are currently unloaded and non-empty in metadata.
     pub fn clip_backing_if_unloaded(&self, handle: u64) -> Option<String> {
         let clip = self.clips.get(&handle)?;
