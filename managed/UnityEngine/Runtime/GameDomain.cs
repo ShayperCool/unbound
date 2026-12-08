@@ -1162,9 +1162,9 @@ namespace Unbound.Runtime
                     if (path == null || (path.Length > 0 && !File.Exists(path)))
                     {
                         var image = PeImage.MakePortable(original);
-                        var symbols = game.Pdb != null && File.Exists(game.Pdb) ? File.ReadAllBytes(game.Pdb) : null;
+                        var pdbBytes = game.Pdb != null && File.Exists(game.Pdb) ? File.ReadAllBytes(game.Pdb) : null;
                         using var adapting = new PluginScope(game.PluginGuid != null);
-                        if (ImageFilter != null) (image, symbols) = ImageFilter(image, symbols);
+                        if (ImageFilter != null) (image, pdbBytes) = ImageFilter(image, pdbBytes);
                         // Script assemblies load from a file named as Unity names it (the Test Framework
                         // matches Assembly.Location's file name with the compiled assemblies').
                         var fileName = game.PluginGuid == null ? game.Name + ".dll" : Path.GetFileName(game.Dll);
@@ -1172,10 +1172,10 @@ namespace Unbound.Runtime
                             ? "" : Path.Combine(adapted, Hash(image, ""), fileName);
                         if (path.Length > 0 && !File.Exists(path))
                         {
-                            // The symbols go under the name the image's debug directory gives, where
-                            // the runtime looks for them: stack traces then show the game's lines.
-                            var pdbName = symbols == null ? null : PeImage.PdbName(image);
-                            if (pdbName != null) WriteAtomically(Path.Combine(Path.GetDirectoryName(path), pdbName), symbols);
+                            // The PDB goes under the name the image's debug directory gives, where
+                            // the runtime looks for it: stack traces then show the game's lines.
+                            var pdbName = pdbBytes == null ? null : PeImage.PdbName(image);
+                            if (pdbName != null) WriteAtomically(Path.Combine(Path.GetDirectoryName(path), pdbName), pdbBytes);
                             WriteAtomically(path, image);
                         }
                         WriteAtomically(record, System.Text.Encoding.UTF8.GetBytes(path));
