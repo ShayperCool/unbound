@@ -648,8 +648,7 @@ namespace Unbound.Runtime
                 if (clip != null && clip.m_LoadState == AudioDataLoadState.Loading) clip.CompleteBackgroundLoad();
             }
             s_Loading.Clear();
-            lock (s_PendingUnloads) s_PendingUnloads.Clear();
-            s_DrainUnloads.Clear();
+            FlushPendingUnloads();
 
             var previousListenerPose = s_HearingPose;
             bool hearingInFixedStep = false;

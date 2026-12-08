@@ -181,17 +181,33 @@ namespace Unbound.Runtime
         internal override bool LoadClipData(ulong handle)
         {
             if (handle == 0 || !Native.IsReady) return false;
-            var json = Native.Call("audio-load-clip", "{\"handle\":" + handle + "}");
-            using var doc = JsonDocument.Parse(json);
-            return doc.RootElement.TryGetProperty("ok", out var ok) && ok.GetBoolean();
+            try
+            {
+                var json = Native.Call("audio-load-clip", "{\"handle\":" + handle + "}");
+                using var doc = JsonDocument.Parse(json);
+                return doc.RootElement.TryGetProperty("ok", out var ok) && ok.GetBoolean();
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"Unbound: failed to load audio clip data (handle {handle}): {e.Message}");
+                return false;
+            }
         }
 
         internal override bool UnloadClipData(ulong handle)
         {
             if (handle == 0 || !Native.IsReady) return false;
-            var json = Native.Call("audio-unload-clip", "{\"handle\":" + handle + "}");
-            using var doc = JsonDocument.Parse(json);
-            return doc.RootElement.TryGetProperty("unloaded", out var unloaded) && unloaded.GetBoolean();
+            try
+            {
+                var json = Native.Call("audio-unload-clip", "{\"handle\":" + handle + "}");
+                using var doc = JsonDocument.Parse(json);
+                return doc.RootElement.TryGetProperty("unloaded", out var unloaded) && unloaded.GetBoolean();
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"Unbound: failed to unload audio clip data (handle {handle}): {e.Message}");
+                return false;
+            }
         }
 
         internal override bool DecodeClip(ulong handle, ReadOnlySpan<byte> data, int audioType, bool headerOnly, out AudioClipInfo info)

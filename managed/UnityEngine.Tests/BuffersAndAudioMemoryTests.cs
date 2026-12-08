@@ -60,6 +60,13 @@ namespace UnityEngine.Tests
             public int Value;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct MarshaledSizeMismatch
+        {
+            [MarshalAs(UnmanagedType.I8)]
+            public byte Value;
+        }
+
         [Fact]
         public void GraphicsBufferAndComputeBufferSetDataAllocateZeroBytesPerCall()
         {
@@ -174,6 +181,9 @@ namespace UnityEngine.Tests
             Assert.Throws<ArgumentException>(() => gb.SetData(new List<NonBlittableWithRef> { new NonBlittableWithRef { Label = "x", Value = 1 } }));
             Assert.Throws<ArgumentException>(() => gb.SetData(new[] { new NonBlittableWithBool { Flag = true, Value = 1 } }));
             Assert.Throws<ArgumentException>(() => gb.SetData(new List<NonBlittableWithBool> { new NonBlittableWithBool { Flag = true, Value = 1 } }));
+            // Struct whose Marshal.SizeOf (8) disagrees with managed array stride (1) must be rejected.
+            Assert.Throws<ArgumentException>(() => gb.SetData(new[] { new MarshaledSizeMismatch { Value = 1 } }));
+            Assert.Throws<ArgumentException>(() => gb.GetData(new[] { new MarshaledSizeMismatch { Value = 1 } }));
 
             // Bounds and overflow checks
             var ints = new int[4];
@@ -378,6 +388,92 @@ namespace UnityEngine.Tests
             AudioSystem.Update();
             Assert.Equal(AudioDataLoadState.Loaded, clip.loadState);
             Assert.Equal((long)pcm.Length * sizeof(float), m_Audio.ClipSampleBytes(clip.m_Handle));
+        }
+
+        [Fact]
+        public void StreamCompletionQueuedBeforeAudioSystemUpdateStillUnloadsPcm()
+        {
+            var cfg = AudioSettings.GetConfiguration();
+            cfg.speakerMode = AudioSpeakerMode.Prologic;
+            Assert.True(AudioSettings.Reset(cfg));
+
+            var pcm = new float[36_000 * 4];
+            Array.Fill(pcm, 0.25f);
+            m_Audio.Assets["pre-update-stream"] = (new AudioClipInfo
+            {
+                Frames = 36_000,
+                Channels = 4,
+                Frequency = 48_000,
+                LoadType = (int)AudioClipLoadType.CompressedInMemory,
+                CompressionFormat = (int)AudioCompressionFormat.Vorbis,
+                Preload = 1,
+            }, pcm);
+
+            var clip = AudioClip.FromImport("pre-update-stream", "PreUpdateStream");
+            m_Objects.Add(clip);
+            var go = new GameObject("PreUpdateStreamer");
+            m_Objects.Add(go);
+            var source = go.AddComponent<AudioSource>();
+            source.clip = clip;
+            source.spatialBlend = 0f;
+            source.Play();
+            Assert.Equal((long)pcm.Length * sizeof(float), m_Audio.ClipSampleBytes(clip.m_Handle));
+
+            // Updating spatialBlend on a 4ch Prologic stream triggers UpdateSource rejection ->
+            // ReleaseStreamBufferForToken BEFORE AudioSystem.Update() runs; Update() must flush
+            // rather than discard s_PendingUnloads.
+            source.spatialBlend = 1f;
+            source.Flush();
+            if (Compat.StreamingClipBufferLifetimeMeasured)
+            {
+                Assert.Equal(AudioDataLoadState.Unloaded, clip.loadState);
+                Assert.Equal((long)pcm.Length * sizeof(float), m_Audio.ClipSampleBytes(clip.m_Handle));
+            }
+            AudioSystem.Update();
+            if (Compat.StreamingClipBufferLifetimeMeasured)
+                Assert.Equal(0L, m_Audio.ClipSampleBytes(clip.m_Handle));
+        }
+
+        [Fact]
+        public void DestroyingSharedLoadStatusOwnerPreservesActiveStatusCountForLivingClone()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var original = new[] { 0.1f, 0.2f, 0.3f, 0.4f };
+            m_Audio.Assets["shared-owner"] = (new AudioClipInfo
+            {
+                Frames = 4,
+                Channels = 1,
+                Frequency = 44_100,
+                LoadType = (int)AudioClipLoadType.DecompressOnLoad,
+                Preload = 0,
+            }, original);
+
+            var source = AudioClip.FromImport("shared-owner", "SharedOwner");
+            m_Objects.Add(source);
+            // Make an independent unloaded clone first, then load source and make a clone sharing source's status.
+            var otherClone = Object.Instantiate(source);
+            m_Objects.Add(otherClone);
+
+            Assert.True(source.LoadAudioData());
+            var sharedClone = Object.Instantiate(source);
+            m_Objects.Add(sharedClone);
+            Assert.True(sharedClone.SetData(new[] { 0.8f, 0.9f }, 0));
+
+            // Destroy an owner of the shared status (clone2 created from a loaded clone, or source).
+            var sharedClone2 = Object.Instantiate(sharedClone);
+            m_Objects.Add(sharedClone2);
+            Object.DestroyImmediate(sharedClone);
+
+            // Unloading the unrelated clone must NOT unload native PCM while sharedClone2 still holds the shared status.
+            Assert.True(otherClone.UnloadAudioData());
+            Assert.Equal(16L, m_Audio.ClipSampleBytes(sharedClone2.m_Handle));
+            var read = new float[2];
+            Assert.True(sharedClone2.GetData(read, 0));
+            Assert.Equal(new[] { 0.8f, 0.9f }, read);
+
+            // Once sharedClone2 and source both unload, PCM is released.
+            Assert.True(source.UnloadAudioData());
+            Assert.Equal(0L, m_Audio.ClipSampleBytes(sharedClone2.m_Handle));
         }
 
         [Fact]

@@ -197,7 +197,9 @@ impl ModelCache {
     fn mark_mesh_uploaded(&mut self, guid: Guid, index: usize) -> bool {
         let should_evict = if let Some(entry) = self.entries.get_mut(&guid) {
             entry.last_used_at = Instant::now();
-            entry.uploaded_meshes.insert(index);
+            if index < entry.model.meshes.len() {
+                entry.uploaded_meshes.insert(index);
+            }
             !entry.model.meshes.is_empty()
                 && entry.uploaded_meshes.len() >= entry.model.meshes.len()
         } else {
@@ -291,23 +293,28 @@ fn estimate_model_bytes(model: &unbound_assets::ImportedModel) -> usize {
                 + nc.rotation_slopes.capacity() * size_of::<([f32; 4], [f32; 4])>()
                 + nc.scale_slopes.capacity() * size_of::<([f32; 3], [f32; 3])>();
         }
+        for fc in &clip.floats {
+            bytes += fc.path.capacity()
+                + fc.attribute.capacity()
+                + fc.keys.capacity() * size_of::<(f32, [f32; 1])>();
+        }
     }
     bytes
 }
 
 /// Evicts idle cached `ImportedModel` entries when no model has been accessed recently.
-/// Fast-paths with a single relaxed atomic load when the cache is already empty.
+/// Fast-paths with a single acquire atomic load when the cache is already empty.
 pub(crate) fn maybe_trim_idle_models() {
     let Some(s) = STATE.get() else {
         return;
     };
-    if !s.models_non_empty.load(Ordering::Relaxed) {
+    if !s.models_non_empty.load(Ordering::Acquire) {
         return;
     }
     if let Ok(mut cache) = s.models.try_lock() {
         cache.trim_if_idle(Duration::from_secs(MODEL_CACHE_IDLE_SECS));
         if cache.is_empty() {
-            s.models_non_empty.store(false, Ordering::Relaxed);
+            s.models_non_empty.store(false, Ordering::Release);
         }
     }
 }
@@ -3205,8 +3212,11 @@ fn imported_model(guid: Guid) -> Result<Arc<unbound_assets::ImportedModel>> {
             );
         }
     }
-    s.models.lock().unwrap().insert(guid, model.clone());
-    s.models_non_empty.store(true, Ordering::Relaxed);
+    {
+        let mut cache = s.models.lock().unwrap();
+        cache.insert(guid, model.clone());
+        s.models_non_empty.store(true, Ordering::Release);
+    }
     Ok(model)
 }
 
@@ -4637,6 +4647,8 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
     if guid.starts_with("bundle:") {
         // A player clip of an AssetBundle: its properties are the managed side's to read; the
         // managed key ends in BUNDLE_AMBISONIC_SUFFIX when the clip is ambisonic.
+        // Keep AssetBundle clips resident (with lossless i16 compaction) so calling
+        // AssetBundle.Unload(false) after loading the clip never breaks later playback or GetData.
         let (key, ambisonic) = split_bundle_audio_key(guid);
         let decoded = crate::bundles::audio(key)?;
         let frames = decoded.samples.len() / decoded.channels.max(1);
@@ -4647,12 +4659,10 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
             ambisonic: ambisonic as i32,
             ..Default::default()
         };
+        let pcm = crate::audio::mixer::prepare_clip_pcm(decoded.samples);
         let mut clip = crate::audio::Clip::unloaded(decoded.channels, decoded.rate, frames);
         clip.ambisonic = ambisonic;
-        drop(decoded);
-        s.audio
-            .mixer()
-            .add_backed_clip(handle, clip, guid.to_string());
+        s.audio.mixer().add_clip_pcm(handle, clip, pcm);
         return Ok(info);
     }
     let parsed_guid = Guid::parse(guid).context("bad guid")?;
@@ -4700,35 +4710,37 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
     Ok(info)
 }
 
-/// Hydrates the decoded PCM samples of a backed clip on demand, doing disk/cache decoding outside
-/// the mixer lock so the audio render thread is never stalled by I/O.
+/// Hydrates the decoded PCM samples of a backed clip on demand, doing disk/cache decoding,
+/// lossless 16-bit compaction, and any buffer deallocation outside the mixer lock so the audio
+/// render thread is never stalled.
 pub fn load_audio_clip_data(handle: u64) -> Result<bool> {
     let s = state();
     let backing = s.audio.mixer().clip_backing_if_unloaded(handle);
     let Some(backing) = backing else {
         return Ok(true);
     };
-    let samples = if backing.starts_with("bundle:") {
-        let (key, _) = split_bundle_audio_key(&backing);
-        crate::bundles::audio(key)?.samples
-    } else {
-        let parsed_guid = Guid::parse(&backing).context("bad guid")?;
-        let db = s.db();
-        let asset = db.by_guid(parsed_guid).context("no such asset")?;
-        let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
-        let importer = s.audio_importer.read().unwrap().clone();
-        let imported = s.imports.get_or_import(&importer, &asset.file, &meta)?;
-        match Arc::try_unwrap(imported) {
-            Ok(owned) => owned.samples,
-            Err(shared) => shared.samples.clone(),
-        }
+    let parsed_guid = Guid::parse(&backing).context("bad guid")?;
+    let db = s.db();
+    let asset = db.by_guid(parsed_guid).context("no such asset")?;
+    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+    let importer = s.audio_importer.read().unwrap().clone();
+    let imported = s.imports.get_or_import(&importer, &asset.file, &meta)?;
+    let samples = match Arc::try_unwrap(imported) {
+        Ok(owned) => owned.samples,
+        Err(shared) => shared.samples.clone(),
     };
-    Ok(s.audio.mixer().set_clip_samples(handle, samples))
+    let pcm = crate::audio::mixer::prepare_clip_pcm(samples);
+    let (installed, displaced) = s.audio.mixer().set_clip_pcm(handle, pcm);
+    drop(displaced);
+    Ok(installed)
 }
 
-/// Releases decoded PCM samples of an unused backed clip.
+/// Releases decoded PCM samples of an unused backed clip, dropping the freed buffer outside the
+/// mixer lock.
 pub fn unload_audio_clip_data(handle: u64) -> bool {
-    state().audio.mixer().unload_clip_samples(handle)
+    let (unloaded, freed) = state().audio.mixer().unload_clip_samples(handle);
+    drop(freed);
+    unloaded
 }
 
 /// The GPU texels of an imported RGBA8 texture that keeps one channel
@@ -7168,6 +7180,10 @@ mod tests {
         assert!(cache.get(g1).is_some(), "MRU entry g1 must remain");
         assert!(cache.get(g3).is_some(), "newly inserted g3 must remain");
         assert!(cache.stats().1 <= budget);
+
+        // Out-of-bounds mesh indices must not trigger premature eviction.
+        assert!(!cache.mark_mesh_uploaded(g1, 99));
+        assert!(cache.get(g1).is_some());
 
         // Uploading mesh 0 of 2 keeps g1; uploading mesh 1 evicts g1 immediately.
         assert!(!cache.mark_mesh_uploaded(g1, 0));

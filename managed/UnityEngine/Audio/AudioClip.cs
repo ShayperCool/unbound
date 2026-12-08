@@ -71,12 +71,25 @@ namespace UnityEngine
         {
             internal AudioDataLoadState State = AudioDataLoadState.Unloaded;
             internal bool CountedAsLoaded;
+            internal int Holders = 1;
         }
         ClipLoadStatus m_LoadStatus { get => m_State.m_LoadStatus; set => m_State.m_LoadStatus = value; }
         bool m_OwnsLoadStatus { get => m_State.m_OwnsLoadStatus; set => m_State.m_OwnsLoadStatus = value; }
         bool m_CloneAwaitingLoadRequest { get => m_State.m_CloneAwaitingLoadRequest; set => m_State.m_CloneAwaitingLoadRequest = value; }
         bool m_PendingBackgroundHydrate { get => m_State.m_PendingBackgroundHydrate; set => m_State.m_PendingBackgroundHydrate = value; }
         internal AudioDataLoadState m_LoadState { get => m_LoadStatus.State; set => SetLoadState(value); }
+
+        void ReleaseLoadStatus()
+        {
+            var status = m_LoadStatus;
+            if (status == null) return;
+            if (System.Threading.Interlocked.Decrement(ref status.Holders) == 0 && status.CountedAsLoaded)
+            {
+                status.CountedAsLoaded = false;
+                if (m_SharedData != null)
+                    System.Threading.Interlocked.Decrement(ref m_SharedData.ActiveLoadedStatuses);
+            }
+        }
 
         void SetLoadState(AudioDataLoadState next)
         {
@@ -668,11 +681,7 @@ namespace UnityEngine
             {
                 // Reset starts each object's new load request independently of its earlier
                 // loaded-resource status. The decoded resource is still shared.
-                if (m_OwnsLoadStatus && m_LoadStatus.CountedAsLoaded)
-                {
-                    m_LoadStatus.CountedAsLoaded = false;
-                    System.Threading.Interlocked.Decrement(ref m_SharedData.ActiveLoadedStatuses);
-                }
+                ReleaseLoadStatus();
                 m_LoadStatus = new ClipLoadStatus();
                 m_OwnsLoadStatus = true;
                 m_CloneAwaitingLoadRequest = false;
@@ -741,11 +750,7 @@ namespace UnityEngine
             s_WithCallbacks.TryRemove(m_Handle, out _);
             if (m_SharedData != null)
             {
-                if (m_OwnsLoadStatus && m_LoadStatus.CountedAsLoaded)
-                {
-                    m_LoadStatus.CountedAsLoaded = false;
-                    System.Threading.Interlocked.Decrement(ref m_SharedData.ActiveLoadedStatuses);
-                }
+                ReleaseLoadStatus();
                 if (IsPersistentAsset) m_SharedData.NeedsReload = true;
                 if (System.Threading.Interlocked.Decrement(ref m_SharedData.References) == 0)
                     m_SharedData.Backend.ReleaseClip(m_SharedData.Handle);

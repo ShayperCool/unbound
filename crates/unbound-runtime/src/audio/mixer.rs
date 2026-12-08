@@ -604,18 +604,30 @@ fn f32_to_exact_pcm16(sample: f32) -> Option<i16> {
     }
 }
 
-/// Compacts `samples` to 16-bit PCM iff every single sample round-trips bit-identically through
-/// `i16`, halving PCM memory with zero precision loss. Returns `None` on the first non-exact
-/// sample so 24-bit, float, or compressed float-decoded clips keep full `f32` storage.
-fn try_compact_pcm16(samples: &[f32]) -> Option<Vec<i16>> {
+/// Prepared PCM storage for a clip, compacted outside the mixer lock so audio rendering is
+/// never stalled by scanning, allocation, or deallocation.
+pub enum PreparedClipPcm {
+    Empty,
+    F32(Vec<f32>),
+    I16(Vec<i16>),
+}
+
+/// Validates and compacts `samples` into bit-exact 16-bit PCM iff every sample round-trips
+/// bit-identically through `i16`. Probes all samples before allocating `Vec<i16>` so non-16-bit
+/// clips never allocate a transient buffer.
+pub fn prepare_clip_pcm(samples: Vec<f32>) -> PreparedClipPcm {
     if samples.is_empty() {
-        return None;
+        return PreparedClipPcm::Empty;
     }
-    let mut compact = Vec::with_capacity(samples.len());
-    for &s in samples {
-        compact.push(f32_to_exact_pcm16(s)?);
+    if samples.iter().all(|&s| f32_to_exact_pcm16(s).is_some()) {
+        let mut compact = Vec::with_capacity(samples.len());
+        for &s in &samples {
+            compact.push(f32_to_exact_pcm16(s).unwrap());
+        }
+        PreparedClipPcm::I16(compact)
+    } else {
+        PreparedClipPcm::F32(samples)
     }
-    Some(compact)
 }
 
 /// An AudioSource's parameters (a copy of its packet with the curves).
@@ -2462,8 +2474,31 @@ impl Mixer {
         self.clips.insert(handle, clip);
     }
 
-    /// Registers a clip backed by an imported asset or bundle key whose PCM can be hydrated on
-    /// demand and released via [`Self::unload_clip_samples`].
+    /// Registers an unbacked clip (such as an AssetBundle clip that must stay resident even after
+    /// `AssetBundle.Unload(false)` closes the archive) with pre-compacted PCM.
+    pub fn add_clip_pcm(&mut self, handle: u64, mut clip: Clip, pcm: PreparedClipPcm) {
+        self.clip_backings.remove(&handle);
+        match pcm {
+            PreparedClipPcm::Empty => {
+                self.clip_pcm16.remove(&handle);
+                clip.samples = Vec::new();
+            }
+            PreparedClipPcm::F32(samples) => {
+                self.clip_pcm16.remove(&handle);
+                clip.frames = samples.len() / clip.channels.max(1);
+                clip.samples = samples;
+            }
+            PreparedClipPcm::I16(samples) => {
+                clip.frames = samples.len() / clip.channels.max(1);
+                clip.samples = Vec::new();
+                self.clip_pcm16.insert(handle, samples);
+            }
+        }
+        self.clips.insert(handle, clip);
+    }
+
+    /// Registers a clip backed by an imported asset key whose PCM can be hydrated on demand and
+    /// released via [`Self::unload_clip_samples`].
     pub fn add_backed_clip(&mut self, handle: u64, clip: Clip, backing: String) {
         self.clip_pcm16.remove(&handle);
         self.clip_backings.insert(handle, backing);
@@ -2529,46 +2564,68 @@ impl Mixer {
         self.clip_backings.get(&handle).cloned()
     }
 
-    /// Populates decoded PCM samples for a previously unloaded clip without overwriting samples
-    /// that are already resident (preserving any `AudioClip.SetData` modifications). Uses
-    /// bit-exact 16-bit PCM compaction when every sample round-trips identically through `i16`.
-    pub fn set_clip_samples(&mut self, handle: u64, samples: Vec<f32>) -> bool {
+    /// Installs pre-compacted PCM samples for a previously unloaded clip without overwriting
+    /// samples that are already resident (preserving any `AudioClip.SetData` modifications).
+    /// Returns `(installed_or_resident, displaced_pcm)` so any dropped buffer can be freed
+    /// outside the mixer lock.
+    pub fn set_clip_pcm(
+        &mut self,
+        handle: u64,
+        pcm: PreparedClipPcm,
+    ) -> (bool, Option<PreparedClipPcm>) {
         let Some(clip) = self.clips.get_mut(&handle) else {
-            return false;
+            return (false, Some(pcm));
         };
         let has_pcm16 = self.clip_pcm16.get(&handle).is_some_and(|s| !s.is_empty());
         if !clip.samples.is_empty() || has_pcm16 {
-            return true;
+            return (true, Some(pcm));
         }
         let channels = clip.channels.max(1);
-        clip.frames = samples.len() / channels;
-        if let Some(compact) = try_compact_pcm16(&samples) {
-            clip.samples = Vec::new();
-            self.clip_pcm16.insert(handle, compact);
-        } else {
-            self.clip_pcm16.remove(&handle);
-            clip.samples = samples;
+        match pcm {
+            PreparedClipPcm::Empty => {
+                clip.frames = 0;
+                clip.samples = Vec::new();
+                self.clip_pcm16.remove(&handle);
+            }
+            PreparedClipPcm::F32(samples) => {
+                clip.frames = samples.len() / channels;
+                self.clip_pcm16.remove(&handle);
+                clip.samples = samples;
+            }
+            PreparedClipPcm::I16(samples) => {
+                clip.frames = samples.len() / channels;
+                clip.samples = Vec::new();
+                self.clip_pcm16.insert(handle, samples);
+            }
         }
-        true
+        (true, None)
+    }
+
+    /// Convenience wrapper around [`Self::set_clip_pcm`] that prepares PCM and installs it.
+    pub fn set_clip_samples(&mut self, handle: u64, samples: Vec<f32>) -> bool {
+        self.set_clip_pcm(handle, prepare_clip_pcm(samples)).0
     }
 
     /// Releases the decoded PCM buffer of a backed clip when no active voice is playing it.
-    /// Returns `true` if PCM memory was freed (or was already unloaded while unused).
-    pub fn unload_clip_samples(&mut self, handle: u64) -> bool {
+    /// Returns `(unloaded, freed_pcm)` so callers can drop the freed buffer outside the mixer lock.
+    pub fn unload_clip_samples(&mut self, handle: u64) -> (bool, Option<PreparedClipPcm>) {
         if self.is_clip_in_use(handle) {
-            return false;
+            return (false, None);
         }
         if !self.clip_backings.contains_key(&handle) {
-            return false;
+            return (false, None);
         }
         let Some(clip) = self.clips.get_mut(&handle) else {
-            return false;
+            return (false, None);
         };
         if !clip.samples.is_empty() {
-            clip.samples = Vec::new();
+            let old = std::mem::take(&mut clip.samples);
+            return (true, Some(PreparedClipPcm::F32(old)));
         }
-        self.clip_pcm16.remove(&handle);
-        true
+        if let Some(old) = self.clip_pcm16.remove(&handle) {
+            return (true, Some(PreparedClipPcm::I16(old)));
+        }
+        (true, None)
     }
 
     /// `GetData`/`SetData`: `data.len()` samples from frame `offset` on, wrapping around the end
@@ -14312,7 +14369,7 @@ mod tests {
         source_with(&mut m, 1, 10, |_| {});
         play(&mut m, 1, command::PLAY, 0.0);
         assert!(m.is_clip_in_use(10));
-        assert!(!m.unload_clip_samples(10));
+        assert!(!m.unload_clip_samples(10).0);
         assert_eq!(m.clip_memory(), (1, 2048 * std::mem::size_of::<f32>()));
 
         // After Stop, unload frees PCM memory back to 0 while keeping metadata & backing key.
@@ -14324,19 +14381,66 @@ mod tests {
             },
         );
         assert!(!m.is_clip_in_use(10));
-        assert!(m.unload_clip_samples(10));
+        assert!(m.unload_clip_samples(10).0);
         assert_eq!(m.clip_memory(), (1, 0));
         assert_eq!(m.clip(10).unwrap().frames, 1024);
         assert_eq!(m.clip_backing_if_unloaded(10).as_deref(), Some("guid-a"));
 
         // User-created (non-backed) clips never unload via unload_clip_samples.
         m.add_clip(11, Clip::new(1, 48_000, vec![0.25; 512]));
-        assert!(!m.unload_clip_samples(11));
+        assert!(!m.unload_clip_samples(11).0);
         assert_eq!(m.clip_memory(), (2, 512 * std::mem::size_of::<f32>()));
+
+        // Unbacked AssetBundle clips added via add_clip_pcm stay resident across unload_clip_samples.
+        let bundle_pcm = prepare_clip_pcm(vec![0.25; 256]);
+        m.add_clip_pcm(12, Clip::unloaded(1, 48_000, 256), bundle_pcm);
+        assert!(!m.unload_clip_samples(12).0);
+        assert_eq!(
+            m.clip_memory(),
+            (
+                3,
+                512 * std::mem::size_of::<f32>() + 256 * std::mem::size_of::<i16>()
+            )
+        );
 
         // release_clip clears both clip and backing key.
         m.release_clip(10);
         assert!(m.clip_backing_if_unloaded(10).is_none());
+    }
+
+    #[test]
+    fn prepare_clip_pcm_handles_boundary_values_without_loss() {
+        // Exact i16 boundaries: i16::MIN (-1.0), 0.0, i16::MAX (32767/32768).
+        let exact = vec![
+            (i16::MIN as f32) / 32768.0,
+            0.0f32,
+            (i16::MAX as f32) / 32768.0,
+        ];
+        match prepare_clip_pcm(exact.clone()) {
+            PreparedClipPcm::I16(v) => assert_eq!(v, vec![i16::MIN, 0, i16::MAX]),
+            _ => panic!("expected exact i16 compaction"),
+        }
+        // Values that do not round-trip bit-identically must stay F32.
+        for non_exact in [
+            -0.0f32,
+            1.0f32,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.3f32,
+        ] {
+            assert!(
+                matches!(
+                    prepare_clip_pcm(vec![0.0, non_exact]),
+                    PreparedClipPcm::F32(_)
+                ),
+                "expected F32 fallback for {non_exact:?}"
+            );
+        }
+        assert!(matches!(
+            prepare_clip_pcm(Vec::new()),
+            PreparedClipPcm::Empty
+        ));
     }
 
     #[test]
@@ -14392,7 +14496,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(m.unload_clip_samples(1));
+        assert!(m.unload_clip_samples(1).0);
         assert_eq!(m.clip_memory(), (1, 0));
     }
 }

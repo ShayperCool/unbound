@@ -52,6 +52,7 @@ namespace UnityEngine
                     && (!Compat.StreamingClipBufferLifetimeMeasured || !UsesAssetStreamBuffer);
                 if (sharesLoadStatus && loadState == AudioDataLoadState.Loaded)
                 {
+                    System.Threading.Interlocked.Increment(ref m_LoadStatus.Holders);
                     copy.m_LoadStatus = m_LoadStatus;
                     copy.m_OwnsLoadStatus = false;
                     copy.m_CloneAwaitingLoadRequest = !m_PreloadAudioData;

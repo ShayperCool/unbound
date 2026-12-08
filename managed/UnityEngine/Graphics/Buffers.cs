@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -132,7 +131,9 @@ namespace Unbound.Runtime
             return true;
         }
 
-        static readonly ConcurrentDictionary<Type, int> s_BlittableElementSizes = new();
+        /// <summary>Weak-keyed cache of blittable array element sizes (&lt; 0 when non-blittable)
+        /// so collectible game-domain types are not pinned across domain reloads.</summary>
+        static readonly ConditionalWeakTable<Type, StrongBox<int>> s_BlittableElementSizes = new();
 
         static int ComputeBlittableElementSize(Type element)
         {
@@ -141,9 +142,11 @@ namespace Unbound.Runtime
             if (!UnsafeUtility.IsBlittable(element)) return -1;
             try
             {
-                return element.IsEnum
+                int marshaled = element.IsEnum
                     ? Marshal.SizeOf(Enum.GetUnderlyingType(element))
                     : Marshal.SizeOf(element);
+                int managed = UnsafeUtility.SizeOf(element);
+                return marshaled == managed ? marshaled : -1;
             }
             catch (ArgumentException)
             {
@@ -157,10 +160,14 @@ namespace Unbound.Runtime
             var element = data.GetType().GetElementType();
             if (element == null || (!element.IsPrimitive && !element.IsValueType))
                 throw new ArgumentException($"Array passed to {apiLabel} must be blittable. {element} is not blittable.");
-            int size = s_BlittableElementSizes.GetOrAdd(element, static t => ComputeBlittableElementSize(t));
-            if (size < 0)
+            if (!s_BlittableElementSizes.TryGetValue(element, out var cached))
+            {
+                cached = new StrongBox<int>(ComputeBlittableElementSize(element));
+                s_BlittableElementSizes.AddOrUpdate(element, cached);
+            }
+            if (cached.Value < 0)
                 throw new ArgumentException($"Array passed to {apiLabel} must be blittable. {element} is not blittable.");
-            return size;
+            return cached.Value;
         }
 
         static class BlittableListElement<T> where T : struct
