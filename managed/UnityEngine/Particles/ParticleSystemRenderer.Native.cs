@@ -1,0 +1,773 @@
+using System;
+using System.Collections.Generic;
+using Unbound.Runtime;
+using UnityEngine.Rendering;
+
+namespace UnityEngine
+{
+    public sealed partial class ParticleSystemRenderer
+    {
+        internal sealed partial class Geometry
+        {
+            static int CountActiveParticles(ParticleSystem ps)
+            {
+                int total = ps.m_Count;
+                if (!ps.HasAliveTrails) return total;
+                int count = 0;
+                var arr = ps.m_Particles;
+                for (int i = 0; i < total; i++)
+                    if (!arr[i].IsTrailCarrier) count++;
+                return count;
+            }
+
+            void PrepareStreamingMesh(Mesh mesh, int vertexCount, int indexCount, bool index32, out Mesh.SubMesh sub)
+            {
+                int length = Mesh.StreamCapacity(mesh.m_Vertices.Length, vertexCount);
+                if (mesh.m_Vertices.Length != length) mesh.m_Vertices = new Vector3[length];
+                if (m_StreamNormals)
+                {
+                    if (mesh.m_Normals == null || mesh.m_Normals.Length != length)
+                        mesh.m_Normals = new Vector3[length];
+                }
+                else mesh.m_Normals = null;
+
+                if (m_StreamTangents)
+                {
+                    if (mesh.m_Tangents == null || mesh.m_Tangents.Length != length)
+                        mesh.m_Tangents = new Vector4[length];
+                }
+                else mesh.m_Tangents = null;
+
+                if (m_StreamColors)
+                {
+                    if (mesh.m_Colors == null || mesh.m_Colors.Length != length)
+                        mesh.m_Colors = new Color32[length];
+                }
+                else mesh.m_Colors = null;
+
+                for (int ch = 0; ch < 8; ch++)
+                {
+                    int dim = m_Streams == null ? (ch == 0 ? 2 : 0) : m_ChannelDimensions[ch];
+                    if (dim == 0)
+                    {
+                        mesh.m_UVs[ch] = null;
+                        mesh.m_UVDimensions[ch] = 0;
+                        continue;
+                    }
+                    if (mesh.m_UVs[ch] == null || mesh.m_UVs[ch].Length != length)
+                        mesh.m_UVs[ch] = new Vector4[length];
+                    mesh.m_UVDimensions[ch] = dim;
+                }
+
+                mesh.indexFormat = index32 ? IndexFormat.UInt32 : IndexFormat.UInt16;
+                if (mesh.m_SubMeshes.Count != 1)
+                {
+                    mesh.m_SubMeshes.Clear();
+                    mesh.m_SubMeshes.Add(new Mesh.SubMesh());
+                }
+                sub = mesh.m_SubMeshes[0];
+                int idxLen = Mesh.StreamCapacity(sub.Indices.Length, indexCount);
+                if (sub.Indices.Length != idxLen) sub.Indices = new int[idxLen];
+                sub.Topology = MeshTopology.Triangles;
+                sub.BaseVertex = 0;
+            }
+
+            void PrepareGeometryUvBuffers(int channels, bool fastDefaultUv, bool meshUv1)
+            {
+                int uvCount = meshUv1 ? Math.Max(channels, 2) : channels;
+                if (fastDefaultUv && uvCount >= 1)
+                {
+                    m_PackedUvs[0] = Uvs;
+                }
+                else if (uvCount >= 1 && ReferenceEquals(m_PackedUvs[0], Uvs))
+                {
+                    m_PackedUvs[0] = new Vector4[Positions.Length];
+                }
+                for (int ch = 0; ch < uvCount; ch++)
+                {
+                    if (ch == 0 && fastDefaultUv) continue;
+                    if (m_PackedUvs[ch] == null || m_PackedUvs[ch].Length < Positions.Length)
+                        Array.Resize(ref m_PackedUvs[ch], Positions.Length);
+                }
+            }
+
+            void ReserveBakeMetadata(int particles, bool withTransforms)
+            {
+                if (ParticleFirst.Length < particles)
+                {
+                    int cap = Math.Max(particles, ParticleFirst.Length * 2);
+                    Array.Resize(ref ParticleFirst, cap);
+                    Array.Resize(ref m_ParticleFirstIndex, cap);
+                    Array.Resize(ref m_ParticleCentres, cap);
+                    if (withTransforms) Array.Resize(ref m_ParticleTransforms, cap);
+                }
+                else if (withTransforms && m_ParticleTransforms.Length < particles)
+                {
+                    Array.Resize(ref m_ParticleTransforms, Math.Max(particles, m_ParticleTransforms.Length * 2));
+                }
+            }
+
+            bool TryPackParticleBuildParams(
+                ParticleSystemRenderer r,
+                ParticleSystem ps,
+                in View view,
+                in Matrix4x4 toWorld,
+                out NativeParticleBuildConfig cfg,
+                out NativeParticleCurve[] curves,
+                out NativeParticleKeyframe[] keys,
+                out int keyCount,
+                out NativeParticleGradient[] gradients,
+                out GradientColorKey[] colorKeys,
+                out int colorKeyCount,
+                out GradientAlphaKey[] alphaKeys,
+                out int alphaKeyCount,
+                out Vector4[] spriteRects,
+                out int spriteRectCount,
+                out byte[] streamIds,
+                out bool fastDefaultUv)
+            {
+                cfg = default;
+                curves = null;
+                keys = null;
+                keyCount = 0;
+                gradients = null;
+                colorKeys = null;
+                colorKeyCount = 0;
+                alphaKeys = null;
+                alphaKeyCount = 0;
+                spriteRects = null;
+                spriteRectCount = 0;
+                streamIds = null;
+                fastDefaultUv = false;
+
+                if (!ParticleMeshNative.TryPackParticleStreams(
+                    m_Streams, m_MeshUv1,
+                    out streamIds, out int streamCount,
+                    out fastDefaultUv, out bool needNextUv, out bool needCustom1, out bool needCustom2))
+                {
+                    return false;
+                }
+
+                var sheet = ps.m_TextureSheet;
+                if (sheet.enabled && sheet.mode == ParticleSystemAnimationMode.Sprites)
+                {
+                    var sprites = sheet.sprites;
+                    int sc = sprites.Count;
+                    spriteRects = ParticleMeshNative.EnsureSpriteRects(sc);
+                    spriteRectCount = sc;
+                    for (int i = 0; i < sc; i++)
+                    {
+                        var sprite = sprites[i];
+                        var tex = sprite != null ? sprite.texture : null;
+                        if (tex == null || tex.width == 0 || tex.height == 0)
+                        {
+                            spriteRects[i] = new Vector4(0f, 0f, 1f, 1f);
+                            continue;
+                        }
+                        if (!s_WarnedFlippedSheetSprite && sprite.packed && sprite.packingRotation != SpritePackingRotation.None)
+                        {
+                            // Fall back once so the managed path emits the exact one-time warning when used.
+                            return false;
+                        }
+                        var tr = sprite.textureRect;
+                        var space = sprite.RectSpace;
+                        spriteRects[i] = new Vector4(tr.x / space.x, tr.y / space.y, tr.width / space.x, tr.height / space.y);
+                    }
+                }
+
+                curves = ParticleNative.EnsureCurves(ParticleMeshNative.MeshCurveSlots);
+                keys = ParticleNative.EnsureKeys(0);
+                keyCount = 0;
+                gradients = ParticleMeshNative.EnsureGradients(ParticleMeshNative.MeshGradientSlots);
+                colorKeys = ParticleMeshNative.EnsureColorKeys(0);
+                colorKeyCount = 0;
+                alphaKeys = ParticleMeshNative.EnsureAlphaKeys(0);
+                alphaKeyCount = 0;
+
+                uint flags = 0;
+                if (Compat.ParticleTrailsAndBakeMeasured) flags |= ParticleMeshNative.BuildFlagMeasured;
+                if (QualitySettings.activeColorSpace == ColorSpace.Linear) flags |= ParticleMeshNative.BuildFlagLinear;
+                if (Baking) flags |= ParticleMeshNative.BuildFlagBaking | ParticleMeshNative.BuildFlagWriteBakeMeta;
+                bool hierarchyLocal = ps.m_Main.scalingMode == ParticleSystemScalingMode.Hierarchy
+                    && ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.Local;
+                if (hierarchyLocal) flags |= ParticleMeshNative.BuildFlagHierarchyLocal;
+                if (r.m_FreeformStretching) flags |= ParticleMeshNative.BuildFlagFreeformStretch;
+                if (r.m_RotateWithStretchDirection) flags |= ParticleMeshNative.BuildFlagRotateWithStretch;
+                if (ps.m_Storage3DSize) flags |= ParticleMeshNative.BuildFlagStorage3DSize | ParticleMeshNative.BuildFlagHasNonUniformSizes;
+                if (ps.m_Storage3DRotation) flags |= ParticleMeshNative.BuildFlagHas3DRotations;
+                if (m_StreamNormals) flags |= ParticleMeshNative.BuildFlagStreamNormals;
+                if (m_StreamTangents) flags |= ParticleMeshNative.BuildFlagStreamTangents;
+                if (m_StreamColors) flags |= ParticleMeshNative.BuildFlagStreamColors;
+                if (fastDefaultUv) flags |= ParticleMeshNative.BuildFlagFastDefaultUv;
+                if (needNextUv) flags |= ParticleMeshNative.BuildFlagNeedNextUv;
+                if (needCustom1) flags |= ParticleMeshNative.BuildFlagNeedCustom1;
+                if (needCustom2) flags |= ParticleMeshNative.BuildFlagNeedCustom2;
+                if (m_MeshUv1) flags |= ParticleMeshNative.BuildFlagMeshUv1;
+                if (ps.m_CustomStartRun) flags |= ParticleMeshNative.BuildFlagCustomStartRun;
+
+                if (ps.m_Size.enabled)
+                {
+                    flags |= ParticleMeshNative.BuildFlagSizeEnabled;
+                    ParticleNative.PackModuleCurve(in ps.m_Size.x, ps.m_Size.x.mode, ref curves[ParticleMeshNative.CurveSizeX], ref keys, ref keyCount);
+                    if (ps.m_Size.separateAxes)
+                    {
+                        flags |= ParticleMeshNative.BuildFlagSizeSeparateAxes;
+                        ParticleNative.PackModuleCurve(in ps.m_Size.y, ps.m_Size.y.mode, ref curves[ParticleMeshNative.CurveSizeY], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in ps.m_Size.z, ps.m_Size.z.mode, ref curves[ParticleMeshNative.CurveSizeZ], ref keys, ref keyCount);
+                    }
+                }
+                if (ps.m_SizeBySpeed.enabled)
+                {
+                    flags |= ParticleMeshNative.BuildFlagSizeBySpeedEnabled;
+                    ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.x, ps.m_SizeBySpeed.x.mode, ref curves[ParticleMeshNative.CurveSizeBySpeedX], ref keys, ref keyCount);
+                    if (ps.m_SizeBySpeed.separateAxes)
+                    {
+                        flags |= ParticleMeshNative.BuildFlagSizeBySpeedSeparateAxes;
+                        ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.y, ps.m_SizeBySpeed.y.mode, ref curves[ParticleMeshNative.CurveSizeBySpeedY], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in ps.m_SizeBySpeed.z, ps.m_SizeBySpeed.z.mode, ref curves[ParticleMeshNative.CurveSizeBySpeedZ], ref keys, ref keyCount);
+                    }
+                }
+                if (ps.m_Noise.enabled)
+                {
+                    flags |= ParticleMeshNative.BuildFlagNoiseEnabled;
+                    ParticleNative.PackModuleCurve(in ps.m_Noise.sizeAmount, ps.m_Noise.sizeAmount.mode, ref curves[ParticleMeshNative.CurveNoiseSizeAmount], ref keys, ref keyCount);
+                }
+                if (ps.m_Color.enabled)
+                {
+                    flags |= ParticleMeshNative.BuildFlagColorEnabled;
+                    ParticleMeshNative.PackMinMaxGradient(in ps.m_Color.color, ref gradients[ParticleMeshNative.GradColorOverLifetime],
+                        ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
+                }
+                if (ps.m_ColorBySpeed.enabled)
+                {
+                    flags |= ParticleMeshNative.BuildFlagColorBySpeedEnabled;
+                    ParticleMeshNative.PackMinMaxGradient(in ps.m_ColorBySpeed.color, ref gradients[ParticleMeshNative.GradColorBySpeed],
+                        ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
+                }
+                if (sheet.enabled)
+                {
+                    flags |= ParticleMeshNative.BuildFlagSheetEnabled;
+                    ParticleNative.PackModuleCurve(in sheet.frameOverTime, sheet.frameOverTime.mode, ref curves[ParticleMeshNative.CurveSheetFrame], ref keys, ref keyCount);
+                    ParticleNative.PackModuleCurve(in sheet.startFrame, sheet.startFrame.mode, ref curves[ParticleMeshNative.CurveSheetStartFrame], ref keys, ref keyCount);
+                }
+
+                byte custom1Mode = 0, custom2Mode = 0, custom1Comp = 0, custom2Comp = 0;
+                if (needCustom1)
+                {
+                    var m1 = ps.CustomModeOf(0);
+                    custom1Mode = (byte)m1;
+                    if (m1 == ParticleSystemCustomDataMode.Color)
+                    {
+                        ParticleMeshNative.PackMinMaxGradient(in ps.m_CustomData.colors[0], ref gradients[ParticleMeshNative.GradCustom1Color],
+                            ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
+                    }
+                    else if (m1 == ParticleSystemCustomDataMode.Vector)
+                    {
+                        int cnt = Mathf.Clamp(ps.m_CustomData.componentCounts[0], 0, 4);
+                        custom1Comp = (byte)cnt;
+                        for (int k = 0; k < cnt; k++)
+                            ParticleNative.PackModuleCurve(in ps.m_CustomData.vectors[0, k], ps.m_CustomData.vectors[0, k].mode,
+                                ref curves[ParticleMeshNative.CurveCustom1Base + k], ref keys, ref keyCount);
+                    }
+                }
+                if (needCustom2)
+                {
+                    var m2 = ps.CustomModeOf(1);
+                    custom2Mode = (byte)m2;
+                    if (m2 == ParticleSystemCustomDataMode.Color)
+                    {
+                        ParticleMeshNative.PackMinMaxGradient(in ps.m_CustomData.colors[1], ref gradients[ParticleMeshNative.GradCustom2Color],
+                            ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
+                    }
+                    else if (m2 == ParticleSystemCustomDataMode.Vector)
+                    {
+                        int cnt = Mathf.Clamp(ps.m_CustomData.componentCounts[1], 0, 4);
+                        custom2Comp = (byte)cnt;
+                        for (int k = 0; k < cnt; k++)
+                            ParticleNative.PackModuleCurve(in ps.m_CustomData.vectors[1, k], ps.m_CustomData.vectors[1, k].mode,
+                                ref curves[ParticleMeshNative.CurveCustom2Base + k], ref keys, ref keyCount);
+                    }
+                }
+
+                var scale = ps.EmitterScale();
+                var systemRotation = ps.transform.rotation;
+                var localFrame = hierarchyLocal
+                    ? LinearPart(toWorld) : Matrix4x4.TRS(Vector3.zero, systemRotation, scale);
+                var outputRotation = r.m_RenderMode == ParticleSystemRenderMode.Stretch ? toWorld.rotation : Quaternion.identity;
+
+                int uvChannels = (m_StreamFloats + 3) / 4;
+                if (m_MeshUv1) uvChannels = Math.Max(uvChannels, 2);
+
+                cfg = new NativeParticleBuildConfig
+                {
+                    Flags = flags,
+                    RenderMode = (byte)r.m_RenderMode,
+                    SortMode = (byte)r.m_SortMode,
+                    Alignment = (byte)r.m_RenderAlignment,
+                    SheetMode = (byte)sheet.mode,
+                    SheetAnimType = (byte)sheet.animation,
+                    SheetTimeMode = (byte)sheet.timeMode,
+                    SheetRowMode = (byte)sheet.rowMode,
+                    Custom1Mode = custom1Mode,
+                    Custom2Mode = custom2Mode,
+                    Custom1CompCount = custom1Comp,
+                    Custom2CompCount = custom2Comp,
+                    StreamCount = (byte)streamCount,
+                    UvChannelCount = (byte)uvChannels,
+                    ToWorld = toWorld,
+                    LocalFrame = localFrame,
+                    EmitterScale = scale,
+                    MinParticleSize = r.m_MinParticleSize,
+                    SystemRotation = systemRotation,
+                    OutputRotation = outputRotation,
+                    Pivot = r.m_Pivot,
+                    MaxParticleSize = r.m_MaxParticleSize,
+                    Flip = r.m_Flip,
+                    LengthScale = r.m_LengthScale,
+                    VelocityScale = r.m_VelocityScale,
+                    CameraVelocityScale = r.m_CameraVelocityScale,
+                    NormalDirection = r.m_NormalDirection,
+                    RendererMeshCount = ps.RendererMeshCount,
+                    SizeBySpeedRange = ps.m_SizeBySpeed.range,
+                    ColorBySpeedRange = ps.m_ColorBySpeed.range,
+                    SheetSpeedRange = sheet.speedRange,
+                    SheetTilesX = sheet.numTilesX,
+                    SheetTilesY = sheet.numTilesY,
+                    SheetCycleCount = sheet.cycleCount,
+                    SheetRowIndex = sheet.rowIndex,
+                    SheetFps = sheet.fps,
+                    CustomRun = ps.m_CustomRun,
+                    View = ParticleMeshNative.PackView(in view),
+                };
+                return true;
+            }
+
+            /// <summary>Builds particle geometry directly into a streaming camera mesh when native
+            /// support is active (zero copy, zero per-frame allocations), falling back transparently
+            /// to <see cref="Build"/> + <see cref="WriteTo"/> otherwise.</summary>
+            internal bool BuildAndWriteStreaming(ParticleSystemRenderer r, ParticleSystem ps, View view, Camera camera, out Mesh mesh)
+            {
+                mesh = null;
+                if (!ParticleMeshNative.Enabled)
+                {
+                    if (!Build(r, ps, view)) return false;
+                    mesh = r.MeshFor(camera);
+                    WriteTo(mesh, Matrix4x4.identity, streaming: true);
+                    return true;
+                }
+                if (TryBuildNativeCore(r, ps, in view, null, isStreaming: true, camera, out mesh, out bool built))
+                    return built;
+                if (!Build(r, ps, view)) return false;
+                mesh = r.MeshFor(camera);
+                WriteTo(mesh, Matrix4x4.identity, streaming: true);
+                return true;
+            }
+
+            /// <summary>Attempts to execute <see cref="Build"/> natively into <see cref="Geometry"/>'s own buffers.
+            /// Returns true if handled natively (with <paramref name="built"/> as the result), false to fall back to managed.</summary>
+            bool TryBuildNative(ParticleSystemRenderer r, ParticleSystem ps, in View view, Matrix4x4? simulationPose, out bool built) =>
+                TryBuildNativeCore(r, ps, in view, simulationPose, isStreaming: false, null, out _, out built);
+
+            bool TryBuildNativeCore(
+                ParticleSystemRenderer r,
+                ParticleSystem ps,
+                in View view,
+                Matrix4x4? simulationPose,
+                bool isStreaming,
+                Camera streamingCamera,
+                out Mesh streamingMesh,
+                out bool built)
+            {
+                streamingMesh = null;
+                built = false;
+                if (!ParticleMeshNative.Enabled) return false;
+                ConfigureStreams(r.m_VertexStreams);
+                if (r.m_RenderMode == ParticleSystemRenderMode.Mesh && !r.m_CustomVertexStreams)
+                    ConfigureMeshLayout(r.m_Meshes);
+                r.RequestStreams(ps);
+                VertexCount = 0;
+                IndexCount = 0;
+                ParticleCount = 0;
+                Texture = null;
+                m_SourceIndex32 = false;
+
+                int total = ps.m_Count;
+                if (total == 0) { built = false; return true; }
+
+                var sheet = ps.m_TextureSheet;
+                if (sheet.enabled && sheet.mode == ParticleSystemAnimationMode.Sprites)
+                {
+                    var sprites = sheet.sprites;
+                    for (int i = 0; i < sprites.Count; i++)
+                    {
+                        var sp = sprites[i];
+                        if (sp != null) { Texture = sp.texture; break; }
+                    }
+                }
+
+                int activeCount = CountActiveParticles(ps);
+                if (activeCount == 0) { built = false; return true; }
+
+                bool isMesh = r.m_RenderMode == ParticleSystemRenderMode.Mesh;
+                List<Mesh> liveMeshes = null;
+                int neededVerts, neededIndices;
+                if (isMesh)
+                {
+                    liveMeshes = m_LiveMeshes;
+                    liveMeshes.Clear();
+                    var srcMeshes = r.m_Meshes;
+                    for (int i = 0; i < srcMeshes.Count; i++)
+                    {
+                        var m = srcMeshes[i];
+                        if (m != null)
+                        {
+                            liveMeshes.Add(m);
+                            m_SourceIndex32 |= m.indexFormat == IndexFormat.UInt32;
+                        }
+                    }
+                    if (liveMeshes.Count == 0) { built = false; return true; }
+
+                    if (liveMeshes.Count == 1)
+                    {
+                        var m0 = liveMeshes[0];
+                        m0.EnsureModelLoaded();
+                        neededVerts = activeCount * m0.m_Vertices.Length;
+                        neededIndices = activeCount * ParticleMeshNative.CountTriangleIndices(m0, out _);
+                    }
+                    else
+                    {
+                        int rendererMeshCount = ps.RendererMeshCount;
+                        int mc = liveMeshes.Count;
+                        neededVerts = 0;
+                        neededIndices = 0;
+                        for (int mi = 0; mi < mc; mi++) liveMeshes[mi].EnsureModelLoaded();
+                        var pArr = ps.m_Particles;
+                        for (int i = 0; i < total; i++)
+                        {
+                            if (pArr[i].IsTrailCarrier) continue;
+                            int idx = Math.Min(ParticleSystem.MeshIndexOf(ref pArr[i], rendererMeshCount), mc - 1) % mc;
+                            if (idx < 0) idx += mc;
+                            var m = liveMeshes[idx];
+                            neededVerts += m.m_Vertices.Length;
+                            neededIndices += ParticleMeshNative.CountTriangleIndices(m, out _);
+                        }
+                    }
+                }
+                else
+                {
+                    neededVerts = activeCount * 4;
+                    neededIndices = activeCount * 6;
+                }
+
+                var toWorld = simulationPose ?? ps.SimulationToWorld();
+                if (!TryPackParticleBuildParams(
+                    r, ps, in view, in toWorld,
+                    out var cfg, out var curves, out var keys, out int keyCount,
+                    out var gradients, out var colorKeys, out int colorKeyCount,
+                    out var alphaKeys, out int alphaKeyCount,
+                    out var spriteRects, out int spriteRectCount,
+                    out var streamIds, out bool fastDefaultUv))
+                {
+                    return false;
+                }
+
+                Vector3[] outPos, outNrm;
+                Vector4[] outTan;
+                Color32[] outCol;
+                Vector4[] outUv0, outUv1, outUv2, outUv3, outUv4, outUv5, outUv6, outUv7;
+                int[] outIdx;
+                int[] outPF = null, outPFI = null;
+                Vector3[] outPC = null;
+                Matrix4x4[] outPT = null;
+
+                if (isStreaming)
+                {
+                    if (neededVerts == 0) { built = false; return true; }
+                    bool index32 = neededVerts > (Compat.ParticleTrailsAndBakeMeasured ? 65534 : 65535) || m_SourceIndex32;
+                    streamingMesh = r.MeshFor(streamingCamera);
+                    PrepareStreamingMesh(streamingMesh, neededVerts, neededIndices, index32, out var sub);
+                    outPos = streamingMesh.m_Vertices;
+                    outNrm = streamingMesh.m_Normals;
+                    outTan = streamingMesh.m_Tangents;
+                    outCol = streamingMesh.m_Colors;
+                    outUv0 = streamingMesh.m_UVs[0];
+                    outUv1 = streamingMesh.m_UVs[1];
+                    outUv2 = streamingMesh.m_UVs[2];
+                    outUv3 = streamingMesh.m_UVs[3];
+                    outUv4 = streamingMesh.m_UVs[4];
+                    outUv5 = streamingMesh.m_UVs[5];
+                    outUv6 = streamingMesh.m_UVs[6];
+                    outUv7 = streamingMesh.m_UVs[7];
+                    outIdx = sub.Indices;
+                }
+                else
+                {
+                    Reserve(neededVerts, neededIndices);
+                    int uvChannels = (m_StreamFloats + 3) / 4;
+                    PrepareGeometryUvBuffers(uvChannels, fastDefaultUv, m_MeshUv1);
+                    if (Baking)
+                    {
+                        ReserveBakeMetadata(activeCount, withTransforms: isMesh);
+                        outPF = ParticleFirst;
+                        outPFI = m_ParticleFirstIndex;
+                        outPC = m_ParticleCentres;
+                        outPT = isMesh ? m_ParticleTransforms : null;
+                    }
+                    outPos = Positions;
+                    outNrm = Normals;
+                    outTan = Tangents;
+                    outCol = Colors;
+                    cfg.Flags |= ParticleMeshNative.BuildFlagStreamNormals
+                        | ParticleMeshNative.BuildFlagStreamTangents
+                        | ParticleMeshNative.BuildFlagStreamColors;
+                    outUv0 = uvChannels >= 1 ? m_PackedUvs[0] : null;
+                    outUv1 = (uvChannels >= 2 || m_MeshUv1) ? m_PackedUvs[1] : null;
+                    outUv2 = uvChannels >= 3 ? m_PackedUvs[2] : null;
+                    outUv3 = uvChannels >= 4 ? m_PackedUvs[3] : null;
+                    outUv4 = uvChannels >= 5 ? m_PackedUvs[4] : null;
+                    outUv5 = uvChannels >= 6 ? m_PackedUvs[5] : null;
+                    outUv6 = uvChannels >= 7 ? m_PackedUvs[6] : null;
+                    outUv7 = uvChannels >= 8 ? m_PackedUvs[7] : null;
+                    outIdx = Indices;
+                }
+
+                NativeParticleMeshResult res;
+                bool ok = isMesh
+                    ? ParticleMeshNative.TryBuildMeshes(
+                        ps.m_Particles, total, in cfg,
+                        curves, keys, keyCount,
+                        gradients, colorKeys, colorKeyCount, alphaKeys, alphaKeyCount,
+                        spriteRects, spriteRectCount, streamIds,
+                        ps.m_Custom[0], ps.m_Custom[1],
+                        liveMeshes,
+                        outPos, outNrm, outTan, outCol,
+                        outUv0, outUv1, outUv2, outUv3, outUv4, outUv5, outUv6, outUv7,
+                        outIdx, outPF, outPFI, outPC, outPT, out res)
+                    : ParticleMeshNative.TryBuildQuads(
+                        ps.m_Particles, total, in cfg,
+                        curves, keys, keyCount,
+                        gradients, colorKeys, colorKeyCount, alphaKeys, alphaKeyCount,
+                        spriteRects, spriteRectCount, streamIds,
+                        ps.m_Custom[0], ps.m_Custom[1],
+                        outPos, outNrm, outTan, outCol,
+                        outUv0, outUv1, outUv2, outUv3, outUv4, outUv5, outUv6, outUv7,
+                        outIdx, outPF, outPFI, outPC, out res);
+
+                if (!ok) return false;
+
+                VertexCount = (int)res.VertexCount;
+                IndexCount = (int)res.IndexCount;
+                ParticleCount = (int)res.ParticleCount;
+                Center = res.Center;
+
+                if (isStreaming)
+                {
+                    if (VertexCount == 0) { built = false; return true; }
+                    streamingMesh.m_IndicesVersion++;
+                    streamingMesh.FinishStreamedWrite(VertexCount, IndexCount, streaming: true);
+                }
+
+                built = VertexCount > 0;
+                return true;
+            }
+
+            /// <summary>Builds trail/ribbon geometry directly into a streaming camera mesh when native
+            /// support is active (zero copy, zero per-frame allocations).</summary>
+            internal bool BuildTrailsAndWriteStreaming(
+                ParticleSystemRenderer r,
+                ParticleSystem ps,
+                View view,
+                List<ParticleSystemVertexStream> streams,
+                Camera camera,
+                out Mesh mesh)
+            {
+                mesh = null;
+                if (!ParticleMeshNative.Enabled)
+                {
+                    if (!BuildTrails(ps, view, streams)) return false;
+                    mesh = r.TrailMeshFor(camera);
+                    WriteTo(mesh, Matrix4x4.identity, streaming: true);
+                    return true;
+                }
+                if (TryBuildTrailsNativeCore(r, ps, in view, streams, null, isStreaming: true, camera, out mesh, out bool built))
+                    return built;
+                if (!BuildTrails(ps, view, streams)) return false;
+                mesh = r.TrailMeshFor(camera);
+                WriteTo(mesh, Matrix4x4.identity, streaming: true);
+                return true;
+            }
+
+            bool TryBuildTrailsNative(
+                ParticleSystem ps,
+                in View view,
+                List<ParticleSystemVertexStream> streams,
+                Matrix4x4? simulationPose,
+                out bool built) =>
+                TryBuildTrailsNativeCore(ps.CullingRenderer, ps, in view, streams, simulationPose, isStreaming: false, null, out _, out built);
+
+            bool TryBuildTrailsNativeCore(
+                ParticleSystemRenderer r,
+                ParticleSystem ps,
+                in View view,
+                List<ParticleSystemVertexStream> streams,
+                Matrix4x4? simulationPose,
+                bool isStreaming,
+                Camera streamingCamera,
+                out Mesh streamingMesh,
+                out bool built)
+            {
+                streamingMesh = null;
+                built = false;
+                if (!ParticleMeshNative.Enabled) return false;
+
+                ConfigureStreams(streams);
+                VertexCount = 0;
+                IndexCount = 0;
+                Texture = null;
+                m_SourceIndex32 = false;
+
+                if (!ParticleMeshNative.TryPackTrailStreams(streams, out var streamIds, out int streamCount, out bool fastDefaultUv))
+                    return false;
+
+                ps.RenderTrails(m_DrawTrails);
+                int trailCount = m_DrawTrails.Count;
+                if (trailCount == 0) { built = false; return true; }
+
+                int maxVerts = 0, maxIndices = 0;
+                for (int i = 0; i < trailCount; i++)
+                {
+                    int pc = m_DrawTrails[i].Points.Count;
+                    if (pc == 0) continue;
+                    int pts = pc + 1;
+                    maxVerts += pts * 2;
+                    maxIndices += (pts - 1) * 6;
+                }
+                if (maxVerts == 0) { built = false; return true; }
+
+                var T = ps.m_Trails;
+                var toWorld = simulationPose ?? (T.worldSpace ? Matrix4x4.identity : ps.SimulationToWorld());
+                var scale = ps.EmitterScale();
+                float uniformScale = Mathf.Pow(Mathf.Abs(scale.x * scale.y * scale.z), 1f / 3f);
+                bool meshMode = r != null && r.m_RenderMode == ParticleSystemRenderMode.Mesh;
+                float maximumSize = ps.m_Main.startSizeX.MaxValue;
+                if (ps.m_Main.startSize3D)
+                    maximumSize = meshMode
+                        ? Mathf.Pow(maximumSize * ps.m_Main.startSizeY.MaxValue * ps.m_Main.startSizeZ.MaxValue, 1f / 3f)
+                        : Mathf.Sqrt(maximumSize * ps.m_Main.startSizeY.MaxValue);
+
+                var keys = ParticleNative.EnsureKeys(0);
+                int keyCount = 0;
+                NativeParticleCurve widthCurve = default;
+                ParticleNative.PackModuleCurve(in T.widthOverTrail, T.widthOverTrail.mode, ref widthCurve, ref keys, ref keyCount);
+
+                var colorKeys = ParticleMeshNative.EnsureColorKeys(0);
+                int ckCount = 0;
+                var alphaKeys = ParticleMeshNative.EnsureAlphaKeys(0);
+                int akCount = 0;
+                NativeParticleGradient colorGrad = default;
+                ParticleMeshNative.PackMinMaxGradient(in T.colorOverTrail, ref colorGrad, ref colorKeys, ref ckCount, ref alphaKeys, ref akCount);
+
+                uint flags = 0;
+                if (Compat.ParticleTrailsAndBakeMeasured) flags |= ParticleMeshNative.TrailFlagMeasured;
+                if (QualitySettings.activeColorSpace == ColorSpace.Linear) flags |= ParticleMeshNative.TrailFlagLinear;
+                if (T.worldSpace) flags |= ParticleMeshNative.TrailFlagWorldSpace;
+                if (ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.World) flags |= ParticleMeshNative.TrailFlagSimWorld;
+                if (T.sizeAffectsWidth) flags |= ParticleMeshNative.TrailFlagSizeAffectsWidth;
+                if (m_StreamNormals) flags |= ParticleMeshNative.TrailFlagStreamNormals;
+                if (m_StreamTangents) flags |= ParticleMeshNative.TrailFlagStreamTangents;
+                if (m_StreamColors) flags |= ParticleMeshNative.TrailFlagStreamColors;
+                if (fastDefaultUv) flags |= ParticleMeshNative.TrailFlagFastDefaultUv;
+
+                int uvChannels = (m_StreamFloats + 3) / 4;
+                var cfg = new NativeTrailBuildConfig
+                {
+                    Flags = flags,
+                    TextureMode = (byte)T.textureMode,
+                    StreamCount = (byte)streamCount,
+                    UvChannelCount = (byte)uvChannels,
+                    ToWorld = toWorld,
+                    TrailTime = ps.m_TrailTime,
+                    UniformScale = uniformScale,
+                    MaximumSize = maximumSize,
+                    TextureScaleX = T.textureScale.x,
+                    View = ParticleMeshNative.PackView(in view),
+                    WidthOverTrail = widthCurve,
+                    ColorOverTrail = colorGrad,
+                };
+
+                Vector3[] outPos, outNrm;
+                Vector4[] outTan;
+                Color32[] outCol;
+                Vector4[] outUv0, outUv1, outUv2, outUv3, outUv4, outUv5, outUv6, outUv7;
+                int[] outIdx;
+
+                if (isStreaming)
+                {
+                    bool index32 = maxVerts > (Compat.ParticleTrailsAndBakeMeasured ? 65534 : 65535);
+                    streamingMesh = r.TrailMeshFor(streamingCamera);
+                    PrepareStreamingMesh(streamingMesh, maxVerts, maxIndices, index32, out var sub);
+                    outPos = streamingMesh.m_Vertices;
+                    outNrm = streamingMesh.m_Normals;
+                    outTan = streamingMesh.m_Tangents;
+                    outCol = streamingMesh.m_Colors;
+                    outUv0 = streamingMesh.m_UVs[0];
+                    outUv1 = streamingMesh.m_UVs[1];
+                    outUv2 = streamingMesh.m_UVs[2];
+                    outUv3 = streamingMesh.m_UVs[3];
+                    outUv4 = streamingMesh.m_UVs[4];
+                    outUv5 = streamingMesh.m_UVs[5];
+                    outUv6 = streamingMesh.m_UVs[6];
+                    outUv7 = streamingMesh.m_UVs[7];
+                    outIdx = sub.Indices;
+                }
+                else
+                {
+                    Reserve(maxVerts, maxIndices);
+                    PrepareGeometryUvBuffers(uvChannels, fastDefaultUv, meshUv1: false);
+                    outPos = Positions;
+                    outNrm = Normals;
+                    outTan = Tangents;
+                    outCol = Colors;
+                    cfg.Flags |= ParticleMeshNative.TrailFlagStreamNormals
+                        | ParticleMeshNative.TrailFlagStreamTangents
+                        | ParticleMeshNative.TrailFlagStreamColors;
+                    outUv0 = uvChannels >= 1 ? m_PackedUvs[0] : null;
+                    outUv1 = uvChannels >= 2 ? m_PackedUvs[1] : null;
+                    outUv2 = uvChannels >= 3 ? m_PackedUvs[2] : null;
+                    outUv3 = uvChannels >= 4 ? m_PackedUvs[3] : null;
+                    outUv4 = uvChannels >= 5 ? m_PackedUvs[4] : null;
+                    outUv5 = uvChannels >= 6 ? m_PackedUvs[5] : null;
+                    outUv6 = uvChannels >= 7 ? m_PackedUvs[6] : null;
+                    outUv7 = uvChannels >= 8 ? m_PackedUvs[7] : null;
+                    outIdx = Indices;
+                }
+
+                if (!ParticleMeshNative.TryBuildTrails(
+                    m_DrawTrails, in cfg,
+                    keys, keyCount,
+                    colorKeys, ckCount, alphaKeys, akCount,
+                    streamIds,
+                    outPos, outNrm, outTan, outCol,
+                    outUv0, outUv1, outUv2, outUv3, outUv4, outUv5, outUv6, outUv7,
+                    outIdx, out var res))
+                {
+                    return false;
+                }
+
+                VertexCount = (int)res.VertexCount;
+                IndexCount = (int)res.IndexCount;
+                Center = res.Center;
+
+                if (isStreaming)
+                {
+                    if (VertexCount == 0) { built = false; return true; }
+                    streamingMesh.m_IndicesVersion++;
+                    streamingMesh.FinishStreamedWrite(VertexCount, IndexCount, streaming: true);
+                }
+
+                built = VertexCount > 0;
+                return true;
+            }
+        }
+    }
+}

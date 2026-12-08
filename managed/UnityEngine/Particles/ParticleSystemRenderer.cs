@@ -61,6 +61,8 @@ namespace UnityEngine
         ParticleSystem m_System;
         readonly Dictionary<Camera, Mesh> m_CameraMeshes = new Dictionary<Camera, Mesh>();
         Mesh m_FallbackMesh;
+        Mesh m_FallbackTrailMesh;
+        static readonly List<Camera> s_DeadCameras = new List<Camera>();
         internal readonly Geometry m_Geometry = new Geometry();
 
         /// <summary>A renderer added by script neither casts nor receives shadows (6000.0.71f1,
@@ -711,9 +713,7 @@ namespace UnityEngine
                 RequestStreams(ps);
                 return;
             }
-            if (!m_Geometry.Build(this, ps, View.Of(camera))) return;
-            var mesh = MeshFor(camera.Camera);
-            m_Geometry.WriteTo(mesh, Matrix4x4.identity, streaming: true);
+            if (!m_Geometry.BuildAndWriteStreaming(this, ps, View.Of(camera), camera.Camera, out var mesh)) return;
             float distance = FrameBuilder.Distance(camera, m_Geometry.Center);
             if (m_SortingFudge != 0f)
             {
@@ -764,14 +764,7 @@ namespace UnityEngine
             if (!ps.m_Trails.enabled || (ps.m_Trails.mode == ParticleSystemTrailMode.PerParticle && ps.m_TrailList.Count == 0)) return;
             var material = trailMaterial;
             if (material == null || FrameBuilder.CollectingListDrops(material)) return;
-            if (!m_TrailGeometry.BuildTrails(ps, View.Of(camera), TrailStreams(ps))) return;
-            var key = camera.Camera;
-            if (key == null || !m_TrailMeshes.TryGetValue(key, out var mesh) || mesh == null)
-            {
-                mesh = new Mesh { name = "ParticleSystemRenderer Trails" };
-                if (key != null) m_TrailMeshes[key] = mesh;
-            }
-            m_TrailGeometry.WriteTo(mesh, Matrix4x4.identity, streaming: true);
+            if (!m_TrailGeometry.BuildTrailsAndWriteStreaming(this, ps, View.Of(camera), TrailStreams(ps), camera.Camera, out var mesh)) return;
             Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, 0, 1, out long trailTris, out long trailVerts);
             into.Add(new FrameBuilder.DrawItem
             {
@@ -801,20 +794,39 @@ namespace UnityEngine
                 return m_FallbackMesh;
             }
             if (m_CameraMeshes.TryGetValue(camera, out var mesh) && mesh != null) return mesh;
-            if (m_CameraMeshes.Count > 8)
-            {
-                var dead = new List<Camera>();
-                foreach (var pair in m_CameraMeshes)
-                    if (pair.Key == null) dead.Add(pair.Key);
-                foreach (var c in dead)
-                {
-                    if (m_CameraMeshes[c] != null) DestroyImmediate(m_CameraMeshes[c]);
-                    m_CameraMeshes.Remove(c);
-                }
-            }
+            PruneDeadCameraMeshes(m_CameraMeshes);
             mesh = new Mesh { name = "ParticleSystemRenderer" };
             m_CameraMeshes[camera] = mesh;
             return mesh;
+        }
+
+        Mesh TrailMeshFor(Camera camera)
+        {
+            if (camera == null)
+            {
+                m_FallbackTrailMesh ??= new Mesh { name = "ParticleSystemRenderer Trails" };
+                return m_FallbackTrailMesh;
+            }
+            if (m_TrailMeshes.TryGetValue(camera, out var mesh) && mesh != null) return mesh;
+            PruneDeadCameraMeshes(m_TrailMeshes);
+            mesh = new Mesh { name = "ParticleSystemRenderer Trails" };
+            m_TrailMeshes[camera] = mesh;
+            return mesh;
+        }
+
+        static void PruneDeadCameraMeshes(Dictionary<Camera, Mesh> map)
+        {
+            if (map.Count <= 8) return;
+            s_DeadCameras.Clear();
+            foreach (var pair in map)
+                if (pair.Key == null) s_DeadCameras.Add(pair.Key);
+            for (int i = 0; i < s_DeadCameras.Count; i++)
+            {
+                var c = s_DeadCameras[i];
+                if (map[c] != null) DestroyImmediate(map[c]);
+                map.Remove(c);
+            }
+            s_DeadCameras.Clear();
         }
 
         internal override void OnEngineDestroy()
@@ -828,6 +840,8 @@ namespace UnityEngine
             m_TrailMeshes.Clear();
             if (m_FallbackMesh != null) DestroyImmediate(m_FallbackMesh);
             m_FallbackMesh = null;
+            if (m_FallbackTrailMesh != null) DestroyImmediate(m_FallbackTrailMesh);
+            m_FallbackTrailMesh = null;
         }
 
         /// <summary>What a camera contributes to particle geometry.</summary>
@@ -922,6 +936,8 @@ namespace UnityEngine
 
             internal bool BuildTrails(ParticleSystem ps, View view, List<ParticleSystemVertexStream> streams, Matrix4x4? simulationPose = null)
             {
+                if (TryBuildTrailsNative(ps, in view, streams, simulationPose, out bool nativeBuilt))
+                    return nativeBuilt;
                 ConfigureStreams(streams);
                 VertexCount = 0; IndexCount = 0; Texture = null;
                 var T = ps.m_Trails;
@@ -932,7 +948,7 @@ namespace UnityEngine
                 var points = m_TrailPoints; var widths = m_TrailWidths; var colors = m_TrailColors;
                 var distances = m_TrailDistances;
                 var segmentSides = m_TrailSides;
-                bool meshMode = ps.GetComponent<ParticleSystemRenderer>()?.renderMode == ParticleSystemRenderMode.Mesh;
+                bool meshMode = ps.CullingRenderer is ParticleSystemRenderer pr && pr.renderMode == ParticleSystemRenderMode.Mesh;
                 float maximumSize = ps.m_Main.startSizeX.MaxValue;
                 if (ps.m_Main.startSize3D)
                     maximumSize = meshMode ? Mathf.Pow(maximumSize * ps.m_Main.startSizeY.MaxValue * ps.m_Main.startSizeZ.MaxValue, 1f / 3f)
@@ -1134,6 +1150,8 @@ namespace UnityEngine
 
             internal bool Build(ParticleSystemRenderer r, ParticleSystem ps, View view, Matrix4x4? simulationPose = null)
             {
+                if (TryBuildNative(r, ps, in view, simulationPose, out bool nativeBuilt))
+                    return nativeBuilt;
                 ConfigureStreams(r.m_VertexStreams);
                 if (r.m_RenderMode == ParticleSystemRenderMode.Mesh && !r.m_CustomVertexStreams) ConfigureMeshLayout(r.m_Meshes);
                 r.RequestStreams(ps);
@@ -1293,6 +1311,8 @@ namespace UnityEngine
                     m_Order = new int[Math.Max(total, m_Order.Length * 2)];
                     m_Keys = new float[m_Order.Length];
                 }
+                if (ParticleMeshNative.TrySortParticles(ps.m_Particles, total, r.m_SortMode, in toWorld, in view, m_Order, out int nativeDrawn))
+                    return nativeDrawn;
                 int count = 0;
                 for (int i = 0; i < total; i++)
                     if (!ps.m_Particles[i].IsTrailCarrier) m_Order[count++] = i;
@@ -2139,16 +2159,16 @@ namespace UnityEngine
                 int n = VertexCount;
                 int length = streaming ? Mesh.StreamCapacity(mesh.m_Vertices.Length, n) : n;
                 var positions = mesh.m_Vertices.Length == length ? mesh.m_Vertices : new Vector3[length];
-                for (int i = 0; i < n; i++)
-                    positions[i] = identity ? Positions[i] : transform.MultiplyPoint3x4(Positions[i]);
+                if (identity) Array.Copy(Positions, positions, n);
+                else for (int i = 0; i < n; i++) positions[i] = transform.MultiplyPoint3x4(Positions[i]);
                 mesh.m_Vertices = positions;
                 // A channel exists when its stream does (a streamed mesh keeps it across empty
                 // frames; a baked one has none without vertices).
                 if (m_StreamNormals && (n > 0 || streaming))
                 {
                     var normals = mesh.m_Normals != null && mesh.m_Normals.Length == length ? mesh.m_Normals : new Vector3[length];
-                    for (int i = 0; i < n; i++)
-                        normals[i] = identity ? Normals[i] : transform.MultiplyVector(Normals[i]).normalized;
+                    if (identity) Array.Copy(Normals, normals, n);
+                    else for (int i = 0; i < n; i++) normals[i] = transform.MultiplyVector(Normals[i]).normalized;
                     mesh.m_Normals = normals;
                 }
                 else mesh.m_Normals = null;

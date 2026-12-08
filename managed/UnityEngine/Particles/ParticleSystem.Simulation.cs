@@ -44,7 +44,7 @@ namespace UnityEngine
         /// integrated, and again before each catch-up step, once the other particles have aged
         /// (6000.0.71f1, tests/projects/particles custom_data and custom_data_runs/*).</summary>
         internal uint m_CustomRun;
-        bool m_CustomStartRun;
+        internal bool m_CustomStartRun;
         /// <summary>Whether a step's emission is running, and whether it has started particles:
         /// a step starts all its births in one run, whichever way they are emitted; each Emit call
         /// and each sub-emitter emission outside the system's own step is a run of its own.</summary>

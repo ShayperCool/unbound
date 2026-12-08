@@ -242,7 +242,7 @@ namespace UnityEngine
             var size = CurrentSize3D(ref p);
             float width = size.x;
             if (hasNonUniformParticleSizes)
-                width = GetComponent<ParticleSystemRenderer>()?.renderMode == ParticleSystemRenderMode.Mesh
+                width = CullingRenderer is ParticleSystemRenderer pr && pr.renderMode == ParticleSystemRenderMode.Mesh
                     ? Mathf.Pow(size.x * size.y * size.z, 1f / 3f) : Mathf.Sqrt(size.x * size.y);
             trail.Width = m_Trails.sizeAffectsWidth ? width : 1f;
             trail.Age01 = p.Age01;

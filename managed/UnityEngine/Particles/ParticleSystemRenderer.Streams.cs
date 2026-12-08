@@ -257,10 +257,11 @@ namespace UnityEngine
                 if (m_StreamTangents && (count > 0 || streaming))
                 {
                     var tangents = mesh.m_Tangents != null && mesh.m_Tangents.Length == length ? mesh.m_Tangents : new Vector4[length];
-                    for (int i = 0; i < count; i++)
+                    if (identity) Array.Copy(Tangents, tangents, count);
+                    else for (int i = 0; i < count; i++)
                     {
                         var t = Tangents[i];
-                        var direction = identity ? new Vector3(t.x, t.y, t.z) : transform.MultiplyVector(new Vector3(t.x, t.y, t.z)).normalized;
+                        var direction = transform.MultiplyVector(new Vector3(t.x, t.y, t.z)).normalized;
                         tangents[i] = new Vector4(direction.x, direction.y, direction.z, t.w);
                     }
                     mesh.m_Tangents = tangents;

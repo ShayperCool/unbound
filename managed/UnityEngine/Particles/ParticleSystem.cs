@@ -1147,7 +1147,7 @@ namespace UnityEngine
         }
 
         /// <summary>The module's mode for a stream; Disabled while a particle job's writes hold the stream.</summary>
-        ParticleSystemCustomDataMode CustomModeOf(int stream) =>
+        internal ParticleSystemCustomDataMode CustomModeOf(int stream) =>
             !m_CustomData.enabled || (m_JobBuffers != null && m_JobBuffers.HoldsCustom(stream, m_CustomRun))
                 ? ParticleSystemCustomDataMode.Disabled : m_CustomData.modes[stream];
 
