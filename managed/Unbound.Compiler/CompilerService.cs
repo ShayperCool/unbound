@@ -35,7 +35,7 @@ public sealed partial class CompilerService
         typeof(CSharpCompilation).Assembly.GetName().Version + "/" + FormatVersion;
 
     /// <summary>Caps simultaneous in-flight Roslyn compilations during cold builds so large
-    /// multi-assembly projects do not accumulate dozens of concurrent syntax/symbol graphs in RAM
+    /// multi-assembly projects do not accumulate dozens of concurrent syntax/semantic graphs in RAM
     /// (each compilation still runs with <c>concurrentBuild: true</c> internally).</summary>
     static readonly int MaxConcurrentCompiles = Math.Clamp(Environment.ProcessorCount / 4, 2, 6);
 
@@ -131,7 +131,7 @@ public sealed partial class CompilerService
             }
             if (response.Compiled >= 4)
             {
-                // Multi-assembly cold build: reclaim Roslyn syntax/symbol/emit garbage before the
+                // Multi-assembly cold build: reclaim Roslyn syntax/semantic/emit garbage before the
                 // host proceeds to assembly adaptation and scene load so Peak HWM does not stack.
                 GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
@@ -368,7 +368,7 @@ public sealed partial class CompilerService
             }
             finally
             {
-                // Drop heavy Roslyn syntax/symbol/generator graphs immediately once this assembly
+                // Drop heavy Roslyn syntax/semantic/generator graphs immediately once this assembly
                 // finishes emitting; dependents only need state.Interface (.ref.dll).
                 state.ReleaseTransient(releaseInterface: false);
                 compileSlots.Release();
