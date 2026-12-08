@@ -3047,6 +3047,41 @@ impl UnityRenderer {
         Ok(Some(group))
     }
 
+    fn cache_fast_texture_bg(
+        &mut self,
+        handle: u64,
+        id: u32,
+        space: i32,
+        slots: &[TextureSlotKey],
+        bg: wgpu::BindGroup,
+    ) {
+        let Some(mat) = self.materials.get_mut(&handle) else {
+            return;
+        };
+        let mut bound_handles: Vec<u64> = slots
+            .iter()
+            .filter_map(|s| {
+                let plain = handle::split(s.raw).0;
+                (plain != 0).then_some(plain)
+            })
+            .collect();
+        bound_handles.sort_unstable();
+        bound_handles.dedup();
+        mat.fast_texture_bgs.insert(
+            id,
+            FastTextureBindGroup {
+                space,
+                globals_revision: self.globals_revision,
+                texture_group_epoch: self.texture_group_epoch,
+                target_generation: self.target_generation,
+                pending_batch: self.batch_id,
+                last_frame: self.frame_number,
+                bound_handles,
+                bg,
+            },
+        );
+    }
+
     fn program_bind_group(
         &mut self,
         handle: u64,
@@ -3235,30 +3270,10 @@ impl UnityRenderer {
             if let Some((last_frame, bg)) = self.program_texture_groups.get_mut(&lookup) {
                 *last_frame = self.frame_number;
                 let bg = bg.clone();
-                if all_pure_fast && let Some(mat) = self.materials.get_mut(&handle) {
-                    let mut bound_handles: Vec<u64> = self
-                        .texture_slot_scratch
-                        .iter()
-                        .filter_map(|s| {
-                            let plain = handle::split(s.raw).0;
-                            (plain != 0).then_some(plain)
-                        })
-                        .collect();
-                    bound_handles.sort_unstable();
-                    bound_handles.dedup();
-                    mat.fast_texture_bgs.insert(
-                        id,
-                        FastTextureBindGroup {
-                            space,
-                            globals_revision: self.globals_revision,
-                            texture_group_epoch: self.texture_group_epoch,
-                            target_generation: self.target_generation,
-                            pending_batch: self.batch_id,
-                            last_frame: self.frame_number,
-                            bound_handles,
-                            bg: bg.clone(),
-                        },
-                    );
+                if all_pure_fast {
+                    let slots = std::mem::take(&mut self.texture_slot_scratch);
+                    self.cache_fast_texture_bg(handle, id, space, &slots, bg.clone());
+                    self.texture_slot_scratch = slots;
                 }
                 return Some(bg);
             }
@@ -3571,29 +3586,8 @@ impl UnityRenderer {
         });
 
         if cached {
-            if all_pure_fast && let Some(mat) = self.materials.get_mut(&handle) {
-                let mut bound_handles: Vec<u64> = slot_keys
-                    .iter()
-                    .filter_map(|s| {
-                        let plain = handle::split(s.raw).0;
-                        (plain != 0).then_some(plain)
-                    })
-                    .collect();
-                bound_handles.sort_unstable();
-                bound_handles.dedup();
-                mat.fast_texture_bgs.insert(
-                    id,
-                    FastTextureBindGroup {
-                        space,
-                        globals_revision: self.globals_revision,
-                        texture_group_epoch: self.texture_group_epoch,
-                        target_generation: self.target_generation,
-                        pending_batch: self.batch_id,
-                        last_frame: self.frame_number,
-                        bound_handles,
-                        bg: bg.clone(),
-                    },
-                );
+            if all_pure_fast {
+                self.cache_fast_texture_bg(handle, id, space, &slot_keys, bg.clone());
             }
             self.program_texture_groups.insert(
                 TextureGroupKey {
@@ -7423,6 +7417,7 @@ impl UnityRenderer {
                 },
             );
             self.textures.insert(handle, gpu);
+            self.evict_texture_groups(handle);
         }
         let destination = match (samples > 1, &self.textures[&handle].msaa) {
             (true, Some((samples_view, _))) => samples_view.texture().clone(),
@@ -11580,7 +11575,7 @@ mod tests {
         let submits_after_f1 = renderer.submit_count();
 
         // Offscreen work queued after Frame 1's EndFrame and before Frame 2's BeginFrame.
-        let pattern: Vec<u8> = [0x11223344u32, 0x55667788, 0x99AABBCC, 0xDDEEFF00]
+        let pattern: Vec<u8> = [111u32, 222, 333, 444]
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();

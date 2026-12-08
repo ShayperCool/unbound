@@ -2743,60 +2743,73 @@ fn push_program_uniforms(
             // Fast path 4: pass-wide base template for per-draw or override-miss bindings.
             // Material bytes + material/global arrays + shared dynamic uniforms + bound constant
             // buffers are packed once per pass into `template_data`, then copied in one `memcpy`.
-            let (tpl_start, tpl_len) = *caches.binding_templates.entry(key).or_insert_with(|| {
-                let start = caches.template_data.len();
-                if let Some(src) = block.binding_bytes.get(k)
-                    && !src.is_empty()
+            // Skip templating when a draw overrides an array uniform in this binding so shorter
+            // array overrides or non-Array overrides never inherit stale tail elements from the
+            // baked material/global array template.
+            let has_array_override = !bp.arrays.is_empty()
+                && (override_mask & bit) != 0
+                && bp.arrays.iter().any(|&i| {
+                    values
+                        .override_of(&program.uniforms[i as usize].name)
+                        .is_some()
+                });
+            if !has_array_override {
+                let (tpl_start, tpl_len) =
+                    *caches.binding_templates.entry(key).or_insert_with(|| {
+                        let start = caches.template_data.len();
+                        if let Some(src) = block.binding_bytes.get(k)
+                            && !src.is_empty()
+                        {
+                            debug_assert_eq!(src.len(), alloc);
+                            caches.template_data.extend_from_slice(src);
+                        } else {
+                            caches.template_data.resize(start + alloc, 0);
+                        }
+                        let out = &mut caches.template_data[start..start + bp.size as usize];
+                        for &i in &bp.arrays {
+                            let u = &program.uniforms[i as usize];
+                            let val = match shared_values.material.get(&u.name) {
+                                Some(v @ PropertyValue::Array { .. }) => Some(v),
+                                _ => shared_values
+                                    .globals_index
+                                    .find(shared_values.globals, &u.name)
+                                    .filter(|v| matches!(v, PropertyValue::Array { .. })),
+                            };
+                            if let Some(PropertyValue::Array { components, data }) = val {
+                                write_array_at(
+                                    u,
+                                    layout.uniform_local_offset[i as usize] as usize,
+                                    *components,
+                                    data,
+                                    out,
+                                );
+                            }
+                        }
+                        if let Some(dynamics) = block.binding_shared_dynamic.get(k)
+                            && !dynamics.is_empty()
+                        {
+                            write_dynamic_list(program, plan, dynamics, &shared_values, cam, out);
+                        }
+                        if cbuffers_hash != 0 {
+                            write_binding_blocks(program, bp, values, out);
+                        }
+                        (start as u32, alloc as u32)
+                    });
+                let at = caches.data.len();
+                caches.data.extend_from_slice(
+                    &caches.template_data[tpl_start as usize..(tpl_start + tpl_len) as usize],
+                );
+                offsets[k] = at as u32;
+                templated_mask |= bit;
+                if let Some((sig_hash, arena_start, arena_len)) = override_cache_entry
+                    && pending_override_count < MAX_UNIFORM_BINDINGS
                 {
-                    debug_assert_eq!(src.len(), alloc);
-                    caches.template_data.extend_from_slice(src);
-                } else {
-                    caches.template_data.resize(start + alloc, 0);
+                    pending_override_cache[pending_override_count] =
+                        (sig_hash, key, arena_start, arena_len, at as u32);
+                    pending_override_count += 1;
                 }
-                let out = &mut caches.template_data[start..start + bp.size as usize];
-                for &i in &bp.arrays {
-                    let u = &program.uniforms[i as usize];
-                    let val = match shared_values.material.get(&u.name) {
-                        Some(v @ PropertyValue::Array { .. }) => Some(v),
-                        _ => shared_values
-                            .globals_index
-                            .find(shared_values.globals, &u.name)
-                            .filter(|v| matches!(v, PropertyValue::Array { .. })),
-                    };
-                    if let Some(PropertyValue::Array { components, data }) = val {
-                        write_array_at(
-                            u,
-                            layout.uniform_local_offset[i as usize] as usize,
-                            *components,
-                            data,
-                            out,
-                        );
-                    }
-                }
-                if let Some(dynamics) = block.binding_shared_dynamic.get(k)
-                    && !dynamics.is_empty()
-                {
-                    write_dynamic_list(program, plan, dynamics, &shared_values, cam, out);
-                }
-                if cbuffers_hash != 0 {
-                    write_binding_blocks(program, bp, values, out);
-                }
-                (start as u32, alloc as u32)
-            });
-            let at = caches.data.len();
-            caches.data.extend_from_slice(
-                &caches.template_data[tpl_start as usize..(tpl_start + tpl_len) as usize],
-            );
-            offsets[k] = at as u32;
-            templated_mask |= bit;
-            if let Some((sig_hash, arena_start, arena_len)) = override_cache_entry
-                && pending_override_count < MAX_UNIFORM_BINDINGS
-            {
-                pending_override_cache[pending_override_count] =
-                    (sig_hash, key, arena_start, arena_len, at as u32);
-                pending_override_count += 1;
+                continue;
             }
-            continue;
         }
 
         let at = caches.data.len();
@@ -2818,37 +2831,15 @@ fn push_program_uniforms(
         start..start + len
     };
 
-    // Arrays in non-shared bindings: templated bindings already contain material/global arrays,
-    // so they only need draw-overridden arrays when `!simple_overrides`.
-    let mut templated_array_dirty = 0u8;
+    // Arrays in non-shared, non-templated bindings (templated bindings have no draw array
+    // overrides and already contain material/global arrays).
     for (k, bp) in layout.bindings.iter().enumerate() {
         let bit = if k < MAX_UNIFORM_BINDINGS {
             1u8 << k
         } else {
             0
         };
-        if shared_mask & bit != 0 || bp.arrays.is_empty() {
-            continue;
-        }
-        if templated_mask & bit != 0 {
-            if (override_mask & bit) == 0 || simple_overrides {
-                continue;
-            }
-            let out = &mut caches.data[binding_range(k)];
-            for &i in &bp.arrays {
-                let u = &program.uniforms[i as usize];
-                if let Some(PropertyValue::Array { components, data }) = values.override_of(&u.name)
-                {
-                    write_array_at(
-                        u,
-                        layout.uniform_local_offset[i as usize] as usize,
-                        *components,
-                        data,
-                        out,
-                    );
-                    templated_array_dirty |= bit;
-                }
-            }
+        if (shared_mask | templated_mask) & bit != 0 || bp.arrays.is_empty() {
             continue;
         }
         let out = &mut caches.data[binding_range(k)];
@@ -2877,7 +2868,7 @@ fn push_program_uniforms(
         Some(block) => {
             // Dynamic uniforms for non-shared bindings: templated bindings already hold
             // `binding_shared_dynamic`, so only `binding_per_draw_dynamic` runs per draw.
-            let mut templated_cb_dirty = templated_array_dirty;
+            let mut templated_cb_dirty = 0u8;
             for k in 0..layout.bindings.len() {
                 let bit = if k < MAX_UNIFORM_BINDINGS {
                     1u8 << k
@@ -5930,6 +5921,185 @@ mod tests {
             let tx_off = offs.offsets[0] as usize + 12 * 4;
             let tx = f32::from_le_bytes(caches.data[tx_off..tx_off + 4].try_into().unwrap());
             assert_eq!(tx, i as f32, "corrupted model translation at draw {i}");
+        }
+    }
+
+    #[test]
+    fn templated_binding_array_overrides_match_fill_for_shorter_and_non_array_overrides() {
+        let binding = |offset, size| unbound_shaders::UniformBinding { offset, size };
+        let program = Compiled {
+            vertex: String::new(),
+            fragment: String::new(),
+            vertex_entry: String::new(),
+            fragment_entry: String::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniforms: vec![
+                uniform("unity_ObjectToWorld", 0, 4, 4),
+                Uniform {
+                    count: 3,
+                    stride: 16,
+                    ..uniform("_Weights", 64, 4, 1)
+                },
+            ],
+            uniform_size: 112,
+            uniform_bindings: vec![binding(0, 112)],
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            blocks: Vec::new(),
+            extra_vertex_inputs: false,
+            vertex_inputs: false,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+        };
+        let plan: Vec<Source> = program
+            .uniforms
+            .iter()
+            .map(|u| Source::of(&u.name))
+            .collect();
+        let by_name: rustc_hash::FxHashMap<String, u32> = program
+            .uniforms
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.name.clone(), i as u32))
+            .collect();
+        let layout = ProgramBindings::of(&program, &plan);
+        let mut material = Material::default();
+        material.properties.push((
+            "_Weights".into(),
+            PropertyValue::Array {
+                components: 4,
+                data: vec![
+                    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+                ]
+                .into(),
+            },
+        ));
+        let lab = ShaderLab::default();
+        let block = material_block(&program, &plan, &layout, &material, &lab, false);
+        let globals = vec![(
+            "_Weights".into(),
+            PropertyValue::Array {
+                components: 4,
+                data: vec![20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0].into(),
+            },
+        )];
+        let mut globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        globals_index.refresh(&globals);
+        let size = |_: &str| None;
+        let cb = |_: &str| None;
+        let ident = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let base_values = DrawValues {
+            gizmo_draw: false,
+            default_rendering_layer: 1,
+            color: [1.0; 4],
+            sprite_color: [1.0; 4],
+            model: ident,
+            view: ident,
+            proj: ident,
+            gpu_proj: ident,
+            flipped: false,
+            reversed_z: true,
+            camera_view: ident,
+            camera_proj: ident,
+            camera_clip_planes: None,
+            screen: [640.0, 480.0],
+            time: 1.0,
+            linear: false,
+            material: &material,
+            overrides: &[],
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 1,
+            textures_generation: 1,
+            main_texture_handle: 0,
+            texture_size: &size,
+            constant_buffer: &cb,
+            instance: None,
+            instance_empty: false,
+            element: None,
+        };
+        let cam = CachedCamera::compute(1, CameraInput::from_values(&base_values), &base_values);
+        let mut caches = UniformCaches::default();
+
+        // Warm binding template with the full 3-element material array.
+        let d_base = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &by_name,
+            &layout,
+            Some(&block),
+            &base_values,
+            &cam,
+            &mut caches,
+        );
+        // Shorter array override: elements 1..3 must be zero, not stale template bytes.
+        let short_ov = vec![(
+            "_Weights".into(),
+            PropertyValue::Array {
+                components: 4,
+                data: vec![99.0, 98.0, 97.0, 96.0].into(),
+            },
+        )];
+        let v_short = DrawValues {
+            overrides: &short_ov,
+            ..base_values
+        };
+        let d_short = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &by_name,
+            &layout,
+            Some(&block),
+            &v_short,
+            &cam,
+            &mut caches,
+        );
+        // Non-Array override (Float): must fall back to globals (2 elements + 0 tail), not
+        // retain the 3-element material array baked into the template.
+        let scalar_ov = vec![("_Weights".into(), PropertyValue::Float(42.0))];
+        let v_scalar = DrawValues {
+            overrides: &scalar_ov,
+            ..base_values
+        };
+        let d_scalar = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &by_name,
+            &layout,
+            Some(&block),
+            &v_scalar,
+            &cam,
+            &mut caches,
+        );
+
+        for (label, vals, offs) in [
+            ("base", &base_values, d_base),
+            ("shorter_array_override", &v_short, d_short),
+            ("non_array_override", &v_scalar, d_scalar),
+        ] {
+            let mut expected = vec![0u8; program.uniform_size as usize];
+            fill(&program, &plan, vals, &mut expected);
+            let start = offs.offsets[0] as usize;
+            let actual = &caches.data[start..start + program.uniform_size as usize];
+            assert_eq!(actual, expected.as_slice(), "mismatch for {label}");
         }
     }
 

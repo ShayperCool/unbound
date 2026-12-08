@@ -126,20 +126,6 @@ fn metadata_property(uniform: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-/// The batch's metadata value for a property: its draw property's int, else zero.
-fn metadata_value(overrides: &[(String, PropertyValue)], property: &str) -> u32 {
-    overrides
-        .iter()
-        .rev()
-        .find_map(|(name, value)| match value {
-            PropertyValue::Int(v) if name.strip_prefix(METADATA_PREFIX) == Some(property) => {
-                Some(*v as u32)
-            }
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
 fn put(out: &mut [u8], at: usize, value: u32) {
     if let Some(slot) = out.get_mut(at..at + 4) {
         slot.copy_from_slice(&value.to_le_bytes());
@@ -200,24 +186,16 @@ pub fn write_mapped(
                 put(out, at, 0);
             }
         }
-        if !layout.metadata_by_key.is_empty() {
-            // Forward scan overwrites earlier duplicates, matching last-wins semantics in O(O).
-            for (name, value) in overrides {
-                if let PropertyValue::Int(v) = value
-                    && name.starts_with(METADATA_PREFIX)
-                    && let Some(offsets) = layout.metadata_by_key.get(name.as_str())
-                {
-                    for &offset in offsets {
-                        if let Some(at) = map(offset) {
-                            put(out, at, *v as u32);
-                        }
+        // Forward scan overwrites earlier duplicates, matching last-wins semantics in O(O).
+        for (name, value) in overrides {
+            if let PropertyValue::Int(v) = value
+                && name.starts_with(METADATA_PREFIX)
+                && let Some(offsets) = layout.metadata_by_key.get(name.as_str())
+            {
+                for &offset in offsets {
+                    if let Some(at) = map(offset) {
+                        put(out, at, *v as u32);
                     }
-                }
-            }
-        } else {
-            for (offset, property) in &layout.metadata {
-                if let Some(at) = map(*offset) {
-                    put(out, at, metadata_value(overrides, property));
                 }
             }
         }

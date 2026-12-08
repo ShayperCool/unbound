@@ -204,8 +204,8 @@ pub struct Presenter {
     params: [Option<wgpu::Buffer>; 2],
     /// Last uploaded `present_mode` bits per output kind so steady-state frames skip `write_buffer`.
     params_bits: [Option<[u32; 4]>; 2],
-    /// Cached present bind groups indexed by screen slot so steady-state frames skip allocation.
-    present_groups: [Option<(wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>; 2],
+    /// Cached present bind groups indexed by screen ring slot so steady-state frames skip allocation.
+    present_groups: [Option<(wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>; 3],
 }
 
 #[cfg(target_os = "macos")]
@@ -272,7 +272,7 @@ impl Presenter {
             sampler,
             params: [None, None],
             params_bits: [None, None],
-            present_groups: [None, None],
+            present_groups: [None, None, None],
         })
     }
 
