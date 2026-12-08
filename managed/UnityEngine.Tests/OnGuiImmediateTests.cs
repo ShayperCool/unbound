@@ -33,6 +33,7 @@ namespace UnityEngine.Tests
         const byte CameraOp = 6;
         const byte DrawOp = 9;
         const byte DrawSetupOp = 22;
+        const byte DefaultRenderingLayerOp = 41;
 
         static readonly List<(byte Op, ulong Arg0, ulong Arg1, int Arg2)> s_Ops = new();
 
@@ -203,6 +204,10 @@ namespace UnityEngine.Tests
                             s_Ops.Add((op, instances, 0, 0));
                             p += 17;
                         }
+                        else return;
+                        break;
+                    case DefaultRenderingLayerOp:
+                        if (p + 4 <= span.Length) p += 4;
                         else return;
                         break;
                     default:

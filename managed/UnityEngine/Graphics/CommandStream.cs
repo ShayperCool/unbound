@@ -136,6 +136,64 @@ namespace Unbound.Runtime
         /// <summary>The shared arrays written since the last hand-over, by their stream id.</summary>
         static readonly Dictionary<SharedArray, uint> s_SharedArrays = new Dictionary<SharedArray, uint>(ReferenceEqualityComparer.Instance);
 
+        /// <summary>Mask stripping reserved element flags (e.g. depth element) from a texture handle,
+        /// matching <c>render_protocol::handle::RESERVED</c>.</summary>
+        const ulong TextureHandleMask = ~(3UL << 62);
+
+        /// <summary>Resource handles referenced by buffered commands since the last <see cref="Flush"/>,
+        /// allowing out-of-band resource mutations on unrelated handles to skip splitting the stream.</summary>
+        static readonly HashSet<ulong> s_PendingMaterials = new HashSet<ulong>();
+        static readonly HashSet<ulong> s_PendingMeshes = new HashSet<ulong>();
+        static readonly HashSet<ulong> s_PendingTextures = new HashSet<ulong>();
+        static bool s_PendingDrawOrDispatch;
+        static bool s_PendingPipelineChange;
+        static long s_FlushCount;
+
+        internal static long FlushCount => s_FlushCount;
+
+        static void TrackTexture(ulong handle)
+        {
+            if (handle == 0 || handle == NoTexture) return;
+            ulong plain = handle & TextureHandleMask;
+            if (plain != 0) s_PendingTextures.Add(plain);
+        }
+
+        static void TrackActiveTargets()
+        {
+            if (s_State.Colors != null)
+            {
+                for (int i = 0; i < s_State.Colors.Length; i++) TrackTexture(s_State.Colors[i]);
+            }
+            else TrackTexture(s_State.Color);
+            TrackTexture(s_State.Depth);
+        }
+
+        /// <summary>Flushes buffered commands only when they could observe a change to material
+        /// <paramref name="handle"/> (a pending draw using it or a pending pipeline tag switch).</summary>
+        internal static void FlushForMaterial(ulong handle)
+        {
+            if (s_Length > 0 && (s_PendingPipelineChange || s_PendingMaterials.Contains(handle)))
+                Flush();
+        }
+
+        /// <summary>Flushes buffered commands only when they reference mesh <paramref name="handle"/>.</summary>
+        internal static void FlushForMesh(ulong handle)
+        {
+            if (s_Length > 0 && s_PendingMeshes.Contains(handle))
+                Flush();
+        }
+
+        /// <summary>Flushes buffered commands only when they could observe a change to texture
+        /// <paramref name="handle"/> (any pending draw/dispatch, or a direct target/copy/global reference).</summary>
+        internal static void FlushForTexture(ulong handle)
+        {
+            if (s_Length == 0) return;
+            if (s_PendingDrawOrDispatch) { Flush(); return; }
+            ulong plain = handle & TextureHandleMask;
+            if (plain != 0 && s_PendingTextures.Contains(plain))
+                Flush();
+        }
+
         static byte[] s_Buffer = new byte[64 * 1024];
         static int s_Length;
         internal static int RecordedLength => s_Length;
@@ -211,9 +269,15 @@ namespace Unbound.Runtime
         internal static void Flush()
         {
             if (s_Length == 0) return;
+            s_FlushCount++;
             fixed (byte* p = s_Buffer) Native.SubmitCommands(p, s_Length);
             s_Length = 0;
             s_SharedArrays.Clear();
+            s_PendingMaterials.Clear();
+            s_PendingMeshes.Clear();
+            s_PendingTextures.Clear();
+            s_PendingDrawOrDispatch = false;
+            s_PendingPipelineChange = false;
         }
 
         static void Reserve(int bytes)
@@ -334,6 +398,7 @@ namespace Unbound.Runtime
         /// (<see cref="UnityEngine.Rendering.CommandBuffer.SetShadowSamplingMode"/>).</summary>
         internal static void ShadowSamplingMode(ulong texture, bool compare, sbyte filter = -1)
         {
+            TrackTexture(texture);
             U8(ShadowSamplingModeOp);
             U64(texture);
             U8(compare ? (byte)1 : (byte)0);
@@ -364,6 +429,8 @@ namespace Unbound.Runtime
             s_State.Slice = slice;
             s_State.Layers = layers;
             s_State.Viewport = new Rect(0, 0, float.MaxValue, float.MaxValue);
+            TrackTexture(color);
+            TrackTexture(depth);
             U8(SetTargetOp);
             U64(color);
             U64(depth);
@@ -407,6 +474,8 @@ namespace Unbound.Runtime
             s_State.Slice = slice;
             s_State.Layers = layers;
             s_State.Viewport = new Rect(0, 0, float.MaxValue, float.MaxValue);
+            for (int i = 0; i < colors.Length && i < MaxColorTargets; i++) TrackTexture(colors[i]);
+            TrackTexture(depth);
             U8(SetTargetsOp);
             U32((uint)Math.Min(colors.Length, MaxColorTargets));
             for (int i = 0; i < colors.Length && i < MaxColorTargets; i++) U64(colors[i]);
@@ -419,6 +488,7 @@ namespace Unbound.Runtime
         /// it as the screen is.</summary>
         internal static void ScreenStandIn(ulong texture)
         {
+            TrackTexture(texture);
             U8(ScreenStandInOp);
             U64(texture);
         }
@@ -574,6 +644,7 @@ namespace Unbound.Runtime
             var viewport = s_State.Viewport;
             if (s_State.Scissor is Rect scissor) Viewport(Intersect(viewport, scissor));
             if (OnScreen) ScreenWrites++;
+            TrackActiveTargets();
             U8(ClearOp);
             U8(flags);
             Color(color);
@@ -696,6 +767,7 @@ namespace Unbound.Runtime
 
         internal static void GlobalTexture(string name, ulong texture)
         {
+            TrackTexture(texture);
             U8(GlobalOp);
             String(name);
             U8(TextureKind);
@@ -717,6 +789,7 @@ namespace Unbound.Runtime
         /// <summary>The active pipeline's tag (Shader.globalRenderPipeline): which SubShader draws.</summary>
         internal static void RenderPipeline(string tag)
         {
+            s_PendingPipelineChange = true;
             U8(RenderPipelineOp);
             String(tag ?? "");
         }
@@ -942,6 +1015,9 @@ namespace Unbound.Runtime
             Resolve(properties);
             if (OnScreen) ScreenWrites++;
             Unbound.Runtime.Profiling.RenderStats.Draw(material, pass);
+            s_PendingMeshes.Add(mesh);
+            s_PendingMaterials.Add(material);
+            s_PendingDrawOrDispatch = true;
             U8(DrawOp);
             U64(mesh);
             I32(submesh);
@@ -1079,6 +1155,7 @@ namespace Unbound.Runtime
         internal static void MeshBuffers(ulong mesh, GpuBufferStorage[] streams, GpuBufferStorage indices,
             UnityEngine.Rendering.VertexAttributeDescriptor[] layout, Mesh.MeshDataStore data, byte sourceSlot = 0, uint vertexMask = uint.MaxValue)
         {
+            s_PendingMeshes.Add(mesh);
             U8(MeshBuffersOp); U64(mesh); U8(sourceSlot); U32(vertexMask); U32((uint)(data?.VertexCount ?? 0));
             for (int i=0;i<4;i++) { U64(streams?[i]?.Handle ?? 0); U32((uint)(data?.Stride(i) ?? 0)); }
             U32((uint)layout.Length);
@@ -1153,6 +1230,7 @@ namespace Unbound.Runtime
         internal static void Dispatch(string file, string kernel, string keywords, int x, int y, int z, List<DispatchProperty> properties,
             ulong args = 0, uint argsOffset = 0)
         {
+            s_PendingDrawOrDispatch = true;
             if (args != 0)
             {
                 U8(DispatchIndirectOp);
@@ -1189,6 +1267,8 @@ namespace Unbound.Runtime
 
         internal static void ResolveTexture(ulong texture, ulong destination)
         {
+            TrackTexture(texture);
+            TrackTexture(destination);
             U8(ResolveTextureOp);
             U64(texture);
             U64(destination);
@@ -1197,6 +1277,8 @@ namespace Unbound.Runtime
         internal static void ResolveFramebuffer(ulong source, ulong destination, bool retained,
             bool screenCamera, RectInt? screenRect)
         {
+            TrackTexture(source);
+            TrackTexture(destination);
             U8(ResolveFramebufferOp);
             U64(source);
             U64(destination);
@@ -1270,6 +1352,7 @@ namespace Unbound.Runtime
 
         internal static void GenerateMips(ulong texture)
         {
+            TrackTexture(texture);
             U8(GenerateMipsOp);
             U64(texture);
         }
@@ -1279,6 +1362,8 @@ namespace Unbound.Runtime
             ulong destination, int destinationSlice, int destinationMip, int destinationX, int destinationY)
         {
             if (destination == 0) ScreenWrites++;
+            TrackTexture(source);
+            TrackTexture(destination);
             U8(CopyTextureOp);
             U64(source);
             I32(sourceSlice);
@@ -1296,6 +1381,8 @@ namespace Unbound.Runtime
         internal static void CopyDepth(ulong source, ulong destination)
         {
             if (destination == 0) ScreenWrites++;
+            TrackTexture(source);
+            TrackTexture(destination);
             U8(CopyDepthOp);
             U64(source);
             U64(destination);
@@ -1306,6 +1393,8 @@ namespace Unbound.Runtime
         internal static void CopyTextureAlpha(ulong source, ulong destination, int destinationSlice)
         {
             if (destination == 0) ScreenWrites++;
+            TrackTexture(source);
+            TrackTexture(destination);
             U8(CopyTextureAlphaOp);
             U64(source);
             U64(destination);

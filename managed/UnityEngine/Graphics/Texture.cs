@@ -156,7 +156,7 @@ namespace UnityEngine
         internal void EmitSamplingProperties()
         {
             if (m_NativeHandle == 0 || !Unbound.Runtime.Native.IsReady) return;
-            Unbound.Runtime.GfxStream.Flush();
+            Unbound.Runtime.GfxStream.FlushForTexture(m_NativeHandle);
             Unbound.Runtime.Native.Call("texture-sampling-properties", System.Text.Json.JsonSerializer.Serialize(
                 new { handle = m_NativeHandle, filterMode = (int)m_FilterMode,
                     wrapU = (int)m_WrapModeU, wrapV = (int)m_WrapModeV, wrapW = (int)m_WrapModeW, anisoLevel = SamplerAnisoLevel }));
@@ -387,7 +387,7 @@ namespace UnityEngine
             m_SentMipmapLimit = drop;
             m_SentMipmapLimitFixed = isFixed;
             if (drop == sent && (isFixed == sentFixed || drop == 0)) return;
-            Unbound.Runtime.GfxStream.Flush();
+            Unbound.Runtime.GfxStream.FlushForTexture(m_NativeHandle);
             Unbound.Runtime.Native.Call("texture-mipmap-limit", System.Text.Json.JsonSerializer.Serialize(
                 new { handle = m_NativeHandle, maxDrop = drop, @fixed = isFixed }));
         }
@@ -395,7 +395,7 @@ namespace UnityEngine
         internal void EmitSamplerMetadata()
         {
             if (m_NativeHandle == 0 || !Unbound.Runtime.Native.IsReady) return;
-            Unbound.Runtime.GfxStream.Flush();
+            Unbound.Runtime.GfxStream.FlushForTexture(m_NativeHandle);
             Unbound.Runtime.Native.Call("texture-sampler-state", System.Text.Json.JsonSerializer.Serialize(
                 new { handle = m_NativeHandle, mipBias = m_MipMapBias }));
         }

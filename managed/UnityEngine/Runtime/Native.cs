@@ -309,21 +309,21 @@ namespace Unbound.Runtime
                 return fn(stream, p, output.Length);
         }
 
-        // Resource changes take effect in order with the rendering commands: what was recorded
-        // before them executes first.
+        // Resource changes take effect in order with the rendering commands: flush buffered
+        // commands only when they could observe the mutated handle.
 
         internal static void UploadMesh(ulong handle, MeshPacket* mesh)
         {
             var fn = s_Api.UploadMesh;
             if (!s_Ready || fn == null) return;
-            GfxStream.Flush();
+            GfxStream.FlushForMesh(handle);
             fn(handle, mesh);
         }
 
         internal static bool UploadModelMesh(ulong handle, string guid, int index)
         {
             if (!s_Ready || s_Api.Call == null) return false;
-            GfxStream.Flush();
+            GfxStream.FlushForMesh(handle);
             Call("upload-model-mesh", System.Text.Json.JsonSerializer.Serialize(new { handle, guid, index }));
             return true;
         }
@@ -332,7 +332,7 @@ namespace Unbound.Runtime
         {
             var fn = s_Api.ReleaseMesh;
             if (!s_Ready || handle == 0 || fn == null) return;
-            GfxStream.Flush();
+            GfxStream.FlushForMesh(handle);
             fn(handle);
         }
 
@@ -340,7 +340,7 @@ namespace Unbound.Runtime
         {
             var fn = s_Api.UploadTexture;
             if (!s_Ready || fn == null) return;
-            GfxStream.Flush();
+            GfxStream.FlushForTexture(handle);
             fn(handle, texture);
         }
 
@@ -349,7 +349,7 @@ namespace Unbound.Runtime
             info = default;
             var fn = s_Api.ImportTexture;
             if (!s_Ready || fn == null) return false;
-            GfxStream.Flush();
+            GfxStream.FlushForTexture(handle);
             var bytes = Encoding.UTF8.GetBytes(guid);
             fixed (byte* p = bytes)
             fixed (ImportedTextureInfo* i = &info)
@@ -363,7 +363,7 @@ namespace Unbound.Runtime
         {
             var fn = s_Api.GenerateTexture;
             if (!s_Ready || fn == null) throw new InvalidOperationException("the native side is not connected");
-            GfxStream.Flush();
+            GfxStream.FlushForTexture(handle);
             var bytes = Encoding.UTF8.GetBytes(request);
             ImportedTextureInfo info;
             NativeBuffer error = default;
@@ -384,7 +384,7 @@ namespace Unbound.Runtime
         {
             var fn = s_Api.ReleaseTexture;
             if (!s_Ready || handle == 0 || fn == null) return;
-            GfxStream.Flush();
+            GfxStream.FlushForTexture(handle);
             fn(handle);
         }
 
@@ -392,7 +392,7 @@ namespace Unbound.Runtime
         {
             var fn = s_Api.UpdateMaterial;
             if (!s_Ready || fn == null) return;
-            GfxStream.Flush();
+            GfxStream.FlushForMaterial(handle);
             fn(handle, material);
         }
 
@@ -400,7 +400,7 @@ namespace Unbound.Runtime
         {
             var fn = s_Api.ReleaseMaterial;
             if (!s_Ready || handle == 0 || fn == null) return;
-            GfxStream.Flush();
+            GfxStream.FlushForMaterial(handle);
             fn(handle);
         }
 

@@ -1,0 +1,103 @@
+using Unbound.Runtime;
+using UnityEngine;
+using Xunit;
+
+namespace Unbound.Tests
+{
+    /// <summary>Verifies <see cref="GfxStream"/> selective resource-mutation flushing preserves
+    /// command ordering on aliased handles while batching unrelated mutations into a single
+    /// end-of-frame hand-over.</summary>
+    [Collection("Frames")]
+    public class GfxStreamBatchingTests
+    {
+        static void ResetStream()
+        {
+            GfxStream.Flush();
+            GfxStream.SetTarget(0, 0);
+            GfxStream.Flush();
+        }
+
+        [Fact]
+        public void DistinctMaterialAndMeshMutationsDoNotFlushBufferedDraws()
+        {
+            ResetStream();
+            long before = GfxStream.FlushCount;
+
+            GfxStream.BeginFrame(64, 64, ColorSpace.Linear);
+            GfxStream.Draw(mesh: 1, submesh: 0, material: 10, pass: 0, Matrix4x4.identity, Color.white);
+
+            // Mutating unrelated material/mesh handles must keep the stream buffered.
+            GfxStream.FlushForMaterial(20);
+            GfxStream.FlushForMesh(2);
+
+            Assert.Equal(before, GfxStream.FlushCount);
+            Assert.True(GfxStream.Pending);
+
+            GfxStream.EndFrame();
+            Assert.Equal(before + 1, GfxStream.FlushCount);
+            Assert.False(GfxStream.Pending);
+        }
+
+        [Fact]
+        public void SameMaterialOrMeshMutationFlushesBufferedDraws()
+        {
+            ResetStream();
+            long before = GfxStream.FlushCount;
+
+            GfxStream.Draw(mesh: 1, submesh: 0, material: 10, pass: 0, Matrix4x4.identity, Color.white);
+            GfxStream.FlushForMaterial(10);
+            Assert.Equal(before + 1, GfxStream.FlushCount);
+            Assert.False(GfxStream.Pending);
+
+            GfxStream.Draw(mesh: 1, submesh: 0, material: 10, pass: 0, Matrix4x4.identity, Color.white);
+            GfxStream.FlushForMesh(1);
+            Assert.Equal(before + 2, GfxStream.FlushCount);
+            Assert.False(GfxStream.Pending);
+        }
+
+        [Fact]
+        public void PipelineTagChangeForcesFlushBeforeMaterialUpdate()
+        {
+            ResetStream();
+            long before = GfxStream.FlushCount;
+
+            GfxStream.RenderPipeline("UniversalPipeline");
+            GfxStream.FlushForMaterial(999);
+
+            Assert.Equal(before + 1, GfxStream.FlushCount);
+            Assert.False(GfxStream.Pending);
+        }
+
+        [Fact]
+        public void TextureMutationRespectsTargetsClearsDepthElementBitsAndDraws()
+        {
+            ResetStream();
+            long before = GfxStream.FlushCount;
+
+            // Unrelated texture mutation before any draw stays batched.
+            GfxStream.SetTarget(color: 100, depth: 0);
+            GfxStream.FlushForTexture(200);
+            Assert.Equal(before, GfxStream.FlushCount);
+            Assert.True(GfxStream.Pending);
+
+            // Depth-element flag bit on a tracked texture handle must strip and flush.
+            const ulong DepthElementBit = 1UL << 62;
+            GfxStream.FlushForTexture(100 | DepthElementBit);
+            Assert.Equal(before + 1, GfxStream.FlushCount);
+            Assert.False(GfxStream.Pending);
+
+            // Clear re-tracks active target 100 even after an intervening flush.
+            GfxStream.Clear(GfxStream.ClearColor, Color.black);
+            GfxStream.FlushForTexture(200);
+            Assert.Equal(before + 1, GfxStream.FlushCount);
+            GfxStream.FlushForTexture(100);
+            Assert.Equal(before + 2, GfxStream.FlushCount);
+
+            // Once a draw is recorded, any texture mutation flushes conservatively because
+            // materials or global properties may sample it indirectly.
+            GfxStream.Draw(mesh: 1, submesh: 0, material: 10, pass: 0, Matrix4x4.identity, Color.white);
+            GfxStream.FlushForTexture(300);
+            Assert.Equal(before + 3, GfxStream.FlushCount);
+        }
+    }
+}
