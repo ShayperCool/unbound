@@ -196,14 +196,15 @@ namespace Unbound.UIElements
                 return gpu;
             }
 
+            gpu.HasCachedPaint = false;
             s_PaintCount++;
             s_Painter.Paint(panel, height);
             atlas = s_Painter.Atlas;
             atlas?.Commit();
-            CachePaintedState(gpu, s_Painter, panel, width, height, dynamicAtlasEnabled, atlas);
             UploadMesh(gpu);
             UploadShaderInfo(gpu);
             UploadGradientSettings(gpu);
+            CachePaintedState(gpu, s_Painter, panel, width, height, dynamicAtlasEnabled, atlas);
             return gpu;
         }
 
@@ -406,9 +407,14 @@ namespace Unbound.UIElements
         /// <summary>Frees the cached GPU resources of a disposed panel immediately.</summary>
         internal static void Release(BaseVisualElementPanel panel)
         {
-            if (panel == null || !s_Gpu.TryGetValue(panel, out var gpu)) return;
-            s_Gpu.Remove(panel);
-            DisposeGpu(gpu);
+            if (panel == null) return;
+            if (s_Gpu.TryGetValue(panel, out var gpu))
+            {
+                s_Gpu.Remove(panel);
+                DisposeGpu(gpu);
+            }
+            if (s_Gpu.Count == 0 || (panel.uaAtlas != null && ReferenceEquals(s_Painter.Atlas, panel.uaAtlas)))
+                s_Painter.ClearTransientReferences();
         }
 
         /// <summary>Frees the meshes and textures of panels disposed since.</summary>

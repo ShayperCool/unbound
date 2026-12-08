@@ -18,19 +18,31 @@ namespace UnityEngine
         PackedChannel m_CachedFloatColorChannel;
         byte[] m_CachedFloatColorBytes;
 
+        void StashFloatColorBytes(PackedChannel color)
+        {
+            if (color != null && color.Descriptor.format == VertexAttributeFormat.Float32 && color.Descriptor.dimension == 4 && color.Bytes != null && color.Bytes.Length > 0)
+                m_CachedFloatColorBytes = color.Bytes;
+        }
+
         void StashFloatColorChannel(PackedChannel color)
         {
             if (color == null) return;
             m_CachedFloatColorChannel = color;
-            if (color.Descriptor.format == VertexAttributeFormat.Float32 && color.Descriptor.dimension == 4 && color.Bytes != null && color.Bytes.Length > 0)
-                m_CachedFloatColorBytes = color.Bytes;
+            StashFloatColorBytes(color);
         }
 
         void ClearPackedChannels(bool keepLayout)
         {
             if (m_PackedChannels == null) return;
-            StashFloatColorChannel(m_PackedChannels[(int)VertexAttribute.Color]);
-            if (!keepLayout) { Array.Clear(m_PackedChannels); return; }
+            var color = m_PackedChannels[(int)VertexAttribute.Color];
+            if (!keepLayout)
+            {
+                StashFloatColorChannel(color);
+                Array.Clear(m_PackedChannels);
+                return;
+            }
+            // Keep the live PackedChannel instance for layout metadata, stashing only its detached bytes.
+            StashFloatColorBytes(color);
             // Retain format metadata without retaining data or freezing the default layout.
             foreach (var channel in m_PackedChannels)
                 if (channel != null)

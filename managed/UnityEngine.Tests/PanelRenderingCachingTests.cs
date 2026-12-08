@@ -276,5 +276,171 @@ namespace UnityEngine.Tests
                 }
             }
         }
+
+        [Fact]
+        public void ShaderInfoTailZeroesWhenOpacityCountShrinksWithinSamePageWidth()
+        {
+            var (settings, panel, box, _) = CreatePanel();
+            try
+            {
+                var child = new VisualElement();
+                child.style.width = 40;
+                child.style.height = 40;
+                child.style.backgroundColor = Color.white;
+                child.style.opacity = 0.25f;
+                box.style.opacity = 0.5f;
+                box.Add(child);
+                panel.ValidateLayout();
+
+                var gpu = PanelRendering.PreparePanel(panel, 400, 300, out _);
+                var (x1, y1) = UaShaderInfo.Texel(UaShaderInfo.OpacityPage(1), UaShaderInfo.InPage(1), 1);
+                // box (id 1, opacity 0.5), label (id 2, inherited 0.5), child (id 3, 0.5 * 0.25 = 0.125).
+                var (x3, y3) = UaShaderInfo.Texel(UaShaderInfo.OpacityPage(3), UaShaderInfo.InPage(3), 1);
+                Assert.Equal(0.5f, gpu.ShaderInfo.GetPixel(x1, y1).a, 3);
+                Assert.Equal(0.125f, gpu.ShaderInfo.GetPixel(x3, y3).a, 3);
+
+                // Remove child: id 3 must be cleared back to default(Color).
+                box.Remove(child);
+                panel.ValidateLayout();
+                PanelRendering.PreparePanel(panel, 400, 300, out _);
+                Assert.Equal(0.5f, gpu.ShaderInfo.GetPixel(x1, y1).a, 3);
+                Assert.Equal(default(Color), gpu.ShaderInfo.GetPixel(x3, y3));
+            }
+            finally
+            {
+                settings.DisposePanel();
+                Object.DestroyImmediate(settings);
+            }
+        }
+
+        [Fact]
+        public void ResetDynamicAtlasInvalidatesCleanPanelAndMixedDirectAtlasTrackingUpgrades()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var (settings, panel, box, _) = CreatePanel();
+            var tex = new Texture2D(16, 16, TextureFormat.RGBA32, false);
+            try
+            {
+                box.style.backgroundImage = new StyleBackground(tex);
+                panel.ValidateLayout();
+                PanelRendering.PreparePanel(panel, 400, 300, out _);
+                int paints = PanelRendering.s_PaintCount;
+
+                // Clean frame does not repaint.
+                PanelRendering.PreparePanel(panel, 400, 300, out _);
+                Assert.Equal(paints, PanelRendering.s_PaintCount);
+
+                // ResetDynamicAtlas increments atlas generation -> next PreparePanel must repaint.
+                panel.ResetDynamicAtlas();
+                PanelRendering.PreparePanel(panel, 400, 300, out _);
+                Assert.Equal(paints + 1, PanelRendering.s_PaintCount);
+
+                // UaPainter.TrackSampledTexture: if a texture is first tracked as atlased and later
+                // also sampled directly, IsAtlasEntry must upgrade to false so resizes invalidate.
+                var painter = new UaPainter();
+                painter.TrackSampledTexture(tex, isAtlasEntry: true);
+                Assert.Single(painter.SampledTextures);
+                Assert.True(painter.SampledTextures[0].IsAtlasEntry);
+                painter.TrackSampledTexture(tex, isAtlasEntry: false);
+                Assert.Single(painter.SampledTextures);
+                Assert.False(painter.SampledTextures[0].IsAtlasEntry);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tex);
+                settings.DisposePanel();
+                Object.DestroyImmediate(settings);
+            }
+        }
+
+        sealed class CountingImmediateElement : ImmediateModeElement
+        {
+            public int Calls;
+            protected override void ImmediateRepaint() => Calls++;
+        }
+
+        [Fact]
+        public void CleanPanelPreservesImmediateBatchAcrossCachedFrames()
+        {
+            var (settings, panel, _, _) = CreatePanel();
+            try
+            {
+                var imm = new CountingImmediateElement();
+                imm.style.width = 50;
+                imm.style.height = 50;
+                panel.visualTree.Add(imm);
+                panel.ValidateLayout();
+
+                var gpu1 = PanelRendering.PreparePanel(panel, 400, 300, out _);
+                int paints = PanelRendering.s_PaintCount;
+                bool hasImmediate = false;
+                for (int i = 0; i < gpu1.BatchCount; i++)
+                    if (gpu1.Batches[i].Immediate != null) { hasImmediate = true; gpu1.Batches[i].Immediate(); }
+                Assert.True(hasImmediate);
+                Assert.Equal(1, imm.Calls);
+
+                // Second frame is clean (0 repaints), yet cached batches still preserve the Immediate callback.
+                var gpu2 = PanelRendering.PreparePanel(panel, 400, 300, out _);
+                Assert.Equal(paints, PanelRendering.s_PaintCount);
+                for (int i = 0; i < gpu2.BatchCount; i++)
+                    if (gpu2.Batches[i].Immediate != null) gpu2.Batches[i].Immediate();
+                Assert.Equal(2, imm.Calls);
+            }
+            finally
+            {
+                settings.DisposePanel();
+                Object.DestroyImmediate(settings);
+            }
+        }
+
+        [Fact]
+        public void UpdatePanelsHandlesReentrancyAndExceptionCleanup()
+        {
+            var s1 = ScriptableObject.CreateInstance<PanelSettings>();
+            var s2 = ScriptableObject.CreateInstance<PanelSettings>();
+            try
+            {
+                s1.sortingOrder = 1;
+                s2.sortingOrder = 2;
+                var p1 = s1.panel;
+                var p2 = s2.panel;
+                int p2Calls = 0;
+                bool reentered = false;
+
+                p1.visualTree.schedule.Execute(() =>
+                {
+                    if (!reentered)
+                    {
+                        reentered = true;
+                        UIElementsRuntimeUtility.UpdatePanels();
+                    }
+                });
+                p2.visualTree.schedule.Execute(() => p2Calls++);
+
+                UIElementsRuntimeUtility.UpdatePanels();
+                Assert.True(reentered);
+                Assert.Equal(1, p2Calls);
+
+                // Exception during a panel's Update() must still reset the re-entrancy guard.
+                bool threw = false;
+                p1.visualTree.schedule.Execute(() =>
+                {
+                    if (!threw) { threw = true; throw new InvalidOperationException("boom"); }
+                });
+                Assert.Throws<InvalidOperationException>(() => UIElementsRuntimeUtility.UpdatePanels());
+
+                int afterCalls = 0;
+                p2.visualTree.schedule.Execute(() => afterCalls++);
+                UIElementsRuntimeUtility.UpdatePanels();
+                Assert.Equal(1, afterCalls);
+            }
+            finally
+            {
+                s1.DisposePanel();
+                s2.DisposePanel();
+                Object.DestroyImmediate(s1);
+                Object.DestroyImmediate(s2);
+            }
+        }
     }
 }

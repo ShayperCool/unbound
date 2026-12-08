@@ -39,6 +39,7 @@ namespace UnityEngine
         Vector3[] m_RigidVertices;
         BoneWeight[] m_RigidWeights;
         int m_RigidBindposeVersion;
+        int m_RigidPositionsVersion;
         Bounds m_RigidBoneBounds;
         bool m_Rigid;
 
@@ -622,12 +623,14 @@ namespace UnityEngine
             var mesh = m_Mesh;
             if (mesh == null || mesh.m_UnmeasuredSkinBoundsMutation) return false;
             if (m_RigidSource != mesh || m_RigidVertices != mesh.m_Vertices ||
-                m_RigidWeights != mesh.m_BoneWeights || m_RigidBindposeVersion != mesh.BindposeVersion)
+                m_RigidWeights != mesh.m_BoneWeights || m_RigidBindposeVersion != mesh.BindposeVersion ||
+                m_RigidPositionsVersion != mesh.m_PositionsVersion)
             {
                 m_RigidSource = mesh;
                 m_RigidVertices = mesh.m_Vertices;
                 m_RigidWeights = mesh.m_BoneWeights;
                 m_RigidBindposeVersion = mesh.BindposeVersion;
+                m_RigidPositionsVersion = mesh.m_PositionsVersion;
                 var bindposes = mesh.BindposeData.AsSpan();
                 m_Rigid = mesh.vertexCount > 0 && m_RigidWeights?.Length == mesh.vertexCount &&
                     bindposes.Length == 1 && mesh.blendShapeCount == 0;

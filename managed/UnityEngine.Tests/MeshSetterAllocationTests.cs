@@ -120,19 +120,36 @@ namespace UnityEngine.Tests
                 Assert.True(mesh.HasVertexAttribute(VertexAttribute.TexCoord0));
                 Assert.True(mesh.HasVertexAttribute(VertexAttribute.Color));
 
+                // Rebuild at the SAME size (4): exercises cached-buffer zero-clear reuse path.
+                mesh.SetVertices(new[] { Vector3.zero, Vector3.right, Vector3.up, Vector3.one });
+                Assert.Equal(4, mesh.vertexCount);
+                Assert.Equal(4, mesh.uv.Length);
+                Assert.Equal(4, mesh.colors32.Length);
+                Assert.Equal(new Color32(0, 0, 0, 0), mesh.colors32[0]);
+                Assert.Equal(new Color32(0, 0, 0, 0), mesh.colors32[3]);
+                Assert.Equal(Vector2.zero, mesh.uv[1]);
+                Assert.Equal(Vector2.zero, mesh.uv[3]);
+
+                // Float colors across Clear(true) -> same-size SetColors(Color[]) -> Clear(false) -> SetColors(Color32[])
+                // must never alias live PackedChannel with stashed channel.
+                mesh.SetColors(new[] { new Color(2f, 0.5f, 0.25f, 1f), Color.green, Color.blue, Color.white });
+                mesh.Clear(true);
+                mesh.SetVertices(new[] { Vector3.zero, Vector3.right, Vector3.up, Vector3.one });
+                mesh.SetColors(new[] { new Color(3f, 0.25f, 0.75f, 1f), Color.red, Color.white, Color.black });
+                Assert.Equal(new Color(3f, 0.25f, 0.75f, 1f), mesh.colors[0]);
+                mesh.Clear(false);
+                mesh.SetVertices(new[] { Vector3.zero, Vector3.right, Vector3.up, Vector3.one });
+                mesh.SetColors(new[] { new Color32(11, 22, 33, 44), new Color32(55, 66, 77, 88), new Color32(99, 111, 122, 133), new Color32(144, 155, 166, 177) });
+                Assert.Equal(new Color32(11, 22, 33, 44), mesh.colors32[0]);
+
                 // Rebuild at smaller size (shrink).
                 mesh.SetVertices(new[] { Vector3.zero, Vector3.right, Vector3.up });
                 Assert.Equal(3, mesh.vertexCount);
-                Assert.Equal(3, mesh.uv.Length);
                 Assert.Equal(3, mesh.colors32.Length);
-                // Kept channels resized from 0 must be zero-initialized (no stale cached data).
-                Assert.Equal(new Color32(0, 0, 0, 0), mesh.colors32[0]);
-                Assert.Equal(Vector2.zero, mesh.uv[1]);
 
                 // Grow to 5 vertices.
                 mesh.SetVertices(new[] { Vector3.zero, Vector3.right, Vector3.up, Vector3.one, Vector3.forward });
                 Assert.Equal(5, mesh.vertexCount);
-                Assert.Equal(5, mesh.uv.Length);
                 Assert.Equal(5, mesh.colors32.Length);
 
                 // Clear without keeping vertex layout drops optional channels.
@@ -142,6 +159,80 @@ namespace UnityEngine.Tests
                 mesh.SetVertices(new[] { Vector3.zero, Vector3.right, Vector3.up });
                 Assert.Empty(mesh.uv);
                 Assert.Empty(mesh.colors32);
+            }
+            finally { Object.DestroyImmediate(mesh); }
+        }
+
+        [Fact]
+        public void InPlaceVertexReuseInvalidatesSkinnedRigidBounds()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var mesh = new Mesh();
+            var rootGo = new GameObject("smr-root");
+            var boneGo = new GameObject("smr-bone");
+            try
+            {
+                boneGo.transform.SetParent(rootGo.transform, false);
+                mesh.SetVertices(new[] { new Vector3(0, 0, 0), new Vector3(1, 0, 0), new Vector3(0, 1, 0) });
+                mesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+                var w = new BoneWeight { boneIndex0 = 0, weight0 = 1f };
+                mesh.boneWeights = new[] { w, w, w };
+                mesh.bindposes = new[] { Matrix4x4.identity };
+
+                var smr = rootGo.AddComponent<SkinnedMeshRenderer>();
+                smr.sharedMesh = mesh;
+                smr.bones = new[] { boneGo.transform };
+                smr.rootBone = boneGo.transform;
+                smr.updateWhenOffscreen = true;
+
+                var before = smr.localBounds;
+                Assert.Equal(new Vector3(0.5f, 0.5f, 0f), before.center);
+                var vertsBefore = mesh.m_Vertices;
+
+                // Same-length SetVertices reuses m_Vertices in place and must still refresh RigidBounds.
+                mesh.SetVertices(new[] { new Vector3(10, 0, 0), new Vector3(14, 0, 0), new Vector3(10, 4, 0) });
+                Assert.Same(vertsBefore, mesh.m_Vertices);
+
+                var after = smr.localBounds;
+                Assert.Equal(new Vector3(12f, 2f, 0f), after.center);
+                Assert.Equal(new Vector3(4f, 4f, 0f), after.size);
+            }
+            finally
+            {
+                Object.DestroyImmediate(rootGo);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Fact]
+        public void InPlaceVertexAndIndexReuseInvalidatesParticleMeshShapeTopologySameFrame()
+        {
+            var mesh = new Mesh();
+            try
+            {
+                mesh.SetVertices(new[] { new Vector3(0, 0, 0), new Vector3(1, 0, 0), new Vector3(0, 1, 0), new Vector3(0, 10, 0) });
+                mesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+
+                var table = new ParticleSystem.MeshShapeTable();
+                table.Update(mesh, Matrix4x4.identity, Vector3.one, mesh, -1, frame: 7);
+                Assert.Equal(0.5f, table.TotalArea, 4);
+                Assert.Equal(2, table.Triangles[2]);
+
+                var vertsBefore = mesh.m_Vertices;
+                var indicesBefore = mesh.m_SubMeshes[0].Indices;
+
+                // Mutate triangle indices in place on the SAME unsynced frame: must rebuild Triangles and AreaEnds.
+                mesh.SetTriangles(new[] { 0, 1, 3 }, 0);
+                Assert.Same(indicesBefore, mesh.m_SubMeshes[0].Indices);
+                table.Update(mesh, Matrix4x4.identity, Vector3.one, mesh, -1, frame: 7);
+                Assert.Equal(3, table.Triangles[2]);
+                Assert.Equal(5f, table.TotalArea, 4);
+
+                // Mutate vertex positions in place on the SAME unsynced frame: must rebuild AreaEnds.
+                mesh.SetVertices(new[] { new Vector3(0, 0, 0), new Vector3(2, 0, 0), new Vector3(0, 1, 0), new Vector3(0, 10, 0) });
+                Assert.Same(vertsBefore, mesh.m_Vertices);
+                table.Update(mesh, Matrix4x4.identity, Vector3.one, mesh, -1, frame: 7);
+                Assert.Equal(10f, table.TotalArea, 4);
             }
             finally { Object.DestroyImmediate(mesh); }
         }

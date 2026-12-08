@@ -33,6 +33,9 @@ namespace UnityEngine
         /// mesh already has (<see cref="AdoptVertices"/>): caches of them compare it, not only
         /// the arrays.</summary>
         internal int m_PositionsVersion;
+        /// <summary>Changes whenever submesh indices or topology change, including in-place writes
+        /// into reused index arrays.</summary>
+        internal int m_IndicesVersion;
         /// <summary>Whether scripts may read the data (the renderer and the engine's own systems
         /// always can).</summary>
         bool m_IsReadable = true;
@@ -131,6 +134,7 @@ namespace UnityEngine
             m_Tangents = CopyOf(source.m_Tangents, m_Tangents, reuseArrays);
             m_Colors = CopyOf(source.m_Colors, m_Colors, reuseArrays);
             m_PositionsVersion++;
+            m_IndicesVersion++;
             for (int i = 0; i < 8; i++)
             {
                 m_UVs[i] = CopyOf(source.m_UVs[i], m_UVs[i], reuseArrays);
@@ -294,6 +298,7 @@ namespace UnityEngine
                 m_SubMeshes.Clear();
                 m_SubMeshes.Add(new SubMesh());
                 m_IndexBuffer = null;
+                m_IndicesVersion++;
                 Changed(false);
             }
         }
@@ -317,6 +322,7 @@ namespace UnityEngine
                 EnsureModelLoaded();
                 while (m_SubMeshes.Count < value) m_SubMeshes.Add(new SubMesh());
                 while (m_SubMeshes.Count > value) m_SubMeshes.RemoveAt(m_SubMeshes.Count - 1);
+                m_IndicesVersion++;
                 Changed(false);
             }
         }
@@ -1174,6 +1180,7 @@ namespace UnityEngine
             // The index buffer is the submeshes' indices again.
             m_IndexBuffer = null;
             foreach (var other in m_SubMeshes) other.IndexStart = -1;
+            m_IndicesVersion++;
             Changed(false);
         }
 
@@ -1307,6 +1314,8 @@ namespace UnityEngine
             }
             m_IndexBuffer = null;
             if (!keepVertexLayout) m_Layout = null;
+            m_PositionsVersion++;
+            m_IndicesVersion++;
             // The mesh's bounds stay (matches the Unity 6000.0.71f1 Editor, tests/projects/meshreadable
             // `write.*.Clear`, readable or not; tests/projects/scenesave mesh-bounds clear, Clear(false)).
             Changed();
@@ -1763,6 +1772,7 @@ namespace UnityEngine
             Array.Copy(indices, sub.Indices, count);
             sub.Topology = MeshTopology.Triangles;
             sub.BaseVertex = 0;
+            m_IndicesVersion++;
         }
 
         /// <summary>Ends a direct write of the channel arrays: a streamed mesh uploads only its
@@ -1863,6 +1873,7 @@ namespace UnityEngine
             m_StreamIndexCount = -1;
             m_HasStreamedSubMeshCounts = true;
             m_PositionsVersion++;
+            m_IndicesVersion++;
             m_Dirty = true;
             m_GraphicsBuffersDirty = true;
             m_GraphicsVerticesDirty = true;
@@ -2219,6 +2230,7 @@ namespace UnityEngine
                         sub.Measure(m_Vertices);
                     }
                     m_PositionsVersion++;
+                    m_IndicesVersion++;
                 }
                 else
                 {

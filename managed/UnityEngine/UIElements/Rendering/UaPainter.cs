@@ -113,7 +113,7 @@ namespace Unbound.UIElements
             internal bool IsAtlasEntry;
         }
         internal readonly List<SampledTexture> SampledTextures = new List<SampledTexture>();
-        readonly HashSet<Texture> m_SampledTextureSet = new HashSet<Texture>();
+        readonly Dictionary<Texture, int> m_SampledTextureIndex = new Dictionary<Texture, int>();
 
         // Shader info: opacity entries (id → opacity) and text settings (id → settings).
         internal readonly List<float> Opacities = new List<float>();
@@ -205,7 +205,7 @@ namespace Unbound.UIElements
             Batches.Clear();
             m_BatchPoolUsed = 0;
             SampledTextures.Clear();
-            m_SampledTextureSet.Clear();
+            m_SampledTextureIndex.Clear();
             Opacities.Clear();
             TextSettings.Clear();
             m_TextureIds.Clear();
@@ -429,11 +429,33 @@ namespace Unbound.UIElements
             return b;
         }
 
+        internal void ClearTransientReferences()
+        {
+            for (int i = 0; i < Batches.Count; i++) Batches[i].Reset();
+            Batches.Clear();
+            m_BatchPoolUsed = 0;
+            SampledTextures.Clear();
+            m_SampledTextureIndex.Clear();
+            m_TextureIds.Clear();
+            Atlas = null;
+            ClearGradients();
+        }
+
         internal void TrackSampledTexture(Texture texture, bool isAtlasEntry)
         {
             if (texture == null) return;
-            if (m_SampledTextureSet.Add(texture))
-                SampledTextures.Add(new SampledTexture { Texture = texture, IsAtlasEntry = isAtlasEntry });
+            if (m_SampledTextureIndex.TryGetValue(texture, out int index))
+            {
+                if (!isAtlasEntry && SampledTextures[index].IsAtlasEntry)
+                {
+                    var entry = SampledTextures[index];
+                    entry.IsAtlasEntry = false;
+                    SampledTextures[index] = entry;
+                }
+                return;
+            }
+            m_SampledTextureIndex[texture] = SampledTextures.Count;
+            SampledTextures.Add(new SampledTexture { Texture = texture, IsAtlasEntry = isAtlasEntry });
         }
 
         /// <summary>Starts a primitive: the batch it goes into (a new one when the scissor changed

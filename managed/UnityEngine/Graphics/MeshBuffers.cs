@@ -479,6 +479,7 @@ namespace UnityEngine
                 m_SubMeshes.Clear();
                 m_SubMeshes.Add(new SubMesh());
             }
+            m_IndicesVersion++;
             Changed(false);
         }
 
@@ -527,6 +528,7 @@ namespace UnityEngine
             foreach (var s in m_SubMeshes)
                 if (s.IndexStart >= 0 && s.IndexStart + s.Indices.Length <= buffer.Length)
                     Array.Copy(buffer, s.IndexStart, s.Indices, 0, s.Indices.Length);
+            m_IndicesVersion++;
             Changed(false);
         }
 
@@ -579,6 +581,7 @@ namespace UnityEngine
                 s.FirstVertex = desc.firstVertex;
                 s.VertexCount = desc.vertexCount;
             }
+            m_IndicesVersion++;
             Changed(false);
         }
 

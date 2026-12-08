@@ -82,6 +82,8 @@ namespace UnityEngine
             internal Vector3[] AreaVertices;
             internal (int[] Indices, int BaseVertex, MeshTopology Topology)[] SourceSubMeshes = Array.Empty<(int[], int, MeshTopology)>();
             internal int TopologySyncVersion;
+            internal int TopologyPositionsVersion;
+            internal int TopologyIndicesVersion;
             internal int SubMesh;
             internal bool TopologyBuiltDirty;
             internal int TopologyBuiltFrame;
@@ -133,8 +135,10 @@ namespace UnityEngine
             bool TopologyMatches(Mesh mesh, Vector3[] areaVertices, int subMesh, int frame)
             {
                 if (!ReferenceEquals(AreaVertices, areaVertices)) return false;
-                if (!ReferenceEquals(TopologyMesh, mesh) || TopologySyncVersion != mesh.m_SyncVersion || SubMesh != subMesh
-                    || SourceSubMeshes.Length != mesh.m_SubMeshes.Count || !Fresh(mesh, TopologyBuiltDirty, TopologyBuiltFrame, frame))
+                if (!ReferenceEquals(TopologyMesh, mesh) || TopologySyncVersion != mesh.m_SyncVersion
+                    || TopologyPositionsVersion != mesh.m_PositionsVersion || TopologyIndicesVersion != mesh.m_IndicesVersion
+                    || SubMesh != subMesh || SourceSubMeshes.Length != mesh.m_SubMeshes.Count
+                    || !Fresh(mesh, TopologyBuiltDirty, TopologyBuiltFrame, frame))
                     return false;
                 for (int s = 0; s < SourceSubMeshes.Length; s++)
                 {
@@ -184,7 +188,9 @@ namespace UnityEngine
             void BuildTopology(Mesh mesh, Vector3[] areaVertices, int subMesh, int frame)
             {
                 int n = areaVertices.Length;
-                TopologyMesh = mesh; TopologySyncVersion = mesh.m_SyncVersion; SubMesh = subMesh;
+                TopologyMesh = mesh; TopologySyncVersion = mesh.m_SyncVersion;
+                TopologyPositionsVersion = mesh.m_PositionsVersion; TopologyIndicesVersion = mesh.m_IndicesVersion;
+                SubMesh = subMesh;
                 TopologyBuiltDirty = mesh.m_Dirty; TopologyBuiltFrame = frame; HasTopology = true;
                 if (SourceSubMeshes.Length != mesh.m_SubMeshes.Count) SourceSubMeshes = new (int[], int, MeshTopology)[mesh.m_SubMeshes.Count];
                 int count = 0, parts = 0;

@@ -116,15 +116,35 @@ namespace UnityEngine.UIElements
         }
 
         static readonly List<Panel> s_UpdateScratch = new List<Panel>();
+        static bool s_UpdatingPanels;
 
         public static void UpdatePanels()
         {
             RemoveUnusedPanels();
-            s_UpdateScratch.Clear();
-            s_UpdateScratch.AddRange(GetSortedPlayerPanels());
-            for (int i = 0; i < s_UpdateScratch.Count; i++)
-                if (s_UpdateScratch[i] is BaseRuntimePanel runtime && !runtime.disposed) runtime.Update();
-            s_UpdateScratch.Clear();
+            var sorted = GetSortedPlayerPanels();
+            if (s_UpdatingPanels)
+            {
+                // Re-entrant call from inside a panel's Update(): take an isolated snapshot.
+                var snapshot = new List<Panel>(sorted);
+                for (int i = 0; i < snapshot.Count; i++)
+                    if (snapshot[i] is BaseRuntimePanel runtime && !runtime.disposed) runtime.Update();
+            }
+            else
+            {
+                s_UpdatingPanels = true;
+                s_UpdateScratch.Clear();
+                s_UpdateScratch.AddRange(sorted);
+                try
+                {
+                    for (int i = 0; i < s_UpdateScratch.Count; i++)
+                        if (s_UpdateScratch[i] is BaseRuntimePanel runtime && !runtime.disposed) runtime.Update();
+                }
+                finally
+                {
+                    s_UpdateScratch.Clear();
+                    s_UpdatingPanels = false;
+                }
+            }
             if (useDefaultEventSystem)
             {
                 defaultEventSystem.isInputReady = true;
