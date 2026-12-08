@@ -110,6 +110,7 @@ impl crate::Adapter for super::Adapter {
                     features,
                     counters: Default::default(),
                     limits: limits.clone(),
+                    pipeline_cache: super::pipeline_cache::MetalPipelineCache::new(),
                 },
                 queue: super::Queue {
                     shared: Arc::new(QueueShared {

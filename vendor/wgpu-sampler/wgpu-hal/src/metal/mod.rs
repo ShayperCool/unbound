@@ -25,8 +25,11 @@ mod command;
 mod conv;
 mod device;
 mod library_from_metallib;
+mod pipeline_cache;
 mod surface;
 mod time;
+
+pub use pipeline_cache::MetalPipelineCacheStats;
 
 use alloc::{
     string::{String, ToString as _},
@@ -638,6 +641,7 @@ pub struct Device {
     features: wgt::Features,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
+    pipeline_cache: pipeline_cache::MetalPipelineCache,
 }
 
 #[derive(Debug)]

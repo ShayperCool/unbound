@@ -15,7 +15,7 @@ use objc2_metal::{
     MTLDepthStencilDescriptor, MTLDevice, MTLFunction,
     MTLIndirectAccelerationStructureInstanceDescriptor, MTLLanguageVersion, MTLLibrary,
     MTLMeshRenderPipelineDescriptor, MTLMutability, MTLPackedFloat3, MTLPackedFloat4x3,
-    MTLPipelineBufferDescriptorArray, MTLPipelineOption, MTLPixelFormat, MTLPrimitiveTopologyClass,
+    MTLPipelineBufferDescriptorArray, MTLPixelFormat, MTLPrimitiveTopologyClass,
     MTLRenderPipelineColorAttachmentDescriptorArray, MTLRenderPipelineDescriptor, MTLResource,
     MTLResourceID, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
     MTLSamplerMipFilter, MTLSamplerState, MTLSize, MTLStencilDescriptor, MTLStorageMode,
@@ -277,20 +277,13 @@ impl super::Device {
                     &source
                 );
 
-                let options = MTLCompileOptions::new();
-                options.setLanguageVersion(self.shared.private_caps.msl_version);
-
-                // https://developer.apple.com/documentation/metal/mtlcompileoptions/preserveinvariance
-                if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
-                    options.setPreserveInvariance(true);
-                }
-
                 let library = self
-                    .shared
-                    .device
-                    .newLibraryWithSource_options_error(
-                        &NSString::from_str(&source),
-                        Some(&options),
+                    .pipeline_cache
+                    .get_or_compile_library(
+                        &self.shared.device,
+                        self.shared.private_caps.msl_version,
+                        true,
+                        &source,
                     )
                     .map_err(|err| {
                         log::debug!("Naga generated shader:\n{source}");
@@ -453,6 +446,7 @@ impl super::Device {
             features,
             counters: Default::default(),
             limits: limits.clone(),
+            pipeline_cache: super::pipeline_cache::MetalPipelineCache::new(),
         }
     }
 
@@ -465,6 +459,38 @@ impl super::Device {
 
     pub fn raw_device(&self) -> &Retained<ProtocolObject<dyn MTLDevice>> {
         &self.shared.device
+    }
+
+    pub fn msl_language_version_raw(&self) -> u64 {
+        self.shared.private_caps.msl_version.0 as u64
+    }
+
+    pub fn os_version_string() -> alloc::string::String {
+        super::pipeline_cache::MetalPipelineCache::os_version_string()
+    }
+
+    pub fn configure_binary_archive(
+        &self,
+        dir: std::path::PathBuf,
+    ) -> Result<usize, alloc::string::String> {
+        self.pipeline_cache
+            .configure_binary_archive(&self.shared.device, dir)
+    }
+
+    pub fn flush_binary_archive(&self) -> Result<bool, alloc::string::String> {
+        self.pipeline_cache.flush_binary_archive()
+    }
+
+    pub fn pipeline_cache_stats(&self) -> super::MetalPipelineCacheStats {
+        self.pipeline_cache.stats()
+    }
+
+    pub fn set_library_cache_enabled(&self, enabled: bool) {
+        self.pipeline_cache.set_library_cache_enabled(enabled);
+    }
+
+    pub fn pipeline_cache_profile_summary(&self) -> Option<alloc::string::String> {
+        self.pipeline_cache.profile_summary()
     }
 
     pub fn supports_packed_16bit_formats(&self) -> bool {
@@ -1071,17 +1097,11 @@ impl super::Device {
             // Create the pipeline from descriptor
             let raw = match descriptor {
                 MetalGenericRenderPipelineDescriptor::Standard(d) => self
-                    .shared
-                    .device
-                    .newRenderPipelineStateWithDescriptor_error(&d),
+                    .pipeline_cache
+                    .create_render_pipeline_state(&self.shared.device, &d),
                 MetalGenericRenderPipelineDescriptor::Mesh(d) => self
-                    .shared
-                    .device
-                    .newRenderPipelineStateWithMeshDescriptor_options_reflection_error(
-                        &d,
-                        MTLPipelineOption::empty(),
-                        None,
-                    ),
+                    .pipeline_cache
+                    .create_mesh_render_pipeline_state(&self.shared.device, &d),
             }
             .map_err(|e| {
                 crate::PipelineError::Linkage(
@@ -2006,13 +2026,8 @@ impl crate::Device for super::Device {
             }
 
             let raw = self
-                .shared
-                .device
-                .newComputePipelineStateWithDescriptor_options_reflection_error(
-                    &descriptor,
-                    MTLPipelineOption::empty(),
-                    None,
-                );
+                .pipeline_cache
+                .create_compute_pipeline_state(&self.shared.device, &descriptor);
 
             let raw: Retained<ProtocolObject<dyn MTLComputePipelineState>> =
                 raw.map_err(|e: Retained<NSError>| {

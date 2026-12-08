@@ -59,5 +59,7 @@ PATCHES.append('native-texture-swizzle.patch')
 PATCHES.append('native-metal-anisotropic-nearest-mip.patch')
 # Native SPIR-V geometry/tessellation pipelines and desktop OpenGL conservative rasterization.
 PATCHES.append('native-geom-tess-conservative.patch')
+# Persistent sharded Metal MTLBinaryArchive PSO cache and in-memory MTLLibrary deduplication.
+PATCHES.append('native-metal-pso-binary-archive.patch')
 
 if __name__ == '__main__': main()

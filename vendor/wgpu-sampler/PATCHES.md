@@ -12,8 +12,8 @@ The SHA-256 values below identify the published `.crate` archives and are checke
 
 `reproduce.py` finishes with `native-vulkan-depth-pass.patch`, then `gl-present-wait.patch`,
 `native-layout-gap-rebind.patch`, `gl-context-pin.patch`, `native-metal-packed-formats.patch`,
-`native-texture-swizzle.patch`, `native-metal-anisotropic-nearest-mip.patch`, and
-`native-geom-tess-conservative.patch`, after applying
+`native-texture-swizzle.patch`, `native-metal-anisotropic-nearest-mip.patch`,
+`native-geom-tess-conservative.patch`, and `native-metal-pso-binary-archive.patch`, after applying
 `native-lod-bias.patch`, `gl-device.patch`,
 `native-mirror-clamp.patch`, `native-depth-state.patch`,
 `native-external-texture.patch`, `native-gl-mirror-clamp.patch`,
@@ -392,3 +392,29 @@ WebGPU has no geometry or tessellation shader stages and wgpu's OpenGL backend d
 Verified on Linux NVIDIA OpenGL Core and Vulkan (`tests/projects/geomtess`,
 `crates/unbound-app/src/render/gl_backend_tests.rs`, and
 `crates/unbound-app/src/render/layout_gpu_tests.rs`).
+
+## Native Metal PSO binary archive and shader library cache (`native-metal-pso-binary-archive.patch`)
+
+On macOS Metal, `wgpu-hal` previously recompiled identical MSL source strings on every pipeline
+state variation and created every `MTLRenderPipelineState` and `MTLComputePipelineState` without
+a persistent `MTLBinaryArchive`.
+
+- `wgpu-hal/Cargo.toml`: enables `MTLBinaryArchive` on `objc2-metal` and `NSArray`/`NSURL` on
+  `objc2-foundation` under `target_vendor = "apple"` only (no lockfile or non-Apple changes).
+- `wgpu-hal/src/metal/pipeline_cache.rs` + `mod.rs` / `adapter.rs` / `device.rs`:
+  - Adds a bounded in-memory `MTLLibrary` deduplication cache keyed by `(msl_version,
+    preserve_invariance, source)` in `Device::load_shader`, avoiding redundant
+    `newLibraryWithSource:options:error:` calls when multiple pipeline states share one MSL stage.
+  - Adds a persistent sharded `MTLBinaryArchive` store (`configure_binary_archive`,
+    `flush_binary_archive`, `pipeline_cache_stats`, `msl_language_version_raw`,
+    `os_version_string`) on `wgpu_hal::metal::Device`.
+  - Existing `.binarchive` shards load as immutable read-only `MTLBinaryArchive` handles (corrupt
+    or incompatible shards are logged and removed cleanly); lookups check read-only shards lock-free
+    with `MTLPipelineOption::FailOnBinaryArchiveMiss` before falling back to compilation.
+  - Misses record into a fresh session write archive (`url = None`), which is swapped out under a
+    brief lock and serialized atomically (sibling `.tmp` + `rename`) to a new shard file outside
+    any pipeline lock on a debounced background thread and on clean shutdown (`Presenter::drop` /
+    `MetalPipelineCache::drop`), avoiding frame stalls and `MTLBinaryArchive` re-serialization loss.
+
+Verified on macOS arm64 Metal (`crates/unbound-app/src/render/metal_pso_cache.rs` unit tests and
+macOS Metal rendering probes).
