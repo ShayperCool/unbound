@@ -1144,3 +1144,518 @@ fn bvh_extreme_finite_bounds_and_collect_invisible_capacity_guard() {
     );
     assert_eq!(rw.renderers.collect_invisible(2, &mut one), 0);
 }
+
+#[test]
+fn skinning_bone_matrix_assembly_from_transforms_and_skeleton() {
+    use crate::skinning::{
+        self, NativeBoneTransform, assemble_bone_matrices_from_skeleton,
+        assemble_bone_matrices_from_transforms, mat4_mul,
+    };
+
+    unsafe {
+        let h = hierarchy::create_root(false, 100, 4);
+        *(*h).local_pos = [2.0, -1.0, 0.5];
+        *(*h).local_rot = math::normalize_parenting_rotation([0.1, 0.2, 0.3, 0.92736185]);
+        *(*h).local_scale = [-1.5, 2.0, 0.5];
+        let child = hierarchy::append_node(
+            &mut *h,
+            0,
+            [0.5, 1.0, -0.25],
+            math::QUAT_IDENTITY,
+            [1.0, 1.0, 1.0],
+            0,
+            0,
+            0,
+            101,
+        );
+        assert_eq!(child, 1);
+        // Leave hierarchy dirty intentionally to verify lazy `ensure_world` propagation.
+
+        let r2w = math::trs([5.0, 0.0, -2.0], math::QUAT_IDENTITY, [1.0, 1.0, 1.0], true);
+        let to_root = math::trs([-1.0, 2.0, 0.0], math::QUAT_IDENTITY, [0.5, 1.0, 2.0], true);
+        let normal_to_root = math::trs([0.0, 0.0, 0.0], math::QUAT_IDENTITY, [2.0, 1.0, 0.5], true);
+        let bind0 = math::MAT4_IDENTITY;
+        let bind1 = math::trs([0.0, -1.0, 0.0], math::QUAT_IDENTITY, [1.0, 1.0, 1.0], true);
+        let bind2 = math::trs([1.0, 0.0, 0.0], math::QUAT_IDENTITY, [1.0, 1.0, 1.0], true);
+        let bindposes = [bind0, bind1, bind2];
+
+        let bones = [
+            NativeBoneTransform {
+                header: h,
+                slot: 0,
+                _pad: 0,
+            },
+            NativeBoneTransform {
+                header: h,
+                slot: 1,
+                _pad: 0,
+            },
+            // Missing/null bone falls back to renderer_to_world.
+            NativeBoneTransform {
+                header: std::ptr::null_mut(),
+                slot: 0,
+                _pad: 0,
+            },
+        ];
+        let mut out_mats = [[0.0f32; 16]; 3];
+        let mut out_nmats = [[0.0f32; 16]; 3];
+
+        let changed0 = assemble_bone_matrices_from_transforms(
+            bones.as_ptr(),
+            bindposes.as_ptr(),
+            3,
+            &r2w,
+            &to_root,
+            &normal_to_root,
+            true,
+            out_mats.as_mut_ptr(),
+            out_nmats.as_mut_ptr(),
+            false,
+        );
+        assert!(changed0);
+
+        // Second identical call with check_changed = true reports no change.
+        let changed1 = assemble_bone_matrices_from_transforms(
+            bones.as_ptr(),
+            bindposes.as_ptr(),
+            3,
+            &r2w,
+            &to_root,
+            &normal_to_root,
+            true,
+            out_mats.as_mut_ptr(),
+            out_nmats.as_mut_ptr(),
+            true,
+        );
+        assert!(!changed1);
+
+        // Verify exact formula: to_root * (bone_l2w * bindpose) and normal_to_root * (bone_l2w * bindpose).
+        let l2w0 = *(*h).local_to_world.add(0);
+        let l2w1 = *(*h).local_to_world.add(1);
+        assert_eq!(out_mats[0], mat4_mul(&to_root, &mat4_mul(&l2w0, &bind0)));
+        assert_eq!(out_mats[1], mat4_mul(&to_root, &mat4_mul(&l2w1, &bind1)));
+        assert_eq!(out_mats[2], mat4_mul(&to_root, &mat4_mul(&r2w, &bind2)));
+        assert_eq!(
+            out_nmats[1],
+            mat4_mul(&normal_to_root, &mat4_mul(&l2w1, &bind1))
+        );
+
+        // Mutating child bone triggers dirty propagation and changed = true.
+        *(*h).local_pos.add(1) = [3.0, 1.0, -0.25];
+        hierarchy::mark_subtree_dirty(&mut *h, 1, true);
+        let changed2 = assemble_bone_matrices_from_transforms(
+            bones.as_ptr(),
+            bindposes.as_ptr(),
+            3,
+            &r2w,
+            &to_root,
+            &normal_to_root,
+            true,
+            out_mats.as_mut_ptr(),
+            out_nmats.as_mut_ptr(),
+            true,
+        );
+        assert!(changed2);
+
+        // Skeleton assembly path matches `to_world * skeleton[node] * bindpose` and handles negative node index.
+        let skel_mats = [l2w0, l2w1];
+        let skin_nodes = [0i32, 1, -1];
+        let mut skel_out = [[0.0f32; 16]; 3];
+        let skel_changed = assemble_bone_matrices_from_skeleton(
+            skel_mats.as_ptr(),
+            2,
+            skin_nodes.as_ptr(),
+            bindposes.as_ptr(),
+            3,
+            &r2w,
+            &r2w,
+            std::ptr::null(),
+            std::ptr::null(),
+            skel_out.as_mut_ptr(),
+            std::ptr::null_mut(),
+            false,
+        );
+        assert!(skel_changed);
+        assert_eq!(
+            skel_out[0],
+            mat4_mul(&mat4_mul(&r2w, &skel_mats[0]), &bind0)
+        );
+        assert_eq!(skel_out[2], mat4_mul(&r2w, &bind2));
+
+        // API table version and struct sizes are consistent.
+        let api = skinning::api();
+        assert_eq!(api.version, skinning::SKINNING_API_VERSION);
+        assert_eq!(api.bone_weight_size, 32);
+        assert_eq!(api.bone_weight1_size, 8);
+
+        hierarchy::destroy_header(h);
+    }
+}
+
+#[test]
+fn skinning_fixed_variable_blendshapes_and_parallel_parity() {
+    use crate::skinning::{
+        self, NativeBlendShapeTerm, NativeBoneWeight, NativeBoneWeight1, NativeSkinBounds,
+        NativeSkinJob, SKIN_FLAG_COMPUTE_BOUNDS, SKIN_FLAG_FORCE_SINGLE_THREAD,
+        SKIN_FLAG_IS_SKINNED, SKIN_FLAG_SAME_NORMAL_MAT, SKIN_FLAG_VARIABLE_WEIGHTS,
+    };
+
+    fn mul_pt(m: &[f32; 16], v: [f32; 3]) -> [f32; 3] {
+        [
+            m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12],
+            m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13],
+            m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14],
+        ]
+    }
+    fn mul_vec(m: &[f32; 16], v: [f32; 3]) -> [f32; 3] {
+        [
+            m[0] * v[0] + m[4] * v[1] + m[8] * v[2],
+            m[1] * v[0] + m[5] * v[1] + m[9] * v[2],
+            m[2] * v[0] + m[6] * v[1] + m[10] * v[2],
+        ]
+    }
+
+    const N: usize = 4608; // Exceeds PARALLEL_VERTEX_THRESHOLD (4096) to test Rayon chunks.
+    const BONES: usize = 6;
+
+    let mut mats = [[0.0f32; 16]; BONES];
+    let mut nmats = [[0.0f32; 16]; BONES];
+    for b in 0..BONES {
+        let q = math::normalize_parenting_rotation([
+            0.05 * (b as f32 + 1.0),
+            -0.08 * (b as f32),
+            0.04 * (b as f32 + 0.5),
+            0.95,
+        ]);
+        let s = if b % 2 == 0 {
+            [1.2 + 0.1 * b as f32, 0.8, -1.1]
+        } else {
+            [0.9, 1.5, 0.7]
+        };
+        mats[b] = math::trs([b as f32 * 0.5, -0.3 * b as f32, 0.2], q, s, true);
+        nmats[b] = math::trs(
+            [0.0, 0.0, 0.0],
+            q,
+            [1.0 / s[0], 1.0 / s[1], 1.0 / s[2]],
+            true,
+        );
+    }
+    let fallback = math::trs(
+        [10.0, -5.0, 2.0],
+        math::QUAT_IDENTITY,
+        [1.0, 1.0, 1.0],
+        true,
+    );
+    let nfallback = math::trs([0.0, 0.0, 0.0], math::QUAT_IDENTITY, [1.0, -1.0, 1.0], true);
+
+    let mut src_pos = Vec::with_capacity(N);
+    let mut src_norm = Vec::with_capacity(N);
+    let mut src_tan = Vec::with_capacity(N);
+    let mut fixed_w = Vec::with_capacity(N);
+    let mut dv_a = Vec::with_capacity(N);
+    let mut dv_b = Vec::with_capacity(N);
+    let mut dn_a = Vec::with_capacity(N);
+    let mut dt_a = Vec::with_capacity(N);
+
+    for i in 0..N {
+        src_pos.push([
+            ((i * 17) % 101) as f32 * 0.02 - 1.0,
+            ((i * 31) % 89) as f32 * 0.03 - 1.2,
+            ((i * 7) % 53) as f32 * 0.04 - 0.8,
+        ]);
+        src_norm.push(if i == 5 {
+            [0.0, 0.0, 0.0]
+        } else {
+            [0.3, 0.4, 0.866_025_4]
+        });
+        src_tan.push([0.8, -0.6, 0.0, if i % 2 == 0 { 1.0 } else { -1.0 }]);
+        dv_a.push([0.1, -0.05, 0.02]);
+        dv_b.push([-0.03, 0.08, 0.04]);
+        dn_a.push([0.01, 0.02, -0.01]);
+        dt_a.push([-0.02, 0.01, 0.005]);
+
+        let b0 = (i % BONES) as i32;
+        let b1 = ((i + 1) % BONES) as i32;
+        let b2 = ((i + 2) % BONES) as i32;
+        let b3 = ((i + 3) % BONES) as i32;
+        fixed_w.push(match i {
+            0 => NativeBoneWeight::default(), // zero weight -> fallback
+            1 => NativeBoneWeight {
+                weight0: 0.5,
+                weight1: 0.5,
+                bone_index0: -2,
+                bone_index1: 99,
+                ..Default::default()
+            },
+            2 => NativeBoneWeight {
+                weight0: f32::NAN,
+                weight1: 0.4,
+                bone_index0: 0,
+                bone_index1: 1,
+                ..Default::default()
+            },
+            _ => match i % 4 {
+                0 => NativeBoneWeight {
+                    weight0: 1.0,
+                    bone_index0: b0,
+                    ..Default::default()
+                },
+                1 => NativeBoneWeight {
+                    weight0: 0.6,
+                    weight1: 0.4,
+                    bone_index0: b0,
+                    bone_index1: b1,
+                    ..Default::default()
+                },
+                2 => NativeBoneWeight {
+                    weight0: 0.5,
+                    weight1: 0.2,
+                    bone_index0: b0,
+                    bone_index1: b1,
+                    ..Default::default()
+                },
+                _ => NativeBoneWeight {
+                    weight0: 0.4,
+                    weight1: 0.3,
+                    weight2: 0.2,
+                    weight3: 0.1,
+                    bone_index0: b0,
+                    bone_index1: b1,
+                    bone_index2: b2,
+                    bone_index3: b3,
+                },
+            },
+        });
+    }
+
+    let term = NativeBlendShapeTerm {
+        verts_a: dv_a.as_ptr(),
+        verts_a_len: N as u32,
+        _pad0: 0,
+        verts_b: dv_b.as_ptr(),
+        verts_b_len: (N - 10) as u32, // Mismatched length guard!
+        _pad1: 0,
+        norms_a: dn_a.as_ptr(),
+        norms_a_len: N as u32,
+        _pad2: 0,
+        norms_b: std::ptr::null(),
+        norms_b_len: 0,
+        _pad3: 0,
+        tans_a: dt_a.as_ptr(),
+        tans_a_len: N as u32,
+        _pad4: 0,
+        tans_b: std::ptr::null(),
+        tans_b_len: 0,
+        _pad5: 0,
+        weight_a: 0.4,
+        weight_b: 0.6,
+    };
+
+    let mut dst_par_p = vec![[0.0f32; 3]; N];
+    let mut dst_par_n = vec![[0.0f32; 3]; N];
+    let mut dst_par_t = vec![[0.0f32; 4]; N];
+    let mut bounds_par = NativeSkinBounds::default();
+
+    let mut dst_seq_p = vec![[0.0f32; 3]; N];
+    let mut dst_seq_n = vec![[0.0f32; 3]; N];
+    let mut dst_seq_t = vec![[0.0f32; 4]; N];
+    let mut bounds_seq = NativeSkinBounds::default();
+
+    let job_par = NativeSkinJob {
+        vertex_count: N as u32,
+        flags: SKIN_FLAG_IS_SKINNED | SKIN_FLAG_COMPUTE_BOUNDS, // rooted (!SAME_NORMAL_MAT)
+        max_bones: 4,
+        bone_count: BONES as u32,
+        src_positions: src_pos.as_ptr(),
+        dst_positions: dst_par_p.as_mut_ptr(),
+        src_normals: src_norm.as_ptr(),
+        dst_normals: dst_par_n.as_mut_ptr(),
+        src_tangents: src_tan.as_ptr(),
+        dst_tangents: dst_par_t.as_mut_ptr(),
+        fixed_weights: fixed_w.as_ptr(),
+        var_counts: std::ptr::null(),
+        var_counts_len: 0,
+        var_influences_len: 0,
+        var_offsets: std::ptr::null(),
+        var_influences: std::ptr::null(),
+        matrices: mats.as_ptr(),
+        normal_matrices: nmats.as_ptr(),
+        fallback,
+        normal_fallback: nfallback,
+        blend_terms: &term,
+        blend_term_count: 1,
+        _pad: 0,
+        out_bounds: &mut bounds_par,
+    };
+
+    let mut job_seq = job_par;
+    job_seq.flags |= SKIN_FLAG_FORCE_SINGLE_THREAD;
+    job_seq.dst_positions = dst_seq_p.as_mut_ptr();
+    job_seq.dst_normals = dst_seq_n.as_mut_ptr();
+    job_seq.dst_tangents = dst_seq_t.as_mut_ptr();
+    job_seq.out_bounds = &mut bounds_seq;
+
+    unsafe {
+        skinning::skin_mesh(&job_par);
+        skinning::skin_mesh(&job_seq);
+    }
+
+    // Parallel and single-thread runs must be bit-for-bit identical.
+    for i in 0..N {
+        assert_eq!(vec3_hex(dst_par_p[i]), vec3_hex(dst_seq_p[i]));
+        assert_eq!(vec3_hex(dst_par_n[i]), vec3_hex(dst_seq_n[i]));
+        assert_eq!(quat_hex(dst_par_t[i]), quat_hex(dst_seq_t[i]));
+    }
+    assert_eq!(vec3_hex(bounds_par.min), vec3_hex(bounds_seq.min));
+    assert_eq!(vec3_hex(bounds_par.max), vec3_hex(bounds_seq.max));
+
+    // Spot-check against scalar reference math.
+    for i in [0usize, 1, 2, 3, 4, 5, 7, N - 1] {
+        let mut p = src_pos[i];
+        if i < N - 10 {
+            for c in 0..3 {
+                p[c] += dv_a[i][c] * 0.4 + dv_b[i][c] * 0.6;
+            }
+        }
+        let mut n = src_norm[i];
+        for c in 0..3 {
+            n[c] += dn_a[i][c] * 0.4;
+        }
+        let w = fixed_w[i];
+        let pairs = [
+            (w.weight0, w.bone_index0),
+            (w.weight1, w.bone_index1),
+            (w.weight2, w.bone_index2),
+            (w.weight3, w.bone_index3),
+        ];
+        let mut ep = [0.0f32; 3];
+        let mut en = [0.0f32; 3];
+        let mut tot = 0.0f32;
+        for (wk, idx) in pairs {
+            if wk > 0.0 && (idx as u32) < BONES as u32 {
+                let tp = mul_pt(&mats[idx as usize], p);
+                let tn = mul_vec(&nmats[idx as usize], n);
+                for c in 0..3 {
+                    ep[c] += tp[c] * wk;
+                    en[c] += tn[c] * wk;
+                }
+                tot += wk;
+            }
+        }
+        if tot <= 0.0 {
+            ep = mul_pt(&fallback, p);
+            en = mul_vec(&nfallback, n);
+        } else if tot < 0.999 {
+            for c in 0..3 {
+                ep[c] /= tot;
+                en[c] /= tot;
+            }
+        }
+        for c in 0..3 {
+            assert!((dst_par_p[i][c] - ep[c]).abs() < 1e-5, "pos[{i}][{c}]");
+            assert!((dst_par_n[i][c] - en[c]).abs() < 1e-5, "norm[{i}][{c}]");
+        }
+        assert_eq!(dst_par_t[i][3], src_tan[i][3]);
+    }
+
+    // Variable weights (`BoneWeight1`) with 5 influences per vertex + batch parity.
+    let counts = vec![5u8; N];
+    let mut offsets = Vec::with_capacity(N);
+    let mut influences = Vec::with_capacity(N * 5);
+    for i in 0..N {
+        offsets.push((i * 5) as i32);
+        for k in 0..5 {
+            influences.push(NativeBoneWeight1 {
+                weight: 0.2,
+                bone_index: ((i + k) % BONES) as i32,
+            });
+        }
+    }
+    let mut var_p1 = vec![[0.0f32; 3]; N];
+    let mut var_p2 = vec![[0.0f32; 3]; N];
+    let mut var_b1 = NativeSkinBounds::default();
+    let mut var_b2 = NativeSkinBounds::default();
+    let var_job1 = NativeSkinJob {
+        vertex_count: N as u32,
+        flags: SKIN_FLAG_IS_SKINNED
+            | SKIN_FLAG_VARIABLE_WEIGHTS
+            | SKIN_FLAG_SAME_NORMAL_MAT
+            | SKIN_FLAG_COMPUTE_BOUNDS,
+        max_bones: 5,
+        bone_count: BONES as u32,
+        src_positions: src_pos.as_ptr(),
+        dst_positions: var_p1.as_mut_ptr(),
+        src_normals: std::ptr::null(),
+        dst_normals: std::ptr::null_mut(),
+        src_tangents: std::ptr::null(),
+        dst_tangents: std::ptr::null_mut(),
+        fixed_weights: std::ptr::null(),
+        var_counts: counts.as_ptr(),
+        var_counts_len: N as u32,
+        var_influences_len: influences.len() as u32,
+        var_offsets: offsets.as_ptr(),
+        var_influences: influences.as_ptr(),
+        matrices: mats.as_ptr(),
+        normal_matrices: mats.as_ptr(),
+        fallback,
+        normal_fallback: fallback,
+        blend_terms: std::ptr::null(),
+        blend_term_count: 0,
+        _pad: 0,
+        out_bounds: &mut var_b1,
+    };
+    let mut var_job2 = var_job1;
+    var_job2.dst_positions = var_p2.as_mut_ptr();
+    var_job2.out_bounds = &mut var_b2;
+    let jobs = [var_job1, var_job2];
+    unsafe { skinning::skin_batch(&jobs) };
+    for i in 0..N {
+        assert_eq!(vec3_hex(var_p1[i]), vec3_hex(var_p2[i]));
+    }
+    assert_eq!(vec3_hex(var_b1.min), vec3_hex(var_b2.min));
+    assert_eq!(vec3_hex(var_b1.max), vec3_hex(var_b2.max));
+
+    // TransformVertices (`BakeMesh` path) matches scalar and parallel == single-thread.
+    let bake_mat = mats[0];
+    let mut tp_par = vec![[0.0f32; 3]; N];
+    let mut tn_par = vec![[0.0f32; 3]; N];
+    let mut tt_par = vec![[0.0f32; 4]; N];
+    let mut tb_par = NativeSkinBounds::default();
+    let mut tp_seq = vec![[0.0f32; 3]; N];
+    let mut tn_seq = vec![[0.0f32; 3]; N];
+    let mut tt_seq = vec![[0.0f32; 4]; N];
+    let mut tb_seq = NativeSkinBounds::default();
+    unsafe {
+        skinning::transform_vertices(
+            N as u32,
+            &bake_mat,
+            src_pos.as_ptr(),
+            tp_par.as_mut_ptr(),
+            src_norm.as_ptr(),
+            tn_par.as_mut_ptr(),
+            src_tan.as_ptr(),
+            tt_par.as_mut_ptr(),
+            &mut tb_par,
+            false,
+        );
+        skinning::transform_vertices(
+            N as u32,
+            &bake_mat,
+            src_pos.as_ptr(),
+            tp_seq.as_mut_ptr(),
+            src_norm.as_ptr(),
+            tn_seq.as_mut_ptr(),
+            src_tan.as_ptr(),
+            tt_seq.as_mut_ptr(),
+            &mut tb_seq,
+            true,
+        );
+    }
+    for i in 0..N {
+        assert_eq!(vec3_hex(tp_par[i]), vec3_hex(tp_seq[i]));
+        assert_eq!(vec3_hex(tn_par[i]), vec3_hex(tn_seq[i]));
+        assert_eq!(quat_hex(tt_par[i]), quat_hex(tt_seq[i]));
+    }
+    assert_eq!(vec3_hex(tb_par.min), vec3_hex(tb_seq.min));
+    assert_eq!(vec3_hex(tb_par.max), vec3_hex(tb_seq.max));
+}

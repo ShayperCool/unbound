@@ -11,6 +11,7 @@ pub mod hierarchy;
 pub mod math;
 pub mod particles;
 pub mod render_world;
+pub mod skinning;
 pub mod world;
 
 #[cfg(test)]

@@ -9,10 +9,11 @@ use crate::hierarchy::{self, TransformHierarchyHeader};
 use crate::math;
 use crate::particles::{self, ParticleApi};
 use crate::render_world;
+use crate::skinning::{self, SkinningApi};
 use crate::world;
 
 /// Version of [`WorldApi`]; both Rust and managed sides verify this before installing.
-pub const WORLD_API_VERSION: u32 = 3;
+pub const WORLD_API_VERSION: u32 = 4;
 
 /// Version of [`RenderWorldApi`]; both Rust and managed sides verify this before installing.
 pub const RENDER_WORLD_API_VERSION: u32 = 1;
@@ -68,6 +69,8 @@ pub struct WorldApi {
     pub particle_api: extern "C" fn() -> *const ParticleApi,
     /// Native render-world SoA bounds and culling API (`RenderWorldApi`).
     pub render_world_api: extern "C" fn() -> *const RenderWorldApi,
+    /// Native SIMD + parallel skinning API (`SkinningApi`).
+    pub skinning_api: extern "C" fn() -> *const SkinningApi,
 }
 
 #[repr(C)]
@@ -226,6 +229,7 @@ static API: WorldApi = WorldApi {
     reset_all,
     particle_api,
     render_world_api,
+    skinning_api,
 };
 
 /// Returns the static `WorldApi` table for `unbound-runtime`.
@@ -443,6 +447,10 @@ extern "C" fn particle_api() -> *const ParticleApi {
 
 extern "C" fn render_world_api() -> *const RenderWorldApi {
     &RENDER_API
+}
+
+extern "C" fn skinning_api() -> *const SkinningApi {
+    skinning::api()
 }
 
 extern "C" fn rw_transform_epoch_ptr() -> *mut u64 {
