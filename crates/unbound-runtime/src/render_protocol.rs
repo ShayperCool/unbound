@@ -956,15 +956,6 @@ pub mod owned {
                 .map(|i| &properties[i].1)
         }
 
-        pub fn find_str<'p>(
-            &self,
-            properties: &'p [(super::PropName, PropertyValue)],
-            name: &str,
-        ) -> Option<&'p PropertyValue> {
-            let prop = super::PropName::try_get(name)?;
-            self.find(properties, prop)
-        }
-
         /// Where `name` is in `properties` (as [`NameIndex::find`] finds it).
         pub fn find_position(
             &self,

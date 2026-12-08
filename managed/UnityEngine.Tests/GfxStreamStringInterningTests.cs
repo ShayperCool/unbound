@@ -11,6 +11,9 @@ namespace UnityEngine.Tests
     [Collection("Serial")]
     public class GfxStreamStringInterningTests
     {
+        const byte SetTargetOp = 3;
+        const byte ViewportOp = 5;
+        const byte CameraOp = 6;
         const byte GlobalOp = 7;
         const byte KeywordOp = 8;
         const byte DrawOp = 9;
@@ -88,6 +91,18 @@ namespace UnityEngine.Tests
                 byte op = stream[pos++];
                 switch (op)
                 {
+                    case SetTargetOp:
+                        pos += 24;
+                        break;
+                    case ViewportOp:
+                        pos += 16;
+                        break;
+                    case CameraOp:
+                    {
+                        uint flags = BitConverter.ToUInt32(stream, pos + 128);
+                        pos += 132 + ((flags & GfxStream.CameraClipPlanes) != 0 ? 8 : 0);
+                        break;
+                    }
                     case DefineStringOp:
                     {
                         uint id = BitConverter.ToUInt32(stream, pos);
@@ -263,14 +278,32 @@ namespace UnityEngine.Tests
                 Assert.Equal("_InternResetControl", Assert.Single(Assert.Single(s2.DrawPropNames)));
 
                 // Stream 3 after direct reflection reset of s_Length = 0 (without calling Flush).
-                typeof(GfxStream)
-                    .GetField("s_Length", BindingFlags.Static | BindingFlags.NonPublic)
-                    .SetValue(null, 0);
+                var lengthField = typeof(GfxStream).GetField("s_Length", BindingFlags.Static | BindingFlags.NonPublic);
+                lengthField.SetValue(null, 0);
                 GfxStream.Draw(1, 0, 2, 0, Matrix4x4.identity, Color.white, properties: props);
                 var s3 = Decode(GfxStream.CopyForTests(0));
                 Assert.Single(s3.Definitions);
                 Assert.Equal("_InternResetControl", s3.Definitions[0].Value);
                 Assert.Equal("_InternResetControl", Assert.Single(Assert.Single(s3.DrawPropNames)));
+
+                // Stream 4: tiny initial DefineStringOp followed by reflection s_Length = 0 reset
+                // and non-string commands (SetTarget + Camera) advancing s_Length far past the
+                // old watermark before the next string-bearing command.
+                GfxStream.Flush();
+                int shortId = Shader.PropertyToID("a");
+                var shortProps = new Dictionary<int, object> { [shortId] = 2f };
+                GfxStream.GlobalFloat(shortId, 2f);
+                Assert.True(GfxStream.RecordedLength < 32);
+
+                lengthField.SetValue(null, 0);
+                GfxStream.SetTarget(0, 0, 0, 0, 1);
+                GfxStream.Camera(Matrix4x4.identity, Matrix4x4.identity);
+                Assert.True(GfxStream.RecordedLength > 100);
+                GfxStream.Draw(1, 0, 2, 0, Matrix4x4.identity, Color.white, properties: shortProps);
+                var s4 = Decode(GfxStream.CopyForTests(0));
+                Assert.Single(s4.Definitions);
+                Assert.Equal("a", s4.Definitions[0].Value);
+                Assert.Equal("a", Assert.Single(Assert.Single(s4.DrawPropNames)));
             }
             finally
             {

@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 use unbound_runtime::render_protocol::{
+    PropName,
     commands::{self, buffer},
     owned::PropertyValue,
 };
@@ -61,8 +62,17 @@ pub struct KernelGpu {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     sampler_defaults: Vec<Option<super::SamplerKey>>,
-    sampler_alternates: Vec<Option<String>>,
-    constant_names: Vec<(String, String)>,
+    /// Pre-interned names for each block and its uniforms (`blocks[i].name` and `uniforms[j].name`).
+    block_names: Vec<PropName>,
+    block_uniform_names: Vec<Vec<PropName>>,
+    /// Pre-interned `(<block>@offset, <block>@size)` names for each block.
+    constant_names: Vec<(PropName, PropName)>,
+    /// Pre-interned names for `kernel.resources[i].name`.
+    resource_names: Vec<PropName>,
+    /// Pre-interned counter owner name when `resources[i].name` ends with `@count`.
+    counter_owner_names: Vec<Option<PropName>>,
+    /// Pre-interned `(texture, _<texture>)` names when `resources[i].kind` is a texture sampler.
+    sampler_texture_names: Vec<Option<(PropName, PropName)>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -250,8 +260,12 @@ impl BindingCache {
         });
         for (index, uniform) in &mut slot.uniforms {
             uniform.data.fill(0);
-            for u in &gpu.kernel.blocks[*index].uniforms {
-                if let Some(v) = UnityRenderer::dispatch_value(properties, globals, &u.name) {
+            for (u, &u_name) in gpu.kernel.blocks[*index]
+                .uniforms
+                .iter()
+                .zip(&gpu.block_uniform_names[*index])
+            {
+                if let Some(v) = UnityRenderer::dispatch_value(properties, globals, u_name) {
                     write_uniform(u, v, &mut uniform.data);
                 }
             }
@@ -1233,31 +1247,63 @@ fn main() {
                 _ => None,
             })
             .collect();
-        let sampler_alternates = compiled
+        let block_names: Vec<PropName> = compiled
+            .blocks
+            .iter()
+            .map(|b| PropName::intern(&b.name))
+            .collect();
+        let block_uniform_names: Vec<Vec<PropName>> = compiled
+            .blocks
+            .iter()
+            .map(|b| {
+                b.uniforms
+                    .iter()
+                    .map(|u| PropName::intern(&u.name))
+                    .collect()
+            })
+            .collect();
+        let constant_names: Vec<(PropName, PropName)> = compiled
+            .blocks
+            .iter()
+            .map(|block| {
+                (
+                    PropName::intern(&format!("{}{}", block.name, CONSTANT_OFFSET_SUFFIX)),
+                    PropName::intern(&format!("{}@size", block.name)),
+                )
+            })
+            .collect();
+        let resource_names: Vec<PropName> = compiled
+            .resources
+            .iter()
+            .map(|r| PropName::intern(&r.name))
+            .collect();
+        let counter_owner_names: Vec<Option<PropName>> = compiled
+            .resources
+            .iter()
+            .map(|r| r.name.strip_suffix(COUNTER_SUFFIX).map(PropName::intern))
+            .collect();
+        let sampler_texture_names: Vec<Option<(PropName, PropName)>> = compiled
             .resources
             .iter()
             .map(|resource| match &resource.kind {
                 ResourceKind::Sampler {
                     texture: Some(name),
                     ..
-                } => Some(format!("_{name}")),
+                } => Some((
+                    PropName::intern(name),
+                    PropName::intern(&format!("_{name}")),
+                )),
                 _ => None,
-            })
-            .collect();
-        let constant_names = compiled
-            .blocks
-            .iter()
-            .map(|block| {
-                (
-                    format!("{}{}", block.name, CONSTANT_OFFSET_SUFFIX),
-                    format!("{}@size", block.name),
-                )
             })
             .collect();
         Ok(Arc::new(KernelGpu {
             sampler_defaults,
-            sampler_alternates,
+            block_names,
+            block_uniform_names,
             constant_names,
+            resource_names,
+            counter_owner_names,
+            sampler_texture_names,
             kernel: compiled,
             layout,
             pipeline,
@@ -1265,16 +1311,16 @@ fn main() {
     }
 
     /// A property of a dispatch: its own, else the global one.
+    #[inline]
     fn dispatch_value<'a>(
-        properties: &'a [(unbound_runtime::render_protocol::PropName, PropertyValue)],
-        globals: &'a [(unbound_runtime::render_protocol::PropName, PropertyValue)],
-        name: &str,
+        properties: &'a [(PropName, PropertyValue)],
+        globals: &'a [(PropName, PropertyValue)],
+        name: PropName,
     ) -> Option<&'a PropertyValue> {
-        let prop = unbound_runtime::render_protocol::PropName::try_get(name)?;
         properties
             .iter()
             .chain(globals.iter())
-            .find(|(n, _)| *n == prop)
+            .find(|(n, _)| *n == name)
             .map(|(_, v)| v)
     }
 
@@ -1312,18 +1358,25 @@ fn main() {
         let mut bound = std::mem::take(&mut self.compute_bindings.scratch);
         bound.clear();
         let result = (|| {
-            for (block, (offset_name, size_name)) in
-                gpu.kernel.blocks.iter().zip(&gpu.constant_names)
+            for ((block, &block_name), &(offset_name, size_name)) in gpu
+                .kernel
+                .blocks
+                .iter()
+                .zip(&gpu.block_names)
+                .zip(&gpu.constant_names)
             {
                 // Bind the original GPU buffer so earlier GPU writes remain ordered and visible.
                 if let Some(PropertyValue::Buffer(handle)) =
-                    Self::dispatch_value(properties, &self.globals, &block.name)
+                    Self::dispatch_value(properties, &self.globals, block_name)
                 {
-                    let integer =
-                        |name: &str| match Self::dispatch_value(properties, &self.globals, name) {
-                            Some(PropertyValue::Int(value)) => (*value).max(0) as u64,
-                            _ => 0,
-                        };
+                    let integer = |name: PropName| match Self::dispatch_value(
+                        properties,
+                        &self.globals,
+                        name,
+                    ) {
+                        Some(PropertyValue::Int(value)) => (*value).max(0) as u64,
+                        _ => 0,
+                    };
                     let offset = integer(offset_name);
                     let size = integer(size_name);
                     let valid = self.buffers.get(handle).filter(|b| {
@@ -1347,16 +1400,23 @@ fn main() {
                 }
             }
             for (resource_index, r) in gpu.kernel.resources.iter().enumerate() {
-                let value = Self::dispatch_value(properties, &self.globals, &r.name);
+                let value = Self::dispatch_value(
+                    properties,
+                    &self.globals,
+                    gpu.resource_names[resource_index],
+                );
                 match &r.kind {
-                    ResourceKind::Buffer { .. } if r.name.ends_with(COUNTER_SUFFIX) => {
+                    ResourceKind::Buffer { .. }
+                        if gpu.counter_owner_names[resource_index].is_some() =>
+                    {
                         // The hidden counter of the buffer bound to the name before the suffix.
-                        let owner = &r.name[..r.name.len() - COUNTER_SUFFIX.len()];
-                        let bound_to = match Self::dispatch_value(properties, &self.globals, owner)
-                        {
-                            Some(PropertyValue::Buffer(h)) => Some(*h),
-                            _ => None,
-                        };
+                        let owner_prop = gpu.counter_owner_names[resource_index].unwrap();
+                        let owner = owner_prop.as_str();
+                        let bound_to =
+                            match Self::dispatch_value(properties, &self.globals, owner_prop) {
+                                Some(PropertyValue::Buffer(h)) => Some(*h),
+                                _ => None,
+                            };
                         let counter =
                             bound_to
                                 .and_then(|h| self.buffers.get_mut(&h))
@@ -1563,25 +1623,25 @@ fn main() {
                         ));
                     }
                     ResourceKind::Sampler {
-                        texture,
                         comparison,
                         unfiltered,
+                        ..
                     } => {
-                        let texture = texture.as_ref().and_then(|t| {
-                            match Self::dispatch_value(properties, &self.globals, t).or_else(|| {
-                                gpu.sampler_alternates[resource_index]
-                                    .as_ref()
-                                    .and_then(|name| {
-                                        Self::dispatch_value(properties, &self.globals, name)
-                                    })
-                            }) {
+                        let texture = gpu.sampler_texture_names[resource_index].and_then(
+                            |(tex_name, alt_name)| match Self::dispatch_value(
+                                properties,
+                                &self.globals,
+                                tex_name,
+                            )
+                            .or_else(|| Self::dispatch_value(properties, &self.globals, alt_name))
+                            {
                                 Some(
                                     PropertyValue::Texture { handle, .. }
                                     | PropertyValue::Image { handle, .. },
                                 ) => self.textures.get(handle),
                                 _ => None,
-                            }
-                        });
+                            },
+                        );
                         let source = texture.map(|texture| texture.texture.clone());
                         let key = texture
                             .map(|texture| texture.sampler_key)

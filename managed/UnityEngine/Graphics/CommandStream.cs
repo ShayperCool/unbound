@@ -432,6 +432,7 @@ namespace Unbound.Runtime
 
         static void Reserve(int bytes)
         {
+            EnsureStreamSync();
             if (s_Length + bytes <= s_Buffer.Length) return;
             Array.Resize(ref s_Buffer, Math.Max(s_Buffer.Length * 2, s_Length + bytes));
         }
@@ -1450,24 +1451,6 @@ namespace Unbound.Runtime
                     if (!string.IsNullOrEmpty(kw))
                         s_DispatchKeywordIds.Add(InternString(kw));
             }
-            DispatchWithInternedKeywords(file, kernel, x, y, z, properties, args, argsOffset);
-        }
-
-        internal static void Dispatch(string file, string kernel, string keywords, int x, int y, int z, List<DispatchProperty> properties,
-            ulong args = 0, uint argsOffset = 0)
-        {
-            s_DispatchKeywordIds.Clear();
-            if (!string.IsNullOrWhiteSpace(keywords))
-            {
-                foreach (var kw in keywords.Split((char[])null, StringSplitOptions.RemoveEmptyEntries))
-                    s_DispatchKeywordIds.Add(InternString(kw));
-            }
-            DispatchWithInternedKeywords(file, kernel, x, y, z, properties, args, argsOffset);
-        }
-
-        static void DispatchWithInternedKeywords(string file, string kernel, int x, int y, int z, List<DispatchProperty> properties,
-            ulong args, uint argsOffset)
-        {
             uint fileId = InternString(file);
             uint kernelId = InternString(kernel);
             s_DispatchPropIds.Clear();
