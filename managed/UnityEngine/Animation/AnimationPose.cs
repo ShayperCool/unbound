@@ -130,24 +130,32 @@ namespace Unbound.Runtime
             var curves = bound.Clip.m_Curves;
             float phase = loopPose ? bound.Clip.LoopPosePhase(time) : -1f;
             var channels = bound.Float;
+            int curveLimit = Math.Min(curves.Count, channels.Length);
+            var cursors = bound.CurveCursors;
+            if (cursors == null || cursors.Length < curveLimit)
+                bound.CurveCursors = cursors = new int[curveLimit];
             var goalSlots = goals?.Slots(bound);
-            for (int i = 0; i < curves.Count && i < channels.Length; i++)
+            var eulerRot = bound.EulerRotation;
+            var stepped = bound.Stepped;
+            var clip = bound.Clip;
+            for (int i = 0; i < curveLimit; i++)
             {
                 var curve = curves[i];
                 if (curve.QuaternionStart && i + 3 < curves.Count)
                 {
-                    SampleQuaternion(bound, i, time, weight, pose, mask, reference, phase, rawQuaternions);
+                    SampleQuaternion(bound, i, time, weight, pose, mask, reference, phase, rawQuaternions, cursors);
                     i += 3;
                     continue;
                 }
-                if (curve.EulerStart && bound.EulerRotation != null && i + 2 < curves.Count)
+                if (curve.EulerStart && eulerRot != null && i + 2 < curves.Count)
                 {
-                    int first = bound.EulerRotation[i];
+                    int first = eulerRot[i];
                     if (first >= 0 && (mask == null || mask[first]))
                     {
-                        var clip = bound.Clip;
-                        var q = Quaternion.Euler(clip.LoopPose(i, curve.Evaluate(time), phase), clip.LoopPose(i + 1, curves[i + 1].Evaluate(time), phase),
-                            clip.LoopPose(i + 2, curves[i + 2].Evaluate(time), phase));
+                        var q = Quaternion.Euler(
+                            clip.LoopPose(i, curve.Evaluate(time, ref cursors[i]), phase),
+                            clip.LoopPose(i + 1, curves[i + 1].Evaluate(time, ref cursors[i + 1]), phase),
+                            clip.LoopPose(i + 2, curves[i + 2].Evaluate(time, ref cursors[i + 2]), phase));
                         // Euler curves measure from the identity where the reference has no rotation.
                         if (reference != null) q = Difference(reference, first, first + 1, first + 2, first + 3, q.x, q.y, q.z, q.w, true);
                         AddQuaternion(pose, first, q.x, q.y, q.z, q.w, weight);
@@ -158,7 +166,9 @@ namespace Unbound.Runtime
                 int ch = channels[i];
                 if (ch < 0 || (mask != null && !mask[ch])) continue;
                 // A discrete curve's value is an integer's bits: its last key's as they are.
-                float value = bound.Stepped != null && bound.Stepped[i] ? curve.EvaluateStepped(time) : bound.Clip.LoopPose(i, curve.Evaluate(time), phase);
+                float value = stepped != null && stepped[i]
+                    ? curve.EvaluateStepped(time, ref cursors[i])
+                    : clip.LoopPose(i, curve.Evaluate(time, ref cursors[i]), phase);
                 if (goalSlots != null && goalSlots[i] != BoundClip.NoSlot)
                 {
                     if (goalSlots[i] >= 0) goals.Take(goalSlots[i], value);
@@ -168,17 +178,125 @@ namespace Unbound.Runtime
                 pose.Value[ch] += weight * (reference != null ? value - reference[ch] : value);
                 pose.Weight[ch] += weight;
             }
-            var objectCurves = bound.Clip.m_ObjectCurves;
-            for (int i = 0; i < objectCurves.Count && i < bound.Object.Length; i++)
+            var objectCurves = clip.m_ObjectCurves;
+            int objLimit = Math.Min(objectCurves.Count, bound.Object.Length);
+            if (objLimit > 0)
             {
-                int ch = bound.Object[i];
-                if (ch < 0 || (objectMask != null && !objectMask[ch])) continue;
-                if (weight > pose.ObjectWeight[ch])
+                var objCursors = bound.ObjectCursors;
+                if (objCursors == null || objCursors.Length < objLimit)
+                    bound.ObjectCursors = objCursors = new int[objLimit];
+                for (int i = 0; i < objLimit; i++)
                 {
-                    pose.Objects[ch] = objectCurves[i].Evaluate(time);
-                    pose.ObjectWeight[ch] = weight;
+                    int ch = bound.Object[i];
+                    if (ch < 0 || (objectMask != null && !objectMask[ch])) continue;
+                    if (weight > pose.ObjectWeight[ch])
+                    {
+                        pose.Objects[ch] = objectCurves[i].Evaluate(time, ref objCursors[i]);
+                        pose.ObjectWeight[ch] = weight;
+                    }
                 }
             }
+        }
+
+        /// <summary>Evaluates only the curves of <paramref name="bound"/> targeting the root transform's
+        /// position, rotation, or euler channels (avoids sampling every non-root bone curve for root motion).</summary>
+        internal static (Vector3 Position, Quaternion Rotation) SampleRootPose(BoundClip bound, float time, int pos, int rot, int euler,
+            out bool hasPos, out bool hasRot)
+        {
+            hasPos = false;
+            hasRot = false;
+            var entries = bound.GetRootCurves(pos, rot, euler);
+            if (entries.Length == 0) return (Vector3.zero, Quaternion.identity);
+            var curves = bound.Clip.m_Curves;
+            var stepped = bound.Stepped;
+            var hints = bound.RootHints;
+            float px = 0f, py = 0f, pz = 0f, pw0 = 0f, pw1 = 0f, pw2 = 0f;
+            float rx = 0f, ry = 0f, rz = 0f, rw = 0f, rwx = 0f;
+            float ex = 0f, ey = 0f, ez = 0f, ew0 = 0f, ew1 = 0f, ew2 = 0f;
+            for (int k = 0; k < entries.Length; k++)
+            {
+                var entry = entries[k];
+                int i = entry.CurveIndex;
+                int h = k * 4;
+                if (entry.Kind == BoundClip.RootCurveKind.Quaternion)
+                {
+                    float x = curves[i].Evaluate(time, ref hints[h]);
+                    float y = curves[i + 1].Evaluate(time, ref hints[h + 1]);
+                    float z = curves[i + 2].Evaluate(time, ref hints[h + 2]);
+                    float w = curves[i + 3].Evaluate(time, ref hints[h + 3]);
+                    float m = MathF.Sqrt(x * x + y * y + z * z + w * w);
+                    if (m < 1e-6f) continue;
+                    x /= m; y /= m; z /= m; w /= m;
+                    if (entry.Slot == 3)
+                    {
+                        float dot = rx * x + ry * y + rz * z + rw * w;
+                        if (dot < 0f) { x = -x; y = -y; z = -z; w = -w; }
+                        rx += x; ry += y; rz += z; rw += w;
+                        rwx += 1f;
+                    }
+                    else
+                    {
+                        // Non-consecutive rotation channel fallback (rare).
+                        int cx = bound.Float[i], cy = bound.Float[i + 1], cz = bound.Float[i + 2], cw = bound.Float[i + 3];
+                        float dot = (cx == rot ? rx * x : 0f) + (cy == rot + 1 ? ry * y : 0f) + (cz == rot + 2 ? rz * z : 0f) + (cw == rot + 3 ? rw * w : 0f);
+                        if (dot < 0f) { x = -x; y = -y; z = -z; w = -w; }
+                        if (cx == rot) { rx += x; rwx += 1f; }
+                        if (cy == rot + 1) ry += y;
+                        if (cz == rot + 2) rz += z;
+                        if (cw == rot + 3) rw += w;
+                    }
+                    continue;
+                }
+                if (entry.Kind == BoundClip.RootCurveKind.Euler)
+                {
+                    var q = Quaternion.Euler(
+                        curves[i].Evaluate(time, ref hints[h]),
+                        curves[i + 1].Evaluate(time, ref hints[h + 1]),
+                        curves[i + 2].Evaluate(time, ref hints[h + 2]));
+                    float dot = rx * q.x + ry * q.y + rz * q.z + rw * q.w;
+                    if (dot < 0f) { q.x = -q.x; q.y = -q.y; q.z = -q.z; q.w = -q.w; }
+                    rx += q.x; ry += q.y; rz += q.z; rw += q.w;
+                    rwx += 1f;
+                    continue;
+                }
+                float v = stepped != null && stepped[i]
+                    ? curves[i].EvaluateStepped(time, ref hints[h])
+                    : curves[i].Evaluate(time, ref hints[h]);
+                switch (entry.Slot)
+                {
+                    case 0: px += v; pw0 += 1f; break;
+                    case 1: py += v; pw1 += 1f; break;
+                    case 2: pz += v; pw2 += 1f; break;
+                    case 3: rx += v; rwx += 1f; break;
+                    case 4: ry += v; break;
+                    case 5: rz += v; break;
+                    case 6: rw += v; break;
+                    case 7: ex += v; ew0 += 1f; break;
+                    case 8: ey += v; ew1 += 1f; break;
+                    case 9: ez += v; ew2 += 1f; break;
+                }
+            }
+            var p = Vector3.zero;
+            if (pos >= 0 && pw0 > 0f)
+            {
+                hasPos = true;
+                p = new Vector3(px / pw0, py / Math.Max(pw1, 1e-6f), pz / Math.Max(pw2, 1e-6f));
+            }
+            var r = Quaternion.identity;
+            if (rot >= 0 && rwx > 0f)
+            {
+                hasRot = true;
+                float n = MathF.Sqrt(rx * rx + ry * ry + rz * rz + rw * rw);
+                r = n > 1e-6f ? new Quaternion(rx / n, ry / n, rz / n, rw / n) : Quaternion.identity;
+            }
+            else if (euler >= 0 && (ew0 > 0f || ew1 > 0f || ew2 > 0f))
+            {
+                r = Quaternion.Euler(
+                    ew0 > 0f ? ex / ew0 : 0f,
+                    ew1 > 0f ? ey / ew1 : 0f,
+                    ew2 > 0f ? ez / ew2 : 0f);
+            }
+            return (p, r);
         }
 
         /// <summary>A humanoid clip is a whole human pose: the muscle and translation curves it
@@ -210,16 +328,16 @@ namespace Unbound.Runtime
         /// rotation between two keys turns by less than the normalized difference, matches the Unity
         /// 6000.0.71f1 Editor, tests/projects/animpartial legacy.additive).</summary>
         static void SampleQuaternion(BoundClip bound, int first, float time, float weight, AnimationPose pose, bool[] mask, float[] reference, float phase,
-            bool raw)
+            bool raw, int[] cursors)
         {
             var curves = bound.Clip.m_Curves;
             int cx = bound.Float[first], cy = bound.Float[first + 1], cz = bound.Float[first + 2], cw = bound.Float[first + 3];
             if (cx < 0 || cy < 0 || cz < 0 || cw < 0) return;
             if (mask != null && !mask[cx]) return;
-            float x = curves[first].Evaluate(time);
-            float y = curves[first + 1].Evaluate(time);
-            float z = curves[first + 2].Evaluate(time);
-            float w = curves[first + 3].Evaluate(time);
+            float x = curves[first].Evaluate(time, ref cursors[first]);
+            float y = curves[first + 1].Evaluate(time, ref cursors[first + 1]);
+            float z = curves[first + 2].Evaluate(time, ref cursors[first + 2]);
+            float w = curves[first + 3].Evaluate(time, ref cursors[first + 3]);
             float m = MathF.Sqrt(x * x + y * y + z * z + w * w);
             if (m < 1e-6f) return;
             if (!raw) { x /= m; y /= m; z /= m; w /= m; }

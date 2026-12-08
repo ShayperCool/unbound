@@ -128,6 +128,8 @@ namespace Unbound.Runtime.Humanoid
         bool m_HasSample;
         readonly float[] m_Previous = new float[HumanClipImport.CurveCount];
         readonly float[] m_Current = new float[HumanClipImport.CurveCount];
+        readonly int[] m_MotionPrevHints = new int[HumanClipImport.MuscleFirst];
+        readonly int[] m_MotionCurHints = new int[HumanClipImport.MuscleFirst];
         internal F4 PivotPosition;
         internal float PivotWeight => PivotHidden ? 0.5f : m_Memory.PivotWeight;
         /// <summary>Set by a playable output's motion while no root motion is requested: the public
@@ -170,15 +172,17 @@ namespace Unbound.Runtime.Humanoid
             bool? loopOverride = input.OverrideLoopTime ? input.LoopTime : (bool?)null;
             float previous = HumanRootMotion.ClipTime(motion, input.PreviousTime, input.Speed, input.CycleOffset, out _, loopOverride);
             float current = HumanRootMotion.ClipTime(motion, input.Time, input.Speed, input.CycleOffset, out _, loopOverride);
-            clip.SampleHuman(previous, m_Previous);
-            clip.SampleHuman(current, m_Current);
+            // HumanRootMotion.Evaluate only reads RootT/RootQ (RootFirst..+6) and LeftFoot/RightFoot goals (GoalFirst..+13).
+            const int motionEnd = HumanClipImport.GoalFirst + 14;
+            clip.SampleHumanRange(previous, m_Previous, HumanClipImport.RootFirst, motionEnd, m_MotionPrevHints);
+            clip.SampleHumanRange(current, m_Current, HumanClipImport.RootFirst, motionEnd, m_MotionCurHints);
             HumanRootMotion.Evaluate(motion, input, m_Previous, m_Current, clip.HumanPresent, out sample);
         }
 
         /// <summary>A clip's body at a clip time, read whole (<see cref="HumanRootMotion.ReadRoot"/>).</summary>
         internal Trs SampleBody(AnimationClip clip, float time)
         {
-            clip.SampleHuman(time, m_Current);
+            clip.SampleHumanRange(time, m_Current, HumanClipImport.RootFirst, HumanClipImport.GoalFirst, m_MotionCurHints);
             return HumanRootMotion.ReadRoot(m_Current, clip.HumanPresent);
         }
 
@@ -186,8 +190,11 @@ namespace Unbound.Runtime.Humanoid
         /// <c>input.PreviousTime</c> (<see cref="HumanRootMotion.MatchPart"/>).</summary>
         internal Trs MatchPart(AnimationClip clip, HumanClipMotion motion, in HumanClipMotionInput input, int target)
         {
-            clip.SampleHuman(HumanRootMotion.ClipTime(motion, input.PreviousTime, input.Speed, input.CycleOffset, out _), m_Previous);
-            clip.SampleHuman(HumanRootMotion.ClipTime(motion, input.Time, input.Speed, input.CycleOffset, out _), m_Current);
+            // MatchPart reads RootT/RootQ, feet (if HeightFromFeet), and the target goal (if target >= 2).
+            int fromEnd = motion.HeightFromFeet ? HumanClipImport.GoalFirst + 14 : HumanClipImport.GoalFirst;
+            int toEnd = target >= 2 ? HumanClipImport.MuscleFirst : fromEnd;
+            clip.SampleHumanRange(HumanRootMotion.ClipTime(motion, input.PreviousTime, input.Speed, input.CycleOffset, out _), m_Previous, HumanClipImport.RootFirst, fromEnd);
+            clip.SampleHumanRange(HumanRootMotion.ClipTime(motion, input.Time, input.Speed, input.CycleOffset, out _), m_Current, HumanClipImport.RootFirst, toEnd);
             return HumanRootMotion.MatchPart(motion, input, m_Previous, m_Current, clip.HumanPresent, target);
         }
 
@@ -212,7 +219,8 @@ namespace Unbound.Runtime.Humanoid
         {
             float time = HumanRootMotion.ClipTime(motion, input.Time, input.Speed, input.CycleOffset, out float cycle);
             if (!extendCycles) cycle = 0f;
-            clip.SampleHuman(time, m_Current);
+            int end = motion.HeightFromFeet ? HumanClipImport.GoalFirst + 14 : HumanClipImport.GoalFirst;
+            clip.SampleHumanRange(time, m_Current, HumanClipImport.RootFirst, end);
             var body = HumanRootMotion.ReadRoot(m_Current, clip.HumanPresent);
             if (motion.HasRootCurves && motion.LoopTime && (motion.Settings.LoopBlend || cycle != 0f))
             {
@@ -226,7 +234,7 @@ namespace Unbound.Runtime.Humanoid
             bool referenced = clip.m_HasAdditiveReferencePose && clip.m_AdditiveReferencePoseClip != null;
             var source = referenced ? clip.m_AdditiveReferencePoseClip : clip;
             float referenceTime = source.StartTime + (clip.m_HasAdditiveReferencePose ? clip.m_AdditiveReferencePoseTime : 0f);
-            source.SampleHuman(referenceTime, m_Previous);
+            source.SampleHumanRange(referenceTime, m_Previous, HumanClipImport.RootFirst, HumanClipImport.GoalFirst);
             var present = source.HumanPresent;
             if (!HumanRootMotion.HasRoot(present))
                 Unbound.Runtime.Stubs.Ignored("Animator additive humanoid reference without a body",

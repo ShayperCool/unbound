@@ -8,7 +8,6 @@ namespace Unbound.Runtime
 {
     internal sealed partial class AnimatorPlayer
     {
-        AnimationPose m_RootScratch;
         float m_RootDeltaTime;
         internal float RootMotionDeltaTime => m_RootDeltaTime;
         bool m_CallbacksStarted;
@@ -641,10 +640,7 @@ namespace Unbound.Runtime
             // would, without human scale or feet pivot; the root's own curves take no part
             // (Unity 6000.0.71f1, tests/projects/rootcurves).
             if (bound.Clip.BodyMovesRoot(m_Animator)) return bound.Clip.BodyMotionPose(time);
-            var pose = m_RootScratch ??= new AnimationPose();
-            pose.Reset(Bindings.FloatCount, Bindings.ObjectCount);
-            ClipSampling.Sample(bound, time, 1f, pose);
-            return SampleRootPose(pose, pos, rot, euler);
+            return ClipSampling.SampleRootPose(bound, time, pos, rot, euler, out _, out _);
         }
 
         internal static (Vector3, Quaternion) SampleRootPose(AnimationPose pose, int pos, int rot, int euler)

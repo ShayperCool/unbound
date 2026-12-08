@@ -967,6 +967,84 @@ namespace Unbound.Runtime
         internal AnimationClip Clip;
         internal int Version;
         internal int[] Float;
+        /// <summary>Per-curve keyframe search hints for sequential playback on this (Bindings, Clip) pair.</summary>
+        internal int[] CurveCursors;
+        /// <summary>Per-object-curve keyframe search hints.</summary>
+        internal int[] ObjectCursors;
+
+        internal enum RootCurveKind : byte { Scalar, Quaternion, Euler }
+
+        internal readonly struct RootCurveEntry
+        {
+            internal readonly int CurveIndex;
+            internal readonly RootCurveKind Kind;
+            /// <summary>Target slot for Scalar: 0..2 pos, 3..6 rot, 7..9 euler.</summary>
+            internal readonly byte Slot;
+
+            internal RootCurveEntry(int curveIndex, RootCurveKind kind, byte slot)
+            {
+                CurveIndex = curveIndex;
+                Kind = kind;
+                Slot = slot;
+            }
+        }
+
+        int m_RootPos = int.MinValue, m_RootRot = int.MinValue, m_RootEuler = int.MinValue;
+        RootCurveEntry[] m_RootCurves;
+        internal int[] RootHints;
+
+        /// <summary>The subset of curves in this bound clip that write to the Animator root's
+        /// position, rotation, or euler channels, cached per (pos, rot, euler).</summary>
+        internal RootCurveEntry[] GetRootCurves(int pos, int rot, int euler)
+        {
+            if (m_RootCurves != null && m_RootPos == pos && m_RootRot == rot && m_RootEuler == euler)
+                return m_RootCurves;
+            m_RootPos = pos;
+            m_RootRot = rot;
+            m_RootEuler = euler;
+            var curves = Clip.m_Curves;
+            int limit = Math.Min(curves.Count, Float.Length);
+            List<RootCurveEntry> found = null;
+            for (int i = 0; i < limit; i++)
+            {
+                var curve = curves[i];
+                if (curve.QuaternionStart && i + 3 < limit)
+                {
+                    int cx = Float[i], cy = Float[i + 1], cz = Float[i + 2], cw = Float[i + 3];
+                    if (rot >= 0 && cx >= 0 && cy >= 0 && cz >= 0 && cw >= 0
+                        && cx == rot && cy == rot + 1 && cz == rot + 2 && cw == rot + 3)
+                    {
+                        (found ??= new List<RootCurveEntry>(4)).Add(new RootCurveEntry(i, RootCurveKind.Quaternion, 3));
+                    }
+                    else if (rot >= 0 && cx >= 0 && cy >= 0 && cz >= 0 && cw >= 0
+                        && ((cx >= rot && cx < rot + 4) || (cy >= rot && cy < rot + 4) || (cz >= rot && cz < rot + 4) || (cw >= rot && cw < rot + 4)))
+                    {
+                        (found ??= new List<RootCurveEntry>(4)).Add(new RootCurveEntry(i, RootCurveKind.Quaternion, 255));
+                    }
+                    i += 3;
+                    continue;
+                }
+                if (curve.EulerStart && EulerRotation != null && i + 2 < limit)
+                {
+                    int first = EulerRotation[i];
+                    if (rot >= 0 && first == rot)
+                        (found ??= new List<RootCurveEntry>(4)).Add(new RootCurveEntry(i, RootCurveKind.Euler, 3));
+                    i += 2;
+                    continue;
+                }
+                int ch = Float[i];
+                if (ch < 0) continue;
+                if (pos >= 0 && ch >= pos && ch < pos + 3)
+                    (found ??= new List<RootCurveEntry>(4)).Add(new RootCurveEntry(i, RootCurveKind.Scalar, (byte)(ch - pos)));
+                else if (rot >= 0 && ch >= rot && ch < rot + 4)
+                    (found ??= new List<RootCurveEntry>(4)).Add(new RootCurveEntry(i, RootCurveKind.Scalar, (byte)(3 + (ch - rot))));
+                else if (euler >= 0 && ch >= euler && ch < euler + 3)
+                    (found ??= new List<RootCurveEntry>(4)).Add(new RootCurveEntry(i, RootCurveKind.Scalar, (byte)(7 + (ch - euler))));
+            }
+            m_RootCurves = found != null ? found.ToArray() : Array.Empty<RootCurveEntry>();
+            RootHints = m_RootCurves.Length > 0 ? new int[m_RootCurves.Length * 4] : Array.Empty<int>();
+            return m_RootCurves;
+        }
         /// <summary>Animator curves (on the root's Animator) left unbound because no controller had
         /// a float of their name: see <see cref="AnimationBindings.Bind"/>. Null when none.</summary>
         internal List<(Animator Animator, string Name)> MissedParameters;

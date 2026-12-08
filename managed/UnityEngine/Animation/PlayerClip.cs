@@ -183,6 +183,7 @@ namespace Unbound.Runtime
             uint crc = 0xFFFFFFFFu;
             if (!string.IsNullOrEmpty(text))
             {
+                var table = Animator.s_Crc;
                 Span<byte> utf8 = stackalloc byte[4];
                 int i = 0;
                 while (i < text.Length)
@@ -190,24 +191,17 @@ namespace Unbound.Runtime
                     char c = text[i];
                     if (c < 0x80)
                     {
-                        crc = Crc32Byte(crc, (byte)c);
+                        crc = table[(crc ^ (byte)c) & 0xFF] ^ (crc >> 8);
                         i++;
                         continue;
                     }
                     int chars = char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]) ? 2 : 1;
                     int written = System.Text.Encoding.UTF8.GetBytes(text.AsSpan(i, chars), utf8);
-                    for (int j = 0; j < written; j++) crc = Crc32Byte(crc, utf8[j]);
+                    for (int j = 0; j < written; j++) crc = table[(crc ^ utf8[j]) & 0xFF] ^ (crc >> 8);
                     i += chars;
                 }
             }
             return ~crc;
-        }
-
-        static uint Crc32Byte(uint crc, byte b)
-        {
-            crc ^= b;
-            for (int k = 0; k < 8; k++) crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
-            return crc;
         }
 
         /// <summary>The transform below the root whose path (relative, '/'-separated) hashes so.</summary>

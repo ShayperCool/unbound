@@ -79,6 +79,18 @@ namespace UnityEngine
             internal bool m_LengthSynced;
             internal float m_HeldLength;
             internal int m_HeldLengthVersion = -1;
+            internal int m_EventsVersion;
+            internal float m_ComputedLength;
+            internal int m_ComputedLengthVersion = -1;
+            internal int m_ComputedLengthEventsVersion = -1;
+            internal int m_ComputedLengthEventCount = -1;
+            internal float m_ComputedLengthLastEventTime;
+            internal float m_ComputedLengthSampleRate;
+            internal bool m_ComputedLengthMeasured;
+            internal int m_HumanFlagsVersion = -1;
+            internal bool m_HasHumanCurvesCached;
+            internal bool m_HumanMotionCached;
+            internal bool m_HasBodyMotionCached;
             internal bool m_BindingsBuilt;
             internal bool m_Compiled;
             internal bool m_SerializedGenericRoot;
@@ -235,6 +247,7 @@ namespace UnityEngine
         internal bool m_HeightFromFeet { get => m_State.m_HeightFromFeet; set => m_State.m_HeightFromFeet = value; }
         /// <summary>Bumped when curves change, so bindings made from the old curves are redone.</summary>
         internal int m_Version { get => m_State.m_Version; set => m_State.m_Version = value; }
+        internal int m_EventsVersion { get => m_State.m_EventsVersion; set => m_State.m_EventsVersion = value; }
         /// <summary>The serialized m_HasGenericRootTransform (player data), else computed.</summary>
         internal bool? m_GenericRoot { get => m_State.m_GenericRoot; set => m_State.m_GenericRoot = value; }
 
@@ -327,20 +340,54 @@ namespace UnityEngine
                 if (m_HumanAvatar != null && !m_HumanConverted) ConvertHumanCurves();
                 if (m_HasRange) return Math.Max(0f, m_StopTime - m_StartTime);
                 if (m_HeldLengthVersion == m_Version) return m_HeldLength;
-                if (!Compat.DefaultConstructorStateMeasured) return CurveEnd();
-                bool found = false;
-                float end = float.NegativeInfinity;
-                foreach (var c in m_Curves)
-                    if ((c.Curve != null && c.Curve.length > 0) || c.Sampled != null)
-                    { end = Math.Max(end, c.LastKeyTime); found = true; }
-                // An object reference curve's last key lasts a frame of the clip's current frame
-                // rate (tests/projects/animrecorder objectLength.*).
-                float frame = m_SampleRate > 0f ? 1f / m_SampleRate : 0f;
-                foreach (var c in m_ObjectCurves)
-                    if (c.Times.Length > 0)
-                    { end = Math.Max(end, c.Times[c.Times.Length - 1] + frame); found = true; }
-                foreach (var e in m_Events) { end = Math.Max(end, e.m_Time); found = true; }
-                return found ? end : EmptyClipLength;
+                bool measured = Compat.DefaultConstructorStateMeasured;
+                var st = m_State;
+                int evCount = m_Events.Count;
+                float lastEvTime = evCount > 0 ? m_Events[evCount - 1].m_Time : 0f;
+                if (st.m_ComputedLengthVersion == m_Version
+                    && st.m_ComputedLengthEventsVersion == st.m_EventsVersion
+                    && st.m_ComputedLengthEventCount == evCount
+                    && st.m_ComputedLengthLastEventTime == lastEvTime
+                    && st.m_ComputedLengthSampleRate == m_SampleRate
+                    && st.m_ComputedLengthMeasured == measured)
+                    return st.m_ComputedLength;
+                float computed;
+                if (!measured)
+                {
+                    computed = CurveEnd();
+                }
+                else
+                {
+                    bool found = false;
+                    float end = float.NegativeInfinity;
+                    var curves = m_Curves;
+                    for (int i = 0; i < curves.Count; i++)
+                    {
+                        var c = curves[i];
+                        if ((c.Curve != null && c.Curve.length > 0) || c.Sampled != null)
+                        { end = Math.Max(end, c.LastKeyTime); found = true; }
+                    }
+                    // An object reference curve's last key lasts a frame of the clip's current frame
+                    // rate (tests/projects/animrecorder objectLength.*).
+                    float frame = m_SampleRate > 0f ? 1f / m_SampleRate : 0f;
+                    var objCurves = m_ObjectCurves;
+                    for (int i = 0; i < objCurves.Count; i++)
+                    {
+                        var c = objCurves[i];
+                        if (c.Times.Length > 0)
+                        { end = Math.Max(end, c.Times[c.Times.Length - 1] + frame); found = true; }
+                    }
+                    for (int i = 0; i < evCount; i++) { end = Math.Max(end, m_Events[i].m_Time); found = true; }
+                    computed = found ? end : EmptyClipLength;
+                }
+                st.m_ComputedLength = computed;
+                st.m_ComputedLengthVersion = m_Version;
+                st.m_ComputedLengthEventsVersion = st.m_EventsVersion;
+                st.m_ComputedLengthEventCount = evCount;
+                st.m_ComputedLengthLastEventTime = lastEvTime;
+                st.m_ComputedLengthSampleRate = m_SampleRate;
+                st.m_ComputedLengthMeasured = measured;
+                return computed;
             }
         }
 
@@ -668,6 +715,7 @@ namespace UnityEngine
             var sorted = new List<AnimationEvent>(m_Events);
             sorted.Sort((a, b) => a.m_Time != b.m_Time ? a.m_Time.CompareTo(b.m_Time) : m_Events.IndexOf(a).CompareTo(m_Events.IndexOf(b)));
             m_Events = sorted;
+            m_State.m_EventsVersion++;
         }
 
         /// <summary>Samples the clip at <paramref name="time"/> on a GameObject hierarchy, writing the
@@ -1373,32 +1421,78 @@ namespace Unbound.Runtime
         /// sampled as it is.</summary>
         internal float EvaluateStepped(float time)
         {
-            if (Sampled != null) return Sampled.Evaluate(time);
-            int n = Curve?.length ?? 0;
+            int hint = 0;
+            return EvaluateStepped(time, ref hint);
+        }
+
+        internal float EvaluateStepped(float time, ref int hint)
+        {
+            if (Sampled != null) return Sampled.Evaluate(time, ref hint);
+            var curve = Curve;
+            int n = curve?.length ?? 0;
             if (n == 0) return 0f;
-            int low = 0, high = n - 1;
-            while (low < high)
+            if (n == 1) return curve[0].value;
+            int last = n - 1;
+            int low;
+            if ((uint)hint < (uint)last && curve[hint].time <= time && time < curve[hint + 1].time)
             {
-                int middle = (low + high + 1) / 2;
-                if (Curve[middle].time <= time) low = middle;
-                else high = middle - 1;
+                low = hint;
             }
-            return Curve[low].value;
+            else if ((uint)(hint + 1) < (uint)last && curve[hint + 1].time <= time && time < curve[hint + 2].time)
+            {
+                low = hint + 1;
+                hint = low;
+            }
+            else if (hint > 0 && hint <= last && curve[hint - 1].time <= time && time < curve[hint].time)
+            {
+                low = hint - 1;
+                hint = low;
+            }
+            else if (time < curve[0].time)
+            {
+                low = 0;
+                hint = 0;
+            }
+            else if (time >= curve[last].time)
+            {
+                low = last;
+                hint = last;
+            }
+            else
+            {
+                low = 0;
+                int high = last;
+                while (low < high)
+                {
+                    int middle = (low + high + 1) >> 1;
+                    if (curve[middle].time <= time) low = middle;
+                    else high = middle - 1;
+                }
+                hint = low;
+            }
+            return curve[low].value;
         }
 
         /// <summary>The curve's value at a time on the clip, as the Animator samples it: a player
         /// clip's compiled curve, else the keys' cubic segments (<see cref="KeySegments"/>).</summary>
         internal float Evaluate(float time)
         {
-            if (Sampled != null) return Sampled.Evaluate(time);
-            if (!ReferenceEquals(m_SegmentsOf, Curve))
+            int hint = 0;
+            return Evaluate(time, ref hint);
+        }
+
+        internal float Evaluate(float time, ref int hint)
+        {
+            if (Sampled != null) return Sampled.Evaluate(time, ref hint);
+            var curve = Curve;
+            if (!ReferenceEquals(m_SegmentsOf, curve))
             {
                 // Clip curves are private copies, replaced rather than edited, so the reference
                 // identifies the keys.
-                m_SegmentsOf = Curve;
-                m_Segments = KeySegments.Of(Curve);
+                m_SegmentsOf = curve;
+                m_Segments = KeySegments.Of(curve);
             }
-            return m_Segments != null && m_Segments.TryEvaluate(time, out float value) ? value : Curve.Evaluate(time);
+            return m_Segments != null && m_Segments.TryEvaluate(time, curve, ref hint, out float value) ? value : curve.Evaluate(time);
         }
 
         internal float LastKeyTime
@@ -1465,33 +1559,67 @@ namespace Unbound.Runtime
 
         internal float Evaluate(float time)
         {
-            if (Times != null)
+            int hint = 0;
+            return Evaluate(time, ref hint);
+        }
+
+        internal float Evaluate(float time, ref int hint)
+        {
+            var times = Times;
+            if (times != null)
             {
-                int lo = 0, hi = Times.Length - 1;
-                if (hi < 0) return 0f;
-                if (time < Times[0]) lo = 0;
+                int last = times.Length - 1;
+                if (last < 0) return 0f;
+                int lo;
+                if (time < times[0])
+                {
+                    lo = 0;
+                    hint = 0;
+                }
+                else if ((uint)hint < (uint)last && times[hint] <= time && time < times[hint + 1])
+                {
+                    lo = hint;
+                }
+                else if ((uint)(hint + 1) < (uint)last && times[hint + 1] <= time && time < times[hint + 2])
+                {
+                    lo = hint + 1;
+                    hint = lo;
+                }
+                else if (hint > 0 && hint <= last && times[hint - 1] <= time && time < times[hint])
+                {
+                    lo = hint - 1;
+                    hint = lo;
+                }
+                else if (hint == last && times[last] <= time)
+                {
+                    lo = last;
+                }
                 else
                 {
+                    lo = 0;
+                    int hi = last;
                     while (lo < hi)
                     {
                         int mid = (lo + hi + 1) >> 1;
-                        if (Times[mid] <= time) lo = mid;
+                        if (times[mid] <= time) lo = mid;
                         else hi = mid - 1;
                     }
+                    hint = lo;
                 }
-                float start = Times[lo];
+                float start = times[lo];
                 float dt = start > -float.MaxValue ? time - start : 0f;
                 return Cubic(Coefficients, 4 * lo, dt);
             }
-            if (Samples != null)
+            var samples = Samples;
+            if (samples != null)
             {
-                if (Samples.Length == 0) return 0f;
+                if (samples.Length == 0) return 0f;
                 float f = (time - BeginTime) * SampleRate;
-                if (f <= 0f) return Samples[0];
+                if (f <= 0f) return samples[0];
                 int i = (int)f;
-                if (i >= Samples.Length - 1) return Samples[Samples.Length - 1];
+                if (i >= samples.Length - 1) return samples[samples.Length - 1];
                 float t = f - i;
-                return Samples[i] + (Samples[i + 1] - Samples[i]) * t;
+                return samples[i] + (samples[i + 1] - samples[i]) * t;
             }
             return Constant;
         }
@@ -1522,41 +1650,60 @@ namespace Unbound.Runtime
 
         readonly float[] m_Times;
         readonly float[] m_Coefficients;
-        /// <summary>Per segment: it is left to AnimationCurve.Evaluate (see the class summary).</summary>
+        /// <summary>Per segment: it is left to AnimationCurve.Evaluate (see the class summary). Null when none.</summary>
         readonly bool[] m_OwnEvaluation;
+        readonly float m_FirstValue;
+        readonly float m_LastValue;
+        readonly float m_ConstantValue;
+        readonly bool m_IsConstant;
 
-        KeySegments(float[] times, float[] coefficients, bool[] ownEvaluation)
+        KeySegments(float[] times, float[] coefficients, bool[] ownEvaluation, float firstValue, float lastValue, bool isConstant, float constantValue)
         {
             m_Times = times;
             m_Coefficients = coefficients;
             m_OwnEvaluation = ownEvaluation;
+            m_FirstValue = firstValue;
+            m_LastValue = lastValue;
+            m_IsConstant = isConstant;
+            m_ConstantValue = constantValue;
         }
 
         /// <summary>The segments of a curve's keys, or null with fewer than two keys.</summary>
         internal static KeySegments Of(AnimationCurve curve)
         {
-            if (curve == null || curve.length < 2) return null;
-            var keys = curve.keys;
-            int n = keys.Length - 1;
-            var times = new float[keys.Length];
+            if (curve == null) return null;
+            int count = curve.length;
+            if (count < 2) return null;
+            int n = count - 1;
+            var times = new float[count];
             var coefficients = new float[4 * n];
-            var ownEvaluation = new bool[n];
-            for (int i = 0; i < keys.Length; i++) times[i] = keys[i].time;
+            bool[] ownEvaluation = null;
+            Keyframe prev = curve[0];
+            float firstValue = prev.value;
+            float constantValue = 0f + firstValue;
+            int firstBits = BitConverter.SingleToInt32Bits(constantValue);
+            bool isConstant = true;
+            times[0] = prev.time;
             for (int i = 0; i < n; i++)
             {
-                Keyframe k0 = keys[i], k1 = keys[i + 1];
+                Keyframe k0 = prev;
+                Keyframe k1 = curve[i + 1];
+                prev = k1;
+                times[i + 1] = k1.time;
                 float dx = k1.time - k0.time;
                 if ((k0.weightedMode & WeightedMode.Out) != 0 || (k1.weightedMode & WeightedMode.In) != 0
                     || !float.IsFinite(k0.outTangent) || !float.IsFinite(k1.inTangent) || !(dx >= MinSegmentLength))
                 {
-                    ownEvaluation[i] = true;
+                    (ownEvaluation ??= new bool[n])[i] = true;
+                    isConstant = false;
                     continue;
                 }
                 AnimationCurve.CubicCoefficients(k0, k1, dx, out float a, out float b);
                 // Huge finite tangents can overflow the coefficients.
                 if (!float.IsFinite(a) || !float.IsFinite(b))
                 {
-                    ownEvaluation[i] = true;
+                    (ownEvaluation ??= new bool[n])[i] = true;
+                    isConstant = false;
                     continue;
                 }
                 int c = 4 * i;
@@ -1564,27 +1711,91 @@ namespace Unbound.Runtime
                 coefficients[c + 1] = b;
                 coefficients[c + 2] = k0.outTangent;
                 coefficients[c + 3] = k0.value;
+                if (isConstant && (a != 0f || b != 0f || k0.outTangent != 0f
+                    || BitConverter.SingleToInt32Bits(0f + k0.value) != firstBits
+                    || BitConverter.SingleToInt32Bits(0f + k1.value) != firstBits))
+                {
+                    isConstant = false;
+                }
             }
-            return new KeySegments(times, coefficients, ownEvaluation);
+            return new KeySegments(times, coefficients, ownEvaluation, firstValue, prev.value, isConstant, constantValue);
         }
 
         /// <summary>The value at <paramref name="time"/> when it lies within the keys on a segment
         /// of the measured case; false otherwise.</summary>
         internal bool TryEvaluate(float time, out float value)
         {
+            int hint = 0;
+            return TryEvaluate(time, null, ref hint, out value);
+        }
+
+        /// <summary>Hinted evaluation for sequential playback; falls back to exact upper-bound binary
+        /// search when <paramref name="time"/> jumps outside the hinted or adjacent segments.</summary>
+        internal bool TryEvaluate(float time, AnimationCurve curve, ref int hint, out float value)
+        {
             value = 0f;
             var times = m_Times;
             int last = times.Length - 1;
-            if (!(time >= times[0] && time <= times[last])) return false;
-            // The last segment starting at or before the time (a time on the last key reads its value).
-            int lo = 0, hi = last;
-            while (lo < hi)
+            float firstTime = times[0];
+            float lastTime = times[last];
+            if (time < firstTime)
             {
-                int mid = (lo + hi + 1) >> 1;
-                if (times[mid] <= time) lo = mid;
-                else hi = mid - 1;
+                if (curve != null && curve.preWrapMode == WrapMode.ClampForever && !float.IsInfinity(time))
+                {
+                    value = m_FirstValue;
+                    return true;
+                }
+                return false;
             }
-            if (lo == last || m_OwnEvaluation[lo]) return false;
+            if (time >= lastTime)
+            {
+                if (curve != null && (time == lastTime || (curve.postWrapMode == WrapMode.ClampForever && !float.IsInfinity(time))))
+                {
+                    value = m_LastValue;
+                    return true;
+                }
+                return false;
+            }
+            if (float.IsNaN(time)) return false;
+            if (m_IsConstant)
+            {
+                value = m_ConstantValue;
+                return true;
+            }
+            int lo;
+            if ((uint)hint < (uint)last && times[hint] <= time && time < times[hint + 1])
+            {
+                lo = hint;
+            }
+            else if ((uint)(hint + 1) < (uint)last && times[hint + 1] <= time && time < times[hint + 2])
+            {
+                lo = hint + 1;
+                hint = lo;
+            }
+            else if (hint > 0 && hint <= last && times[hint - 1] <= time && time < times[hint])
+            {
+                lo = hint - 1;
+                hint = lo;
+            }
+            else if (times[0] <= time && time < times[1])
+            {
+                lo = 0;
+                hint = 0;
+            }
+            else
+            {
+                // The last segment starting at or before the time.
+                lo = 0;
+                int hi = last;
+                while (lo < hi)
+                {
+                    int mid = (lo + hi + 1) >> 1;
+                    if (times[mid] <= time) lo = mid;
+                    else hi = mid - 1;
+                }
+                hint = lo;
+            }
+            if (lo == last || (m_OwnEvaluation != null && m_OwnEvaluation[lo])) return false;
             value = SampledCurve.Cubic(m_Coefficients, 4 * lo, time - times[lo]);
             return true;
         }
@@ -1599,14 +1810,56 @@ namespace Unbound.Runtime
 
         internal Object Evaluate(float time)
         {
-            if (Values.Length == 0) return null;
-            int index = 0;
-            for (int i = 0; i < Times.Length; i++)
+            int hint = 0;
+            return Evaluate(time, ref hint);
+        }
+
+        internal Object Evaluate(float time, ref int hint)
+        {
+            var values = Values;
+            int n = values.Length;
+            if (n == 0) return null;
+            var times = Times;
+            int last = times.Length - 1;
+            if (last < 0) return values[0];
+            int index;
+            if (time < times[0])
             {
-                if (Times[i] <= time) index = i;
-                else break;
+                index = 0;
+                hint = 0;
             }
-            return Values[index];
+            else if ((uint)hint < (uint)last && times[hint] <= time && time < times[hint + 1])
+            {
+                index = hint;
+            }
+            else if ((uint)(hint + 1) < (uint)last && times[hint + 1] <= time && time < times[hint + 2])
+            {
+                index = hint + 1;
+                hint = index;
+            }
+            else if (hint > 0 && hint <= last && times[hint - 1] <= time && time < times[hint])
+            {
+                index = hint - 1;
+                hint = index;
+            }
+            else if (time >= times[last])
+            {
+                index = last;
+                hint = last;
+            }
+            else
+            {
+                int lo = 0, hi = last;
+                while (lo < hi)
+                {
+                    int mid = (lo + hi + 1) >> 1;
+                    if (times[mid] <= time) lo = mid;
+                    else hi = mid - 1;
+                }
+                index = lo;
+                hint = lo;
+            }
+            return values[index < n ? index : n - 1];
         }
     }
 
@@ -1805,6 +2058,7 @@ namespace Unbound.Runtime
                 });
             }
             clip.m_Events.Sort((a, b) => a.m_Time.CompareTo(b.m_Time));
+            clip.m_EventsVersion++;
             clip.Compile();
             clip.m_Version++;
         }

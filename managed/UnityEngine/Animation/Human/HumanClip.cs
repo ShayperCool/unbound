@@ -24,16 +24,39 @@ namespace UnityEngine
             b.ClassId == AnimatorClassId ? HumanClipImport.CurveIndex(b.Attribute) : -1;
         bool m_HumanConverted { get => m_State.m_HumanConverted; set => m_State.m_HumanConverted = value; }
 
+        void EnsureHumanFlags()
+        {
+            EnsureHumanCurves();
+            var st = m_State;
+            if (st.m_HumanFlagsVersion == m_Version) return;
+            bool hasHuman = false, hasMotion = false, hasRoot = false, hasMotionRoot = false;
+            var curves = m_Curves;
+            for (int i = 0; i < curves.Count; i++)
+            {
+                int idx = HumanCurveIndexOf(curves[i].Binding);
+                if (idx < 0) continue;
+                if (idx < HumanClipImport.RootFirst) hasMotionRoot = true;
+                else
+                {
+                    hasHuman = true;
+                    if (idx < HumanClipImport.GoalFirst) hasRoot = true;
+                    else hasMotion = true;
+                }
+            }
+            st.m_HasHumanCurvesCached = hasHuman;
+            st.m_HumanMotionCached = hasMotion;
+            st.m_HasBodyMotionCached = hasRoot && !hasMotionRoot;
+            st.m_HumanFlagsVersion = m_Version;
+        }
+
         /// <summary>Whether the clip animates a human (root, goal or muscle curves on the Animator);
         /// MotionT/MotionQ alone are a generic root node's motion.</summary>
         internal bool HasHumanCurves
         {
             get
             {
-                EnsureHumanCurves();
-                foreach (var c in m_Curves)
-                    if (HumanCurveIndexOf(c.Binding) >= HumanClipImport.RootFirst) return true;
-                return false;
+                EnsureHumanFlags();
+                return m_State.m_HasHumanCurvesCached;
             }
         }
 
@@ -45,10 +68,8 @@ namespace UnityEngine
         {
             get
             {
-                EnsureHumanCurves();
-                foreach (var c in m_Curves)
-                    if (HumanCurveIndexOf(c.Binding) >= HumanClipImport.GoalFirst) return true;
-                return false;
+                EnsureHumanFlags();
+                return m_State.m_HumanMotionCached;
             }
         }
 
@@ -102,10 +123,39 @@ namespace UnityEngine
         internal void SampleHuman(float time, float[] values)
         {
             var curves = HumanCurves;
-            for (int i = 0; i < curves.Length; i++)
-                values[i] = curves[i] != null ? curves[i].Evaluate(time)
+            SampleHumanRange(curves, time, values, 0, curves.Length);
+        }
+
+        /// <summary>Samples a slice [first..end) of the humanoid curves (e.g. body + feet for root motion),
+        /// avoiding evaluating unrelated muscle/finger/TDoF curves.</summary>
+        internal void SampleHumanRange(float time, float[] values, int first, int end)
+        {
+            var curves = HumanCurves;
+            SampleHumanRange(curves, time, values, first, Math.Min(end, curves.Length));
+        }
+
+        internal void SampleHumanRange(float time, float[] values, int first, int end, int[] hints)
+        {
+            var curves = HumanCurves;
+            int limit = Math.Min(end, curves.Length);
+            for (int i = first; i < limit; i++)
+            {
+                var c = curves[i];
+                values[i] = c != null ? c.Evaluate(time, ref hints[i])
                     : i >= HumanClipImport.GoalFirst && i < HumanClipImport.MuscleFirst ? HumanGoalDefault(i)
                     : AnimatorHuman.DefaultValue(i);
+            }
+        }
+
+        void SampleHumanRange(ClipCurve[] curves, float time, float[] values, int first, int end)
+        {
+            for (int i = first; i < end; i++)
+            {
+                var c = curves[i];
+                values[i] = c != null ? c.Evaluate(time)
+                    : i >= HumanClipImport.GoalFirst && i < HumanClipImport.MuscleFirst ? HumanGoalDefault(i)
+                    : AnimatorHuman.DefaultValue(i);
+            }
         }
 
         /// <summary>The clip's root motion constants (humanoid clips).</summary>
@@ -129,10 +179,8 @@ namespace UnityEngine
         {
             get
             {
-                var present = HumanPresent;
-                for (int c = 0; c < HumanClipImport.RootFirst; c++)
-                    if (present[c]) return false;
-                return HumanRootMotion.HasRoot(present);
+                EnsureHumanFlags();
+                return m_State.m_HasBodyMotionCached;
             }
         }
 
@@ -150,10 +198,11 @@ namespace UnityEngine
         internal (Vector3, Quaternion) BodyMotionPose(float time)
         {
             var values = m_BodyValues ??= new float[HumanClipImport.CurveCount];
-            SampleHuman(time, values);
-            var present = HumanPresent;
-            // SampleHuman refreshed the curves for this version: the constants are current if built.
+            // BodyMotionPose reads RootT/RootQ and (when HeightFromFeet) LeftFoot/RightFoot.
             var motion = m_HumanClipMotion ?? HumanClipMotion;
+            int end = motion.HeightFromFeet ? HumanClipImport.GoalFirst + 14 : HumanClipImport.GoalFirst;
+            SampleHumanRange(time, values, HumanClipImport.RootFirst, end);
+            var present = HumanPresent;
             var body = HumanRootMotion.ReadRoot(values, present);
             var x = HumanRootMotion.MotionX(motion, body.t, body.q, motion.HeightFromFeet ? HumanRootMotion.FeetY(values, body) : 0f);
             return (new Vector3(x.t.x, x.t.y, x.t.z), new Quaternion(x.q.x, x.q.y, x.q.z, x.q.w));

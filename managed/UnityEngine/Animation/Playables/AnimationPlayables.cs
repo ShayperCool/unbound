@@ -197,8 +197,6 @@ namespace Unbound.Runtime.Playables
             return RootAnimation.Any(m_Pose.Weight, e.Bindings.FloatCount, pos, rot, euler);
         }
 
-        readonly AnimationPose m_MotionPose = new AnimationPose();
-
         /// <summary>
         /// The root's movement over this evaluation: from the playable's previous local time to its
         /// time on the clip (wrapped when it loops, clamped otherwise), whole loops included, as the
@@ -254,12 +252,8 @@ namespace Unbound.Runtime.Playables
         {
             if (Clip.MotionCurves() != null) return Clip.MotionPose(time);
             if (BodyMoves(e)) return Clip.BodyMotionPose(time);
-            m_MotionPose.Reset(e.Bindings.FloatCount, e.Bindings.ObjectCount);
-            ClipSampling.Sample(bound, time, 1f, m_MotionPose);
-            return AnimatorPlayer.SampleRootPose(m_MotionPose, pos, rot, euler);
+            return ClipSampling.SampleRootPose(bound, time, pos, rot, euler, out _, out _);
         }
-
-        readonly AnimationPose m_StartPose = new AnimationPose();
 
         /// <summary>The root's position and rotation relative to the clip's first frame.</summary>
         void RemoveStart(AnimationEvaluation e, BoundClip bound, AnimStream into)
@@ -269,16 +263,11 @@ namespace Unbound.Runtime.Playables
             if (root == null) return;
             int pos = b.ChannelOf(root, "position"), rot = b.ChannelOf(root, "rotation");
             if ((pos < 0 || !into.Animated[pos]) && (rot < 0 || !into.Animated[rot])) return;
-            m_StartPose.Reset(b.FloatCount, b.ObjectCount);
-            ClipSampling.Sample(bound, Clip.StartTime, 1f, m_StartPose);
-            var startRot = Quaternion.identity;
-            if (rot >= 0 && m_StartPose.Weight[rot] > 0f)
-                startRot = QuaternionMath.Normalize(new Quaternion(m_StartPose.Value[rot], m_StartPose.Value[rot + 1], m_StartPose.Value[rot + 2], m_StartPose.Value[rot + 3]));
+            var (startPos, startRot) = ClipSampling.SampleRootPose(bound, Clip.StartTime, pos, rot, -1, out bool hasPos, out _);
             var inverse = Quaternion.Inverse(startRot);
-            if (pos >= 0 && into.Animated[pos] && m_StartPose.Weight[pos] > 0f)
+            if (pos >= 0 && into.Animated[pos] && hasPos)
             {
-                var start = new Vector3(m_StartPose.Value[pos], m_StartPose.Value[pos + 1], m_StartPose.Value[pos + 2]);
-                var p = inverse * (new Vector3(into.Values[pos], into.Values[pos + 1], into.Values[pos + 2]) - start);
+                var p = inverse * (new Vector3(into.Values[pos], into.Values[pos + 1], into.Values[pos + 2]) - startPos);
                 into.Values[pos] = p.x; into.Values[pos + 1] = p.y; into.Values[pos + 2] = p.z;
             }
             if (rot >= 0 && into.Animated[rot])

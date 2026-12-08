@@ -61,7 +61,7 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ hashing
 
-        static readonly uint[] s_Crc = BuildCrcTable();
+        internal static readonly uint[] s_Crc = BuildCrcTable();
 
         static uint[] BuildCrcTable()
         {
@@ -79,9 +79,25 @@ namespace UnityEngine
         public static int StringToHash(string name)
         {
             if (string.IsNullOrEmpty(name)) return 0;
+            var table = s_Crc;
             uint crc = 0xFFFFFFFFu;
-            foreach (var b in System.Text.Encoding.UTF8.GetBytes(name))
-                crc = s_Crc[(crc ^ b) & 0xFF] ^ (crc >> 8);
+            Span<byte> utf8 = stackalloc byte[4];
+            int i = 0;
+            while (i < name.Length)
+            {
+                char c = name[i];
+                if (c < 0x80)
+                {
+                    crc = table[(crc ^ (byte)c) & 0xFF] ^ (crc >> 8);
+                    i++;
+                    continue;
+                }
+                int chars = char.IsHighSurrogate(c) && i + 1 < name.Length && char.IsLowSurrogate(name[i + 1]) ? 2 : 1;
+                int written = System.Text.Encoding.UTF8.GetBytes(name.AsSpan(i, chars), utf8);
+                for (int j = 0; j < written; j++)
+                    crc = table[(crc ^ utf8[j]) & 0xFF] ^ (crc >> 8);
+                i += chars;
+            }
             return unchecked((int)(crc ^ 0xFFFFFFFFu));
         }
 
