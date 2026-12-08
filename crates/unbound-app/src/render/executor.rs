@@ -10235,9 +10235,14 @@ mod tests {
         assert!(msaa.contains(wgpu::TextureUsages::RENDER_ATTACHMENT));
     }
 
-    fn test_renderer() -> Option<UnityRenderer> {
+    fn test_renderer() -> Option<(UnityRenderer, std::sync::MutexGuard<'static, ()>)> {
+        // Serialize GPU device creation across executor tests and stick to PRIMARY backends
+        // (Vulkan/Metal) so parallel test threads do not initialize EGL/GLX concurrently with
+        // dedicated GL backend tests.
+        static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            backends: wgpu::Backends::PRIMARY,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         let adapter = crate::render::device::block_on(instance.request_adapter(
@@ -10255,21 +10260,24 @@ mod tests {
         let compiled = compiled::CompiledPrograms::new(None);
         let presented = Arc::new(Mutex::new(None));
         let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
-        Some(UnityRenderer::new(
-            adapter,
-            device,
-            queue,
-            resolver,
-            compiled,
-            presented,
-            conventions,
-            true,
+        Some((
+            UnityRenderer::new(
+                adapter,
+                device,
+                queue,
+                resolver,
+                compiled,
+                presented,
+                conventions,
+                true,
+            ),
+            guard,
         ))
     }
 
     #[test]
     fn batched_mid_frame_executes_and_buffer_writes_submit_once_per_frame() {
-        let Some(mut renderer) = test_renderer() else {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
             return;
         };
         let initial_submits = renderer.submit_count();
@@ -10357,7 +10365,7 @@ mod tests {
 
     #[test]
     fn read_buffer_and_signal_fence_flush_deferred_work_automatically() {
-        let Some(mut renderer) = test_renderer() else {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
             return;
         };
 
@@ -10427,7 +10435,7 @@ mod tests {
 
     #[test]
     fn mesh_upload_hazard_flushes_only_when_referenced() {
-        let Some(mut renderer) = test_renderer() else {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
             return;
         };
         use unbound_runtime::render_protocol::{SubMeshPacket, Vector3};
@@ -10509,7 +10517,7 @@ mod tests {
 
     #[test]
     fn release_texture_flushes_pending_mips_without_panicking() {
-        let Some(mut renderer) = test_renderer() else {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
             return;
         };
         let rt_mip = |defer_mips| owned::Texture {
@@ -10571,7 +10579,7 @@ mod tests {
 
     #[test]
     fn cross_batch_deferred_mips_flushes_on_upload_or_release() {
-        let Some(mut renderer) = test_renderer() else {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
             return;
         };
         let rt_deferred = owned::Texture {
@@ -10644,7 +10652,7 @@ mod tests {
 
     #[test]
     fn begin_frame_flushes_deferred_offscreen_work_and_depth_target() {
-        let Some(mut renderer) = test_renderer() else {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
             return;
         };
         let depth_rt = owned::Texture {
