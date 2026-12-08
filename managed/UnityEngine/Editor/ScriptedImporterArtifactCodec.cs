@@ -1654,12 +1654,13 @@ namespace Unbound.Runtime
                             }
                             case ObjectKind.TextAsset:
                             {
-                                int len = br.ReadInt32();
-                                if (len < 0 || len > bodyStream.Length - bodyStream.Position) { error = "invalid TextAsset length"; return false; }
+                                int len = ReadCheckedCount(br, 1, int.MaxValue);
                                 var bytes = br.ReadBytes(len);
+                                if (bytes.Length != len) throw new EndOfStreamException();
                                 using (ObjectRegistry.AsAssets())
                                 {
-                                    var ta = new TextAsset { m_Name = name, hideFlags = flags, IsPersistentAsset = true, m_Bytes = bytes };
+                                    var ta = new TextAsset { m_Name = name, IsPersistentAsset = true, m_Bytes = bytes };
+                                    ta.SetHideFlagsQuietly(flags);
                                     obj = ta;
                                 }
                                 break;
@@ -2053,7 +2054,7 @@ namespace Unbound.Runtime
                 d.HdrMips = new Color[mipLevels][];
                 for (int m = 0; m < mipLevels; m++)
                 {
-                    int count = ReadCheckedCount(r, 16);
+                    int count = ReadCheckedCount(r, 16, int.MaxValue / 16);
                     var arr = new Color[count];
                     if (count > 0)
                     {
@@ -2066,7 +2067,7 @@ namespace Unbound.Runtime
             }
             else
             {
-                int byteLen = ReadCheckedCount(r, 1);
+                int byteLen = ReadCheckedCount(r, 1, int.MaxValue);
                 var bytes = r.ReadBytes(byteLen);
                 if (bytes.Length != byteLen) return null;
                 d.Bytes = bytes;
@@ -2276,7 +2277,7 @@ namespace Unbound.Runtime
                     int slot = r.ReadInt32();
                     var desc = new VertexAttributeDescriptor((VertexAttribute)r.ReadInt32(), (VertexAttributeFormat)r.ReadInt32(), r.ReadInt32(), r.ReadInt32());
                     int count = r.ReadInt32();
-                    int blen = ReadCheckedCount(r, 1);
+                    int blen = ReadCheckedCount(r, 1, int.MaxValue);
                     var bytes = r.ReadBytes(blen);
                     if (bytes.Length != blen) throw new EndOfStreamException();
                     packedChannels[i] = (slot, desc, count, bytes);
