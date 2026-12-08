@@ -229,6 +229,9 @@ impl AssetCache {
         let settings = self.settings.lock().unwrap().get(meta).cloned();
         let (meta_hash, meta_bytes) = match &settings {
             Some((_, hash)) => (*hash, None),
+            None if meta.as_os_str().is_empty() => {
+                (*blake3::hash(b"").as_bytes(), Some(Vec::new()))
+            }
             None => match self.content_hash(meta) {
                 Ok(found) => found,
                 Err(_) if !meta.exists() => (*blake3::hash(b"").as_bytes(), Some(Vec::new())),

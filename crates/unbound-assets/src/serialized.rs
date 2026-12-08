@@ -578,6 +578,32 @@ pub(crate) fn common_string(offset: u32) -> &'static str {
     &s[..s.find('\0').unwrap_or(s.len())]
 }
 
+/// Fast prefix check for whether a file of length `file_size` starting with `head` (up to 64
+/// bytes) has a valid Unity binary SerializedFile header, avoiding full-file reads on YAML assets.
+pub fn looks_like_binary_header(head: &[u8], file_size: u64) -> bool {
+    if head.starts_with(b"%YAML") || head.starts_with(b"\xef\xbb\xbf%YAML") || head.len() < 20 {
+        return false;
+    }
+    let be32 = |o: usize| u32::from_be_bytes(head[o..o + 4].try_into().unwrap());
+    let version = be32(8);
+    if !(9..=30).contains(&version) || head[16] != 0 {
+        return false;
+    }
+    if version >= 22 {
+        if head.len() < 48 {
+            return false;
+        }
+        let be64 = |o: usize| u64::from_be_bytes(head[o..o + 8].try_into().unwrap());
+        let recorded_size = be64(24);
+        let data_offset = be64(32);
+        recorded_size == file_size && data_offset <= file_size
+    } else {
+        let recorded_size = be32(4) as u64;
+        let data_offset = be32(12) as u64;
+        recorded_size == file_size && data_offset <= file_size
+    }
+}
+
 /// Whether a file is a binary serialized file rather than Unity's text serialization.
 pub fn is_binary(data: &[u8]) -> bool {
     !data.starts_with(b"%YAML") && SerializedFile::parse(data).is_ok()

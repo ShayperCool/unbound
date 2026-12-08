@@ -2667,20 +2667,99 @@ pub fn load_documents(key: &str) -> Result<Vec<u8>> {
     {
         return Err(anyhow::anyhow!("{}: {reason}", file.display()));
     }
-    // A binary asset (NavMeshData the Editor bakes) reads by its type trees.
+    // A binary asset (TerrainData, NavMeshData, ...) reads by its type trees and caches its
+    // encoded YBinary documents in the import cache keyed by source content hash.
     if file
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+        && is_binary_asset_file(&file)?
+        && let Ok(encoded) = load_binary_asset_documents(&s.imports, &file)
     {
-        let data = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-        if unbound_assets::serialized::is_binary(&data) {
-            let docs = unbound_assets::serialized::documents(&data)
-                .with_context(|| format!("reading {}", file.display()))?;
-            return Ok(unbound_scene::encode_documents(&docs));
-        }
+        return Ok(encoded);
     }
     let docs = s.loader.load(&file)?;
     Ok(unbound_scene::encode_documents(&docs))
+}
+
+/// Checks whether `file` starts with a Unity binary SerializedFile header by reading only its
+/// leading 64 bytes (avoiding a redundant full-file read on YAML `.asset` files).
+fn is_binary_asset_file(file: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(file).with_context(|| format!("reading {}", file.display()))?;
+    let size = f
+        .metadata()
+        .with_context(|| format!("reading {}", file.display()))?
+        .len();
+    let mut head = [0u8; 64];
+    let n = f
+        .read(&mut head)
+        .with_context(|| format!("reading {}", file.display()))?;
+    Ok(unbound_assets::serialized::looks_like_binary_header(
+        &head[..n],
+        size,
+    ))
+}
+
+/// Raw byte buffer encoded via serde's byte-slice path for fast postcard serialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawBytes(Vec<u8>);
+
+impl serde::Serialize for RawBytes {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RawBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RawBytes;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("byte buffer")
+            }
+            fn visit_bytes<E: serde::de::Error>(
+                self,
+                v: &[u8],
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(RawBytes(v.to_vec()))
+            }
+            fn visit_byte_buf<E: serde::de::Error>(
+                self,
+                v: Vec<u8>,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(RawBytes(v))
+            }
+        }
+        deserializer.deserialize_byte_buf(Visitor)
+    }
+}
+
+/// Content-addressed importer caching pre-encoded `YBinary` bytes of binary `.asset` files.
+struct BinaryAssetDocsImporter;
+
+impl unbound_assets::Importer for BinaryAssetDocsImporter {
+    type Output = RawBytes;
+    const KIND: &'static str = "binary-docs";
+    const VERSION: u32 = 1;
+
+    fn import(&self, source: &Path, bytes: &[u8], _meta: &unbound_yaml::Value) -> Result<RawBytes> {
+        let docs = unbound_assets::serialized::documents(bytes)
+            .with_context(|| format!("reading {}", source.display()))?;
+        Ok(RawBytes(unbound_scene::encode_documents(&docs)))
+    }
+}
+
+fn load_binary_asset_documents(cache: &AssetCache, file: &Path) -> Result<Vec<u8>> {
+    let encoded = cache.get_or_import(&BinaryAssetDocsImporter, file, Path::new(""))?;
+    Ok(Arc::try_unwrap(encoded)
+        .map(|raw| raw.0)
+        .unwrap_or_else(|shared| shared.0.clone()))
 }
 
 /// A model asset, imported through the import cache (once per process).
@@ -2801,7 +2880,7 @@ fn yaml_fallback_main_file_id(s: &RuntimeState, file: &Path) -> i64 {
         let mut f = std::fs::File::open(file).ok()?;
         let mut head = [0u8; 64];
         let n = f.read(&mut head).ok()?;
-        if unbound_assets::serialized::is_binary(&head[..n]) {
+        if unbound_assets::serialized::looks_like_binary_header(&head[..n], size) {
             return Some(0);
         }
         let text = std::fs::read_to_string(file).ok()?;
@@ -6304,12 +6383,99 @@ mod tests {
         )
         .unwrap();
 
-        // Binary serialized asset header: must return 0 without failing or reading YAML.
+        // Real minimal Unity binary SerializedFile (v22 header with one object):
         let bin = assets.join("Terrain.asset");
-        let mut bin_bytes = vec![0u8; 64];
-        bin_bytes[8..12].copy_from_slice(&22u32.to_be_bytes()); // format version 22 (v22 header)
-        bin_bytes[16..24].copy_from_slice(&64u64.to_be_bytes());
-        std::fs::write(&bin, &bin_bytes).unwrap();
+        let make_bin = |name: &str| {
+            use unbound_assets::serialized_writer::{
+                File, FileObject, RawNode, RawType, write, write_value,
+            };
+            use unbound_yaml::{Map, Value};
+            let strings =
+                b"TextAsset\0Base\0string\0m_Name\0Array\0int\0size\0char\0data\0".to_vec();
+            let ty = RawType {
+                class_id: 49,
+                stripped: 0,
+                script_index: -1,
+                script_hash: None,
+                hash: [0; 16],
+                strings,
+                dependencies: Vec::new(),
+                nodes: vec![
+                    RawNode {
+                        version: 1,
+                        level: 0,
+                        type_flags: 0,
+                        type_offset: 0,
+                        name_offset: 10,
+                        byte_size: -1,
+                        index: 0,
+                        meta_flag: 0,
+                        ref_hash: 0,
+                    },
+                    RawNode {
+                        version: 1,
+                        level: 1,
+                        type_flags: 0,
+                        type_offset: 15,
+                        name_offset: 22,
+                        byte_size: -1,
+                        index: 1,
+                        meta_flag: 0,
+                        ref_hash: 0,
+                    },
+                    RawNode {
+                        version: 1,
+                        level: 2,
+                        type_flags: 1,
+                        type_offset: 29,
+                        name_offset: 29,
+                        byte_size: -1,
+                        index: 2,
+                        meta_flag: 0x4000,
+                        ref_hash: 0,
+                    },
+                    RawNode {
+                        version: 1,
+                        level: 3,
+                        type_flags: 0,
+                        type_offset: 35,
+                        name_offset: 39,
+                        byte_size: 4,
+                        index: 3,
+                        meta_flag: 0,
+                        ref_hash: 0,
+                    },
+                    RawNode {
+                        version: 1,
+                        level: 3,
+                        type_flags: 0,
+                        type_offset: 44,
+                        name_offset: 49,
+                        byte_size: 1,
+                        index: 4,
+                        meta_flag: 0,
+                        ref_hash: 0,
+                    },
+                ],
+            };
+            let mut m = Map::default();
+            m.0.push(("m_Name".into(), Value::Scalar(name.into())));
+            let data = write_value(&ty, &Value::Map(m)).unwrap();
+            write(&File {
+                unity_version: "6000.0.71f1".into(),
+                platform: 24,
+                types: vec![ty],
+                objects: vec![FileObject {
+                    path_id: 11400000,
+                    type_index: 0,
+                    data,
+                }],
+                data_order: vec![0],
+                externals: Vec::new(),
+            })
+        };
+        let bin_bytes_v1 = make_bin("Alpha");
+        std::fs::write(&bin, &bin_bytes_v1).unwrap();
         std::fs::write(
             assets.join("Terrain.asset.meta"),
             "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nNativeFormatImporter:\n  mainObjectFileID: 0\n",
@@ -6346,6 +6512,35 @@ mod tests {
             super::meta_summary(&state, &mat).main_object_file_id,
             Some(11400001)
         );
+
+        assert!(super::is_binary_asset_file(&bin).unwrap());
+        assert!(!super::is_binary_asset_file(&mat).unwrap());
+
+        // Binary asset YBinary encoding caches cleanly and invalidates on file change.
+        let expected_v1 = unbound_scene::encode_documents(
+            &unbound_assets::serialized::documents(&bin_bytes_v1).unwrap(),
+        );
+        let (first, outcome1) = state
+            .imports
+            .get_or_import_traced(&super::BinaryAssetDocsImporter, &bin, Path::new(""))
+            .unwrap();
+        assert_eq!(outcome1, unbound_assets::Outcome::Imported);
+        assert_eq!(first.0, expected_v1);
+        let (second, outcome2) = state
+            .imports
+            .get_or_import_traced(&super::BinaryAssetDocsImporter, &bin, Path::new(""))
+            .unwrap();
+        assert_eq!(outcome2, unbound_assets::Outcome::Hit);
+        assert_eq!(second.0, expected_v1);
+
+        let bin_bytes_v2 = make_bin("BetaLonger");
+        std::fs::write(&bin, &bin_bytes_v2).unwrap();
+        let expected_v2 = unbound_scene::encode_documents(
+            &unbound_assets::serialized::documents(&bin_bytes_v2).unwrap(),
+        );
+        let third = super::load_binary_asset_documents(&state.imports, &bin).unwrap();
+        assert_eq!(third, expected_v2);
+        assert_ne!(third, expected_v1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
