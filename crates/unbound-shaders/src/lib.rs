@@ -847,6 +847,7 @@ pub struct ShaderCompiler {
         Arc<compute::CompiledKernel>,
     >,
     file_hashes: precache::FileHashCache,
+    include_cache: precache::IncludeCache,
     /// Number of HLSL preprocessing runs performed by this compiler instance.
     preprocess_runs: std::sync::atomic::AtomicUsize,
     /// The shader files and requirement names warned of ([`ShaderCompiler::pragmas`]): each
@@ -887,6 +888,7 @@ impl ShaderCompiler {
             compute_workgroup_sizes: HashMap::new(),
             compute_memory: HashMap::new(),
             file_hashes: precache::FileHashCache::default(),
+            include_cache: precache::IncludeCache::default(),
             preprocess_runs: std::sync::atomic::AtomicUsize::new(0),
             warned: HashSet::new(),
             claimed: false,
@@ -1067,6 +1069,7 @@ impl ShaderCompiler {
                 &defines,
                 true,
                 false,
+                true,
                 deps.as_deref_mut(),
             )
         };
@@ -1661,7 +1664,16 @@ impl ShaderCompiler {
         defines: &[(String, String)],
         deps: Option<&mut precache::DepRecorder>,
     ) -> Result<preprocess::Output> {
-        self.preprocess_with_options_tracked(program, defines, false, false, deps)
+        self.preprocess_with_options_tracked(program, defines, false, false, false, deps)
+    }
+
+    pub(crate) fn preprocess_pragmas_only_tracked(
+        &self,
+        program: &Program,
+        defines: &[(String, String)],
+        deps: Option<&mut precache::DepRecorder>,
+    ) -> Result<preprocess::Output> {
+        self.preprocess_with_options_tracked(program, defines, false, false, true, deps)
     }
 
     fn preprocess_stage_tracked(
@@ -1671,7 +1683,14 @@ impl ShaderCompiler {
         opengl_tex_macros: bool,
         deps: Option<&mut precache::DepRecorder>,
     ) -> Result<preprocess::Output> {
-        self.preprocess_with_options_tracked(program, defines, false, opengl_tex_macros, deps)
+        self.preprocess_with_options_tracked(
+            program,
+            defines,
+            false,
+            opengl_tex_macros,
+            false,
+            deps,
+        )
     }
 
     fn preprocess_with_options_tracked(
@@ -1680,36 +1699,50 @@ impl ShaderCompiler {
         defines: &[(String, String)],
         defer_errors: bool,
         opengl_tex_macros: bool,
+        pragmas_only: bool,
         deps: Option<&mut precache::DepRecorder>,
     ) -> Result<preprocess::Output> {
         self.preprocess_runs
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let includes = &self.settings.includes;
+        let include_cache = &self.include_cache;
         let root = program.file.parent();
         let replay = defines.iter().any(|(k, _)| k == MESH_INSTANCE_REPLAY);
         let tracked = std::cell::RefCell::new(deps);
         let resolve = |dir: Option<&Path>, name: &str| {
-            let (path, text) = {
+            let (path, parsed) = {
                 let mut guard = tracked.borrow_mut();
-                resolve_include_tracked(includes, root, dir, name, guard.as_deref_mut())?
+                resolve_include_parsed(
+                    includes,
+                    include_cache,
+                    root,
+                    dir,
+                    name,
+                    guard.as_deref_mut(),
+                )?
             };
             // The instancing library, built-in or the render pipelines', is read without
             // instancing (its instanced properties are plain per-draw uniforms), then the
             // replay's instance ID macros follow.
             let srp = name.ends_with("/UnityInstancing.hlsl");
-            let text = if replay && (name == "UnityInstancing.cginc" || srp) {
+            let parsed = if replay && (name == "UnityInstancing.cginc" || srp) {
                 let any = if srp { SRP_INSTANCE_MACROS } else { "" };
-                format!(
-                    "#ifndef UNBOUND_REPLAY_INSTANCING_INCLUDED\n#define UNBOUND_REPLAY_INSTANCING_INCLUDED\n#undef INSTANCING_ON\n{text}\n{MESH_INSTANCE_MACROS}{any}\n#endif\n"
-                )
+                include_cache.get_replay_wrapped(&path, &parsed.hash, srp, |text| {
+                    format!(
+                        "#ifndef UNBOUND_REPLAY_INSTANCING_INCLUDED\n#define UNBOUND_REPLAY_INSTANCING_INCLUDED\n#undef INSTANCING_ON\n{text}\n{MESH_INSTANCE_MACROS}{any}\n#endif\n"
+                    )
+                })?
             } else {
-                text
+                parsed
             };
-            Some((path, text))
+            Some((path, parsed))
         };
-        let mut pp = preprocess::Preprocessor::new(&resolve);
+        let mut pp = preprocess::Preprocessor::new_parsed(&resolve);
         if defer_errors {
             pp.defer_errors();
+        }
+        if pragmas_only {
+            pp.pragmas_only();
         }
         if self.settings.device.subpass_inputs() {
             for definition in FRAMEBUFFER_INPUT_MACROS {
@@ -2999,17 +3032,24 @@ fn stage_name(kind: shaderc::ShaderKind) -> &'static str {
 
 /// Unity's include lookup: `Assets/...` and `Packages/<name>/...` from the project, then the
 /// including file's directory, the `.shader` file's, then the release's CGIncludes.
-fn resolve_include_tracked(
+fn resolve_include_parsed(
     includes: &Includes,
+    cache: &precache::IncludeCache,
     root: Option<&Path>,
     dir: Option<&Path>,
     name: &str,
     mut deps: Option<&mut precache::DepRecorder>,
-) -> Option<(PathBuf, String)> {
-    let name = name.replace('\\', "/");
-    let mut candidates: Vec<PathBuf> = Vec::new();
+) -> Option<(PathBuf, Arc<preprocess::ParsedInclude>)> {
+    let normalized;
+    let name = if name.contains('\\') {
+        normalized = name.replace('\\', "/");
+        normalized.as_str()
+    } else {
+        name
+    };
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
     if name.starts_with("Assets/") {
-        candidates.push(includes.project.join(&name));
+        candidates.push(includes.project.join(name));
     }
     if let Some(rest) = name.strip_prefix("Packages/") {
         let (package, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -3018,23 +3058,23 @@ fn resolve_include_tracked(
         }
     }
     if let Some(dir) = dir {
-        candidates.push(dir.join(&name));
+        candidates.push(dir.join(name));
     }
     if let Some(root) = root {
-        candidates.push(root.join(&name));
+        candidates.push(root.join(name));
     }
     if let Some(cg) = &includes.cg_includes {
-        candidates.push(cg.join(&name));
+        candidates.push(cg.join(name));
     }
     for p in candidates {
-        match std::fs::read_to_string(&p) {
-            Ok(t) => {
+        match cache.get(&p) {
+            Some(parsed) => {
                 if let Some(recorder) = deps.as_deref_mut() {
-                    recorder.record_resolved(p.clone(), t.as_bytes());
+                    recorder.record_resolved_hash(p.clone(), parsed.hash.clone());
                 }
-                return Some((p, t));
+                return Some((p, parsed));
             }
-            Err(_) => {
+            None => {
                 if let Some(recorder) = deps.as_deref_mut() {
                     recorder.record_absent(p);
                 }
@@ -7520,6 +7560,130 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         };
         let mut k5 = ShaderCompiler::new(make_settings(vec![])).unwrap();
         assert!(k5.kernel_workgroup_size(&bad_comp, "CSMain", &[]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn include_cache_invalidates_isolates_variants_and_handles_degenerate_includes() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_include_cache_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shaders_dir = dir.join("Assets/Shaders");
+        let cg_dir = dir.join("CGIncludes");
+        std::fs::create_dir_all(&shaders_dir).unwrap();
+        std::fs::create_dir_all(&cg_dir).unwrap();
+
+        let shared_inc = shaders_dir.join("SharedColor.hlsl");
+        let fallback_inc = cg_dir.join("FallbackScale.hlsl");
+        std::fs::write(&fallback_inc, "#define SCALE_VAL 1.0\n").unwrap();
+        std::fs::write(
+            &shared_inc,
+            "\u{feff}#pragma once\r\n\
+             #include \"FallbackScale.hlsl\"\r\n\
+             #ifdef USE_BLUE\r\n\
+             #define COLOR_VEC float4(0.0, 0.0, SCALE_VAL, 1.0)\r\n\
+             #else\r\n\
+             #define COLOR_VEC float4(SCALE_VAL, 0.0, 0.0, 1.0)\r\n\
+             #endif\r\n",
+        )
+        .unwrap();
+
+        let make_settings = || Settings {
+            includes: Includes {
+                project: dir.clone(),
+                packages: Vec::new(),
+                cg_includes: Some(cg_dir.clone()),
+            },
+            unity_version: 6000071,
+            cache_dir: None,
+            ..Default::default()
+        };
+        let make_program = |name: &str, extra: &str| Program {
+            file: shaders_dir.join(name),
+            source: format!(
+                "#pragma vertex V\n\
+                 #pragma fragment F\n\
+                 #pragma multi_compile _ USE_BLUE\n\
+                 #include \"SharedColor.hlsl\"\n\
+                 {extra}\n\
+                 float4 V(float4 p : POSITION) : SV_POSITION {{ return p; }}\n\
+                 float4 F() : SV_Target {{ return COLOR_VEC; }}\n"
+            ),
+            cg: false,
+            light_mode: None,
+        };
+
+        let mut compiler = ShaderCompiler::new(make_settings()).unwrap();
+        let prog_a = make_program("A.shader", "");
+        let red_a = compiler.compile(&prog_a, &[], true).unwrap();
+        let blue_a = compiler
+            .compile(&prog_a, &["USE_BLUE".into()], true)
+            .unwrap();
+        // Variant isolation: sharing the cached parsed include across variants must preserve
+        // distinct macro expansions.
+        assert_ne!(red_a.fragment, blue_a.fragment);
+
+        // Bit-equivalence: compiling on a warm include cache vs a fresh compiler produces
+        // identical compiled output.
+        let prog_b = make_program("B.shader", "// shares SharedColor.hlsl");
+        let warm_b = compiler
+            .compile(&prog_b, &["USE_BLUE".into()], true)
+            .unwrap();
+        let mut fresh = ShaderCompiler::new(make_settings()).unwrap();
+        let cold_b = fresh.compile(&prog_b, &["USE_BLUE".into()], true).unwrap();
+        assert_eq!(warm_b, cold_b);
+
+        // Include cache invalidation on same-session file edit (same byte length to catch
+        // coarse-mtime / same-size updates too).
+        std::fs::write(&fallback_inc, "#define SCALE_VAL 2.0\n").unwrap();
+        let prog_c = make_program("C.shader", "// after FallbackScale edit");
+        let edited = compiler.compile(&prog_c, &[], true).unwrap();
+        assert_ne!(edited.fragment, red_a.fragment);
+        assert!(edited.fragment.contains("2.0") || edited.fragment.contains("2f"));
+
+        // Higher-priority shadowing file appearing in shader directory supersedes CGIncludes.
+        let shadow_inc = shaders_dir.join("FallbackScale.hlsl");
+        std::fs::write(&shadow_inc, "#define SCALE_VAL 3.0\n").unwrap();
+        let prog_d = make_program("D.shader", "// after shadow create");
+        let shadowed = compiler.compile(&prog_d, &[], true).unwrap();
+        assert_ne!(shadowed.fragment, edited.fragment);
+        assert!(shadowed.fragment.contains("3.0") || shadowed.fragment.contains("3f"));
+
+        // Deleting the shadowing file falls back cleanly to CGIncludes.
+        std::fs::remove_file(&shadow_inc).unwrap();
+        let prog_e = make_program("E.shader", "// after shadow delete");
+        let unshadowed = compiler.compile(&prog_e, &[], true).unwrap();
+        assert_eq!(unshadowed.fragment, edited.fragment);
+
+        // Degenerate/malformed includes fail cleanly without poisoning the cache.
+        let bad_inc = shaders_dir.join("Bad.hlsl");
+        std::fs::write(&bad_inc, "#if 1\nfloat x;\n").unwrap();
+        let prog_bad = Program {
+            file: shaders_dir.join("Bad.shader"),
+            source: "#pragma vertex V\n#pragma fragment F\n#include \"Bad.hlsl\"\n\
+                     float4 V(float4 p : POSITION) : SV_POSITION { return p; }\n\
+                     float4 F() : SV_Target { return 1; }\n"
+                .into(),
+            cg: false,
+            light_mode: None,
+        };
+        assert!(compiler.compile(&prog_bad, &[], true).is_err());
+
+        // Fixing the malformed include on disk recovers cleanly in the same compiler instance.
+        std::fs::write(&bad_inc, "#if 1\nfloat x;\n#endif\n").unwrap();
+        let prog_fixed = Program {
+            file: shaders_dir.join("Fixed.shader"),
+            source: prog_bad.source.clone(),
+            cg: false,
+            light_mode: None,
+        };
+        assert!(compiler.compile(&prog_fixed, &[], true).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

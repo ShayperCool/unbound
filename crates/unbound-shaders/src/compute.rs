@@ -191,7 +191,7 @@ impl ShaderCompiler {
         let p = program.as_program();
         let defines = self.defines(&p, &[], &Variant::COMPUTE, true, "SHADER_STAGE_COMPUTE");
         let mut deps = crate::precache::DepRecorder::default();
-        let out = self.preprocess_tracked(&p, &defines, Some(&mut deps))?;
+        let out = self.preprocess_pragmas_only_tracked(&p, &defines, Some(&mut deps))?;
         let pragmas = ComputePragmas::read(&out.pragmas);
         let deps = deps.into_deps();
         if let Some(path) = &pre_path {
@@ -244,7 +244,7 @@ impl ShaderCompiler {
         let p = program.as_program();
         let defines = self.defines(&p, &[], &Variant::COMPUTE, true, "SHADER_STAGE_COMPUTE");
         let mut deps = crate::precache::DepRecorder::default();
-        let out = self.preprocess_tracked(&p, &defines, Some(&mut deps))?;
+        let out = self.preprocess_pragmas_only_tracked(&p, &defines, Some(&mut deps))?;
         let keywords = crate::keywords::compute_space(&out.pragmas)?;
         let deps = deps.into_deps();
         if let Some(path) = &pre_path {

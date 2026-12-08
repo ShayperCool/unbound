@@ -9,11 +9,15 @@
 //! [`crate::FORMAT_VERSION`] / [`crate::COMPILER`] misses cleanly and falls back to full
 //! preprocessing and compilation.
 
-use crate::{Includes, Pragmas, Program, Settings, cache_key_hasher, compute, targets};
+use crate::{
+    Includes, Pragmas, Program, Settings, cache_key_hasher, compute, preprocess::ParsedInclude,
+    targets,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
+    sync::{Arc, RwLock},
     time::{Duration, SystemTime},
 };
 
@@ -117,14 +121,51 @@ pub(crate) struct CachedComputeIndex {
     pub(crate) workgroup_size: [u32; 3],
 }
 
-#[derive(Debug, Clone)]
-struct CachedFileHash {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileMeta {
     len: u64,
     modified: SystemTime,
     #[cfg(unix)]
     ino: u64,
     #[cfg(unix)]
     dev: u64,
+}
+
+impl FileMeta {
+    /// Reads file metadata if `path` is a regular file, returning `(stable_meta)` where `Some`
+    /// means the file is at least [`STABLE_AGE`] old and eligible for metadata-only reuse.
+    fn inspect(path: &Path) -> Option<Option<FileMeta>> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let modified = meta.modified().ok();
+        let stable = modified
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age >= STABLE_AGE);
+        if stable && let Some(modified) = modified {
+            #[cfg(unix)]
+            let (ino, dev) = {
+                use std::os::unix::fs::MetadataExt;
+                (meta.ino(), meta.dev())
+            };
+            Some(Some(FileMeta {
+                len: meta.len(),
+                modified,
+                #[cfg(unix)]
+                ino,
+                #[cfg(unix)]
+                dev,
+            }))
+        } else {
+            Some(None)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedFileHash {
+    meta: FileMeta,
     hash: String,
 }
 
@@ -157,31 +198,15 @@ impl FileHashCache {
     }
 
     fn current_hash(&mut self, path: &Path) -> Option<std::borrow::Cow<'_, str>> {
-        let Ok(meta) = std::fs::metadata(path) else {
+        let Some(stable_meta) = FileMeta::inspect(path) else {
             self.entries.remove(path);
             return None;
         };
-        if !meta.is_file() {
-            self.entries.remove(path);
-            return None;
-        }
-        let len = meta.len();
-        let modified = meta.modified().ok();
-        #[cfg(unix)]
-        let (ino, dev) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.ino(), meta.dev())
-        };
-        let stable = modified
-            .and_then(|m| SystemTime::now().duration_since(m).ok())
-            .is_some_and(|age| age >= STABLE_AGE);
-        if stable
-            && self.entries.get(path).is_some_and(|cached| {
-                let same_meta = cached.len == len && Some(cached.modified) == modified;
-                #[cfg(unix)]
-                let same_meta = same_meta && cached.ino == ino && cached.dev == dev;
-                same_meta
-            })
+        if let Some(meta) = stable_meta
+            && self
+                .entries
+                .get(path)
+                .is_some_and(|cached| cached.meta == meta)
         {
             return Some(std::borrow::Cow::Borrowed(
                 self.entries.get(path).unwrap().hash.as_str(),
@@ -192,16 +217,11 @@ impl FileHashCache {
             return None;
         };
         let hash = blake3::hash(&bytes).to_hex().to_string();
-        if stable && let Some(modified) = modified {
+        if let Some(meta) = stable_meta {
             self.entries.insert(
                 path.to_path_buf(),
                 CachedFileHash {
-                    len,
-                    modified,
-                    #[cfg(unix)]
-                    ino,
-                    #[cfg(unix)]
-                    dev,
+                    meta,
                     hash: hash.clone(),
                 },
             );
@@ -214,6 +234,132 @@ impl FileHashCache {
     fn matches(&mut self, dep: &FileDep) -> bool {
         self.current_hash(&dep.path)
             .is_some_and(|hash| hash.as_ref() == dep.hash)
+    }
+}
+
+struct CachedInclude {
+    /// `Some` when the file was at least [`STABLE_AGE`] old when parsed; `None` forces a fresh
+    /// read and content-hash check on the next lookup so rapid edits within a coarse filesystem
+    /// timestamp tick are never missed.
+    meta: Option<FileMeta>,
+    parsed: Arc<ParsedInclude>,
+}
+
+/// Thread-safe per-compiler-session cache of pre-parsed `#include` files, validated by file
+/// metadata and guarded by [`STABLE_AGE`].
+#[derive(Default)]
+pub(crate) struct IncludeCache {
+    entries: RwLock<HashMap<PathBuf, CachedInclude>>,
+    replay_entries: RwLock<HashMap<(PathBuf, String, bool), Arc<ParsedInclude>>>,
+}
+
+impl IncludeCache {
+    /// Returns the parsed representation of `path`, or `None` if it is missing, not a regular
+    /// file, or not valid UTF-8.
+    pub(crate) fn get(&self, path: &Path) -> Option<Arc<ParsedInclude>> {
+        let Some(stable_meta) = FileMeta::inspect(path) else {
+            let needs_remove = self
+                .entries
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(path);
+            if needs_remove {
+                self.entries
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(path);
+            }
+            return None;
+        };
+        if let Some(meta) = stable_meta
+            && let Some(parsed) = self
+                .entries
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(path)
+                .filter(|c| c.meta == Some(meta))
+                .map(|c| c.parsed.clone())
+        {
+            return Some(parsed);
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            let needs_remove = self
+                .entries
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(path);
+            if needs_remove {
+                self.entries
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(path);
+            }
+            return None;
+        };
+        let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+        if let Some(existing) = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .filter(|c| c.parsed.hash == hash)
+            .map(|c| c.parsed.clone())
+        {
+            if let Some(meta) = stable_meta {
+                self.entries
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        path.to_path_buf(),
+                        CachedInclude {
+                            meta: Some(meta),
+                            parsed: existing.clone(),
+                        },
+                    );
+            }
+            return Some(existing);
+        }
+        let parsed = Arc::new(ParsedInclude::parse(&text, hash));
+        self.entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                path.to_path_buf(),
+                CachedInclude {
+                    meta: stable_meta,
+                    parsed: parsed.clone(),
+                },
+            );
+        Some(parsed)
+    }
+
+    /// Returns the cached replay-wrapped instancing include for `(path, content_hash, srp)`,
+    /// building it once on first use.
+    pub(crate) fn get_replay_wrapped(
+        &self,
+        path: &Path,
+        content_hash: &str,
+        srp: bool,
+        wrap: impl FnOnce(&str) -> String,
+    ) -> Option<Arc<ParsedInclude>> {
+        let key = (path.to_path_buf(), content_hash.to_string(), srp);
+        if let Some(hit) = self
+            .replay_entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+        {
+            return Some(hit);
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        let wrapped = wrap(&text);
+        let parsed = Arc::new(ParsedInclude::parse(&wrapped, content_hash.to_string()));
+        self.replay_entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, parsed.clone());
+        Some(parsed)
     }
 }
 
