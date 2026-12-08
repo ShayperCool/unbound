@@ -12,24 +12,7 @@
     "twoRenders.Batches Count",
     "twoRenders.Draw Calls Count"
   ],
-  "Triangles Count and Vertices Count are not provided (their recorders are not valid; follow-up)": [
-    "cubesOneMaterial.Triangles Count",
-    "cubesOneMaterial.Vertices Count",
-    "empty.Triangles Count",
-    "empty.Vertices Count",
-    "litDirectional.Triangles Count",
-    "litDirectional.Vertices Count",
-    "litPoint.Triangles Count",
-    "litPoint.Vertices Count",
-    "nothingRendered.Triangles Count",
-    "nothingRendered.Vertices Count",
-    "skybox.Triangles Count",
-    "skybox.Vertices Count",
-    "twoMaterials.Triangles Count",
-    "twoMaterials.Vertices Count",
-    "twoPassShader.Triangles Count",
-    "twoPassShader.Vertices Count",
-    "twoRenders.Triangles Count",
-    "twoRenders.Vertices Count"
+  "Unbound's skybox mesh deduplicates vertices across its 1680 triangles (842 shared vertices vs the Editor's 5040 unshared vertices)": [
+    "skybox.Vertices Count"
   ]
 }

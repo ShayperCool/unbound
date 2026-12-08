@@ -1,3 +1,33 @@
+{"k":"meta.Draw Calls Count.valid","v":true}
+{"k":"meta.Draw Calls Count.category","v":"Render"}
+{"k":"meta.Draw Calls Count.dataType","v":"Int32"}
+{"k":"meta.Draw Calls Count.unit","v":"Count"}
+{"k":"meta.Draw Calls Count.flags","v":"AvailabilityNonDevelopment, Counter"}
+{"k":"meta.Batches Count.valid","v":true}
+{"k":"meta.Batches Count.category","v":"Render"}
+{"k":"meta.Batches Count.dataType","v":"Int32"}
+{"k":"meta.Batches Count.unit","v":"Count"}
+{"k":"meta.Batches Count.flags","v":"AvailabilityNonDevelopment, Counter"}
+{"k":"meta.SetPass Calls Count.valid","v":true}
+{"k":"meta.SetPass Calls Count.category","v":"Render"}
+{"k":"meta.SetPass Calls Count.dataType","v":"Int32"}
+{"k":"meta.SetPass Calls Count.unit","v":"Count"}
+{"k":"meta.SetPass Calls Count.flags","v":"AvailabilityNonDevelopment, Counter"}
+{"k":"meta.Triangles Count.valid","v":true}
+{"k":"meta.Triangles Count.category","v":"Render"}
+{"k":"meta.Triangles Count.dataType","v":"Int64"}
+{"k":"meta.Triangles Count.unit","v":"Count"}
+{"k":"meta.Triangles Count.flags","v":"AvailabilityNonDevelopment, Counter"}
+{"k":"meta.Vertices Count.valid","v":true}
+{"k":"meta.Vertices Count.category","v":"Render"}
+{"k":"meta.Vertices Count.dataType","v":"Int64"}
+{"k":"meta.Vertices Count.unit","v":"Count"}
+{"k":"meta.Vertices Count.flags","v":"AvailabilityNonDevelopment, Counter"}
+{"k":"meta.GPU Frame Time.valid","v":true}
+{"k":"meta.GPU Frame Time.category","v":"Render"}
+{"k":"meta.GPU Frame Time.dataType","v":"Double"}
+{"k":"meta.GPU Frame Time.unit","v":"TimeNanoseconds"}
+{"k":"meta.GPU Frame Time.flags","v":"AvailabilityNonDevelopment, Counter"}
 {"k":"empty.Draw Calls Count","v":1}
 {"k":"empty.Batches Count","v":1}
 {"k":"empty.SetPass Calls Count","v":1}
@@ -43,4 +73,44 @@
 {"k":"twoPassShader.SetPass Calls Count","v":3}
 {"k":"twoPassShader.Triangles Count","v":1538}
 {"k":"twoPassShader.Vertices Count","v":1034}
+{"k":"linesMesh.Draw Calls Count","v":2}
+{"k":"linesMesh.Batches Count","v":2}
+{"k":"linesMesh.SetPass Calls Count","v":2}
+{"k":"linesMesh.Triangles Count","v":5}
+{"k":"linesMesh.Vertices Count","v":10}
+{"k":"pointsMesh.Draw Calls Count","v":2}
+{"k":"pointsMesh.Batches Count","v":2}
+{"k":"pointsMesh.SetPass Calls Count","v":2}
+{"k":"pointsMesh.Triangles Count","v":7}
+{"k":"pointsMesh.Vertices Count","v":9}
+{"k":"quadsMesh.Draw Calls Count","v":2}
+{"k":"quadsMesh.Batches Count","v":2}
+{"k":"quadsMesh.SetPass Calls Count","v":2}
+{"k":"quadsMesh.Triangles Count","v":6}
+{"k":"quadsMesh.Vertices Count","v":12}
+{"k":"clampedVertices.Draw Calls Count","v":2}
+{"k":"clampedVertices.Batches Count","v":2}
+{"k":"clampedVertices.SetPass Calls Count","v":2}
+{"k":"clampedVertices.Triangles Count","v":3}
+{"k":"clampedVertices.Vertices Count","v":7}
+{"k":"instancedCubes.Draw Calls Count","v":2}
+{"k":"instancedCubes.Batches Count","v":2}
+{"k":"instancedCubes.SetPass Calls Count","v":2}
+{"k":"instancedCubes.Triangles Count","v":62}
+{"k":"instancedCubes.Vertices Count","v":124}
+{"k":"proceduralTriangles.Draw Calls Count","v":2}
+{"k":"proceduralTriangles.Batches Count","v":2}
+{"k":"proceduralTriangles.SetPass Calls Count","v":2}
+{"k":"proceduralTriangles.Triangles Count","v":14}
+{"k":"proceduralTriangles.Vertices Count","v":40}
+{"k":"indirectProcedural.Draw Calls Count","v":2}
+{"k":"indirectProcedural.Batches Count","v":2}
+{"k":"indirectProcedural.SetPass Calls Count","v":2}
+{"k":"indirectProcedural.Triangles Count","v":2}
+{"k":"indirectProcedural.Vertices Count","v":4}
+{"k":"gpuFrameTime.valid","v":true}
+{"k":"gpuFrameTime.dataType","v":"Double"}
+{"k":"gpuFrameTime.unit","v":"TimeNanoseconds"}
+{"k":"gpuFrameTime.nonNegative","v":true}
+{"k":"gpuFrameTime.lastValue","v":0}
 {"k":"complete","v":true}

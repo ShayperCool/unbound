@@ -1,6 +1,9 @@
+using System;
 using Unbound.Runtime;
 using Unbound.Runtime.Profiling;
 using Unity.Profiling;
+using Unity.Profiling.LowLevel;
+using Unity.Profiling.LowLevel.Unsafe;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -301,6 +304,210 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(material);
                 Object.DestroyImmediate(shader);
             }
+        }
+
+        [Fact]
+        public void BuiltinRenderAndGpuCounterMetadataMatchesUnity6000()
+        {
+            const MarkerFlags ExpectedFlags = MarkerFlags.AvailabilityNonDevelopment | MarkerFlags.Counter;
+            (string Name, ProfilerMarkerDataType DataType, ProfilerMarkerDataUnit Unit)[] expected =
+            {
+                ("Draw Calls Count", ProfilerMarkerDataType.Int32, ProfilerMarkerDataUnit.Count),
+                ("Batches Count", ProfilerMarkerDataType.Int32, ProfilerMarkerDataUnit.Count),
+                ("SetPass Calls Count", ProfilerMarkerDataType.Int32, ProfilerMarkerDataUnit.Count),
+                ("Triangles Count", ProfilerMarkerDataType.Int64, ProfilerMarkerDataUnit.Count),
+                ("Vertices Count", ProfilerMarkerDataType.Int64, ProfilerMarkerDataUnit.Count),
+                ("GPU Frame Time", ProfilerMarkerDataType.Double, ProfilerMarkerDataUnit.TimeNanoseconds),
+            };
+            foreach (var (name, dataType, unit) in expected)
+            {
+                var handle = ProfilerRecorderHandle.GetByName(ProfilerCategory.Render, name);
+                Assert.True(handle.Valid, name);
+                var desc = ProfilerRecorderHandle.GetDescription(handle);
+                Assert.Equal(name, desc.Name);
+                Assert.Equal("Render", desc.Category.Name);
+                Assert.Equal(dataType, desc.DataType);
+                Assert.Equal(unit, desc.UnitType);
+                Assert.Equal(ExpectedFlags, desc.Flags);
+            }
+        }
+
+        [Fact]
+        public void TrianglesAndVerticesCountTopologiesClampingStreamedInstancingAndIndirect()
+        {
+            using var draws = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Draw Calls Count");
+            using var tris = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Triangles Count");
+            using var verts = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Vertices Count");
+            Assert.True(tris.Valid && verts.Valid);
+
+            // Control: primitive counts and min(verts * instances, tris * 3) across every topology.
+            RenderStats.MeasurePrimitives(MeshTopology.Triangles, 9, 9, 4, out long t, out long v);
+            Assert.Equal((12L, 36L), (t, v));
+            RenderStats.MeasurePrimitives(MeshTopology.Quads, 8, 8, 1, out t, out v);
+            Assert.Equal((4L, 8L), (t, v));
+            RenderStats.MeasurePrimitives(MeshTopology.Lines, 6, 6, 1, out t, out v);
+            Assert.Equal((3L, 6L), (t, v));
+            RenderStats.MeasurePrimitives(MeshTopology.LineStrip, 5, 5, 2, out t, out v);
+            Assert.Equal((8L, 10L), (t, v));
+            RenderStats.MeasurePrimitives(MeshTopology.Points, 5, 5, 1, out t, out v);
+            Assert.Equal((5L, 5L), (t, v));
+            // Vertex clamping control: 100 vertices but only 1 triangle -> vertices clamped to 3.
+            RenderStats.MeasurePrimitives(MeshTopology.Triangles, 3, 100, 1, out t, out v);
+            Assert.Equal((1L, 3L), (t, v));
+            // Zero/empty counts produce zero.
+            RenderStats.MeasurePrimitives(MeshTopology.Triangles, 2, 2, 1, out t, out v);
+            Assert.Equal((0L, 0L), (t, v));
+            RenderStats.MeasurePrimitives(MeshTopology.Triangles, 6, 4, 0, out t, out v);
+            Assert.Equal((0L, 0L), (t, v));
+
+            var sparseMesh = new Mesh();
+            var streamedMesh = new Mesh();
+            try
+            {
+                // Mesh with 100 vertices and 1 triangle: submesh vertexCount is 100, clamped to 3.
+                var positions = new Vector3[100];
+                positions[0] = Vector3.zero;
+                positions[1] = Vector3.right;
+                positions[99] = Vector3.up;
+                sparseMesh.vertices = positions;
+                sparseMesh.triangles = new[] { 0, 1, 99 };
+
+                // Streamed mesh whose backing arrays hold larger capacity than the active stream counts.
+                streamedMesh.AdoptVertices(new Vector3[64]);
+                streamedMesh.WriteStreamedTriangles(new[] { 0, 1, 2, 0, 2, 3 }, 6, index32: false, streaming: true);
+                streamedMesh.FinishStreamedWrite(vertexCount: 4, indexCount: 6, streaming: true);
+
+                GfxStream.Flush();
+                ProfilerCore.EndFrame();
+
+                // Sparse mesh (1 tri, 3 clamped verts) + streamed quad (2 tris, 4 verts).
+                RenderStats.NextDrawMesh(sparseMesh, 0);
+                RenderStats.Draw(7, 0);
+                RenderStats.NextDrawMesh(streamedMesh, 0);
+                RenderStats.Draw(7, 0);
+                ProfilerCore.EndFrame();
+                Assert.Equal(2, draws.LastValue);
+                Assert.Equal(3, tris.LastValue);
+                Assert.Equal(7, verts.LastValue);
+
+                // Instancing run of 5 instances: 1 draw call, 5 * geometry counts.
+                uint call = RenderStats.NewInstancingCall();
+                for (uint i = 0; i < 5; i++)
+                {
+                    GfxStream.DrawSetup(new DrawSetup { Instances = 1, MeshInstance = i, MeshInstanceCount = 5, MeshInstanceCall = call });
+                    RenderStats.NextDrawMesh(streamedMesh, 0);
+                    GfxStream.Draw(1, 0, 9, 0, Matrix4x4.identity, Color.white);
+                }
+                GfxStream.Flush();
+                ProfilerCore.EndFrame();
+                Assert.Equal(1, draws.LastValue);
+                Assert.Equal(10, tris.LastValue);
+                Assert.Equal(20, verts.LastValue);
+
+                // Multi-pass (2 passes) doubles triangles/vertices; 0 passes adds nothing.
+                RenderStats.NextDrawPasses(2);
+                RenderStats.NextDrawMesh(streamedMesh, 0);
+                RenderStats.Draw(9, GfxStream.ForwardPasses);
+                RenderStats.NextDrawPasses(0);
+                RenderStats.NextDrawMesh(streamedMesh, 0);
+                RenderStats.Draw(9, GfxStream.ForwardPasses);
+                ProfilerCore.EndFrame();
+                Assert.Equal(2, draws.LastValue);
+                Assert.Equal(4, tris.LastValue);
+                Assert.Equal(8, verts.LastValue);
+
+                // GPU-driven indirect draw (Args != 0) counts as a draw call but adds 0 tris/verts.
+                RenderStats.NextDrawMesh(streamedMesh, 0, new DrawSetup { Instances = 1, Args = 42, Indexed = true });
+                RenderStats.Draw(9, 0);
+                ProfilerCore.EndFrame();
+                Assert.Equal(1, draws.LastValue);
+                Assert.Equal(0, tris.LastValue);
+                Assert.Equal(0, verts.LastValue);
+            }
+            finally
+            {
+                Object.DestroyImmediate(sparseMesh);
+                Object.DestroyImmediate(streamedMesh);
+            }
+        }
+
+        [Fact]
+        public void GpuFrameTimeAndDoubleCountersPreserveDoublePrecisionAndTruncateLongSamples()
+        {
+            // Verify FrameTimingRing exposes matured GPU frame time in nanoseconds and resets to 0
+            // when a subsequent matured frame had no GPU timing.
+            var gpuNs = new System.Collections.Generic.Dictionary<ulong, ulong>
+            {
+                [1] = 2_500_125UL,
+                [2] = 0UL,
+                [3] = 18_750_500UL,
+            };
+            var ring = new FrameTimingRing(id => gpuNs.TryGetValue(id, out var ns) ? ns : 0UL);
+            ulong t = 1_000_000;
+            for (ulong f = 1; f <= 4; f++)
+            {
+                ring.BeginFrame(t);
+                if (f <= 3) ring.MarkGpuFrameSubmitted(f);
+                ring.Present(t + 500, 1u);
+                Assert.Equal(0.0, ring.LatestGpuFrameTimeNs);
+                t += 16_000_000;
+            }
+            ring.BeginFrame(t); // frame 1 matures
+            Assert.Equal(2_500_125.0, ring.LatestGpuFrameTimeNs, 6);
+            t += 16_000_000;
+            ring.BeginFrame(t); // frame 2 matures (0 ns)
+            Assert.Equal(0.0, ring.LatestGpuFrameTimeNs, 6);
+            t += 16_000_000;
+            ring.BeginFrame(t); // frame 3 matures
+            Assert.Equal(18_750_500.0, ring.LatestGpuFrameTimeNs, 6);
+            t += 16_000_000;
+            ring.BeginFrame(t); // frame 4 matures (unrendered -> 0 ns)
+            Assert.Equal(0.0, ring.LatestGpuFrameTimeNs, 6);
+
+            // Built-in GPU Frame Time recorder is valid, Double, TimeNanoseconds, and non-negative.
+            using var gpu = ProfilerRecorder.StartNew(ProfilerCategory.Render, "GPU Frame Time", 4);
+            Assert.True(gpu.Valid);
+            Assert.Equal(ProfilerMarkerDataType.Double, gpu.DataType);
+            Assert.Equal(ProfilerMarkerDataUnit.TimeNanoseconds, gpu.UnitType);
+            ProfilerCore.EndFrame();
+            Assert.True(gpu.LastValue >= 0);
+            Assert.True(gpu.LastValueAsDouble >= 0.0);
+
+            // Double script counter preserves fractional precision in CurrentValueAsDouble and
+            // LastValueAsDouble while truncating LastValue and GetSample(0).Value toward zero.
+            unsafe
+            {
+                double* counterVal = (double*)ProfilerUnsafeUtility.CreateCounterValue(
+                    out _, "Tests.RenderStats.DoubleCounter", ProfilerUnsafeUtility.CategoryScripts,
+                    MarkerFlags.Default, (byte)ProfilerMarkerDataType.Double, (byte)ProfilerMarkerDataUnit.TimeNanoseconds,
+                    sizeof(double), ProfilerCounterOptions.FlushOnEndOfFrame);
+                using var dblRec = ProfilerRecorder.StartNew(ProfilerCategory.Scripts, "Tests.RenderStats.DoubleCounter", 2);
+                *counterVal = 1234.75;
+                Assert.Equal(1234L, dblRec.CurrentValue);
+                Assert.Equal(1234.75, dblRec.CurrentValueAsDouble, 9);
+                ProfilerCore.EndFrame();
+                Assert.Equal(1234L, dblRec.LastValue);
+                Assert.Equal(1234.75, dblRec.LastValueAsDouble, 9);
+                Assert.Equal(1234L, dblRec.GetSample(0).Value);
+            }
+        }
+
+        [Fact]
+        public void ProfilerCoreEndFrameAllocatesZeroBytesInSteadyState()
+        {
+            using var draws = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Draw Calls Count", 4);
+            using var tris = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Triangles Count", 4);
+            using var verts = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Vertices Count", 4);
+            using var gpu = ProfilerRecorder.StartNew(ProfilerCategory.Render, "GPU Frame Time", 4);
+
+            // Warm up scratch buffers and DoubleSamples storage.
+            for (int i = 0; i < 4; i++) ProfilerCore.EndFrame();
+
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 20; i++) ProfilerCore.EndFrame();
+            long after = GC.GetAllocatedBytesForCurrentThread();
+
+            Assert.Equal(0L, after - before);
         }
     }
 }
