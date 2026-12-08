@@ -12,7 +12,7 @@ const ELEMENT_TYPE: &str = "float";
 /// The source with each read of a matrix swizzle of two to four elements made a call
 /// `unbound_mswz<n>(matrix, row0, column0, ...)`, and the helpers declared first when any is.
 pub(crate) fn matrix_swizzles_cow(source: &str) -> std::borrow::Cow<'_, str> {
-    if !source.contains("._") {
+    if !source.contains('.') || !source.contains('_') {
         return std::borrow::Cow::Borrowed(source);
     }
     let bytes = source.as_bytes();
@@ -23,7 +23,14 @@ pub(crate) fn matrix_swizzles_cow(source: &str) -> std::borrow::Cow<'_, str> {
             i += 1;
             continue;
         }
-        let token_start = i + 1;
+        let mut token_start = i + 1;
+        while token_start < bytes.len() && bytes[token_start].is_ascii_whitespace() {
+            token_start += 1;
+        }
+        if bytes.get(token_start) != Some(&b'_') {
+            i = token_start.max(i + 1);
+            continue;
+        }
         let mut token_end = token_start;
         while token_end < bytes.len() && super::is_ident_byte(bytes[token_end]) {
             token_end += 1;
@@ -40,7 +47,11 @@ pub(crate) fn matrix_swizzles_cow(source: &str) -> std::borrow::Cow<'_, str> {
             i = token_end;
             continue;
         };
-        let mut call = format!("unbound_mswz{}({}", elements.len(), &source[start..i]);
+        let mut call = format!(
+            "unbound_mswz{}({}",
+            elements.len(),
+            source[start..i].trim_end()
+        );
         for (row, column) in &elements {
             call.push_str(&format!(", {row}, {column}"));
         }
@@ -113,18 +124,36 @@ fn written(after: &str) -> bool {
         .any(|op| after.starts_with(op))
 }
 
+#[inline]
+fn skip_ws_back(bytes: &[u8], mut at: usize) -> usize {
+    while at > 0 && bytes[at - 1].is_ascii_whitespace() {
+        at -= 1;
+    }
+    at
+}
+
 /// Where the expression ending just before `dot` starts: identifiers joined by `.`, with
 /// indexing (`a[i]`), calls (`f(x)`) and parenthesized groups; None when no expression ends there.
 fn expression_start(bytes: &[u8], dot: usize) -> Option<usize> {
-    let mut at = dot;
+    let mut at = skip_ws_back(bytes, dot);
     let mut any = false;
     loop {
         // One postfix-free part: an identifier, a call, a group or an indexed name.
         loop {
             match at.checked_sub(1).map(|p| bytes[p]) {
                 Some(b')') | Some(b']') => {
-                    at = matching_open(bytes, at - 1)?;
+                    let open = matching_open(bytes, at - 1)?;
+                    at = open;
                     any = true;
+                    // Preprocessed output places a space between adjacent punctuation tokens
+                    // (`g(a) [1] ._11_22`, `a[0] [1] ._11_22`). Only indexing (`[`) can follow a
+                    // closing `)` or `]` in HLSL, so `if (c) (a + b)._m00_m11` never swallows `(c)`.
+                    if bytes[open] == b'[' {
+                        let ws = skip_ws_back(bytes, at);
+                        if ws > 0 && matches!(bytes[ws - 1], b')' | b']') {
+                            at = ws;
+                        }
+                    }
                 }
                 Some(b) if super::is_ident_byte(b) => {
                     while at > 0 && super::is_ident_byte(bytes[at - 1]) {
@@ -144,15 +173,19 @@ fn expression_start(bytes: &[u8], dot: usize) -> Option<usize> {
             return None;
         }
         // A member access before it continues the expression (`a.b`), not a number (`1.0`).
-        if at >= 2
-            && bytes[at - 1] == b'.'
-            && (super::is_ident_byte(bytes[at - 2]) || matches!(bytes[at - 2], b')' | b']'))
-        {
-            if bytes[at..dot].first().is_some_and(u8::is_ascii_digit) {
-                return None;
+        let before_ws = skip_ws_back(bytes, at);
+        if before_ws >= 1 && bytes[before_ws - 1] == b'.' {
+            let before_dot = skip_ws_back(bytes, before_ws - 1);
+            if before_dot >= 1
+                && (super::is_ident_byte(bytes[before_dot - 1])
+                    || matches!(bytes[before_dot - 1], b')' | b']'))
+            {
+                if bytes[at..dot].first().is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                at = before_dot;
+                continue;
             }
-            at -= 1;
-            continue;
         }
         if bytes[at..dot].first().is_some_and(u8::is_ascii_digit) {
             return None;
@@ -231,6 +264,17 @@ mod tests {
         assert_eq!(
             body(&out),
             "x = unbound_mswz2((a + b), 0, 0, 1, 1) + unbound_mswz2(s.m, 0, 1, 1, 0);"
+        );
+    }
+
+    #[test]
+    fn preprocessed_spaced_punctuation_is_rewritten() {
+        let out = matrix_swizzles(
+            "float3 up = GetMat( ) ._m10_m11_m12; float2 u = g(a) [1] ._11_22; if (c) m._m00_m11; if (c) (a + b) ._m00_m11; return (a + b) ._m00_m11 + f( ) .m ._m01_m10;",
+        );
+        assert_eq!(
+            body(&out),
+            "float3 up = unbound_mswz3(GetMat( ), 1, 0, 1, 1, 1, 2); float2 u = unbound_mswz2(g(a) [1], 0, 0, 1, 1); if (c) unbound_mswz2(m, 0, 0, 1, 1); if (c) unbound_mswz2((a + b), 0, 0, 1, 1); return unbound_mswz2((a + b), 0, 0, 1, 1) + unbound_mswz2(f( ) .m, 0, 1, 1, 0);"
         );
     }
 

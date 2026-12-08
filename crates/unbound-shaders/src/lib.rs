@@ -2457,6 +2457,9 @@ const FRAMEBUFFER_INPUT_MACROS: &[&str] = &[
 /// other than `#pragma` (such as raw HLSL passed directly in tests) and therefore needs
 /// shaderc's C++ preprocessor before FXC-compatibility rewrites.
 fn needs_shaderc_preprocess(source: &str) -> bool {
+    if source.contains("__LINE__") || source.contains("__FILE__") || source.contains("GL_") {
+        return true;
+    }
     let bytes = source.as_bytes();
     let mut line_start = true;
     let mut i = 0usize;
