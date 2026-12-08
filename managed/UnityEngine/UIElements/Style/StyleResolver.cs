@@ -27,6 +27,7 @@ namespace Unbound.UIElements
         readonly List<Match> m_Matches = new List<Match>();
         readonly UssReader m_Reader = new UssReader();
         readonly HashSet<StyleSheet> m_Seen = new HashSet<StyleSheet>();
+        static readonly Comparison<Match> s_Compare = Compare;
 
         /// <summary>Restyles the dirty parts of the tree under root.</summary>
         internal void Update(VisualElement root, float pixelsPerPoint)
@@ -62,7 +63,7 @@ namespace Unbound.UIElements
             int before = m_Stack.Count;
             PushSheets(element);
             FindMatches(element, before - 1);
-            m_Matches.Sort(Compare);
+            m_Matches.Sort(s_Compare);
             var style = ApplyRules(element, element.uaVariables ?? VariableContext.none, pixelsPerPoint);
             m_Matches.Clear();
             m_Stack.Clear();
@@ -115,39 +116,48 @@ namespace Unbound.UIElements
             int before = m_Stack.Count;
             PushSheets(element);
             bool restyle = forced || element.uaStyleDirty;
+            bool cascade = forced || element.uaStyleCascadeDirty;
+            bool inheritedChanged = false;
+            var prevVars = element.uaVariables;
             var variables = inheritedVariables;
             if (restyle)
             {
-                variables = Compute(element, before - 1, inheritedVariables, pixelsPerPoint);
+                variables = Compute(element, before - 1, inheritedVariables, pixelsPerPoint, out inheritedChanged);
                 element.uaStyleDirty = false;
+                element.uaStyleCascadeDirty = false;
             }
             else
             {
                 variables = element.uaVariables ?? inheritedVariables;
             }
-            if (restyle || element.uaStyleDirtyDescendants)
+            bool childForced = cascade || inheritedChanged || (restyle && !ReferenceEquals(variables, prevVars));
+            if (childForced || element.uaStyleDirtyDescendants)
             {
                 int count = element.hierarchy.childCount;
-                for (int i = 0; i < count; i++) Traverse(element.hierarchy[i], variables, restyle, pixelsPerPoint);
+                for (int i = 0; i < count; i++) Traverse(element.hierarchy[i], variables, childForced, pixelsPerPoint);
             }
             element.uaStyleDirtyDescendants = false;
             if (m_Stack.Count > before) m_Stack.RemoveRange(before, m_Stack.Count - before);
         }
 
-        VariableContext Compute(VisualElement element, int parentSheetIndex, VariableContext inheritedVariables, float pixelsPerPoint)
+        VariableContext Compute(VisualElement element, int parentSheetIndex, VariableContext inheritedVariables, float pixelsPerPoint, out bool inheritedChanged)
         {
             FindMatches(element, parentSheetIndex);
-            m_Matches.Sort(Compare);
+            m_Matches.Sort(s_Compare);
 
             var variables = inheritedVariables;
             bool hasCustom = false;
-            foreach (var m in m_Matches)
-                if (m.Selector.rule != null && m.Selector.rule.customPropertiesCount > 0) { hasCustom = true; break; }
+            for (int i = 0; i < m_Matches.Count; i++)
+            {
+                var rule = m_Matches[i].Selector.rule;
+                if (rule != null && rule.customPropertiesCount > 0) { hasCustom = true; break; }
+            }
             if (hasCustom)
             {
                 variables = new VariableContext(inheritedVariables);
-                foreach (var m in m_Matches)
+                for (int i = 0; i < m_Matches.Count; i++)
                 {
+                    var m = m_Matches[i];
                     var rule = m.Selector.rule;
                     if (rule == null || rule.customPropertiesCount == 0) continue;
                     foreach (var p in rule.properties)
@@ -164,15 +174,16 @@ namespace Unbound.UIElements
             var hash = new HashCode();
             hash.Add(pixelsPerPoint);
             UaTextHandle.AddInheritedStyleHash(ref hash, parentStyle);
-            foreach (var match in m_Matches)
+            for (int i = 0; i < m_Matches.Count; i++)
             {
+                var match = m_Matches[i];
                 hash.Add(match.Sheet);
                 hash.Add(match.SheetIndex);
                 hash.Add(match.Selector);
             }
             int matchingRules = hash.ToHashCode();
             if (element is TextElement text) text.UaUpdateTextStyleMatching(matchingRules);
-            element.SetComputedValues(style);
+            inheritedChanged = element.SetComputedValues(style);
             element.UaMatchingRulesChanged(matchingRules);
             m_Matches.Clear();
             return variables;
@@ -630,10 +641,10 @@ namespace Unbound.UIElements
                 case StylePropertyId.UnityBackgroundScaleMode: backgroundPositionX = i.backgroundPositionX; backgroundPositionY = i.backgroundPositionY; backgroundRepeat = i.backgroundRepeat; backgroundSize = i.backgroundSize; break;
                 case StylePropertyId.UnityTextOutline: unityTextOutlineColor = i.unityTextOutlineColor; unityTextOutlineWidth = i.unityTextOutlineWidth; break;
                 case StylePropertyId.Transition:
-                    transitionDelay = new List<TimeValue>(i.transitionDelay);
-                    transitionDuration = new List<TimeValue>(i.transitionDuration);
-                    transitionProperty = new List<StylePropertyName>(i.transitionProperty);
-                    transitionTimingFunction = new List<EasingFunction>(i.transitionTimingFunction);
+                    transitionDelay = i.transitionDelay;
+                    transitionDuration = i.transitionDuration;
+                    transitionProperty = i.transitionProperty;
+                    transitionTimingFunction = i.transitionTimingFunction;
                     break;
             }
         }

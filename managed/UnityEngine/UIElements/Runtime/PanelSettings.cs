@@ -224,7 +224,7 @@ namespace UnityEngine.UIElements
             // Applied on every panel update, so it overrides Binding.SetPanelLogLevel and
             // ResetPanelLogLevel on runtime panels (Unity 6000.0.71f1 Editor, tests/projects/uitkbindings
             // loglevel: no warnings with the asset's None after either call).
-            p.uaDataBinding.logLevel = m_BindingLogLevel;
+            p.UaSetBindingLogLevel(m_BindingLogLevel);
         }
 
         internal float ResolveScale(Rect targetRect, float screenDpi)

@@ -194,6 +194,8 @@ namespace Unbound.UIElements
     {
         readonly List<UssValue> m_Values = new List<UssValue>();
         readonly List<int> m_ValueCount = new List<int>();
+        readonly List<UssValue> m_ResolvedScratch = new List<UssValue>();
+        readonly Stack<string> m_VarStack = new Stack<string>();
         StyleSheet m_Sheet;
         StyleProperty[] m_Properties;
         int m_CurrentValueIndex;
@@ -225,18 +227,22 @@ namespace Unbound.UIElements
                 int count = 0;
                 if (p.requireVariableResolve)
                 {
-                    var resolved = new List<UssValue>();
+                    m_ResolvedScratch.Clear();
                     bool ok = true;
                     var values = p.values;
                     for (int j = 0; j < values.Length && ok; j++)
                     {
-                        if (values[j].IsVarFunction()) ok = ResolveVar(m_Sheet, values, ref j, resolved, new Stack<string>(), true) == Result.Valid;
-                        else resolved.Add(new UssValue { sheet = m_Sheet, handle = values[j] });
+                        if (values[j].IsVarFunction())
+                        {
+                            m_VarStack.Clear();
+                            ok = ResolveVar(m_Sheet, values, ref j, m_ResolvedScratch, m_VarStack, true) == Result.Valid;
+                        }
+                        else m_ResolvedScratch.Add(new UssValue { sheet = m_Sheet, handle = values[j] });
                     }
-                    if (ok && resolved.Count > 0 && SubstitutionFits(p.name, resolved))
+                    if (ok && m_ResolvedScratch.Count > 0 && SubstitutionFits(p.name, m_ResolvedScratch))
                     {
-                        m_Values.AddRange(resolved);
-                        count = resolved.Count;
+                        m_Values.AddRange(m_ResolvedScratch);
+                        count = m_ResolvedScratch.Count;
                     }
                     else
                     {

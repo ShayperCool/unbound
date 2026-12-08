@@ -42,12 +42,26 @@ namespace UnityEngine.UIElements
     {
         internal readonly UaValueAnimationSystem uaValueAnimations = new UaValueAnimationSystem();
         private protected UaDataBindingSystem m_UaDataBinding;
+        BindingLogLevel? m_UaPendingBindingLogLevel;
         HashSet<VisualElement> m_UaPendingBindingRequests;
         List<VisualElement> m_UaPendingBindingScratch;
         Dictionary<object, object> m_UaBindingTemporaryCache;
 
-        internal UaDataBindingSystem uaDataBinding => m_UaDataBinding ??= new UaDataBindingSystem(this);
+        internal UaDataBindingSystem uaDataBinding => m_UaDataBinding ??= CreateDataBindingSystem();
         internal Dictionary<object, object> uaBindingTemporaryCache => m_UaBindingTemporaryCache ??= new Dictionary<object, object>();
+
+        UaDataBindingSystem CreateDataBindingSystem()
+        {
+            var system = new UaDataBindingSystem(this);
+            if (m_UaPendingBindingLogLevel.HasValue) system.logLevel = m_UaPendingBindingLogLevel;
+            return system;
+        }
+
+        internal void UaSetBindingLogLevel(BindingLogLevel? level)
+        {
+            if (m_UaDataBinding != null) m_UaDataBinding.logLevel = level;
+            else m_UaPendingBindingLogLevel = level;
+        }
 
         internal void UaRegisterPendingBindingRequests(VisualElement ve)
         {
@@ -102,25 +116,38 @@ namespace UnityEngine.UIElements
         internal UaDynamicAtlas uaAtlas;
 
         internal readonly List<StyleTransitions> uaTransitionUpdates = new List<StyleTransitions>();
+        readonly HashSet<StyleTransitions> m_UaTransitionUpdateSet = new HashSet<StyleTransitions>();
         readonly List<Type> uaTransitionTypes = new List<Type>();
         readonly Dictionary<Type, List<StyleTransitions>> uaTransitionOwners = new Dictionary<Type, List<StyleTransitions>>();
         internal bool uaUpdatingTransitions;
         readonly Dictionary<Type, List<StyleTransitions>> uaTransitionEvents = new Dictionary<Type, List<StyleTransitions>>();
+        readonly List<Type> m_UaTransitionTypeScratch = new List<Type>();
+        readonly List<StyleTransitions> m_UaTransitionUpdateScratch = new List<StyleTransitions>();
+        readonly List<StyleTransitions> m_UaTransitionEventScratch = new List<StyleTransitions>();
+        int m_UaQueuedTransitionEventCount;
         internal void UaQueueTransition(StyleTransitions transitions, Type type)
         {
             UaRegisterTransition(transitions, type);
             if (!uaTransitionEvents.TryGetValue(type, out var owners)) uaTransitionEvents[type] = owners = new List<StyleTransitions>();
-            if (!owners.Contains(transitions)) owners.Add(transitions);
+            if (!owners.Contains(transitions))
+            {
+                owners.Add(transitions);
+                m_UaQueuedTransitionEventCount++;
+            }
         }
         internal void UaRegisterTransition(StyleTransitions transitions, Type type)
         {
-            if (!uaTransitionUpdates.Contains(transitions)) uaTransitionUpdates.Add(transitions);
+            if (m_UaTransitionUpdateSet.Add(transitions)) uaTransitionUpdates.Add(transitions);
             if (!uaTransitionOwners.TryGetValue(type, out var owners))
             {
                 uaTransitionTypes.Add(type);
                 uaTransitionOwners[type] = owners = new List<StyleTransitions>();
             }
             if (!owners.Contains(transitions)) owners.Add(transitions);
+        }
+        internal void UaUnregisterTransition(StyleTransitions transitions)
+        {
+            if (m_UaTransitionUpdateSet.Remove(transitions)) uaTransitionUpdates.Remove(transitions);
         }
 
         public abstract VisualElement visualTree { get; }
@@ -193,6 +220,9 @@ namespace UnityEngine.UIElements
             {
                 visualTree.uaTransitions?.CancelAll();
                 uaTransitionUpdates.Clear();
+                m_UaTransitionUpdateSet.Clear();
+                foreach (var q in uaTransitionEvents.Values) q.Clear();
+                m_UaQueuedTransitionEventCount = 0;
                 m_UaPendingBindingRequests?.Clear();
                 m_UaPendingBindingScratch?.Clear();
                 m_UaBindingTemporaryCache?.Clear();
@@ -239,6 +269,7 @@ namespace UnityEngine.UIElements
             if ((change & (VersionChangeType.StyleSheet | VersionChangeType.Styles | VersionChangeType.Hierarchy)) != 0)
             {
                 ve.uaStyleDirty = true;
+                if ((change & (VersionChangeType.StyleSheet | VersionChangeType.Hierarchy)) != 0) ve.uaStyleCascadeDirty = true;
                 for (var p = ve.hierarchy.parent; p != null && !p.uaStyleDirtyDescendants; p = p.hierarchy.parent) p.uaStyleDirtyDescendants = true;
             }
             if ((change & (VersionChangeType.Hierarchy | VersionChangeType.Layout)) != 0 && ve.yogaNode.MeasureFunction != null)
@@ -304,30 +335,57 @@ namespace UnityEngine.UIElements
         {
             // Native controls show panel-wide value-type phases. All owners in a type are
             // sampled before its events, and callbacks can retarget a later type in this tick.
-            if (uaUpdatingTransitions) return;
+            if (uaUpdatingTransitions || (uaTransitionUpdates.Count == 0 && m_UaQueuedTransitionEventCount == 0)) return;
             uaUpdatingTransitions = true;
             try
             {
                 long now = Panel.TimeSinceStartupMs();
-                var types = uaTransitionTypes.ToArray();
-                foreach (var type in types)
+                m_UaTransitionTypeScratch.Clear();
+                m_UaTransitionTypeScratch.AddRange(uaTransitionTypes);
+                for (int t = 0; t < m_UaTransitionTypeScratch.Count; t++)
                 {
-                    var updates = uaTransitionOwners[type].ToArray();
-                    foreach (var transitions in updates)
-                        if (uaTransitionUpdates.Contains(transitions)) transitions.Update(now, type);
-                    if (uaTransitionEvents.TryGetValue(type, out var queued))
+                    var type = m_UaTransitionTypeScratch[t];
+                    var owners = uaTransitionOwners[type];
+                    if (owners.Count > 0)
+                    {
+                        m_UaTransitionUpdateScratch.Clear();
+                        m_UaTransitionUpdateScratch.AddRange(owners);
+                        for (int i = 0; i < m_UaTransitionUpdateScratch.Count; i++)
+                        {
+                            var transitions = m_UaTransitionUpdateScratch[i];
+                            if (m_UaTransitionUpdateSet.Contains(transitions)) transitions.Update(now, type);
+                        }
+                        m_UaTransitionUpdateScratch.Clear();
+                    }
+                    if (uaTransitionEvents.TryGetValue(type, out var queued) && queued.Count > 0)
                     {
                         // Freeze every owner's current batch before the first callback. Events
                         // queued by this type's callbacks belong to the next animation update.
-                        var events = queued.ToArray();
+                        m_UaTransitionEventScratch.Clear();
+                        m_UaTransitionEventScratch.AddRange(queued);
+                        m_UaQueuedTransitionEventCount -= queued.Count;
                         queued.Clear();
-                        foreach (var transitions in events) transitions.FreezeEvents(type);
-                        foreach (var transitions in events) transitions.Dispatch();
+                        for (int i = 0; i < m_UaTransitionEventScratch.Count; i++) m_UaTransitionEventScratch[i].FreezeEvents(type);
+                        for (int i = 0; i < m_UaTransitionEventScratch.Count; i++) m_UaTransitionEventScratch[i].Dispatch();
+                        m_UaTransitionEventScratch.Clear();
                     }
                 }
-                uaTransitionUpdates.RemoveAll(transitions => !transitions.active);
-                foreach (var owners in uaTransitionOwners.Values)
-                    owners.RemoveAll(transitions => !uaTransitionUpdates.Contains(transitions));
+                m_UaTransitionTypeScratch.Clear();
+                for (int i = uaTransitionUpdates.Count - 1; i >= 0; i--)
+                {
+                    var transitions = uaTransitionUpdates[i];
+                    if (!transitions.active)
+                    {
+                        uaTransitionUpdates.RemoveAt(i);
+                        m_UaTransitionUpdateSet.Remove(transitions);
+                    }
+                }
+                for (int t = 0; t < uaTransitionTypes.Count; t++)
+                {
+                    var owners = uaTransitionOwners[uaTransitionTypes[t]];
+                    for (int i = owners.Count - 1; i >= 0; i--)
+                        if (!m_UaTransitionUpdateSet.Contains(owners[i])) owners.RemoveAt(i);
+                }
             }
             finally { uaUpdatingTransitions = false; }
         }
@@ -1026,6 +1084,8 @@ namespace Unbound.UIElements
     internal sealed class UaScheduler
     {
         readonly List<UaScheduledItem> m_Items = new List<UaScheduledItem>();
+        readonly List<UaScheduledItem> m_Scratch = new List<UaScheduledItem>();
+        bool m_Updating;
 
         internal void Add(UaScheduledItem item)
         {
@@ -1036,9 +1096,31 @@ namespace Unbound.UIElements
 
         internal void UpdateScheduledEvents()
         {
+            if (m_Items.Count == 0) return;
             long now = Panel.TimeSinceStartupMs();
-            foreach (var item in m_Items.ToArray())
-                if (!item.Tick(now)) m_Items.Remove(item);
+            if (m_Updating)
+            {
+                var snapshot = m_Items.ToArray();
+                for (int i = 0; i < snapshot.Length; i++)
+                    if (!snapshot[i].Tick(now)) m_Items.Remove(snapshot[i]);
+                return;
+            }
+            m_Updating = true;
+            m_Scratch.Clear();
+            m_Scratch.AddRange(m_Items);
+            try
+            {
+                for (int i = 0; i < m_Scratch.Count; i++)
+                {
+                    var item = m_Scratch[i];
+                    if (!item.Tick(now)) m_Items.Remove(item);
+                }
+            }
+            finally
+            {
+                m_Scratch.Clear();
+                m_Updating = false;
+            }
         }
     }
 

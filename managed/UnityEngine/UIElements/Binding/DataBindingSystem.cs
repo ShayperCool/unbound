@@ -34,6 +34,8 @@ namespace UnityEngine.UIElements
             public PropertyPath cachedBindingPath;
             public int contextVersion = -1;
             public bool removed;
+            public string cachedNullSourceName;
+            public BindingResult cachedNullSourceResult;
         }
 
         sealed class SourceInfo
@@ -290,12 +292,12 @@ namespace UnityEngine.UIElements
             finally
             {
                 uaFrameCount++;
-                m_VersionChanges.Clear();
-                m_TrackedThisUpdate.Clear();
-                m_RanUpdate.Clear();
-                m_KnownSources.Clear();
-                m_Scratch.Clear();
-                PruneSources();
+                if (m_VersionChanges.Count > 0) m_VersionChanges.Clear();
+                if (m_TrackedThisUpdate.Count > 0) m_TrackedThisUpdate.Clear();
+                if (m_RanUpdate.Count > 0) m_RanUpdate.Clear();
+                if (m_KnownSources.Count > 0) m_KnownSources.Clear();
+                if (m_Scratch.Count > 0) m_Scratch.Clear();
+                if (m_Sources.Count > 0) PruneSources();
             }
         }
 
@@ -353,7 +355,9 @@ namespace UnityEngine.UIElements
                     binding.ClearDirty();
                     var bindingContext = new BindingContext(element, data.id, context.dataSourcePath, source);
                     long before = data.version;
-                    var result = Guarded(bindingContext, binding, true);
+                    var result = source == null && binding is DataBinding
+                        ? CachedNullSourceResult(data)
+                        : Guarded(bindingContext, binding, true);
                     CacheAndLog(data, result, true);
                     if (data.version != before) continue;
                     if (result.status == BindingStatus.Success) m_RanUpdate.Add(binding);
@@ -590,6 +594,17 @@ namespace UnityEngine.UIElements
                 }
             }
             throw new InvalidOperationException("Binding type `" + binding.GetType().Name + "` is not supported.");
+        }
+
+        static BindingResult CachedNullSourceResult(BindingData data)
+        {
+            string targetName = NameOf(data.element);
+            if (!string.Equals(data.cachedNullSourceName, targetName, StringComparison.Ordinal) || data.cachedNullSourceResult.message == null)
+            {
+                data.cachedNullSourceName = targetName;
+                data.cachedNullSourceResult = new BindingResult(BindingStatus.Pending, "[UI Toolkit] Could not bind '" + targetName + "' because there is no data source.");
+            }
+            return data.cachedNullSourceResult;
         }
 
         static BindingResult UpdateUI(in BindingContext context, Binding binding)

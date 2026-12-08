@@ -70,6 +70,8 @@ namespace UnityEngine.UIElements
         internal StyleRule uaInlineRule;
         internal VariableContext uaVariables;
         internal bool uaStyleDirty = true;
+        internal bool uaStyleCascadeDirty = true;
+        string m_UaTypeName;
 
         /// <summary>The geometry the renderer generated for the element when it last repainted,
         /// kept (and moved with the element) until a change repaints it, as UIR keeps meshes.</summary>
@@ -130,6 +132,7 @@ namespace UnityEngine.UIElements
         {
             get
             {
+                if (m_UaTypeName != null) return m_UaTypeName;
                 var type = GetType();
                 if (!s_TypeNames.TryGetValue(type, out var n))
                 {
@@ -141,6 +144,7 @@ namespace UnityEngine.UIElements
                     }
                     s_TypeNames[type] = n;
                 }
+                m_UaTypeName = n;
                 return n;
             }
         }
@@ -464,6 +468,7 @@ namespace UnityEngine.UIElements
             }
             styleInitialized = false;
             uaStyleDirty = true;
+            uaStyleCascadeDirty = true;
             uaGeometry = null;
             uaHasTextCoreSettings = false;
             IncrementVersion(VersionChangeType.Layout | VersionChangeType.StyleSheet | VersionChangeType.Transform);
@@ -705,6 +710,7 @@ namespace UnityEngine.UIElements
                 child.SetPanel(m_Owner.elementPanel);
                 child.PropagateEnabledToChildren(m_Owner.enabledInHierarchy);
                 child.uaStyleDirty = true;
+                child.uaStyleCascadeDirty = true;
                 child.IncrementVersion(VersionChangeType.Hierarchy);
                 m_Owner.IncrementVersion(VersionChangeType.Hierarchy);
                 m_Owner.elementAdded?.Invoke(child, index);
@@ -953,6 +959,26 @@ namespace UnityEngine.UIElements
             IncrementVersion(VersionChangeType.Styles);
         }
 
+        internal void UaInlinePropertyChanged(StylePropertyId id)
+        {
+            // If the element is already styled and clean, and the property is non-inherited and
+            // not a transition-property change, UaApplyInlineNow updates computedValues/layout/
+            // transitions immediately — no need to trigger a redundant style pass next frame.
+            bool canApplyDirectly = !uaStyleDirty && styleInitialized
+                && id != StylePropertyId.TransitionProperty
+                && !Unbound.UIElements.StyleProperties.Inherited.Contains(id);
+            if (canApplyDirectly)
+            {
+                if (UaApplyInlineNow(id))
+                {
+                    if (elementPanel != null) elementPanel.uaVersion++;
+                    return;
+                }
+            }
+            UaStyleChanged();
+            UaApplyInlineNow(id);
+        }
+
         /// <summary>Applies the inline style to the computed style at once, as Unity's inline style access
         /// does: resolvedStyle reflects a value set from code before the next style update, also on
         /// an element no style pass has reached yet (in a panel or outside one), and a value reset
@@ -960,18 +986,22 @@ namespace UnityEngine.UIElements
         /// no style pass has run (Unity 6000.0.71f1, tests/projects/uitkbindings nested/fresh rows).
         /// An element that was styled and then left its panel keeps its values until it is styled
         /// again (unmeasured).</summary>
-        internal void UaApplyInlineNow(StylePropertyId id)
+        internal bool UaApplyInlineNow(StylePropertyId id)
         {
-            if (m_InlineStyle == null) return;
+            if (m_InlineStyle == null) return false;
             bool removed = !m_InlineStyle.IsValueSet(id);
             if (!styleInitialized)
             {
-                if (m_UaEverStyled) return;
+                if (m_UaEverStyled) return false;
                 // The computed style is still the initial one: the element gets its own, with
                 // the inline values set so far (after a removal, without the removed one).
                 var before = computedValues;
                 var (display, translate, rotate, scale, origin) = (before.display, before.translate, before.rotate, before.scale, before.transformOrigin);
-                if (removed || ReferenceEquals(before, ComputedValues.Initial)) computedValues = ComputedValues.Initial.Clone();
+                if (removed || ReferenceEquals(before, ComputedValues.Initial))
+                {
+                    computedValues = ComputedValues.Initial.Clone();
+                    if (!ReferenceEquals(before, ComputedValues.Initial)) ComputedValues.Return(before);
+                }
                 m_InlineStyle.ApplyTo(computedValues);
                 // The first style pass will find these values already in place and report no
                 // change for them: what depends on them is told now.
@@ -981,7 +1011,7 @@ namespace UnityEngine.UIElements
                     change |= VersionChangeType.Transform;
                 IncrementVersion(change);
                 OnUaStyleResolved(ComputedValues.Initial, computedValues);
-                return;
+                return false;
             }
             var applied = (uaTransitions?.target ?? computedValues).Clone();
             if (removed)
@@ -990,15 +1020,25 @@ namespace UnityEngine.UIElements
                 // cannot be asked for (outside a panel, during a style pass) the next style pass
                 // restores it. Only this property is taken: the others wait for their style pass.
                 var rules = elementPanel?.UaRuleValues(this);
-                if (rules == null) return;
+                if (rules == null)
+                {
+                    ComputedValues.Return(applied);
+                    return false;
+                }
                 applied.CopyProperty(id, rules);
+                ComputedValues.Return(rules);
             }
             m_InlineStyle.ApplyTo(applied);
             if (id == StylePropertyId.Cursor && !removed) ApplyCursorIfUnderMouse(applied.cursor);
             // Removing a transition declaration does not cancel its current event batch. The
             // next style pass reconciles the list after the panel finishes its animation phases.
-            if (id == StylePropertyId.TransitionProperty) return;
-            applied = (uaTransitions ??= new StyleTransitions(this)).Reconcile(applied, id);
+            if (id == StylePropertyId.TransitionProperty)
+            {
+                ComputedValues.Return(applied);
+                return false;
+            }
+            if (uaTransitions != null || StyleTransitions.HasPositiveDuration(applied))
+                applied = (uaTransitions ??= new StyleTransitions(this)).Reconcile(applied, id);
             var previous = computedValues;
             computedValues = applied;
             UaLayout.SyncStyle(this, applied);
@@ -1008,20 +1048,26 @@ namespace UnityEngine.UIElements
             var rendering = ComputedValues.CompareRenderingChanges(previous, applied);
             if (rendering != 0) IncrementVersion(rendering);
             OnUaStyleResolved(previous, applied);
+            if (!ReferenceEquals(previous, ComputedValues.Initial) && !ReferenceEquals(previous, computedValues) && !ReferenceEquals(previous, uaTransitions?.target))
+                ComputedValues.Return(previous);
+            return true;
         }
 
-        /// <summary>Installs a newly computed style: the layout node follows it, and the element repaints.</summary>
-        internal void SetComputedValues(ComputedValues style)
+        /// <summary>Installs a newly computed style: the layout node follows it, and the element repaints.
+        /// Returns whether any inherited property changed compared to the previous computed style.</summary>
+        internal bool SetComputedValues(ComputedValues style)
         {
-            style = (uaTransitions ??= new StyleTransitions(this)).Reconcile(style);
-            UaInstallAnimatedStyle(style, resolved: true);
+            if (uaTransitions != null || StyleTransitions.HasPositiveDuration(style))
+                style = (uaTransitions ??= new StyleTransitions(this)).Reconcile(style);
+            return UaInstallAnimatedStyle(style, resolved: true);
         }
 
-        internal void UaInstallAnimatedStyle(ComputedValues style, bool resolved = false)
+        internal bool UaInstallAnimatedStyle(ComputedValues style, bool resolved = false)
         {
             var previous = computedValues;
+            bool inheritedChanged = StyleTransitions.InheritedChanged(previous, style);
             computedValues = style;
-            if (!resolved && hierarchy.childCount > 0 && StyleTransitions.InheritedChanged(previous, style))
+            if (!resolved && hierarchy.childCount > 0 && inheritedChanged)
             {
                 for (int i = 0; i < hierarchy.childCount; i++) hierarchy[i].UaStyleChanged();
             }
@@ -1044,6 +1090,9 @@ namespace UnityEngine.UIElements
                 }
             }
             OnUaStyleResolved(previous, style);
+            if (!ReferenceEquals(previous, ComputedValues.Initial) && !ReferenceEquals(previous, computedValues) && !ReferenceEquals(previous, uaTransitions?.target))
+                ComputedValues.Return(previous);
+            return inheritedChanged;
         }
 
         /// <summary>A hook for elements that cache style-dependent state (text).</summary>

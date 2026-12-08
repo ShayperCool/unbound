@@ -604,6 +604,7 @@ namespace UnityEngine.UIElements
 
         public void Update()
         {
+            if (m_Animations.Count == 0 && !m_IterationListDirty) return;
             long now = Panel.TimeSinceStartupMs();
             if (m_IterationListDirty)
             {

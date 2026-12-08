@@ -233,12 +233,12 @@ namespace UnityEngine.UIElements
 
         public static void SetPanelLogLevel(IPanel panel, BindingLogLevel logLevel)
         {
-            if (panel is BaseVisualElementPanel p) p.uaDataBinding.logLevel = logLevel;
+            if (panel is BaseVisualElementPanel p) p.UaSetBindingLogLevel(logLevel);
         }
 
         public static void ResetPanelLogLevel(IPanel panel)
         {
-            if (panel is BaseVisualElementPanel p) p.uaDataBinding.logLevel = null;
+            if (panel is BaseVisualElementPanel p) p.UaSetBindingLogLevel(null);
         }
 
         internal Binding() => m_Dirty = true;
@@ -311,7 +311,11 @@ namespace UnityEngine.UIElements
             if (focus != null && focus.IsFocused(container) && focus.GetLeafFocusedElement() is TextElement text
                 && text.ClassListContains(k_InnerInputFieldComponentClass) && container is IDelayedField { isDelayed: true })
                 return new BindingResult(BindingStatus.Pending);
-            if (sourceToUiConverters.TrySetValue(ref container, (PropertyPath)context.bindingId, value, out var returnCode)) return default;
+            var converters = m_SourceToUiConverters;
+            bool ok = converters != null
+                ? converters.TrySetValue(ref container, (PropertyPath)context.bindingId, value, out var returnCode)
+                : ConverterGroups.TrySetValueGlobal(ref container, (PropertyPath)context.bindingId, value, out returnCode);
+            if (ok) return default;
             return new BindingResult(BindingStatus.Failure, SetValueError(returnCode, container, context.bindingId, value));
         }
 
@@ -319,7 +323,11 @@ namespace UnityEngine.UIElements
         protected internal virtual BindingResult UpdateSource<TValue>(in BindingContext context, ref TValue value)
         {
             object container = context.dataSource;
-            if (uiToSourceConverters.TrySetValue(ref container, context.dataSourcePath, value, out var returnCode)) return default;
+            var converters = m_UiToSourceConverters;
+            bool ok = converters != null
+                ? converters.TrySetValue(ref container, context.dataSourcePath, value, out var returnCode)
+                : ConverterGroups.TrySetValueGlobal(ref container, context.dataSourcePath, value, out returnCode);
+            if (ok) return default;
             return new BindingResult(BindingStatus.Failure, SetValueError(returnCode, container, (BindingId)context.dataSourcePath, value));
         }
 

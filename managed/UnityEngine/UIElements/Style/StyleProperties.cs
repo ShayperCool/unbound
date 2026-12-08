@@ -110,6 +110,19 @@ namespace Unbound.UIElements
             return c;
         }
 
+        static readonly List<TimeValue> s_InitialTransitionDelay = new List<TimeValue> { new TimeValue(0f) };
+        static readonly List<TimeValue> s_InitialTransitionDuration = new List<TimeValue> { new TimeValue(0f) };
+        static readonly List<StylePropertyName> s_InitialTransitionProperty = new List<StylePropertyName> { new StylePropertyName("all") };
+        static readonly List<EasingFunction> s_InitialTransitionTimingFunction = new List<EasingFunction> { new EasingFunction(EasingMode.Ease) };
+        static readonly List<TimeValue> s_EmptyTimeValues = new List<TimeValue>();
+        static readonly List<StylePropertyName> s_EmptyPropertyNames = new List<StylePropertyName>();
+        static readonly List<EasingFunction> s_EmptyEasingFunctions = new List<EasingFunction>();
+        static readonly Stack<ComputedValues> s_Pool = new Stack<ComputedValues>(64);
+        const int MaxPoolSize = 64;
+
+        internal static List<TimeValue> EmptyTimeValues => s_EmptyTimeValues;
+        internal static List<StylePropertyName> EmptyPropertyNames => s_EmptyPropertyNames;
+        internal static List<EasingFunction> EmptyEasingFunctions => s_EmptyEasingFunctions;
         internal void SetAllInitial()
         {
             alignContent = Align.FlexStart;
@@ -169,10 +182,10 @@ namespace Unbound.UIElements
             textShadow = default(TextShadow);
             top = Length.Auto();
             transformOrigin = TransformOrigin.Initial();
-            transitionDelay = new List<TimeValue> { new TimeValue(0f) };
-            transitionDuration = new List<TimeValue> { new TimeValue(0f) };
-            transitionProperty = new List<StylePropertyName> { new StylePropertyName("all") };
-            transitionTimingFunction = new List<EasingFunction> { new EasingFunction(EasingMode.Ease) };
+            transitionDelay = s_InitialTransitionDelay;
+            transitionDuration = s_InitialTransitionDuration;
+            transitionProperty = s_InitialTransitionProperty;
+            transitionTimingFunction = s_InitialTransitionTimingFunction;
             translate = Translate.None();
             unityBackgroundImageTintColor = Color.white;
             unityEditorTextRenderingMode = EditorTextRenderingMode.SDF;
@@ -198,21 +211,137 @@ namespace Unbound.UIElements
             wordSpacing = new Length(0f);
         }
 
+        internal void CopyFrom(ComputedValues s)
+        {
+            alignContent = s.alignContent;
+            alignItems = s.alignItems;
+            alignSelf = s.alignSelf;
+            backgroundColor = s.backgroundColor;
+            backgroundImage = s.backgroundImage;
+            backgroundPositionX = s.backgroundPositionX;
+            backgroundPositionY = s.backgroundPositionY;
+            backgroundRepeat = s.backgroundRepeat;
+            backgroundSize = s.backgroundSize;
+            borderBottomColor = s.borderBottomColor;
+            borderBottomLeftRadius = s.borderBottomLeftRadius;
+            borderBottomRightRadius = s.borderBottomRightRadius;
+            borderBottomWidth = s.borderBottomWidth;
+            borderLeftColor = s.borderLeftColor;
+            borderLeftWidth = s.borderLeftWidth;
+            borderRightColor = s.borderRightColor;
+            borderRightWidth = s.borderRightWidth;
+            borderTopColor = s.borderTopColor;
+            borderTopLeftRadius = s.borderTopLeftRadius;
+            borderTopRightRadius = s.borderTopRightRadius;
+            borderTopWidth = s.borderTopWidth;
+            bottom = s.bottom;
+            color = s.color;
+            cursor = s.cursor;
+            display = s.display;
+            flexBasis = s.flexBasis;
+            flexDirection = s.flexDirection;
+            flexGrow = s.flexGrow;
+            flexShrink = s.flexShrink;
+            flexWrap = s.flexWrap;
+            fontSize = s.fontSize;
+            height = s.height;
+            justifyContent = s.justifyContent;
+            left = s.left;
+            letterSpacing = s.letterSpacing;
+            marginBottom = s.marginBottom;
+            marginLeft = s.marginLeft;
+            marginRight = s.marginRight;
+            marginTop = s.marginTop;
+            maxHeight = s.maxHeight;
+            maxWidth = s.maxWidth;
+            minHeight = s.minHeight;
+            minWidth = s.minWidth;
+            opacity = s.opacity;
+            overflow = s.overflow;
+            paddingBottom = s.paddingBottom;
+            paddingLeft = s.paddingLeft;
+            paddingRight = s.paddingRight;
+            paddingTop = s.paddingTop;
+            position = s.position;
+            right = s.right;
+            rotate = s.rotate;
+            scale = s.scale;
+            textOverflow = s.textOverflow;
+            textShadow = s.textShadow;
+            top = s.top;
+            transformOrigin = s.transformOrigin;
+            transitionDelay = s.transitionDelay;
+            transitionDuration = s.transitionDuration;
+            transitionProperty = s.transitionProperty;
+            transitionTimingFunction = s.transitionTimingFunction;
+            translate = s.translate;
+            unityBackgroundImageTintColor = s.unityBackgroundImageTintColor;
+            unityEditorTextRenderingMode = s.unityEditorTextRenderingMode;
+            unityFont = s.unityFont;
+            unityFontDefinition = s.unityFontDefinition;
+            unityFontStyleAndWeight = s.unityFontStyleAndWeight;
+            unityOverflowClipBox = s.unityOverflowClipBox;
+            unityParagraphSpacing = s.unityParagraphSpacing;
+            unitySliceBottom = s.unitySliceBottom;
+            unitySliceLeft = s.unitySliceLeft;
+            unitySliceRight = s.unitySliceRight;
+            unitySliceScale = s.unitySliceScale;
+            unitySliceTop = s.unitySliceTop;
+            unitySliceType = s.unitySliceType;
+            unityTextAlign = s.unityTextAlign;
+            unityTextGenerator = s.unityTextGenerator;
+            unityTextOutlineColor = s.unityTextOutlineColor;
+            unityTextOutlineWidth = s.unityTextOutlineWidth;
+            unityTextOverflowPosition = s.unityTextOverflowPosition;
+            visibility = s.visibility;
+            whiteSpace = s.whiteSpace;
+            width = s.width;
+            wordSpacing = s.wordSpacing;
+            dpiScaling = s.dpiScaling;
+            if (s.customProperties != null && s.customProperties.Count > 0)
+            {
+                if (customProperties == null) customProperties = new Dictionary<string, UssValue>(s.customProperties);
+                else
+                {
+                    customProperties.Clear();
+                    foreach (var kv in s.customProperties) customProperties[kv.Key] = kv.Value;
+                }
+            }
+            else if (customProperties != null)
+            {
+                customProperties.Clear();
+            }
+        }
+
+        internal static ComputedValues Rent() => s_Pool.Count > 0 ? s_Pool.Pop() : new ComputedValues();
+
+        internal static void Return(ComputedValues c)
+        {
+            if (c == null || ReferenceEquals(c, s_Initial) || s_Pool.Count >= MaxPoolSize) return;
+            c.backgroundImage = default;
+            c.cursor = default;
+            c.unityFont = null;
+            c.unityFontDefinition = default;
+            c.transitionDelay = null;
+            c.transitionDuration = null;
+            c.transitionProperty = null;
+            c.transitionTimingFunction = null;
+            c.customProperties?.Clear();
+            s_Pool.Push(c);
+        }
+
         internal ComputedValues Clone()
         {
-            var c = (ComputedValues)MemberwiseClone();
-            c.transitionDelay = transitionDelay == null ? null : new List<TimeValue>(transitionDelay);
-            c.transitionDuration = transitionDuration == null ? null : new List<TimeValue>(transitionDuration);
-            c.transitionProperty = transitionProperty == null ? null : new List<StylePropertyName>(transitionProperty);
-            c.transitionTimingFunction = transitionTimingFunction == null ? null : new List<EasingFunction>(transitionTimingFunction);
-            if (customProperties != null) c.customProperties = new Dictionary<string, UssValue>(customProperties);
+            var c = Rent();
+            c.CopyFrom(this);
             return c;
         }
 
         /// <summary>A style for a child: inherited properties from its parent, the rest initial.</summary>
         internal static ComputedValues CreateFor(ComputedValues parent)
         {
-            var c = Initial.Clone();
+            var c = Rent();
+            c.CopyFrom(Initial);
             if (parent == null) return c;
             c.color = parent.color;
             c.fontSize = parent.fontSize;
@@ -298,10 +427,10 @@ namespace Unbound.UIElements
                 case StylePropertyId.TextShadow: textShadow = i.textShadow; break;
                 case StylePropertyId.Top: top = i.top; break;
                 case StylePropertyId.TransformOrigin: transformOrigin = i.transformOrigin; break;
-                case StylePropertyId.TransitionDelay: transitionDelay = new List<TimeValue>(i.transitionDelay); break;
-                case StylePropertyId.TransitionDuration: transitionDuration = new List<TimeValue>(i.transitionDuration); break;
-                case StylePropertyId.TransitionProperty: transitionProperty = new List<StylePropertyName>(i.transitionProperty); break;
-                case StylePropertyId.TransitionTimingFunction: transitionTimingFunction = new List<EasingFunction>(i.transitionTimingFunction); break;
+                case StylePropertyId.TransitionDelay: transitionDelay = i.transitionDelay; break;
+                case StylePropertyId.TransitionDuration: transitionDuration = i.transitionDuration; break;
+                case StylePropertyId.TransitionProperty: transitionProperty = i.transitionProperty; break;
+                case StylePropertyId.TransitionTimingFunction: transitionTimingFunction = i.transitionTimingFunction; break;
                 case StylePropertyId.Translate: translate = i.translate; break;
                 case StylePropertyId.UnityBackgroundImageTintColor: unityBackgroundImageTintColor = i.unityBackgroundImageTintColor; break;
                 case StylePropertyId.UnityEditorTextRenderingMode: unityEditorTextRenderingMode = i.unityEditorTextRenderingMode; break;
@@ -579,8 +708,7 @@ namespace Unbound.UIElements
         internal InlineStyle(VisualElement element) { m_Element = element; }
         void Changed(StylePropertyId id)
         {
-            m_Element.UaStyleChanged();
-            m_Element.UaApplyInlineNow(id);
+            m_Element.UaInlinePropertyChanged(id);
         }
 
         StyleEnum<Align> m_alignContent; bool m_alignContentSet;
@@ -1115,9 +1243,9 @@ namespace Unbound.UIElements
         internal void ApplyTo(ComputedValues c)
         {
             var i = ComputedValues.Initial;
-            if (m_alignContentSet) c.alignContent = m_alignContent.keyword == StyleKeyword.Initial ? i.alignContent : (Align)(int)(object)m_alignContent.value;
-            if (m_alignItemsSet) c.alignItems = m_alignItems.keyword == StyleKeyword.Initial ? i.alignItems : (Align)(int)(object)m_alignItems.value;
-            if (m_alignSelfSet) c.alignSelf = m_alignSelf.keyword == StyleKeyword.Initial ? i.alignSelf : (Align)(int)(object)m_alignSelf.value;
+            if (m_alignContentSet) c.alignContent = m_alignContent.keyword == StyleKeyword.Initial ? i.alignContent : m_alignContent.value;
+            if (m_alignItemsSet) c.alignItems = m_alignItems.keyword == StyleKeyword.Initial ? i.alignItems : m_alignItems.value;
+            if (m_alignSelfSet) c.alignSelf = m_alignSelf.keyword == StyleKeyword.Initial ? i.alignSelf : m_alignSelf.value;
             if (m_backgroundColorSet) c.backgroundColor = m_backgroundColor.keyword == StyleKeyword.Initial ? i.backgroundColor : m_backgroundColor.value;
             if (m_backgroundImageSet) c.backgroundImage = m_backgroundImage.keyword == StyleKeyword.Initial ? i.backgroundImage : m_backgroundImage.value;
             if (m_backgroundPositionXSet) c.backgroundPositionX = m_backgroundPositionX.keyword == StyleKeyword.Initial ? i.backgroundPositionX : m_backgroundPositionX.value;
@@ -1139,15 +1267,15 @@ namespace Unbound.UIElements
             if (m_bottomSet) c.bottom = m_bottom.keyword == StyleKeyword.Initial ? i.bottom : UaToLength(m_bottom);
             if (m_colorSet) c.color = m_color.keyword == StyleKeyword.Initial ? i.color : m_color.value;
             if (m_cursorSet) c.cursor = m_cursor.keyword == StyleKeyword.Initial ? i.cursor : m_cursor.value;
-            if (m_displaySet) c.display = m_display.keyword == StyleKeyword.Initial ? i.display : (DisplayStyle)(int)(object)m_display.value;
+            if (m_displaySet) c.display = m_display.keyword == StyleKeyword.Initial ? i.display : m_display.value;
             if (m_flexBasisSet) c.flexBasis = m_flexBasis.keyword == StyleKeyword.Initial ? i.flexBasis : UaToLength(m_flexBasis);
-            if (m_flexDirectionSet) c.flexDirection = m_flexDirection.keyword == StyleKeyword.Initial ? i.flexDirection : (FlexDirection)(int)(object)m_flexDirection.value;
+            if (m_flexDirectionSet) c.flexDirection = m_flexDirection.keyword == StyleKeyword.Initial ? i.flexDirection : m_flexDirection.value;
             if (m_flexGrowSet) c.flexGrow = m_flexGrow.keyword == StyleKeyword.Initial ? i.flexGrow : m_flexGrow.value;
             if (m_flexShrinkSet) c.flexShrink = m_flexShrink.keyword == StyleKeyword.Initial ? i.flexShrink : m_flexShrink.value;
-            if (m_flexWrapSet) c.flexWrap = m_flexWrap.keyword == StyleKeyword.Initial ? i.flexWrap : (Wrap)(int)(object)m_flexWrap.value;
+            if (m_flexWrapSet) c.flexWrap = m_flexWrap.keyword == StyleKeyword.Initial ? i.flexWrap : m_flexWrap.value;
             if (m_fontSizeSet) c.fontSize = m_fontSize.keyword == StyleKeyword.Initial ? i.fontSize : UaToLength(m_fontSize);
             if (m_heightSet) c.height = m_height.keyword == StyleKeyword.Initial ? i.height : UaToLength(m_height);
-            if (m_justifyContentSet) c.justifyContent = m_justifyContent.keyword == StyleKeyword.Initial ? i.justifyContent : (Justify)(int)(object)m_justifyContent.value;
+            if (m_justifyContentSet) c.justifyContent = m_justifyContent.keyword == StyleKeyword.Initial ? i.justifyContent : m_justifyContent.value;
             if (m_leftSet) c.left = m_left.keyword == StyleKeyword.Initial ? i.left : UaToLength(m_left);
             if (m_letterSpacingSet) c.letterSpacing = m_letterSpacing.keyword == StyleKeyword.Initial ? i.letterSpacing : UaToLength(m_letterSpacing);
             if (m_marginBottomSet) c.marginBottom = m_marginBottom.keyword == StyleKeyword.Initial ? i.marginBottom : UaToLength(m_marginBottom);
@@ -1159,44 +1287,44 @@ namespace Unbound.UIElements
             if (m_minHeightSet) c.minHeight = m_minHeight.keyword == StyleKeyword.Initial ? i.minHeight : UaToLength(m_minHeight);
             if (m_minWidthSet) c.minWidth = m_minWidth.keyword == StyleKeyword.Initial ? i.minWidth : UaToLength(m_minWidth);
             if (m_opacitySet) c.opacity = m_opacity.keyword == StyleKeyword.Initial ? i.opacity : m_opacity.value;
-            if (m_overflowSet) c.overflow = m_overflow.keyword == StyleKeyword.Initial ? i.overflow : (OverflowInternal)(int)(object)m_overflow.value;
+            if (m_overflowSet) c.overflow = m_overflow.keyword == StyleKeyword.Initial ? i.overflow : (OverflowInternal)(int)m_overflow.value;
             if (m_paddingBottomSet) c.paddingBottom = m_paddingBottom.keyword == StyleKeyword.Initial ? i.paddingBottom : UaToLength(m_paddingBottom);
             if (m_paddingLeftSet) c.paddingLeft = m_paddingLeft.keyword == StyleKeyword.Initial ? i.paddingLeft : UaToLength(m_paddingLeft);
             if (m_paddingRightSet) c.paddingRight = m_paddingRight.keyword == StyleKeyword.Initial ? i.paddingRight : UaToLength(m_paddingRight);
             if (m_paddingTopSet) c.paddingTop = m_paddingTop.keyword == StyleKeyword.Initial ? i.paddingTop : UaToLength(m_paddingTop);
-            if (m_positionSet) c.position = m_position.keyword == StyleKeyword.Initial ? i.position : (Position)(int)(object)m_position.value;
+            if (m_positionSet) c.position = m_position.keyword == StyleKeyword.Initial ? i.position : m_position.value;
             if (m_rightSet) c.right = m_right.keyword == StyleKeyword.Initial ? i.right : UaToLength(m_right);
             if (m_rotateSet) c.rotate = m_rotate.keyword == StyleKeyword.Initial ? i.rotate : m_rotate.value;
             if (m_scaleSet) c.scale = m_scale.keyword == StyleKeyword.Initial ? i.scale : m_scale.value;
-            if (m_textOverflowSet) c.textOverflow = m_textOverflow.keyword == StyleKeyword.Initial ? i.textOverflow : (TextOverflow)(int)(object)m_textOverflow.value;
+            if (m_textOverflowSet) c.textOverflow = m_textOverflow.keyword == StyleKeyword.Initial ? i.textOverflow : m_textOverflow.value;
             if (m_textShadowSet) c.textShadow = m_textShadow.keyword == StyleKeyword.Initial ? i.textShadow : m_textShadow.value;
             if (m_topSet) c.top = m_top.keyword == StyleKeyword.Initial ? i.top : UaToLength(m_top);
             if (m_transformOriginSet) c.transformOrigin = m_transformOrigin.keyword == StyleKeyword.Initial ? i.transformOrigin : m_transformOrigin.value;
-            if (m_transitionDelaySet) c.transitionDelay = m_transitionDelay.keyword == StyleKeyword.Initial ? new List<TimeValue>(i.transitionDelay) : m_transitionDelay.value == null ? new List<TimeValue>() : new List<TimeValue>(m_transitionDelay.value);
-            if (m_transitionDurationSet) c.transitionDuration = m_transitionDuration.keyword == StyleKeyword.Initial ? new List<TimeValue>(i.transitionDuration) : m_transitionDuration.value == null ? new List<TimeValue>() : new List<TimeValue>(m_transitionDuration.value);
-            if (m_transitionPropertySet) c.transitionProperty = m_transitionProperty.keyword == StyleKeyword.Initial ? new List<StylePropertyName>(i.transitionProperty) : m_transitionProperty.value == null ? new List<StylePropertyName>() : new List<StylePropertyName>(m_transitionProperty.value);
-            if (m_transitionTimingFunctionSet) c.transitionTimingFunction = m_transitionTimingFunction.keyword == StyleKeyword.Initial ? new List<EasingFunction>(i.transitionTimingFunction) : m_transitionTimingFunction.value == null ? new List<EasingFunction>() : new List<EasingFunction>(m_transitionTimingFunction.value);
+            if (m_transitionDelaySet) c.transitionDelay = m_transitionDelay.keyword == StyleKeyword.Initial ? i.transitionDelay : m_transitionDelay.value == null ? ComputedValues.EmptyTimeValues : new List<TimeValue>(m_transitionDelay.value);
+            if (m_transitionDurationSet) c.transitionDuration = m_transitionDuration.keyword == StyleKeyword.Initial ? i.transitionDuration : m_transitionDuration.value == null ? ComputedValues.EmptyTimeValues : new List<TimeValue>(m_transitionDuration.value);
+            if (m_transitionPropertySet) c.transitionProperty = m_transitionProperty.keyword == StyleKeyword.Initial ? i.transitionProperty : m_transitionProperty.value == null ? ComputedValues.EmptyPropertyNames : new List<StylePropertyName>(m_transitionProperty.value);
+            if (m_transitionTimingFunctionSet) c.transitionTimingFunction = m_transitionTimingFunction.keyword == StyleKeyword.Initial ? i.transitionTimingFunction : m_transitionTimingFunction.value == null ? ComputedValues.EmptyEasingFunctions : new List<EasingFunction>(m_transitionTimingFunction.value);
             if (m_translateSet) c.translate = m_translate.keyword == StyleKeyword.Initial ? i.translate : m_translate.value;
             if (m_unityBackgroundImageTintColorSet) c.unityBackgroundImageTintColor = m_unityBackgroundImageTintColor.keyword == StyleKeyword.Initial ? i.unityBackgroundImageTintColor : m_unityBackgroundImageTintColor.value;
-            if (m_unityEditorTextRenderingModeSet) c.unityEditorTextRenderingMode = m_unityEditorTextRenderingMode.keyword == StyleKeyword.Initial ? i.unityEditorTextRenderingMode : (EditorTextRenderingMode)(int)(object)m_unityEditorTextRenderingMode.value;
+            if (m_unityEditorTextRenderingModeSet) c.unityEditorTextRenderingMode = m_unityEditorTextRenderingMode.keyword == StyleKeyword.Initial ? i.unityEditorTextRenderingMode : m_unityEditorTextRenderingMode.value;
             if (m_unityFontSet) c.unityFont = m_unityFont.keyword == StyleKeyword.Initial ? i.unityFont : m_unityFont.value;
             if (m_unityFontDefinitionSet) c.unityFontDefinition = m_unityFontDefinition.keyword == StyleKeyword.Initial ? i.unityFontDefinition : m_unityFontDefinition.value;
-            if (m_unityFontStyleAndWeightSet) c.unityFontStyleAndWeight = m_unityFontStyleAndWeight.keyword == StyleKeyword.Initial ? i.unityFontStyleAndWeight : (FontStyle)(int)(object)m_unityFontStyleAndWeight.value;
-            if (m_unityOverflowClipBoxSet) c.unityOverflowClipBox = m_unityOverflowClipBox.keyword == StyleKeyword.Initial ? i.unityOverflowClipBox : (OverflowClipBox)(int)(object)m_unityOverflowClipBox.value;
+            if (m_unityFontStyleAndWeightSet) c.unityFontStyleAndWeight = m_unityFontStyleAndWeight.keyword == StyleKeyword.Initial ? i.unityFontStyleAndWeight : m_unityFontStyleAndWeight.value;
+            if (m_unityOverflowClipBoxSet) c.unityOverflowClipBox = m_unityOverflowClipBox.keyword == StyleKeyword.Initial ? i.unityOverflowClipBox : m_unityOverflowClipBox.value;
             if (m_unityParagraphSpacingSet) c.unityParagraphSpacing = m_unityParagraphSpacing.keyword == StyleKeyword.Initial ? i.unityParagraphSpacing : UaToLength(m_unityParagraphSpacing);
             if (m_unitySliceBottomSet) c.unitySliceBottom = m_unitySliceBottom.keyword == StyleKeyword.Initial ? i.unitySliceBottom : m_unitySliceBottom.value;
             if (m_unitySliceLeftSet) c.unitySliceLeft = m_unitySliceLeft.keyword == StyleKeyword.Initial ? i.unitySliceLeft : m_unitySliceLeft.value;
             if (m_unitySliceRightSet) c.unitySliceRight = m_unitySliceRight.keyword == StyleKeyword.Initial ? i.unitySliceRight : m_unitySliceRight.value;
             if (m_unitySliceScaleSet) c.unitySliceScale = m_unitySliceScale.keyword == StyleKeyword.Initial ? i.unitySliceScale : m_unitySliceScale.value;
             if (m_unitySliceTopSet) c.unitySliceTop = m_unitySliceTop.keyword == StyleKeyword.Initial ? i.unitySliceTop : m_unitySliceTop.value;
-            if (m_unitySliceTypeSet) c.unitySliceType = m_unitySliceType.keyword == StyleKeyword.Initial ? i.unitySliceType : (SliceType)(int)(object)m_unitySliceType.value;
-            if (m_unityTextAlignSet) c.unityTextAlign = m_unityTextAlign.keyword == StyleKeyword.Initial ? i.unityTextAlign : (TextAnchor)(int)(object)m_unityTextAlign.value;
-            if (m_unityTextGeneratorSet) c.unityTextGenerator = m_unityTextGenerator.keyword == StyleKeyword.Initial ? i.unityTextGenerator : (TextGeneratorType)(int)(object)m_unityTextGenerator.value;
+            if (m_unitySliceTypeSet) c.unitySliceType = m_unitySliceType.keyword == StyleKeyword.Initial ? i.unitySliceType : m_unitySliceType.value;
+            if (m_unityTextAlignSet) c.unityTextAlign = m_unityTextAlign.keyword == StyleKeyword.Initial ? i.unityTextAlign : m_unityTextAlign.value;
+            if (m_unityTextGeneratorSet) c.unityTextGenerator = m_unityTextGenerator.keyword == StyleKeyword.Initial ? i.unityTextGenerator : m_unityTextGenerator.value;
             if (m_unityTextOutlineColorSet) c.unityTextOutlineColor = m_unityTextOutlineColor.keyword == StyleKeyword.Initial ? i.unityTextOutlineColor : m_unityTextOutlineColor.value;
             if (m_unityTextOutlineWidthSet) c.unityTextOutlineWidth = m_unityTextOutlineWidth.keyword == StyleKeyword.Initial ? i.unityTextOutlineWidth : m_unityTextOutlineWidth.value;
-            if (m_unityTextOverflowPositionSet) c.unityTextOverflowPosition = m_unityTextOverflowPosition.keyword == StyleKeyword.Initial ? i.unityTextOverflowPosition : (TextOverflowPosition)(int)(object)m_unityTextOverflowPosition.value;
-            if (m_visibilitySet) c.visibility = m_visibility.keyword == StyleKeyword.Initial ? i.visibility : (Visibility)(int)(object)m_visibility.value;
-            if (m_whiteSpaceSet) c.whiteSpace = m_whiteSpace.keyword == StyleKeyword.Initial ? i.whiteSpace : (WhiteSpace)(int)(object)m_whiteSpace.value;
+            if (m_unityTextOverflowPositionSet) c.unityTextOverflowPosition = m_unityTextOverflowPosition.keyword == StyleKeyword.Initial ? i.unityTextOverflowPosition : m_unityTextOverflowPosition.value;
+            if (m_visibilitySet) c.visibility = m_visibility.keyword == StyleKeyword.Initial ? i.visibility : m_visibility.value;
+            if (m_whiteSpaceSet) c.whiteSpace = m_whiteSpace.keyword == StyleKeyword.Initial ? i.whiteSpace : m_whiteSpace.value;
             if (m_widthSet) c.width = m_width.keyword == StyleKeyword.Initial ? i.width : UaToLength(m_width);
             if (m_wordSpacingSet) c.wordSpacing = m_wordSpacing.keyword == StyleKeyword.Initial ? i.wordSpacing : UaToLength(m_wordSpacing);
         }

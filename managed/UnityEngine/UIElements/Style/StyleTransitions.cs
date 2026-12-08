@@ -37,6 +37,7 @@ namespace Unbound.UIElements
             /// <summary>Whether two values count as the same: floats, lengths and colours within
             /// Mathf.Approximately, everything else by equality.</summary>
             internal Func<object, object, bool> same;
+            internal Func<ComputedValues, ComputedValues, bool> sameIn;
             internal LengthBasis basis;
             /// <summary>Added to the element's usage hints when a transition of this property starts.</summary>
             internal UsageHints hint;
@@ -71,8 +72,19 @@ namespace Unbound.UIElements
 
         static Property P<T>(string name, Func<ComputedValues, T> get, Action<ComputedValues, T> set, Func<T, T, float, T> lerp,
             LengthBasis basis = LengthBasis.None, UsageHints hint = UsageHints.None)
-            => new Property { name = name, type = typeof(T), id = StyleProperties.IdOf(name), get = s => get(s), set = (s, v) => set(s, (T)v),
-                interpolate = (a, b, t) => lerp((T)a, (T)b, t), same = Same<T>(), basis = basis, hint = hint };
+        {
+            var sameTyped = SameTyped<T>();
+            return new Property { name = name, type = typeof(T), id = StyleProperties.IdOf(name), get = s => get(s), set = (s, v) => set(s, (T)v),
+                interpolate = (a, b, t) => lerp((T)a, (T)b, t), same = Same<T>(), sameIn = (a, b) => sameTyped(get(a), get(b)), basis = basis, hint = hint };
+        }
+        static Func<T, T, bool> SameTyped<T>()
+        {
+            if (typeof(T) == typeof(float)) return (Func<T, T, bool>)(object)(Func<float, float, bool>)Mathf.Approximately;
+            if (typeof(T) == typeof(Length)) return (Func<T, T, bool>)(object)(Func<Length, Length, bool>)((a, b) => a.unit == b.unit && Mathf.Approximately(a.value, b.value));
+            if (typeof(T) == typeof(Color)) return (Func<T, T, bool>)(object)(Func<Color, Color, bool>)((c, d) => Mathf.Approximately(c.r, d.r) && Mathf.Approximately(c.g, d.g) && Mathf.Approximately(c.b, d.b) && Mathf.Approximately(c.a, d.a));
+            var comparer = EqualityComparer<T>.Default;
+            return (a, b) => comparer.Equals(a, b);
+        }
         static Func<object, object, bool> Same<T>()
         {
             if (typeof(T) == typeof(float)) return (a, b) => Mathf.Approximately((float)a, (float)b);
@@ -226,17 +238,54 @@ namespace Unbound.UIElements
             SameList(a.transitionProperty, b.transitionProperty) && SameList(a.transitionDuration, b.transitionDuration) && SameList(a.transitionDelay, b.transitionDelay);
         static bool HasTransitions(ComputedValues style)
         {
+            if (!HasPositiveDuration(style)) return false;
             foreach (var p in properties) if (TransitionOf(style, p, out _, out _, out _)) return true;
+            return false;
+        }
+        /// <summary>Quick check whether any transition entry can produce a positive combined
+        /// duration+delay, avoiding per-property scanning for the common zero-duration default.</summary>
+        internal static bool HasPositiveDuration(ComputedValues style)
+        {
+            var props = style.transitionProperty;
+            if (props == null || props.Count == 0) return false;
+            var durs = style.transitionDuration;
+            var dels = style.transitionDelay;
+            var init = ComputedValues.Initial;
+            if (ReferenceEquals(durs, init.transitionDuration) && ReferenceEquals(dels, init.transitionDelay)) return false;
+            for (int i = 0; i < props.Count; i++)
+            {
+                int dur = Milliseconds(At(durs, i, new TimeValue(0)));
+                int del = Milliseconds(At(dels, i, new TimeValue(0)));
+                if (Math.Max(dur, 0) + del > 0) return true;
+            }
             return false;
         }
         static bool IsTransitionTiming(StylePropertyId id) => id == StylePropertyId.TransitionProperty || id == StylePropertyId.TransitionDuration
             || id == StylePropertyId.TransitionDelay || id == StylePropertyId.TransitionTimingFunction || id == StylePropertyId.Transition;
 
+        static readonly List<Property> s_OrderedScratch = new List<Property>(77);
+        static readonly HashSet<StylePropertyId> s_SelectedScratch = new HashSet<StylePropertyId>();
+        static bool s_Reconciling;
+
         internal ComputedValues Reconcile(ComputedValues next, StylePropertyId? inlineProperty = null)
         {
-            var oldTarget = target;
+            bool positive = HasPositiveDuration(next);
+            if (!positive && running.Count == 0 && completed.Count == 0 && pending.Count == 0)
+            {
+                var prevTarget = target;
+                target = next;
+                if (prevTarget != null && !ReferenceEquals(prevTarget, owner.computedValues) && !ReferenceEquals(prevTarget, next))
+                    ComputedValues.Return(prevTarget);
+                return next;
+            }
+            var oldTarget = target ?? (owner.styleInitialized ? owner.computedValues : null);
+            var oldTargetOwned = target;
             target = next.Clone();
-            if (!owner.styleInitialized || owner.elementPanel == null) return next;
+            if (!owner.styleInitialized || owner.elementPanel == null)
+            {
+                if (oldTargetOwned != null && !ReferenceEquals(oldTargetOwned, owner.computedValues)) ComputedValues.Return(oldTargetOwned);
+                return next;
+            }
             long now = Panel.TimeSinceStartupMs();
             var presented = owner.computedValues;
             // A changed transition list cancels the animations it no longer has a transition for:
@@ -246,44 +295,91 @@ namespace Unbound.UIElements
             bool inlineTiming = inlineProperty.HasValue && IsTransitionTiming(inlineProperty.Value);
             if (listChanged && (counts.runningAnimationCount > 0 || inlineTiming && counts.completedAnimationCount > 0))
                 CancelUntransitioned(next, inlineProperty.HasValue ? now : (long?)null);
-            var ordered = new List<Property>();
-            var selected = new HashSet<StylePropertyId>();
-            if (next.transitionProperty != null)
-                for (int i = next.transitionProperty.Count - 1; i >= 0; i--)
-                    foreach (var p in properties)
-                        if (Matches(next.transitionProperty[i].id, p) && selected.Add(p.id)) ordered.Add(p);
-            foreach (var a in running.Values) if (selected.Add(a.property.id)) ordered.Add(a.property);
-            bool? hasTransitions = null;
-            foreach (var p in ordered)
+            List<Property> ordered;
+            HashSet<StylePropertyId> selected;
+            bool useScratch = !s_Reconciling;
+            if (useScratch)
             {
-                running.TryGetValue(p.id, out var previous);
-                if (!TransitionOf(next, p, out int index, out int duration, out int delay))
-                {
-                    // An animation without a transition here (one the animation interface started)
-                    // shows its value again only while the style has transitions; otherwise the
-                    // style's own value shows until the next animation update.
-                    if (previous != null && (hasTransitions ??= HasTransitions(next))) p.set(next, previous.current);
-                    continue;
-                }
-                var end = p.get(next);
-                // An unchanged target on a later style pass does not create a second animation.
-                if (previous == null && oldTarget != null && p.same(p.get(oldTarget), end)) continue;
-                var easing = TransitionEasing.Curve(At(next.transitionTimingFunction, index, new EasingFunction(EasingMode.Ease)).mode);
-                long cancelTime = inlineProperty.HasValue || previous == null ? now : previous.sampled;
-                var outcome = Start(p, p.interpolate, p.get(presented), end, duration, delay, easing, now, cancelTime);
-                if (outcome == Outcome.Started)
-                {
-                    owner.usageHints |= p.hint;
-                    p.set(next, running[p.id].current);
-                }
-                // Native inline writes of the current destination apply that value even when the
-                // existing animation continues. Unrelated inline properties keep it sampled.
-                else if (outcome == Outcome.Kept) { if (inlineProperty != p.id) p.set(next, p.get(presented)); }
-                else if (running.TryGetValue(p.id, out var kept)) p.set(next, kept.current);
+                s_Reconciling = true;
+                ordered = s_OrderedScratch;
+                selected = s_SelectedScratch;
+                ordered.Clear();
+                selected.Clear();
             }
-            if (active)
-                foreach (var p in properties)
-                    if (pending.ContainsKey(p.id)) owner.elementPanel.UaRegisterTransition(this, p.type);
+            else
+            {
+                ordered = new List<Property>();
+                selected = new HashSet<StylePropertyId>();
+            }
+            try
+            {
+                if (positive && next.transitionProperty != null)
+                {
+                    for (int i = next.transitionProperty.Count - 1; i >= 0; i--)
+                    {
+                        var matchId = next.transitionProperty[i].id;
+                        if (byId.TryGetValue(matchId, out var direct))
+                        {
+                            if (selected.Add(direct.id)) ordered.Add(direct);
+                        }
+                        else
+                        {
+                            for (int pi = 0; pi < properties.Length; pi++)
+                            {
+                                var p = properties[pi];
+                                if (Matches(matchId, p) && selected.Add(p.id)) ordered.Add(p);
+                            }
+                        }
+                    }
+                }
+                foreach (var a in running.Values) if (selected.Add(a.property.id)) ordered.Add(a.property);
+                bool? hasTransitions = null;
+                for (int oi = 0; oi < ordered.Count; oi++)
+                {
+                    var p = ordered[oi];
+                    running.TryGetValue(p.id, out var previous);
+                    if (!TransitionOf(next, p, out int index, out int duration, out int delay))
+                    {
+                        // An animation without a transition here (one the animation interface started)
+                        // shows its value again only while the style has transitions; otherwise the
+                        // style's own value shows until the next animation update.
+                        if (previous != null && (hasTransitions ??= HasTransitions(next))) p.set(next, previous.current);
+                        continue;
+                    }
+                    // An unchanged target on a later style pass does not create a second animation.
+                    if (previous == null && oldTarget != null && p.sameIn(oldTarget, next)) continue;
+                    var end = p.get(next);
+                    var easing = TransitionEasing.Curve(At(next.transitionTimingFunction, index, new EasingFunction(EasingMode.Ease)).mode);
+                    long cancelTime = inlineProperty.HasValue || previous == null ? now : previous.sampled;
+                    var outcome = Start(p, p.interpolate, p.get(presented), end, duration, delay, easing, now, cancelTime);
+                    if (outcome == Outcome.Started)
+                    {
+                        owner.usageHints |= p.hint;
+                        p.set(next, running[p.id].current);
+                    }
+                    // Native inline writes of the current destination apply that value even when the
+                    // existing animation continues. Unrelated inline properties keep it sampled.
+                    else if (outcome == Outcome.Kept) { if (inlineProperty != p.id) p.set(next, p.get(presented)); }
+                    else if (running.TryGetValue(p.id, out var kept)) p.set(next, kept.current);
+                }
+                if (active)
+                    for (int pi = 0; pi < properties.Length; pi++)
+                    {
+                        var p = properties[pi];
+                        if (pending.ContainsKey(p.id)) owner.elementPanel.UaRegisterTransition(this, p.type);
+                    }
+            }
+            finally
+            {
+                if (useScratch)
+                {
+                    ordered.Clear();
+                    selected.Clear();
+                    s_Reconciling = false;
+                }
+                if (oldTargetOwned != null && !ReferenceEquals(oldTargetOwned, owner.computedValues))
+                    ComputedValues.Return(oldTargetOwned);
+            }
             return next;
         }
 
@@ -470,7 +566,7 @@ namespace Unbound.UIElements
         {
             var panel = owner.elementPanel;
             bool send = sendEvents || panel?.uaUpdatingTransitions == true;
-            if (!sendEvents) panel?.uaTransitionUpdates.Remove(this);
+            if (!sendEvents) panel?.UaUnregisterTransition(this);
             var style = owner.computedValues.Clone();
             foreach (var a in running.Values)
             {
@@ -611,12 +707,14 @@ namespace Unbound.UIElements
                 owner.UaInstallAnimatedStyle(style);
             }
         }
-        internal static bool InheritedChanged(ComputedValues a, ComputedValues b)
-        {
-            foreach (var p in properties)
-                if (StyleProperties.Inherited.Contains(p.id) && !Equals(p.get(a), p.get(b))) return true;
-            return false;
-        }
+        internal static bool InheritedChanged(ComputedValues a, ComputedValues b) =>
+            a.color != b.color || a.fontSize != b.fontSize || a.letterSpacing != b.letterSpacing
+            || a.textShadow != b.textShadow || a.unityEditorTextRenderingMode != b.unityEditorTextRenderingMode
+            || a.unityFont != b.unityFont || a.unityFontDefinition != b.unityFontDefinition
+            || a.unityFontStyleAndWeight != b.unityFontStyleAndWeight || a.unityParagraphSpacing != b.unityParagraphSpacing
+            || a.unityTextAlign != b.unityTextAlign || a.unityTextGenerator != b.unityTextGenerator
+            || a.unityTextOutlineColor != b.unityTextOutlineColor || a.unityTextOutlineWidth != b.unityTextOutlineWidth
+            || a.visibility != b.visibility || a.whiteSpace != b.whiteSpace || a.wordSpacing != b.wordSpacing;
         internal void FreezeEvents(Type type)
         {
             if (pending.Count == 0) return;
