@@ -2612,6 +2612,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn vulkan_multisample_color_has_only_requested_shader_access() {
+        let _gpu_lock = crate::render::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -3438,6 +3439,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn metal_sampler_permits_anisotropic_nearest_mip_without_lod_bias() {
+        let _gpu_lock = crate::render::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -4016,6 +4018,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn metal_packed_wgpu_validation_rejects_mismatched_copies_resolves_and_pipelines() {
+        let _gpu_lock = crate::render::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()

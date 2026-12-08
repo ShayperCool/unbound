@@ -22,6 +22,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(test)]
+pub(crate) fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    // Serialize real GPU device creation and teardown across unit test threads so NVIDIA's
+    // Vulkan and OpenGL/EGL drivers are never initialized concurrently in the same process.
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Vertical sync presentation policy for the window surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentMode {

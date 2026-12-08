@@ -3139,6 +3139,7 @@ mod tests {
     }
     #[test]
     fn depth_stencil_publication_copies_stencil_and_retires_in_flight_views() {
+        let _gpu_lock = crate::render::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -3281,6 +3282,7 @@ mod tests {
 
     #[test]
     fn owned_image_capabilities_preserve_import_and_initialization_contracts() {
+        let _gpu_lock = crate::render::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()

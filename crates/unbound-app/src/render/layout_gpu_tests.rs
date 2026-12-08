@@ -104,6 +104,7 @@ const SHADER: &str = r#"
 /// nothing fails validation.
 #[test]
 fn a_layout_without_the_main_group_draws_beside_one_with_it() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let devices = devices();
     if devices.is_empty() {
         eprintln!("skipped: no GPU adapter");
@@ -335,6 +336,7 @@ fn draw_beside(device: &wgpu::Device, queue: &wgpu::Queue) -> [u8; 4] {
 
 #[test]
 fn native_tessellation_runs_on_vulkan_and_opengl() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let hlsl = r#"
 #pragma target 4.6
 #pragma vertex vert
@@ -527,6 +529,7 @@ float4 frag(d2f i) : SV_Target { return i.col; }
 /// `Hidden/ProbeVolume/VoxelizeScene` and `tests/projects/uavtextures` channel widening).
 #[test]
 fn native_geometry_stage_specializes_uav_storage_textures_and_widens_channels() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let hlsl = r#"
 #pragma vertex vert
 #pragma geometry geom

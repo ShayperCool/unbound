@@ -10236,11 +10236,7 @@ mod tests {
     }
 
     fn test_renderer() -> Option<(UnityRenderer, std::sync::MutexGuard<'static, ()>)> {
-        // Serialize GPU device creation across executor tests and stick to PRIMARY backends
-        // (Vulkan/Metal) so parallel test threads do not initialize EGL/GLX concurrently with
-        // dedicated GL backend tests.
-        static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
-        let guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::render::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()

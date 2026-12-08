@@ -552,6 +552,7 @@ mod tests {
 
     #[test]
     fn metal_device_records_positive_gpu_frame_time() {
+        let _gpu_lock = crate::render::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
@@ -604,6 +605,7 @@ mod tests {
 
     #[test]
     fn metal_fence_signaler_advances_completed_sequence_in_order() {
+        let _gpu_lock = crate::render::gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::METAL,
             ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()

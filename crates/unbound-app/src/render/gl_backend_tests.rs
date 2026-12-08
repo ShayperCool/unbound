@@ -280,6 +280,7 @@ fn sampled<'a>(view: &'a wgpu::TextureView, sampler: &'a wgpu::Sampler) -> Sourc
 
 #[test]
 fn an_srgb_view_of_a_linear_texture_encodes_what_it_renders() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, queue)) = gl_device() else {
         return;
     };
@@ -314,6 +315,7 @@ fn an_srgb_view_of_a_linear_texture_encodes_what_it_renders() {
 
 #[test]
 fn a_view_of_one_layer_samples_that_layer() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, queue)) = gl_device() else {
         return;
     };
@@ -362,6 +364,7 @@ fn a_view_of_one_layer_samples_that_layer() {
 /// `Camera.RenderToCubemap`, reflection probes and `Cubemap.GetPixels` do both.
 #[test]
 fn each_face_of_a_cube_is_drawn_and_read() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, queue)) = gl_device() else {
         return;
     };
@@ -509,6 +512,7 @@ fn each_face_of_a_cube_is_drawn_and_read() {
 /// depth range): the first texel of each slice read, in the buffer's order.
 #[test]
 fn slices_of_a_volume_are_read_from_any_first_slice() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, queue)) = gl_device() else {
         return;
     };
@@ -589,6 +593,7 @@ fn slices_of_a_volume_are_read_from_any_first_slice() {
 /// it.
 #[test]
 fn kernels_store_into_desktop_opengl_image_formats() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, queue)) = gl_device() else {
         return;
     };
@@ -702,6 +707,7 @@ fn kernels_store_into_desktop_opengl_image_formats() {
 /// texture is `R8G8B8A8_SNorm`): negative values are kept.
 #[test]
 fn a_signed_normalized_target_keeps_negative_values() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, queue)) = gl_device() else {
         return;
     };
@@ -753,6 +759,7 @@ fn a_signed_normalized_target_keeps_negative_values() {
 
 #[test]
 fn a_sampled_multisampled_texture_renders_resolves_and_is_read() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, queue)) = gl_device() else {
         return;
     };
@@ -850,6 +857,7 @@ fn a_sampled_multisampled_texture_renders_resolves_and_is_read() {
 
 #[test]
 fn a_drawn_only_texture_with_view_formats_is_a_texture() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, _queue)) = gl_device() else {
         return;
     };
@@ -880,6 +888,7 @@ fn a_drawn_only_texture_with_view_formats_is_a_texture() {
 
 #[test]
 fn a_context_current_before_the_backend_works_is_current_after() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, _queue)) = gl_device() else {
         return;
     };
@@ -938,6 +947,7 @@ fn a_context_current_before_the_backend_works_is_current_after() {
 
 #[test]
 fn the_sampler_lod_bias_selects_a_coarser_level() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, queue)) = gl_device() else {
         return;
     };
@@ -995,6 +1005,7 @@ fn the_sampler_lod_bias_selects_a_coarser_level() {
 
 #[test]
 fn a_stage_binds_the_contexts_texture_units() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, queue)) = gl_device() else {
         return;
     };
@@ -1155,6 +1166,7 @@ fn a_stage_binds_the_contexts_texture_units() {
 /// and the zero-option path remain valid whether or not that capability is present.
 #[test]
 fn native_mirror_clamp_follows_opengl_support() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, _queue)) = gl_device() else {
         return;
     };
@@ -1195,6 +1207,7 @@ fn native_mirror_clamp_follows_opengl_support() {
 /// deadlock against concurrent submissions/allocations from another thread.
 #[test]
 fn gles_context_pinning_handles_nesting_foreign_context_unwind_and_concurrency() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     use std::sync::Arc;
 
     let Some((device, queue)) = gl_device() else {
@@ -1439,6 +1452,7 @@ fn gles_context_pinning_handles_nesting_foreign_context_unwind_and_concurrency()
 
 #[test]
 fn alpha8_r8unorm_swizzle_samples_zero_rgb_and_preserves_mip_base() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     fn run_on_backend(backends: wgpu::Backends, label: &str) {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
@@ -1608,6 +1622,7 @@ fn alpha8_r8unorm_swizzle_samples_zero_rgb_and_preserves_mip_base() {
 
 #[test]
 fn conservative_raster_lights_subpixel_triangle_and_resets_state() {
+    let _gpu_lock = crate::render::gpu_test_lock();
     let Some((device, queue)) = gl_device() else {
         return;
     };
