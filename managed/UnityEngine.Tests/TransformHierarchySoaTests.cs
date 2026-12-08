@@ -399,19 +399,21 @@ namespace UnityEngine.Tests
         [Fact]
         public void ReparentingDescendantDuringOnDestroyLeavesNoGhostNativeSlot()
         {
-            var victimRoot = new GameObject("victimRoot");
+            var grandParent = new GameObject("grandParent");
+            var victimParent = new GameObject("victimParent");
             var child = new GameObject("victimChild");
             var otherRoot = new GameObject("otherRoot");
             try
             {
-                child.transform.SetParent(victimRoot.transform, false);
+                victimParent.transform.SetParent(grandParent.transform, false);
+                child.transform.SetParent(victimParent.transform, false);
                 var hook = child.AddComponent<ReparentOnDestroy>();
                 hook.TargetParent = otherRoot.transform;
 
                 var otherHeader = otherRoot.transform.m_Header;
                 Assert.Equal(1u, otherHeader->LiveCount);
 
-                Object.DestroyImmediate(victimRoot);
+                Object.DestroyImmediate(victimParent);
 
                 // `child` was reparented to `otherRoot` in OnDestroy, then destroyed by DestroyGameObject.
                 // `ReleaseHierarchyStorage` must have tombstoned its slot so `otherRoot` has LiveCount == 1.
@@ -419,8 +421,82 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                if (victimRoot) Object.DestroyImmediate(victimRoot);
-                if (otherRoot) Object.DestroyImmediate(otherRoot);
+                if (otherRoot)
+                {
+                    otherRoot.transform.m_Children.Clear();
+                    Object.DestroyImmediate(otherRoot);
+                }
+                if (grandParent) Object.DestroyImmediate(grandParent);
+            }
+        }
+
+        [Fact]
+        public void ChainedWriteJobsSharingHierarchyAndEarlyCompleteDeliverAllListenersAndSyncRectSetters()
+        {
+            var rootGo = new GameObject("sharedRoot");
+            var childRectGo = new GameObject("sharedChildRect");
+            var unrelatedRectGo = new GameObject("unrelatedRect");
+            try
+            {
+                var root = rootGo.transform;
+                var childRect = childRectGo.AddComponent<RectTransform>();
+                var unrelatedRect = unrelatedRectGo.AddComponent<RectTransform>();
+                childRect.SetParent(root, false);
+                root.localPosition = new Vector3(1f, 0f, 0f);
+                childRect.anchoredPosition = new Vector2(2f, 3f);
+
+                // 1. Two chained write jobs on different TransformAccessArrays sharing hierarchy H.
+                using var arr1 = new TransformAccessArray(new Transform[] { root });
+                using var arr2 = new TransformAccessArray(new Transform[] { childRect });
+                var h1 = new WriteJob { Offset = 4f }.Schedule(arr1);
+                var h2 = new WriteJob { Offset = 6f }.Schedule(arr2, h1);
+                h2.Complete();
+
+                Assert.Equal(5f, root.localPosition.x, 4);
+                Assert.Equal(8f, childRect.anchoredPosition.x, 4);
+                Assert.Equal(0u, root.m_Header->Flags & TransformHierarchyHeader.HierarchyFlagJobWritten);
+                Assert.Equal(0u, root.m_Header->NodeFlags[root.m_Slot] & TransformHierarchyHeader.NodeFlagJobWritten);
+                Assert.Equal(0u, root.m_Header->NodeFlags[childRect.m_Slot] & TransformHierarchyHeader.NodeFlagJobWritten);
+
+                // 2. Completing write job before dependent read-only job defers listener delivery until
+                //    read-only finishes, and RectTransform on unrelated hierarchy sees main-thread edits.
+                unrelatedRect.anchoredPosition = new Vector2(10f, 20f);
+                using var unrelatedReadArr = new TransformAccessArray(new Transform[] { unrelatedRect });
+                using var sharedReadArr = new TransformAccessArray(new Transform[] { root, childRect });
+                using var outUnrelated = new NativeArray<Vector3>(1, Allocator.TempJob);
+                using var outShared = new NativeArray<Vector3>(2, Allocator.TempJob);
+
+                var wh = new WriteJob { Offset = 2f }.Schedule(arr2);
+                var rhShared = new ReadJob { Positions = outShared }.ScheduleReadOnly(sharedReadArr, 1, wh);
+                var rhUnrelated = new ReadJob { Positions = outUnrelated }.ScheduleReadOnly(unrelatedReadArr, 1, wh);
+                wh.Complete();
+                rhShared.Complete();
+                rhUnrelated.Complete();
+
+                Assert.Equal(new Vector3(10f, 20f, 0f), outUnrelated[0]);
+                Assert.Equal(new Vector3(15f, 3f, 0f), outShared[1]);
+                Assert.Equal(10f, childRect.anchoredPosition.x, 4);
+
+                // 3. RectTransform layout setter (sizeDelta) syncs pending write jobs BEFORE mutating m_SizeDelta.
+                childRect.anchorMin = new Vector2(0f, 0f);
+                childRect.anchorMax = new Vector2(1f, 1f);
+                childRect.pivot = new Vector2(0.5f, 0.5f);
+                var parentRect = rootGo.AddComponent<RectTransform>();
+                parentRect.sizeDelta = new Vector2(100f, 100f);
+                childRect.anchoredPosition = new Vector2(5f, 0f);
+
+                using var arrChild = new TransformAccessArray(new Transform[] { childRect });
+                var j = new WriteJob { Offset = 7f }.Schedule(arrChild);
+                // Mutating parentRect.sizeDelta must call SyncJobs() BEFORE changing m_SizeDelta so
+                // childRect.OnJobWriteComplete recovers anchoredPosition = (12, 0) against old parent size.
+                parentRect.sizeDelta = new Vector2(200f, 100f);
+                j.Complete();
+                Assert.Equal(12f, childRect.anchoredPosition.x, 4);
+            }
+            finally
+            {
+                if (rootGo) Object.DestroyImmediate(rootGo);
+                if (unrelatedRectGo) Object.DestroyImmediate(unrelatedRectGo);
             }
         }
     }

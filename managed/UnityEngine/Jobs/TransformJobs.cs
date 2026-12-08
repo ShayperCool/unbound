@@ -817,8 +817,12 @@ namespace Unbound.Runtime.Jobs
             }
         }
 
+        static readonly object s_PendingListenerLock = new object();
+        static readonly List<IntPtr> s_PendingListenerSnapshots = new List<IntPtr>();
+        static int s_HasPendingListeners;
+
         /// <summary>Releases a transform job's reference to its snapshot and delivers any pending
-        /// managed listeners on the main thread when the job is synced.</summary>
+        /// managed listeners on the main thread once all active transform jobs have drained.</summary>
         internal static void ReleaseJobData(IntPtr jobData)
         {
             if (jobData == IntPtr.Zero) return;
@@ -826,37 +830,121 @@ namespace Unbound.Runtime.Jobs
             if (header == null || header->Magic != Magic) return;
 
             int isReadOnly = *(int*)((byte*)jobData + IntPtr.Size);
-            if (isReadOnly == 0 && header->TransformsHandle != IntPtr.Zero)
+            bool hasWriteListeners = isReadOnly == 0 && header->TransformsHandle != IntPtr.Zero;
+
+            if (JobSystem.TransformJobsPending)
             {
-                var handle = GCHandle.FromIntPtr(header->TransformsHandle);
-                if (handle.IsAllocated && handle.Target is UnityEngine.Transform[] snapTransforms)
-                    NotifyPostJobListeners(snapTransforms);
+                // Keep this write job's snapshot alive until the last pending transform job drains
+                // so we never mutate slab flags/LocalPos or clear HierarchyFlagJobWritten while
+                // dependent transform jobs are still running on workers.
+                if (hasWriteListeners)
+                {
+                    lock (s_PendingListenerLock)
+                    {
+                        s_PendingListenerSnapshots.Add(jobData);
+                        Volatile.Write(ref s_HasPendingListeners, 1);
+                    }
+                    return;
+                }
+                if (Interlocked.Decrement(ref header->RefCount) == 0)
+                    FreeSnapshot(header);
+                return;
             }
 
-            if (Interlocked.Decrement(ref header->RefCount) == 0)
-                FreeSnapshot(header);
+            List<IntPtr> queued = null;
+            if (Volatile.Read(ref s_HasPendingListeners) != 0)
+            {
+                lock (s_PendingListenerLock)
+                {
+                    if (s_PendingListenerSnapshots.Count > 0)
+                    {
+                        queued = new List<IntPtr>(s_PendingListenerSnapshots);
+                        s_PendingListenerSnapshots.Clear();
+                    }
+                    Volatile.Write(ref s_HasPendingListeners, 0);
+                }
+            }
+
+            try
+            {
+                if (queued != null || hasWriteListeners)
+                {
+                    bool dispatch = ObjectDispatch.HasTransformTracking;
+                    bool motion = FrameBuilder.IsMotionSeeded;
+
+                    // Pass 1: clear per-node NodeFlagJobWritten and deliver per-node managed listeners
+                    // across all drained write snapshots (in completion order) before clearing
+                    // HierarchyFlagJobWritten so chained write jobs sharing a hierarchy never drop each
+                    // other's notifications.
+                    if (queued != null)
+                    {
+                        for (int q = 0; q < queued.Count; q++)
+                            DeliverWriteSnapshotPass1(queued[q], dispatch, motion);
+                    }
+                    if (hasWriteListeners)
+                        DeliverWriteSnapshotPass1(jobData, dispatch, motion);
+
+                    // Pass 2: clear HierarchyFlagJobWritten once all drained snapshots' nodes are synced.
+                    if (queued != null)
+                    {
+                        for (int q = 0; q < queued.Count; q++)
+                            ClearWriteSnapshotHierarchyFlags(queued[q]);
+                    }
+                    if (hasWriteListeners)
+                        ClearWriteSnapshotHierarchyFlags(jobData);
+                }
+            }
+            finally
+            {
+                if (queued != null)
+                {
+                    for (int q = 0; q < queued.Count; q++)
+                    {
+                        var qHeader = *(SnapshotHeader**)queued[q];
+                        if (qHeader != null && qHeader->Magic == Magic
+                            && Interlocked.Decrement(ref qHeader->RefCount) == 0)
+                            FreeSnapshot(qHeader);
+                    }
+                }
+                if (Interlocked.Decrement(ref header->RefCount) == 0)
+                    FreeSnapshot(header);
+            }
         }
 
-        static void NotifyPostJobListeners(UnityEngine.Transform[] transforms)
+        static UnityEngine.Transform[] SnapshotTransformsOf(IntPtr jobData)
         {
-            bool dispatch = ObjectDispatch.HasTransformTracking;
-            bool motion = FrameBuilder.IsMotionSeeded;
+            var header = *(SnapshotHeader**)jobData;
+            if (header == null || header->Magic != Magic || header->TransformsHandle == IntPtr.Zero)
+                return null;
+            var handle = GCHandle.FromIntPtr(header->TransformsHandle);
+            return handle.IsAllocated ? handle.Target as UnityEngine.Transform[] : null;
+        }
+
+        static void DeliverWriteSnapshotPass1(IntPtr jobData, bool dispatch, bool motion)
+        {
+            var transforms = SnapshotTransformsOf(jobData);
+            if (transforms == null) return;
             for (int i = 0; i < transforms.Length; i++)
             {
                 var t = transforms[i];
                 if ((object)t == null || t.m_Destroyed || t.m_Header == null) continue;
                 var h = t.m_Header;
-                if ((Volatile.Read(ref h->Flags) & TransformHierarchyHeader.HierarchyFlagJobWritten) == 0) continue;
                 int slot = t.m_Slot;
-                if ((Volatile.Read(ref h->NodeFlags[slot]) & TransformHierarchyHeader.NodeFlagJobWritten) == 0) continue;
-                Interlocked.And(ref h->NodeFlags[slot], ~TransformHierarchyHeader.NodeFlagJobWritten);
+                if ((h->NodeFlags[slot] & TransformHierarchyHeader.NodeFlagJobWritten) == 0) continue;
+                h->NodeFlags[slot] &= ~TransformHierarchyHeader.NodeFlagJobWritten;
                 t.OnJobWriteComplete(dispatch, motion);
             }
+        }
+
+        static void ClearWriteSnapshotHierarchyFlags(IntPtr jobData)
+        {
+            var transforms = SnapshotTransformsOf(jobData);
+            if (transforms == null) return;
             for (int i = 0; i < transforms.Length; i++)
             {
                 var t = transforms[i];
                 if ((object)t != null && !t.m_Destroyed && t.m_Header != null)
-                    Interlocked.And(ref t.m_Header->Flags, ~TransformHierarchyHeader.HierarchyFlagJobWritten);
+                    t.m_Header->Flags &= ~TransformHierarchyHeader.HierarchyFlagJobWritten;
             }
         }
 

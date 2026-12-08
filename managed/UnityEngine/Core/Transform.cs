@@ -751,6 +751,7 @@ namespace UnityEngine
             if (h != null)
             {
                 bool hasRect = (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0;
+                if (this is RectTransform) SyncRectLocalPositionToHeader();
                 if (m_Children.Count == 0)
                 {
                     h->NodeFlags[m_Slot] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
@@ -803,6 +804,7 @@ namespace UnityEngine
             if (h != null)
             {
                 bool hasRect = (h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0;
+                if (this is RectTransform) SyncRectLocalPositionToHeader();
                 if (m_Children.Count == 0)
                 {
                     h->NodeFlags[m_Slot] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
@@ -838,6 +840,7 @@ namespace UnityEngine
             var h = m_Header;
             if (h != null)
             {
+                if (this is RectTransform) SyncRectLocalPositionToHeader();
                 h->NodeFlags[m_Slot] |= TransformHierarchyHeader.NodeFlagWorldDirty | TransformHierarchyHeader.NodeFlagHasChanged;
                 h->Versions[m_Slot]++;
                 if (poseChanged) h->PoseVersions[m_Slot]++;

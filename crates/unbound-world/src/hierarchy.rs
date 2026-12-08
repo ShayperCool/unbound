@@ -12,6 +12,7 @@ pub const NODE_FLAG_HAS_CHANGED: u32 = 1 << 1;
 pub const NODE_FLAG_IS_RECT: u32 = 1 << 2;
 pub const NODE_FLAG_ALIVE: u32 = 1 << 3;
 pub const NODE_FLAG_HAS_CHILDREN: u32 = 1 << 4;
+pub const NODE_FLAG_JOB_WRITTEN: u32 = 1 << 5;
 
 // Per-hierarchy flags stored in `TransformHierarchyHeader::flags`.
 pub const HIERARCHY_FLAG_DIRTY: u32 = 1 << 0;

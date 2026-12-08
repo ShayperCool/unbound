@@ -93,7 +93,7 @@ namespace Unbound.Runtime
         static volatile bool s_HasFallbackHeaders;
         // Root headers enqueued by GC finalizers of abandoned Transforms, drained safely on the main thread.
         static readonly ConcurrentQueue<nint> s_LeakedHeaders = new ConcurrentQueue<nint>();
-        static volatile bool s_HasLeakedHeaders;
+        static int s_HasLeakedHeaders;
         [ThreadStatic] static byte[] t_SubtreeMarks;
         [ThreadStatic] static Matrix4x4[] t_LocalTrs;
 
@@ -120,15 +120,15 @@ namespace Unbound.Runtime
         {
             if (header == null) return;
             s_LeakedHeaders.Enqueue((nint)header);
-            s_HasLeakedHeaders = true;
+            Interlocked.Exchange(ref s_HasLeakedHeaders, 1);
         }
 
         /// <summary>Frees any leaked root headers queued by GC finalizers when no transform jobs are pending.</summary>
         internal static void DrainLeakedHeaders()
         {
-            if (!s_HasLeakedHeaders) return;
+            if (Volatile.Read(ref s_HasLeakedHeaders) == 0) return;
             if (Unbound.Runtime.Jobs.JobSystem.TransformJobsPending) return;
-            s_HasLeakedHeaders = false;
+            if (Interlocked.Exchange(ref s_HasLeakedHeaders, 0) == 0) return;
             while (s_LeakedHeaders.TryDequeue(out nint ptr))
             {
                 if (ptr != 0)
@@ -140,7 +140,7 @@ namespace Unbound.Runtime
         /// managed <see cref="Transform"/> or in-flight job will dereference previously created headers.</summary>
         internal static void ResetAll()
         {
-            s_HasLeakedHeaders = false;
+            Interlocked.Exchange(ref s_HasLeakedHeaders, 0);
             while (s_LeakedHeaders.TryDequeue(out _)) { }
             BumpTopologyVersion();
             var api = s_Api;
@@ -164,7 +164,7 @@ namespace Unbound.Runtime
 
         internal static TransformHierarchyHeader* CreateRoot(bool isRect, int instanceId, uint capacity = 1)
         {
-            if (s_HasLeakedHeaders) DrainLeakedHeaders();
+            if (Volatile.Read(ref s_HasLeakedHeaders) != 0) DrainLeakedHeaders();
             BumpTopologyVersion();
             var api = s_Api;
             if (api != null)
@@ -274,7 +274,7 @@ namespace Unbound.Runtime
 
         internal static uint PropagateAll(bool measured, bool includeRect = false)
         {
-            if (s_HasLeakedHeaders) DrainLeakedHeaders();
+            if (Volatile.Read(ref s_HasLeakedHeaders) != 0) DrainLeakedHeaders();
             uint total = 0;
             var api = s_Api;
             if (api != null)
