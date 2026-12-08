@@ -79,6 +79,7 @@ namespace UnityEditor
             s_Entries = null;
             s_UnicodeIconPaths = null;
             s_DependencyHashes.Clear();
+            ScriptedImports.InvalidateRegistrationCache();
             UnityEditor.Presets.Preset.ResetDefaultsCache();
         }
 

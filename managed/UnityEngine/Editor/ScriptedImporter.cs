@@ -595,6 +595,17 @@ namespace Unbound.Runtime
             ["uxml"] = typeof(UnityEditor.UIElements.UIElementsViewImporter),
         };
 
+        static string s_LastRegistrationProject;
+        static string s_LastRegistrationPayload;
+        static string s_LastRegistrationReply;
+
+        internal static void InvalidateRegistrationCache()
+        {
+            s_LastRegistrationProject = null;
+            s_LastRegistrationPayload = null;
+            s_LastRegistrationReply = null;
+        }
+
         internal static void ClearDomainCache()
         {
             s_ByExtension.Clear();
@@ -714,16 +725,29 @@ namespace Unbound.Runtime
                 }
             foreach (var (ext, type) in byExtension)
                 if (GameDomain.ScriptOf(type) is { } own) scripts[ext] = new { guid = own.Guid, fileId = own.FileId };
+            var payload = System.Text.Json.JsonSerializer.Serialize(new { extensions = scripts, unsupported, rejected = selection.Rejected, loaded, overrides = hashes });
             string reply;
-            try { reply = Native.Call("scripted-importers", System.Text.Json.JsonSerializer.Serialize(new { extensions = scripts, unsupported, rejected = selection.Rejected, loaded, overrides = hashes })); }
-            catch (InvalidOperationException) // No native side (tests).
+            bool reusedReply = false;
+            if (!rewriteStale
+                && s_LastRegistrationReply != null
+                && string.Equals(s_LastRegistrationProject, ProjectInfo.ProjectPath, StringComparison.Ordinal)
+                && string.Equals(s_LastRegistrationPayload, payload, StringComparison.Ordinal))
             {
-                s_ByExtension = byExtension;
-                s_OverridesByExtension = overrides;
-                s_ByOverrideHash = byHash;
-                s_Rejected = new HashSet<string>(selection.Rejected, StringComparer.Ordinal);
-                SetNativeDeclared(Array.Empty<string>());
-                return;
+                reply = s_LastRegistrationReply;
+                reusedReply = true;
+            }
+            else
+            {
+                try { reply = Native.Call("scripted-importers", payload); }
+                catch (InvalidOperationException) // No native side (tests).
+                {
+                    s_ByExtension = byExtension;
+                    s_OverridesByExtension = overrides;
+                    s_ByOverrideHash = byHash;
+                    s_Rejected = new HashSet<string>(selection.Rejected, StringComparer.Ordinal);
+                    SetNativeDeclared(Array.Empty<string>());
+                    return;
+                }
             }
             using var json = System.Text.Json.JsonDocument.Parse(reply);
             var nativeDeclared = new HashSet<string>(StringComparer.Ordinal);
@@ -741,8 +765,15 @@ namespace Unbound.Runtime
             SetNativeDeclared(nativeDeclared);
             // The files the project's opening left without a .meta, whose importer the scripts
             // decide, imported by the engine now (importerpick open/New.*).
-            if (json.RootElement.TryGetProperty("found", out var found) && found.GetArrayLength() > 0)
+            bool hasFound = json.RootElement.TryGetProperty("found", out var found) && found.GetArrayLength() > 0;
+            if (hasFound)
                 UnityEditor.AssetDatabase.ApplyFound(found.GetRawText());
+            if (!reusedReply && !hasFound)
+            {
+                s_LastRegistrationProject = ProjectInfo.ProjectPath;
+                s_LastRegistrationPayload = payload;
+                s_LastRegistrationReply = reply;
+            }
             if (!rewriteStale) return;
             foreach (var path in json.RootElement.GetProperty("stale").EnumerateArray())
                 WriteOwnSection(path.GetString());
