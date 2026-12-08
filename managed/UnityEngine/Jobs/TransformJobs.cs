@@ -708,7 +708,7 @@ namespace Unbound.Runtime.Jobs
                     key = m_UniqueHeaders.Count;
                     m_HeaderToGroup[ptr] = key;
                     m_UniqueHeaders.Add(ptr);
-                    if ((h->Flags & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
+                    if ((Volatile.Read(ref h->Flags) & TransformHierarchyHeader.HierarchyFlagHasRect) != 0)
                         m_UniqueRectRoots.Add(t.root);
                 }
                 m_Keys[i] = key;
@@ -778,16 +778,18 @@ namespace Unbound.Runtime.Jobs
         }
 
         /// <summary>The job data a transform job reads (refcounted; released when the job is synced).</summary>
-        internal IntPtr PrepareForJob(bool readOnly, bool hasPendingTransformDep = false)
+        internal IntPtr PrepareForJob(bool readOnly)
         {
             if (m_Capacity < 0) UnityEngine.Debug.LogAssertion(NoJobCount);
             int count = m_Transforms.Count;
             if (!IsCacheValid(count))
                 RebuildSnapshot(count);
 
-            // Sync any RectTransform local positions before workers read/write, unless an unsynced
-            // transform job dependency is still in flight (its SoA writes are newer than managed state).
-            if (!hasPendingTransformDep)
+            // Sync RectTransform local positions only when no transform jobs are pending: while any
+            // transform job is active, no main-thread RectTransform setter can run (they call
+            // SyncJobs()), prior main-thread edits already synced h->LocalPos eagerly, and deferred
+            // write-job SoA values are newer than managed m_AnchoredPosition.
+            if (!JobSystem.TransformJobsPending)
             {
                 for (int i = 0; i < m_UniqueRectRoots.Count; i++)
                     m_UniqueRectRoots[i].SyncRectLocalPositionsSubtree();

@@ -492,6 +492,18 @@ namespace UnityEngine.Tests
                 parentRect.sizeDelta = new Vector2(200f, 100f);
                 j.Complete();
                 Assert.Equal(12f, childRect.anchoredPosition.x, 4);
+
+                // 4. Early wh1.Complete() followed by wh2(dep: rh) while rh is still pending must not
+                //    overwrite wh1's RectTransform SoA LocalPos with stale m_AnchoredPosition.
+                childRect.anchoredPosition = new Vector2(1f, 0f);
+                using var outEarly = new NativeArray<Vector3>(1, Allocator.TempJob);
+                var wh1 = new WriteJob { Offset = 6f }.Schedule(arrChild);
+                var rh = new ReadJob { Positions = outEarly }.ScheduleReadOnly(arrChild, 1, wh1);
+                wh1.Complete();
+                var wh2 = new WriteJob { Offset = 4f }.Schedule(arrChild, rh);
+                wh2.Complete();
+                Assert.Equal(11f, childRect.anchoredPosition.x, 4);
+                Assert.Equal(parentRect.position.x + 7f, outEarly[0].x, 4);
             }
             finally
             {

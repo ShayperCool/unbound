@@ -487,27 +487,10 @@ namespace Unbound.Runtime.Jobs
         /// <summary>The participants' ranges PrepareRanges computes, reused by the thread.</summary>
         [ThreadStatic] static List<(int Begin, int End)> t_Chunks;
 
-        static bool HasPendingTransformWriteDependency(JobRecord[] dependencies)
-        {
-            for (int i = 0; i < dependencies.Length; i++)
-                if (HasPendingTransformWriteDependency(dependencies[i])) return true;
-            return false;
-        }
-
-        static bool HasPendingTransformWriteDependency(JobRecord record)
-        {
-            if (record == null || record.Synced) return false;
-            if (record.Transform && !record.TransformReadOnly) return true;
-            for (int i = 0; i < record.Dependencies.Length; i++)
-                if (HasPendingTransformWriteDependency(record.Dependencies[i])) return true;
-            return false;
-        }
-
         static void PrepareRanges(JobRecord record, Kind kind, ScheduleMode mode, int arrayLength, int batchSize, IntPtr transforms)
         {
             record.Transform = kind == Kind.Transform || kind == Kind.TransformReadOnly;
             record.TransformReadOnly = kind == Kind.TransformReadOnly;
-            bool hasPendingTransformDep = record.Dependencies.Length > 0 && HasPendingTransformWriteDependency(record.Dependencies);
             List<(int Begin, int End)> chunks;
             int total;
             if (kind == Kind.Single)
@@ -522,7 +505,7 @@ namespace Unbound.Runtime.Jobs
             {
                 // Transforms of one hierarchy run on one thread: a range per root.
                 var array = TransformAccessArrayData.From(transforms);
-                record.AdditionalData = array.PrepareForJob(readOnly: false, hasPendingTransformDep);
+                record.AdditionalData = array.PrepareForJob(readOnly: false);
                 total = array.Count;
                 chunks = array.HierarchyRanges(mode == ScheduleMode.Run ? 1 : MaximumWorkers + 1);
                 batchSize = Math.Max(1, total);
@@ -532,7 +515,7 @@ namespace Unbound.Runtime.Jobs
                 if (kind == Kind.TransformReadOnly)
                 {
                     var array = TransformAccessArrayData.From(transforms);
-                    record.AdditionalData = array.PrepareForJob(readOnly: true, hasPendingTransformDep);
+                    record.AdditionalData = array.PrepareForJob(readOnly: true);
                     arrayLength = array.Count;
                 }
                 total = Math.Max(0, arrayLength);

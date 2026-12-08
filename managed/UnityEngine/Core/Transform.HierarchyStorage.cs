@@ -326,7 +326,7 @@ namespace UnityEngine
 
         void AppendLiveSubtreeTo(TransformHierarchyHeader* destHeader, int parentSlot)
         {
-            var lp = m_LocalPosition;
+            var lp = GetLocalPosition();
             var lr = m_LocalRotation;
             var ls = m_LocalScale;
             int ver = m_Version;
