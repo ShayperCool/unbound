@@ -2,8 +2,10 @@
 //! and orchestrating parallel dirty-root propagation on `unbound-jobs`.
 
 use crate::hierarchy::{
-    self, HIERARCHY_FLAG_DIRTY, HIERARCHY_FLAG_HAS_RECT, TransformHierarchyHeader,
+    self, HIERARCHY_FLAG_DIRTY, HIERARCHY_FLAG_HAS_RECT, HIERARCHY_FLAG_HAS_RENDER_LINK,
+    TransformHierarchyHeader,
 };
+use crate::render_world;
 use rayon::prelude::*;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -67,6 +69,9 @@ pub unsafe fn destroy_hierarchy(header: *mut TransformHierarchyHeader) {
             }
         }
     }
+    if (unsafe { (*header).flags } & HIERARCHY_FLAG_HAS_RENDER_LINK) != 0 {
+        render_world::scrub_transform_header(header);
+    }
     unsafe { hierarchy::destroy_header(header) };
 }
 
@@ -80,6 +85,7 @@ pub unsafe fn reset_all() {
         w.dirty_scratch.clear();
         std::mem::take(&mut w.headers)
     };
+    render_world::scrub_all_transform_headers();
     for HeaderPtr(ptr) in headers {
         unsafe { hierarchy::destroy_header(ptr) };
     }
@@ -135,5 +141,6 @@ pub fn propagate_all(measured: bool, include_rect: bool) -> u32 {
         }
     }
 
+    render_world::bump_transform_epoch();
     count as u32
 }

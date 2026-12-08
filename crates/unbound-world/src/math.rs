@@ -287,3 +287,52 @@ pub fn inverse_trs(pos: [f32; 3], rot: [f32; 4], scale: [f32; 3], scaled: bool) 
     }
     inv
 }
+
+/// Transforms a local-space axis-aligned bounding box `(center, extents)` into world space by
+/// column-major affine matrix `m`, matching `Renderer.TransformBoundsToWorld` bit-for-bit.
+///
+/// When `bounds_transform_measured` is true (Unity 6000.0 measured family), each basis column
+/// contributes a single forward product per row so infinite entries on unrelated columns are not
+/// multiplied by zero, and the resulting extents are stored directly. When false (unmeasured
+/// release family), sparse basis vectors are multiplied by the full 3x3 and rounded through
+/// `extents * 2.0 * 0.5` as `new Bounds(c, extents * 2f)` does.
+#[inline]
+pub fn transform_bounds_to_world(
+    local_center: [f32; 3],
+    local_extents: [f32; 3],
+    m: &[f32; 16],
+    bounds_transform_measured: bool,
+) -> ([f32; 3], [f32; 3]) {
+    let cx = ((m[0] * local_center[0] + m[4] * local_center[1]) + m[8] * local_center[2]) + m[12];
+    let cy = ((m[1] * local_center[0] + m[5] * local_center[1]) + m[9] * local_center[2]) + m[13];
+    let cz = ((m[2] * local_center[0] + m[6] * local_center[1]) + m[10] * local_center[2]) + m[14];
+    let center = [cx, cy, cz];
+
+    if bounds_transform_measured {
+        let ex = ((m[0] * local_extents[0]).abs() + (m[4] * local_extents[1]).abs())
+            + (m[8] * local_extents[2]).abs();
+        let ey = ((m[1] * local_extents[0]).abs() + (m[5] * local_extents[1]).abs())
+            + (m[9] * local_extents[2]).abs();
+        let ez = ((m[2] * local_extents[0]).abs() + (m[6] * local_extents[1]).abs())
+            + (m[10] * local_extents[2]).abs();
+        return (center, [ex, ey, ez]);
+    }
+
+    // Unmeasured release path matching `MultiplyVector((e.x, 0, 0))` etc. + `new Bounds(c, extents * 2f)`.
+    let xx = (m[0] * local_extents[0] + m[4] * 0.0) + m[8] * 0.0;
+    let xy = (m[1] * local_extents[0] + m[5] * 0.0) + m[9] * 0.0;
+    let xz = (m[2] * local_extents[0] + m[6] * 0.0) + m[10] * 0.0;
+
+    let yx = (m[0] * 0.0 + m[4] * local_extents[1]) + m[8] * 0.0;
+    let yy = (m[1] * 0.0 + m[5] * local_extents[1]) + m[9] * 0.0;
+    let yz = (m[2] * 0.0 + m[6] * local_extents[1]) + m[10] * 0.0;
+
+    let zx = (m[0] * 0.0 + m[4] * 0.0) + m[8] * local_extents[2];
+    let zy = (m[1] * 0.0 + m[5] * 0.0) + m[9] * local_extents[2];
+    let zz = (m[2] * 0.0 + m[6] * 0.0) + m[10] * local_extents[2];
+
+    let ex = ((xx.abs() + yx.abs()) + zx.abs()) * 2.0 * 0.5;
+    let ey = ((xy.abs() + yy.abs()) + zy.abs()) * 2.0 * 0.5;
+    let ez = ((xz.abs() + yz.abs()) + zz.abs()) * 2.0 * 0.5;
+    (center, [ex, ey, ez])
+}

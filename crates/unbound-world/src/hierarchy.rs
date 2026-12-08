@@ -22,6 +22,7 @@ pub const HIERARCHY_FLAG_MANAGED_FALLBACK: u32 = 1 << 3;
 pub const HIERARCHY_FLAG_PARTIAL_READ: u32 = 1 << 4;
 pub const HIERARCHY_FLAG_JOB_WRITTEN: u32 = 1 << 5;
 pub const HIERARCHY_FLAG_PROPAGATING: u32 = 1 << 6;
+pub const HIERARCHY_FLAG_HAS_RENDER_LINK: u32 = 1 << 7;
 
 const SLAB_ALIGN: usize = 16;
 
@@ -328,6 +329,9 @@ pub unsafe fn append_node(
         unsafe { reserve(header, next_cap) };
     }
     let slot = header.count as usize;
+    if (header.flags & HIERARCHY_FLAG_HAS_RENDER_LINK) != 0 {
+        crate::render_world::bump_transform_epoch();
+    }
     unsafe {
         *header.local_pos.add(slot) = local_pos;
         *header.local_rot.add(slot) = local_rot;
@@ -542,8 +546,10 @@ pub unsafe fn reset_for_rebuild(header: &mut TransformHierarchyHeader, capacity:
     let target = capacity.max(1);
     header.count = 0;
     header.live_count = 0;
-    header.flags = HIERARCHY_FLAG_DIRTY | (header.flags & HIERARCHY_FLAG_MANAGED_FALLBACK);
+    header.flags = HIERARCHY_FLAG_DIRTY
+        | (header.flags & (HIERARCHY_FLAG_MANAGED_FALLBACK | HIERARCHY_FLAG_HAS_RENDER_LINK));
     header.hierarchy_version = header.hierarchy_version.wrapping_add(1);
+    crate::render_world::bump_transform_epoch();
     if target != header.capacity {
         unsafe {
             free_slab(header);
@@ -580,6 +586,9 @@ pub unsafe fn mark_subtree_dirty(
         return;
     }
 
+    if (header.flags & HIERARCHY_FLAG_HAS_RENDER_LINK) != 0 {
+        crate::render_world::bump_transform_epoch();
+    }
     let pose_inc = i32::from(pose_changed);
     if (flags[start] & NODE_FLAG_HAS_CHILDREN) == 0 {
         flags[start] |= NODE_FLAG_WORLD_DIRTY | NODE_FLAG_HAS_CHANGED;

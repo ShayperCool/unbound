@@ -1,11 +1,21 @@
 //! The native world C API table (`WorldApi`), mirrored in `managed/UnityEngine/Core/TransformWorld.cs`.
 
+use crate::culling::{
+    self, BuiltinCullParams, BuiltinShadowCullParams, CullCounts, NativeBoundingSphere,
+    NativeCullingGroupEvent, NativePlane, ShadowCasterBoundsParams, ShadowSplitCullParams,
+    SrpCullParams,
+};
 use crate::hierarchy::{self, TransformHierarchyHeader};
+use crate::math;
 use crate::particles::{self, ParticleApi};
+use crate::render_world;
 use crate::world;
 
 /// Version of [`WorldApi`]; both Rust and managed sides verify this before installing.
-pub const WORLD_API_VERSION: u32 = 2;
+pub const WORLD_API_VERSION: u32 = 3;
+
+/// Version of [`RenderWorldApi`]; both Rust and managed sides verify this before installing.
+pub const RENDER_WORLD_API_VERSION: u32 = 1;
 
 #[repr(C)]
 pub struct WorldApi {
@@ -56,7 +66,145 @@ pub struct WorldApi {
     pub reset_all: extern "C" fn(),
     /// Native particle simulation and noise API (`ParticleApi`).
     pub particle_api: extern "C" fn() -> *const ParticleApi,
+    /// Native render-world SoA bounds and culling API (`RenderWorldApi`).
+    pub render_world_api: extern "C" fn() -> *const RenderWorldApi,
 }
+
+#[repr(C)]
+pub struct RenderWorldApi {
+    pub version: u32,
+    pub transform_epoch_ptr: extern "C" fn() -> *mut u64,
+    pub renderer_add: extern "C" fn(
+        u32,
+        u8,
+        u8,
+        u32,
+        i16,
+        i32,
+        u32,
+        i32,
+        *mut TransformHierarchyHeader,
+        u32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+    ) -> u32,
+    pub renderer_remove: extern "C" fn(u32),
+    pub renderer_compact: extern "C" fn() -> u32,
+    pub renderer_set_transform: extern "C" fn(u32, *mut TransformHierarchyHeader, u32),
+    pub renderer_mark_bounds_dirty: extern "C" fn(u32),
+    pub renderer_set_local_bounds: extern "C" fn(u32, *const f32, *const f32),
+    pub renderer_set_world_bounds: extern "C" fn(u32, *const f32, *const f32),
+    pub renderer_set_meta: extern "C" fn(u32, u32, u8, u8, u32, i16, i32, u32),
+    pub renderer_set_visibility: extern "C" fn(u32, i32, i32),
+    pub renderer_get_world_bounds: extern "C" fn(u32, i32, i32, *mut f32, *mut f32) -> i32,
+    pub lod_group_create: extern "C" fn(
+        i32,
+        i32,
+        *const f32,
+        f32,
+        *const f32,
+        u32,
+        *mut TransformHierarchyHeader,
+        u32,
+    ) -> u32,
+    pub lod_group_destroy: extern "C" fn(u32),
+    pub lod_group_update: extern "C" fn(
+        u32,
+        i32,
+        i32,
+        *const f32,
+        f32,
+        *const f32,
+        u32,
+        *mut TransformHierarchyHeader,
+        u32,
+    ),
+    pub cull_camera_srp: extern "C" fn(
+        *const SrpCullParams,
+        *mut u32,
+        u32,
+        *mut u32,
+        u32,
+        *mut u32,
+        u32,
+        *mut u32,
+        u32,
+        *mut CullCounts,
+    ),
+    pub cull_camera_builtin:
+        extern "C" fn(*const BuiltinCullParams, *mut u32, u32, *mut u32, u32, *mut CullCounts),
+    pub cull_shadow_split:
+        extern "C" fn(*const ShadowSplitCullParams, *mut u32, u32, *mut u32, u32, *mut CullCounts),
+    pub compute_shadow_caster_bounds:
+        extern "C" fn(*const ShadowCasterBoundsParams, *mut f32, *mut f32) -> i32,
+    pub cull_builtin_shadow_casters: extern "C" fn(
+        *const BuiltinShadowCullParams,
+        *mut u32,
+        u32,
+        *mut u32,
+        u32,
+        *mut CullCounts,
+    ),
+    pub collect_invisible: extern "C" fn(i32, *mut u32, u32) -> u32,
+    pub evaluate_culling_group: extern "C" fn(
+        *const NativeBoundingSphere,
+        u32,
+        *mut u8,
+        *mut u8,
+        *const NativePlane,
+        *const f32,
+        u32,
+        *const f32,
+        i32,
+        *mut NativeCullingGroupEvent,
+        u32,
+    ) -> u32,
+    pub gather_transform_dispatch: extern "C" fn(
+        *const *mut TransformHierarchyHeader,
+        *const u32,
+        u32,
+        i32,
+        i32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+        *mut i32,
+    ),
+    pub transform_bounds_to_world:
+        extern "C" fn(*const f32, *const f32, *const f32, i32, *mut f32, *mut f32),
+    pub reset_all: extern "C" fn(),
+}
+
+static RENDER_API: RenderWorldApi = RenderWorldApi {
+    version: RENDER_WORLD_API_VERSION,
+    transform_epoch_ptr: rw_transform_epoch_ptr,
+    renderer_add: rw_renderer_add,
+    renderer_remove: rw_renderer_remove,
+    renderer_compact: rw_renderer_compact,
+    renderer_set_transform: rw_renderer_set_transform,
+    renderer_mark_bounds_dirty: rw_renderer_mark_bounds_dirty,
+    renderer_set_local_bounds: rw_renderer_set_local_bounds,
+    renderer_set_world_bounds: rw_renderer_set_world_bounds,
+    renderer_set_meta: rw_renderer_set_meta,
+    renderer_set_visibility: rw_renderer_set_visibility,
+    renderer_get_world_bounds: rw_renderer_get_world_bounds,
+    lod_group_create: rw_lod_group_create,
+    lod_group_destroy: rw_lod_group_destroy,
+    lod_group_update: rw_lod_group_update,
+    cull_camera_srp: rw_cull_camera_srp,
+    cull_camera_builtin: rw_cull_camera_builtin,
+    cull_shadow_split: rw_cull_shadow_split,
+    compute_shadow_caster_bounds: rw_compute_shadow_caster_bounds,
+    cull_builtin_shadow_casters: rw_cull_builtin_shadow_casters,
+    collect_invisible: rw_collect_invisible,
+    evaluate_culling_group: rw_evaluate_culling_group,
+    gather_transform_dispatch: rw_gather_transform_dispatch,
+    transform_bounds_to_world: rw_transform_bounds_to_world,
+    reset_all: rw_reset_all,
+};
 
 static API: WorldApi = WorldApi {
     version: WORLD_API_VERSION,
@@ -77,6 +225,7 @@ static API: WorldApi = WorldApi {
     inverse_hierarchy_rotation,
     reset_all,
     particle_api,
+    render_world_api,
 };
 
 /// Returns the static `WorldApi` table for `unbound-runtime`.
@@ -290,4 +439,473 @@ extern "C" fn reset_all() {
 
 extern "C" fn particle_api() -> *const ParticleApi {
     particles::api()
+}
+
+extern "C" fn render_world_api() -> *const RenderWorldApi {
+    &RENDER_API
+}
+
+extern "C" fn rw_transform_epoch_ptr() -> *mut u64 {
+    render_world::transform_epoch_ptr()
+}
+
+#[inline]
+unsafe fn read_vec3(ptr: *const f32) -> [f32; 3] {
+    if ptr.is_null() {
+        [0.0, 0.0, 0.0]
+    } else {
+        unsafe { [*ptr, *ptr.add(1), *ptr.add(2)] }
+    }
+}
+
+#[inline]
+unsafe fn write_vec3(ptr: *mut f32, v: [f32; 3]) {
+    if !ptr.is_null() {
+        unsafe {
+            *ptr = v[0];
+            *ptr.add(1) = v[1];
+            *ptr.add(2) = v[2];
+        }
+    }
+}
+
+#[inline]
+unsafe fn slice_mut_or_empty<'a, T>(ptr: *mut T, len: u32) -> &'a mut [T] {
+    if ptr.is_null() || len == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) }
+    }
+}
+
+extern "C" fn rw_renderer_add(
+    flags: u32,
+    layer: u8,
+    shadow_mode: u8,
+    rendering_layer_mask: u32,
+    sorting_layer_value: i16,
+    lod_group_slot: i32,
+    lod_level_mask: u32,
+    rendered_frame: i32,
+    transform_header: *mut TransformHierarchyHeader,
+    transform_slot: u32,
+    local_center: *const f32,
+    local_extents: *const f32,
+    world_center: *const f32,
+    world_extents: *const f32,
+) -> u32 {
+    let (lc, le, wc, we) = unsafe {
+        (
+            read_vec3(local_center),
+            read_vec3(local_extents),
+            read_vec3(world_center),
+            read_vec3(world_extents),
+        )
+    };
+    render_world::with_render_world(|rw| {
+        rw.renderers.add(
+            flags,
+            layer,
+            shadow_mode,
+            rendering_layer_mask,
+            sorting_layer_value,
+            lod_group_slot,
+            lod_level_mask,
+            rendered_frame,
+            transform_header,
+            transform_slot,
+            lc,
+            le,
+            wc,
+            we,
+        )
+    })
+}
+
+extern "C" fn rw_renderer_remove(slot: u32) {
+    render_world::with_render_world(|rw| rw.renderers.remove(slot));
+}
+
+extern "C" fn rw_renderer_compact() -> u32 {
+    render_world::with_render_world(|rw| rw.renderers.compact())
+}
+
+extern "C" fn rw_renderer_set_transform(
+    slot: u32,
+    header: *mut TransformHierarchyHeader,
+    transform_slot: u32,
+) {
+    render_world::with_render_world(|rw| rw.renderers.set_transform(slot, header, transform_slot));
+}
+
+extern "C" fn rw_renderer_mark_bounds_dirty(slot: u32) {
+    render_world::with_render_world(|rw| rw.renderers.mark_bounds_dirty(slot));
+}
+
+extern "C" fn rw_renderer_set_local_bounds(slot: u32, center: *const f32, extents: *const f32) {
+    let (c, e) = unsafe { (read_vec3(center), read_vec3(extents)) };
+    render_world::with_render_world(|rw| rw.renderers.set_local_bounds(slot, c, e));
+}
+
+extern "C" fn rw_renderer_set_world_bounds(slot: u32, center: *const f32, extents: *const f32) {
+    let (c, e) = unsafe { (read_vec3(center), read_vec3(extents)) };
+    render_world::with_render_world(|rw| rw.renderers.set_world_bounds(slot, c, e));
+}
+
+extern "C" fn rw_renderer_set_meta(
+    slot: u32,
+    flags: u32,
+    layer: u8,
+    shadow_mode: u8,
+    rendering_layer_mask: u32,
+    sorting_layer_value: i16,
+    lod_group_slot: i32,
+    lod_level_mask: u32,
+) {
+    render_world::with_render_world(|rw| {
+        rw.renderers.set_meta(
+            slot,
+            flags,
+            layer,
+            shadow_mode,
+            rendering_layer_mask,
+            sorting_layer_value,
+            lod_group_slot,
+            lod_level_mask,
+        )
+    });
+}
+
+extern "C" fn rw_renderer_set_visibility(slot: u32, visible: i32, rendered_frame: i32) {
+    render_world::with_render_world(|rw| {
+        rw.renderers
+            .set_visibility_state(slot, visible != 0, rendered_frame)
+    });
+}
+
+extern "C" fn rw_renderer_get_world_bounds(
+    slot: u32,
+    transform_measured: i32,
+    bounds_measured: i32,
+    out_center: *mut f32,
+    out_extents: *mut f32,
+) -> i32 {
+    let Some((c, e)) = render_world::with_render_world(|rw| {
+        rw.renderers
+            .get_world_bounds(slot, transform_measured != 0, bounds_measured != 0)
+    }) else {
+        return 0;
+    };
+    unsafe {
+        write_vec3(out_center, c);
+        write_vec3(out_extents, e);
+    }
+    1
+}
+
+extern "C" fn rw_lod_group_create(
+    enabled_and_active: i32,
+    forced_level: i32,
+    local_ref_point: *const f32,
+    local_size: f32,
+    heights: *const f32,
+    height_count: u32,
+    header: *mut TransformHierarchyHeader,
+    transform_slot: u32,
+) -> u32 {
+    let ref_pt = unsafe { read_vec3(local_ref_point) };
+    let h_slice = if heights.is_null() || height_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(heights, height_count as usize) }
+    };
+    render_world::with_render_world(|rw| {
+        rw.lod_groups.create(
+            enabled_and_active != 0,
+            forced_level,
+            ref_pt,
+            local_size,
+            h_slice,
+            header,
+            transform_slot,
+        )
+    })
+}
+
+extern "C" fn rw_lod_group_destroy(slot: u32) {
+    render_world::with_render_world(|rw| rw.lod_groups.destroy(slot));
+}
+
+extern "C" fn rw_lod_group_update(
+    slot: u32,
+    enabled_and_active: i32,
+    forced_level: i32,
+    local_ref_point: *const f32,
+    local_size: f32,
+    heights: *const f32,
+    height_count: u32,
+    header: *mut TransformHierarchyHeader,
+    transform_slot: u32,
+) {
+    let ref_pt = unsafe { read_vec3(local_ref_point) };
+    let h_slice = if heights.is_null() || height_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(heights, height_count as usize) }
+    };
+    render_world::with_render_world(|rw| {
+        rw.lod_groups.update(
+            slot,
+            enabled_and_active != 0,
+            forced_level,
+            ref_pt,
+            local_size,
+            h_slice,
+            header,
+            transform_slot,
+        )
+    });
+}
+
+extern "C" fn rw_cull_camera_srp(
+    params: *const SrpCullParams,
+    out_visible: *mut u32,
+    visible_cap: u32,
+    out_newly_visible: *mut u32,
+    newly_visible_cap: u32,
+    out_gpu_driven_newly_visible: *mut u32,
+    gpu_driven_cap: u32,
+    out_probe_anchors: *mut u32,
+    probe_anchor_cap: u32,
+    out_counts: *mut CullCounts,
+) {
+    if params.is_null() {
+        if !out_counts.is_null() {
+            unsafe { *out_counts = CullCounts::default() };
+        }
+        return;
+    }
+    let counts = render_world::with_render_world(|rw| unsafe {
+        culling::cull_camera_srp(
+            rw,
+            &*params,
+            slice_mut_or_empty(out_visible, visible_cap),
+            slice_mut_or_empty(out_newly_visible, newly_visible_cap),
+            slice_mut_or_empty(out_gpu_driven_newly_visible, gpu_driven_cap),
+            slice_mut_or_empty(out_probe_anchors, probe_anchor_cap),
+        )
+    });
+    if !out_counts.is_null() {
+        unsafe { *out_counts = counts };
+    }
+}
+
+extern "C" fn rw_cull_camera_builtin(
+    params: *const BuiltinCullParams,
+    out_visible: *mut u32,
+    visible_cap: u32,
+    out_newly_visible: *mut u32,
+    newly_visible_cap: u32,
+    out_counts: *mut CullCounts,
+) {
+    if params.is_null() {
+        if !out_counts.is_null() {
+            unsafe { *out_counts = CullCounts::default() };
+        }
+        return;
+    }
+    let counts = render_world::with_render_world(|rw| unsafe {
+        culling::cull_camera_builtin(
+            rw,
+            &*params,
+            slice_mut_or_empty(out_visible, visible_cap),
+            slice_mut_or_empty(out_newly_visible, newly_visible_cap),
+        )
+    });
+    if !out_counts.is_null() {
+        unsafe { *out_counts = counts };
+    }
+}
+
+extern "C" fn rw_cull_shadow_split(
+    params: *const ShadowSplitCullParams,
+    out_visible: *mut u32,
+    visible_cap: u32,
+    out_newly_visible: *mut u32,
+    newly_visible_cap: u32,
+    out_counts: *mut CullCounts,
+) {
+    if params.is_null() {
+        if !out_counts.is_null() {
+            unsafe { *out_counts = CullCounts::default() };
+        }
+        return;
+    }
+    let counts = render_world::with_render_world(|rw| unsafe {
+        culling::cull_shadow_split(
+            rw,
+            &*params,
+            slice_mut_or_empty(out_visible, visible_cap),
+            slice_mut_or_empty(out_newly_visible, newly_visible_cap),
+        )
+    });
+    if !out_counts.is_null() {
+        unsafe { *out_counts = counts };
+    }
+}
+
+extern "C" fn rw_compute_shadow_caster_bounds(
+    params: *const ShadowCasterBoundsParams,
+    out_center: *mut f32,
+    out_extents: *mut f32,
+) -> i32 {
+    if params.is_null() {
+        return 0;
+    }
+    let Some((c, e)) = render_world::with_render_world(|rw| unsafe {
+        culling::compute_shadow_caster_bounds(rw, &*params)
+    }) else {
+        return 0;
+    };
+    unsafe {
+        write_vec3(out_center, c);
+        write_vec3(out_extents, e);
+    }
+    1
+}
+
+extern "C" fn rw_cull_builtin_shadow_casters(
+    params: *const BuiltinShadowCullParams,
+    out_visible: *mut u32,
+    visible_cap: u32,
+    out_newly_visible: *mut u32,
+    newly_visible_cap: u32,
+    out_counts: *mut CullCounts,
+) {
+    if params.is_null() {
+        if !out_counts.is_null() {
+            unsafe { *out_counts = CullCounts::default() };
+        }
+        return;
+    }
+    let counts = render_world::with_render_world(|rw| unsafe {
+        culling::cull_builtin_shadow_casters(
+            rw,
+            &*params,
+            slice_mut_or_empty(out_visible, visible_cap),
+            slice_mut_or_empty(out_newly_visible, newly_visible_cap),
+        )
+    });
+    if !out_counts.is_null() {
+        unsafe { *out_counts = counts };
+    }
+}
+
+extern "C" fn rw_collect_invisible(last_frame: i32, out_slots: *mut u32, cap: u32) -> u32 {
+    render_world::with_render_world(|rw| unsafe {
+        rw.renderers
+            .collect_invisible(last_frame, slice_mut_or_empty(out_slots, cap))
+    })
+}
+
+extern "C" fn rw_evaluate_culling_group(
+    spheres: *const NativeBoundingSphere,
+    count: u32,
+    states: *mut u8,
+    sent_states: *mut u8,
+    planes: *const NativePlane,
+    distances: *const f32,
+    dist_count: u32,
+    reference_point: *const f32,
+    has_target_camera: i32,
+    out_events: *mut NativeCullingGroupEvent,
+    event_cap: u32,
+) -> u32 {
+    if spheres.is_null()
+        || states.is_null()
+        || sent_states.is_null()
+        || planes.is_null()
+        || count == 0
+    {
+        return 0;
+    }
+    unsafe {
+        let s_slice = std::slice::from_raw_parts(spheres, count as usize);
+        let st_slice = std::slice::from_raw_parts_mut(states, count as usize);
+        let sent_slice = std::slice::from_raw_parts_mut(sent_states, count as usize);
+        let p_arr = &*(planes as *const [NativePlane; 6]);
+        let d_slice = if distances.is_null() || dist_count == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(distances, dist_count as usize)
+        };
+        let ref_pt = read_vec3(reference_point);
+        let ev_slice = slice_mut_or_empty(out_events, event_cap);
+        culling::evaluate_culling_group(
+            s_slice,
+            st_slice,
+            sent_slice,
+            p_arr,
+            d_slice,
+            ref_pt,
+            has_target_camera != 0,
+            ev_slice,
+        )
+    }
+}
+
+extern "C" fn rw_gather_transform_dispatch(
+    headers: *const *mut TransformHierarchyHeader,
+    slots: *const u32,
+    count: u32,
+    tracking_type: i32,
+    transform_measured: i32,
+    out_matrices: *mut f32,
+    out_positions: *mut f32,
+    out_rotations: *mut f32,
+    out_scales: *mut f32,
+    out_parent_ids: *mut i32,
+) {
+    unsafe {
+        culling::gather_transform_dispatch(
+            headers,
+            slots,
+            count,
+            tracking_type,
+            transform_measured != 0,
+            out_matrices as *mut [f32; 16],
+            out_positions as *mut [f32; 3],
+            out_rotations as *mut [f32; 4],
+            out_scales as *mut [f32; 3],
+            out_parent_ids,
+        );
+    }
+}
+
+extern "C" fn rw_transform_bounds_to_world(
+    local_center: *const f32,
+    local_extents: *const f32,
+    matrix16: *const f32,
+    bounds_measured: i32,
+    out_center: *mut f32,
+    out_extents: *mut f32,
+) {
+    if matrix16.is_null() {
+        return;
+    }
+    unsafe {
+        let lc = read_vec3(local_center);
+        let le = read_vec3(local_extents);
+        let mat = &*(matrix16 as *const [f32; 16]);
+        let (wc, we) = math::transform_bounds_to_world(lc, le, mat, bounds_measured != 0);
+        write_vec3(out_center, wc);
+        write_vec3(out_extents, we);
+    }
+}
+
+extern "C" fn rw_reset_all() {
+    render_world::with_render_world(|rw| {
+        rw.renderers.clear();
+        rw.lod_groups.clear();
+    });
 }
