@@ -137,7 +137,9 @@ use std::ffi::c_void;
 /// `CullingGroup` evaluation, and bulk `ObjectDispatcher` transform gather.
 /// 117: native `SkinningApi` (`WorldApi` v4) for SIMD + parallel bone-matrix assembly, blend-shape
 /// accumulation, linear-blend skinning, and `BakeMesh` vertex transforms.
-pub const NATIVE_API_VERSION: u32 = 117;
+/// 118: native `ParticleMeshApi` (`ParticleApi` v2) for zero-alloc particle sorting, billboard /
+/// stretched / horizontal / vertical / mesh particle geometry, and trail/ribbon mesh building.
+pub const NATIVE_API_VERSION: u32 = 118;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]

@@ -176,6 +176,66 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void PartialParticleMeshApiWithNullFunctionPointersReturnsSafeFallbacks()
+        {
+            var apiField = typeof(ParticleMeshNative).GetField("s_Api", PrivateStatic);
+            var prevApi = apiField.GetValue(null);
+            try
+            {
+                var partial = new ParticleMeshApi
+                {
+                    Version = ParticleMeshApi.CurrentVersion,
+                    BuildConfigSize = (uint)Unsafe.SizeOf<NativeParticleBuildConfig>(),
+                    OutputsSize = (uint)Unsafe.SizeOf<NativeParticleMeshOutputs>(),
+                    ResultSize = (uint)Unsafe.SizeOf<NativeParticleMeshResult>(),
+                    GradientSize = (uint)Unsafe.SizeOf<NativeParticleGradient>(),
+                    SourceMeshSize = (uint)Unsafe.SizeOf<NativeSourceMesh>(),
+                    TrailConfigSize = (uint)Unsafe.SizeOf<NativeTrailBuildConfig>(),
+                    TrailInputSize = (uint)Unsafe.SizeOf<NativeTrailInput>(),
+                };
+                ParticleMeshNative.Install(&partial);
+                var particles = new ParticleSystem.Particle[2];
+                var order = new int[2];
+                var view = default(ParticleSystemRenderer.View);
+                Assert.False(ParticleMeshNative.TrySortParticles(particles, 2, ParticleSystemSortMode.Distance, Matrix4x4.identity, in view, order, out _));
+                Assert.False(ParticleMeshNative.TryBuildQuads(
+                    particles, 2, default,
+                    new NativeParticleCurve[ParticleMeshNative.MeshCurveSlots], null, 0,
+                    new NativeParticleGradient[ParticleMeshNative.MeshGradientSlots], null, 0, null, 0,
+                    null, 0, null, null, null,
+                    new Vector3[8], null, null, null,
+                    null, null, null, null, null, null, null, null,
+                    new int[12], null, null, null, out _));
+                var mesh = new Mesh();
+                try
+                {
+                    mesh.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up };
+                    mesh.triangles = new[] { 0, 1, 2 };
+                    Assert.False(ParticleMeshNative.TryBuildMeshes(
+                        particles, 2, default,
+                        new NativeParticleCurve[ParticleMeshNative.MeshCurveSlots], null, 0,
+                        new NativeParticleGradient[ParticleMeshNative.MeshGradientSlots], null, 0, null, 0,
+                        null, 0, null, null, null,
+                        new System.Collections.Generic.List<Mesh> { mesh },
+                        new Vector3[6], null, null, null,
+                        null, null, null, null, null, null, null, null,
+                        new int[6], null, null, null, null, out _));
+                }
+                finally { UnityEngine.Object.DestroyImmediate(mesh); }
+                var trails = new System.Collections.Generic.List<ParticleSystem.Trail> { new ParticleSystem.Trail() };
+                Assert.False(ParticleMeshNative.TryBuildTrails(
+                    trails, default, null, 0, null, 0, null, 0, null,
+                    new Vector3[4], null, null, null,
+                    null, null, null, null, null, null, null, null,
+                    new int[6], out _));
+            }
+            finally
+            {
+                apiField.SetValue(null, prevApi);
+            }
+        }
+
+        [Fact]
         public void NativeAudioBackendWithNullFunctionPointersDoesNotSegfault()
         {
             AudioBackend.Use(null);

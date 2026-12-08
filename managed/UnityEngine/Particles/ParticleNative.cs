@@ -76,7 +76,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ParticleApi
     {
-        internal const uint CurrentVersion = 1;
+        internal const uint CurrentVersion = 2;
 
         internal uint Version;
         internal uint ParticleSize;
@@ -85,6 +85,7 @@ namespace Unbound.Runtime
         internal uint KeyframeSize;
         internal delegate* unmanaged[Cdecl]<float, float, float, float, float, int, int, float, float, float*, void> NoiseField;
         internal delegate* unmanaged[Cdecl]<ParticleSystem.Particle*, uint, NativeParticleStepConfig*, NativeParticleCurve*, uint, NativeParticleKeyframe*, uint, UnityEngine.Random.State*, byte*, Vector3*, uint> StepParticles;
+        internal delegate* unmanaged[Cdecl]<void*> MeshApi;
     }
 
     /// <summary>
@@ -173,8 +174,9 @@ namespace Unbound.Runtime
         internal const int CurveSlotsPerSystem = 42;
 
         static ParticleApi* s_Api;
-        // Internal test toggle to compare native Rust stepping against the managed reference path.
+        // Internal test toggles to compare native Rust kernels against the managed reference paths.
         internal static bool ForceManagedFallback;
+        internal static bool ForceManagedMeshFallback;
 
         [ThreadStatic] static NativeParticleCurve[] t_Curves;
         [ThreadStatic] static NativeParticleKeyframe[] t_Keys;
@@ -201,6 +203,8 @@ namespace Unbound.Runtime
             if (api->KeyframeSize != (uint)keySize)
                 throw new InvalidOperationException($"native keyframe size {api->KeyframeSize}, managed size is {keySize}");
             s_Api = api;
+            if (api->MeshApi != null)
+                ParticleMeshNative.Install(api->MeshApi());
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
