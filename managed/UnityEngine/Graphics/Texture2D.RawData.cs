@@ -9,7 +9,7 @@ namespace UnityEngine
         /// used by <see cref="GetPixelData{T}"/>. Elements that do not fit at the end are omitted.</summary>
         public unsafe NativeArray<T> GetRawTextureData<T>() where T : struct
         {
-            RequireReadable(pixels: !SourceBlocks);
+            RequireReadable(pixels: !SourceBlocks, decodeRaw: false);
             EnterStore();
             var array = NativeArrayUnsafeUtility.ConvertExistingDataToNativeArray<T>(
                 (void*)m_StorePin.AddrOfPinnedObject(), (SourceCrunch ? m_CrunchArchiveLength : m_Store.Length) / UnsafeUtility.SizeOf<T>(), Allocator.None);

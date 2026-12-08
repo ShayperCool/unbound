@@ -77,6 +77,49 @@ namespace UnityEngine
         }
 
         Color Read(int i) => Read(0, i);
+        bool UseFloatCells => m_Hdr != null || (CellStore && Texture2DTexels.FloatStored(m_Format));
+
+        static bool CompactRawFormat(TextureFormat format)
+        {
+            if (BlockFormats.BlockBytes(format) > 0 || !Texture2DTexels.Coded(format)) return false;
+            int texel = Texture2DTexels.TexelBytes(format);
+            if (texel <= 0) return false;
+            return Texture2DTexels.FloatStored(format) ? texel < 16 : texel < 4;
+        }
+
+        void InitCompactGreyRaw()
+        {
+            int chain = RawChainSize();
+            var raw = new byte[chain];
+            int n = TexelBytes;
+            Span<byte> greyTexel = stackalloc byte[n];
+            if (Texture2DTexels.FloatStored(m_Format))
+            {
+                var grey = new Color(205f / 255f, 205f / 255f, 205f / 255f, 205f / 255f);
+                Texture2DTexels.EncodeFloatCell(m_Format, grey, greyTexel);
+            }
+            else
+            {
+                Texture2DTexels.EncodeCell(m_Format, new Color32(205, 205, 205, 205), greyTexel);
+            }
+            bool allSame = true;
+            byte first = greyTexel[0];
+            for (int k = 1; k < n; k++)
+                if (greyTexel[k] != first) { allSame = false; break; }
+            if (allSame)
+                Array.Fill(raw, first);
+            else
+                for (int at = 0; at + n <= chain; at += n) greyTexel.CopyTo(raw.AsSpan(at, n));
+            m_Raw = raw;
+        }
+
+        int RawMipOffset(int mip)
+        {
+            int offset = 0;
+            for (int m = 0; m < mip; m++) offset = checked(offset + RawMipSize(m));
+            return offset;
+        }
+
         /// <summary>A texel as GetPixel reads it.</summary>
         Color Read(int mip, int i)
         {
@@ -87,7 +130,7 @@ namespace UnityEngine
             }
             // While views of a compressed texture's blocks exist, a texel is read from its block.
             if (SourceBlocks && (m_Store != null || m_BlockCellsDirty)) return BlockTexel(mip, i);
-            return m_Hdr != null ? FloatCell(mip, i) : Texture2DTexels.Pixel(m_Format, Cell(mip, i));
+            return UseFloatCells ? FloatCell(mip, i) : Texture2DTexels.Pixel(m_Format, Cell(mip, i));
         }
         void Write(int i, Color c) => Write(0, i, c);
 
@@ -103,7 +146,7 @@ namespace UnityEngine
 
         void Write(int mip, int i, Color c)
         {
-            if (m_Hdr != null)
+            if (UseFloatCells)
             {
                 if (Texture2DTexels.NormFloatStored(m_Format))
                 {
@@ -235,7 +278,7 @@ namespace UnityEngine
                 for (int i = 0; i < blockWidth; i++)
                 {
                     int at = (y + j) * width + x + i;
-                    result[j * blockWidth + i] = m_Hdr != null ? Texture2DTexels.Pixels(m_Format, FloatCell(miplevel, at)) : Texture2DTexels.Pixels(m_Format, Cell(miplevel, at));
+                    result[j * blockWidth + i] = UseFloatCells ? Texture2DTexels.Pixels(m_Format, FloatCell(miplevel, at)) : Texture2DTexels.Pixels(m_Format, Cell(miplevel, at));
                 }
             return result;
         }
@@ -252,7 +295,7 @@ namespace UnityEngine
                 for (int i = 0; i < blockWidth; i++)
                 {
                     int at = (y + j) * width + x + i;
-                    result[j * blockWidth + i] = m_Hdr != null ? Texture2DTexels.Pixel32(m_Format, FloatCell(0, at)) : Texture2DTexels.Pixel32(m_Format, Cell(0, at));
+                    result[j * blockWidth + i] = UseFloatCells ? Texture2DTexels.Pixel32(m_Format, FloatCell(0, at)) : Texture2DTexels.Pixel32(m_Format, Cell(0, at));
                 }
             return result;
         }
@@ -278,10 +321,10 @@ namespace UnityEngine
             var result = new Color32[MipWidth(miplevel) * MipHeight(miplevel)];
             // BC6H texels read as bytes truncate their decoded floats (the Unity 6000.0.71f1
             // Editor, tests/projects/texturecompression new.BC6H.pixels*).
-            bool bc6h = m_Hdr != null && SourceBlocks && BlockFormats.Uncrunched(m_SourceFormat.Value) == TextureFormat.BC6H;
+            bool bc6h = UseFloatCells && SourceBlocks && BlockFormats.Uncrunched(m_SourceFormat.Value) == TextureFormat.BC6H;
             for (int i = 0; i < result.Length; i++)
                 result[i] = bc6h ? TruncatedBytes(FloatCell(miplevel, i))
-                    : m_Hdr != null ? Texture2DTexels.Pixel32(m_Format, FloatCell(miplevel, i)) : Texture2DTexels.Pixel32(m_Format, Cell(miplevel, i));
+                    : UseFloatCells ? Texture2DTexels.Pixel32(m_Format, FloatCell(miplevel, i)) : Texture2DTexels.Pixel32(m_Format, Cell(miplevel, i));
             return BlockPadded(result, miplevel);
         }
 
@@ -331,7 +374,7 @@ namespace UnityEngine
                 for (int i = 0; i < blockWidth; i++)
                 {
                     var pixel = colors[j * blockWidth + i];
-                    if (m_Hdr != null && Texture2DTexels.SignedNorm(m_Format) && Compat.DeviceTextureReadback)
+                    if (UseFloatCells && Texture2DTexels.SignedNorm(m_Format) && Compat.DeviceTextureReadback)
                         SetFloatCell(miplevel, (y + j) * width + x + i, Texture2DTexels.SignedNormCellFromByte(m_Format, pixel));
                     else
                         Write(miplevel, (y + j) * width + x + i, pixel);
@@ -397,79 +440,92 @@ namespace UnityEngine
             return bytes;
         }
 
-        void DecodeMipChain(byte[] data)
-        {
-            if (Texture2DTexels.FloatStored(m_Format))
-            {
-                m_Hdr ??= new Color[m_Width * m_Height];
-                m_Pixels = null;
-            }
-            else m_Pixels ??= new Color32[m_Width * m_Height];
-            int at = 0;
-            for (int mip = 0; mip < m_MipCount; mip++)
-            {
-                int size = RawMipSize(mip);
-                if (size == 0 || at + size > data.Length)
-                    throw new UnityException($"Texture '{name}' has incomplete pixel data for mip {mip}.");
-                DecodeLevel(new ReadOnlySpan<byte>(data, at, size), mip);
-                at += size;
-            }
-        }
-
         // The empty-input answers are Unity's own C# (Texture.cs): the array and pointer forms log
         // and return, the NativeArray form throws.
         const string NoRawData = "No texture data provided to LoadRawTextureData";
 
         public void LoadRawTextureData(byte[] data)
         {
-            RequireReadable(pixels: !SourceBlocks);
+            RequireReadable(pixels: !SourceBlocks, decodeRaw: false);
             if (data == null || data.Length == 0)
             {
                 Debug.LogError(NoRawData, this);
                 return;
             }
+            LoadRawSpan(data);
+        }
+
+        void LoadRawSpan(ReadOnlySpan<byte> data)
+        {
             if (SourceBlocks)
             {
                 LoadBlocks(data);
                 CpuTexelsChanged();
                 return;
             }
+            int chainSize = RawChainSize();
             // The Unity 6000.0.71f1 Editor's message (tests/projects/texturecompression load.short).
-            if (data.Length < RawChainSize()) throw new UnityException("LoadRawTextureData: not enough data provided (will result in overread).");
+            if (data.Length < chainSize) throw new UnityException("LoadRawTextureData: not enough data provided (will result in overread).");
+            if (m_Raw != null && m_Pixels == null && m_Hdr == null && !CellStore && m_Raw.Length >= chainSize)
+            {
+                data.Slice(0, chainSize).CopyTo(m_Raw);
+                CpuTexelsChanged();
+                return;
+            }
             DecodeMipChain(data);
             CpuTexelsChanged();
+        }
+
+        void DecodeMipChain(ReadOnlySpan<byte> data)
+        {
+            if (!CellStore)
+            {
+                if (Texture2DTexels.FloatStored(m_Format))
+                {
+                    m_Hdr ??= new Color[m_Width * m_Height];
+                    m_Pixels = null;
+                }
+                else m_Pixels ??= new Color32[m_Width * m_Height];
+            }
+            int at = 0;
+            for (int mip = 0; mip < m_MipCount; mip++)
+            {
+                int size = RawMipSize(mip);
+                if (size == 0 || at + size > data.Length)
+                    throw new UnityException($"Texture '{name}' has incomplete pixel data for mip {mip}.");
+                DecodeLevel(data.Slice(at, size), mip);
+                at += size;
+            }
         }
         /// <summary>The data's bytes as LoadRawTextureData(byte[]) takes them; an uncreated or empty
         /// array throws (the readable check first), as Unity's C# has it (matches the Unity
         /// 6000.0.71f1 Editor, tests/projects/smallstubs raw.*).</summary>
         public unsafe void LoadRawTextureData<T>(Unity.Collections.NativeArray<T> data) where T : struct
         {
-            RequireReadable(pixels: !SourceBlocks);
+            RequireReadable(pixels: !SourceBlocks, decodeRaw: false);
             if (!data.IsCreated || data.Length == 0) throw new UnityException("No texture data provided to LoadRawTextureData");
-            var bytes = new byte[(long)data.Length * Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<T>()];
-            fixed (byte* to = bytes)
-                Buffer.MemoryCopy(Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(data), to, bytes.Length, bytes.Length);
-            LoadRawTextureData(bytes);
+            long byteLen = (long)data.Length * Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<T>();
+            if (byteLen > int.MaxValue) throw new UnityException("LoadRawTextureData: data exceeds maximum supported size.");
+            var span = new ReadOnlySpan<byte>(Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(data), (int)byteLen);
+            LoadRawSpan(span);
         }
 
-        public void LoadRawTextureData(IntPtr data, int size)
+        public unsafe void LoadRawTextureData(IntPtr data, int size)
         {
-            RequireReadable(pixels: !SourceBlocks);
-            if (data == IntPtr.Zero || size == 0)
+            RequireReadable(pixels: !SourceBlocks, decodeRaw: false);
+            if (data == IntPtr.Zero || size <= 0)
             {
                 Debug.LogError(NoRawData, this);
                 return;
             }
-            var bytes = new byte[size];
-            Marshal.Copy(data, bytes, 0, size);
-            LoadRawTextureData(bytes);
+            LoadRawSpan(new ReadOnlySpan<byte>((void*)data, size));
         }
         const string PixelDataApi = "Texture2D.SetPixelData";
 
         public void SetPixelData<T>(T[] data, int mipLevel, int sourceDataStartIndex = 0)
         {
             PixelDataTransfer.CheckStart(sourceDataStartIndex);
-            RequireReadable(pixels: !SourceBlocks);
+            RequireReadable(pixels: !SourceBlocks, decodeRaw: false);
             int elementSize = PixelDataTransfer.ElementSize(data);
             SetPixelBytes(PixelDataTransfer.Level(data, sourceDataStartIndex, elementSize, PixelDataLevelBytes(mipLevel), PixelDataApi, name), mipLevel);
         }
@@ -477,7 +533,7 @@ namespace UnityEngine
         public void SetPixelData<T>(Unity.Collections.NativeArray<T> data, int mipLevel, int sourceDataStartIndex = 0) where T : struct
         {
             PixelDataTransfer.CheckStart(sourceDataStartIndex);
-            RequireReadable(pixels: !SourceBlocks);
+            RequireReadable(pixels: !SourceBlocks, decodeRaw: false);
             int elementSize = PixelDataTransfer.ElementSize(data);
             SetPixelBytes(PixelDataTransfer.Level(data, sourceDataStartIndex, elementSize, PixelDataLevelBytes(mipLevel), PixelDataApi, name), mipLevel);
         }
@@ -493,6 +549,18 @@ namespace UnityEngine
         void SetPixelBytes(ReadOnlySpan<byte> bytes, int mipLevel)
         {
             if (SourceBlocks) SetBlockLevel(bytes, mipLevel);
+            else if (m_Raw != null && m_Pixels == null && m_Hdr == null && !CellStore)
+            {
+                int offset = RawMipOffset(mipLevel);
+                int size = RawMipSize(mipLevel);
+                if (offset + size <= m_Raw.Length)
+                    bytes.Slice(0, size).CopyTo(m_Raw.AsSpan(offset, size));
+                else
+                {
+                    DecodeRaw();
+                    DecodeLevel(bytes, mipLevel);
+                }
+            }
             else DecodeLevel(bytes, mipLevel);
             CpuTexelsChanged();
         }
@@ -518,7 +586,9 @@ namespace UnityEngine
                     }
                 }
             }
-            RequireReadable();
+            RequireReadable(decodeRaw: false);
+            if (m_Raw != null && m_Pixels == null && m_Hdr == null && !CellStore && m_Raw.Length >= RawChainSize())
+                return m_Raw.Length == RawChainSize() ? (byte[])m_Raw.Clone() : m_Raw.AsSpan(0, RawChainSize()).ToArray();
             return EncodeMipChain();
         }
 
@@ -526,6 +596,8 @@ namespace UnityEngine
         {
             if (m_Width <= 0 || m_Height <= 0) return Array.Empty<byte>();
             if (m_Store != null) return (byte[])m_Store.Clone();
+            if (m_Raw != null && m_Pixels == null && m_Hdr == null && m_Raw.Length >= RawChainSize())
+                return m_Raw.Length == RawChainSize() ? (byte[])m_Raw.Clone() : m_Raw.AsSpan(0, RawChainSize()).ToArray();
             var data = new byte[RawChainSize()];
             int at = 0;
             for (int mip = 0; mip < m_MipCount; mip++)
@@ -549,7 +621,7 @@ namespace UnityEngine
                     for (int x = 0; x < w; x++)
                     {
                         var c = Bilinear((x + 0.5f) / w, (y + 0.5f) / h, mip - 1, true);
-                        if (m_Hdr != null) Write(mip, y * w + x, c);
+                        if (UseFloatCells) Write(mip, y * w + x, c);
                         else
                         {
                             int sw = MipWidth(mip - 1), sh = MipHeight(mip - 1);
@@ -577,16 +649,16 @@ namespace UnityEngine
         {
             if (m_MipCount == 1 && !CellStore) return m_Pixels;
             int count = 0;
-            for (int mip = 0; mip < m_MipCount; mip++) count += ByteLevel(mip).Length;
+            for (int mip = 0; mip < m_MipCount; mip++) count += MipWidth(mip) * MipHeight(mip);
             var result = new Color32[count];
             int at = 0;
             for (int mip = 0; mip < m_MipCount; mip++)
             {
-                var level = ByteLevel(mip);
+                int n = MipWidth(mip) * MipHeight(mip);
                 if (CellStore)
-                    for (int i = 0; i < level.Length; i++) result[at + i] = Cell(mip, i);
-                else level.CopyTo(result, at);
-                at += level.Length;
+                    for (int i = 0; i < n; i++) result[at + i] = Cell(mip, i);
+                else ByteLevel(mip).CopyTo(result, at);
+                at += n;
             }
             return result;
         }
@@ -595,7 +667,7 @@ namespace UnityEngine
         {
             if (m_MipCount == 1 && !CellStore && FloatChannels >= 3) return m_Hdr;
             int count = 0;
-            for (int mip = 0; mip < m_MipCount; mip++) count += FloatLevel(mip).Length;
+            for (int mip = 0; mip < m_MipCount; mip++) count += MipWidth(mip) * MipHeight(mip);
             var result = new Color[count];
             int at = 0;
             for (int mip = 0; mip < m_MipCount; mip++)

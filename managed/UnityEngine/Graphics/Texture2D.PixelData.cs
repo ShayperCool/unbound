@@ -25,7 +25,7 @@ namespace UnityEngine
         /// <summary>The stored bytes of a mip level (no copy, as in Unity).</summary>
         public unsafe NativeArray<T> GetPixelData<T>(int mipLevel) where T : struct
         {
-            RequireReadable(pixels: !SourceBlocks);
+            RequireReadable(pixels: !SourceBlocks, decodeRaw: false);
             if (!ValidMip(mipLevel)) throw PixelDataTransfer.InvalidMipLevel(mipLevel, m_MipCount);
             EnterStore();
             int size = UnsafeUtility.SizeOf<T>();
@@ -67,8 +67,22 @@ namespace UnityEngine
                 throw new UnityException($"Unbound: Texture2D.GetPixelData of a {format} texture is not supported.");
             var offsets = new int[m_MipCount + 1];
             for (int mip = 0; mip < m_MipCount; mip++) offsets[mip + 1] = checked(offsets[mip] + RawMipSize(mip));
-            var data = new byte[offsets[^1]];
-            for (int mip = 0; mip < m_MipCount; mip++) EncodeLevel(mip).CopyTo(data, offsets[mip]);
+            byte[] data;
+            if (m_Raw != null && m_Pixels == null && m_Hdr == null && m_Raw.Length >= offsets[^1])
+            {
+                data = m_Raw;
+                m_Raw = null;
+            }
+            else
+            {
+                data = new byte[offsets[^1]];
+                for (int mip = 0; mip < m_MipCount; mip++) EncodeLevel(mip).CopyTo(data, offsets[mip]);
+            }
+            m_Pixels = null;
+            m_Hdr = null;
+            m_Raw = null;
+            m_MipPixels = null;
+            m_MipHdr = null;
             m_Store = data;
             m_StoreOffsets = offsets;
             m_StorePin = GCHandle.Alloc(data, GCHandleType.Pinned);
@@ -85,6 +99,12 @@ namespace UnityEngine
             m_Store = null;
             try
             {
+                if (Texture2DTexels.FloatStored(m_Format))
+                {
+                    m_Hdr ??= new Color[m_Width * m_Height];
+                    m_Pixels = null;
+                }
+                else m_Pixels ??= new Color32[m_Width * m_Height];
                 for (int mip = 0; mip < m_MipCount; mip++)
                     DecodeLevel(new ReadOnlySpan<byte>(store, m_StoreOffsets[mip], m_StoreOffsets[mip + 1] - m_StoreOffsets[mip]), mip);
             }

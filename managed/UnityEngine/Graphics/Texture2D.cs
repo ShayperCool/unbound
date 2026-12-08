@@ -72,10 +72,26 @@ namespace UnityEngine
         /// (<see cref="HdrDecode"/>; 1 double LDR, 2 RGBM, 0 none).</summary>
         internal int m_UsageMode { get => m_State.m_UsageMode; set => m_State.m_UsageMode = value; }
         /// <summary>CPU pixels of a texture made by code, bottom row first.</summary>
-        internal Color32[] m_Pixels { get => m_State.m_Pixels; set => m_State.m_Pixels = value; }
+        internal Color32[] m_Pixels
+        {
+            get => m_State.m_Pixels;
+            set
+            {
+                m_State.m_Pixels = value;
+                if (value != null) m_State.m_Raw = null;
+            }
+        }
         /// <summary>The CPU pixels instead of <see cref="m_Pixels"/> for floating point formats
         /// (RGBAHalf, RFloat, ...): their values are not bytes.</summary>
-        internal Color[] m_Hdr { get => m_State.m_Hdr; set => m_State.m_Hdr = value; }
+        internal Color[] m_Hdr
+        {
+            get => m_State.m_Hdr;
+            set
+            {
+                m_State.m_Hdr = value;
+                if (value != null) m_State.m_Raw = null;
+            }
+        }
         /// <summary>A serialized texture's mip chain in its own format (Alpha8: a byte a pixel), kept
         /// instead of <see cref="m_Pixels"/> until a script reads or writes pixels.</summary>
         byte[] m_Raw { get => m_State.m_Raw; set => m_State.m_Raw = value; }
@@ -261,7 +277,15 @@ namespace UnityEngine
                 return;
             }
             // A new texture is grey (205,205,205,205) until written, as in Unity.
-            if (Texture2DTexels.FloatStored(format))
+            // Compact coded formats stay in their native byte layout (m_Raw) until a pixel API
+            // needs expanded cells, avoiding 2x-16x Color/Color32 bloat (e.g. R16 2B vs Color 16B).
+            if (CompactRawFormat(format))
+            {
+                m_Pixels = null;
+                m_Hdr = null;
+                InitCompactGreyRaw();
+            }
+            else if (Texture2DTexels.FloatStored(format))
             {
                 m_Pixels = null;
                 m_Hdr = new Color[width * height];
@@ -339,7 +363,7 @@ namespace UnityEngine
             if (!SourceBlocks && m_Width > 0 && m_Height > 0)
             {
                 if (m_Store != null) rawCopy = m_Store;
-                else if (m_Raw != null) rawCopy = (byte[])m_Raw.Clone();
+                else if (m_Raw != null) rawCopy = m_Raw;
                 else if (m_Pixels != null || m_Hdr != null) rawCopy = EncodeMipChain();
             }
             RetireStore();
@@ -348,6 +372,7 @@ namespace UnityEngine
             m_Raw = null;
             m_MipPixels = null;
             m_MipHdr = null;
+            m_GpuTexels = null;
             m_UnreadableRaw = rawCopy;
             m_IsReadable = false;
         }
@@ -407,9 +432,9 @@ namespace UnityEngine
         /// decoded from the raw data when only that is kept, taken back from a pixel data store.</summary>
         internal Color32[] EnsurePixels()
         {
+            LeaveStore();
             DecodeRaw();
             RefreshBlockCells();
-            LeaveStore();
             return m_Pixels;
         }
 
@@ -425,8 +450,8 @@ namespace UnityEngine
 
         /// <summary>Throws unless the texture is readable; makes its pixel cells available unless
         /// `pixels` is false (raw-data calls of a compressed texture made by code need its blocks
-        /// alone).</summary>
-        void RequireReadable(bool pixelArray = false, bool pixels = true, [System.Runtime.CompilerServices.CallerMemberName] string caller = null)
+        /// alone) or `decodeRaw` is false (raw/store/upload paths operate directly on compact `m_Raw`).</summary>
+        void RequireReadable(bool pixelArray = false, bool pixels = true, bool decodeRaw = true, [System.Runtime.CompilerServices.CallerMemberName] string caller = null)
         {
             CheckExternalCpu(caller, "Texture2D");
             if (pixelArray && m_Width == 0 && m_Height == 0)
@@ -437,11 +462,11 @@ namespace UnityEngine
                 if (pixelArray) throw new ArgumentException(message);
                 throw new UnityException(message);
             }
-            DecodeRaw();
+            if (decodeRaw) DecodeRaw();
             // Whole-level reads see blocks written through views (single texels read them from
             // the blocks directly, Read).
             if (pixelArray) RefreshBlockCells();
-            if (m_Pixels == null && m_Hdr == null)
+            if (m_Pixels == null && m_Hdr == null && !CellStore && (decodeRaw || m_Raw == null))
             {
                 // A compressed texture made by code decodes its blocks when its pixels are read.
                 if (SourceBlocks && m_AssetGuid == null)
@@ -450,7 +475,7 @@ namespace UnityEngine
                     return;
                 }
                 if (m_IsReadable && m_AssetGuid != null) FetchImportedPixels();
-                if (m_Pixels == null && m_Hdr == null)
+                if (m_Pixels == null && m_Hdr == null && !CellStore && (decodeRaw || m_Raw == null))
                     throw new UnityException(UnreadableTextureMessage);
             }
         }
@@ -566,11 +591,17 @@ namespace UnityEngine
                 return;
             }
             // A block-compressed texture uploads its blocks: its pixels need not be decoded.
-            RequireReadable(pixels: !SourceBlocks);
+            // A compact raw texture without mip regeneration uploads directly from m_Raw without
+            // expanding to Color/Color32 arrays.
+            bool stayCompactRaw = !SourceBlocks && m_Raw != null && m_Pixels == null && m_Hdr == null
+                && !CellStore && (!updateMipmaps || m_MipCount <= 1);
+            RequireReadable(pixels: !SourceBlocks, decodeRaw: !stayCompactRaw);
             // A block-compressed texture's levels are its blocks: nothing regenerates them.
-            if (updateMipmaps && !SourceBlocks) GenerateMipChain();
+            if (updateMipmaps && !SourceBlocks && m_MipCount > 1) GenerateMipChain();
             // The store, when views were handed out, is the raw data itself: kept, not copied.
-            var rawCopy = makeNoLongerReadable && !SourceBlocks ? m_Store ?? EncodeMipChain() : null;
+            var rawCopy = makeNoLongerReadable && !SourceBlocks
+                ? m_Store ?? (stayCompactRaw ? m_Raw : EncodeMipChain())
+                : null;
             m_PixelsDirty = true;
             // Unreadable by a script's Apply, it is not uploaded again: it keeps the mips this upload
             // drops. The engine's own applies (an import's postprocessing) leave an asset that
@@ -595,6 +626,7 @@ namespace UnityEngine
                 m_Raw = null;
                 m_MipPixels = null;
                 m_MipHdr = null;
+                m_GpuTexels = null;
                 m_UnreadableRaw = rawCopy;
                 m_IsReadable = false;
             }
@@ -837,7 +869,7 @@ namespace UnityEngine
                                             c[k] = dst16 ? Texture2DTexels.SNorm16ToUNorm16(s) / 65535f : Texture2DTexels.SNorm16ToUNorm8(s) * (1f / 255f);
                                     }
                                 }
-                                if (m_Hdr != null && (Texture2DTexels.Norm16(m_Format) || Texture2DTexels.SignedNorm(m_Format)))
+                                if (UseFloatCells && (Texture2DTexels.Norm16(m_Format) || Texture2DTexels.SignedNorm(m_Format)))
                                 {
                                     int dstChannels = Texture2DTexels.SignedNorm(m_Format)
                                         ? Texture2DTexels.SignedNormChannels(m_Format)
@@ -986,7 +1018,7 @@ namespace UnityEngine
         internal ulong EnsureUploaded()
         {
             if (IsExternalTexture) return EnsureExternalUploaded();
-            if (m_NativeHandle == 0 && (m_Pixels != null || m_Raw != null || m_Hdr != null || SourceBlocks)) m_PixelsDirty = true;
+            if (m_NativeHandle == 0 && (m_Pixels != null || m_Raw != null || m_Hdr != null || CellStore || SourceBlocks)) m_PixelsDirty = true;
             if (m_PixelsDirty) Upload();
             return m_NativeHandle;
         }
@@ -1009,7 +1041,17 @@ namespace UnityEngine
                 DropIfNotReadable();
                 return;
             }
-            if (m_Pixels == null && m_Raw != null)
+            if (CellStore)
+            {
+                if (m_NativeHandle == 0) m_NativeHandle = RenderHandles.Next();
+                m_PixelsDirty = false;
+                IncrementUpdateCount();
+                if (Texture2DTexels.FloatStored(m_Format)) UploadHdr();
+                else UploadPixels();
+                DropIfNotReadable();
+                return;
+            }
+            if (m_Pixels == null && m_Hdr == null && m_Raw != null)
             {
                 if (m_NativeHandle == 0) m_NativeHandle = RenderHandles.Next();
                 m_PixelsDirty = false;
@@ -1048,7 +1090,7 @@ namespace UnityEngine
         {
             if (m_IsReadable) return;
             // A block-compressed texture keeps its blocks (GetRawTextureData answers them).
-            if (!SourceBlocks) m_UnreadableRaw ??= m_Raw != null ? (byte[])m_Raw.Clone() : EncodeMipChain();
+            if (!SourceBlocks) m_UnreadableRaw ??= m_Raw ?? EncodeMipChain();
             ReleaseLiveStore();
             m_Pixels = null;
             m_Hdr = null;
@@ -1085,19 +1127,106 @@ namespace UnityEngine
 
         /// <summary>Uploads the raw data: formats the renderer keeps as stored (RGBA32, Alpha8,
         /// and R8 and RG16 in their channels, <see cref="GpuByteFormat"/>) as they are, other
-        /// formats decoded.</summary>
+        /// formats via a transient upload buffer so compact `m_Raw` storage is not expanded
+        /// permanently into `m_Hdr` or `m_Pixels`.</summary>
         unsafe void UploadRaw()
         {
             m_GpuMipCount = m_MipCount;
+            if (Texture2DTexels.FloatStored(m_Format))
+            {
+                UploadRawHdr();
+                return;
+            }
             int format = GpuByteFormat();
             if (m_Format != TextureFormat.RGBA32 && PixelFormats.GpuTexelBytes(format) == 4)
+            {
+                UploadRawExpandedByte(format);
+                return;
+            }
+            fixed (byte* data = m_Raw) UploadByteTexels(format, data, m_Raw.Length);
+        }
+
+        unsafe void UploadRawHdr()
+        {
+            int chainSize = RawChainSize();
+            int n = TexelBytes;
+            if (n <= 0 || !Texture2DTexels.Coded(m_Format) || m_Raw.Length < chainSize)
             {
                 DecodeRaw();
                 if (m_Hdr != null) UploadHdr();
                 else UploadPixels();
                 return;
             }
-            fixed (byte* data = m_Raw) UploadByteTexels(format, data, m_Raw.Length);
+            int total = 0;
+            for (int mip = 0; mip < m_MipCount; mip++) total += MipWidth(mip) * MipHeight(mip);
+            var pixels = new Color[total];
+            int channels = FloatChannels;
+            int src = 0, dst = 0;
+            for (int mip = 0; mip < m_MipCount; mip++)
+            {
+                int count = MipWidth(mip) * MipHeight(mip);
+                var span = new ReadOnlySpan<byte>(m_Raw, src, count * n);
+                for (int i = 0; i < count; i++)
+                {
+                    var c = Texture2DTexels.DecodeFloatCell(m_Format, span.Slice(i * n, n));
+                    // CPU reads fill missing channels with one; the GPU fills RGB with zero.
+                    for (int k = channels; k < 3; k++) c[k] = 0f;
+                    pixels[dst++] = c;
+                }
+                src += count * n;
+            }
+            fixed (Color* p = pixels)
+            {
+                var packet = new TexturePacket
+                {
+                    Width = m_Width,
+                    Height = m_Height,
+                    Format = PixelFormats.GpuFloatFormat(m_Format),
+                    MipCount = m_MipCount,
+                    Data = (byte*)p,
+                    DataLength = pixels.Length * 16,
+                    FilterMode = (int)filterMode,
+                    WrapU = (int)wrapModeU,
+                    WrapV = (int)wrapModeV,
+                    WrapW = (int)wrapModeW,
+                    AnisoLevel = anisoLevel,
+                };
+                UploadTexture(&packet);
+            }
+        }
+
+        unsafe void UploadRawExpandedByte(int format)
+        {
+            int chainSize = RawChainSize();
+            int n = TexelBytes;
+            if (n <= 0 || !Texture2DTexels.Coded(m_Format) || m_Raw.Length < chainSize)
+            {
+                DecodeRaw();
+                if (m_Hdr != null) UploadHdr();
+                else UploadPixels();
+                return;
+            }
+            int total = 0;
+            for (int mip = 0; mip < m_MipCount; mip++) total += MipWidth(mip) * MipHeight(mip);
+            var pixels = new Color32[total];
+            int src = 0, dst = 0;
+            for (int mip = 0; mip < m_MipCount; mip++)
+            {
+                int count = MipWidth(mip) * MipHeight(mip);
+                var span = new ReadOnlySpan<byte>(m_Raw, src, count * n);
+                for (int i = 0; i < count; i++)
+                    pixels[dst++] = Texture2DTexels.DecodeCell(m_Format, span.Slice(i * n, n));
+                src += count * n;
+            }
+            if (m_Format is TextureFormat.R8 or TextureFormat.RG16)
+            {
+                int byteLen = pixels.Length * 4;
+                var fallback = new byte[byteLen];
+                PixelFormats.GpuRgbaFallbackTexels(m_Format, format, pixels, fallback);
+                fixed (byte* t = fallback) UploadByteTexels(format, t, byteLen);
+                return;
+            }
+            fixed (Color32* p = pixels) UploadByteTexels(format, (byte*)p, pixels.Length * 4);
         }
 
         unsafe void UploadSampler()

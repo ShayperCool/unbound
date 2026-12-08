@@ -60,7 +60,7 @@ namespace UnityEngine
         void ReadTexelBytes(int i, Span<byte> cell)
         {
             if (CellStore) { CheckStoreRead(); StoreTexel(0, i).CopyTo(cell); }
-            else if (m_Hdr != null) Texture2DTexels.EncodeFloatCell(m_Format, FloatCell(0, i), cell);
+            else if (UseFloatCells) Texture2DTexels.EncodeFloatCell(m_Format, FloatCell(0, i), cell);
             else Texture2DTexels.EncodeCell(m_Format, Cell(0, i), cell);
         }
 
@@ -68,7 +68,7 @@ namespace UnityEngine
         void WriteTexelBytes(int i, ReadOnlySpan<byte> cell)
         {
             if (CellStore) { CheckStoreWrite(); cell.CopyTo(StoreTexel(0, i)); }
-            else if (m_Hdr != null) SetFloatCell(0, i, Texture2DTexels.DecodeFloatCell(m_Format, cell));
+            else if (UseFloatCells) SetFloatCell(0, i, Texture2DTexels.DecodeFloatCell(m_Format, cell));
             else SetCell(0, i, Texture2DTexels.DecodeCell(m_Format, cell));
         }
 
@@ -163,6 +163,7 @@ namespace UnityEngine
 
         bool EnsureRetainedPixels()
         {
+            if (CellStore) return true;
             DecodeRaw();
             if (m_Pixels == null && m_Hdr == null)
             {

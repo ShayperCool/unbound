@@ -7,12 +7,16 @@ namespace UnityEngine
     {
         internal Object CloneObject()
         {
-            DecodeRaw();
-            SyncFromStore();
-            RefreshBlockCells();
+            if (m_Raw == null && !CellStore)
+                DecodeRaw();
+            if (!CellStore)
+            {
+                SyncFromStore();
+                RefreshBlockCells();
+            }
             // A block-compressed texture's copy takes its blocks (written ones included).
             var blocks = SourceCrunch ? CrunchArchive().ToArray() : SourceBlocks ? CurrentBlocks() : m_SourceRaw;
-            if (m_Pixels == null && m_Hdr == null && m_AssetGuid != null)
+            if (m_Pixels == null && m_Hdr == null && m_Raw == null && !CellStore && m_AssetGuid != null)
                 FetchImportedPixels();
 
             // A clone uploads its ordinary source snapshot even before the source's Apply.
@@ -38,7 +42,7 @@ namespace UnityEngine
                 m_Hdr = Copy(m_Hdr),
                 m_MipPixels = CopyLevels(m_MipPixels),
                 m_MipHdr = CopyLevels(m_MipHdr),
-                m_Raw = Copy(m_Raw ?? m_UnreadableRaw),
+                m_Raw = Copy(CellStore ? m_Store : m_Raw ?? m_UnreadableRaw),
                 m_UnreadableRaw = Copy(m_UnreadableRaw),
                 alphaIsTransparency = alphaIsTransparency,
                 m_IgnoreMipmapLimit = m_IgnoreMipmapLimit,
