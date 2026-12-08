@@ -399,6 +399,8 @@ namespace Unbound.Runtime
         }
 
         static readonly ConditionalWeakTable<GameObject, AnimationBindings> s_SampleBindings = new ConditionalWeakTable<GameObject, AnimationBindings>();
+        [ThreadStatic] static Stack<AnimationPose> t_SamplePoses;
+        [ThreadStatic] static Stack<LayerPose[]> t_SampleLayers;
 
         internal static void ClearDomainCaches() => s_SampleBindings.Clear();
 
@@ -407,10 +409,24 @@ namespace Unbound.Runtime
         {
             var bindings = s_SampleBindings.GetValue(go, g => new AnimationBindings(g, curvesOnly: true));
             var bound = bindings.Bind(clip);
-            var pose = new AnimationPose();
-            pose.Reset(bindings.FloatCount, bindings.ObjectCount);
-            Sample(bound, clip.StartTime + time, 1f, pose);
-            PoseWriter.WriteLayers(bindings, new[] { new LayerPose { AnimationPose = pose, Weight = 1f } }, 1);
+            t_SamplePoses ??= new Stack<AnimationPose>();
+            t_SampleLayers ??= new Stack<LayerPose[]>();
+            var pose = t_SamplePoses.Count > 0 ? t_SamplePoses.Pop() : new AnimationPose();
+            var layers = t_SampleLayers.Count > 0 ? t_SampleLayers.Pop() : new LayerPose[1];
+            try
+            {
+                pose.Reset(bindings.FloatCount, bindings.ObjectCount);
+                Sample(bound, clip.StartTime + time, 1f, pose);
+                layers[0] = new LayerPose { AnimationPose = pose, Weight = 1f };
+                PoseWriter.WriteLayers(bindings, layers, 1);
+            }
+            finally
+            {
+                layers[0] = default;
+                Array.Clear(pose.Objects, 0, pose.Objects.Length);
+                t_SampleLayers.Push(layers);
+                t_SamplePoses.Push(pose);
+            }
         }
     }
 
@@ -493,27 +509,62 @@ namespace Unbound.Runtime
             {
                 int n = b.FloatCount;
                 var touched = s.Touched;
-                for (int c = 0; c < n; c++)
+                var needsCurrent = s.Blended;
+                Array.Clear(needsCurrent, 0, n);
+                bool anyNeedsCurrent = false;
+                if (count == 1)
                 {
-                    for (int l = 0; l < count; l++)
-                        if (layers[l].AnimationPose.Weight[c] > 0f) { touched[c] = true; break; }
-                }
-                for (int c = 0; c < n; c++)
-                {
-                    if (touched[c]) continue;
-                    for (int l = 0; l < count; l++)
+                    var p0 = layers[0].AnimationPose;
+                    var w0 = p0.Weight;
+                    var k0 = p0.Keep;
+                    var f0 = p0.Fill;
+                    var r0 = p0.Rest;
+                    for (int c = 0; c < n; c++)
                     {
-                        var p = layers[l].AnimationPose;
-                        if (p.Keep[c] > 0f || p.Fill[c] > 0f || p.Rest[c] > 0f) { touched[c] = true; break; }
+                        float k = k0[c];
+                        if (k > 0f)
+                        {
+                            touched[c] = true;
+                            if (written == null || c >= held.Length || !held[c])
+                            {
+                                needsCurrent[c] = true;
+                                anyNeedsCurrent = true;
+                            }
+                        }
+                        else if (w0[c] > 0f || f0[c] > 0f || r0[c] > 0f)
+                        {
+                            touched[c] = true;
+                        }
                     }
                 }
-                ReadCurrent(b, s);
+                else
+                {
+                    for (int c = 0; c < n; c++)
+                    {
+                        bool t = false;
+                        bool keep = false;
+                        for (int l = 0; l < count; l++)
+                        {
+                            var p = layers[l].AnimationPose;
+                            if (p.Keep[c] > 0f) { t = true; keep = true; }
+                            else if (p.Weight[c] > 0f || p.Fill[c] > 0f || p.Rest[c] > 0f) t = true;
+                        }
+                        touched[c] = t;
+                        if (keep && (written == null || c >= held.Length || !held[c]))
+                        {
+                            needsCurrent[c] = true;
+                            anyNeedsCurrent = true;
+                        }
+                    }
+                }
+                ReadCurrentForLayers(b, s, anyNeedsCurrent);
                 Array.Copy(s.Current, s.Result, n);
                 float[] kept = null;
                 if (written != null)
                 {
                     kept = s.Kept;
-                    for (int c = 0; c < n; c++) kept[c] = c < held.Length && held[c] ? written[c] : s.Current[c];
+                    int heldLen = held.Length;
+                    for (int c = 0; c < n; c++) kept[c] = c < heldLen && held[c] ? written[c] : s.Current[c];
                 }
                 CombineLayers(b, layers, count, s.Result, null, overDefaults: true, kept, humanBodyInRootMotion, placedGoals);
                 if (written != null)
@@ -886,29 +937,122 @@ namespace Unbound.Runtime
         static void WriteStream(AnimationBindings b, float[] values, bool[] animated, int n, Object[] objects, bool[] objectAnimated, int m,
             Transform onlyRoot, Transform skipRoot, bool skipTransforms)
         {
+            if (onlyRoot != null && skipRoot == null)
+            {
+                WriteStreamOnlyRoot(b, values, animated, n, objects, objectAnimated, m, onlyRoot, skipTransforms);
+                return;
+            }
             var s = Rent(b);
             try
             {
-                for (int c = 0; c < n; c++)
+                Array.Copy(animated, s.Touched, n);
+                Array.Copy(values, s.Result, n);
+                if (m > 0)
                 {
-                    s.Touched[c] = animated[c];
-                    s.Result[c] = values[c];
-                }
-                for (int c = 0; c < m; c++)
-                {
-                    s.ObjectTouched[c] = objectAnimated[c];
-                    s.Objects[c] = objects[c];
+                    Array.Copy(objectAnimated, s.ObjectTouched, m);
+                    Array.Copy(objects, s.Objects, m);
                 }
                 if (onlyRoot != null || skipRoot != null)
-                    foreach (var group in b.Groups)
+                {
+                    var groups = b.Groups;
+                    for (int k = 0; k < groups.Count; k++)
                     {
+                        var group = groups[k];
                         if ((onlyRoot == null || ReferenceEquals(group.Target, onlyRoot))
                             && (skipRoot == null || !ReferenceEquals(group.Target, skipRoot))) continue;
                         if (group.IsObject) { if (group.First < m) s.ObjectTouched[group.First] = false; }
-                        else for (int c = group.First; c < Math.Min(group.First + group.Width, n); c++) s.Touched[c] = false;
+                        else
+                        {
+                            int end = Math.Min(group.First + group.Width, n);
+                            for (int c = group.First; c < end; c++) s.Touched[c] = false;
+                        }
                     }
-                ReadCurrent(b, s);
+                }
+                ReadCurrentPartialOnly(b, s, skipTransforms);
                 Write(b, s, skipTransforms);
+            }
+            finally
+            {
+                Return(s);
+            }
+        }
+
+        static void WriteStreamOnlyRoot(AnimationBindings b, float[] values, bool[] animated, int n, Object[] objects, bool[] objectAnimated, int m,
+            Transform onlyRoot, bool skipTransforms)
+        {
+            var rootGroups = b.GroupsForTarget(onlyRoot);
+            if (rootGroups.Length == 0) return;
+            if (skipTransforms) return; // onlyRoot is a Transform, skipped when skipTransforms is set
+            bool anyGroup = false;
+            for (int k = 0; k < rootGroups.Length; k++)
+            {
+                var g = rootGroups[k];
+                if (!g.Alive) continue;
+                if (g.IsObject)
+                {
+                    if (g.First < m && objectAnimated[g.First]) { anyGroup = true; break; }
+                }
+                else
+                {
+                    int end = Math.Min(g.First + g.Width, n);
+                    for (int c = g.First; c < end; c++)
+                        if (animated[c]) { anyGroup = true; break; }
+                    if (anyGroup) break;
+                }
+            }
+            if (!anyGroup) return;
+            var s = Rent(b);
+            try
+            {
+                // Snapshot current values only for partially-touched root groups.
+                for (int k = 0; k < rootGroups.Length; k++)
+                {
+                    var g = rootGroups[k];
+                    if (g.IsObject || !g.Alive) continue;
+                    int end = Math.Min(g.First + g.Width, n);
+                    bool any = false, all = end == g.First + g.Width;
+                    for (int c = g.First; c < end; c++)
+                    {
+                        if (animated[c]) any = true;
+                        else all = false;
+                    }
+                    if (!any || all) continue;
+                    try { g.Read(s.Current, g.First); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+                using var physics = AnimatedPhysicsWrites.Begin(b.Owner);
+                for (int k = 0; k < rootGroups.Length; k++)
+                {
+                    var g = rootGroups[k];
+                    if (!g.Alive) continue;
+                    try
+                    {
+                        bool changed;
+                        if (g.IsObject)
+                        {
+                            if (g.First >= m || !objectAnimated[g.First]) continue;
+                            changed = g.WriteObject(objects[g.First]);
+                        }
+                        else
+                        {
+                            int end = Math.Min(g.First + g.Width, n);
+                            bool any = false;
+                            for (int c = g.First; c < end; c++)
+                            {
+                                if (animated[c])
+                                {
+                                    s.Current[c] = values[c];
+                                    any = true;
+                                }
+                            }
+                            if (!any) continue;
+                            changed = g.Write(s.Current, g.First);
+                        }
+                        if (changed && g.Script != null && !IdentityLists.Contains(s.Scripts, g.Script)) s.Scripts.Add(g.Script);
+                    }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+                NotifyScripts(s.Scripts);
             }
             finally
             {
@@ -919,10 +1063,63 @@ namespace Unbound.Runtime
         /// <summary>Current values of every group with a touched channel (also the base of what is written).</summary>
         static void ReadCurrent(AnimationBindings b, Scratch s)
         {
-            foreach (var g in b.Groups)
+            var groups = b.Groups;
+            for (int k = 0; k < groups.Count; k++)
             {
+                var g = groups[k];
                 if (g.IsObject || !AnyTouched(g, s.Touched) || !g.Alive) continue;
                 try { g.Read(s.Current, g.First); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+        }
+
+        /// <summary>Reads current values for WriteLayers: skips groups where every channel is touched
+        /// and no channel needs the unheld current value (overDefaults overwrites all channels).</summary>
+        static void ReadCurrentForLayers(AnimationBindings b, Scratch s, bool anyNeedsCurrent)
+        {
+            var groups = b.Groups;
+            var touched = s.Touched;
+            var needsCurrent = s.Blended;
+            for (int k = 0; k < groups.Count; k++)
+            {
+                var g = groups[k];
+                if (g.IsObject || !g.Alive) continue;
+                int first = g.First, width = g.Width;
+                bool any = false, all = true, need = false;
+                for (int i = 0; i < width; i++)
+                {
+                    int c = first + i;
+                    if (touched[c]) any = true;
+                    else all = false;
+                    if (anyNeedsCurrent && needsCurrent[c]) need = true;
+                }
+                if (!any || (all && !need)) continue;
+                try { g.Read(s.Current, first); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+        }
+
+        /// <summary>Reads current values for WriteStream: only partially-touched groups need their
+        /// untouched channels preserved; fully-touched groups overwrite every channel before Write.</summary>
+        static void ReadCurrentPartialOnly(AnimationBindings b, Scratch s, bool skipTransforms)
+        {
+            var groups = b.Groups;
+            var touched = s.Touched;
+            for (int k = 0; k < groups.Count; k++)
+            {
+                var g = groups[k];
+                if (g.IsObject || !g.Alive) continue;
+                if (skipTransforms && (g.Target is Transform || g is SkeletonGroup || g.HumanCurve >= 0)) continue;
+                int first = g.First, width = g.Width;
+                if (width <= 1) continue; // width-1 touched group overwrites its only channel
+                bool any = false, all = true;
+                for (int i = 0; i < width; i++)
+                {
+                    if (touched[first + i]) any = true;
+                    else all = false;
+                }
+                if (!any || all) continue;
+                try { g.Read(s.Current, first); }
                 catch (Exception e) { Debug.LogException(e); }
             }
         }
@@ -1011,6 +1208,34 @@ namespace Unbound.Runtime
     /// <summary>Animation events: which ones a step of time crosses, and calling them on scripts.</summary>
     internal static class AnimationEvents
     {
+        internal interface IAnimationEventSink
+        {
+            void Fire(AnimationEvent e);
+        }
+
+        readonly struct ActionEventSink : IAnimationEventSink
+        {
+            readonly Action<AnimationEvent> m_Fire;
+            internal ActionEventSink(Action<AnimationEvent> fire) => m_Fire = fire;
+            public void Fire(AnimationEvent e) => m_Fire(e);
+        }
+
+        [ThreadStatic] static Stack<List<AnimationEvent>> t_EventBatches;
+        [ThreadStatic] static Stack<List<Component>> t_ComponentSnapshots;
+        [ThreadStatic] static Stack<object[]> t_SingleArgPool;
+
+        static List<AnimationEvent> RentEventBatch()
+        {
+            t_EventBatches ??= new Stack<List<AnimationEvent>>();
+            return t_EventBatches.Count > 0 ? t_EventBatches.Pop() : new List<AnimationEvent>(4);
+        }
+
+        static void ReturnEventBatch(List<AnimationEvent> batch)
+        {
+            batch.Clear();
+            t_EventBatches.Push(batch);
+        }
+
         /// <summary>
         /// Fires the events of <paramref name="clip"/> whose times a state crossed going from
         /// normalized time <paramref name="from"/> to <paramref name="to"/> (unwrapped: the integer part
@@ -1019,31 +1244,46 @@ namespace Unbound.Runtime
         /// </summary>
         internal static void FireCrossed(AnimationClip clip, double from, double to, bool loop, bool includeStart, Action<AnimationEvent> fire)
         {
+            var sink = new ActionEventSink(fire);
+            FireCrossed(clip, from, to, loop, includeStart, ref sink);
+        }
+
+        internal static void FireCrossed<TSink>(AnimationClip clip, double from, double to, bool loop, bool includeStart, ref TSink sink)
+            where TSink : struct, IAnimationEventSink
+        {
             var events = clip.m_Events;
-            if (events.Count == 0) return;
+            int count = events.Count;
+            if (count == 0) return;
             float length = clip.length;
             float start = clip.StartTime;
+            List<AnimationEvent> batch = null;
             if (to >= from)
             {
                 if (!loop)
                 {
                     if (from > 1.0 && !includeStart) return;
                     double hi = Math.Min(to, 1.0);
-                    foreach (var e in events.ToArray())
+                    for (int i = 0; i < count; i++)
                     {
+                        var e = events[i];
                         double n = Normalized(e, start, length);
-                        if ((includeStart ? n >= from : n > from) && n <= hi) fire(e);
+                        if ((includeStart ? n >= from : n > from) && n <= hi)
+                            (batch ??= RentEventBatch()).Add(e);
                     }
-                    return;
                 }
-                long first = (long)Math.Floor(from), last = (long)Math.Floor(to);
-                if (last - first > 64) first = last - 64; // a huge step does not replay hundreds of loops
-                for (long k = first; k <= last; k++)
+                else
                 {
-                    foreach (var e in events.ToArray())
+                    long first = (long)Math.Floor(from), last = (long)Math.Floor(to);
+                    if (last - first > 64) first = last - 64; // a huge step does not replay hundreds of loops
+                    for (long k = first; k <= last; k++)
                     {
-                        double t = k + Normalized(e, start, length);
-                        if ((includeStart ? t >= from : t > from) && t <= to) fire(e);
+                        for (int i = 0; i < count; i++)
+                        {
+                            var e = events[i];
+                            double t = k + Normalized(e, start, length);
+                            if ((includeStart ? t >= from : t > from) && t <= to)
+                                (batch ??= RentEventBatch()).Add(e);
+                        }
                     }
                 }
             }
@@ -1053,30 +1293,58 @@ namespace Unbound.Runtime
                 if (!loop)
                 {
                     double lo = Math.Max(to, 0.0);
-                    for (int i = events.Count - 1; i >= 0; i--)
+                    for (int i = count - 1; i >= 0; i--)
                     {
-                        double n = Normalized(events[i], start, length);
-                        if (n >= lo && (includeStart ? n <= from : n < from)) fire(events[i]);
+                        var e = events[i];
+                        double n = Normalized(e, start, length);
+                        if (n >= lo && (includeStart ? n <= from : n < from))
+                            (batch ??= RentEventBatch()).Add(e);
                     }
-                    return;
                 }
-                long first = (long)Math.Floor(from), last = (long)Math.Floor(to);
-                if (first - last > 64) last = first - 64;
-                for (long k = first; k >= last; k--)
+                else
                 {
-                    for (int i = events.Count - 1; i >= 0; i--)
+                    long first = (long)Math.Floor(from), last = (long)Math.Floor(to);
+                    if (first - last > 64) last = first - 64;
+                    for (long k = first; k >= last; k--)
                     {
-                        double t = k + Normalized(events[i], start, length);
-                        if (t >= to && (includeStart ? t <= from : t < from)) fire(events[i]);
+                        for (int i = count - 1; i >= 0; i--)
+                        {
+                            var e = events[i];
+                            double t = k + Normalized(e, start, length);
+                            if (t >= to && (includeStart ? t <= from : t < from))
+                                (batch ??= RentEventBatch()).Add(e);
+                        }
                     }
                 }
+            }
+            if (batch == null) return;
+            try
+            {
+                for (int i = 0; i < batch.Count; i++) sink.Fire(batch[i]);
+            }
+            finally
+            {
+                ReturnEventBatch(batch);
             }
         }
 
         static double Normalized(AnimationEvent e, float start, float length) =>
             length > 0f ? (e.m_Time - start) / length : 0.0;
 
-        static readonly ConcurrentDictionary<(Type, string), MethodInfo[]> s_Methods = new ConcurrentDictionary<(Type, string), MethodInfo[]>();
+        readonly struct CachedEventMethod
+        {
+            internal readonly MethodInfo Method;
+            internal readonly Type ParamType;
+
+            internal CachedEventMethod(MethodInfo method, Type paramType)
+            {
+                Method = method;
+                ParamType = paramType;
+            }
+        }
+
+        static readonly ConcurrentDictionary<(Type, string), CachedEventMethod> s_Methods =
+            new ConcurrentDictionary<(Type, string), CachedEventMethod>();
 
         internal static void ClearDomainCaches() => s_Methods.Clear();
 
@@ -1094,47 +1362,67 @@ namespace Unbound.Runtime
         {
             if (go == null || string.IsNullOrEmpty(e.m_FunctionName)) return;
             bool received = false;
-            foreach (var c in go.m_Components.ToArray())
+            t_ComponentSnapshots ??= new Stack<List<Component>>();
+            var snapshot = t_ComponentSnapshots.Count > 0 ? t_ComponentSnapshots.Pop() : new List<Component>(8);
+            snapshot.AddRange(go.m_Components);
+            try
             {
-                if (!(c is MonoBehaviour mb) || mb.m_Destroyed) continue;
-                var methods = s_Methods.GetOrAdd((mb.GetType(), e.m_FunctionName), key => FindMethods(key.Item1, key.Item2));
-                if (methods.Length == 0) continue;
-                received = true;
-                var method = methods[0];
-                var parameters = method.GetParameters();
-                object[] args = null;
-                if (parameters.Length == 1)
+                for (int i = 0; i < snapshot.Count; i++)
                 {
-                    var p = parameters[0].ParameterType;
-                    object arg;
-                    if (p == typeof(float)) arg = e.m_FloatParameter;
-                    else if (p == typeof(int)) arg = e.m_IntParameter;
-                    else if (p == typeof(string)) arg = e.m_StringParameter;
-                    else if (p == typeof(AnimationEvent)) arg = e;
-                    else if (p.IsEnum) arg = Enum.ToObject(p, e.m_IntParameter);
-                    else arg = e.m_ObjectReferenceParameter != null && p.IsInstanceOfType(e.m_ObjectReferenceParameter) ? e.m_ObjectReferenceParameter : null;
-                    args = new[] { arg };
+                    if (!(snapshot[i] is MonoBehaviour mb) || mb.m_Destroyed) continue;
+                    var cached = s_Methods.GetOrAdd((mb.GetType(), e.m_FunctionName), static key => FindMethod(key.Item1, key.Item2));
+                    if (cached.Method == null) continue;
+                    received = true;
+                    object[] args = null;
+                    if (cached.ParamType != null)
+                    {
+                        var p = cached.ParamType;
+                        object arg;
+                        if (p == typeof(float)) arg = e.m_FloatParameter;
+                        else if (p == typeof(int)) arg = e.m_IntParameter;
+                        else if (p == typeof(string)) arg = e.m_StringParameter;
+                        else if (p == typeof(AnimationEvent)) arg = e;
+                        else if (p.IsEnum) arg = Enum.ToObject(p, e.m_IntParameter);
+                        else arg = e.m_ObjectReferenceParameter != null && p.IsInstanceOfType(e.m_ObjectReferenceParameter) ? e.m_ObjectReferenceParameter : null;
+                        t_SingleArgPool ??= new Stack<object[]>();
+                        args = t_SingleArgPool.Count > 0 ? t_SingleArgPool.Pop() : new object[1];
+                        args[0] = arg;
+                    }
+                    object result = null;
+                    try
+                    {
+                        result = cached.Method.Invoke(mb, args);
+                    }
+                    catch (TargetInvocationException ex)
+                    {
+                        Debug.LogException(ex.InnerException ?? ex, mb);
+                    }
+                    finally
+                    {
+                        if (args != null)
+                        {
+                            args[0] = null;
+                            t_SingleArgPool.Push(args);
+                        }
+                    }
+                    if (result is IEnumerator routine && mb.IsActiveAndEnabledNoThrow)
+                        Coroutines.Start(mb, routine, e.m_FunctionName);
                 }
-                object result = null;
-                try
-                {
-                    result = method.Invoke(mb, args);
-                }
-                catch (TargetInvocationException ex)
-                {
-                    Debug.LogException(ex.InnerException ?? ex, mb);
-                }
-                if (result is IEnumerator routine && mb.IsActiveAndEnabledNoThrow)
-                    Coroutines.Start(mb, routine, e.m_FunctionName);
+            }
+            finally
+            {
+                snapshot.Clear();
+                t_ComponentSnapshots.Push(snapshot);
             }
             if (!received && e.messageOptions == SendMessageOptions.RequireReceiver)
                 Debug.LogError($"'{go.name}' AnimationEvent '{e.m_FunctionName}' on animation '{clip?.name}' has no receiver! Are you missing a component?", go);
         }
 
-        static MethodInfo[] FindMethods(Type type, string name)
+        static CachedEventMethod FindMethod(Type type, string name)
         {
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-            var list = new List<MethodInfo>();
+            MethodInfo best = null;
+            Type bestParam = null;
             for (var t = type; t != null && t != typeof(MonoBehaviour); t = t.BaseType)
             {
                 foreach (var m in t.GetMethods(flags))
@@ -1142,13 +1430,17 @@ namespace Unbound.Runtime
                     if (m.Name != name || m.IsGenericMethodDefinition) continue;
                     var parameters = m.GetParameters();
                     if (parameters.Length > 1) continue;
-                    if (parameters.Length == 1 && !Supported(parameters[0].ParameterType)) continue;
-                    list.Add(m);
+                    if (parameters.Length == 1)
+                    {
+                        var p = parameters[0].ParameterType;
+                        if (!Supported(p)) continue;
+                        // A method with a parameter wins over a parameterless overload; first derived match wins ties.
+                        return new CachedEventMethod(m, p);
+                    }
+                    best ??= m;
                 }
             }
-            // A method with a parameter wins over a parameterless overload.
-            list.Sort((a, b) => b.GetParameters().Length.CompareTo(a.GetParameters().Length));
-            return list.ToArray();
+            return new CachedEventMethod(best, bestParam);
         }
 
         static bool Supported(Type p) =>

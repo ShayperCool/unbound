@@ -27,6 +27,7 @@ namespace Unbound.Runtime
         /// <summary>A behaviour of a state this update evaluated handles OnStateMove.</summary>
         bool AnyStateMove()
         {
+            if (!m_HasBehaviours) return false;
             for (int i = 0; i < Layers.Length; i++)
             {
                 var layer = Layers[i];
@@ -48,6 +49,7 @@ namespace Unbound.Runtime
         /// <summary>OnStateMove of the states this update evaluated, layer by layer.</summary>
         void InvokeStateMoves(Animator animator)
         {
+            if (!m_HasBehaviours) return;
             for (int i = 0; i < Layers.Length; i++)
             {
                 var layer = Layers[i];
@@ -60,7 +62,7 @@ namespace Unbound.Runtime
         /// OnAnimatorIK; 6000.0.71f1, tests/projects/animcallbacks).</summary>
         internal void InvokeStateIK(Animator animator, int layerIndex)
         {
-            if (layerIndex < 0 || layerIndex >= Layers.Length) return;
+            if (!m_HasBehaviours || layerIndex < 0 || layerIndex >= Layers.Length) return;
             var layer = Layers[layerIndex];
             var source = PlayedBy(layer);
             for (int k = 0; UpdateRun(source, k) is { } run; k++)

@@ -402,21 +402,35 @@ namespace Unbound.Runtime.Playables
             Clip = this, Node = node, From = m_From, To = m_To, Weight = m_Weight, IncludeStart = m_IncludeStart,
         };
 
+        readonly struct ClipEventSink : AnimationEvents.IAnimationEventSink
+        {
+            readonly GameObject m_Go;
+            readonly AnimationClip m_Clip;
+            readonly AnimatorClipInfo m_ClipInfo;
+
+            internal ClipEventSink(GameObject go, AnimationClip clip, AnimatorClipInfo clipInfo)
+            {
+                m_Go = go;
+                m_Clip = clip;
+                m_ClipInfo = clipInfo;
+            }
+
+            public void Fire(AnimationEvent ev)
+            {
+                var fired = ev.Copy();
+                fired.m_Source = AnimationEventSource.Animator;
+                fired.m_AnimatorClipInfo = m_ClipInfo;
+                AnimationEvents.Dispatch(m_Go, fired, m_Clip);
+            }
+        }
+
         internal void FireInterval(Animator animator, double from, double to, float weight, bool includeStart)
         {
             if (animator == null || !animator.m_FireEvents || Clip == null) return;
             float length = Clip.length;
             if (length <= 0f) return;
-            var go = animator.m_GameObject;
-            var clip = Clip;
-            var clipInfo = new AnimatorClipInfo { m_Clip = clip, m_Weight = weight };
-            AnimationEvents.FireCrossed(clip, from / length, to / length, Loops, includeStart, ev =>
-            {
-                var fired = ev.Copy();
-                fired.m_Source = AnimationEventSource.Animator;
-                fired.m_AnimatorClipInfo = clipInfo;
-                AnimationEvents.Dispatch(go, fired, clip);
-            });
+            var sink = new ClipEventSink(animator.m_GameObject, Clip, new AnimatorClipInfo { m_Clip = Clip, m_Weight = weight });
+            AnimationEvents.FireCrossed(Clip, from / length, to / length, Loops, includeStart, ref sink);
         }
     }
 

@@ -6,12 +6,13 @@ namespace Unbound.Runtime
 {
     internal sealed partial class AnimatorPlayer
     {
-        /// <summary>Child weights of a blend tree for the current parameters.</summary>
-        internal float[] BlendWeights(UnityEditor.Animations.BlendTree tree)
+        /// <summary>Child weights of a blend tree for the current parameters, written into
+        /// <paramref name="w"/> without allocating.</summary>
+        internal void ComputeBlendWeights(UnityEditor.Animations.BlendTree tree, Span<float> w)
         {
             int n = tree.Children.Count;
-            var w = new float[n];
-            if (n == 0) return w;
+            w.Clear();
+            if (n == 0) return;
             switch (tree.BlendType)
             {
                 case 4: // Direct: normalization caps the total at one; low totals retain defaults.
@@ -25,17 +26,15 @@ namespace Unbound.Runtime
                     }
                     if (tree.NormalizedBlendValues && total > 1f)
                         for (int i = 0; i < n; i++) w[i] /= total;
-                    return w;
+                    return;
                 }
                 case 0: // Simple 1D
                 {
                     int p = ParameterIndex(tree.Parameter);
                     float x = p >= 0 ? GetAsFloat(p) : 0f;
-                    var order = new List<int>();
-                    for (int i = 0; i < n; i++) order.Add(i);
-                    order.Sort((a, b) => tree.Children[a].threshold.CompareTo(tree.Children[b].threshold));
-                    if (x <= tree.Children[order[0]].threshold) { w[order[0]] = 1f; return w; }
-                    if (x >= tree.Children[order[n - 1]].threshold) { w[order[n - 1]] = 1f; return w; }
+                    var order = tree.Order1D();
+                    if (x <= tree.Children[order[0]].threshold) { w[order[0]] = 1f; return; }
+                    if (x >= tree.Children[order[n - 1]].threshold) { w[order[n - 1]] = 1f; return; }
                     for (int k = 0; k < n - 1; k++)
                     {
                         float a = tree.Children[order[k]].threshold, b = tree.Children[order[k + 1]].threshold;
@@ -43,26 +42,28 @@ namespace Unbound.Runtime
                         float t = b > a ? (x - a) / (b - a) : 0f;
                         w[order[k]] = 1f - t;
                         w[order[k + 1]] = t;
-                        return w;
+                        return;
                     }
                     w[order[0]] = 1f;
-                    return w;
+                    return;
                 }
                 case 1:
                 {
                     int px = ParameterIndex(tree.Parameter), py = ParameterIndex(tree.ParameterY);
-                    return SimpleDirectional(tree, new Vector2(px >= 0 ? GetAsFloat(px) : 0f, py >= 0 ? GetAsFloat(py) : 0f));
+                    SimpleDirectional(tree, new Vector2(px >= 0 ? GetAsFloat(px) : 0f, py >= 0 ? GetAsFloat(py) : 0f), w);
+                    return;
                 }
                 case 2:
                 {
                     int px = ParameterIndex(tree.Parameter), py = ParameterIndex(tree.ParameterY);
-                    return PolarWeights(tree, new Vector2(px >= 0 ? GetAsFloat(px) : 0f, py >= 0 ? GetAsFloat(py) : 0f));
+                    PolarWeights(tree, new Vector2(px >= 0 ? GetAsFloat(px) : 0f, py >= 0 ? GetAsFloat(py) : 0f), w);
+                    return;
                 }
                 default: // Freeform Cartesian: gradient bands
                 {
                     int px = ParameterIndex(tree.Parameter), py = ParameterIndex(tree.ParameterY);
                     var p = new Vector2(px >= 0 ? GetAsFloat(px) : 0f, py >= 0 ? GetAsFloat(py) : 0f);
-                    if (n == 1) { w[0] = 1f; return w; }
+                    if (n == 1) { w[0] = 1f; return; }
                     float total = 0f;
                     for (int i = 0; i < n; i++)
                     {
@@ -94,7 +95,7 @@ namespace Unbound.Runtime
                         }
                         w[best] = 1f;
                     }
-                    return w;
+                    return;
                 }
             }
         }
@@ -102,26 +103,25 @@ namespace Unbound.Runtime
         static float Cross(Vector2 a, Vector2 b) => a.x * b.y - a.y * b.x;
         static float Angle(Vector2 a, Vector2 b) => (float)Math.Atan2(Cross(a, b), Vector2.Dot(a, b));
 
-        static float[] SimpleDirectional(UnityEditor.Animations.BlendTree tree, Vector2 p)
+        static void SimpleDirectional(UnityEditor.Animations.BlendTree tree, Vector2 p, Span<float> w)
         {
-            int n = tree.Children.Count, center = -1;
-            var w = new float[n];
-            var directions = new List<int>();
-            for (int i = 0; i < n; i++)
-                if (tree.Children[i].position.sqrMagnitude < 1e-12f) center = i; else directions.Add(i);
-            if (directions.Count == 0) { w[0] = 1f; return w; }
+            int n = tree.Children.Count;
+            tree.SimpleDirectionalCache(out int center, out var directions, out var angles);
+            int dirCount = directions.Length;
+            if (dirCount == 0) { w[0] = 1f; return; }
             if (p.sqrMagnitude < 1e-12f)
             {
                 if (center >= 0) w[center] = 1f;
                 else for (int i = 0; i < n; i++) w[i] = 1f / n;
-                return w;
+                return;
             }
-            directions.Sort((a, b) => Math.Atan2(tree.Children[a].position.y, tree.Children[a].position.x)
-                .CompareTo(Math.Atan2(tree.Children[b].position.y, tree.Children[b].position.x)));
             double angle = Math.Atan2(p.y, p.x);
-            int hi = directions.FindIndex(i => Math.Atan2(tree.Children[i].position.y, tree.Children[i].position.x) > angle);
-            if (hi < 0) hi = 0;
-            int a = directions[(hi + directions.Count - 1) % directions.Count], b = directions[hi];
+            int hi = 0;
+            for (int k = 0; k < dirCount; k++)
+            {
+                if (angles[k] > angle) { hi = k; break; }
+            }
+            int a = directions[(hi + dirCount - 1) % dirCount], b = directions[hi];
             var pa = tree.Children[a].position;
             var pb = tree.Children[b].position;
             float det = Cross(pa, pb);
@@ -137,15 +137,13 @@ namespace Unbound.Runtime
             w[a] += wa; w[b] += wb;
             if (center >= 0) w[center] = 1f - sum;
             else for (int i = 0; i < n; i++) w[i] += (1f - sum) / n;
-            return w;
         }
 
         /// <summary>Gradient bands in polar space (Johansen 2009, eq. 6.14-6.15). The Editor uses
         /// unit angular scale and assigns the query direction to a child at the origin.</summary>
-        static float[] PolarWeights(UnityEditor.Animations.BlendTree tree, Vector2 p)
+        static void PolarWeights(UnityEditor.Animations.BlendTree tree, Vector2 p, Span<float> w)
         {
             int n = tree.Children.Count;
-            var w = new float[n];
             float radius = p.magnitude, total = 0f;
             for (int i = 0; i < n; i++)
             {
@@ -169,7 +167,6 @@ namespace Unbound.Runtime
                 total += w[i];
             }
             if (total > 0f) for (int i = 0; i < n; i++) w[i] /= total;
-            return w;
         }
 
         readonly List<AnimationPose> m_DirectScratch = new List<AnimationPose>();
@@ -210,11 +207,21 @@ namespace Unbound.Runtime
             scratch.Reset(Bindings.FloatCount, Bindings.ObjectCount);
             try
             {
-                var weights = BlendWeights(tree);
-                for (int i = 0; i < weights.Length; i++)
-                    if (weights[i] > 0f)
-                        SampleMotion(layer, layerIndex, run, tree.Children[i].motion, mirror ^ tree.Children[i].mirror, normalized + tree.Children[i].cycleOffset,
-                            weight * weights[i], scratch, mask, objectMask);
+                int n = tree.Children.Count;
+                float[] rented = null;
+                Span<float> weights = n <= 64 ? stackalloc float[n] : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(n)).AsSpan(0, n);
+                try
+                {
+                    ComputeBlendWeights(tree, weights);
+                    for (int i = 0; i < n; i++)
+                        if (weights[i] > 0f)
+                            SampleMotion(layer, layerIndex, run, tree.Children[i].motion, mirror ^ tree.Children[i].mirror, normalized + tree.Children[i].cycleOffset,
+                                weight * weights[i], scratch, mask, objectMask);
+                }
+                finally
+                {
+                    if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
+                }
                 var (animated, animatedObjects) = MotionMask(tree, mirror);
                 pose.Total += weight;
                 for (int c = 0; c < Bindings.FloatCount; c++)

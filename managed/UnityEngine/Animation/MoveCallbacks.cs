@@ -34,6 +34,7 @@ namespace Unbound.Runtime
         /// script (enabled or not) implements it.</summary>
         internal static bool Invoke(Animator animator)
         {
+            if (!Any(animator)) return false;
             bool any = false;
             var components = s_Snapshots.Count > 0 ? s_Snapshots.Pop() : new List<Component>();
             components.AddRange(animator.gameObject.m_Components);

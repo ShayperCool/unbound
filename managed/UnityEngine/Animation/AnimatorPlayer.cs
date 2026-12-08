@@ -129,6 +129,7 @@ namespace Unbound.Runtime
 
         readonly Dictionary<StateMachineBehaviour, StateMachineBehaviour> m_Instances = new Dictionary<StateMachineBehaviour, StateMachineBehaviour>(ReferenceEqualityComparer.Instance);
         internal readonly List<StateMachineBehaviour> AllBehaviours = new List<StateMachineBehaviour>();
+        readonly bool m_HasBehaviours;
         List<StateCallback> m_Callbacks = new List<StateCallback>();
         readonly Dictionary<string, int> m_ParameterIndex = new Dictionary<string, int>();
         readonly Dictionary<(Motion, bool), (bool[] Floats, bool[] Objects, int FloatCount, int ObjectCount)> m_MotionMasks = new Dictionary<(Motion, bool), (bool[], bool[], int, int)>();
@@ -225,6 +226,7 @@ namespace Unbound.Runtime
                 Layers[i] = new LayerRun { Def = graph.Layers[i], Weight = graph.Layers[i].DefaultWeight };
             m_TimingLayers = TimingLayers(controller, graph);
             m_MayHold = AnyHoldingState();
+            m_HasBehaviours = HasAnyBehaviours(graph);
             foreach (var layer in Layers)
             {
                 if (layer.Def.Root == null) continue;
@@ -260,6 +262,7 @@ namespace Unbound.Runtime
             m_PosedFloats = -1;
             m_PosedObjects = -1;
             m_MotionMasks.Clear();
+            m_LastMotionMask = default;
             m_NullMotionMask = default;
             Array.Clear(m_LayerChannels);
             Array.Clear(m_LayerMasks);
@@ -1043,22 +1046,33 @@ namespace Unbound.Runtime
         void AddLeafLengths(LayerRun layer, UnityEditor.Animations.BlendTree tree, float weight, int depth, ref float sum, ref float total)
         {
             if (depth > 16) return;
-            var weights = BlendWeights(tree);
-            for (int i = 0; i < tree.Children.Count; i++)
+            int n = tree.Children.Count;
+            if (n == 0) return;
+            float[] rented = null;
+            Span<float> weights = n <= 64 ? stackalloc float[n] : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(n)).AsSpan(0, n);
+            try
             {
-                if (weights[i] <= 0f) continue;
-                var child = tree.Children[i];
-                float w = weight * weights[i];
-                if (child.motion is UnityEditor.Animations.BlendTree subtree)
+                ComputeBlendWeights(tree, weights);
+                for (int i = 0; i < n; i++)
                 {
-                    // A child tree's time scale applies to its clips.
-                    float before = sum;
-                    AddLeafLengths(layer, subtree, w, depth + 1, ref sum, ref total);
-                    sum = before + (sum - before) / Math.Max(Math.Abs(child.timeScale), 1e-4f);
-                    continue;
+                    if (weights[i] <= 0f) continue;
+                    var child = tree.Children[i];
+                    float w = weight * weights[i];
+                    if (child.motion is UnityEditor.Animations.BlendTree subtree)
+                    {
+                        // A child tree's time scale applies to its clips.
+                        float before = sum;
+                        AddLeafLengths(layer, subtree, w, depth + 1, ref sum, ref total);
+                        sum = before + (sum - before) / Math.Max(Math.Abs(child.timeScale), 1e-4f);
+                        continue;
+                    }
+                    sum += w * MotionLength(layer, child.motion) / Math.Max(Math.Abs(child.timeScale), 1e-4f);
+                    total += w;
                 }
-                sum += w * MotionLength(layer, child.motion) / Math.Max(Math.Abs(child.timeScale), 1e-4f);
-                total += w;
+            }
+            finally
+            {
+                if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
             }
         }
 
@@ -1124,9 +1138,20 @@ namespace Unbound.Runtime
                 }
                 case UnityEditor.Animations.BlendTree tree:
                 {
-                    var weights = BlendWeights(tree);
-                    for (int i = 0; i < weights.Length; i++)
-                        if (weights[i] > 0f) ClipWeights(tree.Children[i].motion, weight * weights[i], into);
+                    int n = tree.Children.Count;
+                    if (n == 0) break;
+                    float[] rented = null;
+                    Span<float> weights = n <= 64 ? stackalloc float[n] : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(n)).AsSpan(0, n);
+                    try
+                    {
+                        ComputeBlendWeights(tree, weights);
+                        for (int i = 0; i < n; i++)
+                            if (weights[i] > 0f) ClipWeights(tree.Children[i].motion, weight * weights[i], into);
+                    }
+                    finally
+                    {
+                        if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
+                    }
                     break;
                 }
             }
@@ -1182,7 +1207,7 @@ namespace Unbound.Runtime
                 // A movement callback may have evaluated again or disabled the Animator.
                 if (!m_PendingWrite || !m_Animator.isActiveAndEnabled) return;
                 m_PendingPose ??= new Unbound.Runtime.Playables.AnimStream();
-                m_PendingPose.Reset(Bindings);
+                m_PendingPose.PrepareForWriteLayers(Bindings);
                 WritePose(m_PendingCount, stream: m_PendingPose);
                 m_PendingComposed = true;
                 // A culled Animator keeps its Transforms, except the root an output animates.
@@ -1412,6 +1437,7 @@ namespace Unbound.Runtime
                 // The channel masks depend on it (an avatar assigned or removed since they were made).
                 m_MasksPlaceGoals = m_PlacedHuman != null;
                 m_MotionMasks.Clear();
+                m_LastMotionMask = default;
                 m_NullMotionMask = default;
                 Array.Clear(m_LayerChannels);
                 Array.Clear(m_LayerMasks);
@@ -1789,33 +1815,58 @@ namespace Unbound.Runtime
                 case UnityEditor.Animations.BlendTree tree:
                 {
                     if (tree.BlendType == 4) { SampleDirect(layer, layerIndex, run, tree, mirror, normalized, weight, pose, mask, objectMask); break; }
-                    var weights = BlendWeights(tree);
+                    int n = tree.Children.Count;
                     bool any = false;
-                    for (int i = 0; i < weights.Length; i++)
-                        if (weights[i] > 0f)
+                    if (n > 0)
+                    {
+                        float[] rented = null;
+                        Span<float> weights = n <= 64 ? stackalloc float[n] : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(n)).AsSpan(0, n);
+                        try
                         {
-                            any = true;
-                            SampleMotion(layer, layerIndex, run, tree.Children[i].motion, mirror ^ tree.Children[i].mirror,
-                                normalized + tree.Children[i].cycleOffset, weight * weights[i], pose, mask, objectMask);
+                            ComputeBlendWeights(tree, weights);
+                            for (int i = 0; i < n; i++)
+                                if (weights[i] > 0f)
+                                {
+                                    any = true;
+                                    SampleMotion(layer, layerIndex, run, tree.Children[i].motion, mirror ^ tree.Children[i].mirror,
+                                        normalized + tree.Children[i].cycleOffset, weight * weights[i], pose, mask, objectMask);
+                                }
                         }
+                        finally
+                        {
+                            if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
+                        }
+                    }
                     if (!any && !layer.Def.Additive) SampleEmptyTree(tree, mirror, weight, pose, mask, objectMask);
                     break;
                 }
             }
         }
 
+        (Motion Motion, bool Mirror, bool[] Floats, bool[] Objects, int FloatCount, int ObjectCount) m_LastMotionMask;
+
         /// <summary>The channels a motion animates (played mirrored or not).</summary>
         (bool[] Floats, bool[] Objects) MotionMask(Motion motion, bool mirror)
         {
             int fc = Bindings.FloatCount, oc = Bindings.ObjectCount;
+            if (motion != null && ReferenceEquals(m_LastMotionMask.Motion, motion) && m_LastMotionMask.Mirror == mirror
+                && m_LastMotionMask.FloatCount == fc && m_LastMotionMask.ObjectCount == oc && m_LastMotionMask.Floats != null)
+                return (m_LastMotionMask.Floats, m_LastMotionMask.Objects);
             var cached = motion == null ? m_NullMotionMask : m_MotionMasks.TryGetValue((motion, mirror), out var found) ? found : default;
             if (cached.Floats != null && cached.FloatCount == fc && cached.ObjectCount == oc)
+            {
+                if (motion != null) m_LastMotionMask = (motion, mirror, cached.Floats, cached.Objects, fc, oc);
                 return (cached.Floats, cached.Objects);
+            }
             var floats = new bool[fc];
             var objects = new bool[oc];
             Collect(motion, mirror, floats, objects, 0);
             if (motion == null) m_NullMotionMask = (floats, objects, fc, oc);
-            else m_MotionMasks[(motion, mirror)] = (floats, objects, fc, oc);
+            else
+            {
+                m_MotionMasks[(motion, mirror)] = (floats, objects, fc, oc);
+                m_LastMotionMask = (motion, mirror, floats, objects, fc, oc);
+            }
             return (floats, objects);
         }
 
@@ -1938,6 +1989,21 @@ namespace Unbound.Runtime
 
         void FireEvents()
         {
+            if (!m_Animator.m_FireEvents)
+            {
+                m_Left.Clear();
+                return;
+            }
+            bool anyEvents = m_Left.Count > 0;
+            if (!anyEvents)
+            {
+                for (int i = 0; i < m_Contributions.Count; i++)
+                {
+                    var c = m_Contributions[i];
+                    if (c.Weight > 0f && c.Clip.Asset.m_Events.Count > 0) { anyEvents = true; break; }
+                }
+            }
+            if (!anyEvents) return;
             // Event handlers can update this Animator again: iterate taken lists, not the live ones.
             var left = m_Left;
             m_Left = m_LeftSpare ?? new List<(LayerRun, StateRun, double)>();
@@ -1946,17 +2012,18 @@ namespace Unbound.Runtime
             m_ContributionsSpare = null;
             try
             {
-                if (!m_Animator.m_FireEvents) return;
-                foreach (var (layer, run, end) in left)
+                for (int i = 0; i < left.Count; i++)
                 {
+                    var (layer, run, end) = left[i];
                     if (!(MotionOf(layer.Def, run.Def) is AnimationClip leftClip) || leftClip.m_Events.Count == 0) continue;
                     double leftOffset = leftClip.isLooping ? run.Def.CycleOffset + leftClip.m_CycleOffset + MirrorShift(run.Def, leftClip) : 0.0;
                     FireClipEvents(leftClip, StateInfo(layer, run), 1f, Single(run.Previous + leftOffset), Single(end + leftOffset),
                         run.Fresh && !run.EventsStarted);
                 }
                 contributions.AddRange(m_Contributions);
-                foreach (var (layer, layerIndex, run, played, weight, _) in contributions)
+                for (int i = 0; i < contributions.Count; i++)
                 {
+                    var (layer, layerIndex, run, played, weight, _) = contributions[i];
                     var clip = played.Asset;
                     if (clip.m_Events.Count == 0 || weight <= 0f) continue;
                     double offset = clip.isLooping ? run.Def.CycleOffset + clip.m_CycleOffset + MirrorShift(run.Def, played) : 0.0;
@@ -1973,20 +2040,36 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>A clip's events crossed by a state step, sent with the state's information
-        /// (only called for clips with events: its closure is allocated per call).</summary>
-        void FireClipEvents(AnimationClip clip, AnimatorStateInfo info, float weight, double from, double to, bool includeStart)
+        readonly struct AnimatorEventSink : AnimationEvents.IAnimationEventSink
         {
-            var go = m_Animator.m_GameObject;
-            var clipInfo = new AnimatorClipInfo { m_Clip = clip, m_Weight = weight };
-            AnimationEvents.FireCrossed(clip, from, to, clip.isLooping, includeStart, e =>
+            readonly GameObject m_Go;
+            readonly AnimationClip m_Clip;
+            readonly AnimatorStateInfo m_StateInfo;
+            readonly AnimatorClipInfo m_ClipInfo;
+
+            internal AnimatorEventSink(GameObject go, AnimationClip clip, AnimatorStateInfo stateInfo, AnimatorClipInfo clipInfo)
+            {
+                m_Go = go;
+                m_Clip = clip;
+                m_StateInfo = stateInfo;
+                m_ClipInfo = clipInfo;
+            }
+
+            public void Fire(AnimationEvent e)
             {
                 var fired = e.Copy();
                 fired.m_Source = AnimationEventSource.Animator;
-                fired.m_AnimatorStateInfo = info;
-                fired.m_AnimatorClipInfo = clipInfo;
-                AnimationEvents.Dispatch(go, fired, clip);
-            });
+                fired.m_AnimatorStateInfo = m_StateInfo;
+                fired.m_AnimatorClipInfo = m_ClipInfo;
+                AnimationEvents.Dispatch(m_Go, fired, m_Clip);
+            }
+        }
+
+        /// <summary>A clip's events crossed by a state step, sent with the state's information.</summary>
+        void FireClipEvents(AnimationClip clip, AnimatorStateInfo info, float weight, double from, double to, bool includeStart)
+        {
+            var sink = new AnimatorEventSink(m_Animator.m_GameObject, clip, info, new AnimatorClipInfo { m_Clip = clip, m_Weight = weight });
+            AnimationEvents.FireCrossed(clip, from, to, clip.isLooping, includeStart, ref sink);
         }
 
         /// <summary>A state time as the Editor compares event times with it: in single precision
@@ -2044,10 +2127,29 @@ namespace Unbound.Runtime
             return instance;
         }
 
+        static bool HasAnyBehaviours(ControllerGraph graph)
+        {
+            foreach (var layer in graph.Layers)
+            {
+                foreach (var s in layer.States) if (s.Behaviours.Length > 0) return true;
+                foreach (var list in layer.SyncedBehaviours.Values) if (list.Length > 0) return true;
+                if (layer.Root != null && MachineHasBehaviours(layer.Root)) return true;
+            }
+            return false;
+        }
+
+        static bool MachineHasBehaviours(MachineDef m)
+        {
+            if (m.Behaviours.Length > 0) return true;
+            foreach (var c in m.Children) if (MachineHasBehaviours(c)) return true;
+            return false;
+        }
+
         /// <summary>Instantiates every behaviour of the controller (GetBehaviour finds them before
         /// their states run).</summary>
         internal void InstantiateBehaviours()
         {
+            if (!m_HasBehaviours) return;
             foreach (var layer in Graph.Layers)
             {
                 foreach (var s in layer.States) foreach (var b in s.Behaviours) Instance(b);
@@ -2194,6 +2296,7 @@ namespace Unbound.Runtime
         /// (6000.0.71f1, tests/projects/animcallbacks).</summary>
         void OrderCallbacks()
         {
+            if (!m_HasBehaviours && m_Callbacks.Count == 0) return;
             var queued = m_Callbacks;
             var ordered = s_CallbackLists.Count > 0 ? s_CallbackLists.Pop() : new List<StateCallback>();
             if (m_Taken.Length < queued.Count) m_Taken = new bool[Math.Max(queued.Count, m_Taken.Length * 2)];

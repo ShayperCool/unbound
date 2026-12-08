@@ -121,6 +121,38 @@ namespace Unbound.Runtime.Playables
             Array.Clear(ObjectAnimated, 0, ObjectCount);
         }
 
+        /// <summary>Prepares the stream for <see cref="PoseWriter.WriteLayers"/> which immediately
+        /// overwrites <see cref="Values"/>, <see cref="Animated"/>, <see cref="Objects"/> and
+        /// <see cref="ObjectAnimated"/> (avoids redundant copies/clears).</summary>
+        internal void PrepareForWriteLayers(AnimationBindings b)
+        {
+            Bindings = b;
+            Motion = RootMotionStep.Unknown;
+            RootPoseRotation = Quaternion.identity;
+            HasRootPoseRotation = false;
+            BodyMotion = default;
+            FootIK = false;
+            GoalsInMotion = false;
+            HasMassCenter = false;
+            ClipSampled = JobRan = DefaultHumanJobPose = GenericControllerPose = false;
+            HumanIK.Clear();
+            Owner = null;
+            FloatCount = b.FloatCount;
+            ObjectCount = b.ObjectCount;
+            if (Values.Length < FloatCount)
+            {
+                Values = new float[Math.Max(FloatCount, 16)];
+                Animated = new bool[Values.Length];
+                DefaultOnly = new bool[Values.Length];
+            }
+            if (Objects.Length < ObjectCount)
+            {
+                Objects = new Object[Math.Max(ObjectCount, 4)];
+                ObjectAnimated = new bool[Objects.Length];
+            }
+            Array.Clear(DefaultOnly, 0, FloatCount);
+        }
+
         /// <summary>Whether a clip of weight above 0 or a job set a channel in this stream: what a
         /// job's stream handle reads as the stream's value. A channel nothing set, or only default
         /// values fill, reads what the stream holds for it unset (6000.0.71f1,
