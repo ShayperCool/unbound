@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using Unity.Collections;
@@ -124,19 +126,53 @@ namespace Unbound.Runtime
         unsafe bool CopyFromMirror(Array data, int start, int elementSize, long offset, long length)
         {
             if (Mirror == null) return false;
-            var pin = GCHandle.Alloc(data, GCHandleType.Pinned);
-            try
-            {
-                Buffer.MemoryCopy(Mirror + offset, (byte*)pin.AddrOfPinnedObject() + (long)start * elementSize, (long)(data.Length - start) * elementSize, length);
-            }
-            finally
-            {
-                pin.Free();
-            }
+            if (length == 0) return true;
+            fixed (byte* dst = &MemoryMarshal.GetArrayDataReference(data))
+                Buffer.MemoryCopy(Mirror + offset, dst + (long)start * elementSize, (long)(data.Length - start) * elementSize, length);
             return true;
         }
 
-        static int ElementSize(Type type) => type == typeof(bool) ? 1 : type == typeof(char) ? 2 : Marshal.SizeOf(type);
+        static readonly ConcurrentDictionary<Type, int> s_BlittableElementSizes = new();
+
+        static int ComputeBlittableElementSize(Type element)
+        {
+            if (element == typeof(bool)) return 1;
+            if (element == typeof(char)) return 2;
+            if (!UnsafeUtility.IsBlittable(element)) return -1;
+            try
+            {
+                return element.IsEnum
+                    ? Marshal.SizeOf(Enum.GetUnderlyingType(element))
+                    : Marshal.SizeOf(element);
+            }
+            catch (ArgumentException)
+            {
+                return -1;
+            }
+        }
+
+        static int CheckedBlittableArrayElementSize(Array data, string apiLabel = "SetData")
+        {
+            if (data == null) throw new ArgumentNullException(nameof(data));
+            var element = data.GetType().GetElementType();
+            if (element == null || (!element.IsPrimitive && !element.IsValueType))
+                throw new ArgumentException($"Array passed to {apiLabel} must be blittable. {element} is not blittable.");
+            int size = s_BlittableElementSizes.GetOrAdd(element, static t => ComputeBlittableElementSize(t));
+            if (size < 0)
+                throw new ArgumentException($"Array passed to {apiLabel} must be blittable. {element} is not blittable.");
+            return size;
+        }
+
+        static class BlittableListElement<T> where T : struct
+        {
+            internal static readonly int Size = ComputeSize();
+
+            static int ComputeSize()
+            {
+                int size = ComputeBlittableElementSize(typeof(T));
+                return size >= 0 && size == Unsafe.SizeOf<T>() ? size : -1;
+            }
+        }
 
         /// <summary>The names a write's messages use: the buffer index argument and the API.</summary>
         internal readonly struct Names
@@ -149,50 +185,81 @@ namespace Unbound.Runtime
         internal static readonly Names Graphics = new Names("graphicsBufferStartIndex", "SetData()");
         internal static readonly Names Commands = new Names("graphicsBufferStartIndex", "GraphicsBuffer.SetData()");
 
+        void ValidateWrite(int length, int elementSize, int start, int bufferStart, int count, Names names, out long offset, out long size)
+        {
+            if (start < 0 || bufferStart < 0 || count < 0 || (long)start + count > length)
+                throw new ArgumentOutOfRangeException($"Bad indices/count arguments (managedBufferStartIndex:{start} {names.Index}:{bufferStart} count:{count})");
+            offset = (long)bufferStart * elementSize;
+            size = (long)count * elementSize;
+            if (offset + size > Size)
+                throw new ArgumentException($"{names.Api}: Accessing {size} bytes at offset {offset} for Buffer of size {Size} bytes is not possible.");
+        }
+
         /// <summary>Checks a write of elements [start, start + count) of an array at buffer element
         /// <paramref name="bufferStart"/> (counted in the array's element size, as Unity's) and
         /// copies its bytes: the Editor's exceptions for bad ranges and writes past the end.</summary>
-        internal (long Offset, byte[] Bytes) Prepare(Array data, int start, int bufferStart, int count, Names names)
+        internal unsafe (long Offset, byte[] Bytes) Prepare(Array data, int start, int bufferStart, int count, Names names)
         {
-            if (data == null) throw new ArgumentNullException(nameof(data));
-            var element = data.GetType().GetElementType();
-            if (element == null || (!element.IsPrimitive && !element.IsValueType))
-                throw new ArgumentException($"Array passed to SetData must be blittable. {element} is not blittable.");
-            var pin = GCHandle.Alloc(data, GCHandleType.Pinned);
-            try
+            int elementSize = CheckedBlittableArrayElementSize(data);
+            ValidateWrite(data.Length, elementSize, start, bufferStart, count, names, out long offset, out long size);
+            var bytes = size == 0 ? Array.Empty<byte>() : new byte[size];
+            if (size > 0)
             {
-                unsafe { return Prepare((void*)pin.AddrOfPinnedObject(), data.Length, ElementSize(element), start, bufferStart, count, names); }
+                fixed (byte* ptr = &MemoryMarshal.GetArrayDataReference(data))
+                    new ReadOnlySpan<byte>(ptr + (long)start * elementSize, checked((int)size)).CopyTo(bytes);
             }
-            finally
-            {
-                pin.Free();
-            }
+            return (offset, bytes);
         }
 
         internal unsafe (long Offset, byte[] Bytes) Prepare(void* data, int length, int elementSize, int start, int bufferStart, int count, Names names)
         {
-            if (start < 0 || bufferStart < 0 || count < 0 || start + count > length)
-                throw new ArgumentOutOfRangeException($"Bad indices/count arguments (managedBufferStartIndex:{start} {names.Index}:{bufferStart} count:{count})");
-            long offset = (long)bufferStart * elementSize, size = (long)count * elementSize;
-            if (offset + size > Size)
-                throw new ArgumentException($"{names.Api}: Accessing {size} bytes at offset {offset} for Buffer of size {Size} bytes is not possible.");
-            var bytes = new byte[size];
-            new ReadOnlySpan<byte>((byte*)data + (long)start * elementSize, (int)size).CopyTo(bytes);
+            ValidateWrite(length, elementSize, start, bufferStart, count, names, out long offset, out long size);
+            var bytes = size == 0 ? Array.Empty<byte>() : new byte[size];
+            if (size > 0)
+                new ReadOnlySpan<byte>((byte*)data + (long)start * elementSize, checked((int)size)).CopyTo(bytes);
             return (offset, bytes);
         }
 
-        internal void SetData(Array data, int start, int bufferStart, int count, Names names)
+        internal unsafe void SetData(Array data, int start, int bufferStart, int count, Names names)
         {
-            var (offset, bytes) = Prepare(data, start, bufferStart, count, names);
-            Write(offset, bytes);
+            int elementSize = CheckedBlittableArrayElementSize(data);
+            ValidateWrite(data.Length, elementSize, start, bufferStart, count, names, out long offset, out long size);
+            if (size == 0)
+            {
+                Write(offset, ReadOnlySpan<byte>.Empty);
+            }
+            else
+            {
+                fixed (byte* ptr = &MemoryMarshal.GetArrayDataReference(data))
+                    Write(offset, new ReadOnlySpan<byte>(ptr + (long)start * elementSize, checked((int)size)));
+            }
+            ResetCounterAfterData();
+        }
+
+        internal void SetData<T>(List<T> data, int start, int bufferStart, int count, Names names) where T : struct
+        {
+            if (data == null) throw new ArgumentNullException(nameof(data));
+            int elementSize = BlittableListElement<T>.Size;
+            if (elementSize < 0)
+                throw new ArgumentException($"List passed to SetData must be blittable. {typeof(T)} is not blittable.");
+            ValidateWrite(data.Count, elementSize, start, bufferStart, count, names, out long offset, out long size);
+            if (size == 0)
+            {
+                Write(offset, ReadOnlySpan<byte>.Empty);
+            }
+            else
+            {
+                Write(offset, MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(data).Slice(start, count)));
+            }
             ResetCounterAfterData();
         }
 
         internal unsafe void SetData<T>(NativeArray<T> data, int start, int bufferStart, int count, Names names) where T : struct
         {
-            var (offset, bytes) = Prepare(Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(data), data.Length,
-                Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<T>(), start, bufferStart, count, names);
-            Write(offset, bytes);
+            void* ptr = NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(data);
+            int elementSize = UnsafeUtility.SizeOf<T>();
+            ValidateWrite(data.Length, elementSize, start, bufferStart, count, names, out long offset, out long size);
+            Write(offset, size == 0 ? ReadOnlySpan<byte>.Empty : new ReadOnlySpan<byte>((byte*)ptr + (long)start * elementSize, checked((int)size)));
             ResetCounterAfterData();
         }
 
@@ -218,13 +285,11 @@ namespace Unbound.Runtime
             GfxStream.BufferData(Handle, offset, bytes);
         }
 
-        internal void GetData(Array data, int start, int bufferStart, int count)
+        internal unsafe void GetData(Array data, int start, int bufferStart, int count)
         {
             if (Released && !MeshOwned) throw new NullReferenceException("Object reference not set to an instance of an object.");
-            if (data == null) throw new ArgumentNullException(nameof(data));
-            var element = data.GetType().GetElementType();
-            int size = ElementSize(element);
-            if (start < 0 || bufferStart < 0 || count < 0 || start + count > data.Length)
+            int size = CheckedBlittableArrayElementSize(data, "GetData");
+            if (start < 0 || bufferStart < 0 || count < 0 || (long)start + count > data.Length)
                 throw new ArgumentOutOfRangeException($"Bad indices/count arguments (managedBufferStartIndex:{start} computeBufferStartIndex:{bufferStart} count:{count})");
             long offset = (long)bufferStart * size, length = (long)count * size;
             if (offset % Stride != 0)
@@ -252,14 +317,11 @@ namespace Unbound.Runtime
                 UnityEngine.Debug.LogWarning("Unbound: reading a buffer needs the GPU (a headless run has none); the array is left unchanged.");
                 return;
             }
-            var pin = GCHandle.Alloc(data, GCHandleType.Pinned);
-            try
+            int toCopy = (int)Math.Min(bytes.Length, length);
+            if (toCopy > 0)
             {
-                Marshal.Copy(bytes, 0, pin.AddrOfPinnedObject() + start * size, Math.Min(bytes.Length, count * size));
-            }
-            finally
-            {
-                pin.Free();
+                fixed (byte* dst = &MemoryMarshal.GetArrayDataReference(data))
+                    bytes.AsSpan(0, toCopy).CopyTo(new Span<byte>(dst + (long)start * size, toCopy));
             }
         }
     }
@@ -388,9 +450,9 @@ namespace UnityEngine
         public void SetData(Array data) => CheckedStorage.SetData(data, 0, 0, data?.Length ?? 0, GpuBufferStorage.Graphics);
         public void SetData(Array data, int managedBufferStartIndex, int graphicsBufferStartIndex, int count) =>
             CheckedStorage.SetData(data, managedBufferStartIndex, graphicsBufferStartIndex, count, GpuBufferStorage.Graphics);
-        public void SetData<T>(List<T> data) where T : struct => CheckedStorage.SetData(data.ToArray(), 0, 0, data.Count, GpuBufferStorage.Graphics);
+        public void SetData<T>(List<T> data) where T : struct => CheckedStorage.SetData(data, 0, 0, data?.Count ?? 0, GpuBufferStorage.Graphics);
         public void SetData<T>(List<T> data, int managedBufferStartIndex, int graphicsBufferStartIndex, int count) where T : struct =>
-            CheckedStorage.SetData(data.ToArray(), managedBufferStartIndex, graphicsBufferStartIndex, count, GpuBufferStorage.Graphics);
+            CheckedStorage.SetData(data, managedBufferStartIndex, graphicsBufferStartIndex, count, GpuBufferStorage.Graphics);
         public void SetData<T>(NativeArray<T> data) where T : struct => CheckedStorage.SetData(data, 0, 0, data.Length, GpuBufferStorage.Graphics);
         public void SetData<T>(NativeArray<T> data, int nativeBufferStartIndex, int graphicsBufferStartIndex, int count) where T : struct =>
             CheckedStorage.SetData(data, nativeBufferStartIndex, graphicsBufferStartIndex, count, GpuBufferStorage.Graphics);
@@ -466,9 +528,9 @@ namespace UnityEngine
         public void SetData(Array data) => m_Storage.SetData(data, 0, 0, data?.Length ?? 0, GpuBufferStorage.Compute);
         public void SetData(Array data, int managedBufferStartIndex, int computeBufferStartIndex, int count) =>
             m_Storage.SetData(data, managedBufferStartIndex, computeBufferStartIndex, count, GpuBufferStorage.Compute);
-        public void SetData<T>(List<T> data) where T : struct => m_Storage.SetData(data.ToArray(), 0, 0, data.Count, GpuBufferStorage.Compute);
+        public void SetData<T>(List<T> data) where T : struct => m_Storage.SetData(data, 0, 0, data?.Count ?? 0, GpuBufferStorage.Compute);
         public void SetData<T>(List<T> data, int managedBufferStartIndex, int computeBufferStartIndex, int count) where T : struct =>
-            m_Storage.SetData(data.ToArray(), managedBufferStartIndex, computeBufferStartIndex, count, GpuBufferStorage.Compute);
+            m_Storage.SetData(data, managedBufferStartIndex, computeBufferStartIndex, count, GpuBufferStorage.Compute);
         public void SetData<T>(NativeArray<T> data) where T : struct => m_Storage.SetData(data, 0, 0, data.Length, GpuBufferStorage.Compute);
         public void SetData<T>(NativeArray<T> data, int nativeBufferStartIndex, int computeBufferStartIndex, int count) where T : struct =>
             m_Storage.SetData(data, nativeBufferStartIndex, computeBufferStartIndex, count, GpuBufferStorage.Compute);
