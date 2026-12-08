@@ -83,28 +83,40 @@ namespace UnityEngine.VFX
 
         static void Update()
         {
-            int count = s_Effects.Count;
-            UpdateMainCamera();
-            if (count == 0) return;
-            s_Frame++;
-            var time = CurrentFrameTime();
-            // A snapshot: an effect's callbacks (custom spawners, output events) may enable or
-            // disable effects.
-            if (s_Snapshot.Length < count) s_Snapshot = new VisualEffect[Math.Max(count, s_Snapshot.Length * 2)];
-            s_Effects.CopyTo(s_Snapshot);
-            for (int i = 0; i < count; i++)
+            long started = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            try
             {
-                var effect = s_Snapshot[i];
-                s_Snapshot[i] = null;
-                if (!effect || !effect.isActiveAndEnabled) continue;
-                // One effect's failure (a script's spawner block throwing) is its own.
-                try { effect.UpdateEffect(time); }
-                catch (Exception e) { Debug.LogException(e, effect); }
+                int count = s_Effects.Count;
+                UpdateMainCamera();
+                if (count == 0) return;
+                s_Frame++;
+                var time = CurrentFrameTime();
+                // A snapshot: an effect's callbacks (custom spawners, output events) may enable or
+                // disable effects.
+                if (s_Snapshot.Length < count) s_Snapshot = new VisualEffect[Math.Max(count, s_Snapshot.Length * 2)];
+                s_Effects.CopyTo(s_Snapshot);
+                for (int i = 0; i < count; i++)
+                {
+                    var effect = s_Snapshot[i];
+                    s_Snapshot[i] = null;
+                    if (!effect || !effect.isActiveAndEnabled) continue;
+                    // One effect's failure (a script's spawner block throwing) is its own.
+                    try { effect.UpdateEffect(time); }
+                    catch (Exception e) { Debug.LogException(e, effect); }
+                }
+                // Once every effect is updated: the alive counts that are due are asked for, and
+                // the bounds computed from particles are read.
+                long aliveStarted = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                VFXAliveReadback.AskDue(s_Frame);
+                if (Trace.PerfOn) Trace.Perf("VFXAliveReadback.AskDue", aliveStarted);
+                long boundsStarted = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                VFXParticleSystem.ReadComputedBounds(s_Frame);
+                if (Trace.PerfOn) Trace.Perf("VFXParticleSystem.ReadComputedBounds", boundsStarted);
             }
-            // Once every effect is updated: the alive counts that are due are asked for, and
-            // the bounds computed from particles are read.
-            VFXAliveReadback.AskDue(s_Frame);
-            VFXParticleSystem.ReadComputedBounds(s_Frame);
+            finally
+            {
+                if (Trace.PerfOn) Trace.Perf("VFXManager.Update", started);
+            }
         }
 
         /// <summary>Copies a dead list's count into its second word on the GPU, with the

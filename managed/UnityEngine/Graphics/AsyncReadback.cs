@@ -10,26 +10,67 @@ using UnityEngine.Rendering;
 namespace Unbound.Runtime
 {
     /// <summary>
-    /// GPU readbacks as the Editor completes them (tests/projects/gpubuffers): the data is the
-    /// source's when the request is made (Unbound reads it then, the renderer running on the
-    /// game's thread), but a request is done only at the next frame's
-    /// <c>EarlyUpdate.UpdateAsyncReadbackManager</c>, which runs the callbacks in request order;
-    /// the Editor completed them one or two frames later, as its GPU finished. The data stays
-    /// available until the second readback update that sees the request done (the next frame's
-    /// for one completed by the manager, the one after for one a wait completed), after which the
-    /// request reads done with an error. A request that fails its checks logs, is done
-    /// with an error and calls back before <c>Request</c> returns. <c>WaitForCompletion</c> and
-    /// <c>WaitAllRequests</c> complete at once and call back before they return; <c>Update</c>
-    /// completes nothing early. A native array a request fills cannot be accessed until it is done.
+    /// GPU readbacks as the Editor completes them (tests/projects/gpubuffers): the copy is queued
+    /// in strict command-stream order when the request is made without blocking the main thread,
+    /// and completes on a subsequent frame's <c>EarlyUpdate.UpdateAsyncReadbackManager</c> once the
+    /// GPU finishes mapping, running callbacks in request order. The data stays available until the
+    /// second readback update that sees the request done (the next frame's for one completed by the
+    /// manager, the one after for one a wait completed), after which the request reads done with an
+    /// error. A request that fails its checks logs, is done with an error and calls back before
+    /// <c>Request</c> returns. <c>WaitForCompletion</c> and <c>WaitAllRequests</c> block until the
+    /// GPU finishes and call back before they return; <c>Update</c> completes nothing early. A
+    /// native array a request fills cannot be accessed until it is done.
     /// </summary>
     internal static class AsyncReadbacks
     {
+        internal readonly struct TextureDecodeSpec
+        {
+            internal readonly ReadbackFormat Format;
+            internal readonly GraphicsFormat SourceFormat;
+            internal readonly int PixelCount;
+            internal readonly bool IsRenderTexture;
+            internal readonly bool Floats;
+            internal readonly bool Alpha;
+            internal readonly int SourceChannels;
+            internal readonly bool ClampNegative;
+            internal readonly int RedSourceChannel;
+            internal readonly bool ReplicateRed;
+            internal readonly int MetalSignedBits;
+
+            internal TextureDecodeSpec(ReadbackFormat format, GraphicsFormat sourceFormat, int pixelCount,
+                bool isRenderTexture, bool floats, bool alpha, int sourceChannels, bool clampNegative,
+                int redSourceChannel, bool replicateRed, int metalSignedBits)
+            {
+                Format = format;
+                SourceFormat = sourceFormat;
+                PixelCount = pixelCount;
+                IsRenderTexture = isRenderTexture;
+                Floats = floats;
+                Alpha = alpha;
+                SourceChannels = sourceChannels;
+                ClampNegative = clampNegative;
+                RedSourceChannel = redSourceChannel;
+                ReplicateRed = replicateRed;
+                MetalSignedBits = metalSignedBits;
+            }
+
+            internal byte[] Decode(byte[] texels)
+            {
+                if (Floats && IsRenderTexture && !Format.IsPacked)
+                    RenderTexture.QuantizeReadTexels(SourceFormat, texels);
+                return Format.Encode(texels, PixelCount, Floats, Alpha, SourceChannels,
+                    ClampNegative, RedSourceChannel, ReplicateRed, MetalSignedBits);
+            }
+        }
+
         internal sealed class Result
         {
             internal byte[][] Layers = Array.Empty<byte[]>();
             internal int Width, Height, Depth;
+            internal int ExpectedLayerCount = -1;
+            internal int ExpectedLayerDataSize = -1;
             internal bool HasError, Done;
-            /// <summary>The frame it completes on, then the frame it completed on.</summary>
+            /// <summary>The earliest frame it may complete on, then the frame it completed on.</summary>
             internal int Frame;
             /// <summary>The frame whose readback update first saw it done (-1: none yet).</summary>
             internal int Seen = -1;
@@ -39,15 +80,162 @@ namespace Unbound.Runtime
             internal long OutputLength;
             internal Safety.ExternalWriteReservation OutputReservation;
             internal bool HasOutput;
+            /// <summary>In-flight native async readback handle for buffers and single-layer textures.</summary>
+            internal ulong NativeId;
+            /// <summary>In-flight native async readback handles for multi-layer textures (depth &gt; 1).</summary>
+            internal ulong[] NativeIds;
+            internal bool HasTextureDecode;
+            internal TextureDecodeSpec TextureDecode;
+
+            internal bool HasPendingNative => NativeId != 0 || NativeIds != null;
+            internal int LayerCount => ExpectedLayerCount >= 0 ? ExpectedLayerCount : Layers.Length;
+            internal int LayerDataSize => ExpectedLayerDataSize >= 0 ? ExpectedLayerDataSize
+                : (Layers.Length > 0 ? Layers[0].Length : 0);
+
+            internal long TotalByteSize()
+            {
+                if (ExpectedLayerCount >= 0 && ExpectedLayerDataSize >= 0)
+                    return (long)ExpectedLayerCount * ExpectedLayerDataSize;
+                long size = 0;
+                foreach (var layer in Layers) size += layer.Length;
+                return size;
+            }
         }
 
         static readonly Dictionary<long, Result> s_Live = new Dictionary<long, Result>();
         static readonly List<long> s_Pending = new List<long>();
         static readonly List<long> s_Completed = new List<long>();
         static long s_Next;
+        static int s_NativeInFlight;
         static bool s_Registered;
 
         internal static Result Find(IntPtr id) => s_Live.TryGetValue((long)id, out var r) ? r : null;
+
+        static void CancelNative(Result result)
+        {
+            if (result == null) return;
+            if (result.NativeId != 0)
+            {
+                Native.CancelAsyncReadback(result.NativeId);
+                result.NativeId = 0;
+                if (s_NativeInFlight > 0) s_NativeInFlight--;
+            }
+            if (result.NativeIds != null)
+            {
+                for (int i = 0; i < result.NativeIds.Length; i++)
+                {
+                    ulong id = result.NativeIds[i];
+                    if (id != 0)
+                    {
+                        Native.CancelAsyncReadback(id);
+                        result.NativeIds[i] = 0;
+                        if (s_NativeInFlight > 0) s_NativeInFlight--;
+                    }
+                }
+                result.NativeIds = null;
+            }
+        }
+
+        internal static unsafe void ResetForDomainReload()
+        {
+            foreach (var result in s_Live.Values)
+            {
+                CancelNative(result);
+                if (result.HasOutput)
+                {
+                    result.OutputReservation?.Dispose();
+                    result.OutputReservation = null;
+                    result.HasOutput = false;
+                    result.Output = null;
+                }
+            }
+            s_Live.Clear();
+            s_Pending.Clear();
+            s_Completed.Clear();
+            s_NativeInFlight = 0;
+        }
+
+        static bool TryCollectNative(Result result)
+        {
+            if (result.NativeId != 0)
+            {
+                int status = Native.TryTakeAsyncReadback(result.NativeId, out var bytes);
+                if (status == 0) return false;
+                result.NativeId = 0;
+                if (s_NativeInFlight > 0) s_NativeInFlight--;
+                if (status < 0 || bytes == null)
+                {
+                    result.HasError = true;
+                    result.Layers = Array.Empty<byte[]>();
+                    return true;
+                }
+                result.Layers = new[] { result.HasTextureDecode ? result.TextureDecode.Decode(bytes) : bytes };
+                return true;
+            }
+            if (result.NativeIds != null)
+            {
+                var ids = result.NativeIds;
+                for (int i = 0; i < ids.Length; i++)
+                {
+                    ulong nativeId = ids[i];
+                    if (nativeId == 0) continue;
+                    int status = Native.TryTakeAsyncReadback(nativeId, out var bytes);
+                    if (status == 0) return false;
+                    ids[i] = 0;
+                    if (s_NativeInFlight > 0) s_NativeInFlight--;
+                    if (status < 0 || bytes == null)
+                    {
+                        CancelNative(result);
+                        result.HasError = true;
+                        result.Layers = Array.Empty<byte[]>();
+                        return true;
+                    }
+                    result.Layers[i] = result.HasTextureDecode ? result.TextureDecode.Decode(bytes) : bytes;
+                }
+                result.NativeIds = null;
+            }
+            return true;
+        }
+
+        static void WaitCollectNative(Result result)
+        {
+            if (result.NativeId != 0)
+            {
+                ulong nativeId = result.NativeId;
+                result.NativeId = 0;
+                if (s_NativeInFlight > 0) s_NativeInFlight--;
+                var bytes = Native.WaitAsyncReadback(nativeId);
+                if (bytes == null)
+                {
+                    result.HasError = true;
+                    result.Layers = Array.Empty<byte[]>();
+                    return;
+                }
+                result.Layers = new[] { result.HasTextureDecode ? result.TextureDecode.Decode(bytes) : bytes };
+                return;
+            }
+            if (result.NativeIds != null)
+            {
+                var ids = result.NativeIds;
+                for (int i = 0; i < ids.Length; i++)
+                {
+                    ulong nativeId = ids[i];
+                    if (nativeId == 0) continue;
+                    ids[i] = 0;
+                    if (s_NativeInFlight > 0) s_NativeInFlight--;
+                    var bytes = Native.WaitAsyncReadback(nativeId);
+                    if (bytes == null)
+                    {
+                        CancelNative(result);
+                        result.HasError = true;
+                        result.Layers = Array.Empty<byte[]>();
+                        return;
+                    }
+                    result.Layers[i] = result.HasTextureDecode ? result.TextureDecode.Decode(bytes) : bytes;
+                }
+                result.NativeIds = null;
+            }
+        }
 
         /// <summary>A failed request: logged, done with an error, called back now.</summary>
         internal static UnityEngine.Rendering.AsyncGPUReadbackRequest Fail(string message, Action<UnityEngine.Rendering.AsyncGPUReadbackRequest> callback)
@@ -58,11 +246,12 @@ namespace Unbound.Runtime
             return request;
         }
 
-        /// <summary>A request whose data was read now; it completes at the next frame's update.</summary>
+        /// <summary>A request whose copy was queued now; it completes once the GPU finishes on a later frame's update.</summary>
         internal static UnityEngine.Rendering.AsyncGPUReadbackRequest Start(Result result)
         {
             if (result.HasError)
             {
+                CancelNative(result);
                 result.Done = true;
                 result.Frame = Time.frameCount;
                 var failed = Make(result, pending: false);
@@ -94,9 +283,10 @@ namespace Unbound.Runtime
             catch (Exception e) { Debug.LogException(e); }
         }
 
-        static unsafe void Complete(long id, bool update = false)
+        static unsafe void Complete(long id, bool update = false, bool wait = false)
         {
             if (!s_Live.TryGetValue(id, out var result) || result.Done) return;
+            if (wait && result.HasPendingNative) WaitCollectNative(result);
             s_Pending.Remove(id);
             result.Done = true;
             result.Frame = Time.frameCount;
@@ -105,13 +295,16 @@ namespace Unbound.Runtime
             {
                 try
                 {
-                    long at = 0;
-                    foreach (var layer in result.Layers)
+                    if (!result.HasError)
                     {
-                        long n = Math.Min(layer.Length, result.OutputLength - at);
-                        if (n <= 0) break;
-                        fixed (byte* p = layer) UnsafeUtility.MemCpy((byte*)result.Output + at, p, n);
-                        at += n;
+                        long at = 0;
+                        foreach (var layer in result.Layers)
+                        {
+                            long n = Math.Min(layer.Length, result.OutputLength - at);
+                            if (n <= 0) break;
+                            fixed (byte* p = layer) UnsafeUtility.MemCpy((byte*)result.Output + at, p, n);
+                            at += n;
+                        }
                     }
                 }
                 finally
@@ -127,7 +320,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>EarlyUpdate.UpdateAsyncReadbackManager: releases what completed in an earlier
-        /// frame, then completes the requests due.</summary>
+        /// frame, polls the GPU non-blockingly, and completes ready requests in FIFO order.</summary>
         static void Update()
         {
             int frame = Time.frameCount;
@@ -143,15 +336,26 @@ namespace Unbound.Runtime
                 s_Completed.RemoveAt(i);
             }
             if (s_Pending.Count == 0) return;
-            foreach (var id in s_Pending.ToArray())
-                if (s_Live.TryGetValue(id, out var r) && r.Frame <= frame) Complete(id, update: true);
+            if (s_NativeInFlight > 0) Native.PollAsyncReadbacks();
+            while (s_Pending.Count > 0)
+            {
+                long id = s_Pending[0];
+                if (!s_Live.TryGetValue(id, out var r))
+                {
+                    s_Pending.RemoveAt(0);
+                    continue;
+                }
+                if (r.Frame > frame) break;
+                if (r.HasPendingNative && !TryCollectNative(r)) break;
+                Complete(id, update: true, wait: false);
+            }
         }
 
-        internal static void Wait(IntPtr id) => Complete((long)id);
+        internal static void Wait(IntPtr id) => Complete((long)id, update: false, wait: true);
 
         internal static void WaitAll()
         {
-            foreach (var id in s_Pending.ToArray()) Complete(id);
+            while (s_Pending.Count > 0) Complete(s_Pending[0], update: false, wait: true);
         }
 
         /// <summary>Locks <paramref name="output"/> until the request is done, then copies the data
@@ -161,16 +365,26 @@ namespace Unbound.Runtime
             long length = (long)output.Length * UnsafeUtility.SizeOf<T>();
             if (!result.HasError)
             {
-                if (output.m_AllocatorLabel != Allocator.Persistent && output.m_AllocatorLabel != Allocator.TempJob)
-                    throw new ArgumentException("Unbound: a GPU readback destination must own Persistent or TempJob memory; frame-local and borrowed storage are not supported.", nameof(output));
-                long size = 0;
-                foreach (var layer in result.Layers) size += layer.Length;
-                if (size > length)
-                    return Fail($"Size of source buffer data ({size} bytes) is larger than the destination nativeArray ({length} bytes).", result.Callback);
-                result.OutputReservation = Safety.ReserveExternalWrite(output.m_Safety);
-                result.Output = NativeArrayUnsafeUtility.GetUnsafeBufferPointerWithoutChecks(output);
-                result.OutputLength = length;
-                result.HasOutput = true;
+                try
+                {
+                    if (output.m_AllocatorLabel != Allocator.Persistent && output.m_AllocatorLabel != Allocator.TempJob)
+                        throw new ArgumentException("Unbound: a GPU readback destination must own Persistent or TempJob memory; frame-local and borrowed storage are not supported.", nameof(output));
+                    long size = result.TotalByteSize();
+                    if (size > length)
+                    {
+                        CancelNative(result);
+                        return Fail($"Size of source buffer data ({size} bytes) is larger than the destination nativeArray ({length} bytes).", result.Callback);
+                    }
+                    result.OutputReservation = Safety.ReserveExternalWrite(output.m_Safety);
+                    result.Output = NativeArrayUnsafeUtility.GetUnsafeBufferPointerWithoutChecks(output);
+                    result.OutputLength = length;
+                    result.HasOutput = true;
+                }
+                catch
+                {
+                    CancelNative(result);
+                    throw;
+                }
             }
             return Start(result);
         }
@@ -183,14 +397,24 @@ namespace Unbound.Runtime
             long length = (long)output.Length * UnsafeUtility.SizeOf<T>();
             if (!result.HasError)
             {
-                long size = 0;
-                foreach (var layer in result.Layers) size += layer.Length;
-                if (size > length)
-                    return Fail($"Size of source buffer data ({size} bytes) is larger than the destination nativeArray ({length} bytes).", result.Callback);
-                result.OutputReservation = Safety.ReserveExternalWrite(output.m_Safety);
-                result.Output = output.m_Buffer;
-                result.OutputLength = length;
-                result.HasOutput = true;
+                try
+                {
+                    long size = result.TotalByteSize();
+                    if (size > length)
+                    {
+                        CancelNative(result);
+                        return Fail($"Size of source buffer data ({size} bytes) is larger than the destination nativeArray ({length} bytes).", result.Callback);
+                    }
+                    result.OutputReservation = Safety.ReserveExternalWrite(output.m_Safety);
+                    result.Output = output.m_Buffer;
+                    result.OutputLength = length;
+                    result.HasOutput = true;
+                }
+                catch
+                {
+                    CancelNative(result);
+                    throw;
+                }
             }
             return Start(result);
         }
@@ -205,6 +429,18 @@ namespace Unbound.Runtime
             {
                 Debug.LogError($"AsyncGPUReadback - Out of bounds arguments - src offset:{offset} dst size:{size} src size:{buffer.Size}");
                 result.HasError = true;
+                return result;
+            }
+            if (Native.HasAsyncReadback)
+            {
+                ulong nativeId = Native.ReadBufferAsync(buffer.Handle, offset, size);
+                if (nativeId == 0) return Unavailable(result);
+                result.NativeId = nativeId;
+                result.ExpectedLayerCount = 1;
+                result.ExpectedLayerDataSize = size;
+                result.Width = size;
+                result.Height = result.Depth = 1;
+                s_NativeInFlight++;
                 return result;
             }
             var bytes = Native.ReadBuffer(buffer.Handle, offset, size);
@@ -409,19 +645,61 @@ namespace Unbound.Runtime
                 ? (int)GraphicsFormatUtility.GetBlockSize(src.graphicsFormat) * 8 / Math.Max(1, (int)GraphicsFormatUtility.GetComponentCount(src.graphicsFormat))
                 : 0;
             alpha &= !alphaAsRed;
+            var spec = new TextureDecodeSpec(format, src.graphicsFormat, width * height, src is RenderTexture,
+                floats, alpha, channels,
+                Compat.DeviceTextureReadback && GraphicsDeviceProfile.Current.FramebufferReadback
+                    && src.graphicsFormat == GraphicsFormat.R16G16B16_SNorm,
+                // Native readback unpacks Alpha8's single byte into channel 3 (0, 0, 0, a).
+                alphaAsRed ? 3 : 0, replicateRed, metalSignedBits);
+            if (Native.HasAsyncReadback)
+            {
+                if (handle == 0) return Unavailable(result);
+                if (depth == 1)
+                {
+                    ulong nativeId = Native.ReadTextureAsync(handle, mip, z, x, y, width, height, floats,
+                        unorm16Reciprocal: unorm16Reciprocal);
+                    if (nativeId == 0) return Unavailable(result);
+                    result.NativeId = nativeId;
+                    s_NativeInFlight++;
+                }
+                else
+                {
+                    var ids = new ulong[depth];
+                    for (int layer = 0; layer < depth; layer++)
+                    {
+                        ulong nativeId = Native.ReadTextureAsync(handle, mip, z + layer, x, y, width, height, floats,
+                            unorm16Reciprocal: unorm16Reciprocal);
+                        if (nativeId == 0)
+                        {
+                            for (int j = 0; j < layer; j++)
+                            {
+                                Native.CancelAsyncReadback(ids[j]);
+                                if (s_NativeInFlight > 0) s_NativeInFlight--;
+                            }
+                            return Unavailable(result);
+                        }
+                        ids[layer] = nativeId;
+                        s_NativeInFlight++;
+                    }
+                    result.NativeIds = ids;
+                    result.Layers = new byte[depth][];
+                }
+                result.HasTextureDecode = true;
+                result.TextureDecode = spec;
+                result.ExpectedLayerCount = depth;
+                result.ExpectedLayerDataSize = width * height * format.BytesPerTexel;
+                result.Width = width;
+                result.Height = height;
+                result.Depth = depth;
+                return result;
+            }
             result.Layers = new byte[depth][];
             for (int layer = 0; layer < depth; layer++)
             {
                 var texels = handle == 0 ? null : Native.ReadTexture(handle, mip, z + layer, x, y, width, height, floats,
                     unorm16Reciprocal: unorm16Reciprocal);
                 if (texels == null) return Unavailable(result);
-                if (floats && src is RenderTexture && !format.IsPacked) RenderTexture.QuantizeReadTexels(src.graphicsFormat, texels);
-                result.Layers[layer] = format.Encode(texels, width * height, floats, alpha, channels,
-                    Compat.DeviceTextureReadback && GraphicsDeviceProfile.Current.FramebufferReadback
-                        && src.graphicsFormat == GraphicsFormat.R16G16B16_SNorm,
-                    // Native readback unpacks Alpha8's single byte into channel 3 (0, 0, 0, a).
-                    redSourceChannel: alphaAsRed ? 3 : 0, replicateRed: replicateRed,
-                    metalSignedBits: metalSignedBits);
+                result.Layers[layer] = spec.Decode(texels);
             }
             result.Width = width;
             result.Height = height;
@@ -478,6 +756,7 @@ namespace Unbound.Runtime
         internal bool IsPacked => m_Packed != PackedLayout.None;
         internal bool IsByte => m_Size == sizeof(byte);
         internal bool IsFloat32 => !IsPacked && m_Size == sizeof(float);
+        internal int BytesPerTexel => m_Packed != PackedLayout.None ? m_Size : m_Channels.Length * m_Size;
 
         /// <summary>The packed words a request in a packed target's own format reads.</summary>
         internal static ReadbackFormat Packed(GraphicsFormat format) => format switch
@@ -759,8 +1038,8 @@ namespace UnityEngine.Rendering
         /// (tests/projects/defaultcontrols readback.default.done; other releases unmeasured).</summary>
         public bool done => m_Ptr != IntPtr.Zero ? Result?.Done ?? true : Compat.DefaultConstructorStateMeasured;
         public bool hasError => Result is not { } r || r.HasError;
-        public int layerCount => Available ? Result.Layers.Length : 0;
-        public int layerDataSize => Available && Result.Layers.Length > 0 ? Result.Layers[0].Length : 0;
+        public int layerCount => Available ? Result.LayerCount : 0;
+        public int layerDataSize => Available && Result.LayerCount > 0 ? Result.LayerDataSize : 0;
         public int width => Result?.Width ?? 0;
         public int height => Result?.Height ?? 0;
         public int depth => Result?.Depth ?? 0;

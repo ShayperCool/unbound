@@ -41,6 +41,7 @@ namespace Unbound.Runtime
         /// they are still to be taken.</summary>
         readonly uint[] m_BoundsWords = new uint[BoundsWords];
         bool m_BoundsRead;
+        ulong m_PendingBoundsReadback;
 
         void SetUpBounds()
         {
@@ -52,7 +53,17 @@ namespace Unbound.Runtime
 
         void ReleaseBounds()
         {
+            CancelPendingBoundsReadback();
             if (m_ComputesBounds) s_Computing.Remove(this);
+        }
+
+        void CancelPendingBoundsReadback()
+        {
+            if (m_PendingBoundsReadback != 0)
+            {
+                Native.CancelAsyncReadback(m_PendingBoundsReadback);
+                m_PendingBoundsReadback = 0;
+            }
         }
 
         /// <summary>Why a system's computed bounds are not run, null when they are (or it
@@ -83,6 +94,7 @@ namespace Unbound.Runtime
 
         void ResetBounds()
         {
+            CancelPendingBoundsReadback();
             m_ComputedMin = m_ComputedMax = Vector3.zero;
             m_BoundsRead = false;
         }
@@ -105,15 +117,27 @@ namespace Unbound.Runtime
         void ReadBounds(uint frame)
         {
             if (!m_HasRenderer || !m_KernelsUsable || m_UpdatedFrame != frame) return;
+            var wordBytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(m_BoundsWords.AsSpan());
+            if (m_PendingBoundsReadback != 0)
+            {
+                ulong pending = m_PendingBoundsReadback;
+                m_PendingBoundsReadback = 0;
+                m_BoundsRead = Native.WaitAsyncReadback(pending, wordBytes);
+            }
             if (m_BoundsRead)
             {
                 var padding = BoundsPadding;
                 m_ComputedMin = new Vector3(Decoded(m_BoundsWords[0]), Decoded(m_BoundsWords[1]), Decoded(m_BoundsWords[2])) - padding;
                 m_ComputedMax = new Vector3(Decoded(m_BoundsWords[3]), Decoded(m_BoundsWords[4]), Decoded(m_BoundsWords[5])) + padding;
+                m_BoundsRead = false;
             }
             // A system asleep ran no kernel: nothing new to read, and it keeps its box.
-            m_BoundsRead = !m_Sleeping && Capacity != 0
-                && Native.ReadBuffer(Effect.GpuBuffer(m_BoundsBuffer, BoundsWords).Handle, 0, System.Runtime.InteropServices.MemoryMarshal.AsBytes(m_BoundsWords.AsSpan()));
+            if (m_Sleeping || Capacity == 0) return;
+            ulong handle = Effect.GpuBuffer(m_BoundsBuffer, BoundsWords).Handle;
+            if (Native.HasAsyncReadback)
+                m_PendingBoundsReadback = Native.ReadBufferAsync(handle, 0, wordBytes.Length);
+            else
+                m_BoundsRead = Native.ReadBuffer(handle, 0, wordBytes);
         }
 
         /// <summary>The float a word of the box stands for: the kernels flip a float's bits so
