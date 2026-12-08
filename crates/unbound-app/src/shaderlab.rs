@@ -2909,6 +2909,43 @@ impl ShaderIndex {
         self.rules.is_some()
     }
 
+    /// Clones the scanned file index (`files`, `aliases`, `live`, `rules`) and indexes additional
+    /// lower-priority roots (`extra_roots`) without re-walking the original roots.
+    pub fn clone_scanned_with_extra_roots(&self, extra_roots: &[PathBuf]) -> ShaderIndex {
+        let mut index = ShaderIndex {
+            files: self.files.clone(),
+            aliases: self.aliases.clone(),
+            parsed: HashMap::new(),
+            pipeline: String::new(),
+            live: self.live.clone(),
+            rules: self.rules,
+        };
+        for root in extra_roots {
+            if is_generated_shaders(root) {
+                index.scan_generated(root);
+                index.live.push((root.clone(), modified(root)));
+            } else {
+                scan_dir(root, &mut index.files);
+            }
+        }
+        index
+    }
+
+    /// Resolves the `.shader` file path that [`Self::get`] would load for `name` without reading
+    /// or parsing the shader file.
+    pub fn path_of(&mut self, name: &str) -> Option<&PathBuf> {
+        let base = Selection::parse(name).0;
+        if !self.live.is_empty()
+            && (!self.files.contains_key(base) || self.aliases.contains_key(base))
+        {
+            self.rescan_live();
+        }
+        self.files
+            .get(base)
+            .or_else(|| generated_base(base).and_then(|plain| self.files.get(plain)))
+            .or_else(|| self.files.get(&format!("Legacy Shaders/{base}")))
+    }
+
     pub fn get(&mut self, name: &str) -> Option<&ShaderLab> {
         let base = Selection::parse(name).0;
         if !self.live.is_empty() && !self.files.contains_key(base) {
@@ -4826,5 +4863,61 @@ Pass { Name "TAIL" }
                 .iter()
                 .all(|p| p.states.tags.get("LightMode").map(String::as_str) != Some("ForwardAdd"))
         );
+    }
+
+    #[test]
+    fn path_of_and_clone_with_extra_roots_match_get_without_parsing() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-shaderindex-pathof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj = dir.join("proj");
+        let extra = dir.join("extra");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+
+        let proj_shared = proj.join("Shared.shader");
+        let extra_shared = extra.join("Shared.shader");
+        let extra_legacy = extra.join("VertexLit.shader");
+        std::fs::write(
+            &proj_shared,
+            "Shader \"Custom/Shared\" { SubShader { Pass {} } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &extra_shared,
+            "Shader \"Custom/Shared\" { SubShader { Pass {} } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &extra_legacy,
+            "Shader \"Legacy Shaders/VertexLit\" { SubShader { Pass {} } }\n",
+        )
+        .unwrap();
+
+        let base = ShaderIndex::scan(&[proj.clone()]);
+        let mut combined = base.clone_scanned_with_extra_roots(&[extra.clone()]);
+
+        // Earlier project root wins over extra root, legacy fallback resolves, and nothing is parsed.
+        assert_eq!(combined.path_of("Custom/Shared"), Some(&proj_shared));
+        assert_eq!(combined.path_of("VertexLit"), Some(&extra_legacy));
+        assert_eq!(combined.path_of("Missing/Shader"), None);
+        assert!(combined.parsed.is_empty());
+
+        // `get()` resolves the exact same paths.
+        assert_eq!(
+            combined.get("Custom/Shared").map(|l| &l.path),
+            Some(&proj_shared)
+        );
+        assert_eq!(
+            combined.get("VertexLit").map(|l| &l.path),
+            Some(&extra_legacy)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

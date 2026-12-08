@@ -1059,7 +1059,7 @@ impl State {
             return false;
         }
         for (shader_name, expected_path) in &entry.project_lookups {
-            let actual_path = self.project(inputs).get(shader_name).map(|l| &l.path);
+            let actual_path = self.project(inputs).path_of(shader_name);
             if actual_path != expected_path.as_ref() {
                 return false;
             }
@@ -1118,18 +1118,20 @@ impl State {
 
     fn passes_resolver(&mut self, inputs: &Inputs) -> &mut unbound_app::materials::Resolver {
         if self.passes_resolver.is_none() {
-            let mut roots = inputs.project_roots.clone();
+            let mut extra_roots = Vec::new();
             if let Ok((_, builtin_roots)) = self.sources(inputs) {
-                roots.extend(builtin_roots.iter().cloned());
+                extra_roots.extend(builtin_roots.iter().cloned());
                 if let Ok(generated) = unbound_assets::builtin_shaders::write_generated(
                     &inputs.unity_data,
                     &inputs.cache_root,
                     &inputs.release,
                 ) {
-                    roots.push(generated);
+                    extra_roots.push(generated);
                 }
             }
-            let index = ShaderIndex::scan_for(&roots, inputs.rules);
+            let index = self
+                .project(inputs)
+                .clone_scanned_with_extra_roots(&extra_roots);
             self.passes_resolver = Some(unbound_app::materials::Resolver::new(index));
         }
         self.passes_resolver.as_mut().unwrap()
@@ -1147,7 +1149,7 @@ impl State {
         let resolver = self.passes_resolver(inputs);
         resolver.set_pipeline(pipeline);
         for (shader_name, expected_path) in &entry.lookups {
-            let actual_path = resolver.index.get(shader_name).map(|l| &l.path);
+            let actual_path = resolver.index.path_of(shader_name);
             if actual_path != expected_path.as_ref() {
                 return false;
             }
