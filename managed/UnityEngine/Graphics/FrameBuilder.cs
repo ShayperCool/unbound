@@ -893,9 +893,12 @@ namespace Unbound.Runtime
             var mesh = s_SkyboxMesh ??= SkyboxMesh();
             float radius = camera.farClipPlane * 0.9f;
             var model = Matrix4x4.TRS(camera.transform.position, Quaternion.identity, new Vector3(radius, radius, radius));
+            ulong meshHandle = mesh.Sync();
+            ulong materialHandle = material.Sync();
+            var skyProps = SkyboxLightProperties(camera, material);
             Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, 0);
-            GfxStream.Draw(mesh.Sync(), 0, material.Sync(), 0, model, Color.white,
-                properties: SkyboxLightProperties(camera, material));
+            GfxStream.Draw(meshHandle, 0, materialHandle, 0, model, Color.white,
+                properties: skyProps);
         }
 
         /// <summary>The sky draw's light vectors, refilled for each draw (the stream reads them when

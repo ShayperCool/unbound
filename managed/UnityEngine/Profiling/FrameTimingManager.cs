@@ -120,9 +120,9 @@ namespace Unbound.Runtime
                     // On frame 4->5 push, `matured` is already in m_Ring (pushed 3 frames ago).
                     maturedGpuFrameId = matured == m_Next ? m_CurrentGpuFrameId : m_GpuFrameIds[matured];
                 }
-                double maturedGpuMs = 0;
+                ulong maturedGpuNs = 0;
                 if (maturedGpuFrameId != 0 && m_ReadGpuFrameTimeNs != null)
-                    maturedGpuMs = m_ReadGpuFrameTimeNs(maturedGpuFrameId) / 1e6;
+                    maturedGpuNs = m_ReadGpuFrameTimeNs(maturedGpuFrameId);
                 lock (m_Lock)
                 {
                     m_Ring[m_Next] = m_Current;
@@ -131,9 +131,9 @@ namespace Unbound.Runtime
                     m_Count = countAfterPush;
                     if (matured >= 0)
                     {
-                        if (maturedGpuMs > 0) m_Ring[matured].gpuFrameTime = maturedGpuMs;
+                        if (maturedGpuNs > 0) m_Ring[matured].gpuFrameTime = maturedGpuNs / 1e6;
                         m_GpuFrameIds[matured] = 0;
-                        m_LatestGpuFrameTimeNs = m_Ring[matured].gpuFrameTime * 1e6;
+                        m_LatestGpuFrameTimeNs = maturedGpuNs;
                     }
                 }
             }

@@ -104,10 +104,12 @@ namespace Unbound.Runtime
         internal static void Draw(Matrix4x4 matrix, Material material, int shaderPass, MeshTopology topology, DrawSetup setup, Dictionary<int, object> properties)
         {
             var mesh = StandIn(topology);
+            ulong meshHandle = mesh.Sync();
+            ulong materialHandle = material.Sync();
             GfxStream.DrawSetup(setup);
             if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
             if (setup.Args == 0) Unbound.Runtime.Profiling.RenderStats.NextDrawPrimitives(topology, setup.IndexCount, setup.IndexCount, setup.Instances);
-            GfxStream.Draw(mesh.Sync(), 0, material.Sync(), shaderPass < 0 ? GfxStream.AllPasses : shaderPass, matrix, Color.white, properties: properties);
+            GfxStream.Draw(meshHandle, 0, materialHandle, shaderPass < 0 ? GfxStream.AllPasses : shaderPass, matrix, Color.white, properties: properties);
         }
 
         /// <summary>The indices a direct draw reads: the Editor draws a count past the buffer's end
@@ -127,10 +129,12 @@ namespace Unbound.Runtime
         internal static void Mesh(Mesh mesh, int submeshIndex, Material material, int shaderPass, DrawSetup setup, Dictionary<int, object> values)
         {
             int submesh = Math.Min(Math.Max(0, submeshIndex), Math.Max(0, mesh.subMeshCount - 1));
+            ulong meshHandle = mesh.Sync();
+            ulong materialHandle = material.Sync();
             GfxStream.DrawSetup(setup);
             if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
             Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, submesh, setup);
-            GfxStream.Draw(mesh.Sync(), submesh, material.Sync(), shaderPass < 0 ? GfxStream.AllPasses : shaderPass, Matrix4x4.identity, Color.white, properties: values);
+            GfxStream.Draw(meshHandle, submesh, materialHandle, shaderPass < 0 ? GfxStream.AllPasses : shaderPass, Matrix4x4.identity, Color.white, properties: values);
         }
     }
 }

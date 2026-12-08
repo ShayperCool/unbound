@@ -89,10 +89,12 @@ namespace Unbound.Runtime
         {
             if (vertexCount <= 0 || !TryResolveDirectInstances(instanceCount, out var setup)) return;
             var mesh = Get(topology, vertexCount);
+            ulong meshHandle = mesh.Sync();
+            ulong materialHandle = material.Sync();
             if (setup is DrawSetup s) GfxStream.DrawSetup(s);
             if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
             Unbound.Runtime.Profiling.RenderStats.NextDrawPrimitives(topology, vertexCount, vertexCount, setup is DrawSetup ds ? ds.Instances : 1);
-            GfxStream.Draw(mesh.Sync(), 0, material.Sync(), shaderPass < 0 ? GfxStream.AllPasses : shaderPass, matrix, UnityEngine.Color.white, properties: properties);
+            GfxStream.Draw(meshHandle, 0, materialHandle, shaderPass < 0 ? GfxStream.AllPasses : shaderPass, matrix, UnityEngine.Color.white, properties: properties);
         }
 
         /// <summary>The Editor's error for a non-indexed indirect procedural draw of quads, logged

@@ -232,12 +232,14 @@ public sealed class RenderStatsProbe : MonoBehaviour
         indirectCmd.Dispose();
         indirectArgs.Dispose();
 
-        // GPU Frame Time counter after > 4 frames.
+        // GPU Frame Time counter after > 4 frames (positive on Metal, 0 on OpenGL Core).
         RecBool("gpuFrameTime.valid", m_GpuFrameTime.Valid);
         RecStr("gpuFrameTime.dataType", m_GpuFrameTime.DataType.ToString());
         RecStr("gpuFrameTime.unit", m_GpuFrameTime.UnitType.ToString());
         RecBool("gpuFrameTime.nonNegative", m_GpuFrameTime.LastValue >= 0 && m_GpuFrameTime.LastValueAsDouble >= 0.0);
-        Rec("gpuFrameTime.lastValue", m_GpuFrameTime.LastValue);
+        RecBool("gpuFrameTime.matchesDevice", SystemInfo.graphicsDeviceType == GraphicsDeviceType.Metal
+            ? m_GpuFrameTime.LastValue > 0
+            : m_GpuFrameTime.LastValue == 0);
 
         foreach (var recorder in m_Recorders) recorder.Dispose();
         m_GpuFrameTime.Dispose();

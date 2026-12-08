@@ -112,5 +112,5 @@
 {"k":"gpuFrameTime.dataType","v":"Double"}
 {"k":"gpuFrameTime.unit","v":"TimeNanoseconds"}
 {"k":"gpuFrameTime.nonNegative","v":true}
-{"k":"gpuFrameTime.lastValue","v":0}
+{"k":"gpuFrameTime.matchesDevice","v":true}
 {"k":"complete","v":true}

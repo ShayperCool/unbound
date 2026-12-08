@@ -716,11 +716,12 @@ namespace UnityEngine.Rendering
                 var mesh = renderer.DrawGeometry(out var model);
                 if (mesh != null)
                 {
-                    if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
-                    Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, submeshIndex);
+                    ulong meshHandle = mesh.Sync();
                     ulong materialHandle = material.Sync(profileDraw: false);
                     c.ObserveMaterialDraw(material);
-                    GfxStream.Draw(mesh.Sync(), submeshIndex, materialHandle, pass, model, Color.white,
+                    if (shaderPass < 0) Unbound.Runtime.Profiling.RenderStats.NextDrawAllPasses(material);
+                    Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(mesh, submeshIndex);
+                    GfxStream.Draw(meshHandle, submeshIndex, materialHandle, pass, model, Color.white,
                         properties: Unbound.Runtime.FrameBuilder.WithRenderingLayer(renderer.renderingLayerMask, renderer.BlockFor(submeshIndex)?.m_Values, srp), flipWinding: renderer.DrawFlipWinding(model));
                     return;
                 }

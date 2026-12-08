@@ -438,7 +438,7 @@ namespace UnityEngine.Tests
             // when a subsequent matured frame had no GPU timing.
             var gpuNs = new System.Collections.Generic.Dictionary<ulong, ulong>
             {
-                [1] = 2_500_125UL,
+                [1] = 1_000_001UL, // tests exact ns retention without ns -> ms -> ns rounding loss
                 [2] = 0UL,
                 [3] = 18_750_500UL,
             };
@@ -453,16 +453,17 @@ namespace UnityEngine.Tests
                 t += 16_000_000;
             }
             ring.BeginFrame(t); // frame 1 matures
-            Assert.Equal(2_500_125.0, ring.LatestGpuFrameTimeNs, 6);
+            Assert.Equal(1_000_001.0, ring.LatestGpuFrameTimeNs, 9);
+            Assert.Equal(1_000_001L, (long)ring.LatestGpuFrameTimeNs);
             t += 16_000_000;
             ring.BeginFrame(t); // frame 2 matures (0 ns)
-            Assert.Equal(0.0, ring.LatestGpuFrameTimeNs, 6);
+            Assert.Equal(0.0, ring.LatestGpuFrameTimeNs, 9);
             t += 16_000_000;
             ring.BeginFrame(t); // frame 3 matures
-            Assert.Equal(18_750_500.0, ring.LatestGpuFrameTimeNs, 6);
+            Assert.Equal(18_750_500.0, ring.LatestGpuFrameTimeNs, 9);
             t += 16_000_000;
             ring.BeginFrame(t); // frame 4 matures (unrendered -> 0 ns)
-            Assert.Equal(0.0, ring.LatestGpuFrameTimeNs, 6);
+            Assert.Equal(0.0, ring.LatestGpuFrameTimeNs, 9);
 
             // Built-in GPU Frame Time recorder is valid, Double, TimeNanoseconds, and non-negative.
             using var gpu = ProfilerRecorder.StartNew(ProfilerCategory.Render, "GPU Frame Time", 4);
@@ -473,15 +474,17 @@ namespace UnityEngine.Tests
             Assert.True(gpu.LastValue >= 0);
             Assert.True(gpu.LastValueAsDouble >= 0.0);
 
-            // Double script counter preserves fractional precision in CurrentValueAsDouble and
-            // LastValueAsDouble while truncating LastValue and GetSample(0).Value toward zero.
+            // Double and Float script counters preserve fractional precision in CurrentValueAsDouble
+            // and LastValueAsDouble while truncating integer samples toward zero (including negative
+            // values), and handle ring wrap-around and Reset().
             unsafe
             {
                 double* counterVal = (double*)ProfilerUnsafeUtility.CreateCounterValue(
                     out _, "Tests.RenderStats.DoubleCounter", ProfilerUnsafeUtility.CategoryScripts,
                     MarkerFlags.Default, (byte)ProfilerMarkerDataType.Double, (byte)ProfilerMarkerDataUnit.TimeNanoseconds,
                     sizeof(double), ProfilerCounterOptions.FlushOnEndOfFrame);
-                using var dblRec = ProfilerRecorder.StartNew(ProfilerCategory.Scripts, "Tests.RenderStats.DoubleCounter", 2);
+                using var dblRec = ProfilerRecorder.StartNew(ProfilerCategory.Scripts, "Tests.RenderStats.DoubleCounter", 2,
+                    ProfilerRecorderOptions.WrapAroundWhenCapacityReached);
                 *counterVal = 1234.75;
                 Assert.Equal(1234L, dblRec.CurrentValue);
                 Assert.Equal(1234.75, dblRec.CurrentValueAsDouble, 9);
@@ -489,6 +492,44 @@ namespace UnityEngine.Tests
                 Assert.Equal(1234L, dblRec.LastValue);
                 Assert.Equal(1234.75, dblRec.LastValueAsDouble, 9);
                 Assert.Equal(1234L, dblRec.GetSample(0).Value);
+
+                // Negative fractional truncation toward zero (-12.75 -> -12).
+                *counterVal = -12.75;
+                Assert.Equal(-12L, dblRec.CurrentValue);
+                Assert.Equal(-12.75, dblRec.CurrentValueAsDouble, 9);
+                ProfilerCore.EndFrame();
+                Assert.Equal(2, dblRec.Count);
+                Assert.Equal(-12L, dblRec.LastValue);
+                Assert.Equal(-12.75, dblRec.LastValueAsDouble, 9);
+                Assert.Equal(-12L, dblRec.GetSample(1).Value);
+
+                // Wrap-around on 3rd sample with capacity 2.
+                *counterVal = 56.25;
+                ProfilerCore.EndFrame();
+                Assert.True(dblRec.WrappedAround);
+                Assert.Equal(2, dblRec.Count);
+                Assert.Equal(56L, dblRec.LastValue);
+                Assert.Equal(56.25, dblRec.LastValueAsDouble, 9);
+                Assert.Equal(-12L, dblRec.GetSample(0).Value);
+                Assert.Equal(56L, dblRec.GetSample(1).Value);
+
+                // Reset clears samples and returns 0.
+                dblRec.Reset();
+                Assert.Equal(0, dblRec.Count);
+                Assert.Equal(0L, dblRec.LastValue);
+                Assert.Equal(0.0, dblRec.LastValueAsDouble, 9);
+
+                float* fltVal = (float*)ProfilerUnsafeUtility.CreateCounterValue(
+                    out _, "Tests.RenderStats.FloatCounter", ProfilerUnsafeUtility.CategoryScripts,
+                    MarkerFlags.Default, (byte)ProfilerMarkerDataType.Float, (byte)ProfilerMarkerDataUnit.Percent,
+                    sizeof(float), ProfilerCounterOptions.FlushOnEndOfFrame);
+                using var fltRec = ProfilerRecorder.StartNew(ProfilerCategory.Scripts, "Tests.RenderStats.FloatCounter", 2);
+                *fltVal = 42.5f;
+                Assert.Equal(42L, fltRec.CurrentValue);
+                Assert.Equal(42.5, fltRec.CurrentValueAsDouble, 6);
+                ProfilerCore.EndFrame();
+                Assert.Equal(42L, fltRec.LastValue);
+                Assert.Equal(42.5, fltRec.LastValueAsDouble, 6);
             }
         }
 

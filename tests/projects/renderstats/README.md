@@ -12,7 +12,8 @@ with Lines, Points and Quads topologies; a sparse 100-vertex mesh with one trian
 `min(vertexCount * instances, triangles * 3)` clamp); five instanced cubes via
 `CommandBuffer.DrawMeshInstanced`; a direct procedural draw (`CommandBuffer.DrawProcedural`, 9
 vertices x 4 instances); an indirect procedural draw (`CommandBuffer.DrawProceduralIndirect`, 0
-triangles/vertices added); and `"GPU Frame Time"` after several frames. A frame's values are read in
+triangles/vertices added); and `"GPU Frame Time"` after several frames (checking a device-aware
+invariant: positive on Metal, 0 on OpenGL Core). A frame's values are read in
 the next frame (`LastValue`), and written into values.jsonl in `$RENDER_STATS_OUT`
 (tests/value_probe.py).
 
