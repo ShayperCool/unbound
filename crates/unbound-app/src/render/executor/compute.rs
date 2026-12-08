@@ -888,6 +888,45 @@ fn main() {
         )
     }
 
+    /// Enqueues an asynchronous GPU buffer copy in strict command-stream order without blocking.
+    pub(super) fn enqueue_buffer_readback(&mut self, id: u64, handle: u64, offset: u64, size: u64) {
+        let Some(b) = self.buffers.get(&handle) else {
+            self.readback_hub.finish_immediate(id, None);
+            return;
+        };
+        let start = (offset / 4) * 4;
+        let end = (offset + size).min(b.size).next_multiple_of(4).min(b.size);
+        if end <= start {
+            self.readback_hub.finish_immediate(id, Some(Vec::new()));
+            return;
+        }
+        let copy_len = end - start;
+        let source = b.buffer.clone();
+        let Some(staging) = self
+            .readback_hub
+            .acquire_staging(copy_len, self.frame_number)
+        else {
+            self.readback_hub.finish_immediate(id, None);
+            return;
+        };
+        self.pending_buffer_handles.insert(handle);
+        self.deferred_open = false;
+        self.deferred_passes
+            .push(Op::AsyncReadback(Some(super::readback::PendingReadback {
+                id,
+                copy: super::readback::PendingCopy::Buffer { source, start },
+                staging,
+                copy_len,
+                decode: super::readback::ReadbackDecode::Buffer {
+                    skip: (offset - start) as usize,
+                    size: size as usize,
+                },
+            })));
+        if self.exceeds_pending_budget(&self.deferred_passes) {
+            self.flush_deferred();
+        }
+    }
+
     /// Marker callbacks track GPU completion without retaining one allocation per fence.
     pub fn graphics_fence(&mut self, insert: bool) -> Result<u64, String> {
         use std::sync::atomic::Ordering;

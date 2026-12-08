@@ -21,7 +21,7 @@ mod plugins_vulkan;
 pub use plugins_vulkan::provide_interfaces as provide_vulkan_plugin_interfaces;
 #[cfg(target_os = "linux")]
 pub use plugins_vulkan::provide_interfaces_elsewhere as provide_vulkan_plugin_interfaces_elsewhere;
-mod readback;
+pub(crate) mod readback;
 mod warmup;
 
 use super::{
@@ -1146,6 +1146,8 @@ enum Op {
         wgpu::MetalPackedFormat,
         u32,
     ),
+    /// An asynchronous GPU buffer or texture readback copy encoded in strict command order.
+    AsyncReadback(Option<readback::PendingReadback>),
 }
 
 /// An indirect draw's arguments copied on the GPU, after the work before the draw, into its
@@ -1463,6 +1465,7 @@ pub struct UnityRenderer {
     resolve_history: HashMap<wgpu::Texture, msaa::ResolveHistory>,
     resolve_targets: msaa::ResolveTargets,
     readback: readback::Staging,
+    readback_hub: Arc<readback::AsyncReadbackHub>,
     framebuffer_dirty: bool,
     meshes: HashMap<u64, GpuMesh>,
     mesh_buffers: HashMap<(u64, u8), mesh_buffers::Binding>,
@@ -1677,6 +1680,7 @@ impl UnityRenderer {
             warn_stored_depth_fallback: resources::warns_stored_depth_fallback(&adapter_info),
             is_gles: adapter_info.backend == wgpu::Backend::Gl,
             adapter,
+            readback_hub: readback::AsyncReadbackHub::new(device.clone()),
             device,
             queue,
             resolver,
@@ -4981,6 +4985,7 @@ impl UnityRenderer {
                         self.screen_touched = false;
                         self.frame_number += 1;
                         self.readback.frame(self.frame_number);
+                        self.readback_hub.prune_idle(self.frame_number);
                         self.compute_bindings.frame(self.frame_number);
                         if self.staging_buffer.as_ref().is_some_and(|b| {
                             b.size() > STAGING_HIGH_WATER_BYTES
@@ -7864,7 +7869,7 @@ impl UnityRenderer {
     }
 
     /// Uploads the planned uniforms and in-batch staged writes, encodes the passes and queues them.
-    fn encode(&mut self, passes: Vec<Op>) {
+    fn encode(&mut self, mut passes: Vec<Op>) {
         if passes.is_empty() {
             return;
         }
@@ -7935,7 +7940,8 @@ impl UnityRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("unbound commands"),
         });
-        for op in &passes {
+        let mut submitted_readbacks = Vec::new();
+        for op in &mut passes {
             let pass = match op {
                 Op::Pass(pass) => pass,
                 Op::StageCopy(copy) => {
@@ -7947,6 +7953,13 @@ impl UnityRenderer {
                 Op::Mips(texture, format, packed, layers) => {
                     self.mipmaps
                         .encode(&mut encoder, texture, *format, *packed, 0, *layers);
+                    continue;
+                }
+                Op::AsyncReadback(slot) => {
+                    if let Some(req) = slot.take() {
+                        req.encode(&mut encoder);
+                        submitted_readbacks.push(req);
+                    }
                     continue;
                 }
                 Op::Dispatch(d) => {
@@ -8461,9 +8474,17 @@ impl UnityRenderer {
                 }
             }
         }
-        self.submit_timed([encoder.finish()]);
+        let submission_index = self.submit_timed([encoder.finish()]);
+        if !submitted_readbacks.is_empty() {
+            self.readback_hub
+                .arm_submitted(submitted_readbacks, &submission_index);
+        }
         // The next submission's argument copies run after this one's draws.
         self.indirect_args.used = 0;
+    }
+
+    pub(crate) fn readback_hub(&self) -> Arc<readback::AsyncReadbackHub> {
+        Arc::clone(&self.readback_hub)
     }
 
     #[cfg(target_os = "macos")]
@@ -8538,17 +8559,15 @@ impl UnityRenderer {
         vec![0; w * h * if float { 16 } else { 4 }]
     }
 
-    /// As [`Self::read_pixels`], from a mip level of a layer (an array slice, a cube face or a
-    /// volume's depth slice at that level); `None` when the texture has no such level or layer.
-    pub fn read_texture(
+    /// Resolves texture readback parameters shared between synchronous and asynchronous reads.
+    fn resolve_texture_read_plan(
         &mut self,
         texture: u64,
         mip: u32,
         layer: u32,
         rect: [i32; 4],
         options: TextureReadOptions,
-    ) -> Option<Vec<u8>> {
-        self.flush_deferred();
+    ) -> TextureReadPlan {
         let TextureReadOptions {
             float,
             current_attachment,
@@ -8565,7 +8584,10 @@ impl UnityRenderer {
         };
         let source = if texture == 0 {
             if self.screen_touched {
-                self.screens[self.screen_slot].as_ref()?.texture.clone()
+                let Some(screen) = self.screens[self.screen_slot].as_ref() else {
+                    return TextureReadPlan::Immediate(None);
+                };
+                screen.texture.clone()
             } else {
                 // Before this frame's first screen pass the screen still shows the last frame:
                 // its own slot holds an older one until that pass carries the screen forward. On
@@ -8574,20 +8596,28 @@ impl UnityRenderer {
                 match self.previous_screen() {
                     Some(previous) => previous,
                     // Before any frame has begun there is no screen to read.
-                    None if self.frame_number == 0 => return None,
-                    None if mip != 0 || layer != 0 => return None,
-                    None => return Some(Self::unstarted_screen(self.screen_size, rect, float)),
+                    None if self.frame_number == 0 => return TextureReadPlan::Immediate(None),
+                    None if mip != 0 || layer != 0 => return TextureReadPlan::Immediate(None),
+                    None => {
+                        return TextureReadPlan::Immediate(Some(Self::unstarted_screen(
+                            self.screen_size,
+                            rect,
+                            float,
+                        )));
+                    }
                 }
             }
         } else {
-            let gpu = self.textures.get(&texture)?;
+            let Some(gpu) = self.textures.get(&texture) else {
+                return TextureReadPlan::Immediate(None);
+            };
             if gpu.depth_only {
                 self.warn_once(format!("read-depth-only{texture}"), || {
                     format!("reading the pixels of depth-only render texture {texture}, which has no color image (unmeasured): nothing read")
                 });
-                return None;
+                return TextureReadPlan::Immediate(None);
             }
-            let current = &self.textures.get(&texture)?.texture;
+            let current = &self.textures.get(&texture).unwrap().texture;
             if !current_attachment {
                 self.resolve_history
                     .get(current)
@@ -8598,17 +8628,17 @@ impl UnityRenderer {
             }
         };
         if mip >= source.mip_level_count() {
-            return None;
+            return TextureReadPlan::Immediate(None);
         }
         let level = source.size().mip_level_size(mip, source.dimension());
         if layer >= level.depth_or_array_layers {
-            return None;
+            return TextureReadPlan::Immediate(None);
         }
         let format = source.format();
         // Integer texels have no colors to read (ReadPixels refuses those targets); blocks are
         // no texels.
         if resources::is_integer(format) || format.is_compressed() {
-            return None;
+            return TextureReadPlan::Immediate(None);
         }
         let (tw, th) = (level.width as i32, level.height as i32);
         let x0 = rect[0].clamp(0, tw);
@@ -8617,201 +8647,191 @@ impl UnityRenderer {
         let y1 = (rect[1] + rect[3]).clamp(0, th);
         let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
         if w == 0 || h == 0 {
-            return Some(Vec::new());
+            return TextureReadPlan::Immediate(Some(Vec::new()));
         }
         // A screen stored top-down (or its stand-in) is read from its last rows up, so rows
         // still come bottom first.
         let top_down = self.stored_as_screen(texture) && self.conventions.top_down(true);
         let y0 = if top_down { th - y1 } else { y0 };
-        let texel = format.block_copy_size(None)?;
+        let Some(texel) = format.block_copy_size(None) else {
+            return TextureReadPlan::Immediate(None);
+        };
         let row = (w * texel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        self.read_gpu_data(
-            row as u64 * h as u64,
-            "unbound read pixels",
-            |encoder, staging| {
-                encoder.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &source,
-                        mip_level: mip,
-                        origin: wgpu::Origin3d {
-                            x: x0 as u32,
-                            y: y0 as u32,
-                            z: layer,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: staging,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(row),
-                            rows_per_image: Some(h),
-                        },
-                    },
-                    wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                );
+        TextureReadPlan::Copy {
+            source,
+            mip,
+            layer,
+            x0: x0 as u32,
+            y0: y0 as u32,
+            w,
+            h,
+            row,
+            copy_len: row as u64 * h as u64,
+            decode: readback::TextureDecodeParams {
+                w,
+                h,
+                row,
+                texel,
+                format,
+                native_packed,
+                alpha_only,
+                top_down,
+                float,
+                unorm16_reciprocal,
             },
-            |data| {
-                let mut out = Vec::with_capacity((w * h) as usize * if float { 16 } else { 4 });
-                for r in 0..h as usize {
-                    let r = if top_down { h as usize - 1 - r } else { r };
-                    let line = &data[r * row as usize..r * row as usize + (w * texel) as usize];
-                    if native_packed != wgpu::MetalPackedFormat::None {
-                        for pixel in line.chunks_exact(2) {
-                            let rgba = resources::unpack_metal_packed_texel(native_packed, pixel);
-                            for v in rgba {
-                                if float {
-                                    out.extend_from_slice(&v.to_le_bytes());
-                                } else {
-                                    out.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    match format {
-                        wgpu::TextureFormat::Rgba8Unorm
-                        | wgpu::TextureFormat::Rgba8UnormSrgb
-                        | wgpu::TextureFormat::Bgra8Unorm
-                        | wgpu::TextureFormat::Bgra8UnormSrgb => {
-                            for pixel in line.chunks_exact(4) {
-                                for b in resources::rgba8_texel_to_rgba(format, pixel)? {
-                                    if float {
-                                        out.extend_from_slice(&(b as f32 / 255.0).to_le_bytes());
-                                    } else {
-                                        out.push(b);
-                                    }
-                                }
-                            }
-                        }
-                        wgpu::TextureFormat::Rgb9e5Ufloat => {
-                            for pixel in line.as_chunks::<4>().0 {
-                                let rgb =
-                                    unbound_gi::solver::decode_rgb9e5(u32::from_le_bytes(*pixel));
-                                for v in [rgb[0], rgb[1], rgb[2], 1.0] {
-                                    if float {
-                                        out.extend_from_slice(&v.to_le_bytes());
-                                    } else {
-                                        out.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                                    }
-                                }
-                            }
-                        }
-                        wgpu::TextureFormat::R32Float
-                        | wgpu::TextureFormat::Rg32Float
-                        | wgpu::TextureFormat::Rgba32Float
-                        | wgpu::TextureFormat::R16Float
-                        | wgpu::TextureFormat::Rg16Float
-                        | wgpu::TextureFormat::Rgba16Float => {
-                            let half = matches!(
-                                format,
-                                wgpu::TextureFormat::R16Float
-                                    | wgpu::TextureFormat::Rg16Float
-                                    | wgpu::TextureFormat::Rgba16Float
-                            );
-                            for pixel in line.chunks_exact(texel as usize) {
-                                let mut rgba = [0.0f32, 0.0, 0.0, 1.0];
-                                for (i, bytes) in
-                                    pixel.chunks_exact(if half { 2 } else { 4 }).enumerate()
-                                {
-                                    rgba[i] = if half {
-                                        resources::f16_to_f32(u16::from_le_bytes(
-                                            bytes.try_into().unwrap(),
-                                        ))
-                                    } else {
-                                        f32::from_le_bytes(bytes.try_into().unwrap())
-                                    };
-                                }
-                                for v in rgba {
-                                    if float {
-                                        out.extend_from_slice(&v.to_le_bytes());
-                                    } else {
-                                        out.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                                    }
-                                }
-                            }
-                        }
-                        wgpu::TextureFormat::R16Unorm
-                        | wgpu::TextureFormat::Rg16Unorm
-                        | wgpu::TextureFormat::Rgba16Unorm
-                        | wgpu::TextureFormat::Rgb10a2Unorm
-                        | wgpu::TextureFormat::R8Snorm
-                        | wgpu::TextureFormat::Rg8Snorm
-                        | wgpu::TextureFormat::R16Snorm
-                        | wgpu::TextureFormat::Rg16Snorm
-                        | wgpu::TextureFormat::Rgba16Snorm
-                        | wgpu::TextureFormat::Rgba8Snorm => {
-                            for pixel in line.chunks_exact(texel as usize) {
-                                let rgba = resources::norm_texel_to_f32(
-                                    format,
-                                    pixel,
-                                    unorm16_reciprocal,
-                                )?;
-                                for v in rgba {
-                                    if float {
-                                        out.extend_from_slice(&v.to_le_bytes());
-                                    } else {
-                                        // Negative (signed) values read as 0.
-                                        out.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                                    }
-                                }
-                            }
-                        }
-                        // One- and two-channel 8-bit texels read as they sample: Alpha8 as
-                        // (0, 0, 0, a), R8/RG8 as (r, 0, 0, 1) / (r, g, 0, 1).
-                        wgpu::TextureFormat::R8Unorm if alpha_only => {
-                            for &a in line {
-                                for b in [0, 0, 0, a] {
-                                    if float {
-                                        out.extend_from_slice(&(b as f32 / 255.0).to_le_bytes());
-                                    } else {
-                                        out.push(b);
-                                    }
-                                }
-                            }
-                        }
-                        wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::Rg8Unorm => {
-                            for pixel in line.chunks_exact(texel as usize) {
-                                let g = pixel.get(1).copied().unwrap_or(0);
-                                for b in [pixel[0], g, 0, 255] {
-                                    if float {
-                                        out.extend_from_slice(&(b as f32 / 255.0).to_le_bytes());
-                                    } else {
-                                        out.push(b);
-                                    }
-                                }
-                            }
-                        }
-                        wgpu::TextureFormat::Rg11b10Ufloat => {
-                            for c in line.as_chunks::<4>().0 {
-                                let [r, g, b] = resources::rg11b10_to_f32(u32::from_le_bytes(*c));
-                                for v in [r, g, b, 1.0] {
-                                    if float {
-                                        out.extend_from_slice(&v.to_le_bytes());
-                                    } else {
-                                        out.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {
-                            for &b in line {
-                                if float {
-                                    out.extend_from_slice(&(b as f32 / 255.0).to_le_bytes());
-                                } else {
-                                    out.push(b);
-                                }
-                            }
-                        }
-                    }
+        }
+    }
+
+    /// As [`Self::read_pixels`], from a mip level of a layer (an array slice, a cube face or a
+    /// volume's depth slice at that level); `None` when the texture has no such level or layer.
+    pub fn read_texture(
+        &mut self,
+        texture: u64,
+        mip: u32,
+        layer: u32,
+        rect: [i32; 4],
+        options: TextureReadOptions,
+    ) -> Option<Vec<u8>> {
+        self.flush_deferred();
+        match self.resolve_texture_read_plan(texture, mip, layer, rect, options) {
+            TextureReadPlan::Immediate(result) => result,
+            TextureReadPlan::Copy {
+                source,
+                mip,
+                layer,
+                x0,
+                y0,
+                w,
+                h,
+                row,
+                copy_len,
+                decode,
+            } => self.read_gpu_data(
+                copy_len,
+                "unbound read pixels",
+                |encoder, staging| {
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &source,
+                            mip_level: mip,
+                            origin: wgpu::Origin3d {
+                                x: x0,
+                                y: y0,
+                                z: layer,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: staging,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(row),
+                                rows_per_image: Some(h),
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                },
+                |data| readback::decode_texture_readback(data, &decode),
+            ),
+        }
+    }
+
+    /// Enqueues an asynchronous GPU texture copy in strict command-stream order without blocking.
+    pub(super) fn enqueue_texture_readback(
+        &mut self,
+        id: u64,
+        texture: u64,
+        mip: u32,
+        layer: u32,
+        rect: [i32; 4],
+        options: TextureReadOptions,
+    ) {
+        if !self.deferred_passes.is_empty() {
+            let mut passes = std::mem::take(&mut self.deferred_passes);
+            self.deferred_open = false;
+            let depth_mark = self.deferred_depth_mark;
+            self.copy_depth(&mut passes, depth_mark);
+            self.process_packed(&mut passes);
+            self.deferred_depth_mark = self.encoded_ops + passes.len();
+            self.deferred_passes = passes;
+        }
+        match self.resolve_texture_read_plan(texture, mip, layer, rect, options) {
+            TextureReadPlan::Immediate(result) => {
+                self.readback_hub.finish_immediate(id, result);
+            }
+            TextureReadPlan::Copy {
+                source,
+                mip,
+                layer,
+                x0,
+                y0,
+                w,
+                h,
+                row,
+                copy_len,
+                decode,
+            } => {
+                let Some(staging) = self
+                    .readback_hub
+                    .acquire_staging(copy_len, self.frame_number)
+                else {
+                    self.readback_hub.finish_immediate(id, None);
+                    return;
+                };
+                if texture != 0 {
+                    self.pending_texture_handles.insert(texture);
                 }
-                Some(out)
-            },
-        )
+                self.pending_texture_storage.insert(source.clone());
+                self.deferred_open = false;
+                self.deferred_passes
+                    .push(Op::AsyncReadback(Some(readback::PendingReadback {
+                        id,
+                        copy: readback::PendingCopy::Texture {
+                            source,
+                            mip,
+                            layer,
+                            x0,
+                            y0,
+                            w,
+                            h,
+                            row,
+                        },
+                        staging,
+                        copy_len,
+                        decode: readback::ReadbackDecode::Texture(decode),
+                    })));
+                if self.exceeds_pending_budget(&self.deferred_passes) {
+                    self.flush_deferred();
+                }
+            }
+        }
+    }
+}
+
+enum TextureReadPlan {
+    Immediate(Option<Vec<u8>>),
+    Copy {
+        source: wgpu::Texture,
+        mip: u32,
+        layer: u32,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+        row: u32,
+        copy_len: u64,
+        decode: readback::TextureDecodeParams,
+    },
+}
+
+impl Drop for UnityRenderer {
+    fn drop(&mut self) {
+        self.readback_hub.clear();
     }
 }
 
@@ -10699,5 +10719,300 @@ mod tests {
             before + 2,
             "BeginFrame must flush prior deferred offscreen work before starting the new frame"
         );
+    }
+
+    #[test]
+    fn async_buffer_readback_preserves_order_wait_and_buffer_reuse() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let hub = renderer.readback_hub();
+        let before = renderer.submit_count();
+        renderer.execute(vec![
+            Command::CreateBuffer {
+                handle: 101,
+                size: 16,
+                usage: 0,
+            },
+            Command::BufferData {
+                handle: 101,
+                offset: 0,
+                data: (1u8..=16).collect(),
+            },
+        ]);
+
+        // Enqueue readback 1 before overwriting and releasing buffer 101.
+        let id1 = hub.allocate_queued();
+        renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Buffer {
+            id: id1,
+            handle: 101,
+            offset: 4,
+            size: 8,
+        });
+        assert_eq!(
+            renderer.submit_count(),
+            before,
+            "async buffer readback must batch into deferred_passes without forcing a submit"
+        );
+        assert!(matches!(
+            hub.try_take(id1),
+            unbound_runtime::render_protocol::AsyncReadbackPoll::Pending
+        ));
+
+        // Overwrite buffer 101 (must stage-copy AFTER readback 1), enqueue readback 2, then release.
+        renderer.execute(vec![Command::BufferData {
+            handle: 101,
+            offset: 0,
+            data: (100u8..=115).collect(),
+        }]);
+        let id2 = hub.allocate_queued();
+        renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Buffer {
+            id: id2,
+            handle: 101,
+            offset: 0,
+            size: 4,
+        });
+        renderer.execute(vec![Command::ReleaseBuffer(101), Command::EndFrame]);
+        assert_eq!(
+            renderer.submit_count(),
+            before + 1,
+            "both async readbacks and the intervening overwrite must submit in one frame encoder"
+        );
+
+        let data1 = hub.wait(id1, || renderer.flush_deferred());
+        let data2 = hub.wait(id2, || renderer.flush_deferred());
+        assert_eq!(data1.as_deref(), Some(&[5u8, 6, 7, 8, 9, 10, 11, 12][..]));
+        assert_eq!(data2.as_deref(), Some(&[100u8, 101, 102, 103][..]));
+        let pooled_after_first_wave = hub.pooled_count();
+        assert!(
+            pooled_after_first_wave >= 1,
+            "completed async readback staging buffers must be recycled into the pool"
+        );
+
+        // Reuse a pooled staging buffer via non-blocking poll + try_take.
+        renderer.execute(vec![
+            Command::CreateBuffer {
+                handle: 102,
+                size: 16,
+                usage: 0,
+            },
+            Command::BufferData {
+                handle: 102,
+                offset: 0,
+                data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            },
+        ]);
+        let id3 = hub.allocate_queued();
+        renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Buffer {
+            id: id3,
+            handle: 102,
+            offset: 0,
+            size: 4,
+        });
+        renderer.execute(vec![Command::EndFrame]);
+        let mut polled = None;
+        for _ in 0..2000 {
+            hub.poll_nonblocking();
+            match hub.try_take(id3) {
+                unbound_runtime::render_protocol::AsyncReadbackPoll::Ready(bytes) => {
+                    polled = Some(bytes);
+                    break;
+                }
+                unbound_runtime::render_protocol::AsyncReadbackPoll::Pending => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                unbound_runtime::render_protocol::AsyncReadbackPoll::Error => {
+                    panic!("unexpected async readback error");
+                }
+            }
+        }
+        assert_eq!(polled.as_deref(), Some(&[0xDEu8, 0xAD, 0xBE, 0xEF][..]));
+        assert_eq!(
+            hub.pooled_count(),
+            pooled_after_first_wave,
+            "third readback must reuse a pooled staging buffer without growing the pool"
+        );
+        assert_eq!(hub.in_flight_count(), 0);
+    }
+
+    #[test]
+    fn async_readback_handles_invalid_handles_same_frame_wait_and_cancel() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let hub = renderer.readback_hub();
+
+        // Invalid buffer & texture handles resolve to Error cleanly without hanging.
+        let bad_buf = hub.allocate_queued();
+        renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Buffer {
+            id: bad_buf,
+            handle: 9999,
+            offset: 0,
+            size: 4,
+        });
+        assert!(matches!(
+            hub.try_take(bad_buf),
+            unbound_runtime::render_protocol::AsyncReadbackPoll::Error
+        ));
+
+        let bad_tex = hub.allocate_queued();
+        renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Texture {
+            id: bad_tex,
+            texture: 9999,
+            mip: 0,
+            layer: 0,
+            rect: [0, 0, 2, 2],
+            options: TextureReadOptions::default(),
+        });
+        assert!(matches!(
+            hub.try_take(bad_tex),
+            unbound_runtime::render_protocol::AsyncReadbackPoll::Error
+        ));
+
+        // Same-frame WaitForCompletion (before EndFrame) must flush deferred_passes and return data.
+        renderer.execute(vec![
+            Command::CreateBuffer {
+                handle: 103,
+                size: 8,
+                usage: 0,
+            },
+            Command::BufferData {
+                handle: 103,
+                offset: 0,
+                data: vec![7, 8, 9, 10],
+            },
+        ]);
+        let same_frame = hub.allocate_queued();
+        renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Buffer {
+            id: same_frame,
+            handle: 103,
+            offset: 0,
+            size: 4,
+        });
+        assert_eq!(
+            hub.wait(same_frame, || renderer.flush_deferred())
+                .as_deref(),
+            Some(&[7u8, 8, 9, 10][..])
+        );
+
+        // Cancelling while Queued and while Mapped leaves zero leaked entries.
+        let cancel_queued = hub.allocate_queued();
+        renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Buffer {
+            id: cancel_queued,
+            handle: 103,
+            offset: 0,
+            size: 4,
+        });
+        hub.cancel(cancel_queued);
+        renderer.execute(vec![Command::EndFrame]);
+        assert!(matches!(
+            hub.try_take(cancel_queued),
+            unbound_runtime::render_protocol::AsyncReadbackPoll::Error
+        ));
+
+        let cancel_mapped = hub.allocate_queued();
+        renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Buffer {
+            id: cancel_mapped,
+            handle: 103,
+            offset: 0,
+            size: 4,
+        });
+        renderer.execute(vec![Command::EndFrame]);
+        hub.cancel(cancel_mapped);
+        assert_eq!(hub.in_flight_count(), 0);
+    }
+
+    #[test]
+    fn async_texture_readback_matches_synchronous_decode_across_release() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let hub = renderer.readback_hub();
+        let tex = owned::Texture {
+            width: 2,
+            height: 2,
+            layers: 1,
+            mip_count: 1,
+            format: 0,
+            data: vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+            ],
+            ..Default::default()
+        };
+        renderer.apply(Upload::UploadTexture(201, tex));
+        let expected = renderer
+            .read_texture(201, 0, 0, [0, 0, 2, 2], TextureReadOptions::default())
+            .expect("sync texture readback");
+
+        let id = hub.allocate_queued();
+        renderer.enqueue_async_readback(readback::AsyncReadbackRequest::Texture {
+            id,
+            texture: 201,
+            mip: 0,
+            layer: 0,
+            rect: [0, 0, 2, 2],
+            options: TextureReadOptions::default(),
+        });
+        // Release the texture immediately after enqueueing; the queued copy must still succeed.
+        renderer.apply(Upload::ReleaseTexture(201));
+        renderer.execute(vec![Command::EndFrame]);
+        let actual = hub
+            .wait(id, || renderer.flush_deferred())
+            .expect("async texture readback");
+        assert_eq!(actual, expected);
+        assert_eq!(hub.in_flight_count(), 0);
+    }
+
+    #[test]
+    fn gpu_backend_async_readback_orders_with_commands_and_waits_without_deadlock() {
+        use unbound_runtime::render_protocol::{AsyncReadbackPoll, RenderBackend};
+        let Some((renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let backend = crate::backend::GpuBackend::new();
+        backend.install(renderer);
+        backend.submit_commands(vec![
+            Command::CreateBuffer {
+                handle: 301,
+                size: 16,
+                usage: 0,
+            },
+            Command::BufferData {
+                handle: 301,
+                offset: 0,
+                data: vec![11, 22, 33, 44, 55, 66, 77, 88],
+            },
+        ]);
+        let id1 = backend.read_buffer_async(301, 0, 4);
+        assert_ne!(id1, 0);
+        // Overwrite buffer immediately on game thread before waiting on id1.
+        backend.submit_commands(vec![Command::BufferData {
+            handle: 301,
+            offset: 0,
+            data: vec![99, 98, 97, 96],
+        }]);
+        let id2 = backend.read_buffer_async(301, 0, 4);
+        assert_ne!(id2, 0);
+        // Waiting on id1 before any EndFrame must flush in FIFO order without deadlocking.
+        assert_eq!(
+            backend.wait_async_readback(id1).as_deref(),
+            Some(&[11u8, 22, 33, 44][..])
+        );
+        // Poll non-blockingly for id2 until ready.
+        let mut got2 = None;
+        for _ in 0..2000 {
+            backend.poll_async_readbacks();
+            match backend.try_take_async_readback(id2) {
+                AsyncReadbackPoll::Ready(bytes) => {
+                    got2 = Some(bytes);
+                    break;
+                }
+                AsyncReadbackPoll::Pending => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                AsyncReadbackPoll::Error => panic!("unexpected async readback error for id2"),
+            }
+        }
+        assert_eq!(got2.as_deref(), Some(&[99u8, 98, 97, 96][..]));
     }
 }

@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 114;
+        internal const uint CurrentVersion = 115;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -293,5 +293,23 @@ namespace Unbound.Runtime
         internal delegate* unmanaged<uint> GpuShaderCaps;
         /// <summary>The native world's table (`unbound_world::ffi::WorldApi`, managed `WorldApi`).</summary>
         internal delegate* unmanaged<void*> WorldApi;
+        /// <summary>
+        /// Enqueues a non-blocking GPU buffer readback in command order; returns a non-zero request id
+        /// or 0 when unavailable.
+        /// </summary>
+        internal delegate* unmanaged<ulong, long, long, ulong> ReadBufferAsync;
+        /// <summary>
+        /// Enqueues a non-blocking GPU texture readback in command order; returns a non-zero request id
+        /// or 0 when unavailable.
+        /// </summary>
+        internal delegate* unmanaged<ulong, int, int, int, int, int, int, int, ulong> ReadTextureAsync;
+        /// <summary>Advances pending asynchronous GPU readbacks without blocking.</summary>
+        internal delegate* unmanaged<void> PollAsyncReadbacks;
+        /// <summary>Non-blocking take of an async GPU readback: 0 pending, 1 ready (`*out` set), -1 error.</summary>
+        internal delegate* unmanaged<ulong, NativeBuffer*, int> TryTakeAsyncReadback;
+        /// <summary>Blocks until an async GPU readback completes: 1 ready (`*out` set), 0 error.</summary>
+        internal delegate* unmanaged<ulong, NativeBuffer*, int> WaitAsyncReadback;
+        /// <summary>Cancels an unconsumed async GPU readback request.</summary>
+        internal delegate* unmanaged<ulong, void> CancelAsyncReadback;
     }
 }

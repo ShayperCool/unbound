@@ -10,7 +10,10 @@
 //! the render thread stops the process. Calls made before the renderer exists wait in order until
 //! [`GpuBackend::install`]; shader queries before then are answered by the backend's own resolver.
 use crate::materials::Resolver;
-use crate::render::executor::{UnityRenderer, Upload};
+use crate::render::executor::{
+    UnityRenderer, Upload,
+    readback::{AsyncReadbackHub, AsyncReadbackRequest},
+};
 use crate::shaderlab::ShaderIndex;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -18,7 +21,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use unbound_runtime::render_protocol::{
-    RenderBackend, ShaderWarmupRequest, TextureReadOptions, commands::Command, owned,
+    AsyncReadbackPoll, RenderBackend, ShaderWarmupRequest, TextureReadOptions, commands::Command,
+    owned,
 };
 
 /// Maximum completed frames (`Command::EndFrame`) allowed to be queued ahead of the render thread.
@@ -47,6 +51,10 @@ trait Rendering: Send + 'static {
     fn graphics_fence_completed_atomic(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
         None
     }
+    fn readback_hub(&self) -> Option<Arc<AsyncReadbackHub>> {
+        None
+    }
+    fn enqueue_async_readback(&mut self, _request: AsyncReadbackRequest) {}
 }
 
 impl Rendering for UnityRenderer {
@@ -76,6 +84,14 @@ impl Rendering for UnityRenderer {
     fn graphics_fence_completed_atomic(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
         Some(UnityRenderer::graphics_fence_completed_atomic(self))
     }
+
+    fn readback_hub(&self) -> Option<Arc<AsyncReadbackHub>> {
+        Some(UnityRenderer::readback_hub(self))
+    }
+
+    fn enqueue_async_readback(&mut self, request: AsyncReadbackRequest) {
+        UnityRenderer::enqueue_async_readback(self, request);
+    }
 }
 
 enum RenderMsg<R> {
@@ -84,6 +100,8 @@ enum RenderMsg<R> {
         commands: Vec<Command>,
         end_frames: usize,
     },
+    AsyncReadback(AsyncReadbackRequest),
+    FlushDeferred,
     Call(Box<dyn FnOnce(&mut R) + Send>),
     /// Temporarily lends `UnityRenderer` to the caller thread (in strict FIFO order after all
     /// prior messages finish) so native plugin callbacks and GL interop calls run on the game
@@ -239,6 +257,8 @@ impl<R: Rendering> Worker<R> {
                     unbound_runtime::plugin_api::while_rendering(|| renderer.execute(commands));
                     worker_queue.complete_frames(end_frames);
                 }
+                RenderMsg::AsyncReadback(request) => renderer.enqueue_async_readback(request),
+                RenderMsg::FlushDeferred => renderer.flush_deferred(),
                 RenderMsg::Call(op) => {
                     renderer.flush_deferred();
                     op(&mut renderer);
@@ -397,6 +417,8 @@ struct Backend<R: Rendering> {
         std::sync::OnceLock<Arc<crate::render::executor::metal_timing::MetalGpuTimingRing>>,
     /// Lock-free GPU graphics fence completion sequence shared with `UnityRenderer`.
     fence_completed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
+    /// Asynchronous GPU readback coordinator shared with `UnityRenderer`.
+    readback_hub: std::sync::OnceLock<Arc<AsyncReadbackHub>>,
 }
 
 impl<R: Rendering> Default for Backend<R> {
@@ -410,6 +432,7 @@ impl<R: Rendering> Default for Backend<R> {
             #[cfg(target_os = "macos")]
             metal_timing: std::sync::OnceLock::new(),
             fence_completed: std::sync::OnceLock::new(),
+            readback_hub: std::sync::OnceLock::new(),
         }
     }
 }
@@ -498,6 +521,9 @@ impl<R: Rendering> Backend<R> {
         }
         if let Some(fence_completed) = renderer.graphics_fence_completed_atomic() {
             let _ = self.fence_completed.set(fence_completed);
+        }
+        if let Some(hub) = renderer.readback_hub() {
+            let _ = self.readback_hub.set(hub);
         }
         let mut inner = self.inner.lock().unwrap();
         for pending in std::mem::take(&mut inner.pending) {
@@ -687,6 +713,107 @@ impl RenderBackend for GpuBackend {
     fn read_buffer(&self, buffer: u64, offset: u64, size: u64) -> Option<Vec<u8>> {
         let worker = self.0.inner.lock().unwrap().worker.clone()?;
         worker.call(move |r| r.read_buffer(buffer, offset, size))?
+    }
+
+    fn read_buffer_async(&self, buffer: u64, offset: u64, size: u64) -> u64 {
+        let Some(worker) = self.0.worker() else {
+            return 0;
+        };
+        let Some(hub) = self.0.readback_hub.get() else {
+            return 0;
+        };
+        let id = hub.allocate_queued();
+        let req = AsyncReadbackRequest::Buffer {
+            id,
+            handle: buffer,
+            offset,
+            size,
+        };
+        let ok = if self.0.is_direct() {
+            worker
+                .with_renderer_on_caller(|r| r.enqueue_async_readback(req))
+                .is_some()
+        } else {
+            worker.queue.push(RenderMsg::AsyncReadback(req))
+        };
+        if !ok {
+            hub.cancel(id);
+            return 0;
+        }
+        id
+    }
+
+    fn read_texture_async(
+        &self,
+        texture: u64,
+        mip: u32,
+        layer: u32,
+        rect: [i32; 4],
+        options: TextureReadOptions,
+    ) -> u64 {
+        let Some(worker) = self.0.worker() else {
+            return 0;
+        };
+        let Some(hub) = self.0.readback_hub.get() else {
+            return 0;
+        };
+        let id = hub.allocate_queued();
+        let req = AsyncReadbackRequest::Texture {
+            id,
+            texture,
+            mip,
+            layer,
+            rect,
+            options,
+        };
+        let ok = if self.0.is_direct() {
+            worker
+                .with_renderer_on_caller(|r| r.enqueue_async_readback(req))
+                .is_some()
+        } else {
+            worker.queue.push(RenderMsg::AsyncReadback(req))
+        };
+        if !ok {
+            hub.cancel(id);
+            return 0;
+        }
+        id
+    }
+
+    fn poll_async_readbacks(&self) {
+        let Some(hub) = self.0.readback_hub.get() else {
+            return;
+        };
+        if hub.has_queued()
+            && let Some(worker) = self.0.worker()
+        {
+            if self.0.is_direct() {
+                let _ = worker.with_renderer_on_caller(|r| r.flush_deferred());
+            } else {
+                worker.queue.push(RenderMsg::FlushDeferred);
+            }
+        }
+        hub.poll_nonblocking();
+    }
+
+    fn try_take_async_readback(&self, id: u64) -> AsyncReadbackPoll {
+        let Some(hub) = self.0.readback_hub.get() else {
+            return AsyncReadbackPoll::Error;
+        };
+        hub.try_take(id)
+    }
+
+    fn wait_async_readback(&self, id: u64) -> Option<Vec<u8>> {
+        let hub = self.0.readback_hub.get()?;
+        hub.wait(id, || {
+            self.0.flush();
+        })
+    }
+
+    fn cancel_async_readback(&self, id: u64) {
+        if let Some(hub) = self.0.readback_hub.get() {
+            hub.cancel(id);
+        }
     }
 
     fn graphics_fence(&self, insert: bool) -> Result<u64, String> {

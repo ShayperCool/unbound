@@ -218,19 +218,27 @@ namespace Unbound.Runtime
         {
             var fn = s_Api.ReadBuffer;
             if (!s_Ready || fn == null) return null;
-            GfxStream.Flush();
-            GraphicsFences.MarkSubmitted(synchronous: true);
-            NativeBuffer bytes;
-            if (fn(buffer, offset, size, &bytes) == 0) return null;
+            long started = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
-                var result = new byte[bytes.Length];
-                new ReadOnlySpan<byte>(bytes.Data, (int)bytes.Length).CopyTo(result);
-                return result;
+                GfxStream.Flush();
+                GraphicsFences.MarkSubmitted(synchronous: true);
+                NativeBuffer bytes;
+                if (fn(buffer, offset, size, &bytes) == 0) return null;
+                try
+                {
+                    var result = new byte[bytes.Length];
+                    new ReadOnlySpan<byte>(bytes.Data, (int)bytes.Length).CopyTo(result);
+                    return result;
+                }
+                finally
+                {
+                    Free(bytes);
+                }
             }
             finally
             {
-                Free(bytes);
+                if (Trace.PerfOn) Trace.Perf("native read_buffer (blocking)", started);
             }
         }
 
@@ -241,20 +249,143 @@ namespace Unbound.Runtime
         {
             var fn = s_Api.ReadBuffer;
             if (!s_Ready || fn == null) return false;
-            GfxStream.Flush();
-            GraphicsFences.MarkSubmitted(synchronous: true);
-            NativeBuffer bytes;
-            if (fn(buffer, offset, into.Length, &bytes) == 0) return false;
+            long started = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             try
             {
-                if ((long)bytes.Length < into.Length) return false;
-                new ReadOnlySpan<byte>(bytes.Data, into.Length).CopyTo(into);
+                GfxStream.Flush();
+                GraphicsFences.MarkSubmitted(synchronous: true);
+                NativeBuffer bytes;
+                if (fn(buffer, offset, into.Length, &bytes) == 0) return false;
+                try
+                {
+                    if ((long)bytes.Length < into.Length) return false;
+                    new ReadOnlySpan<byte>(bytes.Data, into.Length).CopyTo(into);
+                    return true;
+                }
+                finally
+                {
+                    Free(bytes);
+                }
+            }
+            finally
+            {
+                if (Trace.PerfOn) Trace.Perf("native read_buffer (blocking)", started);
+            }
+        }
+
+        internal static bool HasAsyncReadback =>
+            s_Ready && s_Api.ReadBufferAsync != null && s_Api.ReadTextureAsync != null
+            && s_Api.TryTakeAsyncReadback != null && s_Api.WaitAsyncReadback != null;
+
+        /// <summary>Enqueues a non-blocking GPU buffer readback in command order; returns a
+        /// non-zero native request id, or 0 without an active GPU renderer.</summary>
+        internal static ulong ReadBufferAsync(ulong buffer, long offset, long size)
+        {
+            var fn = s_Api.ReadBufferAsync;
+            if (!s_Ready || fn == null) return 0;
+            long started = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            try
+            {
+                GfxStream.Flush();
+                GraphicsFences.MarkSubmitted(synchronous: false);
+                return fn(buffer, offset, size);
+            }
+            finally
+            {
+                if (Trace.PerfOn) Trace.Perf("native read_buffer_async", started);
+            }
+        }
+
+        /// <summary>Enqueues a non-blocking GPU texture readback in command order; returns a
+        /// non-zero native request id, or 0 without an active GPU renderer.</summary>
+        internal static ulong ReadTextureAsync(ulong texture, int mip, int layer, int x, int y, int width, int height,
+            bool asFloat, bool currentAttachment = false, bool unorm16Reciprocal = false)
+        {
+            var fn = s_Api.ReadTextureAsync;
+            if (!s_Ready || fn == null) return 0;
+            GfxStream.Flush();
+            GraphicsFences.MarkSubmitted(synchronous: false);
+            int flags = (asFloat ? 1 : 0) | (currentAttachment ? 2 : 0) | (unorm16Reciprocal ? 4 : 0);
+            return fn(texture, mip, layer, x, y, width, height, flags);
+        }
+
+        /// <summary>Advances pending asynchronous GPU readbacks without blocking.</summary>
+        internal static void PollAsyncReadbacks()
+        {
+            var fn = s_Api.PollAsyncReadbacks;
+            if (s_Ready && fn != null) fn();
+        }
+
+        /// <summary>Checks and takes a completed asynchronous GPU readback without blocking:
+        /// 0 pending, 1 ready (<paramref name="bytes"/> populated), -1 error.</summary>
+        internal static int TryTakeAsyncReadback(ulong id, out byte[] bytes)
+        {
+            bytes = null;
+            var fn = s_Api.TryTakeAsyncReadback;
+            if (!s_Ready || id == 0 || fn == null) return -1;
+            NativeBuffer buf;
+            int status = fn(id, &buf);
+            if (status != 1) return status;
+            try
+            {
+                var result = new byte[buf.Length];
+                if (buf.Length > 0) new ReadOnlySpan<byte>(buf.Data, (int)buf.Length).CopyTo(result);
+                bytes = result;
+                return 1;
+            }
+            finally
+            {
+                Free(buf);
+            }
+        }
+
+        /// <summary>Blocks until asynchronous GPU readback <paramref name="id"/> completes and
+        /// returns its bytes, or null on error.</summary>
+        internal static byte[] WaitAsyncReadback(ulong id)
+        {
+            var fn = s_Api.WaitAsyncReadback;
+            if (!s_Ready || id == 0 || fn == null) return null;
+            GfxStream.Flush();
+            GraphicsFences.MarkSubmitted(synchronous: true);
+            NativeBuffer buf;
+            if (fn(id, &buf) == 0) return null;
+            try
+            {
+                var result = new byte[buf.Length];
+                if (buf.Length > 0) new ReadOnlySpan<byte>(buf.Data, (int)buf.Length).CopyTo(result);
+                return result;
+            }
+            finally
+            {
+                Free(buf);
+            }
+        }
+
+        /// <summary>Blocks until asynchronous GPU readback <paramref name="id"/> completes and
+        /// copies its bytes into <paramref name="into"/> without managed array allocation.</summary>
+        internal static bool WaitAsyncReadback(ulong id, Span<byte> into)
+        {
+            var fn = s_Api.WaitAsyncReadback;
+            if (!s_Ready || id == 0 || fn == null) return false;
+            NativeBuffer buf;
+            if (fn(id, &buf) == 0) return false;
+            try
+            {
+                if ((long)buf.Length < into.Length) return false;
+                if (into.Length > 0) new ReadOnlySpan<byte>(buf.Data, into.Length).CopyTo(into);
                 return true;
             }
             finally
             {
-                Free(bytes);
+                Free(buf);
             }
+        }
+
+        /// <summary>Cancels and releases an unconsumed asynchronous GPU readback request.</summary>
+        internal static void CancelAsyncReadback(ulong id)
+        {
+            var fn = s_Api.CancelAsyncReadback;
+            if (s_Ready && id != 0 && fn != null) fn(id);
         }
 
         /// <summary>The frame's gamepad input into <paramref name="output"/> when it fits; returns its

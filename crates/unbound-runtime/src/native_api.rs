@@ -131,7 +131,9 @@ use std::ffi::c_void;
 /// 112: alpha-channel texture copy (`CopyTextureAlpha` opcode 43) for Metal `Alpha8` `Graphics.ConvertTexture`.
 /// 113: `StateOverride` carries `RasterState.conservative`, and `gpu_shader_caps` exposes live geometry/tessellation/conservative-raster support.
 /// 114: `world_api`, the native transform hierarchy SoA core (`unbound_world::ffi::WorldApi`).
-pub const NATIVE_API_VERSION: u32 = 114;
+/// 115: non-blocking asynchronous GPU readbacks (`read_buffer_async`, `read_texture_async`,
+/// `poll_async_readbacks`, `try_take_async_readback`, `wait_async_readback`, `cancel_async_readback`).
+pub const NATIVE_API_VERSION: u32 = 115;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -489,6 +491,21 @@ pub struct NativeApi {
     // Version 114: native SoA world core (`unbound-world`).
     /// The native world's table (`unbound_world::ffi::WorldApi`, managed `WorldApi`).
     pub world_api: extern "C" fn() -> *const c_void,
+    // Version 115: non-blocking asynchronous GPU readbacks.
+    /// Enqueues a non-blocking GPU buffer readback in command order; returns a non-zero request id
+    /// or 0 when unavailable.
+    pub read_buffer_async: extern "C" fn(u64, i64, i64) -> u64,
+    /// Enqueues a non-blocking GPU texture readback in command order; returns a non-zero request id
+    /// or 0 when unavailable.
+    pub read_texture_async: extern "C" fn(u64, i32, i32, i32, i32, i32, i32, i32) -> u64,
+    /// Advances pending asynchronous GPU readbacks without blocking.
+    pub poll_async_readbacks: extern "C" fn(),
+    /// Non-blocking take of an async GPU readback: 0 pending, 1 ready (`*out` set), -1 error.
+    pub try_take_async_readback: extern "C" fn(u64, *mut NativeBuffer) -> i32,
+    /// Blocks until an async GPU readback completes: 1 ready (`*out` set), 0 error.
+    pub wait_async_readback: extern "C" fn(u64, *mut NativeBuffer) -> i32,
+    /// Cancels an unconsumed async GPU readback request.
+    pub cancel_async_readback: extern "C" fn(u64),
 }
 
 pub fn api() -> NativeApi {
@@ -573,6 +590,12 @@ pub fn api() -> NativeApi {
         graphics_fence_completed,
         gpu_shader_caps,
         world_api,
+        read_buffer_async,
+        read_texture_async,
+        poll_async_readbacks,
+        try_take_async_readback,
+        wait_async_readback,
+        cancel_async_readback,
     }
 }
 
@@ -1239,6 +1262,78 @@ extern "C" fn read_buffer(buffer: u64, offset: i64, size: i64, out: *mut NativeB
             1
         }
         None => 0,
+    }
+}
+
+extern "C" fn read_buffer_async(buffer: u64, offset: i64, size: i64) -> u64 {
+    state::backend().read_buffer_async(buffer, offset.max(0) as u64, size.max(0) as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn read_texture_async(
+    texture: u64,
+    mip: i32,
+    layer: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    flags: i32,
+) -> u64 {
+    if let Err(error) = handle::plain(texture, "read_texture_async") {
+        tracing::error!("{error}");
+        return 0;
+    }
+    if mip < 0 || layer < 0 {
+        return 0;
+    }
+    state::backend().read_texture_async(
+        texture,
+        mip as u32,
+        layer as u32,
+        [x, y, width, height],
+        TextureReadOptions {
+            float: flags & 1 != 0,
+            current_attachment: flags & 2 != 0,
+            unorm16_reciprocal: flags & 4 != 0,
+        },
+    )
+}
+
+extern "C" fn poll_async_readbacks() {
+    state::backend().poll_async_readbacks();
+}
+
+extern "C" fn try_take_async_readback(id: u64, out: *mut NativeBuffer) -> i32 {
+    if id == 0 || out.is_null() {
+        return -1;
+    }
+    match state::backend().try_take_async_readback(id) {
+        crate::render_protocol::AsyncReadbackPoll::Pending => 0,
+        crate::render_protocol::AsyncReadbackPoll::Ready(bytes) => {
+            unsafe { *out = NativeBuffer::from_vec(bytes) };
+            1
+        }
+        crate::render_protocol::AsyncReadbackPoll::Error => -1,
+    }
+}
+
+extern "C" fn wait_async_readback(id: u64, out: *mut NativeBuffer) -> i32 {
+    if id == 0 || out.is_null() {
+        return 0;
+    }
+    match state::backend().wait_async_readback(id) {
+        Some(bytes) => {
+            unsafe { *out = NativeBuffer::from_vec(bytes) };
+            1
+        }
+        None => 0,
+    }
+}
+
+extern "C" fn cancel_async_readback(id: u64) {
+    if id != 0 {
+        state::backend().cancel_async_readback(id);
     }
 }
 

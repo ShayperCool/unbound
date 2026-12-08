@@ -853,6 +853,16 @@ pub struct TextureReadOptions {
     pub unorm16_reciprocal: bool,
 }
 
+/// Non-blocking poll result for an asynchronous GPU readback request.
+pub enum AsyncReadbackPoll {
+    /// Still queued or executing on the GPU.
+    Pending,
+    /// Completed with the decoded payload bytes.
+    Ready(Vec<u8>),
+    /// Failed or cancelled.
+    Error,
+}
+
 /// What executes the protocol. The windowed app installs a GPU renderer; headless runs keep the
 /// default, which only records what it was given.
 pub trait RenderBackend: Send + Sync {
@@ -891,6 +901,35 @@ pub trait RenderBackend: Send + Sync {
     fn read_buffer(&self, _buffer: u64, _offset: u64, _size: u64) -> Option<Vec<u8>> {
         None
     }
+    /// Enqueues a non-blocking GPU buffer readback in strict command order; returns a non-zero
+    /// request id, or 0 when no GPU renderer is active.
+    fn read_buffer_async(&self, _buffer: u64, _offset: u64, _size: u64) -> u64 {
+        0
+    }
+    /// Enqueues a non-blocking GPU texture readback in strict command order; returns a non-zero
+    /// request id, or 0 when no GPU renderer is active.
+    fn read_texture_async(
+        &self,
+        _texture: u64,
+        _mip: u32,
+        _layer: u32,
+        _rect: [i32; 4],
+        _options: TextureReadOptions,
+    ) -> u64 {
+        0
+    }
+    /// Advances pending asynchronous GPU readbacks without blocking the caller.
+    fn poll_async_readbacks(&self) {}
+    /// Checks and takes a completed asynchronous GPU readback without blocking.
+    fn try_take_async_readback(&self, _id: u64) -> AsyncReadbackPoll {
+        AsyncReadbackPoll::Error
+    }
+    /// Blocks until the asynchronous GPU readback `id` completes and returns its decoded bytes.
+    fn wait_async_readback(&self, _id: u64) -> Option<Vec<u8>> {
+        None
+    }
+    /// Cancels and releases an unconsumed asynchronous GPU readback request.
+    fn cancel_async_readback(&self, _id: u64) {}
     /// Insert a marker after submitted GPU work, or poll the completed marker sequence.
     fn graphics_fence(&self, _insert: bool) -> Result<u64, String> {
         Err("no renderer".into())

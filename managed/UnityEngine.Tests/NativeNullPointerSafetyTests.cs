@@ -71,6 +71,14 @@ namespace UnityEngine.Tests
             Assert.Null(Native.ReadBuffer(1, 0, 4));
             Span<byte> scratch = stackalloc byte[4];
             Assert.False(Native.ReadBuffer(1, 0, scratch));
+            Assert.False(Native.HasAsyncReadback);
+            Assert.Equal(0ul, Native.ReadBufferAsync(1, 0, 4));
+            Assert.Equal(0ul, Native.ReadTextureAsync(1, 0, 0, 0, 0, 1, 1, false));
+            Native.PollAsyncReadbacks();
+            Assert.Equal(-1, Native.TryTakeAsyncReadback(1, out _));
+            Assert.Null(Native.WaitAsyncReadback(1));
+            Assert.False(Native.WaitAsyncReadback(1, scratch));
+            Native.CancelAsyncReadback(1);
 
             Span<byte> family = stackalloc byte[6];
             Assert.Equal(0, Native.GamepadsState(family, scratch));
