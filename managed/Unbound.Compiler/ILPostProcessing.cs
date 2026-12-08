@@ -57,6 +57,9 @@ public sealed class ILPostProcessing
         return hash;
     }
 
+    /// <summary>Clears cached file hashes once compilation finishes.</summary>
+    internal void ReleaseMemory() => _fileHashes.Clear();
+
     /// <summary>
     /// Post-processes the compiled assemblies of a request in place of their results: the result of
     /// an assembly a processor changed names the processed image (<c>&lt;key&gt;.pp.dll</c>).
@@ -97,9 +100,36 @@ public sealed class ILPostProcessing
         hints = hints.Distinct().ToList();
 
         var configurationKey = Hash(string.Join("\n", processorPaths.Concat(hints).Select(p => Path.GetFileName(p) + "=" + FileHash(p))));
+        var work = request.Assemblies
+            .Where(a => !IsPostProcessorAssembly(a.Name) && !a.SkipCodeGen && results.TryGetValue(a.Name, out var r) && r.Dll != null)
+            .ToList();
+        // Check the on-disk ILPP cache before loading processor assemblies into a collectible
+        // AssemblyLoadContext (which otherwise allocates, reflects, and runs 3x GC.Collect on unload).
+        var pending = new ConcurrentBag<(AssemblySpec Spec, string[] Refs, string OutputDll, string OutputPdb, string UnchangedMarker)>();
+        System.Threading.Tasks.Parallel.ForEach(work, spec =>
+        {
+            var result = results[spec.Name];
+            var dll = UnprocessedDll(result);
+            var refs = references(spec, request).Select(p => Named(p, named)).ToArray();
+            var key = Hash(FormatVersion + "\n" + configurationKey + "\n" + FileHash(dll) + "\n" + string.Join(";", spec.Defines) + "\n" +
+                string.Join("\n", refs.Where(File.Exists).Select(r => Path.GetFileName(r) + "=" + FileHash(r))));
+            var outputDll = Path.Combine(Path.GetDirectoryName(dll)!, Path.GetFileNameWithoutExtension(dll) + "." + key.Substring(0, 16) + ".pp.dll");
+            var outputPdb = Path.ChangeExtension(outputDll, ".pdb");
+            var unchangedMarker = Path.ChangeExtension(outputDll, ".unchanged");
+            result.UnprocessedDll = dll;
+            if (File.Exists(unchangedMarker)) return;
+            if (File.Exists(outputDll))
+            {
+                Use(result, outputDll, File.Exists(outputPdb) ? outputPdb : null);
+                return;
+            }
+            pending.Add((spec, refs, outputDll, outputPdb, unchangedMarker));
+        });
+        if (pending.IsEmpty) return;
+
         try
         {
-            ProcessAll(request, results, references, named, Configure(configurationKey, processorPaths, hints, processorSpecs.Select(s => s.Name).ToList()));
+            ProcessPending(pending.ToList(), results, Configure(configurationKey, processorPaths, hints, processorSpecs.Select(s => s.Name).ToList()));
         }
         finally
         {
@@ -109,19 +139,16 @@ public sealed class ILPostProcessing
     }
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    void ProcessAll(CompileRequest request, Dictionary<string, AssemblyResult> results, Func<AssemblySpec, CompileRequest, List<string>> references,
-        Dictionary<string, string> named, Configuration configuration)
+    void ProcessPending(List<(AssemblySpec Spec, string[] Refs, string OutputDll, string OutputPdb, string UnchangedMarker)> pending,
+        Dictionary<string, AssemblyResult> results, Configuration configuration)
     {
         if (configuration.Processors.Count == 0) return;
-        var work = request.Assemblies
-            .Where(a => !IsPostProcessorAssembly(a.Name) && !a.SkipCodeGen && results.TryGetValue(a.Name, out var r) && r.Dll != null)
-            .ToList();
-        System.Threading.Tasks.Parallel.ForEach(work, spec =>
+        System.Threading.Tasks.Parallel.ForEach(pending, item =>
         {
-            var result = results[spec.Name];
+            var result = results[item.Spec.Name];
             try
             {
-                Process(spec, request, result, configuration, references(spec, request).Select(p => Named(p, named)).ToArray());
+                Process(item.Spec, result, configuration, item.Refs, item.OutputDll, item.OutputPdb, item.UnchangedMarker);
             }
             catch (Exception e)
             {
@@ -193,22 +220,11 @@ public sealed class ILPostProcessing
         public string[] Defines { get; init; } = Array.Empty<string>();
     }
 
-    void Process(AssemblySpec spec, CompileRequest request, AssemblyResult result, Configuration configuration, string[] references)
+    void Process(AssemblySpec spec, AssemblyResult result, Configuration configuration, string[] references,
+        string outputDll, string outputPdb, string unchangedMarker)
     {
         var dll = UnprocessedDll(result);
         var pdb = Path.ChangeExtension(dll, ".pdb");
-        var key = Hash(FormatVersion + "\n" + configuration.Key + "\n" + FileHash(dll) + "\n" + string.Join(";", spec.Defines) + "\n" +
-            string.Join("\n", references.Where(File.Exists).Select(r => Path.GetFileName(r) + "=" + FileHash(r))));
-        var outputDll = Path.Combine(Path.GetDirectoryName(dll)!, Path.GetFileNameWithoutExtension(dll) + "." + key.Substring(0, 16) + ".pp.dll");
-        var outputPdb = Path.ChangeExtension(outputDll, ".pdb");
-        var unchangedMarker = Path.ChangeExtension(outputDll, ".unchanged");
-        result.UnprocessedDll = dll;
-        if (File.Exists(unchangedMarker)) return;
-        if (File.Exists(outputDll))
-        {
-            Use(result, outputDll, File.Exists(outputPdb) ? outputPdb : null);
-            return;
-        }
         var compiled = new CompiledAssembly
         {
             Name = spec.Name,
