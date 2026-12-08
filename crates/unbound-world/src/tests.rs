@@ -457,3 +457,605 @@ fn concurrent_read_only_propagation_serializes_cleanly() {
         hierarchy::destroy_header(h);
     }
 }
+
+#[test]
+fn render_world_ffi_struct_sizes() {
+    use crate::culling::*;
+    use crate::render_world::NativeLodParams;
+    assert_eq!(std::mem::size_of::<NativePlane>(), 16);
+    assert_eq!(std::mem::size_of::<NativeLodParams>(), 32);
+    assert_eq!(std::mem::size_of::<CullCounts>(), 16);
+    assert_eq!(std::mem::size_of::<NativeBoundingSphere>(), 16);
+    assert_eq!(std::mem::size_of::<NativeCullingGroupEvent>(), 8);
+    assert_eq!(std::mem::size_of::<SrpCullParams>(), 220);
+    assert_eq!(std::mem::size_of::<BuiltinCullParams>(), 288);
+    assert_eq!(std::mem::size_of::<ShadowSplitCullParams>(), 680);
+    assert_eq!(std::mem::size_of::<ShadowCasterBoundsParams>(), 604);
+    assert_eq!(std::mem::size_of::<BuiltinShadowCullParams>(), 336);
+}
+
+#[test]
+fn transform_bounds_to_world_measured_and_unmeasured_controls() {
+    let q = math::normalize_parenting_rotation([0.25, -0.4, 0.3, 0.8]);
+    let mat = math::trs([10.0, -5.0, 3.5], q, [-2.0, 3.0, -0.5], true);
+    let (wc, we) = math::transform_bounds_to_world([1.0, -2.0, 0.5], [0.5, 1.5, 2.0], &mat, true);
+    assert!(wc.iter().all(|v| v.is_finite()));
+    assert!(we.iter().all(|v| *v > 0.0 && v.is_finite()));
+
+    let mut inf_col2 = math::MAT4_IDENTITY;
+    inf_col2[8] = f32::INFINITY; // m02 = +Inf
+    let (_, we_m2) =
+        math::transform_bounds_to_world([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], &inf_col2, true);
+    assert!(we_m2[0].is_infinite());
+    let (_, we_unm2) =
+        math::transform_bounds_to_world([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], &inf_col2, false);
+    assert!(we_unm2[0].is_nan());
+
+    let (zc, ze) = math::transform_bounds_to_world([1.0, 2.0, 3.0], [0.0, 0.0, 0.0], &mat, true);
+    assert_eq!(ze, [0.0, 0.0, 0.0]);
+    assert!(zc.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn bvh_vs_brute_force_srp_and_builtin_equivalence() {
+    use crate::culling::*;
+    use crate::render_world::*;
+
+    let mut rw = RenderWorld::default();
+    let mut headers = Vec::new();
+    let base_flags = RENDERER_FLAG_ALIVE
+        | RENDERER_FLAG_ACTIVE
+        | RENDERER_FLAG_TRUSTS_BOUNDS
+        | RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS
+        | RENDERER_FLAG_MESH_LIKE_SHADOW;
+
+    let n = 1200usize;
+    for i in 0..n {
+        let h = hierarchy::create_root(false, (i + 1) as i32, 1);
+        headers.push(h);
+        let (px, py, pz) = if i < 200 {
+            (0.0, 0.0, 10.0)
+        } else {
+            let fx = ((i * 37) % 100) as f32 - 50.0;
+            let fy = ((i * 19) % 40) as f32 - 20.0;
+            let fz = ((i * 53) % 120) as f32 - 30.0;
+            (fx, fy, fz)
+        };
+        unsafe {
+            *(*h).local_pos = [px, py, pz];
+            *(*h).local_scale = if i % 7 == 0 {
+                [-1.5, 1.0, 2.0]
+            } else {
+                [1.0, 1.0, 1.0]
+            };
+            hierarchy::mark_subtree_dirty(&mut *h, 0, true);
+        }
+        let mut flags = base_flags;
+        let mut shadow_mode = SHADOW_CASTING_ON;
+        let mut le = [0.5f32, 0.5, 0.5];
+        if i == 5 {
+            le = [0.0, 0.0, 0.0];
+        } else if i == 6 {
+            le = [1.0, -0.5, 1.0];
+        } else if i == 7 {
+            le = [f32::NAN, 1.0, 1.0];
+        } else if i == 8 {
+            flags |= RENDERER_FLAG_FORCE_OFF;
+        } else if i == 9 {
+            flags |= RENDERER_FLAG_GPU_DRIVEN;
+        } else if i == 10 {
+            shadow_mode = SHADOW_CASTING_SHADOWS_ONLY;
+        } else if i == 11 {
+            flags |= RENDERER_FLAG_NOTHING_TO_DRAW;
+        }
+        rw.renderers.add(
+            flags,
+            (i % 5) as u8,
+            shadow_mode,
+            1u32 << (i % 3),
+            0,
+            -1,
+            0,
+            -1,
+            h,
+            0,
+            [0.0; 3],
+            le,
+            [0.0; 3],
+            [0.0; 3],
+        );
+    }
+
+    let mut planes = [NativePlane::default(); 10];
+    planes[0] = NativePlane {
+        nx: 1.0,
+        ny: 0.0,
+        nz: 0.0,
+        distance: 20.0,
+    };
+    planes[1] = NativePlane {
+        nx: -1.0,
+        ny: 0.0,
+        nz: 0.0,
+        distance: 20.0,
+    };
+    planes[2] = NativePlane {
+        nx: 0.0,
+        ny: 1.0,
+        nz: 0.0,
+        distance: 15.0,
+    };
+    planes[3] = NativePlane {
+        nx: 0.0,
+        ny: -1.0,
+        nz: 0.0,
+        distance: 15.0,
+    };
+    planes[4] = NativePlane {
+        nx: 0.0,
+        ny: 0.0,
+        nz: 1.0,
+        distance: -1.0,
+    };
+    planes[5] = NativePlane {
+        nx: 0.0,
+        ny: 0.0,
+        nz: -1.0,
+        distance: 60.0,
+    };
+
+    let srp_bvh = SrpCullParams {
+        culling_mask: 0b01011,
+        plane_count: 6,
+        planes,
+        lod: NativeLodParams::default(),
+        frame_count: 1,
+        mark_visible: 0,
+        transform_measured: 1,
+        bounds_measured: 1,
+        force_brute_force: 0,
+    };
+    let mut srp_brute = srp_bvh;
+    srp_brute.force_brute_force = 1;
+
+    let mut vis_bvh = vec![0u32; n];
+    let mut vis_brute = vec![0u32; n];
+    let mut dummy1 = vec![0u32; n];
+    let mut dummy2 = vec![0u32; n];
+    let mut dummy3 = vec![0u32; n];
+
+    let c_bvh = cull_camera_srp(
+        &mut rw,
+        &srp_bvh,
+        &mut vis_bvh,
+        &mut dummy1,
+        &mut dummy2,
+        &mut dummy3,
+    );
+    assert!(rw.renderers.bvh.is_built());
+    let c_brute = cull_camera_srp(
+        &mut rw,
+        &srp_brute,
+        &mut vis_brute,
+        &mut dummy1,
+        &mut dummy2,
+        &mut dummy3,
+    );
+
+    assert_eq!(c_bvh.visible_count, c_brute.visible_count);
+    assert!(c_bvh.visible_count > 100);
+    assert_eq!(
+        &vis_bvh[..c_bvh.visible_count as usize],
+        &vis_brute[..c_brute.visible_count as usize]
+    );
+    for w in vis_bvh[..c_bvh.visible_count as usize].windows(2) {
+        assert!(w[0] < w[1]);
+    }
+
+    let mut srp_all_layers = srp_bvh;
+    srp_all_layers.culling_mask = u32::MAX;
+    let c_all_bvh = cull_camera_srp(
+        &mut rw,
+        &srp_all_layers,
+        &mut vis_bvh,
+        &mut dummy1,
+        &mut dummy2,
+        &mut dummy3,
+    );
+    srp_all_layers.force_brute_force = 1;
+    let c_all_brute = cull_camera_srp(
+        &mut rw,
+        &srp_all_layers,
+        &mut vis_brute,
+        &mut dummy1,
+        &mut dummy2,
+        &mut dummy3,
+    );
+    assert_eq!(
+        &vis_bvh[..c_all_bvh.visible_count as usize],
+        &vis_brute[..c_all_brute.visible_count as usize]
+    );
+    assert!(vis_bvh[..c_all_bvh.visible_count as usize].contains(&7));
+
+    unsafe {
+        *(*headers[250]).local_pos = [0.0, 0.0, 15.0];
+        hierarchy::mark_subtree_dirty(&mut *headers[250], 0, true);
+    }
+    rw.renderers.mark_bounds_dirty(250);
+    for i in (0..400).step_by(2) {
+        rw.renderers.remove(i as u32);
+    }
+    rw.renderers.compact();
+
+    let c2_bvh = cull_camera_srp(
+        &mut rw,
+        &srp_bvh,
+        &mut vis_bvh,
+        &mut dummy1,
+        &mut dummy2,
+        &mut dummy3,
+    );
+    let c2_brute = cull_camera_srp(
+        &mut rw,
+        &srp_brute,
+        &mut vis_brute,
+        &mut dummy1,
+        &mut dummy2,
+        &mut dummy3,
+    );
+    assert_eq!(
+        &vis_bvh[..c2_bvh.visible_count as usize],
+        &vis_brute[..c2_brute.visible_count as usize]
+    );
+
+    let mut vp = math::MAT4_IDENTITY;
+    vp[0] = 1.0 / 20.0;
+    vp[5] = 1.0 / 15.0;
+    vp[10] = 1.0 / 30.0;
+    vp[14] = -1.0;
+    let mut layer_dists = [0.0f32; 32];
+    layer_dists[1] = 25.0;
+    let bi_bvh = BuiltinCullParams {
+        vp_matrix: vp,
+        culling_mask: u32::MAX,
+        cam_pos: [0.0, 0.0, 0.0],
+        cam_forward: [0.0, 0.0, 1.0],
+        layer_distances: layer_dists,
+        has_layer_distances: 1,
+        layer_cull_spherical: 1,
+        rendering_measured: 1,
+        lod: NativeLodParams::default(),
+        frame_count: 2,
+        mark_visible: 0,
+        include_untrusted: 1,
+        transform_measured: 1,
+        bounds_measured: 1,
+        force_brute_force: 0,
+    };
+    let mut bi_brute = bi_bvh;
+    bi_brute.force_brute_force = 1;
+    let cb1 = cull_camera_builtin(&mut rw, &bi_bvh, &mut vis_bvh, &mut dummy1);
+    let cb2 = cull_camera_builtin(&mut rw, &bi_brute, &mut vis_brute, &mut dummy1);
+    assert_eq!(
+        &vis_bvh[..cb1.visible_count as usize],
+        &vis_brute[..cb2.visible_count as usize]
+    );
+
+    for h in headers {
+        unsafe { hierarchy::destroy_header(h) };
+    }
+}
+
+#[test]
+fn shadow_split_culling_cascade_and_layer_distance_controls() {
+    use crate::culling::*;
+    use crate::render_world::*;
+
+    let mut rw = RenderWorld::default();
+    let flags = RENDERER_FLAG_ALIVE
+        | RENDERER_FLAG_ACTIVE
+        | RENDERER_FLAG_TRUSTS_BOUNDS
+        | RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS
+        | RENDERER_FLAG_WORLD_BOUNDS_OVERRIDE
+        | RENDERER_FLAG_MESH_LIKE_SHADOW;
+
+    rw.renderers.add(
+        flags,
+        0,
+        SHADOW_CASTING_ON,
+        1,
+        0,
+        -1,
+        0,
+        -1,
+        std::ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [0.0; 3],
+        [0.0, 0.0, 5.0],
+        [1.0, 1.0, 1.0],
+    );
+    rw.renderers.add(
+        flags,
+        0,
+        SHADOW_CASTING_ON,
+        1,
+        0,
+        -1,
+        0,
+        -1,
+        std::ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [0.0; 3],
+        [0.0, 0.0, 35.0],
+        [1.0, 1.0, 1.0],
+    );
+    rw.renderers.add(
+        flags,
+        1,
+        SHADOW_CASTING_ON,
+        1,
+        0,
+        -1,
+        0,
+        -1,
+        std::ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [0.0; 3],
+        [0.0, 0.0, 50.0],
+        [1.0, 1.0, 1.0],
+    );
+
+    let mut frustum = [NativePlane::default(); 6];
+    frustum[0] = NativePlane {
+        nx: 1.0,
+        ny: 0.0,
+        nz: 0.0,
+        distance: 100.0,
+    };
+    frustum[1] = NativePlane {
+        nx: -1.0,
+        ny: 0.0,
+        nz: 0.0,
+        distance: 100.0,
+    };
+    frustum[2] = NativePlane {
+        nx: 0.0,
+        ny: 1.0,
+        nz: 0.0,
+        distance: 100.0,
+    };
+    frustum[3] = NativePlane {
+        nx: 0.0,
+        ny: -1.0,
+        nz: 0.0,
+        distance: 100.0,
+    };
+    frustum[4] = NativePlane {
+        nx: 0.0,
+        ny: 0.0,
+        nz: 1.0,
+        distance: 0.0,
+    };
+    frustum[5] = NativePlane {
+        nx: 0.0,
+        ny: 0.0,
+        nz: -1.0,
+        distance: 100.0,
+    };
+
+    let mut split_planes = [NativePlane::default(); 10];
+    split_planes[..6].copy_from_slice(&frustum);
+    let mut layer_dists = [0.0f32; 32];
+    layer_dists[1] = 30.0;
+
+    let mut params = ShadowSplitCullParams {
+        camera_culling_mask: u32::MAX,
+        filter_layer_mask: u32::MAX,
+        filter_rendering_layer_mask: u32::MAX,
+        sorting_layer_min: i16::MIN,
+        sorting_layer_max: i16::MAX,
+        all_sorting_layers: 1,
+        exclude_motion_object: 0,
+        lod: NativeLodParams::default(),
+        rendering_measured: 1,
+        split_excluded: 0,
+        plane_count: 6,
+        planes: split_planes,
+        check_cascade: 1,
+        cascade_split: 0,
+        cascade_exclusion_mask: 0,
+        cascade_right: [1.0, 0.0, 0.0],
+        cascade_up: [0.0, 1.0, 0.0],
+        cascade_along: [0.0, 0.0, 1.0],
+        shadow_frustum: frustum,
+        cascade_spheres: [
+            [0.0, 0.0, 5.0, 20.0],
+            [0.0, 0.0, 35.0, 40.0],
+            [0.0; 4],
+            [0.0; 4],
+        ],
+        cascade_projected: [[0.0, 0.0, 5.0], [0.0, 0.0, 35.0], [0.0; 3], [0.0; 3]],
+        cascade_blend: [1.0, 1.0, 1.0, 1.0],
+        effective_layer_distances: layer_dists,
+        has_layer_distances: 1,
+        layer_cull_spherical: 1,
+        cam_pos: [0.0, 0.0, 0.0],
+        cam_forward: [0.0, 0.0, 1.0],
+        frame_count: 1,
+        mark_visible: 0,
+        transform_measured: 1,
+        bounds_measured: 1,
+        force_brute_force: 0,
+    };
+
+    let mut vis = [0u32; 8];
+    let mut new_vis = [0u32; 8];
+    let c0 = cull_shadow_split(&mut rw, &params, &mut vis, &mut new_vis);
+    assert_eq!(&vis[..c0.visible_count as usize], &[0]);
+
+    params.cascade_split = 1;
+    let c1 = cull_shadow_split(&mut rw, &params, &mut vis, &mut new_vis);
+    assert!(!vis[..c1.visible_count as usize].contains(&2));
+    assert!(vis[..c1.visible_count as usize].contains(&1));
+
+    params.shadow_frustum[5].distance = 20.0;
+    let c1_held = cull_shadow_split(&mut rw, &params, &mut vis, &mut new_vis);
+    assert_eq!(&vis[..c1_held.visible_count as usize], &[1]);
+}
+
+#[test]
+fn culling_group_and_transform_dispatch_and_header_scrub() {
+    use crate::culling::*;
+    use crate::render_world::*;
+
+    let spheres = [
+        NativeBoundingSphere {
+            x: 0.0,
+            y: 0.0,
+            z: 5.0,
+            radius: 1.0,
+        },
+        NativeBoundingSphere {
+            x: 0.0,
+            y: 0.0,
+            z: 25.0,
+            radius: 1.0,
+        },
+        NativeBoundingSphere {
+            x: 100.0,
+            y: 0.0,
+            z: 5.0,
+            radius: 1.0,
+        },
+    ];
+    let mut states = [0u8; 3];
+    let mut sent = [0u8; 3];
+    let planes = [
+        NativePlane {
+            nx: 1.0,
+            ny: 0.0,
+            nz: 0.0,
+            distance: 10.0,
+        },
+        NativePlane {
+            nx: -1.0,
+            ny: 0.0,
+            nz: 0.0,
+            distance: 10.0,
+        },
+        NativePlane {
+            nx: 0.0,
+            ny: 1.0,
+            nz: 0.0,
+            distance: 10.0,
+        },
+        NativePlane {
+            nx: 0.0,
+            ny: -1.0,
+            nz: 0.0,
+            distance: 10.0,
+        },
+        NativePlane {
+            nx: 0.0,
+            ny: 0.0,
+            nz: 1.0,
+            distance: 0.0,
+        },
+        NativePlane {
+            nx: 0.0,
+            ny: 0.0,
+            nz: -1.0,
+            distance: 50.0,
+        },
+    ];
+    let distances = [10.0f32, 20.0f32];
+    let mut events = [NativeCullingGroupEvent::default(); 3];
+    let n = evaluate_culling_group(
+        &spheres,
+        &mut states,
+        &mut sent,
+        &planes,
+        &distances,
+        [0.0, 0.0, 0.0],
+        true,
+        &mut events,
+    );
+    assert_eq!(n, 3);
+    assert_eq!(states[0], 0x80);
+    assert_eq!(states[1], 0x02);
+    assert_eq!(states[2], 0x02);
+
+    unsafe {
+        let h = world::create_root(false, 100, 4);
+        *(*h).local_pos = [3.0, 4.0, 5.0];
+        let c = hierarchy::append_node(
+            &mut *h,
+            0,
+            [1.0, 2.0, 3.0],
+            math::QUAT_IDENTITY,
+            [1.0; 3],
+            1,
+            1,
+            0,
+            200,
+        ) as u32;
+        let hdrs = [h, h];
+        let slots = [0u32, c];
+        let mut mats = [[0.0f32; 16]; 2];
+        let mut parents = [0i32; 2];
+        gather_transform_dispatch(
+            hdrs.as_ptr(),
+            slots.as_ptr(),
+            2,
+            TRANSFORM_DISPATCH_GLOBAL_TRS,
+            true,
+            mats.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(mats[0][12], 3.0);
+        assert_eq!(mats[1][12], 4.0);
+        gather_transform_dispatch(
+            hdrs.as_ptr(),
+            slots.as_ptr(),
+            2,
+            TRANSFORM_DISPATCH_PARENT,
+            true,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            parents.as_mut_ptr(),
+        );
+        assert_eq!(parents, [0, 100]);
+
+        let rslot = with_render_world(|rw| {
+            rw.renderers.add(
+                RENDERER_FLAG_ALIVE | RENDERER_FLAG_ACTIVE,
+                0,
+                SHADOW_CASTING_ON,
+                1,
+                0,
+                -1,
+                0,
+                -1,
+                h,
+                0,
+                [0.0; 3],
+                [1.0; 3],
+                [0.0; 3],
+                [1.0; 3],
+            )
+        });
+        world::destroy_hierarchy(h);
+        with_render_world(|rw| {
+            assert!(rw.renderers.transform_headers[rslot as usize].is_null());
+            rw.renderers.remove(rslot);
+        });
+    }
+}

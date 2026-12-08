@@ -108,6 +108,35 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void PartialRenderWorldApiWithNullFunctionPointersReturnsSafeFallbacks()
+        {
+            var apiField = typeof(RenderWorldNative).GetField("s_Api", PrivateStatic);
+            var epochField = typeof(RenderWorldNative).GetField("s_TransformEpochPtr", PrivateStatic);
+            var prevApi = apiField.GetValue(null);
+            var prevEpoch = epochField.GetValue(null);
+            try
+            {
+                var partial = new RenderWorldApi { Version = RenderWorldApi.CurrentVersion };
+                RenderWorldNative.Install(&partial);
+                RenderWorldNative.BumpTransformEpoch();
+                Assert.False(RenderWorldNative.TryTransformBoundsToWorld(default, Matrix4x4.identity, true, out _));
+                Assert.False(RenderWorldNative.ComputeShadowCasterBounds(default, out _));
+                Assert.Equal(-1, RenderWorldNative.CollectInvisible(0, out _));
+                Assert.Equal(-1, RenderWorldNative.EvaluateCullingGroup(
+                    Array.Empty<BoundingSphere>(), 0, Array.Empty<byte>(), Array.Empty<byte>(),
+                    new Plane[6], Array.Empty<float>(), Vector3.zero, true, out _));
+                Assert.False(RenderWorldNative.GatherTransformDispatch(
+                    new System.Collections.Generic.List<Component>(), RenderWorldNative.DispatchGlobalTrs,
+                    null, null, null, null, null));
+            }
+            finally
+            {
+                apiField.SetValue(null, prevApi);
+                epochField.SetValue(null, prevEpoch);
+            }
+        }
+
+        [Fact]
         public void NativeAudioBackendWithNullFunctionPointersDoesNotSegfault()
         {
             AudioBackend.Use(null);
