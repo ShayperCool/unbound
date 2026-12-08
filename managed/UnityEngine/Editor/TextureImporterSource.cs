@@ -15,7 +15,7 @@ namespace UnityEditor
             var guid = m_Guid;
             if (string.IsNullOrEmpty(guid)) return null;
             string json;
-            try { json = Native.Call("texture-source", JsonSerializer.Serialize(new { guid })); }
+            try { json = Native.Call("texture-source", "{\"guid\":" + JsonSerializer.Serialize(guid) + "}"); }
             catch (System.Exception e)
             {
                 UnityEngine.Debug.LogWarning($"Unbound: the source of {assetPath} could not be read: {e.Message}");

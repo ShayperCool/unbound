@@ -308,7 +308,7 @@ namespace UnityEditor
                 own.Value = SerializedTree.CopyLeaf(values[0], own.Shape);
                 if (own.Shape == Shape.String && (own.TypeTree || Compat.SerializedPropertyArrayMeasured))
                 {
-                    SerializedTree.PopulateStringChars(own, own.TypeTree);
+                    own.DeferStringChars();
                     InvalidateNodes();
                 }
             }

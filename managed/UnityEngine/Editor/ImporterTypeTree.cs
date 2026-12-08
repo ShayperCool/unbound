@@ -23,16 +23,40 @@ namespace Unbound.Runtime
     /// </summary>
     internal sealed class ImporterTypeTree : ITypeTreeTarget
     {
+        sealed class MeasuredSchema
+        {
+            internal readonly TypeTreeNode[] Tree;
+            internal readonly string[] MetaKeys;
+            internal readonly HashSet<string> RootKeys;
+            internal readonly bool HasOutput;
+
+            internal MeasuredSchema(TypeTreeNode[] tree)
+            {
+                Tree = tree;
+                MetaKeys = new string[tree.Length];
+                RootKeys = new HashSet<string>(tree.Length, StringComparer.Ordinal);
+                for (int i = 0; i < tree.Length; i++)
+                {
+                    var key = MetaKey(tree[i].Name);
+                    MetaKeys[i] = key;
+                    RootKeys.Add(key);
+                    if (tree[i].Name == "m_Output") HasOutput = true;
+                }
+            }
+        }
+
         readonly AssetImporter m_Importer;
+        readonly MeasuredSchema m_Schema;
         readonly TypeTreeNode[] m_Tree;
         YText m_Body;
         /// <summary>A top-level field's group in the section (null: the section itself).</summary>
         readonly Dictionary<string, string> m_Groups = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        ImporterTypeTree(AssetImporter importer, TypeTreeNode[] tree)
+        ImporterTypeTree(AssetImporter importer, MeasuredSchema schema)
         {
             m_Importer = importer;
-            m_Tree = tree;
+            m_Schema = schema;
+            m_Tree = schema.Tree;
         }
 
         /// <summary>The tree target of an importer whose class's tree is measured (Unity 6000.0's
@@ -42,35 +66,35 @@ namespace Unbound.Runtime
         internal static ITypeTreeTarget Of(AssetImporter importer)
         {
             if (importer?.m_Settings == null || importer.m_Settings.Kind != YKind.Map || string.IsNullOrEmpty(importer.m_SettingsType)) return null;
-            if (!MeasuredTrees.TryGetValue(importer.m_SettingsType, out var tree)) return null;
+            if (!MeasuredSchemas.TryGetValue(importer.m_SettingsType, out var schema)) return null;
             if (!Compat.ImporterTypeTreesMeasured)
             {
                 Stubs.NotImplemented(UnmeasuredNotice(importer.m_SettingsType));
                 return null;
             }
-            return new ImporterTypeTree(importer, tree);
+            return new ImporterTypeTree(importer, schema);
         }
 
         internal static string UnmeasuredNotice(string importerType) =>
             "SerializedObject: the serialized properties of " + importerType + " for this Unity release";
 
-        static Dictionary<string, TypeTreeNode[]> s_MeasuredTrees;
+        static Dictionary<string, MeasuredSchema> s_MeasuredSchemas;
 
         /// <summary>The importer type trees of the measured release, whatever release runs.</summary>
-        static Dictionary<string, TypeTreeNode[]> MeasuredTrees
+        static Dictionary<string, MeasuredSchema> MeasuredSchemas
         {
             get
             {
-                if (s_MeasuredTrees != null) return s_MeasuredTrees;
-                var trees = new Dictionary<string, TypeTreeNode[]>(StringComparer.Ordinal);
+                if (s_MeasuredSchemas != null) return s_MeasuredSchemas;
+                var schemas = new Dictionary<string, MeasuredSchema>(StringComparer.Ordinal);
                 using var stream = typeof(ImporterTypeTree).Assembly.GetManifestResourceStream("Unbound.importer-types-6000.0.json");
                 if (stream != null)
                 {
                     using var doc = JsonDocument.Parse(stream);
                     foreach (var p in doc.RootElement.EnumerateObject())
-                        trees[p.Name] = p.Value.GetProperty("tree").EnumerateArray().Select(TypeTreeNode.Read).ToArray();
+                        schemas[p.Name] = new MeasuredSchema(p.Value.GetProperty("tree").EnumerateArray().Select(TypeTreeNode.Read).ToArray());
                 }
-                return s_MeasuredTrees = trees;
+                return s_MeasuredSchemas = schemas;
             }
         }
 
@@ -138,14 +162,14 @@ namespace Unbound.Runtime
         YText ToTree(YNode section)
         {
             var body = YText.Map();
-            var rootKeys = new HashSet<string>(m_Tree.Select(s => MetaKey(s.Name)), StringComparer.Ordinal);
-            var used = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var s in m_Tree)
+            var rootKeys = m_Schema.RootKeys;
+            var metaKeys = m_Schema.MetaKeys;
+            for (int ti = 0; ti < m_Tree.Length; ti++)
             {
-                var key = MetaKey(s.Name);
+                var s = m_Tree[ti];
+                var key = metaKeys[ti];
                 var value = section.Get(key);
-                if (value != null) used.Add(key);
-                else
+                if (value == null)
                 {
                     // A field kept in a group of the section (mipmaps.mipMapMode).
                     for (int i = 0; i < section.Keys.Length && value == null; i++)
@@ -173,7 +197,7 @@ namespace Unbound.Runtime
             // The import's output: what the source image is, the size it imported at and the
             // compressed format it chose (the uncompressed format and usage mode are not given:
             // they read their defaults).
-            if (m_Importer is TextureImporter texture && m_Tree.Any(s => s.Name == "m_Output") && texture.SourceInfo() is { } source)
+            if (m_Importer is TextureImporter texture && m_Schema.HasOutput && texture.SourceInfo() is { } source)
             {
                 var output = YText.Map();
                 var instructions = YText.Map();

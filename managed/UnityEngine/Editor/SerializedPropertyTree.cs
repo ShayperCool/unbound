@@ -221,7 +221,30 @@ namespace Unbound.Runtime
     {
         internal SerializedNodeKind Kind;
         internal SerializedNode Parent;
-        internal List<SerializedNode> Children = new List<SerializedNode>();
+        List<SerializedNode> m_Children = new List<SerializedNode>();
+        internal bool PendingStringChars;
+        internal List<SerializedNode> Children
+        {
+            get
+            {
+                if (PendingStringChars)
+                {
+                    PendingStringChars = false;
+                    SerializedTree.PopulateStringChars(this, TypeTree);
+                }
+                return m_Children;
+            }
+            set
+            {
+                m_Children = value;
+                PendingStringChars = false;
+            }
+        }
+        internal void DeferStringChars()
+        {
+            m_Children.Clear();
+            PendingStringChars = true;
+        }
         internal int SiblingIndex;
         internal string Name;
         internal string Path;
@@ -424,6 +447,7 @@ namespace Unbound.Runtime
         internal static void PropagateHidden(SerializedNode node)
         {
             node.Hidden = true;
+            if (node.PendingStringChars) return;
             for (int i = 0; i < node.Children.Count; i++)
                 PropagateHidden(node.Children[i]);
         }
@@ -581,7 +605,7 @@ namespace Unbound.Runtime
                     AddComponents(node);
                     if (Compat.SerializedPropertyArrayMeasured)
                     {
-                        if (shape == Shape.String) PopulateStringChars(node);
+                        if (shape == Shape.String) node.DeferStringChars();
                         else if (shape == Shape.UnityObject) AddObjectReferenceParts(node);
                     }
                     break;
@@ -607,6 +631,7 @@ namespace Unbound.Runtime
         /// `Array.data[i]`), matching Unity 6000.0.71f1 (tests/projects/serializedarray).</summary>
         internal static void PopulateStringChars(SerializedNode node, bool typeTree = false)
         {
+            node.PendingStringChars = false;
             node.Children.Clear();
             var text = node.Value as string ?? "";
             var container = new SerializedNode
@@ -1262,6 +1287,8 @@ namespace Unbound.Runtime
         internal static bool HasVisibleChildren(SerializedNode node)
         {
             if (node.Shape == Shape.Color || node.Shape == Shape.Color32) return false;
+            if (node.PendingStringChars)
+                return !Compat.SerializedPropertyArrayMeasured;
             if (Compat.SerializedPropertyArrayMeasured)
             {
                 if (node.Hidden && node.Kind != SerializedNodeKind.Root) return false;
@@ -1308,7 +1335,7 @@ namespace Unbound.Runtime
                     if (!force && ValueEquals(node.Value, value)) return false;
                     node.Value = CopyLeaf(value, node.Shape);
                     if (node.Shape == Shape.String && (node.TypeTree || Compat.SerializedPropertyArrayMeasured))
-                        PopulateStringChars(node, node.TypeTree);
+                        node.DeferStringChars();
                     MarkReplaced(node);
                     return true;
                 default:
@@ -1410,7 +1437,7 @@ namespace Unbound.Runtime
             {
                 case SerializedNodeKind.Leaf:
                 case SerializedNodeKind.Component:
-                    if (source.Replaced || source.Children.Count == 0 || IsAtomicLeaf(source))
+                    if (source.Replaced || IsAtomicLeaf(source) || source.Children.Count == 0)
                     {
                         if (target.ClrType == source.ClrType && !target.ReadOnly) SetValue(target, GetValue(source));
                         return;
@@ -1447,6 +1474,7 @@ namespace Unbound.Runtime
             node.Dirty = false;
             node.Replaced = false;
             node.EditPath = null;
+            if (node.PendingStringChars) return;
             foreach (var child in node.Children) ClearDirty(child);
         }
 
@@ -1706,10 +1734,18 @@ namespace Unbound.Runtime
             copy.Dirty = false;
             copy.Replaced = false;
             copy.EditPath = null;
-            copy.Children = new List<SerializedNode>(node.Children.Count);
             if (copy.Kind == SerializedNodeKind.Composite) copy.Value = null;
             else if (copy.Kind == SerializedNodeKind.Leaf) copy.Value = CopyLeaf(node.Value, node.Shape);
-            foreach (var child in node.Children) copy.Children.Add(Clone(child, copy));
+            if (node.PendingStringChars)
+            {
+                copy.Children = new List<SerializedNode>();
+                copy.PendingStringChars = true;
+            }
+            else
+            {
+                copy.Children = new List<SerializedNode>(node.Children.Count);
+                foreach (var child in node.Children) copy.Children.Add(Clone(child, copy));
+            }
             return copy;
         }
 
@@ -1761,7 +1797,7 @@ namespace Unbound.Runtime
             switch (node.Kind)
             {
                 case SerializedNodeKind.Leaf:
-                    return node.Children.Count == 0 || IsAtomicLeaf(node) || live == null
+                    return IsAtomicLeaf(node) || node.Children.Count == 0 || live == null
                         ? CopyLeaf(node.Value, node.Shape) : ApplyComponents(node, live);
                 case SerializedNodeKind.Composite:
                     if (live == null) return Build(node, null, primary);

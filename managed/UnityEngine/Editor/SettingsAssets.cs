@@ -779,12 +779,21 @@ namespace Unbound.Runtime
                 TreeTarget = file,
             };
             var body = file.Body ?? YText.Map();
+            Dictionary<string, YText> bodyIndex = null;
+            if (body.Kind == YKind.Map && body.Keys.Count > 16)
+            {
+                bodyIndex = new Dictionary<string, YText>(body.Keys.Count, StringComparer.Ordinal);
+                for (int i = 0; i < body.Keys.Count; i++)
+                    bodyIndex.TryAdd(body.Keys[i], body.Values[i]);
+            }
             bool tagManager = file is SettingsFile { Name: "TagManager" } && Compat.TagManagerScalarLayoutMeasured;
             bool presetManagerV1 = file is SettingsFile { Name: "PresetManager" } && Compat.EditorTitlebarMeasured
                 && UnityEditor.Presets.PresetManager.IsLegacyV1(body);
             foreach (var s in file.Tree)
             {
-                var value = body.Get(s.Name);
+                var value = bodyIndex != null
+                    ? (bodyIndex.TryGetValue(s.Name, out var found) ? found : null)
+                    : body.Get(s.Name);
                 if (tagManager)
                 {
                     if (s.Name == "layers") value = SettingsAssets.OrdinaryLayerProperty(value);
@@ -831,7 +840,7 @@ namespace Unbound.Runtime
                 node.Shape = Shape.String;
                 node.ClrType = typeof(string);
                 node.Value = y != null && y.Kind == YKind.Scalar ? y.Text : DefaultString(s);
-                Chars(node);
+                node.DeferStringChars();
                 return node;
             }
             if (s.TypeName.StartsWith("PPtr<", StringComparison.Ordinal))
@@ -918,8 +927,18 @@ namespace Unbound.Runtime
                 int i = 0;
                 // Measured: the Editor's QualitySettings shows its per-platform defaults empty.
                 if (!(s.Name == "m_PerPlatformDefaultQuality" && parent.Kind == SerializedNodeKind.Root && parent.TypeName == "QualitySettings"))
-                    foreach (var item in Items(s, y))
-                        Add(container, Build(container, elementS, item, i++));
+                {
+                    if (y != null && y.Kind == YKind.Scalar && elementS != null && elementS.Children.Length == 0
+                        && TryBuildHexArray(container, elementS, y.Text))
+                    {
+                        // Decoded directly from little-endian hex without intermediate scalar strings.
+                    }
+                    else
+                    {
+                        foreach (var item in Items(s, y))
+                            Add(container, Build(container, elementS, item, i++));
+                    }
+                }
                 if (Compat.SerializedPropertyArrayMeasured && node.Hidden) SerializedTree.PropagateHidden(node);
                 return node;
             }
@@ -990,6 +1009,83 @@ namespace Unbound.Runtime
                     pair.Add("second", y.Values[i]);
                     yield return pair;
                 }
+            }
+        }
+
+        static int HexNibble(char c)
+        {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        }
+
+        static bool TryBuildHexArray(SerializedNode container, TypeTreeNode elementS, string hex)
+        {
+            int size = HexSize(elementS.TypeName);
+            if (size == 0 || string.IsNullOrEmpty(hex)) return size != 0;
+            int step = size * 2;
+            int count = hex.Length / step;
+            if (count == 0) return true;
+            var shape = s_Scalars.TryGetValue(elementS.TypeName, out var found) ? found : Shape.Int;
+            var clr = ClrOf(shape);
+            int depth = container.Depth + 1;
+            string prefix = container.Path + ".data[";
+            container.Children.Capacity = Math.Max(container.Children.Capacity, container.Children.Count + count);
+            for (int idx = 0; idx < count; idx++)
+            {
+                int at = idx * step;
+                ulong v = 0;
+                for (int b = size - 1; b >= 0; b--)
+                {
+                    int hi = HexNibble(hex[at + b * 2]);
+                    int lo = HexNibble(hex[at + b * 2 + 1]);
+                    if ((hi | lo) < 0)
+                    {
+                        // Roll back any partially added elements and fall back to Items().
+                        container.Children.RemoveRange(container.Children.Count - idx, idx);
+                        return false;
+                    }
+                    v = (v << 8) | (uint)((hi << 4) | lo);
+                }
+                var elem = new SerializedNode
+                {
+                    Parent = container,
+                    Kind = SerializedNodeKind.Leaf,
+                    Name = elementS.Name,
+                    Index = idx,
+                    Depth = depth,
+                    TypeName = elementS.TypeName,
+                    PropertyType = elementS.Type,
+                    Hidden = elementS.Hidden,
+                    ReadOnly = elementS.ReadOnly,
+                    TypeTree = true,
+                    Schema = elementS,
+                    Shape = shape,
+                    ClrType = clr,
+                    Path = prefix + idx.ToString(CultureInfo.InvariantCulture) + "]",
+                    Value = DecodeHexScalar(shape, elementS.TypeName, v),
+                };
+                Add(container, elem);
+            }
+            return true;
+        }
+
+        static object DecodeHexScalar(Shape shape, string typeName, ulong v)
+        {
+            switch (shape)
+            {
+                case Shape.Bool: return v != 0;
+                case Shape.Float: return typeName == "float" ? BitConverter.Int32BitsToSingle(unchecked((int)v)) : (float)v;
+                case Shape.Double: return typeName == "double" ? BitConverter.Int64BitsToDouble(unchecked((long)v)) : (double)v;
+                case Shape.SByte: return unchecked((sbyte)v);
+                case Shape.Byte: return unchecked((byte)v);
+                case Shape.Short: return unchecked((short)v);
+                case Shape.UShort: return unchecked((ushort)v);
+                case Shape.UInt: return unchecked((uint)v);
+                case Shape.Long: return unchecked((long)v);
+                case Shape.ULong: return v;
+                default: return unchecked((int)v);
             }
         }
 

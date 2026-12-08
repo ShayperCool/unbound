@@ -115,5 +115,45 @@ namespace UnityEngine.Tests
             Assert.DoesNotContain(section.Keys, k => k.StartsWith("m_") || k == "output" || k == "usedFileIDs");
             Assert.Equal("renamed", new SerializedObject(importer).FindProperty("m_SpriteSheet.m_Sprites.Array.data[1].m_Name").stringValue);
         }
+
+        [Fact]
+        public void HexEncodedSpriteIndicesDecodeDirectlyAndLazyStringCharsMaterializeOnDemand()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            const string metaWithHex =
+                "TextureImporter:\n" +
+                "  serializedVersion: 13\n" +
+                "  spriteMode: 2\n  textureType: 8\n" +
+                "  spriteSheet:\n" +
+                "    serializedVersion: 2\n" +
+                "    sprites:\n" +
+                "    - serializedVersion: 2\n      name: hero\n" +
+                "      rect:\n        serializedVersion: 2\n        x: 0\n        y: 0\n        width: 16\n        height: 16\n" +
+                "      indices: 000000000100000002000000ff000000\n" +
+                "      spriteID: 0123456789abcdef0123456789abcdef\n" +
+                "      internalID: 11\n";
+            var importer = (TextureImporter)AssetImporter.FromMeta("Assets/Hero.png", "8123456789abcdef0123456789abcdef",
+                "TextureImporter", TestYaml.DocumentBody(metaWithHex));
+            var so = new SerializedObject(importer);
+
+            var indices = so.FindProperty("m_SpriteSheet.m_Sprites.Array.data[0].m_Indices");
+            Assert.NotNull(indices);
+            Assert.Equal(4, indices.arraySize);
+            Assert.Equal(0, indices.GetArrayElementAtIndex(0).intValue);
+            Assert.Equal(1, indices.GetArrayElementAtIndex(1).intValue);
+            Assert.Equal(2, indices.GetArrayElementAtIndex(2).intValue);
+            Assert.Equal(255, indices.GetArrayElementAtIndex(3).intValue);
+
+            var nameProp = so.FindProperty("m_SpriteSheet.m_Sprites.Array.data[0].m_Name");
+            Assert.Equal("hero", nameProp.stringValue);
+            Assert.False(nameProp.hasVisibleChildren);
+            Assert.Equal(4, nameProp.arraySize);
+            Assert.Equal((sbyte)'h', nameProp.GetArrayElementAtIndex(0).intValue);
+            Assert.Equal((sbyte)'o', nameProp.GetArrayElementAtIndex(3).intValue);
+
+            nameProp.stringValue = "boss!";
+            Assert.Equal(5, nameProp.arraySize);
+            Assert.Equal((sbyte)'!', nameProp.GetArrayElementAtIndex(4).intValue);
+        }
     }
 }
