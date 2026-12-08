@@ -538,7 +538,8 @@ namespace Unbound.Runtime
             if (mesh == null) return -1;
             int count = mesh.blendShapeCount;
             if (ReferenceEquals(m_CachedMesh, mesh) && m_CachedShapeCount == count
-                && (m_CachedIndex < 0 || (m_CachedIndex < count && string.Equals(mesh.GetBlendShapeName(m_CachedIndex), m_Shape, StringComparison.Ordinal))))
+                && ((m_CachedIndex < 0 && count == 0)
+                    || (m_CachedIndex >= 0 && m_CachedIndex < count && string.Equals(mesh.GetBlendShapeName(m_CachedIndex), m_Shape, StringComparison.Ordinal))))
                 return m_CachedIndex;
             m_CachedMesh = mesh;
             m_CachedShapeCount = count;
@@ -1853,9 +1854,16 @@ namespace Unbound.Runtime
                     continue;
                 }
                 (otherList ??= new List<PropertyGroup>()).Add(g);
-                if (!hasReentrant && (g is GameObjectActiveGroup || g is BehaviourEnabledGroup || g is AccessorGroup
-                    || g is ObjectAccessorGroup || g is FieldGroup || g.Script != null))
-                    hasReentrant = true;
+                if (!hasReentrant)
+                {
+                    bool nonReentrant = (g is TransformEulerGroup && !(g.Target is RectTransform))
+                        || g is HumanCurveGroup || g is SkeletonGroup
+                        || g is SpriteRendererColorGroup || g is SpriteRendererFlipGroup || g is SortingOrderGroup
+                        || g is BlendShapeGroup || g is MaterialPropertyGroup
+                        || g is ConstraintPropGroup || g is ParameterCurveGroup
+                        || g is Unbound.Runtime.Playables.CustomGroup;
+                    if (!nonReentrant || g.Script != null) hasReentrant = true;
+                }
             }
             return m_WritePlan = new WritePlanData(
                 trsList != null ? trsList.ToArray() : Array.Empty<TrsWriteEntry>(),

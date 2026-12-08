@@ -62,15 +62,18 @@ namespace Unbound.Runtime
                 Rest = new float[floats];
                 HasKeepFillRest = false;
             }
-            else if (floats > 0)
+            else
             {
-                Array.Clear(Value, 0, floats);
-                Array.Clear(Weight, 0, floats);
+                if (floats > 0)
+                {
+                    Array.Clear(Value, 0, floats);
+                    Array.Clear(Weight, 0, floats);
+                }
                 if (HasKeepFillRest)
                 {
-                    Array.Clear(Keep, 0, floats);
-                    Array.Clear(Fill, 0, floats);
-                    Array.Clear(Rest, 0, floats);
+                    Array.Clear(Keep);
+                    Array.Clear(Fill);
+                    Array.Clear(Rest);
                     HasKeepFillRest = false;
                 }
             }
@@ -887,7 +890,7 @@ namespace Unbound.Runtime
             {
                 ComposeSingleLayer(b, p0, s.Result, s.Touched, s.Objects, s.ObjectTouched);
                 var plan = b.GetWritePlan();
-                if (plan.HasReentrantGroups) ReadCurrentPartialOtherGroups(b, s, b.FloatCount, skipTransforms);
+                if (plan.HasReentrantGroups) ReadCurrentPartialOtherGroups(b, s, b.FloatCount, skipTransforms, rootDuringCull);
                 WriteComposed(b, s.Result, s.Touched, b.FloatCount, s.Objects, s.ObjectTouched, b.ObjectCount,
                     skipRoot: null, skipTransforms, rootDuringCull, s.Scripts,
                     currentSnapshot: plan.HasReentrantGroups ? s.Current : null);
@@ -1287,7 +1290,7 @@ namespace Unbound.Runtime
                         }
                     }
                 }
-                ReadCurrentPartialOtherGroups(b, s, n, skipTransforms);
+                ReadCurrentPartialOtherGroups(b, s, n, skipTransforms, rootDuringCull: null);
                 WriteComposed(b, s.Result, s.Touched, n, s.Objects, s.ObjectTouched, m, skipRoot: null, skipTransforms,
                     rootDuringCull: null, s.Scripts, currentSnapshot: s.Current);
             }
@@ -1421,7 +1424,7 @@ namespace Unbound.Runtime
 
         /// <summary>Snapshots current values for partially-touched non-TRS groups before reentrant
         /// callbacks can run during WriteComposed.</summary>
-        static void ReadCurrentPartialOtherGroups(AnimationBindings b, Scratch s, int n, bool skipTransforms)
+        static void ReadCurrentPartialOtherGroups(AnimationBindings b, Scratch s, int n, bool skipTransforms, Transform rootDuringCull)
         {
             var other = b.GetWritePlan().OtherGroups;
             var touched = s.Touched;
@@ -1429,7 +1432,7 @@ namespace Unbound.Runtime
             {
                 var g = other[k];
                 if (g.IsObject || !g.Alive) continue;
-                if (skipTransforms && g.IsTransformOrHuman) continue;
+                if (skipTransforms && g.IsTransformOrHuman && !ReferenceEquals(g.Target, rootDuringCull)) continue;
                 int first = g.First, width = g.Width;
                 if (width <= 1 || first + width > n) continue;
                 bool any = false, all = true;
@@ -1876,7 +1879,6 @@ namespace Unbound.Runtime
         {
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
             MethodInfo best = null;
-            Type bestParam = null;
             for (var t = type; t != null && t != typeof(MonoBehaviour); t = t.BaseType)
             {
                 foreach (var m in t.GetMethods(flags))
@@ -1894,7 +1896,7 @@ namespace Unbound.Runtime
                     best ??= m;
                 }
             }
-            return new CachedEventMethod(best, bestParam);
+            return new CachedEventMethod(best, null);
         }
 
         static bool Supported(Type p) =>

@@ -199,7 +199,8 @@ namespace UnityEngine
         {
             var values = m_BodyValues ??= new float[HumanClipImport.CurveCount];
             // BodyMotionPose reads RootT/RootQ and (when HeightFromFeet) LeftFoot/RightFoot.
-            var motion = m_HumanClipMotion ?? HumanClipMotion;
+            // Access HumanClipMotion through the property so HumanCurves validates m_Version first.
+            var motion = HumanClipMotion;
             int end = motion.HeightFromFeet ? HumanClipImport.GoalFirst + 14 : HumanClipImport.GoalFirst;
             SampleHumanRange(time, values, HumanClipImport.RootFirst, end);
             var present = HumanPresent;
