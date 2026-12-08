@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Unbound.Runtime;
 
 namespace UnityEngine
@@ -1481,6 +1482,18 @@ namespace Unbound.Runtime
             return Evaluate(time, ref hint);
         }
 
+        internal KeySegments EnsureSegments()
+        {
+            if (Sampled != null) return null;
+            var curve = Curve;
+            if (!ReferenceEquals(m_SegmentsOf, curve))
+            {
+                m_SegmentsOf = curve;
+                m_Segments = KeySegments.Of(curve);
+            }
+            return m_Segments;
+        }
+
         internal float Evaluate(float time, ref int hint)
         {
             if (Sampled != null) return Sampled.Evaluate(time, ref hint);
@@ -1626,6 +1639,7 @@ namespace Unbound.Runtime
 
         /// <summary>A cubic segment ((a t + b) t + c) t + d at <paramref name="dt"/> from its start,
         /// in single precision in this order, its coefficients from <paramref name="c"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static float Cubic(float[] coefficients, int c, float dt) =>
             ((coefficients[c] * dt + coefficients[c + 1]) * dt + coefficients[c + 2]) * dt + coefficients[c + 3];
     }
@@ -1648,14 +1662,15 @@ namespace Unbound.Runtime
         /// not measured).</summary>
         const float MinSegmentLength = AnimationCurve.MinCubicLength;
 
-        readonly float[] m_Times;
-        readonly float[] m_Coefficients;
+        internal readonly float[] m_Times;
+        internal readonly float[] m_Coefficients;
         /// <summary>Per segment: it is left to AnimationCurve.Evaluate (see the class summary). Null when none.</summary>
-        readonly bool[] m_OwnEvaluation;
-        readonly float m_FirstValue;
-        readonly float m_LastValue;
-        readonly float m_ConstantValue;
-        readonly bool m_IsConstant;
+        internal readonly bool[] m_OwnEvaluation;
+        internal readonly float m_FirstValue;
+        internal readonly float m_LastValue;
+        internal readonly float m_ConstantValue;
+        internal readonly bool m_IsConstant;
+        internal readonly bool m_AlwaysConstant;
 
         KeySegments(float[] times, float[] coefficients, bool[] ownEvaluation, float firstValue, float lastValue, bool isConstant, float constantValue)
         {
@@ -1666,6 +1681,44 @@ namespace Unbound.Runtime
             m_LastValue = lastValue;
             m_IsConstant = isConstant;
             m_ConstantValue = constantValue;
+            int cb = BitConverter.SingleToInt32Bits(constantValue);
+            m_AlwaysConstant = isConstant
+                && BitConverter.SingleToInt32Bits(firstValue) == cb
+                && BitConverter.SingleToInt32Bits(lastValue) == cb;
+        }
+
+        /// <summary>True when both curves have bit-identical keyframe time arrays and no custom-evaluated segments.</summary>
+        internal static bool SameTimes(KeySegments a, KeySegments b)
+        {
+            if (a == null || b == null || a.m_OwnEvaluation != null || b.m_OwnEvaluation != null) return false;
+            var ta = a.m_Times;
+            var tb = b.m_Times;
+            if (ReferenceEquals(ta, tb)) return true;
+            if (ta.Length != tb.Length) return false;
+            for (int i = 0; i < ta.Length; i++)
+                if (BitConverter.SingleToInt32Bits(ta[i]) != BitConverter.SingleToInt32Bits(tb[i])) return false;
+            return true;
+        }
+
+        /// <summary>Finds the segment index for a finite <paramref name="time"/> strictly inside
+        /// [<c>times[0]</c>, <c>times[last]</c>), updating <paramref name="hint"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static int FindSegment(float[] times, float time, ref int hint)
+        {
+            int last = times.Length - 1;
+            int h = hint;
+            if ((uint)h < (uint)last && times[h] <= time && time < times[h + 1]) return h;
+            if ((uint)(h + 1) < (uint)last && times[h + 1] <= time && time < times[h + 2]) return hint = h + 1;
+            if (h > 0 && h <= last && times[h - 1] <= time && time < times[h]) return hint = h - 1;
+            if (times[0] <= time && time < times[1]) return hint = 0;
+            int lo = 0, hi = last;
+            while (lo < hi)
+            {
+                int mid = (lo + hi + 1) >> 1;
+                if (times[mid] <= time) lo = mid;
+                else hi = mid - 1;
+            }
+            return hint = lo;
         }
 
         /// <summary>The segments of a curve's keys, or null with fewer than two keys.</summary>

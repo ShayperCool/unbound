@@ -42,7 +42,11 @@ namespace Unbound.Runtime
         /// which masks filter it by.</summary>
         internal string SkeletonPath;
 
-        internal bool Alive => Target != null;
+        /// <summary>True when this group targets a Transform, SkeletonGroup, or humanoid curve
+        /// (skipped when an Animator is culled with CullUpdateTransforms).</summary>
+        internal bool IsTransformOrHuman;
+
+        internal bool Alive => !ReferenceEquals(Target, null) && !Target.m_Destroyed;
 
         /// <summary>Current values into values[offset..offset+Width).</summary>
         internal virtual void Read(float[] values, int offset) { }
@@ -1441,6 +1445,7 @@ namespace Unbound.Runtime
             if (index < 0 || group.Width != old.Width || group.IsObject != old.IsObject) return;
             group.First = old.First;
             group.Transform = group is SkeletonGroup ? null : (key.Item1 as Component)?.transform;
+            group.IsTransformOrHuman = group.Target is Transform || group is SkeletonGroup || group.HumanCurve >= 0;
             Groups[index] = group;
             for (int i = 0; i < group.Width; i++) FloatOwner[group.First + i] = group;
             foreach (var entry in m_Index)
@@ -1485,10 +1490,25 @@ namespace Unbound.Runtime
         /// every evaluation).</summary>
         Animator m_PathAnimator;
 
+        AnimationClip m_LastBindClip;
+        int m_LastBindVersion;
+        int m_LastBindEpoch = -1;
+        BoundClip m_LastBound;
+
         internal BoundClip Bind(AnimationClip clip)
         {
+            if (ReferenceEquals(clip, m_LastBindClip) && m_LastBindVersion == clip.m_Version
+                && m_LastBindEpoch == ClipEpoch && m_LastBound.MissedParameters == null)
+                return m_LastBound;
             clip.EnsureHumanCurves();
-            if (m_Clips.TryGetValue(clip, out var bound) && bound.Version == clip.m_Version && !NowOwned(bound)) return bound;
+            if (m_Clips.TryGetValue(clip, out var bound) && bound.Version == clip.m_Version && !NowOwned(bound))
+            {
+                m_LastBindClip = clip;
+                m_LastBindVersion = clip.m_Version;
+                m_LastBindEpoch = ClipEpoch;
+                m_LastBound = bound;
+                return bound;
+            }
             // A humanoid clip is a whole human pose, whatever curves it has: on a humanoid
             // Animator every humanoid curve is bound with it, the body's and each goal's in
             // curve order.
@@ -1496,6 +1516,10 @@ namespace Unbound.Runtime
             bound = Map(clip, create: true);
             m_Clips[clip] = bound;
             ClipEpoch++;
+            m_LastBindClip = clip;
+            m_LastBindVersion = clip.m_Version;
+            m_LastBindEpoch = ClipEpoch;
+            m_LastBound = bound;
             return bound;
         }
 
@@ -1754,8 +1778,94 @@ namespace Unbound.Runtime
             }
         }
 
+        internal readonly struct TrsWriteEntry
+        {
+            internal readonly Transform Transform;
+            internal readonly int PosFirst;
+            internal readonly int RotFirst;
+            internal readonly int ScaleFirst;
+
+            internal TrsWriteEntry(Transform transform, int posFirst, int rotFirst, int scaleFirst)
+            {
+                Transform = transform;
+                PosFirst = posFirst;
+                RotFirst = rotFirst;
+                ScaleFirst = scaleFirst;
+            }
+        }
+
+        internal sealed class WritePlanData
+        {
+            internal readonly TrsWriteEntry[] TrsEntries;
+            internal readonly PropertyGroup[] OtherGroups;
+            internal readonly bool HasReentrantGroups;
+
+            internal WritePlanData(TrsWriteEntry[] trsEntries, PropertyGroup[] otherGroups, bool hasReentrantGroups)
+            {
+                TrsEntries = trsEntries;
+                OtherGroups = otherGroups;
+                HasReentrantGroups = hasReentrantGroups;
+            }
+        }
+
+        WritePlanData m_WritePlan;
+        int m_WritePlanEpoch = -1;
+        int m_WritePlanGroupCount = -1;
+
+        /// <summary>Cached write plan fusing plain Transform position/rotation/scale groups per bone
+        /// so each animated Transform calls MarkChanged() once per frame instead of up to three times.</summary>
+        internal WritePlanData GetWritePlan()
+        {
+            if (m_WritePlan != null && m_WritePlanEpoch == ClipEpoch && m_WritePlanGroupCount == Groups.Count)
+                return m_WritePlan;
+            m_WritePlanEpoch = ClipEpoch;
+            m_WritePlanGroupCount = Groups.Count;
+            HashSet<Transform> eulerTransforms = null;
+            for (int i = 0; i < Groups.Count; i++)
+            {
+                if (Groups[i] is TransformEulerGroup eg && eg.Target is Transform et)
+                    (eulerTransforms ??= new HashSet<Transform>(ReferenceEqualityComparer.Instance)).Add(et);
+            }
+            List<TrsWriteEntry> trsList = null;
+            Dictionary<Transform, int> trsIndex = null;
+            List<PropertyGroup> otherList = null;
+            bool hasReentrant = false;
+            for (int i = 0; i < Groups.Count; i++)
+            {
+                var g = Groups[i];
+                if ((g is TransformPositionGroup || g is TransformRotationGroup || g is TransformScaleGroup)
+                    && !ReferenceEquals(g.Target, null) && g.Target.GetType() == typeof(Transform)
+                    && (eulerTransforms == null || !eulerTransforms.Contains((Transform)g.Target)))
+                {
+                    var t = (Transform)g.Target;
+                    trsIndex ??= new Dictionary<Transform, int>(ReferenceEqualityComparer.Instance);
+                    trsList ??= new List<TrsWriteEntry>();
+                    if (!trsIndex.TryGetValue(t, out int idx))
+                    {
+                        idx = trsList.Count;
+                        trsIndex[t] = idx;
+                        trsList.Add(new TrsWriteEntry(t, -1, -1, -1));
+                    }
+                    var cur = trsList[idx];
+                    if (g is TransformPositionGroup) trsList[idx] = new TrsWriteEntry(t, g.First, cur.RotFirst, cur.ScaleFirst);
+                    else if (g is TransformRotationGroup) trsList[idx] = new TrsWriteEntry(t, cur.PosFirst, g.First, cur.ScaleFirst);
+                    else trsList[idx] = new TrsWriteEntry(t, cur.PosFirst, cur.RotFirst, g.First);
+                    continue;
+                }
+                (otherList ??= new List<PropertyGroup>()).Add(g);
+                if (!hasReentrant && (g is GameObjectActiveGroup || g is BehaviourEnabledGroup || g is AccessorGroup
+                    || g is ObjectAccessorGroup || g is FieldGroup || g.Script != null))
+                    hasReentrant = true;
+            }
+            return m_WritePlan = new WritePlanData(
+                trsList != null ? trsList.ToArray() : Array.Empty<TrsWriteEntry>(),
+                otherList != null ? otherList.ToArray() : Array.Empty<PropertyGroup>(),
+                hasReentrant);
+        }
+
         void Add(PropertyGroup group)
         {
+            group.IsTransformOrHuman = group.Target is Transform || group is SkeletonGroup || group.HumanCurve >= 0;
             Groups.Add(group);
             if (group.IsObject)
             {
@@ -1850,9 +1960,212 @@ namespace Unbound.Runtime
     {
         internal AnimationClip Clip;
         internal int Version;
+        internal readonly struct ConstantOp
+        {
+            internal readonly int Channel;
+            internal readonly float Value;
+
+            internal ConstantOp(int channel, float value)
+            {
+                Channel = channel;
+                Value = value;
+            }
+        }
+
+        internal readonly struct Vec3Op
+        {
+            internal readonly int Ch0, Ch1, Ch2;
+            internal readonly float[] Times;
+            internal readonly float[] Coeff0, Coeff1, Coeff2;
+            internal readonly ClipCurve C0, C1, C2;
+            internal readonly int CursorIndex;
+
+            internal Vec3Op(int ch0, int ch1, int ch2, float[] times, float[] coeff0, float[] coeff1, float[] coeff2,
+                ClipCurve c0, ClipCurve c1, ClipCurve c2, int cursorIndex)
+            {
+                Ch0 = ch0; Ch1 = ch1; Ch2 = ch2;
+                Times = times;
+                Coeff0 = coeff0; Coeff1 = coeff1; Coeff2 = coeff2;
+                C0 = c0; C1 = c1; C2 = c2;
+                CursorIndex = cursorIndex;
+            }
+        }
+
+        internal readonly struct QuatOp
+        {
+            internal readonly int Ch0;
+            internal readonly float[] Times;
+            internal readonly float[] Coeff0, Coeff1, Coeff2, Coeff3;
+            internal readonly ClipCurve C0, C1, C2, C3;
+            internal readonly int CursorIndex;
+
+            internal QuatOp(int ch0, float[] times, float[] coeff0, float[] coeff1, float[] coeff2, float[] coeff3,
+                ClipCurve c0, ClipCurve c1, ClipCurve c2, ClipCurve c3, int cursorIndex)
+            {
+                Ch0 = ch0;
+                Times = times;
+                Coeff0 = coeff0; Coeff1 = coeff1; Coeff2 = coeff2; Coeff3 = coeff3;
+                C0 = c0; C1 = c1; C2 = c2; C3 = c3;
+                CursorIndex = cursorIndex;
+            }
+        }
+
+        internal readonly struct ScalarOp
+        {
+            internal readonly int Channel;
+            internal readonly ClipCurve Curve;
+            internal readonly KeySegments Segments;
+            internal readonly int CursorIndex;
+            internal readonly bool Stepped;
+
+            internal ScalarOp(int channel, ClipCurve curve, KeySegments segments, int cursorIndex, bool stepped)
+            {
+                Channel = channel;
+                Curve = curve;
+                Segments = segments;
+                CursorIndex = cursorIndex;
+                Stepped = stepped;
+            }
+        }
+
+        internal sealed class CompiledSamplePlan
+        {
+            internal readonly ConstantOp[] Constants;
+            internal readonly Vec3Op[] Vec3s;
+            internal readonly QuatOp[] Quats;
+            internal readonly ScalarOp[] Scalars;
+            internal readonly int CursorCount;
+            internal readonly bool CanUseFastPath;
+            internal readonly bool HasDuplicateChannels;
+
+            internal CompiledSamplePlan(ConstantOp[] constants, Vec3Op[] vec3s, QuatOp[] quats, ScalarOp[] scalars,
+                int cursorCount, bool canUseFastPath, bool hasDuplicateChannels)
+            {
+                Constants = constants;
+                Vec3s = vec3s;
+                Quats = quats;
+                Scalars = scalars;
+                CursorCount = cursorCount;
+                CanUseFastPath = canUseFastPath;
+                HasDuplicateChannels = hasDuplicateChannels;
+            }
+        }
+
+        CompiledSamplePlan m_SamplePlan;
+
+        /// <summary>Pre-packed curve evaluation plan for this (Bindings, Clip) pair: separates constant
+        /// curves, merges adjacent same-times Vec3 and Quaternion curves so they share a single
+        /// keyframe segment lookup, and filters unbound channels out of the hot loop.</summary>
+        internal CompiledSamplePlan GetSamplePlan()
+        {
+            if (m_SamplePlan != null) return m_SamplePlan;
+            var curves = Clip.m_Curves;
+            int limit = Math.Min(curves.Count, Float.Length);
+            List<ConstantOp> constants = null;
+            List<Vec3Op> vec3s = null;
+            List<QuatOp> quats = null;
+            List<ScalarOp> scalars = null;
+            var seen = new HashSet<int>();
+            bool hasDup = false;
+            int cursorCount = 0;
+
+            for (int i = 0; i < limit; i++)
+            {
+                var curve = curves[i];
+                if (curve.QuaternionStart && i + 3 < curves.Count)
+                {
+                    if (i + 3 >= limit) return m_SamplePlan = new CompiledSamplePlan(Array.Empty<ConstantOp>(), Array.Empty<Vec3Op>(), Array.Empty<QuatOp>(), Array.Empty<ScalarOp>(), 0, false, true);
+                    int cx = Float[i], cy = Float[i + 1], cz = Float[i + 2], cw = Float[i + 3];
+                    if (cx < 0 || cy < 0 || cz < 0 || cw < 0)
+                    {
+                        i += 3;
+                        continue;
+                    }
+                    if (cy != cx + 1 || cz != cx + 2 || cw != cx + 3)
+                        return m_SamplePlan = new CompiledSamplePlan(Array.Empty<ConstantOp>(), Array.Empty<Vec3Op>(), Array.Empty<QuatOp>(), Array.Empty<ScalarOp>(), 0, false, true);
+                    if (!seen.Add(cx) || !seen.Add(cy) || !seen.Add(cz) || !seen.Add(cw)) hasDup = true;
+                    var c0 = curves[i]; var c1 = curves[i + 1]; var c2 = curves[i + 2]; var c3 = curves[i + 3];
+                    var s0 = c0.EnsureSegments(); var s1 = c1.EnsureSegments(); var s2 = c2.EnsureSegments(); var s3 = c3.EnsureSegments();
+                    bool shared = KeySegments.SameTimes(s0, s1) && KeySegments.SameTimes(s0, s2) && KeySegments.SameTimes(s0, s3);
+                    (quats ??= new List<QuatOp>()).Add(new QuatOp(
+                        cx,
+                        shared ? s0.m_Times : null,
+                        shared ? s0.m_Coefficients : null,
+                        shared ? s1.m_Coefficients : null,
+                        shared ? s2.m_Coefficients : null,
+                        shared ? s3.m_Coefficients : null,
+                        c0, c1, c2, c3, cursorCount));
+                    cursorCount += 4;
+                    i += 3;
+                    continue;
+                }
+                if (curve.EulerStart && EulerRotation != null && i + 2 < curves.Count)
+                    return m_SamplePlan = new CompiledSamplePlan(Array.Empty<ConstantOp>(), Array.Empty<Vec3Op>(), Array.Empty<QuatOp>(), Array.Empty<ScalarOp>(), 0, false, true);
+
+                int ch = Float[i];
+                if (ch < 0) continue;
+                bool isStepped = Stepped != null && Stepped[i];
+                var seg = isStepped ? null : curve.EnsureSegments();
+
+                // Constant curve with ClampForever wrap modes: constant for every finite time.
+                if (!isStepped)
+                {
+                    if (curve.Sampled != null && curve.Sampled.Times == null && curve.Sampled.Samples == null)
+                    {
+                        if (!seen.Add(ch)) hasDup = true;
+                        (constants ??= new List<ConstantOp>()).Add(new ConstantOp(ch, curve.Sampled.Constant));
+                        continue;
+                    }
+                    if (seg != null && seg.m_AlwaysConstant && curve.Curve != null
+                        && curve.Curve.preWrapMode == WrapMode.ClampForever && curve.Curve.postWrapMode == WrapMode.ClampForever)
+                    {
+                        if (!seen.Add(ch)) hasDup = true;
+                        (constants ??= new List<ConstantOp>()).Add(new ConstantOp(ch, seg.m_ConstantValue));
+                        continue;
+                    }
+                }
+
+                // Try to batch 3 consecutive non-constant scalar curves with identical keyframe times (e.g. Position / Scale).
+                if (!isStepped && seg != null && seg.m_OwnEvaluation == null && i + 2 < limit
+                    && !curves[i + 1].QuaternionStart && !curves[i + 2].QuaternionStart
+                    && !(curves[i + 1].EulerStart && EulerRotation != null) && !(curves[i + 2].EulerStart && EulerRotation != null)
+                    && (Stepped == null || (!Stepped[i + 1] && !Stepped[i + 2]))
+                    && Float[i + 1] >= 0 && Float[i + 2] >= 0)
+                {
+                    var s1 = curves[i + 1].EnsureSegments();
+                    var s2 = curves[i + 2].EnsureSegments();
+                    if (KeySegments.SameTimes(seg, s1) && KeySegments.SameTimes(seg, s2))
+                    {
+                        int ch1 = Float[i + 1], ch2 = Float[i + 2];
+                        if (!seen.Add(ch) || !seen.Add(ch1) || !seen.Add(ch2)) hasDup = true;
+                        (vec3s ??= new List<Vec3Op>()).Add(new Vec3Op(
+                            ch, ch1, ch2, seg.m_Times, seg.m_Coefficients, s1.m_Coefficients, s2.m_Coefficients,
+                            curve, curves[i + 1], curves[i + 2], cursorCount));
+                        cursorCount += 3;
+                        i += 2;
+                        continue;
+                    }
+                }
+
+                if (!seen.Add(ch)) hasDup = true;
+                (scalars ??= new List<ScalarOp>()).Add(new ScalarOp(ch, curve, seg, cursorCount++, isStepped));
+            }
+
+            return m_SamplePlan = new CompiledSamplePlan(
+                constants != null ? constants.ToArray() : Array.Empty<ConstantOp>(),
+                vec3s != null ? vec3s.ToArray() : Array.Empty<Vec3Op>(),
+                quats != null ? quats.ToArray() : Array.Empty<QuatOp>(),
+                scalars != null ? scalars.ToArray() : Array.Empty<ScalarOp>(),
+                cursorCount,
+                canUseFastPath: true,
+                hasDuplicateChannels: hasDup);
+        }
+
         internal int[] Float;
         /// <summary>Per-curve keyframe search hints for sequential playback on this (Bindings, Clip) pair.</summary>
         internal int[] CurveCursors;
+        /// <summary>Per-op keyframe search hints for <see cref="CompiledSamplePlan"/>.</summary>
+        internal int[] PlanCursors;
         /// <summary>Per-object-curve keyframe search hints.</summary>
         internal int[] ObjectCursors;
 

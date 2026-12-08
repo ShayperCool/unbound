@@ -27,6 +27,8 @@ namespace Unbound.Runtime
         internal float[] ObjectWeight = Array.Empty<float>();
         /// <summary>The summed weight of the motions sampled, whatever channels they animate.</summary>
         internal float Total;
+        /// <summary>True when any entry in Keep, Fill, or Rest was written since the last Reset.</summary>
+        internal bool HasKeepFillRest;
 
         /// <summary>Bindings may append channels during an animation callback after sampling.
         /// Keep the sampled values, held values and root-motion exclusions; new channels have
@@ -58,21 +60,26 @@ namespace Unbound.Runtime
                 Keep = new float[floats];
                 Fill = new float[floats];
                 Rest = new float[floats];
+                HasKeepFillRest = false;
             }
-            else
+            else if (floats > 0)
             {
                 Array.Clear(Value, 0, floats);
                 Array.Clear(Weight, 0, floats);
-                Array.Clear(Keep, 0, floats);
-                Array.Clear(Fill, 0, floats);
-                Array.Clear(Rest, 0, floats);
+                if (HasKeepFillRest)
+                {
+                    Array.Clear(Keep, 0, floats);
+                    Array.Clear(Fill, 0, floats);
+                    Array.Clear(Rest, 0, floats);
+                    HasKeepFillRest = false;
+                }
             }
             if (Objects.Length < objects)
             {
                 Objects = new Object[objects];
                 ObjectWeight = new float[objects];
             }
-            else
+            else if (objects > 0)
             {
                 Array.Clear(Objects, 0, objects);
                 Array.Clear(ObjectWeight, 0, objects);
@@ -126,9 +133,21 @@ namespace Unbound.Runtime
             float[] reference = null, bool loopPose = false, Unbound.Runtime.Humanoid.HumanStateGoals goals = null, bool rawQuaternions = false)
         {
             if (weight <= 0f) return;
+            bool wasEmpty = pose.Total == 0f;
             pose.Total += weight;
-            var curves = bound.Clip.m_Curves;
-            float phase = loopPose ? bound.Clip.LoopPosePhase(time) : -1f;
+            var clip = bound.Clip;
+            float phase = loopPose ? clip.LoopPosePhase(time) : -1f;
+            if (mask == null && reference == null && phase < 0f && goals == null && !rawQuaternions && float.IsFinite(time))
+            {
+                var plan = bound.GetSamplePlan();
+                if (plan.CanUseFastPath)
+                {
+                    SampleFast(bound, plan, time, weight, pose, wasEmpty && !plan.HasDuplicateChannels);
+                    SampleObjectCurves(bound, clip, time, weight, pose, objectMask);
+                    return;
+                }
+            }
+            var curves = clip.m_Curves;
             var channels = bound.Float;
             int curveLimit = Math.Min(curves.Count, channels.Length);
             var cursors = bound.CurveCursors;
@@ -137,7 +156,6 @@ namespace Unbound.Runtime
             var goalSlots = goals?.Slots(bound);
             var eulerRot = bound.EulerRotation;
             var stepped = bound.Stepped;
-            var clip = bound.Clip;
             for (int i = 0; i < curveLimit; i++)
             {
                 var curve = curves[i];
@@ -178,22 +196,180 @@ namespace Unbound.Runtime
                 pose.Value[ch] += weight * (reference != null ? value - reference[ch] : value);
                 pose.Weight[ch] += weight;
             }
+            SampleObjectCurves(bound, clip, time, weight, pose, objectMask);
+        }
+
+        static void SampleObjectCurves(BoundClip bound, AnimationClip clip, float time, float weight, AnimationPose pose, bool[] objectMask)
+        {
             var objectCurves = clip.m_ObjectCurves;
             int objLimit = Math.Min(objectCurves.Count, bound.Object.Length);
-            if (objLimit > 0)
+            if (objLimit <= 0) return;
+            var objCursors = bound.ObjectCursors;
+            if (objCursors == null || objCursors.Length < objLimit)
+                bound.ObjectCursors = objCursors = new int[objLimit];
+            for (int i = 0; i < objLimit; i++)
             {
-                var objCursors = bound.ObjectCursors;
-                if (objCursors == null || objCursors.Length < objLimit)
-                    bound.ObjectCursors = objCursors = new int[objLimit];
-                for (int i = 0; i < objLimit; i++)
+                int ch = bound.Object[i];
+                if (ch < 0 || (objectMask != null && !objectMask[ch])) continue;
+                if (weight > pose.ObjectWeight[ch])
                 {
-                    int ch = bound.Object[i];
-                    if (ch < 0 || (objectMask != null && !objectMask[ch])) continue;
-                    if (weight > pose.ObjectWeight[ch])
+                    pose.Objects[ch] = objectCurves[i].Evaluate(time, ref objCursors[i]);
+                    pose.ObjectWeight[ch] = weight;
+                }
+            }
+        }
+
+        static void SampleFast(BoundClip bound, BoundClip.CompiledSamplePlan plan, float time, float weight, AnimationPose pose, bool directWrite)
+        {
+            var cursors = bound.PlanCursors;
+            if (cursors == null || cursors.Length < plan.CursorCount)
+                bound.PlanCursors = cursors = plan.CursorCount > 0 ? new int[plan.CursorCount] : Array.Empty<int>();
+            var poseVal = pose.Value;
+            var poseWt = pose.Weight;
+            bool unitDirect = directWrite && weight == 1f;
+
+            var constants = plan.Constants;
+            if (unitDirect)
+            {
+                for (int i = 0; i < constants.Length; i++)
+                {
+                    int ch = constants[i].Channel;
+                    poseVal[ch] = 0f + constants[i].Value;
+                    poseWt[ch] = 1f;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < constants.Length; i++)
+                {
+                    int ch = constants[i].Channel;
+                    poseVal[ch] += weight * constants[i].Value;
+                    poseWt[ch] += weight;
+                }
+            }
+
+            var vec3s = plan.Vec3s;
+            for (int i = 0; i < vec3s.Length; i++)
+            {
+                ref readonly var op = ref vec3s[i];
+                var times = op.Times;
+                float x, y, z;
+                if (time >= times[0] && time < times[times.Length - 1])
+                {
+                    int lo = KeySegments.FindSegment(times, time, ref cursors[op.CursorIndex]);
+                    float dt = time - times[lo];
+                    int c = 4 * lo;
+                    x = SampledCurve.Cubic(op.Coeff0, c, dt);
+                    y = SampledCurve.Cubic(op.Coeff1, c, dt);
+                    z = SampledCurve.Cubic(op.Coeff2, c, dt);
+                }
+                else
+                {
+                    x = op.C0.Evaluate(time, ref cursors[op.CursorIndex]);
+                    y = op.C1.Evaluate(time, ref cursors[op.CursorIndex + 1]);
+                    z = op.C2.Evaluate(time, ref cursors[op.CursorIndex + 2]);
+                }
+                if (unitDirect)
+                {
+                    poseVal[op.Ch0] = 0f + x; poseWt[op.Ch0] = 1f;
+                    poseVal[op.Ch1] = 0f + y; poseWt[op.Ch1] = 1f;
+                    poseVal[op.Ch2] = 0f + z; poseWt[op.Ch2] = 1f;
+                }
+                else
+                {
+                    poseVal[op.Ch0] += weight * x; poseWt[op.Ch0] += weight;
+                    poseVal[op.Ch1] += weight * y; poseWt[op.Ch1] += weight;
+                    poseVal[op.Ch2] += weight * z; poseWt[op.Ch2] += weight;
+                }
+            }
+
+            var quats = plan.Quats;
+            for (int i = 0; i < quats.Length; i++)
+            {
+                ref readonly var op = ref quats[i];
+                float x, y, z, w;
+                var times = op.Times;
+                if (times != null && time >= times[0] && time < times[times.Length - 1])
+                {
+                    int lo = KeySegments.FindSegment(times, time, ref cursors[op.CursorIndex]);
+                    float dt = time - times[lo];
+                    int c = 4 * lo;
+                    x = SampledCurve.Cubic(op.Coeff0, c, dt);
+                    y = SampledCurve.Cubic(op.Coeff1, c, dt);
+                    z = SampledCurve.Cubic(op.Coeff2, c, dt);
+                    w = SampledCurve.Cubic(op.Coeff3, c, dt);
+                }
+                else
+                {
+                    x = op.C0.Evaluate(time, ref cursors[op.CursorIndex]);
+                    y = op.C1.Evaluate(time, ref cursors[op.CursorIndex + 1]);
+                    z = op.C2.Evaluate(time, ref cursors[op.CursorIndex + 2]);
+                    w = op.C3.Evaluate(time, ref cursors[op.CursorIndex + 3]);
+                }
+                float m = MathF.Sqrt(x * x + y * y + z * z + w * w);
+                if (m < 1e-6f) continue;
+                x /= m; y /= m; z /= m; w /= m;
+                int ch = op.Ch0;
+                if (unitDirect)
+                {
+                    poseVal[ch] = x; poseWt[ch] = 1f;
+                    poseVal[ch + 1] = y; poseWt[ch + 1] = 1f;
+                    poseVal[ch + 2] = z; poseWt[ch + 2] = 1f;
+                    poseVal[ch + 3] = w; poseWt[ch + 3] = 1f;
+                }
+                else
+                {
+                    if (!directWrite)
                     {
-                        pose.Objects[ch] = objectCurves[i].Evaluate(time, ref objCursors[i]);
-                        pose.ObjectWeight[ch] = weight;
+                        float dot = poseVal[ch] * x + poseVal[ch + 1] * y + poseVal[ch + 2] * z + poseVal[ch + 3] * w;
+                        if (dot < 0f) { x = -x; y = -y; z = -z; w = -w; }
                     }
+                    poseVal[ch] += weight * x; poseWt[ch] += weight;
+                    poseVal[ch + 1] += weight * y; poseWt[ch + 1] += weight;
+                    poseVal[ch + 2] += weight * z; poseWt[ch + 2] += weight;
+                    poseVal[ch + 3] += weight * w; poseWt[ch + 3] += weight;
+                }
+            }
+
+            var scalars = plan.Scalars;
+            for (int i = 0; i < scalars.Length; i++)
+            {
+                ref readonly var op = ref scalars[i];
+                float v;
+                var seg = op.Segments;
+                if (!op.Stepped && seg != null && seg.m_OwnEvaluation == null)
+                {
+                    var times = seg.m_Times;
+                    if (time >= times[0] && time < times[times.Length - 1])
+                    {
+                        if (seg.m_IsConstant) v = seg.m_ConstantValue;
+                        else
+                        {
+                            int lo = KeySegments.FindSegment(times, time, ref cursors[op.CursorIndex]);
+                            v = SampledCurve.Cubic(seg.m_Coefficients, 4 * lo, time - times[lo]);
+                        }
+                    }
+                    else
+                    {
+                        v = op.Curve.Evaluate(time, ref cursors[op.CursorIndex]);
+                    }
+                }
+                else
+                {
+                    v = op.Stepped
+                        ? op.Curve.EvaluateStepped(time, ref cursors[op.CursorIndex])
+                        : op.Curve.Evaluate(time, ref cursors[op.CursorIndex]);
+                }
+                int ch = op.Channel;
+                if (unitDirect)
+                {
+                    poseVal[ch] = 0f + v;
+                    poseWt[ch] = 1f;
+                }
+                else
+                {
+                    poseVal[ch] += weight * v;
+                    poseWt[ch] += weight;
                 }
             }
         }
@@ -504,6 +680,18 @@ namespace Unbound.Runtime
             bool humanBodyInRootMotion = false, bool skipTransforms = false, Unbound.Runtime.Playables.AnimStream stream = null,
             Transform rootDuringCull = null, bool placedGoals = false)
         {
+            if (count == 1 && !layers[0].Additive && layers[0].Weight >= 1f
+                && !layers[0].AnimationPose.HasKeepFillRest && layers[0].Last == null
+                && written == null && !placedGoals)
+            {
+                if (stream != null)
+                {
+                    WriteSingleLayerToStream(b, layers[0].AnimationPose, stream);
+                    return;
+                }
+                WriteSingleLayerDirect(b, layers[0].AnimationPose, skipTransforms, rootDuringCull);
+                return;
+            }
             var s = Rent(b);
             try
             {
@@ -516,24 +704,32 @@ namespace Unbound.Runtime
                 {
                     var p0 = layers[0].AnimationPose;
                     var w0 = p0.Weight;
-                    var k0 = p0.Keep;
-                    var f0 = p0.Fill;
-                    var r0 = p0.Rest;
-                    for (int c = 0; c < n; c++)
+                    if (!p0.HasKeepFillRest)
                     {
-                        float k = k0[c];
-                        if (k > 0f)
+                        for (int c = 0; c < n; c++)
+                            if (w0[c] > 0f) touched[c] = true;
+                    }
+                    else
+                    {
+                        var k0 = p0.Keep;
+                        var f0 = p0.Fill;
+                        var r0 = p0.Rest;
+                        for (int c = 0; c < n; c++)
                         {
-                            touched[c] = true;
-                            if (written == null || c >= held.Length || !held[c])
+                            float k = k0[c];
+                            if (k > 0f)
                             {
-                                needsCurrent[c] = true;
-                                anyNeedsCurrent = true;
+                                touched[c] = true;
+                                if (written == null || c >= held.Length || !held[c])
+                                {
+                                    needsCurrent[c] = true;
+                                    anyNeedsCurrent = true;
+                                }
                             }
-                        }
-                        else if (w0[c] > 0f || f0[c] > 0f || r0[c] > 0f)
-                        {
-                            touched[c] = true;
+                            else if (w0[c] > 0f || f0[c] > 0f || r0[c] > 0f)
+                            {
+                                touched[c] = true;
+                            }
                         }
                     }
                 }
@@ -546,8 +742,15 @@ namespace Unbound.Runtime
                         for (int l = 0; l < count; l++)
                         {
                             var p = layers[l].AnimationPose;
-                            if (p.Keep[c] > 0f) { t = true; keep = true; }
-                            else if (p.Weight[c] > 0f || p.Fill[c] > 0f || p.Rest[c] > 0f) t = true;
+                            if (p.HasKeepFillRest)
+                            {
+                                if (p.Keep[c] > 0f) { t = true; keep = true; }
+                                else if (p.Weight[c] > 0f || p.Fill[c] > 0f || p.Rest[c] > 0f) t = true;
+                            }
+                            else if (p.Weight[c] > 0f)
+                            {
+                                t = true;
+                            }
                         }
                         touched[c] = t;
                         if (keep && (written == null || c >= held.Length || !held[c]))
@@ -593,9 +796,101 @@ namespace Unbound.Runtime
                 {
                     Array.Copy(s.Result, stream.Values, n);
                     Array.Copy(s.Touched, stream.Animated, n);
-                    Array.Copy(s.Objects, stream.Objects, b.ObjectCount);
-                    Array.Copy(s.ObjectTouched, stream.ObjectAnimated, b.ObjectCount);
+                    if (b.ObjectCount > 0)
+                    {
+                        Array.Copy(s.Objects, stream.Objects, b.ObjectCount);
+                        Array.Copy(s.ObjectTouched, stream.ObjectAnimated, b.ObjectCount);
+                    }
                 }
+            }
+            finally
+            {
+                Return(s);
+            }
+        }
+
+        /// <summary>Single-pass composition for one full-weight non-additive layer with no Keep/Fill/Rest
+        /// directly into the output arrays (zero Scratch rent, zero redundant copies).</summary>
+        static void ComposeSingleLayer(AnimationBindings b, AnimationPose p0, float[] outValues, bool[] outTouched,
+            Object[] outObjects, bool[] outObjectTouched)
+        {
+            int n = b.FloatCount;
+            var v0 = p0.Value;
+            var w0 = p0.Weight;
+            var defaults = b.Defaults;
+            var owners = b.FloatOwner;
+            for (int c = 0; c < n;)
+            {
+                var owner = owners[c];
+                if (owner != null && owner.IsQuaternion && owner.First == c && owner.Width == 4 && c + 3 < n)
+                {
+                    float w = w0[c];
+                    if (w > 0f)
+                    {
+                        float x = v0[c], y = v0[c + 1], z = v0[c + 2], qw = v0[c + 3];
+                        if (w < 1f)
+                        {
+                            var r = Normalized(defaults[c], defaults[c + 1], defaults[c + 2], defaults[c + 3]);
+                            float f = (x * r.x + y * r.y + z * r.z + qw * r.w < 0f ? -1f : 1f) * (1f - w);
+                            x += f * r.x; y += f * r.y; z += f * r.z; qw += f * r.w;
+                        }
+                        float m = MathF.Sqrt(x * x + y * y + z * z + qw * qw);
+                        if (m < 1e-6f)
+                        {
+                            outValues[c] = 0f; outValues[c + 1] = 0f; outValues[c + 2] = 0f; outValues[c + 3] = 1f;
+                        }
+                        else
+                        {
+                            outValues[c] = x / m; outValues[c + 1] = y / m; outValues[c + 2] = z / m; outValues[c + 3] = qw / m;
+                        }
+                        outTouched[c] = true; outTouched[c + 1] = true; outTouched[c + 2] = true; outTouched[c + 3] = true;
+                    }
+                    else
+                    {
+                        outTouched[c] = false; outTouched[c + 1] = false; outTouched[c + 2] = false; outTouched[c + 3] = false;
+                    }
+                    c += 4;
+                    continue;
+                }
+                float ws = w0[c];
+                if (ws > 0f)
+                {
+                    outValues[c] = ws == 1f ? v0[c] : (ws > 1f ? v0[c] / ws : v0[c] + (1f - ws) * defaults[c]);
+                    outTouched[c] = true;
+                }
+                else
+                {
+                    outTouched[c] = false;
+                }
+                c++;
+            }
+            int mObj = b.ObjectCount;
+            if (mObj > 0)
+            {
+                var ow = p0.ObjectWeight;
+                var objs = p0.Objects;
+                for (int c = 0; c < mObj; c++)
+                {
+                    if (ow[c] > 0f) { outObjects[c] = objs[c]; outObjectTouched[c] = true; }
+                    else { outObjects[c] = null; outObjectTouched[c] = false; }
+                }
+            }
+        }
+
+        static void WriteSingleLayerToStream(AnimationBindings b, AnimationPose p0, Unbound.Runtime.Playables.AnimStream stream) =>
+            ComposeSingleLayer(b, p0, stream.Values, stream.Animated, stream.Objects, stream.ObjectAnimated);
+
+        static void WriteSingleLayerDirect(AnimationBindings b, AnimationPose p0, bool skipTransforms, Transform rootDuringCull)
+        {
+            var s = Rent(b);
+            try
+            {
+                ComposeSingleLayer(b, p0, s.Result, s.Touched, s.Objects, s.ObjectTouched);
+                var plan = b.GetWritePlan();
+                if (plan.HasReentrantGroups) ReadCurrentPartialOtherGroups(b, s, b.FloatCount, skipTransforms);
+                WriteComposed(b, s.Result, s.Touched, b.FloatCount, s.Objects, s.ObjectTouched, b.ObjectCount,
+                    skipRoot: null, skipTransforms, rootDuringCull, s.Scripts,
+                    currentSnapshot: plan.HasReentrantGroups ? s.Current : null);
             }
             finally
             {
@@ -942,6 +1237,16 @@ namespace Unbound.Runtime
                 WriteStreamOnlyRoot(b, values, animated, n, objects, objectAnimated, m, onlyRoot, skipTransforms);
                 return;
             }
+            if (onlyRoot == null)
+            {
+                var plan = b.GetWritePlan();
+                if (!plan.HasReentrantGroups)
+                {
+                    WriteComposed(b, values, animated, n, objects, objectAnimated, m, skipRoot, skipTransforms,
+                        rootDuringCull: null, scripts: null, currentSnapshot: null);
+                    return;
+                }
+            }
             var s = Rent(b);
             try
             {
@@ -952,13 +1257,13 @@ namespace Unbound.Runtime
                     Array.Copy(objectAnimated, s.ObjectTouched, m);
                     Array.Copy(objects, s.Objects, m);
                 }
-                if (onlyRoot != null || skipRoot != null)
+                if (onlyRoot != null)
                 {
                     var groups = b.Groups;
                     for (int k = 0; k < groups.Count; k++)
                     {
                         var group = groups[k];
-                        if ((onlyRoot == null || ReferenceEquals(group.Target, onlyRoot))
+                        if (ReferenceEquals(group.Target, onlyRoot)
                             && (skipRoot == null || !ReferenceEquals(group.Target, skipRoot))) continue;
                         if (group.IsObject) { if (group.First < m) s.ObjectTouched[group.First] = false; }
                         else
@@ -968,8 +1273,23 @@ namespace Unbound.Runtime
                         }
                     }
                 }
-                ReadCurrentPartialOnly(b, s, skipTransforms);
-                Write(b, s, skipTransforms);
+                else if (skipRoot != null)
+                {
+                    var rootGroups = b.GroupsForTarget(skipRoot);
+                    for (int k = 0; k < rootGroups.Length; k++)
+                    {
+                        var group = rootGroups[k];
+                        if (group.IsObject) { if (group.First < m) s.ObjectTouched[group.First] = false; }
+                        else
+                        {
+                            int end = Math.Min(group.First + group.Width, n);
+                            for (int c = group.First; c < end; c++) s.Touched[c] = false;
+                        }
+                    }
+                }
+                ReadCurrentPartialOtherGroups(b, s, n, skipTransforms);
+                WriteComposed(b, s.Result, s.Touched, n, s.Objects, s.ObjectTouched, m, skipRoot: null, skipTransforms,
+                    rootDuringCull: null, s.Scripts, currentSnapshot: s.Current);
             }
             finally
             {
@@ -1099,19 +1419,19 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>Reads current values for WriteStream: only partially-touched groups need their
-        /// untouched channels preserved; fully-touched groups overwrite every channel before Write.</summary>
-        static void ReadCurrentPartialOnly(AnimationBindings b, Scratch s, bool skipTransforms)
+        /// <summary>Snapshots current values for partially-touched non-TRS groups before reentrant
+        /// callbacks can run during WriteComposed.</summary>
+        static void ReadCurrentPartialOtherGroups(AnimationBindings b, Scratch s, int n, bool skipTransforms)
         {
-            var groups = b.Groups;
+            var other = b.GetWritePlan().OtherGroups;
             var touched = s.Touched;
-            for (int k = 0; k < groups.Count; k++)
+            for (int k = 0; k < other.Length; k++)
             {
-                var g = groups[k];
+                var g = other[k];
                 if (g.IsObject || !g.Alive) continue;
-                if (skipTransforms && (g.Target is Transform || g is SkeletonGroup || g.HumanCurve >= 0)) continue;
+                if (skipTransforms && g.IsTransformOrHuman) continue;
                 int first = g.First, width = g.Width;
-                if (width <= 1) continue; // width-1 touched group overwrites its only channel
+                if (width <= 1 || first + width > n) continue;
                 bool any = false, all = true;
                 for (int i = 0; i < width; i++)
                 {
@@ -1131,33 +1451,167 @@ namespace Unbound.Runtime
             return false;
         }
 
-        static void Write(AnimationBindings b, Scratch s, bool skipTransforms = false, Transform rootDuringCull = null)
+        [ThreadStatic] static float[] t_PartialScratch;
+
+        static void Write(AnimationBindings b, Scratch s, bool skipTransforms = false, Transform rootDuringCull = null) =>
+            WriteComposed(b, s.Result, s.Touched, b.FloatCount, s.Objects, s.ObjectTouched, b.ObjectCount,
+                skipRoot: null, skipTransforms, rootDuringCull, s.Scripts, currentSnapshot: s.Current);
+
+        /// <summary>Writes composed float and object channels to the scene: batches plain Transform
+        /// position/rotation/scale per bone into a single MarkChanged() call and avoids copying
+        /// fully-touched non-Transform groups.</summary>
+        static void WriteComposed(AnimationBindings b, float[] values, bool[] touched, int n, Object[] objects, bool[] objectTouched, int m,
+            Transform skipRoot, bool skipTransforms, Transform rootDuringCull, List<MonoBehaviour> scripts, float[] currentSnapshot)
         {
+            var plan = b.GetWritePlan();
             using var physics = AnimatedPhysicsWrites.Begin(b.Owner);
-            // The group list may grow (it is only appended to) while game code runs: iterate
-            // what exists now.
-            var groups = b.Groups;
-            int count = groups.Count;
-            for (int k = 0; k < count; k++)
+            var trsEntries = plan.TrsEntries;
+            if (trsEntries.Length > 0 && (!skipTransforms || rootDuringCull != null))
             {
-                var g = groups[k];
-                if (!g.Alive || skipTransforms && ((g.Target is Transform && !ReferenceEquals(g.Target, rootDuringCull)) || g is SkeletonGroup || g.HumanCurve >= 0)) continue;
+                Transform.SyncJobs();
+                for (int k = 0; k < trsEntries.Length; k++)
+                {
+                    ref readonly var e = ref trsEntries[k];
+                    var t = e.Transform;
+                    if (ReferenceEquals(t, null) || t.m_Destroyed) continue;
+                    if (skipTransforms && !ReferenceEquals(t, rootDuringCull)) continue;
+                    if (skipRoot != null && ReferenceEquals(t, skipRoot)) continue;
+                    bool changed = false;
+
+                    int p = e.PosFirst;
+                    if (p >= 0 && p + 2 < n)
+                    {
+                        bool t0 = touched[p], t1 = touched[p + 1], t2 = touched[p + 2];
+                        if (t0 | t1 | t2)
+                        {
+                            var cur = t.m_LocalPosition;
+                            float x = t0 ? values[p] : cur.x;
+                            float y = t1 ? values[p + 1] : cur.y;
+                            float z = t2 ? values[p + 2] : cur.z;
+                            if (x != cur.x || y != cur.y || z != cur.z)
+                            {
+                                if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
+                                {
+                                    t.m_LocalPosition = new Vector3(x, y, z);
+                                    changed = true;
+                                }
+                                else
+                                {
+                                    t.localPosition = new Vector3(x, y, z);
+                                }
+                            }
+                        }
+                    }
+
+                    int r = e.RotFirst;
+                    if (r >= 0 && r + 3 < n)
+                    {
+                        bool t0 = touched[r], t1 = touched[r + 1], t2 = touched[r + 2], t3 = touched[r + 3];
+                        if (t0 | t1 | t2 | t3)
+                        {
+                            var cur = t.m_LocalRotation;
+                            float x = t0 ? values[r] : cur.x;
+                            float y = t1 ? values[r + 1] : cur.y;
+                            float z = t2 ? values[r + 2] : cur.z;
+                            float w = t3 ? values[r + 3] : cur.w;
+                            if (x != cur.x || y != cur.y || z != cur.z || w != cur.w)
+                            {
+                                float m2 = x * x + y * y + z * z + w * w;
+                                if (m2 >= 1e-12f)
+                                {
+                                    float inv = MathF.Sqrt(m2);
+                                    t.m_LocalRotation = Transform.NormalizeParentingRotation(new Quaternion(x / inv, y / inv, z / inv, w / inv));
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+
+                    int sc = e.ScaleFirst;
+                    if (sc >= 0 && sc + 2 < n)
+                    {
+                        bool t0 = touched[sc], t1 = touched[sc + 1], t2 = touched[sc + 2];
+                        if (t0 | t1 | t2)
+                        {
+                            var cur = t.m_LocalScale;
+                            float x = t0 ? values[sc] : cur.x;
+                            float y = t1 ? values[sc + 1] : cur.y;
+                            float z = t2 ? values[sc + 2] : cur.z;
+                            if (x != cur.x || y != cur.y || z != cur.z)
+                            {
+                                if (float.IsFinite(x) && float.IsFinite(y) && float.IsFinite(z))
+                                {
+                                    t.m_LocalScale = new Vector3(x, y, z);
+                                    changed = true;
+                                }
+                                else
+                                {
+                                    t.localScale = new Vector3(x, y, z);
+                                }
+                            }
+                        }
+                    }
+
+                    if (changed) t.MarkChanged();
+                }
+            }
+
+            var other = plan.OtherGroups;
+            for (int k = 0; k < other.Length; k++)
+            {
+                var g = other[k];
+                if (!g.Alive) continue;
+                if (skipRoot != null && ReferenceEquals(g.Target, skipRoot)) continue;
+                if (skipTransforms && g.IsTransformOrHuman && !ReferenceEquals(g.Target, rootDuringCull)) continue;
                 try
                 {
                     bool changed;
                     if (g.IsObject)
                     {
-                        if (!s.ObjectTouched[g.First]) continue;
-                        changed = g.WriteObject(s.Objects[g.First]);
+                        if (g.First >= m || !objectTouched[g.First]) continue;
+                        changed = g.WriteObject(objects[g.First]);
                     }
                     else
                     {
-                        if (!AnyTouched(g, s.Touched)) continue;
-                        for (int i = 0; i < g.Width; i++)
-                            if (s.Touched[g.First + i]) s.Current[g.First + i] = s.Result[g.First + i];
-                        changed = g.Write(s.Current, g.First);
+                        int first = g.First, width = g.Width;
+                        if (first + width > n) continue;
+                        if (width == 1)
+                        {
+                            if (!touched[first]) continue;
+                            changed = g.Write(values, first);
+                        }
+                        else
+                        {
+                            bool any = false, all = true;
+                            for (int i = 0; i < width; i++)
+                            {
+                                if (touched[first + i]) any = true;
+                                else all = false;
+                            }
+                            if (!any) continue;
+                            if (all)
+                            {
+                                changed = g.Write(values, first);
+                            }
+                            else if (currentSnapshot != null)
+                            {
+                                for (int i = 0; i < width; i++)
+                                    if (touched[first + i]) currentSnapshot[first + i] = values[first + i];
+                                changed = g.Write(currentSnapshot, first);
+                            }
+                            else
+                            {
+                                var buf = t_PartialScratch;
+                                if (buf == null || buf.Length < width) t_PartialScratch = buf = new float[Math.Max(width, 4)];
+                                g.Read(buf, 0);
+                                for (int i = 0; i < width; i++)
+                                    if (touched[first + i]) buf[i] = values[first + i];
+                                changed = g.Write(buf, 0);
+                            }
+                        }
                     }
-                    if (changed && g.Script != null && !IdentityLists.Contains(s.Scripts, g.Script)) s.Scripts.Add(g.Script);
+                    if (changed && g.Script != null && scripts != null && !IdentityLists.Contains(scripts, g.Script))
+                        scripts.Add(g.Script);
                 }
                 catch (Exception e)
                 {
@@ -1165,7 +1619,7 @@ namespace Unbound.Runtime
                 }
             }
             b.Skeleton?.Apply();
-            NotifyScripts(s.Scripts);
+            if (scripts != null) NotifyScripts(scripts);
         }
 
         static readonly ConcurrentDictionary<Type, MethodInfo> s_DidApply = new ConcurrentDictionary<Type, MethodInfo>();

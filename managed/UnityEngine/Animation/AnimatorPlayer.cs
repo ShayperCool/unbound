@@ -226,6 +226,7 @@ namespace Unbound.Runtime
                 Layers[i] = new LayerRun { Def = graph.Layers[i], Weight = graph.Layers[i].DefaultWeight };
             m_TimingLayers = TimingLayers(controller, graph);
             m_MayHold = AnyHoldingState();
+            m_HasNoWriteDefaults = AnyNoWriteDefaultsState();
             m_HasBehaviours = HasAnyBehaviours(graph);
             foreach (var layer in Layers)
             {
@@ -264,6 +265,8 @@ namespace Unbound.Runtime
             m_MotionMasks.Clear();
             m_LastMotionMask = default;
             m_NullMotionMask = default;
+            m_MissingLayerCache.Clear();
+            m_LastMissingLayer = default;
             Array.Clear(m_LayerChannels);
             Array.Clear(m_LayerMasks);
             foreach (var layer in Layers)
@@ -1251,12 +1254,19 @@ namespace Unbound.Runtime
                 m_LayerPoses[i].AnimationPose.Grow(Bindings.FloatCount, Bindings.ObjectCount);
             m_PosedFloats = Bindings.FloatCount;
             m_PosedObjects = Bindings.ObjectCount;
-            if (m_Written.Length < Bindings.FloatCount)
+            float[] written = null;
+            bool[] held = null;
+            if (m_HasNoWriteDefaults)
             {
-                Array.Resize(ref m_Written, Bindings.FloatCount);
-                Array.Resize(ref m_WrittenHeld, Bindings.FloatCount);
+                if (m_Written.Length < Bindings.FloatCount)
+                {
+                    Array.Resize(ref m_Written, Bindings.FloatCount);
+                    Array.Resize(ref m_WrittenHeld, Bindings.FloatCount);
+                }
+                written = m_Written;
+                held = m_WrittenHeld;
             }
-            PoseWriter.WriteLayers(Bindings, m_LayerPoses, count, m_Written, m_WrittenHeld, humanBodyInRootMotion: Attached,
+            PoseWriter.WriteLayers(Bindings, m_LayerPoses, count, written, held, humanBodyInRootMotion: Attached,
                 skipTransforms: skipTransforms, stream: stream, rootDuringCull: RootDuringCull(), placedGoals: m_PlacedHuman != null);
             if (skipTransforms || stream != null) return;
             FinishWrite(count);
@@ -1439,6 +1449,8 @@ namespace Unbound.Runtime
                 m_MotionMasks.Clear();
                 m_LastMotionMask = default;
                 m_NullMotionMask = default;
+                m_MissingLayerCache.Clear();
+                m_LastMissingLayer = default;
                 Array.Clear(m_LayerChannels);
                 Array.Clear(m_LayerMasks);
             }
@@ -1477,21 +1489,28 @@ namespace Unbound.Runtime
                 // A state without a motion and without write defaults that a transition leaves keeps
                 // the values it held when the transition began (measured: the layer's blended values
                 // during the transition do not become its own; as a transition's destination it takes them).
-                bool frozen = source.Next != null && source.Transition != null && Holds(layer, source.Current);
                 if (!layer.Def.Additive)
                 {
-                    // Combining the layers records the layer's values anew.
-                    EnsureLast(layer);
-                    if (!frozen)
+                    if (m_MayHold)
                     {
-                        Array.Clear(layer.Held);
-                        m_LayerPoses[i].Last = layer.Last;
-                        m_LayerPoses[i].Held = layer.Held;
+                        bool frozen = source.Next != null && source.Transition != null && Holds(layer, source.Current);
+                        // Combining the layers records the layer's values anew.
+                        EnsureLast(layer);
+                        if (!frozen)
+                        {
+                            Array.Clear(layer.Held);
+                            m_LayerPoses[i].Last = layer.Last;
+                            m_LayerPoses[i].Held = layer.Held;
+                        }
                     }
                 }
                 else
                 {
-                    if (!frozen) KeepLast(layer, pose);
+                    if (m_MayHold)
+                    {
+                        bool frozen = source.Next != null && source.Transition != null && Holds(layer, source.Current);
+                        if (!frozen) KeepLast(layer, pose);
+                    }
                     // The layer writes what its motions animate every frame, if only with no difference.
                     AddNoDifference(pose, 1f, LayerChannels(i).Floats, null, mask, onlyUnweighted: true);
                 }
@@ -1530,8 +1549,24 @@ namespace Unbound.Runtime
         bool Holds(LayerRun layer, StateRun run) => run != null && !run.Def.WriteDefaults && MotionOf(layer.Def, run.Def) == null;
 
         /// <summary>Whether a layer has a state that holds (<see cref="Holds"/>): only then does a
-        /// layer's own root step need keeping in every evaluation.</summary>
+        /// layer's own root step and last values need keeping in every evaluation.</summary>
         bool m_MayHold;
+
+        /// <summary>Whether any state in any layer has writeDefaultValues off: only then does the
+        /// player need to track <see cref="m_Written"/> / <see cref="m_WrittenHeld"/>.</summary>
+        readonly bool m_HasNoWriteDefaults;
+
+        bool AnyNoWriteDefaultsState()
+        {
+            foreach (var layer in Layers)
+            {
+                int synced = layer.Def.SyncedLayerIndex;
+                var states = synced >= 0 && synced < Layers.Length ? Layers[synced].Def.States : layer.Def.States;
+                foreach (var state in states)
+                    if (!state.WriteDefaults) return true;
+            }
+            return false;
+        }
 
         bool AnyHoldingState()
         {
@@ -1579,7 +1614,11 @@ namespace Unbound.Runtime
             for (int c = 0; c < Bindings.FloatCount; c++)
             {
                 if ((c < animated.Length && animated[c]) || (c < inLayer.Length && inLayer[c]) || (mask != null && !mask[c])) continue;
-                if (pose.Keep[c] > 0f) pose.Fill[c] += weight;
+                if (pose.Keep[c] > 0f)
+                {
+                    pose.Fill[c] += weight;
+                    pose.HasKeepFillRest = true;
+                }
             }
         }
 
@@ -1704,13 +1743,36 @@ namespace Unbound.Runtime
             // holds the base layer's channels as they were; as the first state it leaves them).
             bool holds = motion == null && !run.Def.WriteDefaults;
             if (holds) SampleLast(layer, weight, pose);
-            var (animated, animatedObjects) = MotionMask(motion, mirror);
-            var (inLayer, objectsInLayer) = LayerChannels(layerIndex);
             var leftAs = holds ? pose.Fill : !run.Def.WriteDefaults ? pose.Keep : motion != null ? pose.Fill : pose.Rest;
             // The base layer's write defaults also cover channels bound by the Animator's outputs.
             bool outputBound = Attached && layerIndex == 0 && run.Def.WriteDefaults
+                && Unbound.Runtime.Playables.AnimationOutputs.ActiveCount(m_Animator) > 0
                 && Unbound.Runtime.Playables.AnimationOutputs.BoundChannels(m_Animator, ref m_OutputBound, ref m_OutputObjectBound,
                     Bindings.FloatCount, Bindings.ObjectCount);
+            if (!holds && !tree && run.Def.WriteDefaults && !outputBound && mask == null)
+            {
+                var missing = MissingLayerFloats(layerIndex, motion, mirror);
+                if (missing.Length > 0)
+                {
+                    for (int i = 0; i < missing.Length; i++) leftAs[missing[i]] += weight;
+                    pose.HasKeepFillRest = true;
+                }
+                if (layerIndex > 0 || Bindings.ObjectCount == 0) return;
+                var (_, animatedObjectsFast) = MotionMask(motion, mirror);
+                var (_, objectsInLayerFast) = LayerChannels(layerIndex);
+                for (int c = 0; c < Bindings.ObjectCount && c < objectsInLayerFast.Length; c++)
+                {
+                    if (animatedObjectsFast[c] || !objectsInLayerFast[c] || (objectMask != null && !objectMask[c])) continue;
+                    if (weight > pose.ObjectWeight[c])
+                    {
+                        pose.Objects[c] = Bindings.ObjectDefaults[c];
+                        pose.ObjectWeight[c] = weight;
+                    }
+                }
+                return;
+            }
+            var (animated, animatedObjects) = MotionMask(motion, mirror);
+            var (inLayer, objectsInLayer) = LayerChannels(layerIndex);
             for (int c = 0; c < Bindings.FloatCount; c++)
             {
                 if (mask != null && !mask[c]) continue;
@@ -1727,6 +1789,7 @@ namespace Unbound.Runtime
                 if (run.Def.WriteDefaults && (c >= inLayer.Length || !inLayer[c]) && !(outputBound && m_OutputBound[c])) continue;
                 if (holds && c < layer.Held.Length && layer.Held[c]) continue;
                 leftAs[c] += left;
+                pose.HasKeepFillRest = true;
             }
             if (!run.Def.WriteDefaults || layerIndex > 0) return;
             for (int c = 0; c < Bindings.ObjectCount && c < objectsInLayer.Length; c++)
@@ -1739,6 +1802,46 @@ namespace Unbound.Runtime
                     pose.ObjectWeight[c] = weight;
                 }
             }
+        }
+
+        readonly Dictionary<(int LayerIndex, Motion Motion, bool Mirror), (int[] Missing, int FloatCount, int ClipEpoch, int OverrideVersion)> m_MissingLayerCache =
+            new Dictionary<(int, Motion, bool), (int[], int, int, int)>();
+        (int LayerIndex, Motion Motion, bool Mirror, int FloatCount, int ClipEpoch, int OverrideVersion, int[] Missing) m_LastMissingLayer;
+
+        int[] MissingLayerFloats(int layerIndex, Motion motion, bool mirror)
+        {
+            int fc = Bindings.FloatCount;
+            int epoch = Bindings.ClipEpoch;
+            int ov = m_OverrideVersion;
+            if (m_LastMissingLayer.Missing != null && m_LastMissingLayer.LayerIndex == layerIndex
+                && ReferenceEquals(m_LastMissingLayer.Motion, motion) && m_LastMissingLayer.Mirror == mirror
+                && m_LastMissingLayer.FloatCount == fc && m_LastMissingLayer.ClipEpoch == epoch && m_LastMissingLayer.OverrideVersion == ov)
+                return m_LastMissingLayer.Missing;
+            var key = (layerIndex, motion, mirror);
+            if (m_MissingLayerCache.TryGetValue(key, out var cached)
+                && cached.FloatCount == fc && cached.ClipEpoch == epoch && cached.OverrideVersion == ov)
+            {
+                m_LastMissingLayer = (layerIndex, motion, mirror, fc, epoch, ov, cached.Missing);
+                return cached.Missing;
+            }
+            var (animated, _) = MotionMask(motion, mirror);
+            var (inLayer, _) = LayerChannels(layerIndex);
+            fc = Bindings.FloatCount;
+            epoch = Bindings.ClipEpoch;
+            int count = 0;
+            int limit = Math.Min(fc, inLayer.Length);
+            for (int c = 0; c < limit; c++)
+                if (inLayer[c] && (c >= animated.Length || !animated[c])) count++;
+            var missing = count == 0 ? Array.Empty<int>() : new int[count];
+            if (count > 0)
+            {
+                int k = 0;
+                for (int c = 0; c < limit; c++)
+                    if (inLayer[c] && (c >= animated.Length || !animated[c])) missing[k++] = c;
+            }
+            m_MissingLayerCache[key] = (missing, fc, epoch, ov);
+            m_LastMissingLayer = (layerIndex, motion, mirror, fc, epoch, ov, missing);
+            return missing;
         }
 
         /// <summary>A state is mirrored by its mirror flag, or by its bool parameter when

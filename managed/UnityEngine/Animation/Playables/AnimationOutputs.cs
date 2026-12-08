@@ -1735,7 +1735,8 @@ namespace Unbound.Runtime.Playables
             }
         }
 
-        internal static List<PlayableOutputData> Of(Animator animator) => s_ByAnimator.TryGetValue(animator, out var list) ? list : null;
+        internal static List<PlayableOutputData> Of(Animator animator) =>
+            s_ByAnimator.Count != 0 && s_ByAnimator.TryGetValue(animator, out var list) ? list : null;
 
         /// <summary>Whether an earlier output on its source port leaves this one out
         /// (PlayableGraphData.MarkInertOutputs).</summary>
@@ -1745,6 +1746,7 @@ namespace Unbound.Runtime.Playables
         /// output on their source port).</summary>
         internal static int ActiveCount(Animator animator)
         {
+            if (s_ByAnimator.Count == 0) return 0;
             int count = 0;
             if (Of(animator) is { } outputs)
                 foreach (var output in outputs)
@@ -1752,7 +1754,8 @@ namespace Unbound.Runtime.Playables
             return count;
         }
 
-        internal static bool HasPending(Animator animator) => s_Pending.TryGetValue(animator, out var list) && list.Count > 0;
+        internal static bool HasPending(Animator animator) =>
+            s_Pending.Count != 0 && s_Pending.TryGetValue(animator, out var list) && list.Count > 0;
 
         // The attached controller's write-defaults base also owns channels bound by its outputs
         // (6000.0.71f1, animculling explicit/*/Manual/controller). A later controller sample
