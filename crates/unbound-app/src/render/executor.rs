@@ -78,6 +78,7 @@ use crate::materials::{ResolvedMaterial, Resolver};
 use bytemuck::{Pod, Zeroable};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::{
+    collections::VecDeque,
     ops::Range,
     sync::{Arc, Mutex},
     time::Instant,
@@ -1170,6 +1171,12 @@ const MAX_DEFERRED_UNIFORMS: usize = 65_536;
 const STAGING_HIGH_WATER_BYTES: u64 = 1024 * 1024;
 /// Idle frames before an oversized reusable staging buffer is released.
 const STAGING_HIGH_WATER_IDLE_FRAMES: u64 = 8;
+/// Maximum pooled `Pass::items` vectors retained across frames for FIFO per-pass reuse.
+const MAX_POOLED_PASS_ITEMS: usize = 32;
+/// Maximum retained capacity of one pooled `Pass::items` vector (prevents one-off giant spikes).
+const MAX_POOLED_PASS_ITEM_CAP: usize = 16_384;
+/// Maximum retained capacity of `passes_scratch`.
+const MAX_POOLED_PASSES_CAP: usize = 512;
 
 /// A range of bytes uploaded once per submission via [`staging::StagingRing`] and copied
 /// into `destination` in exact command-stream order inside the same `wgpu::CommandEncoder`.
@@ -1549,6 +1556,10 @@ pub struct UnityRenderer {
     /// consecutive draws into native Metal 16-bit packed targets in one render pass encoder
     /// (`tests/projects/samplerstates`).
     deferred_passes: Vec<Op>,
+    /// Recycled `Vec<Op>` backing each submission to avoid per-frame reallocation.
+    passes_scratch: Vec<Op>,
+    /// FIFO pool of cleared `Pass::items` vectors reused across frames so pass `i` keeps its capacity.
+    pass_item_pool: VecDeque<Vec<PassItem>>,
     deferred_open: bool,
     deferred_depth_mark: usize,
     /// Coalesced CPU-to-GPU buffer upload bytes uploaded once per `encode()` and copied into
@@ -1763,6 +1774,10 @@ pub struct UnityRenderer {
     /// The `LightMode` tags of tagged-pass draws (renderer lists) and their monotonic generation.
     pass_tags: Vec<PropName>,
     pass_tags_gen: u64,
+    /// Monotonic revision bumped whenever camera matrices, target size/flip, or frame time changes.
+    camera_revision: u64,
+    /// Bit pattern of the last frame time observed by `execute()` for `camera_revision`.
+    last_camera_time_bits: u32,
     state: State,
     presented: Arc<Mutex<Option<Presented>>>,
     fixed_game_view: bool,
@@ -1838,6 +1853,8 @@ impl UnityRenderer {
             mipmaps: Default::default(),
             pending_mips: Default::default(),
             deferred_passes: Vec::new(),
+            passes_scratch: Vec::new(),
+            pass_item_pool: VecDeque::new(),
             deferred_open: false,
             deferred_depth_mark: 0,
             staging_uploads: Vec::new(),
@@ -1940,6 +1957,8 @@ impl UnityRenderer {
             keyword_sets: Default::default(),
             pass_tags: Vec::new(),
             pass_tags_gen: 1,
+            camera_revision: 1,
+            last_camera_time_bits: u32::MAX,
             state: State {
                 target: None,
                 viewport: [0.0; 4],
@@ -5271,7 +5290,7 @@ impl UnityRenderer {
             seed: None,
             color_load: wgpu::LoadOp::Load,
             depth_clear: None,
-            items: Vec::new(),
+            items: self.pass_item_pool.pop_front().unwrap_or_default(),
             args: Vec::new(),
             windows: Vec::new(),
             writes_buffers: false,
@@ -5316,9 +5335,20 @@ impl UnityRenderer {
             self.reset_pending_batch();
         }
         let time = self.started.elapsed().as_secs_f32();
+        let time_bits = time.to_bits();
+        if time_bits != self.last_camera_time_bits {
+            self.last_camera_time_bits = time_bits;
+            self.camera_revision = self.camera_revision.wrapping_add(1).max(1);
+        }
         let device = self.device.clone();
         let pin_gles = self.is_gles && !batch.iter().any(|c| matches!(c, Command::Plugin(_)));
-        let mut passes: Vec<Op> = std::mem::take(&mut self.deferred_passes);
+        let mut passes: Vec<Op> = if !self.deferred_passes.is_empty() {
+            std::mem::take(&mut self.deferred_passes)
+        } else {
+            let mut v = std::mem::take(&mut self.passes_scratch);
+            v.clear();
+            v
+        };
         // Whether the last pass is still open for the current target.
         let mut open = std::mem::take(&mut self.deferred_open);
         let mut end_frame = false;
@@ -5422,6 +5452,7 @@ impl UnityRenderer {
                         }
                         self.state.target = None;
                         self.target_generation = self.target_generation.wrapping_add(1).max(1);
+                        self.camera_revision = self.camera_revision.wrapping_add(1).max(1);
                         self.target_handles = (0, 0);
                         self.target_extra_handles.clear();
                         #[cfg(target_os = "macos")]
@@ -5622,6 +5653,7 @@ impl UnityRenderer {
                         self.plugins.target = (mip, slice);
                         let mut resolved_target = self.resolve_target(color, depth, mip, slice);
                         self.target_generation = self.target_generation.wrapping_add(1).max(1);
+                        self.camera_revision = self.camera_revision.wrapping_add(1).max(1);
                         // Further colors are drawn as the first is stored.
                         let stand_in = self.screen_stand_in;
                         if stand_in != 0 && color != stand_in && extra.contains(&stand_in) {
@@ -5732,6 +5764,7 @@ impl UnityRenderer {
                         self.state.view = view;
                         self.state.projection = projection;
                         self.state.cached_gpu_projection = None;
+                        self.camera_revision = self.camera_revision.wrapping_add(1).max(1);
                         // A scriptable pipeline sets the camera variables itself as it sets its
                         // matrices: there they follow every matrix change, as before.
                         if flags & commands::camera::PROPERTIES != 0
@@ -6621,7 +6654,13 @@ impl UnityRenderer {
             // until `Command::EndFrame` or a synchronization/hazard boundary (bounded by the
             // pending budget so offscreen workloads without `EndFrame` stay memory-bounded).
             if !end_frame && !self.exceeds_pending_budget(&passes) {
-                self.deferred_passes = std::mem::take(&mut passes);
+                if passes.is_empty() {
+                    if passes.capacity() > self.passes_scratch.capacity() {
+                        self.passes_scratch = std::mem::take(&mut passes);
+                    }
+                } else {
+                    self.deferred_passes = std::mem::take(&mut passes);
+                }
                 self.deferred_open = open;
                 self.deferred_depth_mark = depth_mark;
                 return true;
@@ -7546,7 +7585,9 @@ impl UnityRenderer {
                 .get(&draw.material)
                 .and_then(|m| m.blocks.get(&id))
                 .map(|b| &**b);
-            let program_offsets = self.compiled.push(id, &values, block);
+            let program_offsets =
+                self.compiled
+                    .push_with_hints(id, &values, block, self.camera_revision, has_any_cb);
             let mut window = None;
             if let Some((dots, visible)) = dots {
                 let dots_data_prop = self.known_props.dots_instance_data;
@@ -8415,6 +8456,9 @@ impl UnityRenderer {
     /// into a single `CommandEncoder`, and submits once.
     fn encode(&mut self, mut passes: Vec<Op>) {
         if passes.is_empty() && self.pre_stage_copies.is_empty() {
+            if passes.capacity() > self.passes_scratch.capacity() {
+                self.passes_scratch = passes;
+            }
             return;
         }
         self.encoded_ops += passes.len();
@@ -9151,6 +9195,24 @@ impl UnityRenderer {
         }
         // The next submission's argument copies run after this one's draws.
         self.indirect_args.used = 0;
+        for op in passes.drain(..) {
+            if let Op::Pass(mut pass) = op
+                && pass.items.capacity() > 0
+                && self.pass_item_pool.len() < MAX_POOLED_PASS_ITEMS
+            {
+                pass.items.clear();
+                if pass.items.capacity() > MAX_POOLED_PASS_ITEM_CAP {
+                    pass.items.shrink_to(MAX_POOLED_PASS_ITEM_CAP);
+                }
+                self.pass_item_pool.push_back(pass.items);
+            }
+        }
+        if passes.capacity() > self.passes_scratch.capacity() {
+            if passes.capacity() > MAX_POOLED_PASSES_CAP {
+                passes.shrink_to(MAX_POOLED_PASSES_CAP);
+            }
+            self.passes_scratch = passes;
+        }
     }
 
     pub(crate) fn readback_hub(&self) -> Arc<readback::AsyncReadbackHub> {
