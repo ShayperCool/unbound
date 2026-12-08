@@ -538,6 +538,16 @@ namespace UnityEngine.Tests
                 using (TestRelease.Pin(TestRelease.Measured))
                 {
                     Assert.False(FrameTimings.UseMetal);
+                    Assert.False(FrameTimings.HasNativeGpuFrameTime);
+                    Assert.Equal(1_000_000_000UL, FrameTimingManager.GetCpuTimerFrequency());
+                    Assert.Equal(1_000_000_000UL, FrameTimingManager.GetGpuTimerFrequency());
+                }
+
+                GraphicsDeviceProfile.Select("Vulkan");
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    Assert.False(FrameTimings.UseMetal);
+                    Assert.True(FrameTimings.HasNativeGpuFrameTime);
                     Assert.Equal(1_000_000_000UL, FrameTimingManager.GetCpuTimerFrequency());
                     Assert.Equal(1_000_000_000UL, FrameTimingManager.GetGpuTimerFrequency());
                 }

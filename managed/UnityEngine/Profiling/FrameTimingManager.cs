@@ -216,8 +216,14 @@ namespace Unbound.Runtime
             Compat.FrameTimingMetalMeasured &&
             GraphicsDeviceProfile.Current.Type == UnityEngine.Rendering.GraphicsDeviceType.Metal;
 
+        /// <summary>Whether the active graphics device reports hardware GPU frame timings from
+        /// the native renderer (macOS Metal and Linux Vulkan; OpenGL Core reports 0).</summary>
+        internal static bool HasNativeGpuFrameTime =>
+            UseMetal ||
+            GraphicsDeviceProfile.Current.Type == UnityEngine.Rendering.GraphicsDeviceType.Vulkan;
+
         static ulong ReadGpuFrameTimeNs(ulong gpuFrameId) =>
-            UseMetal ? Native.GpuFrameTimeNs(gpuFrameId) : 0;
+            HasNativeGpuFrameTime ? Native.GpuFrameTimeNs(gpuFrameId) : 0;
 
         internal static readonly FrameTimingRing Engine = new FrameTimingRing(ReadGpuFrameTimeNs);
 
@@ -235,7 +241,7 @@ namespace Unbound.Runtime
 
         internal static void MarkGpuFrameSubmitted()
         {
-            if (UseMetal) Engine.MarkGpuFrameSubmitted(Native.GpuSubmittedFrameId());
+            if (HasNativeGpuFrameTime) Engine.MarkGpuFrameSubmitted(Native.GpuSubmittedFrameId());
         }
 
         internal static void BeginRendering() => Engine.BeginRendering(Now());
