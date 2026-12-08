@@ -628,6 +628,8 @@ namespace Unbound.Runtime
 
             bool dynamicBounds = IsDynamicBoundsRenderer(renderer);
             bool transitionedToStatic = false;
+            if (!dynamicBounds && !renderer.HasWorldBoundsOverride)
+                renderer.m_HasNativeWorldBounds = false;
             if (dynamicBounds != renderer.m_NativeDynamicBounds)
             {
                 renderer.m_NativeDynamicBounds = dynamicBounds;

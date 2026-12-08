@@ -86,16 +86,27 @@ namespace UnityEngine.Tests
         {
             var prev = ShaderPassInfo.s_CallForTests;
             ShaderPassInfo.ResetForTests();
-            ShaderPassInfo.s_CallForTests = name => System.Text.Json.JsonSerializer.Serialize(new
+            ShaderPassInfo.s_CallForTests = name =>
             {
-                shader = name,
-                found = true,
-                tags = new Dictionary<string, string>(),
-                passes = new[]
+                var deps = name == "Tests/HotpathTerrainSplat"
+                    ? new Dictionary<string, string>
+                    {
+                        ["BaseMapShader"] = "Tests/HotpathTerrainBase",
+                        ["BaseMapGenShader"] = "Tests/HotpathTerrainBase",
+                    }
+                    : new Dictionary<string, string>();
+                return System.Text.Json.JsonSerializer.Serialize(new
                 {
-                    new { name = "ForwardLit", tags = new Dictionary<string, string> { ["LightMode"] = "UniversalForward" } },
-                },
-            });
+                    shader = name,
+                    found = true,
+                    tags = new Dictionary<string, string>(),
+                    dependencies = deps,
+                    passes = new[]
+                    {
+                        new { name = "ForwardLit", tags = new Dictionary<string, string> { ["LightMode"] = "UniversalForward" } },
+                    },
+                });
+            };
             return new CallbackDispose(() =>
             {
                 ShaderPassInfo.ResetForTests();
@@ -642,6 +653,64 @@ namespace UnityEngine.Tests
             Array.Sort(gExpected, (a, b) => FrameBuilder.CompareForList(grouped[a], grouped[b], SortingCriteria.CommonTransparent));
             Assert.Equal(gExpected, gActual);
 
+            // Large N (> 16) with SortingGroups exercises IntroSortIndices + PartitionIndices.
+            var largeGrouped = new List<FrameBuilder.DrawItem>(32);
+            var groupA = new[] { new FrameBuilder.SortLevel { Id = 100, SortingLayer = 0, SortingOrder = 1, Distance = 12f } };
+            var groupB = new[] { new FrameBuilder.SortLevel { Id = 200, SortingLayer = 0, SortingOrder = 0, Distance = 25f } };
+            var groupNested = new[]
+            {
+                new FrameBuilder.SortLevel { Id = 100, SortingLayer = 0, SortingOrder = 1, Distance = 12f },
+                new FrameBuilder.SortLevel { Id = 101, SortingLayer = 0, SortingOrder = 2, Distance = 8f },
+            };
+            var gRng = new System.Random(98765);
+            for (int i = 0; i < 32; i++)
+            {
+                FrameBuilder.SortLevel[] g = (i % 4) switch
+                {
+                    0 => groupA,
+                    1 => groupB,
+                    2 => groupNested,
+                    _ => null,
+                };
+                largeGrouped.Add(new FrameBuilder.DrawItem
+                {
+                    Queue = 3000,
+                    Distance = (float)(gRng.NextDouble() * 50.0),
+                    Sequence = i + 1,
+                    SortingLayer = 0,
+                    SortingOrder = (i % 7) - 3,
+                    Groups = g,
+                });
+            }
+            var lgActual = new int[largeGrouped.Count];
+            for (int i = 0; i < lgActual.Length; i++) lgActual[i] = i;
+            var lgExpected = (int[])lgActual.Clone();
+            FrameBuilder.SortRendererList(largeGrouped, lgActual, SortingCriteria.CommonTransparent);
+            Array.Sort(lgExpected, (a, b) => FrameBuilder.CompareForList(largeGrouped[a], largeGrouped[b], SortingCriteria.CommonTransparent));
+            Assert.Equal(lgExpected, lgActual);
+
+            // Non-transitive CompareTransparent control (> 16 items mixing grouped and ungrouped items
+            // with identical sorting layer, order, and distance): PartitionIndices must stay in bounds.
+            var nonTransitive = new List<FrameBuilder.DrawItem>(20);
+            var ntGroup = new[] { new FrameBuilder.SortLevel { Id = 300, SortingLayer = 0, SortingOrder = 0, Distance = 5f } };
+            for (int i = 0; i < 20; i++)
+            {
+                if (i == 0)
+                    nonTransitive.Add(new FrameBuilder.DrawItem { Queue = 3000, Distance = 5f, Sequence = 0 });
+                else if (i == 9)
+                    nonTransitive.Add(new FrameBuilder.DrawItem { Queue = 2500, Distance = 5f, Sequence = 0, Groups = ntGroup });
+                else if (i == 19)
+                    nonTransitive.Add(new FrameBuilder.DrawItem { Queue = 2000, Distance = 5f, Sequence = 1 });
+                else
+                    nonTransitive.Add(new FrameBuilder.DrawItem { Queue = 3000, Distance = 1f, Sequence = i + 10 });
+            }
+            var ntOrder = new int[nonTransitive.Count];
+            for (int i = 0; i < ntOrder.Length; i++) ntOrder[i] = i;
+            FrameBuilder.SortRendererList(nonTransitive, ntOrder, SortingCriteria.CommonTransparent);
+            var ntSorted = (int[])ntOrder.Clone();
+            Array.Sort(ntSorted);
+            for (int i = 0; i < ntSorted.Length; i++) Assert.Equal(i, ntSorted[i]);
+
             // Large N (> 16) exercises IntroSort partitioning, median-of-3, equal-distance ties, and NaN.
             var large = new List<FrameBuilder.DrawItem>(96);
             var rng = new System.Random(12345);
@@ -746,51 +815,155 @@ namespace UnityEngine.Tests
             using var mock = MockForwardPassInfo();
             var prevSources = FrameBuilder.Sources.ToArray();
             var cam = Track(new GameObject("Cam")).AddComponent<Camera>();
-            cam.transform.position = new Vector3(0f, 20f, -10f);
-            var td = Track(new TerrainData { heightmapResolution = 33, size = new Vector3(64f, 10f, 64f) });
-            var mat = MakeForwardMaterial(out _, queue: 2000);
+            cam.transform.position = new Vector3(64f, 40f, -40f);
+            cam.transform.LookAt(new Vector3(64f, 0f, 32f));
+            var td = Track(new TerrainData { heightmapResolution = 65, size = new Vector3(64f, 10f, 64f) });
+            var baseShader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/HotpathTerrainBase\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var splatShader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/HotpathTerrainSplat\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } Dependency \"BaseMapShader\" = \"Tests/HotpathTerrainBase\" }"));
+            var mat = Track(new Material(splatShader) { renderQueue = 2000 });
             var tGo = Track(new GameObject("Terrain"));
             var terrain = tGo.AddComponent<Terrain>();
             terrain.terrainData = td;
             terrain.materialTemplate = mat;
             terrain.drawTreesAndFoliage = false;
             terrain.basemapDistance = 500f;
+            terrain.heightmapPixelError = 1f;
+
+            // Give both terrains varied heights so fine LOD (level 0) is active before neighbor coarsening.
+            var initHeights = td.GetHeights(0, 0, 65, 65);
+            for (int y = 0; y < 65; y++)
+                for (int x = 0; x < 65; x++)
+                    initHeights[y, x] = ((x + y) & 1) == 0 ? 0.4f : 0.1f;
+            td.SetHeights(0, 0, initHeights);
+
+            // Right neighbor for LOD-stitching cache invalidation control.
+            var rightTd = Track(new TerrainData { heightmapResolution = 65, size = new Vector3(64f, 10f, 64f) });
+            var rightHeights = rightTd.GetHeights(0, 0, 65, 65);
+            for (int y = 0; y < 65; y++)
+                for (int x = 0; x < 65; x++)
+                    rightHeights[y, x] = ((x + y) & 1) == 0 ? 0.5f : 0.1f;
+            rightTd.SetHeights(0, 0, rightHeights);
+            var rightGo = Track(new GameObject("TerrainRight"));
+            rightGo.transform.position = new Vector3(64f, 0f, 0f);
+            var rightTerrain = rightGo.AddComponent<Terrain>();
+            rightTerrain.terrainData = rightTd;
+            rightTerrain.materialTemplate = mat;
+            rightTerrain.drawTreesAndFoliage = false;
+            rightTerrain.basemapDistance = 500f;
+            rightTerrain.heightmapPixelError = 1f;
+            terrain.SetNeighbors(null, null, rightTerrain, null);
+            rightTerrain.SetNeighbors(terrain, null, null, null);
 
             var data = new CullingData { Camera = cam };
             try
             {
                 FrameBuilder.Sources.Clear();
                 var tr = terrain.Renderer;
+                var rightTr = rightTerrain.Renderer;
                 Assert.NotNull(tr);
+                Assert.NotNull(rightTr);
                 data.Visible.Add(tr);
 
-                // 1. Transparent list drops all opaque terrain patches via upfront material filter.
                 var tags = new List<ShaderTagId> { new ShaderTagId("UniversalForward") };
                 var drawing = new DrawingSettings(tags[0], new SortingSettings(cam) { criteria = SortingCriteria.CommonOpaque });
-                GfxStream.Flush();
-                FrameBuilder.DrawRendererList(data, drawing, new FilteringSettings(RenderQueueRange.transparent), tags);
-                Assert.Equal(0, CountOccurrences(GfxStream.Recorded, BitConverter.GetBytes(tr.PassesForTest[0].m_Handle)));
 
-                // 2. Opaque list draws patches and caches them across repeated passes in the same frame.
-                using var ctxScope = FrameBuilder.RentContext(cam);
-                var items1 = new List<FrameBuilder.DrawItem>();
-                tr.CollectDraws(ctxScope.Context, items1);
-                Assert.NotEmpty(items1);
+                // 1. Opaque list draws patches and caches them across repeated passes in the same frame.
+                using (var ctxScope = FrameBuilder.RentContext(cam))
+                {
+                    // Populate both terrains' patch trees once so neighbors are linked.
+                    var rightWarmup = new List<FrameBuilder.DrawItem>();
+                    rightTr.CollectDraws(ctxScope.Context, rightWarmup);
 
-                var items2 = new List<FrameBuilder.DrawItem>();
-                tr.CollectDraws(ctxScope.Context, items2);
-                Assert.Equal(items1.Count, items2.Count);
-                for (int i = 0; i < items1.Count; i++)
-                    Assert.Equal(items1[i].Mesh, items2[i].Mesh);
+                    var items1 = new List<FrameBuilder.DrawItem>();
+                    tr.CollectDraws(ctxScope.Context, items1);
+                    Assert.NotEmpty(items1);
+                    Assert.NotNull(tr.BaseMaterialForTest);
+                    Assert.Equal(tr.PassesForTest[0], items1[0].Material);
 
-                // 3. Heightmap mutation invalidates cached patches and produces updated mesh handles.
-                var heights = td.GetHeights(0, 0, 33, 33);
-                heights[16, 16] = 0.8f;
-                td.SetHeights(0, 0, heights);
-                var items3 = new List<FrameBuilder.DrawItem>();
-                tr.CollectDraws(ctxScope.Context, items3);
-                Assert.NotEmpty(items3);
-                Assert.NotEqual(items1[0].Mesh, items3[0].Mesh);
+                    // Transparent list drops all opaque terrain patches via upfront material filter (0 commands).
+                    GfxStream.PassTags(new[] { "UniversalForward" });
+                    GfxStream.Flush();
+                    FrameBuilder.DrawRendererList(data, drawing, new FilteringSettings(RenderQueueRange.transparent), tags);
+                    Assert.Equal(0, GfxStream.Recorded.Length);
+
+                    var items2 = new List<FrameBuilder.DrawItem>();
+                    tr.CollectDraws(ctxScope.Context, items2);
+                    Assert.Equal(items1.Count, items2.Count);
+                    for (int i = 0; i < items1.Count; i++)
+                        Assert.Equal(items1[i].Mesh, items2[i].Mesh);
+
+                    // 3. Heightmap mutation invalidates cached patches and produces updated mesh handles.
+                    var heights = td.GetHeights(0, 0, 65, 65);
+                    heights[16, 16] = 0.8f;
+                    td.SetHeights(0, 0, heights);
+                    var items3 = new List<FrameBuilder.DrawItem>();
+                    tr.CollectDraws(ctxScope.Context, items3);
+                    Assert.NotEmpty(items3);
+                    bool anyHeightMeshChanged = items3.Count != items1.Count;
+                    for (int i = 0; !anyHeightMeshChanged && i < items3.Count; i++)
+                        if (items3[i].Mesh != items1[i].Mesh) anyHeightMeshChanged = true;
+                    Assert.True(anyHeightMeshChanged, "Heightmap change must invalidate cached terrain patches");
+
+                    // 4. Neighbor LOD change invalidates cached patches via m_CachedNeighbourVer* (stitching).
+                    var beforeNeighbor = new List<FrameBuilder.DrawItem>();
+                    tr.CollectDraws(ctxScope.Context, beforeNeighbor);
+                    rightTerrain.heightmapMaximumLOD = 1;
+                    var rightCoarse = new List<FrameBuilder.DrawItem>();
+                    rightTr.CollectDraws(ctxScope.Context, rightCoarse);
+                    var afterNeighbor = new List<FrameBuilder.DrawItem>();
+                    tr.CollectDraws(ctxScope.Context, afterNeighbor);
+                    bool anyNeighborMeshChanged = afterNeighbor.Count != beforeNeighbor.Count;
+                    for (int i = 0; !anyNeighborMeshChanged && i < afterNeighbor.Count; i++)
+                        if (afterNeighbor[i].Mesh != beforeNeighbor[i].Mesh) anyNeighborMeshChanged = true;
+                    Assert.True(anyNeighborMeshChanged, "Neighbor LOD StateVersion change must invalidate cached border patches");
+
+                    // 5. basemapDistance change invalidates cached patches and switches splat -> base material.
+                    terrain.basemapDistance = 0.5f;
+                    var itemsBaseDist = new List<FrameBuilder.DrawItem>();
+                    tr.CollectDraws(ctxScope.Context, itemsBaseDist);
+                    Assert.NotEmpty(itemsBaseDist);
+                    Assert.Equal(tr.BaseMaterialForTest, itemsBaseDist[0].Material);
+
+                    // 6. Camera position change invalidates cached patches (crosses basemapDistance).
+                    terrain.basemapDistance = 120f;
+                    var itemsNearCam = new List<FrameBuilder.DrawItem>();
+                    tr.CollectDraws(ctxScope.Context, itemsNearCam);
+                    Assert.Equal(tr.PassesForTest[0], itemsNearCam[0].Material);
+                }
+
+                cam.transform.position = new Vector3(64f, 40f, -250f);
+                cam.transform.LookAt(new Vector3(64f, 0f, 32f));
+                using (var farCamCtx = FrameBuilder.RentContext(cam))
+                {
+                    var itemsFarCam = new List<FrameBuilder.DrawItem>();
+                    tr.CollectDraws(farCamCtx.Context, itemsFarCam);
+                    Assert.NotEmpty(itemsFarCam);
+                    Assert.Equal(tr.BaseMaterialForTest, itemsFarCam[0].Material);
+                }
+
+                // 7. Terrain origin change invalidates cached patches (updates Model and basemap distance).
+                cam.transform.position = new Vector3(64f, 40f, -40f);
+                cam.transform.LookAt(new Vector3(64f, 0f, 32f));
+                using (var originCtx = FrameBuilder.RentContext(cam))
+                {
+                    var itemsAtZero = new List<FrameBuilder.DrawItem>();
+                    tr.CollectDraws(originCtx.Context, itemsAtZero);
+                    Assert.Equal(tr.PassesForTest[0], itemsAtZero[0].Material);
+                    Assert.Equal(0f, itemsAtZero[0].Model.m03);
+
+                    tGo.transform.position = new Vector3(300f, 0f, 0f);
+                    cam.transform.LookAt(new Vector3(332f, 0f, 32f));
+                }
+                using (var movedCtx = FrameBuilder.RentContext(cam))
+                {
+                    var itemsMoved = new List<FrameBuilder.DrawItem>();
+                    tr.CollectDraws(movedCtx.Context, itemsMoved);
+                    Assert.NotEmpty(itemsMoved);
+                    Assert.Equal(300f, itemsMoved[0].Model.m03);
+                    Assert.Equal(tr.BaseMaterialForTest, itemsMoved[0].Material);
+                }
             }
             finally
             {
@@ -798,6 +971,57 @@ namespace UnityEngine.Tests
                 FrameBuilder.Sources.Clear();
                 FrameBuilder.Sources.AddRange(prevSources);
             }
+        }
+
+        [Fact]
+        public void RenderWorldNative_WorldBoundsOverrideResetAndReapplySameBounds()
+        {
+            Assert.True(RenderWorldNative.HasNative);
+            var camGo = Track(new GameObject("Cam"));
+            camGo.transform.position = Vector3.zero;
+            camGo.transform.rotation = Quaternion.identity;
+            var cam = camGo.AddComponent<Camera>();
+            cam.nearClipPlane = 0.1f;
+            cam.farClipPlane = 100f;
+            cam.cullingMask = 1;
+
+            var mesh = MakeTriangleMesh();
+            var mat = MakeForwardMaterial(out _);
+            var go = Track(new GameObject("StaticBoundsObj"));
+            go.layer = 0;
+            go.transform.position = new Vector3(0f, 0f, 5f);
+            go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var r = go.AddComponent<MeshRenderer>();
+            r.sharedMaterial = mat;
+
+            Assert.True(cam.TryGetCullingParameters(out var cullParams));
+
+            // 1. Default transform/mesh bounds A are inside the camera frustum.
+            var id0 = Culling.Cull(ref cullParams);
+            Assert.Contains(r, Culling.Get(id0).Visible);
+            Culling.EndFrame();
+
+            // 2. Apply off-frustum world bounds override B: native cull must exclude r.
+            var farBounds = new Bounds(new Vector3(0f, 0f, 10000f), Vector3.one);
+            r.bounds = farBounds;
+            var id1 = Culling.Cull(ref cullParams);
+            Assert.DoesNotContain(r, Culling.Get(id1).Visible);
+            Culling.EndFrame();
+
+            // 3. ResetBounds restores transform/mesh bounds A in native RenderWorld.
+            r.ResetBounds();
+            var id2 = Culling.Cull(ref cullParams);
+            Assert.Contains(r, Culling.Get(id2).Visible);
+            Culling.EndFrame();
+
+            // 4. Re-applying the exact same override B must push B to native again (not skip via stale cache).
+            r.bounds = farBounds;
+            var id3 = Culling.Cull(ref cullParams);
+            Assert.DoesNotContain(r, Culling.Get(id3).Visible);
+            Assert.True(RenderWorldNative.TryGetRendererWorldBounds(r, out var actualWb));
+            Assert.Equal(farBounds.center, actualWb.center);
+            Assert.Equal(farBounds.extents, actualWb.extents);
+            Culling.EndFrame();
         }
 
         [Fact]

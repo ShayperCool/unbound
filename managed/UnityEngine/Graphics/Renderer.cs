@@ -587,6 +587,7 @@ namespace UnityEngine
         public void ResetBounds()
         {
             m_BoundsOverride = null;
+            m_HasNativeWorldBounds = false;
             if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(this);
         }
         public void ResetLocalBounds() => ResetLocalBoundsCore();
@@ -653,7 +654,7 @@ namespace UnityEngine
             var local = m_LocalBoundsOverride ?? GetLocalBounds();
             if (m_StaticBatched)
             {
-                var root = m_StaticBatchRoot;
+                var root = m_StaticBatchRoot ? m_StaticBatchRoot : null;
                 int rootVersion = root != null ? root.SyncedVersion : 0;
                 if (!m_WorldBoundsStaticBatched || m_WorldBoundsVersion != rootVersion || !ReferenceEquals(m_WorldBoundsTransform, root)
                     || !(FloatBits.Same(m_WorldBoundsLocal.center, local.center) && FloatBits.Same(m_WorldBoundsLocal.extents, local.extents)))

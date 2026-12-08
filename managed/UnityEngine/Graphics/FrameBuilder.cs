@@ -2808,8 +2808,8 @@ namespace Unbound.Runtime
             int left = 0;
             while (left < right)
             {
-                while (CompareForList(in items[order[++left]], in items[pivot], criteria) < 0) { }
-                while (CompareForList(in items[pivot], in items[order[--right]], criteria) < 0) { }
+                while (++left < hi - 1 && CompareForList(in items[order[left]], in items[pivot], criteria) < 0) { }
+                while (--right > 0 && CompareForList(in items[pivot], in items[order[right]], criteria) < 0) { }
                 if (left >= right) break;
                 (order[left], order[right]) = (order[right], order[left]);
             }
@@ -2905,8 +2905,8 @@ namespace Unbound.Runtime
             int left = 0;
             while (left < right)
             {
-                while (keys[++left].CompareTo(pivot) < 0) { }
-                while (pivot.CompareTo(keys[--right]) < 0) { }
+                while (++left < hi - 1 && keys[left].CompareTo(pivot) < 0) { }
+                while (--right > 0 && pivot.CompareTo(keys[right]) < 0) { }
                 if (left >= right) break;
                 (keys[left], keys[right]) = (keys[right], keys[left]);
             }

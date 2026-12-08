@@ -519,6 +519,7 @@ namespace Unbound.Runtime
             s_SingleSampleStacks.Clear();
             s_LightBuffers.Clear();
             s_ObjectLights.Clear();
+            s_RendererPlainLights.Clear();
             s_RendererBaseLights.Clear();
             s_RendererLights.Clear();
             s_QueuedLights.Clear();
