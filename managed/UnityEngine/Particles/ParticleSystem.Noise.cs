@@ -1,4 +1,5 @@
 using System;
+using Unbound.Runtime;
 
 namespace UnityEngine
 {
@@ -64,6 +65,20 @@ namespace UnityEngine
             return rng.NextValue();
         }
 
+        internal Vector3 GetStepNoiseOffset()
+        {
+            if (m_HasContext && m_Context.HasNoiseOffset)
+                return m_Context.NoiseOffset;
+            var rng = Random.State.FromSeed(unchecked((int)PlaybackSeed));
+            var offset = new Vector3(rng.NextValue() * 100f, rng.NextValue() * 100f, rng.NextValue() * 100f);
+            if (m_HasContext)
+            {
+                m_Context.NoiseOffset = offset;
+                m_Context.HasNoiseOffset = true;
+            }
+            return offset;
+        }
+
         Vector3 NoiseVelocity(ref Particle p, float age, float scroll, float dt)
         {
             var n = m_Noise;
@@ -71,17 +86,23 @@ namespace UnityEngine
             // The playback's seed, as the measured sub-emitter draws use (equal to the serialized
             // seed unless the system seeds itself automatically; the noise offset itself is
             // unmeasured with automatic seeding).
-            var rng = Random.State.FromSeed(unchecked((int)PlaybackSeed));
-            var offset = new Vector3(rng.NextValue() * 100f, rng.NextValue() * 100f, rng.NextValue() * 100f);
+            var offset = GetStepNoiseOffset();
             var q = p.m_Position + offset;
-            float u = q.x + 100f;
             Vector3 field;
-            if (n.quality == ParticleSystemNoiseQuality.Low)
+            if (ParticleNative.Enabled)
+            {
+                field = ParticleNative.EvaluateNoiseField(q, scroll, frequency, (int)n.quality, n.octaveCount, n.octaveScale, n.octaveMultiplier);
+            }
+            else if (n.quality == ParticleSystemNoiseQuality.Low)
+            {
+                float u = q.x + 100f;
                 field = new Vector3(NoiseDerivative(new Vector3(q.y + scroll, 0, 0), frequency, 1).x,
                     NoiseDerivative(new Vector3(q.z + scroll, 0, 0), frequency, 1).x,
                     NoiseDerivative(new Vector3(u + scroll, 0, 0), frequency, 1).x);
+            }
             else
             {
+                float u = q.x + 100f;
                 bool high = n.quality == ParticleSystemNoiseQuality.High;
                 int dimension = high ? 3 : 2;
                 var a = NoiseDerivative(high ? new Vector3(q.z, q.y, q.x + scroll) : new Vector3(q.z, q.y + scroll, 0), frequency, dimension);
@@ -95,7 +116,7 @@ namespace UnityEngine
                 field.y = 2f * frequency * (n.separateAxes ? n.remapY : n.remapX).Evaluate(Mathf.Clamp01(field.y / (4f * frequency) + .5f), 1f);
                 field.z = 2f * frequency * (n.separateAxes ? n.remapZ : n.remapX).Evaluate(Mathf.Clamp01(field.z / (4f * frequency) + .5f), 1f);
             }
-            rng = Random.State.FromSeed(unchecked((int)(p.m_RandomSeed + 0x3edcba94u)));
+            var rng = Random.State.FromSeed(unchecked((int)(p.m_RandomSeed + 0x3edcba94u)));
             float sx = n.strengthX.Evaluate(age, rng.NextValue());
             var strength = n.separateAxes ? new Vector3(sx, n.strengthY.Evaluate(age, rng.NextValue()), n.strengthZ.Evaluate(age, rng.NextValue())) : Vector3.one * sx;
             field = Vector3.Scale(field, strength);

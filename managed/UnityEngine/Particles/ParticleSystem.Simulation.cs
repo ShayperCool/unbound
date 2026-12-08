@@ -1940,6 +1940,8 @@ namespace UnityEngine
             public bool HasGravity;
             public Vector3 Center;
             public float NoiseTime;
+            public Vector3 NoiseOffset;
+            public bool HasNoiseOffset;
             public bool InheritCurrent;
             public bool InheritInitialOverLifetime;
             public bool BirthSubs;
@@ -2021,6 +2023,11 @@ namespace UnityEngine
             int count = m_Count;
             var marks = SlotMarks(count);
             bool anyDead = false;
+            if (TryStepParticlesNative(dt, count, marks, deathSubs, out anyDead))
+            {
+                if (anyDead) RemoveDeadSlots(0, deathSubs ? DeadSlotRemoval.DeathWithSubEmitters : DeadSlotRemoval.Death);
+                return;
+            }
             BeginRayPass(0, count);
             for (int i = 0; i < count; i++)
             {
@@ -2795,7 +2802,7 @@ namespace UnityEngine
                 marks = SlotMarksFrom(aligned, m_Count);
             }
             Span<int> unbatchedSlots = !batched
-                ? (lanes <= 64 ? stackalloc int[64] : new int[lanes])
+                ? (lanes <= 64 ? stackalloc int[64] : EnsureUnbatchedSubSlots(lanes))
                 : Span<int>.Empty;
             int unbatchedCount = 0;
             for (int k = 0; k < lanes; k++)
@@ -2902,6 +2909,14 @@ namespace UnityEngine
                 else RemoveAt(i);
             }
             NoteMostParticles();
+        }
+
+        int[] m_UnbatchedSubSlots = Array.Empty<int>();
+        int[] EnsureUnbatchedSubSlots(int lanes)
+        {
+            if (m_UnbatchedSubSlots.Length < lanes)
+                m_UnbatchedSubSlots = new int[Math.Max(lanes, m_UnbatchedSubSlots.Length * 2)];
+            return m_UnbatchedSubSlots;
         }
 
         void RemoveSubSlot(int index, Span<int> slots, ref int count)

@@ -57,7 +57,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct WorldApi
     {
-        internal const uint CurrentVersion = 1;
+        internal const uint CurrentVersion = 2;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<int, int, uint, TransformHierarchyHeader*> CreateRoot;
@@ -76,6 +76,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, float*, float*, void> InverseTransformPoint;
         internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader*, uint, float*, float*, void> InverseHierarchyRotation;
         internal delegate* unmanaged[Cdecl]<void> ResetAll;
+        internal delegate* unmanaged[Cdecl]<void*> ParticleApi;
     }
 
     /// <summary>
@@ -110,6 +111,8 @@ namespace Unbound.Runtime
             if (api->Version != WorldApi.CurrentVersion)
                 throw new InvalidOperationException($"native world version {api->Version}, managed expects {WorldApi.CurrentVersion}");
             s_Api = api;
+            if (api->ParticleApi != null)
+                ParticleNative.Install(api->ParticleApi());
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

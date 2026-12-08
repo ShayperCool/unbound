@@ -417,169 +417,233 @@ namespace UnityEngine
         /// <summary>Fast-forwards by <paramref name="t"/> seconds and leaves the system paused. With a
         /// fixed time step the time advances in whole Time.fixedDeltaTime steps and the rest carries
         /// over to the next call (measured); otherwise in the frame's steps (see Advance).</summary>
+        sealed class SimulateScratch
+        {
+            internal readonly List<ParticleSystem> Systems = new List<ParticleSystem>(4);
+            internal readonly HashSet<ParticleSystem> Seen = new HashSet<ParticleSystem>();
+            internal readonly List<int> Order = new List<int>(4);
+            internal bool[] Started = new bool[4];
+            internal bool[] Stopped = new bool[4];
+            internal bool[] Visited = new bool[4];
+
+            internal void EnsureCapacity(int n)
+            {
+                if (Started.Length < n)
+                {
+                    int cap = Math.Max(n, Started.Length * 2);
+                    Started = new bool[cap];
+                    Stopped = new bool[cap];
+                    Visited = new bool[cap];
+                }
+            }
+
+            internal void Clear()
+            {
+                Systems.Clear();
+                Seen.Clear();
+                Order.Clear();
+            }
+        }
+
+        static readonly Stack<SimulateScratch> s_SimulateScratchPool = new Stack<SimulateScratch>(4);
+
+        static SimulateScratch RentSimulateScratch() =>
+            s_SimulateScratchPool.Count > 0 ? s_SimulateScratchPool.Pop() : new SimulateScratch();
+
+        static void ReturnSimulateScratch(SimulateScratch scratch)
+        {
+            scratch.Clear();
+            if (s_SimulateScratchPool.Count < 4)
+                s_SimulateScratchPool.Push(scratch);
+        }
+
         public void Simulate(float t, [Internal.DefaultValue("true")] bool withChildren, [Internal.DefaultValue("true")] bool restart, [Internal.DefaultValue("true")] bool fixedTimeStep)
         {
             ParticleSystemManager.Sync();
-            var systems = SimulatedSystems(withChildren, out int hierarchyCount);
-            // A system's pending particle jobs finish before the call changes its particles.
-            foreach (var ps in systems) ps.CompleteManagedJobs();
-            // Every simulated system has its bounds again.
-            foreach (var ps in systems) ps.GiveBounds();
-            // Reset every selected system before a parent can emit into its children.
-            // Otherwise the child's later reset erases that emission and its random cursors.
-            if (restart)
-                foreach (var ps in systems)
-                {
-                    ps.ClearParticles();
-                    ps.m_IsPlaying = false;
-                    ps.m_StopEmitting = false;
-                    ps.m_StepRemainder = 0f;
-                }
-            var startedSystems = new bool[systems.Count];
-            var stoppedSystems = new bool[systems.Count];
-            for (int index = 0; index < systems.Count; index++)
-            {
-                var ps = systems[index];
-                // Paused systems continue where they were; an empty stopped system
-                // advances its clock without restarting its delay or emission.
-                bool resume = !restart && ps.m_IsPaused;
-                stoppedSystems[index] = !restart && !ps.m_IsPlaying && ps.m_StopEmitting;
-                startedSystems[index] = !ps.m_IsPlaying && !resume && !stoppedSystems[index];
-            }
-            // Every starting system restarts (drawing its playback random, in list order) before any
-            // prewarm runs: a prewarm emits into its sub-emitters with their own fresh random state,
-            // and no later restart erases it, so repeated restarting calls give the same result.
-            for (int index = 0; index < systems.Count; index++)
-                if (startedSystems[index]) systems[index].Restart(prewarm: false);
-            if (restart)
-                for (int index = 0; index < systems.Count; index++)
-                    if (startedSystems[index]) systems[index].PrewarmIfLooping();
-            foreach (var ps in systems)
-            {
-                ps.m_SimulatingBirths = Compat.ParticleBirthStepsMeasured;
-                // Measured Birth Simulate calls age child particles while a delayed
-                // child's shared playback clock stays at zero. Emission's per-parent
-                // delay is evaluated separately in BirthSubEmitters.
-                ps.m_BirthDelayClock = false;
-                if (ps != this && ps.m_SimulatingBirths && ps.m_DelayRemaining > 0f && ps.m_SubEmitterParent != null)
-                    foreach (var sub in ps.m_SubEmitterParent.m_SubEmitters.emitters)
-                        if (sub.system == ps && sub.type == ParticleSystemSubEmitterType.Birth)
-                            ps.m_BirthDelayClock = true;
-            }
+            var scratch = RentSimulateScratch();
             try
             {
-                foreach (int index in BirthSimulationOrder(systems))
+                SimulatedSystemsInto(withChildren, scratch.Systems, scratch.Seen, out int hierarchyCount);
+                var systems = scratch.Systems;
+                int systemCount = systems.Count;
+                // A system's pending particle jobs finish before the call changes its particles.
+                for (int i = 0; i < systemCount; i++) systems[i].CompleteManagedJobs();
+                // Every simulated system has its bounds again.
+                for (int i = 0; i < systemCount; i++) systems[i].GiveBounds();
+                // Reset every selected system before a parent can emit into its children.
+                // Otherwise the child's later reset erases that emission and its random cursors.
+                if (restart)
+                    for (int i = 0; i < systemCount; i++)
+                    {
+                        var ps = systems[i];
+                        ps.ClearParticles();
+                        ps.m_IsPlaying = false;
+                        ps.m_StopEmitting = false;
+                        ps.m_StepRemainder = 0f;
+                    }
+                scratch.EnsureCapacity(systemCount);
+                var startedSystems = scratch.Started;
+                var stoppedSystems = scratch.Stopped;
+                for (int index = 0; index < systemCount; index++)
                 {
                     var ps = systems[index];
-                    bool referenced = index >= hierarchyCount;
-                    bool started = startedSystems[index];
-                    bool stopped = stoppedSystems[index];
-                    ps.m_IsPaused = false;
-                    ps.m_CollisionEvents.Clear();
-                    // Every system a Simulate call updates takes the storage its modules ask for,
-                    // also when the call is shorter than a step.
-                    ps.RefreshParticleStorage();
-                    ps.TrackEmitter(t);
-                    // A sub-emitter that a restarting call starts with its parent keeps its time
-                    // until the next call (measured with children). One that only its parent's
-                    // reference brings in runs from the call that starts it (measured without children:
-                    // a stopped Death sub-emitter's time advances by each call and it ends paused).
-                    if (started && (referenced ? restart : ps.m_SubEmitterParent != null))
+                    // Paused systems continue where they were; an empty stopped system
+                    // advances its clock without restarting its delay or emission.
+                    bool resume = !restart && ps.m_IsPaused;
+                    stoppedSystems[index] = !restart && !ps.m_IsPlaying && ps.m_StopEmitting;
+                    startedSystems[index] = !ps.m_IsPlaying && !resume && !stoppedSystems[index];
+                }
+                // Every starting system restarts (drawing its playback random, in list order) before any
+                // prewarm runs: a prewarm emits into its sub-emitters with their own fresh random state,
+                // and no later restart erases it, so repeated restarting calls give the same result.
+                for (int index = 0; index < systemCount; index++)
+                    if (startedSystems[index]) systems[index].Restart(prewarm: false);
+                if (restart)
+                    for (int index = 0; index < systemCount; index++)
+                        if (startedSystems[index]) systems[index].PrewarmIfLooping();
+                for (int i = 0; i < systemCount; i++)
+                {
+                    var ps = systems[i];
+                    ps.m_SimulatingBirths = Compat.ParticleBirthStepsMeasured;
+                    // Measured Birth Simulate calls age child particles while a delayed
+                    // child's shared playback clock stays at zero. Emission's per-parent
+                    // delay is evaluated separately in BirthSubEmitters.
+                    ps.m_BirthDelayClock = false;
+                    if (ps != this && ps.m_SimulatingBirths && ps.m_DelayRemaining > 0f && ps.m_SubEmitterParent != null)
+                        foreach (var sub in ps.m_SubEmitterParent.m_SubEmitters.emitters)
+                            if (sub.system == ps && sub.type == ParticleSystemSubEmitterType.Birth)
+                                ps.m_BirthDelayClock = true;
+                }
+                try
+                {
+                    var order = FillBirthSimulationOrder(systems, scratch.Visited, scratch.Order);
+                    for (int oi = 0; oi < order.Count; oi++)
                     {
-                        ps.m_IsPaused = true;
-                        continue;
-                    }
-                    float total = Mathf.Max(0f, t) * ps.m_Main.simulationSpeed;
-                    ps.m_BirthCallRemaining = total;
-                    // In Unity 6000.0 Simulate always passes a zero ray budget, colliding only
-                    // against planes already cached (tests/projects/particlerender
-                    // collide/cache/simulate_medium and tests/projects/particlecollisioncache).
-                    ps.m_Rays = Compat.ParticleCollisionVoxelCacheMeasured ? 0 : ps.m_AssignedRays;
-                    if (fixedTimeStep)
-                    {
-                        float step = Mathf.Max(Time.fixedDeltaTime, 0.0001f);
-                        ps.m_StepRemainder += total;
-                        int count = (int)Math.Min(ps.m_StepRemainder / step, 100000f);
-                        float distance = ps.m_FrameDistance / Math.Max(count, 1);
-                        if (!stopped) ps.BeginDistanceBatch();
-                        try
+                        int index = order[oi];
+                        var ps = systems[index];
+                        bool referenced = index >= hierarchyCount;
+                        bool started = startedSystems[index];
+                        bool stopped = stoppedSystems[index];
+                        ps.m_IsPaused = false;
+                        ps.m_CollisionEvents.Clear();
+                        // Every system a Simulate call updates takes the storage its modules ask for,
+                        // also when the call is shorter than a step.
+                        ps.RefreshParticleStorage();
+                        ps.TrackEmitter(t);
+                        // A sub-emitter that a restarting call starts with its parent keeps its time
+                        // until the next call (measured with children). One that only its parent's
+                        // reference brings in runs from the call that starts it (measured without children:
+                        // a stopped Death sub-emitter's time advances by each call and it ends paused).
+                        if (started && (referenced ? restart : ps.m_SubEmitterParent != null))
                         {
-                            for (int guard = 0; ps.m_StepRemainder >= step && guard < 100000; guard++)
-                            {
-                                if (stopped) ps.AdvanceStoppedClock(step, distance, carry: false);
-                                else ps.Advance(step, distance, false, (float)guard / Math.Max(count, 1), (float)(guard + 1) / Math.Max(count, 1), carry: false);
-                                ps.m_StepRemainder -= step;
-                            }
-                            if (!stopped) ps.FlushDistanceBatch();
+                            ps.m_IsPaused = true;
+                            continue;
                         }
-                        finally { ps.m_CollectDistanceBatch = false; }
-                    }
-                    // Native's non-fixed Simulate ignores calls below ten microseconds;
-                    // this call boundary is distinct from Advance's subdivision remainder.
-                    else if (total >= 1e-5f)
-                    {
-                        if (stopped) ps.AdvanceStoppedClock(total, ps.m_FrameDistance);
-                        else
+                        float total = Mathf.Max(0f, t) * ps.m_Main.simulationSpeed;
+                        ps.m_BirthCallRemaining = total;
+                        // In Unity 6000.0 Simulate always passes a zero ray budget, colliding only
+                        // against planes already cached (tests/projects/particlerender
+                        // collide/cache/simulate_medium and tests/projects/particlecollisioncache).
+                        ps.m_Rays = Compat.ParticleCollisionVoxelCacheMeasured ? 0 : ps.m_AssignedRays;
+                        if (fixedTimeStep)
                         {
-                            ps.BeginDistanceBatch();
+                            float step = Mathf.Max(Time.fixedDeltaTime, 0.0001f);
+                            ps.m_StepRemainder += total;
+                            int count = (int)Math.Min(ps.m_StepRemainder / step, 100000f);
+                            float distance = ps.m_FrameDistance / Math.Max(count, 1);
+                            if (!stopped) ps.BeginDistanceBatch();
                             try
                             {
-                                ps.Advance(total, ps.m_FrameDistance, false);
-                                ps.FlushDistanceBatch();
+                                for (int guard = 0; ps.m_StepRemainder >= step && guard < 100000; guard++)
+                                {
+                                    if (stopped) ps.AdvanceStoppedClock(step, distance, carry: false);
+                                    else ps.Advance(step, distance, false, (float)guard / Math.Max(count, 1), (float)(guard + 1) / Math.Max(count, 1), carry: false);
+                                    ps.m_StepRemainder -= step;
+                                }
+                                if (!stopped) ps.FlushDistanceBatch();
                             }
                             finally { ps.m_CollectDistanceBatch = false; }
                         }
+                        // Native's non-fixed Simulate ignores calls below ten microseconds;
+                        // this call boundary is distinct from Advance's subdivision remainder.
+                        else if (total >= 1e-5f)
+                        {
+                            if (stopped) ps.AdvanceStoppedClock(total, ps.m_FrameDistance);
+                            else
+                            {
+                                ps.BeginDistanceBatch();
+                                try
+                                {
+                                    ps.Advance(total, ps.m_FrameDistance, false);
+                                    ps.FlushDistanceBatch();
+                                }
+                                finally { ps.m_CollectDistanceBatch = false; }
+                            }
+                        }
+                        ps.m_IsPaused = true;
+                        ps.m_SteppedBySimulate = true;
                     }
-                    ps.m_IsPaused = true;
-                    ps.m_SteppedBySimulate = true;
                 }
+                finally
+                {
+                    for (int i = 0; i < systemCount; i++)
+                    {
+                        var ps = systems[i];
+                        ps.m_SimulatingBirths = false;
+                        ps.m_BirthDelayClock = false;
+                    }
+                }
+                // Each system the call stepped gets its job message, in the call's system order; the
+                // call's systems' jobs finish before it returns (Unbound's choice, unmeasured).
+                for (int i = 0; i < systemCount; i++)
+                {
+                    var ps = systems[i];
+                    if (!ps.m_SteppedBySimulate) continue;
+                    ps.m_SteppedBySimulate = false;
+                    ParticleSystemManager.SendJobMessage(ps);
+                }
+                for (int i = 0; i < systemCount; i++) systems[i].CompleteManagedJobs();
+                if (Compat.RenderingMeasured)
+                    for (int i = 0; i < systemCount; i++) systems[i].UpdateModuleLights();
             }
             finally
             {
-                foreach (var ps in systems)
-                {
-                    ps.m_SimulatingBirths = false;
-                    ps.m_BirthDelayClock = false;
-                }
+                ReturnSimulateScratch(scratch);
             }
-            // Each system the call stepped gets its job message, in the call's system order; the
-            // call's systems' jobs finish before it returns (Unbound's choice, unmeasured).
-            foreach (var ps in systems)
-            {
-                if (!ps.m_SteppedBySimulate) continue;
-                ps.m_SteppedBySimulate = false;
-                ParticleSystemManager.SendJobMessage(ps);
-            }
-            foreach (var ps in systems) ps.CompleteManagedJobs();
-            if (Compat.RenderingMeasured)
-                foreach (var ps in systems) ps.UpdateModuleLights();
         }
 
         // Measured Simulate histories: Birth children advance their existing particles
         // before their parents emit newborns with their own catch-up time. Other links
         // retain the selected systems' order. This does not order particle buffers.
-        static List<int> BirthSimulationOrder(List<ParticleSystem> systems)
+        static List<int> FillBirthSimulationOrder(List<ParticleSystem> systems, bool[] visited, List<int> order)
         {
-            var order = new List<int>(systems.Count);
-            var visited = new bool[systems.Count];
-            void Visit(int index)
+            order.Clear();
+            int n = systems.Count;
+            if (n == 1)
             {
-                if (visited[index]) return;
-                visited[index] = true;
-                var ps = systems[index];
-                // Children a step emits into (Birth, Death, Collision, Trigger) advance their own
-                // particles first; the newborns then get their own catch-up.
-                if (ps.m_SimulatingBirths && ps.m_SubEmitters.enabled)
-                    foreach (var sub in ps.m_SubEmitters.emitters)
-                        if (sub.type != ParticleSystemSubEmitterType.Manual)
-                        {
-                            int child = systems.IndexOf(sub.system);
-                            if (child >= 0) Visit(child);
-                        }
-                order.Add(index);
+                order.Add(0);
+                return order;
             }
-            for (int i = 0; i < systems.Count; i++) Visit(i);
+            Array.Clear(visited, 0, n);
+            for (int i = 0; i < n; i++) VisitBirthOrder(i, systems, visited, order);
             return order;
+        }
+
+        static void VisitBirthOrder(int index, List<ParticleSystem> systems, bool[] visited, List<int> order)
+        {
+            if (visited[index]) return;
+            visited[index] = true;
+            var ps = systems[index];
+            // Children a step emits into (Birth, Death, Collision, Trigger) advance their own
+            // particles first; the newborns then get their own catch-up.
+            if (ps.m_SimulatingBirths && ps.m_SubEmitters.enabled)
+                foreach (var sub in ps.m_SubEmitters.emitters)
+                    if (sub.type != ParticleSystemSubEmitterType.Manual)
+                    {
+                        int child = systems.IndexOf(sub.system);
+                        if (child >= 0) VisitBirthOrder(child, systems, visited, order);
+                    }
+            order.Add(index);
         }
 
         /// <summary>A stopped system still simulates particles supplied by SetParticles, and its
@@ -1244,22 +1308,35 @@ namespace UnityEngine
         /// turn, each once. A parent simulates its sub-emitters even without children (measured:
         /// a referenced Death sub-emitter's time advances with each call and it ends paused, also
         /// when it emits nothing).</summary>
-        List<ParticleSystem> SimulatedSystems(bool withChildren, out int hierarchyCount)
+        void SimulatedSystemsInto(bool withChildren, List<ParticleSystem> list, HashSet<ParticleSystem> seen, out int hierarchyCount)
         {
-            var list = Systems(withChildren, includeSubEmitters: true);
+            list.Clear();
+            list.Add(this);
+            if (withChildren && m_GameObject != null) Collect(m_GameObject.m_Transform, list, includeSubEmitters: true);
             hierarchyCount = list.Count;
-            var seen = new HashSet<ParticleSystem>(list);
+            bool anySubEmitters = false;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].m_SubEmitters.enabled && list[i].m_SubEmitters.emitters.Count > 0)
+                {
+                    anySubEmitters = true;
+                    break;
+                }
+            }
+            if (!anySubEmitters) return;
+            seen.Clear();
+            for (int i = 0; i < list.Count; i++) seen.Add(list[i]);
             for (int i = 0; i < list.Count; i++)
             {
                 var data = list[i].m_SubEmitters;
                 if (!data.enabled) continue;
-                foreach (var e in data.emitters)
+                var emitters = data.emitters;
+                for (int j = 0; j < emitters.Count; j++)
                 {
-                    var sub = e.system;
+                    var sub = emitters[j].system;
                     if (sub != null && !sub.m_Destroyed && sub.m_GameObject != null && seen.Add(sub)) list.Add(sub);
                 }
             }
-            return list;
         }
 
         /// <summary>This system, then (with children) the systems below it, depth first.</summary>
