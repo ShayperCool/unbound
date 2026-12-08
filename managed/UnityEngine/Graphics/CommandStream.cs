@@ -356,8 +356,15 @@ namespace Unbound.Runtime
                 Flush();
         }
 
-        static byte[] s_Buffer = new byte[64 * 1024];
+        const int DefaultBufferCapacity = 64 * 1024;
+        const int BufferTrimThreshold = 4 * 1024 * 1024;
+        const int BufferTrimTarget = 1 * 1024 * 1024;
+        const int BufferTrimHysteresisFlushes = 4;
+
+        static byte[] s_Buffer = new byte[DefaultBufferCapacity];
         static int s_Length;
+        static int s_LastFlushedLength;
+        static int s_SmallFlushStreak;
         internal static int RecordedLength => s_Length;
         internal static int BufferCapacityForTests => s_Buffer.Length;
         internal static byte[] CopyForTests(int start)
@@ -431,8 +438,10 @@ namespace Unbound.Runtime
         internal static void Flush()
         {
             if (s_Length == 0) return;
+            int flushed = s_Length;
+            s_LastFlushedLength = flushed;
             s_FlushCount++;
-            fixed (byte* p = s_Buffer) Native.SubmitCommands(p, s_Length);
+            fixed (byte* p = s_Buffer) Native.SubmitCommands(p, flushed);
             s_Length = 0;
             ResetStreamStrings();
             s_SharedArrays.Clear();
@@ -442,6 +451,40 @@ namespace Unbound.Runtime
             s_PendingDrawOrDispatch = false;
             s_PendingPipelineChange = false;
             s_LastDrawProps = null;
+            if (s_Buffer.Length > BufferTrimThreshold)
+            {
+                if (flushed <= BufferTrimTarget)
+                {
+                    if (++s_SmallFlushStreak >= BufferTrimHysteresisFlushes)
+                    {
+                        s_Buffer = new byte[BufferTrimTarget];
+                        s_SmallFlushStreak = 0;
+                    }
+                }
+                else
+                {
+                    s_SmallFlushStreak = 0;
+                }
+            }
+            else
+            {
+                s_SmallFlushStreak = 0;
+            }
+        }
+
+        /// <summary>Shrinks an oversized idle command buffer back down to at most
+        /// <see cref="BufferTrimTarget"/> (reclaiming large LOH spikes left over from startup
+        /// texture/mesh uploads). Returns true when the buffer was replaced.</summary>
+        internal static bool TrimOversizedBuffer()
+        {
+            if (s_Length != 0 || s_Buffer.Length <= BufferTrimTarget) return false;
+            int target = DefaultBufferCapacity;
+            int desired = Math.Min(BufferTrimTarget, Math.Max(DefaultBufferCapacity, s_LastFlushedLength));
+            while (target < desired && target < BufferTrimTarget) target <<= 1;
+            if (target > BufferTrimTarget) target = BufferTrimTarget;
+            s_Buffer = new byte[target];
+            s_SmallFlushStreak = 0;
+            return true;
         }
 
         static Dictionary<int, object> s_LastDrawProps;
