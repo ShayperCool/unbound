@@ -59,39 +59,47 @@ public sealed partial class CompilerService
             });
 
             var seen = new HashSet<(string, string, string)>();
-            for (int i = 0; i < specs.Count; i++)
+            try
             {
-                if (!candidates[i]) continue;
-                var spec = specs[i];
-                var (compilation, _) = CurrentCompilation(spec, request);
-                if (compilation == null) continue;
-                foreach (var tree in compilation.SyntaxTrees)
+                for (int i = 0; i < specs.Count; i++)
                 {
-                    SemanticModel? model = null;
-                    foreach (var method in tree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>())
+                    if (!candidates[i]) continue;
+                    var spec = specs[i];
+                    var (compilation, _) = CurrentCompilation(spec, request);
+                    if (compilation == null) continue;
+                    foreach (var tree in compilation.SyntaxTrees)
                     {
-                        if (!byName.Contains(method.Identifier.ValueText)) continue;
-                        model ??= compilation.GetSemanticModel(tree);
-                        if (model.GetDeclaredSymbol(method) is not IMethodSymbol { IsStatic: false } declared) continue;
-                        foreach (var rule in byName[declared.Name])
+                        SemanticModel? model = null;
+                        foreach (var method in tree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>())
                         {
-                            var owner = declared.ContainingType;
-                            // Only script declarations below the engine host, matching runtime warnings.
-                            var host = owner.BaseType;
-                            while (host != null && host.ToDisplayString() != rule.Host) host = host.BaseType;
-                            if (host == null) continue;
-                            var name = owner.ToDisplayString();
-                            if (!seen.Add((tree.FilePath, name, declared.Name))) continue;
-                            report.Messages.Add(new UnsupportedMessage
+                            if (!byName.Contains(method.Identifier.ValueText)) continue;
+                            model ??= compilation.GetSemanticModel(tree);
+                            if (model.GetDeclaredSymbol(method) is not IMethodSymbol { IsStatic: false } declared) continue;
+                            foreach (var rule in byName[declared.Name])
                             {
-                                File = tree.FilePath,
-                                Line = method.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
-                                Type = name,
-                                Message = declared.Name,
-                            });
+                                var owner = declared.ContainingType;
+                                // Only script declarations below the engine host, matching runtime warnings.
+                                var host = owner.BaseType;
+                                while (host != null && host.ToDisplayString() != rule.Host) host = host.BaseType;
+                                if (host == null) continue;
+                                var name = owner.ToDisplayString();
+                                if (!seen.Add((tree.FilePath, name, declared.Name))) continue;
+                                report.Messages.Add(new UnsupportedMessage
+                                {
+                                    File = tree.FilePath,
+                                    Line = method.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
+                                    Type = name,
+                                    Message = declared.Name,
+                                });
+                            }
                         }
                     }
+                    if (_states.TryGetValue(spec.Name, out var st)) st.ReleaseTransient(releaseInterface: false);
                 }
+            }
+            finally
+            {
+                ReleaseTransientStateLocked();
             }
             report.Messages = report.Messages.OrderBy(m => m.File, StringComparer.Ordinal)
                 .ThenBy(m => m.Type, StringComparer.Ordinal).ThenBy(m => m.Message, StringComparer.Ordinal).ToList();

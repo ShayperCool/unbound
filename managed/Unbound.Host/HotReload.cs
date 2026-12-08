@@ -132,6 +132,12 @@ internal static class HotReload
         {
             return Restart(response, e.Message, watch);
         }
+        finally
+        {
+            // Edit-and-Continue sessions keep their own baseline compilation; release any transient
+            // compiler state rebuilt for CurrentCompilation so it does not stay rooted.
+            compiler.ReleaseMemory();
+        }
         if (deltas.Count == 0)
         {
             response.Status = "unchanged";
