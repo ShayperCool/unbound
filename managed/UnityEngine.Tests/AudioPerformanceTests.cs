@@ -418,7 +418,7 @@ namespace UnityEngine.Tests
             Assert.Equal(0UL, src.m_Handle);
             Assert.True(src.isVirtual);
 
-            src.GetAmbisonicDecoderFloat(0, out _);
+            _ = src.Handle;
             Assert.NotEqual(0UL, src.m_Handle);
             Assert.True(src.isVirtual);
 

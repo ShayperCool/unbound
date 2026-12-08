@@ -1255,6 +1255,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void ArticulationCompoundChildColliderDeliversCollisionToParentArticulationBody()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var ground = Ground();
             var root = Make("art-root", new Vector3(0f, 1.5f, 0f));
             var ab = root.AddComponent<ArticulationBody>();
