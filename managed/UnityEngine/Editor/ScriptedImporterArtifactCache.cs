@@ -24,9 +24,10 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class ScriptedImporterArtifactCache
     {
-        internal const int FormatVersion = 1;
+        internal const int FormatVersion = 2;
         const uint FileMagic = 0x43414953; // "SIAC"
         const string CacheFolderName = "ScriptedImporterCache";
+        internal const string UnreadableSentinel = "<unreadable>";
 
         static readonly bool s_DisabledByEnv = Environment.GetEnvironmentVariable("UNBOUND_DISABLE_SCRIPTED_CACHE") == "1";
 
@@ -38,14 +39,15 @@ namespace Unbound.Runtime
         internal static int Skips;
         internal static int CorruptRecoveries;
 
+        /// <summary>Optional test-only resolver for scripted assets when <see cref="Native.IsReady"/> is false.</summary>
+        internal static Func<string, (AssetDatabaseRuntime.AssetInfo Info, Type ImporterType)?> TestScriptedResolver;
+
         static readonly Dictionary<string, (long Length, long Ticks, string Hash)> s_LargeFileHashes = new Dictionary<string, (long, long, string)>(StringComparer.Ordinal);
-        static readonly Dictionary<string, string> s_ValidatedStamps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         const long LargeFileHashThreshold = 64 * 1024;
 
         internal static void ClearSessionMemo()
         {
             s_LargeFileHashes.Clear();
-            s_ValidatedStamps.Clear();
         }
 
         internal static void ResetStats()
@@ -232,10 +234,13 @@ namespace Unbound.Runtime
             return 0;
         }
 
-        static string ComputeCompositeKey(AssetDatabaseRuntime.AssetInfo info, Type importerType, Dictionary<string, string> hashMemo)
+        internal static bool IsUnreadable(string hash) => string.Equals(hash, UnreadableSentinel, StringComparison.Ordinal);
+
+        internal static bool HashMatches(string actual, string expected) =>
+            !IsUnreadable(actual) && !IsUnreadable(expected) && string.Equals(actual, expected, StringComparison.Ordinal);
+
+        internal static bool AppendEnvironmentKey(StringBuilder sb, Dictionary<string, string> hashMemo)
         {
-            var sb = new StringBuilder(512);
-            sb.Append("v=").Append(FormatVersion).Append('\n');
             sb.Append("family=").Append((int)Compat.Family).Append('|').Append(ProjectInfo.UnityVersion ?? "").Append('\n');
             sb.Append("target=").Append((int)EditorUserBuildSettingsInfo.ActiveBuildTarget)
               .Append('|').Append((int)EditorUserBuildSettingsInfo.ActiveGroup).Append('\n');
@@ -254,39 +259,54 @@ namespace Unbound.Runtime
                 }
             }
             sb.Append('\n');
-            AppendRenderPipelineKey(sb, hashMemo);
+            if (!AppendRenderPipelineKey(sb, hashMemo)) return false;
             sb.Append("domain=").Append(GameDomain.AllAssembliesContentHash ?? "").Append('\n');
+            return true;
+        }
+
+        static string ComputeCompositeKey(AssetDatabaseRuntime.AssetInfo info, Type importerType, Dictionary<string, string> hashMemo)
+        {
+            var sb = new StringBuilder(512);
+            sb.Append("v=").Append(FormatVersion).Append('\n');
+            if (!AppendEnvironmentKey(sb, hashMemo)) return null;
             sb.Append("impType=").Append(importerType.FullName).Append('|').Append(importerType.Assembly.GetName().Name)
               .Append('|').Append(GameDomain.AssemblyContentHash(importerType.Assembly))
               .Append("|ver=").Append(ImporterVersionOf(importerType)).Append('\n');
             sb.Append("asset=").Append(info.Guid).Append('|').Append(info.Path)
               .Append('|').Append(info.Importer ?? "").Append('|').Append(info.ImporterFileId)
               .Append('|').Append(info.ImporterOverride ? '1' : '0').Append('\n');
-            sb.Append("src=").Append(HashFile(info.File, hashMemo)).Append('\n');
-            sb.Append("meta=").Append(HashFile(string.IsNullOrEmpty(info.File) ? null : info.File + ".meta", hashMemo)).Append('\n');
+            var srcHash = HashFile(info.File, hashMemo);
+            var metaHash = HashFile(string.IsNullOrEmpty(info.File) ? null : info.File + ".meta", hashMemo);
+            if (IsUnreadable(srcHash) || IsUnreadable(metaHash)) return null;
+            sb.Append("src=").Append(srcHash).Append('\n');
+            sb.Append("meta=").Append(metaHash).Append('\n');
             return Sha256Hex(Encoding.UTF8.GetBytes(sb.ToString()));
         }
 
-        static void AppendRenderPipelineKey(StringBuilder sb, Dictionary<string, string> hashMemo)
+        static bool AppendRenderPipelineKey(StringBuilder sb, Dictionary<string, string> hashMemo)
         {
             sb.Append("rp=");
             var rp = GraphicsSettings.currentRenderPipeline;
             if (rp == null)
             {
                 sb.Append("none\n");
-                return;
+                return true;
             }
             if (AssetDatabaseRuntime.TryGetLocation(rp, out var rpGuid, out var rpFileId) && !string.IsNullOrEmpty(rpGuid))
             {
                 var rpFile = ResolvePhysicalFileByGuid(rpGuid, out _);
+                var rpHash = HashFile(rpFile, hashMemo);
+                var rpMetaHash = HashFile(string.IsNullOrEmpty(rpFile) ? null : rpFile + ".meta", hashMemo);
+                if (IsUnreadable(rpHash) || IsUnreadable(rpMetaHash)) return false;
                 sb.Append(rpGuid).Append(':').Append(rpFileId).Append(':')
-                  .Append(HashFile(rpFile, hashMemo)).Append(':')
-                  .Append(HashFile(string.IsNullOrEmpty(rpFile) ? null : rpFile + ".meta", hashMemo)).Append('\n');
+                  .Append(rpHash).Append(':')
+                  .Append(rpMetaHash).Append('\n');
             }
             else
             {
                 sb.Append("mem:").Append(rp.GetType().FullName).Append('\n');
             }
+            return true;
         }
 
         // ------------------------------------------------------------------ TryLoad / TrySave
@@ -305,8 +325,9 @@ namespace Unbound.Runtime
 
             long perfStart = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             var hashMemo = new Dictionary<string, string>(StringComparer.Ordinal);
+            var validatedStamps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (!TryValidateAndRead(cachePath, info, importerType, hashMemo, visited, readPayload: true,
+            if (!TryValidateAndRead(cachePath, info, importerType, hashMemo, validatedStamps, visited, readPayload: true,
                     out _, out var warnings, out var payload, out bool corrupt))
             {
                 if (corrupt)
@@ -356,21 +377,32 @@ namespace Unbound.Runtime
                 return;
             if (string.IsNullOrEmpty(info.Guid) || string.IsNullOrEmpty(info.File))
                 return;
+            var cachePath = CacheFilePath(info.Guid);
+            if (string.IsNullOrEmpty(cachePath)) return;
             if (recorded.HasError)
             {
+                InvalidateAsset(info.Guid);
                 Skips++;
                 return;
             }
 
-            var cachePath = CacheFilePath(info.Guid);
-            if (string.IsNullOrEmpty(cachePath)) return;
-
-            if (!ScriptedArtifactObjectCodec.TrySerialize(file, info.Path, info.Guid, out var payload, out var skipReason))
+            if (!ScriptedArtifactObjectCodec.TrySerialize(file, info.Path, info.Guid, out var payload, out var externalGuids, out var skipReason))
             {
+                InvalidateAsset(info.Guid);
                 Skips++;
                 if (s_LoggedSkips.Add(info.Path) && Trace.PerfOn && Native.IsReady)
                     Native.Log(3, $"[trace] scripted-cache: skip {importerType.Name} '{info.Path}': {skipReason}");
                 return;
+            }
+
+            // Merge every non-builtin external GUID emitted by the codec into the dependency manifest.
+            if (externalGuids != null)
+            {
+                foreach (var extGuid in externalGuids)
+                {
+                    if (!string.Equals(extGuid, info.Guid, StringComparison.OrdinalIgnoreCase))
+                        recorded.ArtifactGuids.Add(extGuid);
+                }
             }
 
             // Include externalObjects remaps as artifact dependencies without eagerly loading unloaded remaps.
@@ -381,10 +413,18 @@ namespace Unbound.Runtime
             }
 
             var hashMemo = new Dictionary<string, string>(StringComparer.Ordinal);
+            var validatedStamps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var compositeKey = ComputeCompositeKey(info, importerType, hashMemo);
-            var manifest = BuildManifest(info, file, recorded, hashMemo, out string manifestError);
+            if (string.IsNullOrEmpty(compositeKey))
+            {
+                InvalidateAsset(info.Guid);
+                Skips++;
+                return;
+            }
+            var manifest = BuildManifest(info, file, recorded, hashMemo, validatedStamps, out string manifestError);
             if (manifest == null)
             {
+                InvalidateAsset(info.Guid);
                 Skips++;
                 if (s_LoggedSkips.Add(info.Path) && Trace.PerfOn && Native.IsReady)
                     Native.Log(3, $"[trace] scripted-cache: skip manifest for {importerType.Name} '{info.Path}': {manifestError}");
@@ -410,10 +450,11 @@ namespace Unbound.Runtime
                 stamp = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
             }
 
+            string tempPath = null;
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(cachePath));
-                var tempPath = cachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                tempPath = cachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
                 using (var bw = new BinaryWriter(fs, Encoding.UTF8))
                 {
@@ -427,11 +468,12 @@ namespace Unbound.Runtime
                     bw.Write(payload);
                 }
                 File.Move(tempPath, cachePath, overwrite: true);
-                s_ValidatedStamps[info.Guid] = stamp;
+                tempPath = null;
                 Saves++;
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
+                if (tempPath != null) TryDeleteQuietly(tempPath);
                 if (Trace.PerfOn && Native.IsReady)
                     Native.Log(3, $"[trace] scripted-cache: write failed for '{info.Path}': {e.Message}");
             }
@@ -454,6 +496,7 @@ namespace Unbound.Runtime
             LoadedFile file,
             DependencyRecorder recorded,
             Dictionary<string, string> hashMemo,
+            Dictionary<string, string> validatedStamps,
             out string error)
         {
             error = null;
@@ -463,14 +506,20 @@ namespace Unbound.Runtime
             {
                 var phys = ResolvePhysicalFileByPath(path);
                 bool exists = !string.IsNullOrEmpty(phys) && File.Exists(phys);
-                m.SourcePaths.Add((path, exists, exists ? HashFile(phys, hashMemo) : "", exists ? HashFile(phys + ".meta", hashMemo) : ""));
+                var fh = exists ? HashFile(phys, hashMemo) : "";
+                var mh = exists ? HashFile(phys + ".meta", hashMemo) : "";
+                if (IsUnreadable(fh) || IsUnreadable(mh)) { error = $"unreadable source dependency '{path}'"; return null; }
+                m.SourcePaths.Add((path, exists, fh, mh));
             }
 
             foreach (var g in Sorted(recorded.SourceGuids))
             {
                 var phys = ResolvePhysicalFileByGuid(g, out var resolvedPath);
                 bool exists = !string.IsNullOrEmpty(phys) && File.Exists(phys);
-                m.SourceGuids.Add((g, resolvedPath ?? "", exists, exists ? HashFile(phys, hashMemo) : "", exists ? HashFile(phys + ".meta", hashMemo) : ""));
+                var fh = exists ? HashFile(phys, hashMemo) : "";
+                var mh = exists ? HashFile(phys + ".meta", hashMemo) : "";
+                if (IsUnreadable(fh) || IsUnreadable(mh)) { error = $"unreadable source guid dependency '{g}'"; return null; }
+                m.SourceGuids.Add((g, resolvedPath ?? "", exists, fh, mh));
             }
 
             // Merge ArtifactPaths into ArtifactDeps (by GUID when existing, or by path with exists=false when missing).
@@ -508,18 +557,20 @@ namespace Unbound.Runtime
                 bool exists = !string.IsNullOrEmpty(phys) && File.Exists(phys);
                 string fileHash = exists ? HashFile(phys, hashMemo) : "";
                 string metaHash = exists ? HashFile(phys + ".meta", hashMemo) : "";
+                if (IsUnreadable(fileHash) || IsUnreadable(metaHash)) { error = $"unreadable artifact dependency '{finalPath}'"; return null; }
                 bool isScripted = false;
                 string depStamp = "";
-                if (exists && !string.IsNullOrEmpty(depGuid) && TryGetScriptedDepStamp(depGuid, out bool depIsScripted, out var stamp))
+                if (exists && !string.IsNullOrEmpty(depGuid)
+                    && TryGetScriptedDepStamp(depGuid, hashMemo, validatedStamps, out bool depIsScripted, out var stamp))
                 {
                     isScripted = depIsScripted;
                     if (isScripted)
                     {
                         if (string.IsNullOrEmpty(stamp))
                         {
-                            // A scripted dependency was not cached (e.g. uncacheable or had errors), so we cannot
+                            // A scripted dependency was not cached or its cache is invalid, so we cannot
                             // soundly verify transitive freshness for this dependent artifact.
-                            error = $"scripted dependency '{finalPath}' ({depGuid}) has no cached stamp";
+                            error = $"scripted dependency '{finalPath}' ({depGuid}) has no valid cached stamp";
                             return null;
                         }
                         depStamp = stamp;
@@ -545,7 +596,9 @@ namespace Unbound.Runtime
                         error = $"output artifact file '{rel}' does not exist";
                         return null;
                     }
-                    m.OutputFiles.Add((rel, HashFile(full, hashMemo)));
+                    var oh = HashFile(full, hashMemo);
+                    if (IsUnreadable(oh)) { error = $"unreadable output artifact file '{rel}'"; return null; }
+                    m.OutputFiles.Add((rel, oh));
                 }
             }
 
@@ -564,34 +617,59 @@ namespace Unbound.Runtime
             return m;
         }
 
-        internal static bool TryGetScriptedDepStamp(string depGuid, out bool isScripted, out string stamp)
+        static bool TryResolveScriptedAsset(string depGuid, out AssetDatabaseRuntime.AssetInfo depInfo, out Type depImporterType)
         {
-            isScripted = false;
-            stamp = null;
+            depInfo = null;
+            depImporterType = null;
+            if (TestScriptedResolver != null)
+            {
+                var testRes = TestScriptedResolver(depGuid);
+                if (testRes != null && testRes.Value.Info != null && testRes.Value.ImporterType != null)
+                {
+                    depInfo = testRes.Value.Info;
+                    depImporterType = testRes.Value.ImporterType;
+                    return true;
+                }
+                return false;
+            }
             if (!Native.IsReady) return false;
-            AssetDatabaseRuntime.AssetInfo depInfo;
             try { depInfo = AssetDatabaseRuntime.Info(depGuid); }
             catch (Exception) { return false; }
             if (depInfo == null || depInfo.Kind != "scripted") return false;
             if (!ScriptedImports.ImportsAsset(depInfo.Importer, depInfo.ImporterFileId, depInfo.Path, depInfo.ImporterOverride))
                 return false;
+            depImporterType = string.IsNullOrEmpty(depInfo.Importer) ? null : GameDomain.ResolveScript(depInfo.Importer, depInfo.ImporterFileId);
+            return depImporterType != null && typeof(ScriptedImporter).IsAssignableFrom(depImporterType) && !depImporterType.IsAbstract;
+        }
+
+        internal static bool TryGetScriptedDepStamp(
+            string depGuid,
+            Dictionary<string, string> hashMemo,
+            Dictionary<string, string> validatedStamps,
+            out bool isScripted,
+            out string stamp)
+        {
+            isScripted = false;
+            stamp = null;
+            if (!TryResolveScriptedAsset(depGuid, out var depInfo, out var depImporterType))
+                return false;
             isScripted = true;
+            if (validatedStamps != null && validatedStamps.TryGetValue(depGuid, out var cachedStamp))
+            {
+                stamp = cachedStamp;
+                return true;
+            }
             var depCachePath = CacheFilePath(depGuid);
             if (string.IsNullOrEmpty(depCachePath) || !File.Exists(depCachePath)) return true;
-            try
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!TryValidateAndRead(depCachePath, depInfo, depImporterType, hashMemo, validatedStamps, visited, readPayload: false,
+                    out var actualStamp, out _, out _, out bool corrupt))
             {
-                using var fs = File.OpenRead(depCachePath);
-                using var br = new BinaryReader(fs, Encoding.UTF8);
-                if (br.ReadUInt32() != FileMagic) return true;
-                if (br.ReadInt32() != FormatVersion) return true;
-                _ = br.ReadString(); // compositeKey
-                stamp = br.ReadString();
+                if (corrupt) TryDeleteQuietly(depCachePath);
                 return true;
             }
-            catch (Exception)
-            {
-                return true;
-            }
+            stamp = actualStamp;
+            return true;
         }
 
         static bool TryValidateAndRead(
@@ -599,6 +677,7 @@ namespace Unbound.Runtime
             AssetDatabaseRuntime.AssetInfo info,
             Type importerType,
             Dictionary<string, string> hashMemo,
+            Dictionary<string, string> validatedStamps,
             HashSet<string> visited,
             bool readPayload,
             out string stamp,
@@ -632,7 +711,7 @@ namespace Unbound.Runtime
                 if (fs.Position + payloadLen != fs.Length) { corrupt = true; return false; }
 
                 var expectedKey = ComputeCompositeKey(info, importerType, hashMemo);
-                if (!string.Equals(storedKey, expectedKey, StringComparison.Ordinal))
+                if (string.IsNullOrEmpty(expectedKey) || !string.Equals(storedKey, expectedKey, StringComparison.Ordinal))
                     return false;
 
                 DependencyManifest manifest;
@@ -640,11 +719,11 @@ namespace Unbound.Runtime
                 using (var mr = new BinaryReader(ms, Encoding.UTF8))
                     manifest = ReadManifest(mr);
 
-                if (!ValidateManifest(info, manifest, hashMemo, visited))
+                if (!ValidateManifest(info, manifest, hashMemo, validatedStamps, visited))
                     return false;
 
                 stamp = storedStamp;
-                s_ValidatedStamps[info.Guid] = storedStamp;
+                validatedStamps?[info.Guid] = storedStamp;
                 warnings = manifest.Warnings;
                 if (readPayload)
                 {
@@ -653,7 +732,8 @@ namespace Unbound.Runtime
                 }
                 return true;
             }
-            catch (Exception e) when (e is EndOfStreamException || e is InvalidDataException || e is FormatException)
+            catch (Exception e) when (e is EndOfStreamException || e is InvalidDataException || e is FormatException
+                || e is ArgumentOutOfRangeException || e is OverflowException)
             {
                 corrupt = true;
                 return false;
@@ -668,6 +748,7 @@ namespace Unbound.Runtime
             AssetDatabaseRuntime.AssetInfo selfInfo,
             DependencyManifest m,
             Dictionary<string, string> hashMemo,
+            Dictionary<string, string> validatedStamps,
             HashSet<string> visited)
         {
             foreach (var (path, expectedExists, expectedHash, expectedMetaHash) in m.SourcePaths)
@@ -677,8 +758,8 @@ namespace Unbound.Runtime
                 if (exists != expectedExists) return false;
                 if (exists)
                 {
-                    if (!string.Equals(HashFile(phys, hashMemo), expectedHash, StringComparison.Ordinal)) return false;
-                    if (!string.Equals(HashFile(phys + ".meta", hashMemo), expectedMetaHash, StringComparison.Ordinal)) return false;
+                    if (!HashMatches(HashFile(phys, hashMemo), expectedHash)) return false;
+                    if (!HashMatches(HashFile(phys + ".meta", hashMemo), expectedMetaHash)) return false;
                 }
             }
 
@@ -690,38 +771,16 @@ namespace Unbound.Runtime
                 if (exists != expectedExists) return false;
                 if (exists)
                 {
-                    if (!string.Equals(HashFile(phys, hashMemo), expectedHash, StringComparison.Ordinal)) return false;
-                    if (!string.Equals(HashFile(phys + ".meta", hashMemo), expectedMetaHash, StringComparison.Ordinal)) return false;
+                    if (!HashMatches(HashFile(phys, hashMemo), expectedHash)) return false;
+                    if (!HashMatches(HashFile(phys + ".meta", hashMemo), expectedMetaHash)) return false;
                 }
             }
 
             foreach (var (depGuid, depPath, expectedExists, expectedHash, expectedMetaHash, isScripted, expectedDepStamp) in m.ArtifactDeps)
             {
-                if (string.IsNullOrEmpty(depGuid))
-                {
-                    // Previously missing path: ensure it still doesn't exist.
-                    var missingGuid = ResolveGuidByPath(depPath);
-                    if (!string.IsNullOrEmpty(missingGuid)) return false;
-                    var physMissing = ResolvePhysicalFileByPath(depPath);
-                    if (!string.IsNullOrEmpty(physMissing) && File.Exists(physMissing)) return false;
-                    continue;
-                }
-
-                var phys = ResolvePhysicalFileByGuid(depGuid, out var resolvedPath);
-                if (!string.IsNullOrEmpty(depPath) && !string.IsNullOrEmpty(resolvedPath)
-                    && !string.Equals(resolvedPath, depPath, StringComparison.OrdinalIgnoreCase))
+                if (!ValidateArtifactDep(depGuid, depPath, expectedExists, expectedHash, expectedMetaHash,
+                        isScripted, expectedDepStamp, hashMemo, validatedStamps, visited))
                     return false;
-                bool exists = !string.IsNullOrEmpty(phys) && File.Exists(phys);
-                if (exists != expectedExists) return false;
-                if (!exists) continue;
-                if (!string.Equals(HashFile(phys, hashMemo), expectedHash, StringComparison.Ordinal)) return false;
-                if (!string.Equals(HashFile(phys + ".meta", hashMemo), expectedMetaHash, StringComparison.Ordinal)) return false;
-
-                if (isScripted)
-                {
-                    if (!ValidateTransitiveScriptedDep(depGuid, expectedDepStamp, hashMemo, visited))
-                        return false;
-                }
             }
 
             foreach (var (name, expectedRegistered, expectedHash) in m.CustomDeps)
@@ -738,29 +797,66 @@ namespace Unbound.Runtime
                 {
                     var full = Path.Combine(outDir, rel);
                     if (!File.Exists(full)) return false;
-                    if (!string.Equals(HashFile(full, hashMemo), expectedHash, StringComparison.Ordinal)) return false;
+                    if (!HashMatches(HashFile(full, hashMemo), expectedHash)) return false;
                 }
             }
 
             return true;
         }
 
-        internal static bool ValidateTransitiveScriptedDep(string depGuid, string expectedStamp, Dictionary<string, string> hashMemo, HashSet<string> visited)
+        internal static bool ValidateArtifactDep(
+            string depGuid,
+            string depPath,
+            bool expectedExists,
+            string expectedHash,
+            string expectedMetaHash,
+            bool isScripted,
+            string expectedDepStamp,
+            Dictionary<string, string> hashMemo,
+            Dictionary<string, string> validatedStamps,
+            HashSet<string> visited)
         {
-            if (string.IsNullOrEmpty(expectedStamp) || !Native.IsReady) return false;
-            if (s_ValidatedStamps.TryGetValue(depGuid, out var memoStamp) && string.Equals(memoStamp, expectedStamp, StringComparison.Ordinal))
+            if (string.IsNullOrEmpty(depGuid))
+            {
+                // Previously missing path: ensure it still doesn't exist.
+                var missingGuid = ResolveGuidByPath(depPath);
+                if (!string.IsNullOrEmpty(missingGuid)) return false;
+                var physMissing = ResolvePhysicalFileByPath(depPath);
+                if (!string.IsNullOrEmpty(physMissing) && File.Exists(physMissing)) return false;
+                return true;
+            }
+
+            var phys = ResolvePhysicalFileByGuid(depGuid, out var resolvedPath);
+            if (!string.IsNullOrEmpty(depPath) && !string.IsNullOrEmpty(resolvedPath)
+                && !string.Equals(resolvedPath, depPath, StringComparison.OrdinalIgnoreCase))
+                return false;
+            bool exists = !string.IsNullOrEmpty(phys) && File.Exists(phys);
+            if (exists != expectedExists) return false;
+            if (!exists) return true;
+            if (!HashMatches(HashFile(phys, hashMemo), expectedHash)) return false;
+            if (!HashMatches(HashFile(phys + ".meta", hashMemo), expectedMetaHash)) return false;
+            if (isScripted && !ValidateTransitiveScriptedDep(depGuid, expectedDepStamp, hashMemo, validatedStamps, visited))
+                return false;
+            return true;
+        }
+
+        internal static bool ValidateTransitiveScriptedDep(
+            string depGuid,
+            string expectedStamp,
+            Dictionary<string, string> hashMemo,
+            Dictionary<string, string> validatedStamps,
+            HashSet<string> visited)
+        {
+            if (string.IsNullOrEmpty(expectedStamp)) return false;
+            if (validatedStamps != null && validatedStamps.TryGetValue(depGuid, out var memoStamp)
+                && string.Equals(memoStamp, expectedStamp, StringComparison.Ordinal))
                 return true;
             var depCachePath = CacheFilePath(depGuid);
             if (string.IsNullOrEmpty(depCachePath) || !File.Exists(depCachePath)) return false;
-            AssetDatabaseRuntime.AssetInfo depInfo;
-            try { depInfo = AssetDatabaseRuntime.Info(depGuid); }
-            catch (Exception) { return false; }
-            if (depInfo == null || depInfo.Kind != "scripted") return false;
-            var depImporterType = string.IsNullOrEmpty(depInfo.Importer) ? null : GameDomain.ResolveScript(depInfo.Importer, depInfo.ImporterFileId);
-            if (depImporterType == null || !typeof(ScriptedImporter).IsAssignableFrom(depImporterType) || depImporterType.IsAbstract)
+            if (!TryResolveScriptedAsset(depGuid, out var depInfo, out var depImporterType))
                 return false;
             var branchVisited = new HashSet<string>(visited, StringComparer.OrdinalIgnoreCase);
-            if (!TryValidateAndRead(depCachePath, depInfo, depImporterType, hashMemo, branchVisited, readPayload: false,
+            if (!TryValidateAndRead(depCachePath, depInfo, depImporterType, hashMemo, validatedStamps, branchVisited, readPayload: false,
                     out var actualStamp, out _, out _, out bool corrupt))
             {
                 if (corrupt) TryDeleteQuietly(depCachePath);
@@ -794,22 +890,22 @@ namespace Unbound.Runtime
         static DependencyManifest ReadManifest(BinaryReader r)
         {
             var m = new DependencyManifest();
-            int n = r.ReadInt32();
+            int n = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 4);
             for (int i = 0; i < n; i++) m.SourcePaths.Add((r.ReadString(), r.ReadBoolean(), r.ReadString(), r.ReadString()));
 
-            n = r.ReadInt32();
+            n = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 5);
             for (int i = 0; i < n; i++) m.SourceGuids.Add((r.ReadString(), r.ReadString(), r.ReadBoolean(), r.ReadString(), r.ReadString()));
 
-            n = r.ReadInt32();
+            n = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 7);
             for (int i = 0; i < n; i++) m.ArtifactDeps.Add((r.ReadString(), r.ReadString(), r.ReadBoolean(), r.ReadString(), r.ReadString(), r.ReadBoolean(), r.ReadString()));
 
-            n = r.ReadInt32();
+            n = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 3);
             for (int i = 0; i < n; i++) m.CustomDeps.Add((r.ReadString(), r.ReadBoolean(), r.ReadString()));
 
-            n = r.ReadInt32();
+            n = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 2);
             for (int i = 0; i < n; i++) m.OutputFiles.Add((r.ReadString(), r.ReadString()));
 
-            n = r.ReadInt32();
+            n = ScriptedArtifactObjectCodec.ReadCheckedCount(r, 9);
             for (int i = 0; i < n; i++) m.Warnings.Add((r.ReadString(), r.ReadInt64()));
 
             return m;
@@ -890,6 +986,15 @@ namespace Unbound.Runtime
         {
             assetPath = ResolveAssetPathByGuid(guid);
             if (string.IsNullOrEmpty(guid)) return null;
+            if (TestScriptedResolver != null)
+            {
+                var testRes = TestScriptedResolver(guid);
+                if (testRes != null && testRes.Value.Info != null)
+                {
+                    if (!string.IsNullOrEmpty(testRes.Value.Info.Path)) assetPath = testRes.Value.Info.Path;
+                    if (!string.IsNullOrEmpty(testRes.Value.Info.File)) return testRes.Value.Info.File;
+                }
+            }
             if (Native.IsReady)
             {
                 try
@@ -931,7 +1036,7 @@ namespace Unbound.Runtime
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
-                result = "<unreadable>";
+                result = UnreadableSentinel;
             }
             if (memo != null) memo[fullPath] = result;
             return result;

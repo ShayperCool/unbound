@@ -1364,8 +1364,7 @@ namespace UnityEditor
                 Stubs.Ignored("AssetDatabase.ImportAsset from an asset's own import", $"does not import it again ({path})");
             else if (!AssetDatabaseRuntime.IsLoaded(guid))
             {
-                using (ScriptedImporterArtifactCache.BypassScope())
-                    ImportNow(guid);
+                ImportNow(guid);
                 return;
             }
             else if (Compat.PackageExtractCompressMeasured && IsModelImporterAsset(path))
@@ -1455,7 +1454,8 @@ namespace UnityEditor
         {
             AssetDatabaseRuntime.ImportedInSession(guid);
             AssetPostprocessing.ForgetPreprocessed(GUIDToAssetPath(guid));
-            AssetDatabaseRuntime.LoadFile(guid);
+            using (ScriptedImporterArtifactCache.BypassScope())
+                AssetDatabaseRuntime.LoadFile(guid);
         }
 
         [Unbound.EditorFaithful("Unbound keeps no asset files open")]
