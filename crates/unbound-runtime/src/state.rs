@@ -1166,9 +1166,17 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             .graphics_fence(request == "insert")
             .map(|sequence| sequence.to_string())
             .map_err(|e| anyhow::anyhow!("{e}")),
-        "shader-passes" => backend()
-            .shader_passes(request)
-            .map_err(|e| anyhow::anyhow!("{e}")),
+        "shader-passes" => {
+            let b = backend();
+            if !b.is_null()
+                && let Some(answer) = crate::shader_declarations::shader_passes_request(request)
+            {
+                Ok(answer)
+            } else {
+                b.shader_passes(request)
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            }
+        }
         "shader-warmup" => backend()
             .shader_warmup(serde_json::from_str(request)?)
             .map_err(|e| anyhow::anyhow!("{e}")),
@@ -1181,9 +1189,18 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 keywords: Vec<String>,
             }
             let r: Request = serde_json::from_str(request)?;
-            let threads = backend()
-                .kernel_threads(&r.file, &r.kernel, &r.keywords)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let b = backend();
+            let threads = if !b.is_null()
+                && let Some(res) = crate::shader_declarations::compute_kernel_threads_request(
+                    &r.file,
+                    &r.kernel,
+                    &r.keywords,
+                ) {
+                res.map_err(|e| anyhow::anyhow!("{e}"))?
+            } else {
+                b.kernel_threads(&r.file, &r.kernel, &r.keywords)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+            };
             Ok(json!({ "x": threads[0], "y": threads[1], "z": threads[2] }).to_string())
         }
         "asset-info" => {
@@ -3774,6 +3791,7 @@ fn listed_kind(asset: &unbound_project::assetdb::Asset) -> &'static str {
 /// Installs the renderer that executes the managed side's render protocol.
 pub fn set_backend(backend: Arc<dyn RenderBackend>) {
     *state().backend.write().unwrap() = backend;
+    crate::shader_declarations::set_render_pipeline("");
 }
 
 pub fn backend() -> Arc<dyn RenderBackend> {

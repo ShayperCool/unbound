@@ -943,6 +943,10 @@ pub trait RenderBackend: Send + Sync {
     fn graphics_fence_completed(&self) -> u64 {
         0
     }
+    /// Whether this backend is a no-op placeholder without a renderer ([`NullBackend`]).
+    fn is_null(&self) -> bool {
+        false
+    }
     /// A compute kernel's thread group size: (file, kernel, keywords).
     fn kernel_threads(
         &self,
@@ -959,6 +963,9 @@ pub trait RenderBackend: Send + Sync {
 pub struct NullBackend;
 
 impl RenderBackend for NullBackend {
+    fn is_null(&self) -> bool {
+        true
+    }
     fn upload_mesh(&self, _: u64, _: owned::Mesh) {}
     fn release_mesh(&self, _: u64) {}
     fn upload_texture(&self, _: u64, _: owned::Texture) {}

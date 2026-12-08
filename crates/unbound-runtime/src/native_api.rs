@@ -1219,7 +1219,15 @@ extern "C" fn submit_commands(bytes: *const u8, length: i64) {
     }
     let bytes = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
     match commands::parse(bytes) {
-        Ok(commands) => state::backend().submit_commands(commands),
+        Ok(commands) => {
+            if let Some(tag) = commands.iter().rev().find_map(|c| match c {
+                commands::Command::RenderPipeline(tag) => Some(tag.as_str()),
+                _ => None,
+            }) {
+                crate::shader_declarations::set_render_pipeline(tag);
+            }
+            state::backend().submit_commands(commands);
+        }
         Err(error) => tracing::error!("a rendering command stream is malformed: {error}"),
     }
 }

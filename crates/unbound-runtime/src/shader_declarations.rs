@@ -58,14 +58,48 @@ pub trait Provider: Send + Sync {
     fn compute_messages(&self, _file: &str) -> String {
         "[]".into()
     }
+    /// A shader's passes under `pipeline` (same JSON schema as `RenderBackend::shader_passes`).
+    /// Returning `None` falls back to the active render backend.
+    fn shader_passes(&self, _shader: &str, _pipeline: &str) -> Option<String> {
+        None
+    }
+    /// A compute kernel's thread group size `(x, y, z)`. Returning `None` falls back to the
+    /// active render backend.
+    fn compute_kernel_threads(
+        &self,
+        _file: &str,
+        _kernel: &str,
+        _keywords: &[String],
+    ) -> Option<Result<[u32; 3], String>> {
+        None
+    }
 }
 
 static PROVIDER: RwLock<Option<Arc<dyn Provider>>> = RwLock::new(None);
+static RENDER_PIPELINE: RwLock<String> = RwLock::new(String::new());
 
 /// Installs the provider (None removes it). Installing must not read anything: the provider
 /// does its work when asked.
 pub fn set_provider(provider: Option<Arc<dyn Provider>>) {
     *PROVIDER.write().unwrap_or_else(|e| e.into_inner()) = provider;
+    set_render_pipeline("");
+}
+
+/// Records the active `Shader.globalRenderPipeline` tag submitted on the render command stream so
+/// host-side `shader-passes` queries match the renderer without blocking on the render thread.
+pub(crate) fn set_render_pipeline(tag: &str) {
+    let mut guard = RENDER_PIPELINE.write().unwrap_or_else(|e| e.into_inner());
+    if guard.as_str() != tag {
+        guard.clear();
+        guard.push_str(tag);
+    }
+}
+
+pub(crate) fn render_pipeline() -> String {
+    RENDER_PIPELINE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 pub(crate) fn provider() -> Option<Arc<dyn Provider>> {
@@ -125,6 +159,23 @@ pub(crate) fn compute_messages_request(request: &str) -> anyhow::Result<String> 
     Ok(provider.compute_messages(&r.file))
 }
 
+/// `shader-passes` served directly by the installed provider when available.
+pub(crate) fn shader_passes_request(shader: &str) -> Option<String> {
+    let provider = provider()?;
+    let pipeline = render_pipeline();
+    provider.shader_passes(shader, &pipeline)
+}
+
+/// `compute-kernel-threads` served directly by the installed provider when available.
+pub(crate) fn compute_kernel_threads_request(
+    file: &str,
+    kernel: &str,
+    keywords: &[String],
+) -> Option<Result<[u32; 3], String>> {
+    let provider = provider()?;
+    provider.compute_kernel_threads(file, kernel, keywords)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +215,57 @@ mod tests {
         );
         // A malformed request is an error, not an answer.
         assert!(shader_request("{}").is_err());
+        // Default provider returns None for shader-passes and compute-kernel-threads.
+        assert!(shader_passes_request("Standard").is_none());
+        assert!(compute_kernel_threads_request("a.compute", "CSMain", &[]).is_none());
+        set_provider(None);
+    }
+
+    struct WithPassesAndCompute;
+
+    impl Provider for WithPassesAndCompute {
+        fn shader(&self, _name: &str) -> String {
+            "{}".into()
+        }
+        fn compute(&self, _file: &str) -> String {
+            "{}".into()
+        }
+        fn shader_passes(&self, shader: &str, pipeline: &str) -> Option<String> {
+            Some(format!("{shader}|{pipeline}"))
+        }
+        fn compute_kernel_threads(
+            &self,
+            _file: &str,
+            kernel: &str,
+            keywords: &[String],
+        ) -> Option<Result<[u32; 3], String>> {
+            Some(Ok([kernel.len() as u32, keywords.len() as u32, 1]))
+        }
+    }
+
+    #[test]
+    fn passes_and_compute_threads_follow_provider_and_pipeline_tag() {
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_provider(Some(Arc::new(WithPassesAndCompute)));
+        assert_eq!(
+            shader_passes_request("Custom/Lit").as_deref(),
+            Some("Custom/Lit|")
+        );
+        set_render_pipeline("UniversalPipeline");
+        assert_eq!(
+            shader_passes_request("Custom/Lit").as_deref(),
+            Some("Custom/Lit|UniversalPipeline")
+        );
+        assert_eq!(
+            compute_kernel_threads_request("a.compute", "CSMain", &["K1".into()]),
+            Some(Ok([6, 1, 1]))
+        );
+        // Reinstalling the provider resets the tracked render pipeline tag.
+        set_provider(Some(Arc::new(WithPassesAndCompute)));
+        assert_eq!(
+            shader_passes_request("Custom/Lit").as_deref(),
+            Some("Custom/Lit|")
+        );
         set_provider(None);
     }
 }
