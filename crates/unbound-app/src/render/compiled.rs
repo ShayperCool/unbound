@@ -174,7 +174,10 @@ impl ProgramBindings {
                         Source::Named => {}
                     }
                 }
-                if u.name == SPRITE_COLOR || program.instanced_properties.contains(&u.name) {
+                if u.name == SPRITE_COLOR
+                    || program.instanced_properties.contains(&u.name)
+                    || super::dots::DotsLayout::is_metadata_uniform(&u.name)
+                {
                     b.has_per_draw_builtin = true;
                 }
                 if let Some(base) = u
@@ -535,6 +538,49 @@ struct SharedBindingKey {
     cbuffers_hash: u64,
 }
 
+/// Reusable per-submission uniform data slab, sharing caches, and pass-wide base templates.
+#[derive(Default)]
+struct UniformCaches {
+    /// Packed GPU uniform bytes for the current submission.
+    data: Vec<u8>,
+    /// Standalone constant buffers already copied into `data` this submission:
+    /// `(buffer handle, buffer revision, binding size) -> byte offset in data`.
+    shared_constants: HashMap<(u64, u64, u32), u32>,
+    /// Shared non-per-draw bindings without draw overrides already packed into `data`.
+    shared_bindings: HashMap<SharedBindingKey, u32>,
+    /// Collision-free cache of non-per-draw bindings with simple scalar/vector/matrix draw
+    /// overrides: `(key, arena_start, arena_len, data_offset)`.
+    shared_override_bindings: hashbrown::HashTable<(SharedBindingKey, u32, u32, u32)>,
+    /// Exact override signature words backing `shared_override_bindings`.
+    override_key_arena: Vec<u32>,
+    /// Reusable scratch buffer for building one binding's override signature.
+    override_sig_scratch: Vec<u32>,
+    /// Pass-wide base templates for non-shared bindings (`(start, alloc_len)` in `template_data`).
+    binding_templates: HashMap<SharedBindingKey, (u32, u32)>,
+    /// CPU-only backing storage for pass-wide base templates (not uploaded to GPU).
+    template_data: Vec<u8>,
+    /// Shared zeroed `DRAW_SLOT` in `data` for programs without uniform bindings.
+    empty_slot: Option<u32>,
+    /// A uniform name being built (an override's `_ST` / `_TexelSize`), reused from draw to draw.
+    name: String,
+    /// Reusable per-draw scratch of `(override_index, OverrideTarget)` populated in one pass.
+    override_scratch: Vec<(u32, OverrideTarget)>,
+}
+
+impl UniformCaches {
+    fn clear(&mut self) {
+        self.data.clear();
+        self.shared_constants.clear();
+        self.shared_bindings.clear();
+        self.shared_override_bindings.clear();
+        self.override_key_arena.clear();
+        self.override_sig_scratch.clear();
+        self.binding_templates.clear();
+        self.template_data.clear();
+        self.empty_slot = None;
+    }
+}
+
 /// Compiled programs and this frame's uniform blocks.
 pub struct CompiledPrograms {
     compiler: Option<ShaderCompiler>,
@@ -542,30 +588,18 @@ pub struct CompiledPrograms {
     ids: HashMap<usize, u32>,
     /// Variants that failed (program, keywords, linear, uav texture formats).
     failed: HashSet<(Program, Vec<String>, bool, Vec<(u32, String)>)>,
-    data: Vec<u8>,
+    caches: UniformCaches,
     used: HashSet<u32>,
     buffer: Option<wgpu::Buffer>,
     /// Monotonic generation incremented whenever `buffer` is allocated or grown.
     buffer_gen: u64,
-    /// Last `draws_gen` seen by [`Self::upload`]; when it changes, cached group-0 bind groups are
-    /// cleared so no program keeps a stale reference to a replaced per-draw uniform buffer.
+    /// Last `draws_gen` seen by [`Self::prepare_buffers_and_groups`]; when it changes, cached
+    /// group-0 bind groups are cleared so no program keeps a stale reference to a replaced
+    /// per-draw uniform buffer.
     last_draws_gen: u64,
-    /// A uniform name being built (an override's `_ST` / `_TexelSize`), reused from draw to draw.
-    name: String,
-    /// Reusable per-draw scratch of `(override_index, OverrideTarget)` populated in a single pass
-    /// over `DrawValues::overrides`.
-    override_scratch: Vec<(u32, OverrideTarget)>,
-    /// Standalone constant buffers already copied into `data` this frame:
-    /// `(buffer handle, buffer revision, binding size) -> byte offset in data`.
-    shared_constants: HashMap<(u64, u64, u32), u32>,
-    /// Shared non-per-draw bindings already packed into `data` this frame.
-    shared_bindings: HashMap<SharedBindingKey, u32>,
     /// Cached derived built-ins for the most recent camera/target/time state.
     camera_cache: Option<CachedCamera>,
     next_camera_id: u64,
-    /// Shared zeroed `DRAW_SLOT` in `data` for programs without uniform bindings, allocated once
-    /// per frame.
-    empty_slot: Option<u32>,
     /// Tiny placeholder WGSL shader module reused by native SPIR-V geometry/tessellation passes
     /// when calling `create_render_pipeline_native_stages`.
     native_placeholder: Option<wgpu::ShaderModule>,
@@ -739,18 +773,13 @@ impl CompiledPrograms {
             programs: Vec::new(),
             ids: HashMap::default(),
             failed: HashSet::default(),
-            data: Vec::new(),
+            caches: UniformCaches::default(),
             used: HashSet::default(),
             buffer: None,
             buffer_gen: 0,
             last_draws_gen: 0,
-            name: String::new(),
-            override_scratch: Vec::new(),
-            shared_constants: HashMap::default(),
-            shared_bindings: HashMap::default(),
             camera_cache: None,
             next_camera_id: 1,
-            empty_slot: None,
             native_placeholder: None,
         }
     }
@@ -1244,11 +1273,8 @@ impl CompiledPrograms {
     }
 
     pub fn begin_frame(&mut self) {
-        self.data.clear();
+        self.caches.clear();
         self.used.clear();
-        self.shared_constants.clear();
-        self.shared_bindings.clear();
-        self.empty_slot = None;
     }
 
     fn cached_camera(&mut self, values: &DrawValues) -> CachedCamera {
@@ -1284,12 +1310,7 @@ impl CompiledPrograms {
             block,
             values,
             &cam,
-            &mut self.data,
-            &mut self.shared_constants,
-            &mut self.shared_bindings,
-            &mut self.empty_slot,
-            &mut self.name,
-            &mut self.override_scratch,
+            &mut self.caches,
         )
     }
 
@@ -1311,9 +1332,13 @@ impl CompiledPrograms {
         buffer_size: u64,
     ) -> Option<(u64, u64, u64)> {
         let gpu = &self.programs[id as usize];
-        super::dots::write_mapped(&gpu.dots, draw, overrides, &mut self.data, |logical| {
-            gpu.bindings.map_offset(offsets, logical)
-        });
+        super::dots::write_mapped(
+            &gpu.dots,
+            draw,
+            overrides,
+            &mut self.caches.data,
+            |logical| gpu.bindings.map_offset(offsets, logical),
+        );
         super::dots::window_mapped(&gpu.dots, draw, buffer_size, |logical| {
             gpu.bindings.map_offset(offsets, logical)
         })
@@ -1374,7 +1399,7 @@ impl CompiledPrograms {
 
     /// Packed uniform bytes accumulated for the current batch.
     pub fn data_bytes(&self) -> &[u8] {
-        &self.data
+        &self.caches.data
     }
 
     /// Ensures the uniform buffer is large enough for the current batch and every used program
@@ -1390,7 +1415,7 @@ impl CompiledPrograms {
         if self.used.is_empty() {
             return None;
         }
-        let bytes = (self.data.len() as u64).max(DRAW_SLOT);
+        let bytes = (self.caches.data.len() as u64).max(DRAW_SLOT);
         let mut invalidated = draws_gen != self.last_draws_gen;
         if self.buffer.as_ref().is_none_or(|b| b.size() < bytes) {
             self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -1740,6 +1765,22 @@ impl Builtin {
                 | RenderingLayer
         )
     }
+
+    /// Whether this built-in's un-overridden value varies across draws within the same pass
+    /// (excluding built-ins whose un-overridden default is a constant vector).
+    fn varies_without_override(self) -> bool {
+        use Builtin::*;
+        matches!(
+            self,
+            GizmoColor
+                | ObjectToWorld
+                | WorldToObject
+                | TransposeModelView
+                | InvTransModelView
+                | ModelView
+                | RenderingLayer
+        )
+    }
 }
 
 impl Source {
@@ -2031,9 +2072,12 @@ pub struct MaterialBlock {
     /// values (avoids keeping large zeroed copies of Forward+ constant-buffer bindings per
     /// material).
     binding_bytes: Vec<Vec<u8>>,
-    /// Per-binding list of dynamic uniforms (built-in variables, global properties, derived values)
-    /// so shared/cached bindings are skipped without iterating their uniforms.
-    binding_dynamic: Vec<Vec<DynamicUniform>>,
+    /// Per-binding list of pass-wide dynamic uniforms (camera built-ins, global properties,
+    /// derived values, constant per-renderer defaults) baked once into pass-wide base templates.
+    binding_shared_dynamic: Vec<Vec<DynamicUniform>>,
+    /// Per-binding list of truly per-draw dynamic uniforms (object transforms, gizmo/sprite
+    /// color, instanced properties) written on every draw after copying the base template.
+    binding_per_draw_dynamic: Vec<Vec<DynamicUniform>>,
     /// By uniform index: whether it is dynamic (filled at draw time).
     is_dynamic: Vec<bool>,
     /// Per binding: true if this material contributes static values, material arrays, or declared
@@ -2202,6 +2246,34 @@ fn write_uniform_at(
 /// A value's components at `offset`: a matrix's columns are 8 bytes apart with 2 rows, 16
 /// otherwise; values are 4x4.
 fn write_value_at(u: &unbound_shaders::Uniform, offset: usize, value: &Value, out: &mut [u8]) {
+    if u.scalar == Scalar::Float {
+        match (value, u.rows, u.columns) {
+            (Value::Vector(v), 1..=4, 1) => {
+                let n = u.rows as usize;
+                let end = offset + n * 4;
+                if end <= out.len() {
+                    out[offset..end].copy_from_slice(bytemuck::cast_slice(&v[..n]));
+                    return;
+                }
+            }
+            (Value::Matrix(m), 4, 4) => {
+                let end = offset + 64;
+                if end <= out.len() {
+                    out[offset..end].copy_from_slice(bytemuck::cast_slice(m));
+                    return;
+                }
+            }
+            (Value::Matrix(m), 3, 3) => {
+                if offset + 44 <= out.len() {
+                    out[offset..offset + 12].copy_from_slice(bytemuck::cast_slice(&m[0..3]));
+                    out[offset + 16..offset + 28].copy_from_slice(bytemuck::cast_slice(&m[4..7]));
+                    out[offset + 32..offset + 44].copy_from_slice(bytemuck::cast_slice(&m[8..11]));
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
     let values = value.as_slice();
     let column_stride = if u.rows == 2 { 8 } else { 16 };
     for c in 0..u.columns as usize {
@@ -2238,7 +2310,9 @@ fn material_block(
 ) -> MaterialBlock {
     let n_bindings = layout.bindings.len();
     let mut binding_bytes: Vec<Vec<u8>> = vec![Vec::new(); n_bindings];
-    let mut binding_dynamic: Vec<Vec<DynamicUniform>> =
+    let mut binding_shared_dynamic: Vec<Vec<DynamicUniform>> =
+        (0..n_bindings).map(|_| Vec::new()).collect();
+    let mut binding_per_draw_dynamic: Vec<Vec<DynamicUniform>> =
         (0..n_bindings).map(|_| Vec::new()).collect();
     let mut is_dynamic = vec![false; program.uniforms.len()];
     for (i, (u, source)) in program.uniforms.iter().zip(plan).enumerate() {
@@ -2277,7 +2351,19 @@ fn material_block(
                         }
                     }
                 };
-                if let Some(list) = binding_dynamic.get_mut(k) {
+                let is_per_draw = match shared {
+                    Shared::Draw => true,
+                    Shared::Builtin(which) => which.varies_without_override(),
+                    Shared::Global | Shared::GlobalOnly => {
+                        u.name == SPRITE_COLOR || program.instanced_properties.contains(&u.name)
+                    }
+                };
+                let target_list = if is_per_draw {
+                    binding_per_draw_dynamic.get_mut(k)
+                } else {
+                    binding_shared_dynamic.get_mut(k)
+                };
+                if let Some(list) = target_list {
                     list.push(DynamicUniform {
                         index: i as u32,
                         local_offset: local,
@@ -2306,17 +2392,131 @@ fn material_block(
     MaterialBlock {
         id: NEXT_MATERIAL_BLOCK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         binding_bytes,
-        binding_dynamic,
+        binding_shared_dynamic,
+        binding_per_draw_dynamic,
         is_dynamic,
         binding_material_dependent,
     }
 }
 
-/// Allocates and fills one draw's uniform bindings in `data`. Standalone cbuffer bindings covered
-/// completely by a bound constant buffer (with no draw overrides targeting their uniforms) are
-/// shared across all programs by `(handle, revision, size)`, and non-per-draw bindings without
-/// draw overrides are cached per `(program, binding, camera, globals, textures, material, cbuffers)`
-/// so pass-wide globals and arrays are packed once instead of every draw.
+/// Evaluates and writes one list of [`DynamicUniform`] entries into `out` using `values`.
+fn write_dynamic_list(
+    program: &Compiled,
+    plan: &[Source],
+    dynamics: &[DynamicUniform],
+    values: &DrawValues,
+    cam: &CachedCamera,
+    out: &mut [u8],
+) {
+    for entry in dynamics {
+        let i = entry.index as usize;
+        let u = &program.uniforms[i];
+        let local = entry.local_offset as usize;
+        let val = match entry.shared {
+            Shared::Builtin(which) => {
+                builtin_value(which, &u.name, values, &program.textures, Some(cam))
+            }
+            Shared::Global => global_value(entry.global_slot.find(
+                values.globals,
+                values.globals_index,
+                &u.name,
+            ))
+            .or_else(|| derived_value(&u.name, values, &program.textures)),
+            Shared::GlobalOnly => global_value(entry.global_slot.find(
+                values.globals,
+                values.globals_index,
+                &u.name,
+            )),
+            Shared::Draw => {
+                write_uniform_at(program, plan, i, local, values, out);
+                continue;
+            }
+        };
+        if let Some(val) = val {
+            write_value_at(u, local, &val, out);
+        }
+    }
+}
+
+/// Copies any bound constant buffers belonging to binding `bp` into `out`.
+fn write_binding_blocks(program: &Compiled, bp: &BindingPlan, values: &DrawValues, out: &mut [u8]) {
+    for &bi in &bp.blocks {
+        let b = &program.blocks[bi as usize];
+        let Some(cb) = (values.constant_buffer)(&b.name) else {
+            continue;
+        };
+        let start = b.offset.saturating_sub(bp.offset) as usize;
+        let end = (start + b.size as usize).min(out.len());
+        if end > start {
+            let n = (end - start).min(cb.bytes.len());
+            out[start..start + n].copy_from_slice(&cb.bytes[..n]);
+        }
+    }
+}
+
+/// Computes the [`SharedBindingKey`] (and `cbuffers_hash`) for binding `k` of `program_id`.
+fn binding_cache_key(
+    program_id: u32,
+    program: &Compiled,
+    k: usize,
+    bp: &BindingPlan,
+    block: &MaterialBlock,
+    values: &DrawValues,
+    cam: &CachedCamera,
+) -> (SharedBindingKey, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut cbuffers_hash = 0u64;
+    if !bp.blocks.is_empty() {
+        let mut hasher: Option<rustc_hash::FxHasher> = None;
+        for &bi in &bp.blocks {
+            let b = &program.blocks[bi as usize];
+            if let Some(cb) = (values.constant_buffer)(&b.name) {
+                let h = hasher.get_or_insert_with(Default::default);
+                bi.hash(h);
+                cb.handle.hash(h);
+                cb.revision.hash(h);
+                cb.bytes.len().hash(h);
+            }
+        }
+        if let Some(h) = hasher {
+            cbuffers_hash = h.finish() | 1;
+        }
+    }
+    let key = SharedBindingKey {
+        program_id,
+        binding: k as u8,
+        camera_id: if bp.has_camera_builtin { cam.id } else { 0 },
+        globals_revision: values.globals_revision,
+        textures_generation: if bp.has_texel_size {
+            values.textures_generation
+        } else {
+            0
+        },
+        main_texture_handle: if bp.has_main_tex_derived {
+            values.main_texture_handle
+        } else {
+            0
+        },
+        material_key: if block.binding_material_dependent[k] {
+            block.id
+        } else {
+            0
+        },
+        cbuffers_hash,
+    };
+    (key, cbuffers_hash)
+}
+
+/// Allocates and fills one draw's uniform bindings in `caches.data`.
+/// - Standalone bound constant buffers are shared across all programs by `(handle, revision, size)`.
+/// - Non-per-draw bindings without draw overrides are shared by [`SharedBindingKey`] (including
+///   for instanced replay draws, since neither instanced properties nor draw overrides touch them).
+/// - Non-per-draw bindings with simple scalar/vector/matrix draw overrides are deduplicated
+///   collision-free by `(SharedBindingKey, exact override words)` so identical property blocks
+///   (e.g. shared wind parameters across foliage draws) reuse one GPU uniform slab.
+/// - Per-draw and uncached bindings copy a pass-wide base template (static bytes + material/global
+///   arrays + shared dynamics + bound constant buffers) in one `memcpy` and write only truly
+///   per-draw uniforms and draw overrides.
 #[allow(clippy::too_many_arguments)]
 fn push_program_uniforms(
     program_id: u32,
@@ -2327,20 +2527,17 @@ fn push_program_uniforms(
     block: Option<&MaterialBlock>,
     values: &DrawValues,
     cam: &CachedCamera,
-    data: &mut Vec<u8>,
-    shared_constants: &mut HashMap<(u64, u64, u32), u32>,
-    shared_bindings: &mut HashMap<SharedBindingKey, u32>,
-    empty_slot: &mut Option<u32>,
-    name: &mut String,
-    override_scratch: &mut Vec<(u32, OverrideTarget)>,
+    caches: &mut UniformCaches,
 ) -> DrawOffsets {
     use std::hash::{Hash, Hasher};
 
     let mut offsets = [0u32; MAX_UNIFORM_BINDINGS];
     if layout.bindings.is_empty() {
-        let slot = *empty_slot.get_or_insert_with(|| {
-            let at = data.len() as u32;
-            data.resize(data.len() + DRAW_SLOT as usize, 0);
+        let slot = *caches.empty_slot.get_or_insert_with(|| {
+            let at = caches.data.len() as u32;
+            caches
+                .data
+                .resize(caches.data.len() + DRAW_SLOT as usize, 0);
             at
         });
         offsets[0] = slot;
@@ -2349,7 +2546,7 @@ fn push_program_uniforms(
 
     // Resolve all taken draw overrides against `layout.override_targets` in one pass so later
     // stages avoid re-hashing every override name.
-    override_scratch.clear();
+    caches.override_scratch.clear();
     let mut override_mask = 0u8;
     let mut simple_overrides =
         values.instance.is_none() && !values.instance_empty && values.element.is_none();
@@ -2374,32 +2571,37 @@ fn push_program_uniforms(
                 if target.is_tex_derived_base && !matches!(value, PropertyValue::Texture { .. }) {
                     any_non_tex_derived = true;
                 }
-                override_scratch.push((idx as u32, target));
+                caches.override_scratch.push((idx as u32, target));
             }
         }
     }
 
-    let can_cache_draw = block.is_some()
-        && values.instance.is_none()
-        && !values.instance_empty
-        && values.element.is_none();
+    let can_cache_draw = block.is_some() && values.element.is_none();
 
     let mut shared_mask = 0u8;
-    let mut pending_cache: [(SharedBindingKey, u32); MAX_UNIFORM_BINDINGS] = [(
-        SharedBindingKey {
-            program_id: 0,
-            binding: 0,
-            camera_id: 0,
-            globals_revision: 0,
-            textures_generation: 0,
-            main_texture_handle: 0,
-            material_key: 0,
-            cbuffers_hash: 0,
-        },
-        0,
-    );
-        MAX_UNIFORM_BINDINGS];
+    let mut templated_mask = 0u8;
+    let mut cb_present_mask = 0u8;
+    let dummy_key = SharedBindingKey {
+        program_id: 0,
+        binding: 0,
+        camera_id: 0,
+        globals_revision: 0,
+        textures_generation: 0,
+        main_texture_handle: 0,
+        material_key: 0,
+        cbuffers_hash: 0,
+    };
+    let mut pending_cache: [(SharedBindingKey, u32); MAX_UNIFORM_BINDINGS] =
+        [(dummy_key, 0); MAX_UNIFORM_BINDINGS];
     let mut pending_count = 0usize;
+    let mut pending_override_cache: [(u64, SharedBindingKey, u32, u32, u32); MAX_UNIFORM_BINDINGS] =
+        [(0, dummy_key, 0, 0, 0); MAX_UNIFORM_BINDINGS];
+    let mut pending_override_count = 0usize;
+
+    let shared_values = DrawValues {
+        overrides: &[],
+        ..*values
+    };
 
     for (k, bp) in layout.bindings.iter().enumerate() {
         let bit = if k < MAX_UNIFORM_BINDINGS {
@@ -2417,94 +2619,195 @@ fn push_program_uniforms(
         {
             shared_mask |= bit;
             let key = (cb.handle, cb.revision, bp.size);
-            offsets[k] = *shared_constants.entry(key).or_insert_with(|| {
-                let at = data.len();
+            offsets[k] = *caches.shared_constants.entry(key).or_insert_with(|| {
+                let at = caches.data.len();
                 let n = bp.size as usize;
-                data.extend_from_slice(&cb.bytes[..n]);
+                caches.data.extend_from_slice(&cb.bytes[..n]);
                 if alloc > n {
-                    data.resize(at + alloc, 0);
+                    caches.data.resize(at + alloc, 0);
                 }
                 at as u32
             });
             continue;
         }
 
-        // Fast path 2: general non-per-draw binding cache (pass-wide globals, light/probe arrays).
-        if can_cache_draw
-            && !bp.has_per_draw_builtin
-            && (override_mask & bit) == 0
-            && let Some(block) = block
+        if let Some(block) = block
+            && can_cache_draw
         {
-            let mut cbuffers_hash = 0u64;
-            if !bp.blocks.is_empty() {
-                let mut hasher: Option<rustc_hash::FxHasher> = None;
-                for &bi in &bp.blocks {
-                    let b = &program.blocks[bi as usize];
-                    if let Some(cb) = (values.constant_buffer)(&b.name) {
-                        let h = hasher.get_or_insert_with(Default::default);
-                        bi.hash(h);
-                        cb.handle.hash(h);
-                        cb.revision.hash(h);
-                        cb.bytes.len().hash(h);
-                    }
-                }
-                if let Some(h) = hasher {
-                    cbuffers_hash = h.finish() | 1;
-                }
+            let (key, cbuffers_hash) =
+                binding_cache_key(program_id, program, k, bp, block, values, cam);
+            if cbuffers_hash != 0 {
+                cb_present_mask |= bit;
             }
-            let key = SharedBindingKey {
-                program_id,
-                binding: k as u8,
-                camera_id: if bp.has_camera_builtin { cam.id } else { 0 },
-                globals_revision: values.globals_revision,
-                textures_generation: if bp.has_texel_size {
-                    values.textures_generation
+
+            // Fast path 2: general non-per-draw binding cache (pass-wide globals, light/probe
+            // arrays). Also applies to instanced replay draws since `!bp.has_per_draw_builtin`
+            // and `(override_mask & bit) == 0` guarantee no instanced/override uniform lies here.
+            if !bp.has_per_draw_builtin && (override_mask & bit) == 0 {
+                if let Some(&cached_at) = caches.shared_bindings.get(&key) {
+                    offsets[k] = cached_at;
+                    shared_mask |= bit;
+                    continue;
+                }
+                let at = caches.data.len();
+                if let Some(src) = block.binding_bytes.get(k)
+                    && !src.is_empty()
+                {
+                    debug_assert_eq!(src.len(), alloc);
+                    caches.data.extend_from_slice(src);
                 } else {
-                    0
-                },
-                main_texture_handle: if bp.has_main_tex_derived {
-                    values.main_texture_handle
-                } else {
-                    0
-                },
-                material_key: if block.binding_material_dependent[k] {
-                    block.id
-                } else {
-                    0
-                },
-                cbuffers_hash,
-            };
-            if let Some(&cached_at) = shared_bindings.get(&key) {
-                offsets[k] = cached_at;
-                shared_mask |= bit;
+                    caches.data.resize(at + alloc, 0);
+                }
+                offsets[k] = at as u32;
+                if pending_count < MAX_UNIFORM_BINDINGS {
+                    pending_cache[pending_count] = (key, at as u32);
+                    pending_count += 1;
+                }
                 continue;
             }
-            let at = data.len();
-            if let Some(src) = block.binding_bytes.get(k)
-                && !src.is_empty()
+
+            // Fast path 3: collision-free override-keyed dedup for non-per-draw bindings with
+            // simple scalar/vector/matrix draw overrides (e.g. shared wind parameters).
+            let mut override_cache_entry: Option<(u64, u32, u32)> = None;
+            if !bp.has_per_draw_builtin
+                && (override_mask & bit) != 0
+                && simple_overrides
+                && !any_non_tex_derived
             {
-                debug_assert_eq!(src.len(), alloc);
-                data.extend_from_slice(src);
-            } else {
-                data.resize(at + alloc, 0);
+                caches.override_sig_scratch.clear();
+                let mut valid = true;
+                for &(idx, target) in caches.override_scratch.iter() {
+                    if (target.binding_mask & bit) == 0 {
+                        continue;
+                    }
+                    if target.direct_uniform == u32::MAX {
+                        valid = false;
+                        break;
+                    }
+                    caches.override_sig_scratch.push(target.direct_uniform);
+                    match &values.overrides[idx as usize].1 {
+                        PropertyValue::Float(f) => {
+                            caches.override_sig_scratch.push(1);
+                            caches.override_sig_scratch.push(f.to_bits());
+                        }
+                        PropertyValue::Int(v) => {
+                            caches.override_sig_scratch.push(2);
+                            caches.override_sig_scratch.push(*v as u32);
+                        }
+                        PropertyValue::Vector(v) => {
+                            caches.override_sig_scratch.push(3);
+                            for x in v {
+                                caches.override_sig_scratch.push(x.to_bits());
+                            }
+                        }
+                        PropertyValue::Matrix(m) => {
+                            caches.override_sig_scratch.push(4);
+                            for x in m {
+                                caches.override_sig_scratch.push(x.to_bits());
+                            }
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid && !caches.override_sig_scratch.is_empty() {
+                    let mut hasher = rustc_hash::FxHasher::default();
+                    key.hash(&mut hasher);
+                    caches.override_sig_scratch.as_slice().hash(&mut hasher);
+                    let sig_hash = hasher.finish();
+                    if let Some(&(_, _, _, cached_at)) =
+                        caches
+                            .shared_override_bindings
+                            .find(sig_hash, |&(k2, start, len, _)| {
+                                k2 == key
+                                    && caches.override_key_arena
+                                        [start as usize..(start + len) as usize]
+                                        == *caches.override_sig_scratch.as_slice()
+                            })
+                    {
+                        offsets[k] = cached_at;
+                        shared_mask |= bit;
+                        continue;
+                    }
+                    let arena_start = caches.override_key_arena.len() as u32;
+                    let arena_len = caches.override_sig_scratch.len() as u32;
+                    caches
+                        .override_key_arena
+                        .extend_from_slice(&caches.override_sig_scratch);
+                    override_cache_entry = Some((sig_hash, arena_start, arena_len));
+                }
             }
+
+            // Fast path 4: pass-wide base template for per-draw or override-miss bindings.
+            // Material bytes + material/global arrays + shared dynamic uniforms + bound constant
+            // buffers are packed once per pass into `template_data`, then copied in one `memcpy`.
+            let (tpl_start, tpl_len) = *caches.binding_templates.entry(key).or_insert_with(|| {
+                let start = caches.template_data.len();
+                if let Some(src) = block.binding_bytes.get(k)
+                    && !src.is_empty()
+                {
+                    debug_assert_eq!(src.len(), alloc);
+                    caches.template_data.extend_from_slice(src);
+                } else {
+                    caches.template_data.resize(start + alloc, 0);
+                }
+                let out = &mut caches.template_data[start..start + bp.size as usize];
+                for &i in &bp.arrays {
+                    let u = &program.uniforms[i as usize];
+                    let val = match shared_values.material.get(&u.name) {
+                        Some(v @ PropertyValue::Array { .. }) => Some(v),
+                        _ => shared_values
+                            .globals_index
+                            .find(shared_values.globals, &u.name)
+                            .filter(|v| matches!(v, PropertyValue::Array { .. })),
+                    };
+                    if let Some(PropertyValue::Array { components, data }) = val {
+                        write_array_at(
+                            u,
+                            layout.uniform_local_offset[i as usize] as usize,
+                            *components,
+                            data,
+                            out,
+                        );
+                    }
+                }
+                if let Some(dynamics) = block.binding_shared_dynamic.get(k)
+                    && !dynamics.is_empty()
+                {
+                    write_dynamic_list(program, plan, dynamics, &shared_values, cam, out);
+                }
+                if cbuffers_hash != 0 {
+                    write_binding_blocks(program, bp, values, out);
+                }
+                (start as u32, alloc as u32)
+            });
+            let at = caches.data.len();
+            caches.data.extend_from_slice(
+                &caches.template_data[tpl_start as usize..(tpl_start + tpl_len) as usize],
+            );
             offsets[k] = at as u32;
-            if pending_count < MAX_UNIFORM_BINDINGS {
-                pending_cache[pending_count] = (key, at as u32);
-                pending_count += 1;
+            templated_mask |= bit;
+            if let Some((sig_hash, arena_start, arena_len)) = override_cache_entry
+                && pending_override_count < MAX_UNIFORM_BINDINGS
+            {
+                pending_override_cache[pending_override_count] =
+                    (sig_hash, key, arena_start, arena_len, at as u32);
+                pending_override_count += 1;
             }
             continue;
         }
 
-        let at = data.len();
+        let at = caches.data.len();
         if let Some(block) = block
             && let Some(src) = block.binding_bytes.get(k)
             && !src.is_empty()
         {
             debug_assert_eq!(src.len(), alloc);
-            data.extend_from_slice(src);
+            caches.data.extend_from_slice(src);
         } else {
-            data.resize(at + alloc, 0);
+            caches.data.resize(at + alloc, 0);
         }
         offsets[k] = at as u32;
     }
@@ -2515,12 +2818,40 @@ fn push_program_uniforms(
         start..start + len
     };
 
-    // Arrays in non-shared bindings.
+    // Arrays in non-shared bindings: templated bindings already contain material/global arrays,
+    // so they only need draw-overridden arrays when `!simple_overrides`.
+    let mut templated_array_dirty = 0u8;
     for (k, bp) in layout.bindings.iter().enumerate() {
-        if shared_mask & (1 << k) != 0 || bp.arrays.is_empty() {
+        let bit = if k < MAX_UNIFORM_BINDINGS {
+            1u8 << k
+        } else {
+            0
+        };
+        if shared_mask & bit != 0 || bp.arrays.is_empty() {
             continue;
         }
-        let out = &mut data[binding_range(k)];
+        if templated_mask & bit != 0 {
+            if (override_mask & bit) == 0 || simple_overrides {
+                continue;
+            }
+            let out = &mut caches.data[binding_range(k)];
+            for &i in &bp.arrays {
+                let u = &program.uniforms[i as usize];
+                if let Some(PropertyValue::Array { components, data }) = values.override_of(&u.name)
+                {
+                    write_array_at(
+                        u,
+                        layout.uniform_local_offset[i as usize] as usize,
+                        *components,
+                        data,
+                        out,
+                    );
+                    templated_array_dirty |= bit;
+                }
+            }
+            continue;
+        }
+        let out = &mut caches.data[binding_range(k)];
         for &i in &bp.arrays {
             let u = &program.uniforms[i as usize];
             let value = match values.get(&u.name) {
@@ -2544,46 +2875,30 @@ fn push_program_uniforms(
 
     match block {
         Some(block) => {
-            // The uniforms the draw fills, from everything but its own properties: a uniform takes
-            // the draw's properties only by its own name (or, for `_ST` and `_TexelSize`, its
-            // texture's), so the overrides below give each the value it would get from all of
-            // them, and the others need no search through the draw's list.
-            let shared = DrawValues {
-                overrides: &[],
-                ..*values
-            };
-            for (k, dynamics) in block.binding_dynamic.iter().enumerate() {
-                if shared_mask & (1 << k) != 0 || dynamics.is_empty() {
+            // Dynamic uniforms for non-shared bindings: templated bindings already hold
+            // `binding_shared_dynamic`, so only `binding_per_draw_dynamic` runs per draw.
+            let mut templated_cb_dirty = templated_array_dirty;
+            for k in 0..layout.bindings.len() {
+                let bit = if k < MAX_UNIFORM_BINDINGS {
+                    1u8 << k
+                } else {
+                    0
+                };
+                if shared_mask & bit != 0 {
                     continue;
                 }
-                let out = &mut data[binding_range(k)];
-                for entry in dynamics {
-                    let i = entry.index as usize;
-                    let u = &program.uniforms[i];
-                    let local = entry.local_offset as usize;
-                    // What `write_uniform` gives without the draw's properties, past the material's.
-                    let value = match entry.shared {
-                        Shared::Builtin(which) => {
-                            builtin_value(which, &u.name, &shared, &program.textures, Some(cam))
-                        }
-                        Shared::Global => global_value(entry.global_slot.find(
-                            values.globals,
-                            values.globals_index,
-                            &u.name,
-                        ))
-                        .or_else(|| derived_value(&u.name, &shared, &program.textures)),
-                        Shared::GlobalOnly => global_value(entry.global_slot.find(
-                            values.globals,
-                            values.globals_index,
-                            &u.name,
-                        )),
-                        Shared::Draw => {
-                            write_uniform_at(program, plan, i, local, &shared, out);
-                            continue;
-                        }
-                    };
-                    if let Some(value) = value {
-                        write_value_at(u, local, &value, out);
+                let out = &mut caches.data[binding_range(k)];
+                if templated_mask & bit == 0 {
+                    let shared_dyn = &block.binding_shared_dynamic[k];
+                    if !shared_dyn.is_empty() {
+                        write_dynamic_list(program, plan, shared_dyn, &shared_values, cam, out);
+                    }
+                }
+                let per_draw_dyn = &block.binding_per_draw_dynamic[k];
+                if !per_draw_dyn.is_empty() {
+                    write_dynamic_list(program, plan, per_draw_dyn, &shared_values, cam, out);
+                    if templated_mask & bit != 0 && cb_present_mask & bit != 0 {
+                        templated_cb_dirty |= bit;
                     }
                 }
             }
@@ -2592,58 +2907,69 @@ fn push_program_uniforms(
             // derive from the texture property's name) before the bound constant buffers; each
             // uniform of an override's name, and the `_ST` / `_TexelSize` of a texture override,
             // after them.
-            let mut redo_suffix = |data: &mut [u8], property: &str, suffix: &str, texture: bool| {
-                name.clear();
-                name.push_str(property);
-                name.push_str(suffix);
-                if let Some(&i) = by_name.get(name.as_str())
-                    && !program.uniforms[i as usize].unread
-                    && (texture || block.is_dynamic[i as usize])
-                {
-                    let k = layout.uniform_binding[i as usize] as usize;
-                    if shared_mask & (1 << k) == 0 {
-                        let local = layout.uniform_local_offset[i as usize] as usize;
-                        let out = &mut data[binding_range(k)];
-                        write_uniform_at(program, plan, i as usize, local, values, out);
+            let name = &mut caches.name;
+            let data = &mut caches.data;
+            let mut redo_suffix =
+                |data: &mut [u8], property: &str, suffix: &str, texture: bool| -> u8 {
+                    name.clear();
+                    name.push_str(property);
+                    name.push_str(suffix);
+                    if let Some(&i) = by_name.get(name.as_str())
+                        && !program.uniforms[i as usize].unread
+                        && (texture || block.is_dynamic[i as usize])
+                    {
+                        let k = layout.uniform_binding[i as usize] as usize;
+                        let bit = if k < MAX_UNIFORM_BINDINGS {
+                            1u8 << k
+                        } else {
+                            0
+                        };
+                        if shared_mask & bit == 0 {
+                            let local = layout.uniform_local_offset[i as usize] as usize;
+                            let out = &mut data[binding_range(k)];
+                            write_uniform_at(program, plan, i as usize, local, values, out);
+                            return bit;
+                        }
                     }
-                }
-            };
+                    0
+                };
             if any_non_tex_derived {
-                for &(idx, target) in override_scratch.iter() {
+                for &(idx, target) in caches.override_scratch.iter() {
                     if target.is_tex_derived_base {
                         let (property, value) = &values.overrides[idx as usize];
                         if !matches!(value, PropertyValue::Texture { .. }) {
                             for suffix in TEXTURE_SUFFIXES {
-                                redo_suffix(data, property, suffix, false);
+                                templated_cb_dirty |= redo_suffix(data, property, suffix, false);
                             }
                         }
                     }
                 }
             }
             for (k, bp) in layout.bindings.iter().enumerate() {
-                if shared_mask & (1 << k) != 0 {
+                let bit = if k < MAX_UNIFORM_BINDINGS {
+                    1u8 << k
+                } else {
+                    0
+                };
+                if shared_mask & bit != 0 {
+                    continue;
+                }
+                // Templated bindings already copied their bound constant buffers unless a
+                // per-draw dynamic uniform, array override, or non-tex derived suffix ran after.
+                if templated_mask & bit != 0
+                    && (cb_present_mask & bit == 0 || templated_cb_dirty & bit == 0)
+                {
                     continue;
                 }
                 let out = &mut data[binding_range(k)];
-                for &bi in &bp.blocks {
-                    let b = &program.blocks[bi as usize];
-                    let Some(cb) = (values.constant_buffer)(&b.name) else {
-                        continue;
-                    };
-                    let start = b.offset.saturating_sub(bp.offset) as usize;
-                    let end = (start + b.size as usize).min(out.len());
-                    if end > start {
-                        let n = (end - start).min(cb.bytes.len());
-                        out[start..start + n].copy_from_slice(&cb.bytes[..n]);
-                    }
-                }
+                write_binding_blocks(program, bp, values, out);
             }
-            if !override_scratch.is_empty() {
+            if !caches.override_scratch.is_empty() {
                 if simple_overrides {
                     // Every matching taken override is a plain scalar/vector/matrix and this draw
                     // is not instanced: forward writes overwrite earlier duplicates identically to
                     // `override_of` without O(N^2) reverse scans or duplicate hash lookups.
-                    for &(idx, target) in override_scratch.iter() {
+                    for &(idx, target) in caches.override_scratch.iter() {
                         if target.direct_uniform == u32::MAX {
                             continue;
                         }
@@ -2695,7 +3021,7 @@ fn push_program_uniforms(
                         }
                     }
                 } else {
-                    for &(idx, target) in override_scratch.iter() {
+                    for &(idx, target) in caches.override_scratch.iter() {
                         if target.direct_uniform != u32::MAX {
                             let i = target.direct_uniform as usize;
                             let k = layout.uniform_binding[i] as usize;
@@ -2718,6 +3044,7 @@ fn push_program_uniforms(
             }
         }
         None => {
+            let data = &mut caches.data;
             for i in 0..program.uniforms.len() {
                 let k = layout.uniform_binding[i] as usize;
                 if shared_mask & (1 << k) != 0 {
@@ -2732,24 +3059,28 @@ fn push_program_uniforms(
                     continue;
                 }
                 let out = &mut data[binding_range(k)];
-                for &bi in &bp.blocks {
-                    let b = &program.blocks[bi as usize];
-                    let Some(cb) = (values.constant_buffer)(&b.name) else {
-                        continue;
-                    };
-                    let start = b.offset.saturating_sub(bp.offset) as usize;
-                    let end = (start + b.size as usize).min(out.len());
-                    if end > start {
-                        let n = (end - start).min(cb.bytes.len());
-                        out[start..start + n].copy_from_slice(&cb.bytes[..n]);
-                    }
-                }
+                write_binding_blocks(program, bp, values, out);
             }
         }
     }
 
     for &(key, at) in &pending_cache[..pending_count] {
-        shared_bindings.insert(key, at);
+        caches.shared_bindings.insert(key, at);
+    }
+    for &(sig_hash, key, arena_start, arena_len, at) in
+        &pending_override_cache[..pending_override_count]
+    {
+        let arena = &caches.override_key_arena;
+        caches.shared_override_bindings.insert_unique(
+            sig_hash,
+            (key, arena_start, arena_len, at),
+            |&(k2, s2, l2, _)| {
+                let mut h = rustc_hash::FxHasher::default();
+                k2.hash(&mut h);
+                arena[s2 as usize..(s2 + l2) as usize].hash(&mut h);
+                h.finish()
+            },
+        );
     }
 
     DrawOffsets {
@@ -3111,7 +3442,12 @@ mod tests {
             }
         }
         fill_arrays(program, values, out);
-        for dynamics in &block.binding_dynamic {
+        for dynamics in &block.binding_shared_dynamic {
+            for entry in dynamics {
+                write_uniform(program, plan, entry.index as usize, values, out);
+            }
+        }
+        for dynamics in &block.binding_per_draw_dynamic {
             for entry in dynamics {
                 write_uniform(program, plan, entry.index as usize, values, out);
             }
@@ -3448,12 +3784,8 @@ mod tests {
             };
             fill(program, &plan, &unhidden, &mut without);
             assert_eq!(full, without, "hidden {hidden:?}, overrides {overrides:?}");
-            let mut data = Vec::new();
-            let mut shared_constants = HashMap::default();
-            let mut shared_bindings = HashMap::default();
-            let mut empty_slot = None;
+            let mut caches = UniformCaches::default();
             let cam = CachedCamera::compute(1, CameraInput::from_values(&values), &values);
-            let mut override_scratch = Vec::new();
             let draw_offsets = push_program_uniforms(
                 0,
                 program,
@@ -3463,19 +3795,14 @@ mod tests {
                 Some(&block),
                 &values,
                 &cam,
-                &mut data,
-                &mut shared_constants,
-                &mut shared_bindings,
-                &mut empty_slot,
-                &mut String::new(),
-                &mut override_scratch,
+                &mut caches,
             );
             // Each binding's bytes at its place in the program's uniform block.
             let mut over = vec![0u8; size_of_program];
             for (k, bp) in layout.bindings.iter().enumerate() {
                 let at = draw_offsets.offsets[k] as usize;
                 let (start, len) = (bp.offset as usize, bp.size as usize);
-                over[start..start + len].copy_from_slice(&data[at..at + len]);
+                over[start..start + len].copy_from_slice(&caches.data[at..at + len]);
             }
             // A bound buffer that fills its binding is shared unless an override targets a
             // uniform in it.
@@ -3514,9 +3841,9 @@ mod tests {
                     .is_some_and(|target| target.binding_mask & bound_bit != 0)
             });
             if targets_bound || !shares {
-                assert_eq!(shared_constants.len(), 0, "overrides {overrides:?}");
+                assert_eq!(caches.shared_constants.len(), 0, "overrides {overrides:?}");
             } else if !reached {
-                assert_eq!(shared_constants.len(), 1, "overrides {overrides:?}");
+                assert_eq!(caches.shared_constants.len(), 1, "overrides {overrides:?}");
             }
             let mut reference = vec![0u8; size_of_program];
             fill_over_block_reference(
@@ -4002,12 +4329,7 @@ mod tests {
             element: None,
         };
 
-        let mut data = Vec::new();
-        let mut shared = HashMap::default();
-        let mut shared_bindings = HashMap::default();
-        let mut empty_slot = None;
-        let mut scratch = String::new();
-        let mut override_scratch = Vec::new();
+        let mut caches = UniformCaches::default();
         let cam = CachedCamera::compute(1, CameraInput::from_values(&base), &base);
 
         let cb1 = |name: &str| {
@@ -4031,14 +4353,9 @@ mod tests {
             Some(&block),
             &v1,
             &cam,
-            &mut data,
-            &mut shared,
-            &mut shared_bindings,
-            &mut empty_slot,
-            &mut scratch,
-            &mut override_scratch,
+            &mut caches,
         );
-        let len_after_d1 = data.len();
+        let len_after_d1 = caches.data.len();
         let v2 = DrawValues {
             model: model2,
             constant_buffer: &cb1,
@@ -4053,12 +4370,7 @@ mod tests {
             Some(&block),
             &v2,
             &cam,
-            &mut data,
-            &mut shared,
-            &mut shared_bindings,
-            &mut empty_slot,
-            &mut scratch,
-            &mut override_scratch,
+            &mut caches,
         );
         assert_eq!(
             d1.offsets[1], d2.offsets[1],
@@ -4069,12 +4381,12 @@ mod tests {
             "per-draw binding stays distinct"
         );
         assert_eq!(
-            data.len() - len_after_d1,
+            caches.data.len() - len_after_d1,
             DRAW_SLOT as usize,
             "second draw only allocates its 256-byte per-draw binding"
         );
         assert_eq!(
-            &data[d1.offsets[1] as usize..d1.offsets[1] as usize + 16384],
+            &caches.data[d1.offsets[1] as usize..d1.offsets[1] as usize + 16384],
             &tiles_v1[..]
         );
 
@@ -4100,20 +4412,15 @@ mod tests {
             Some(&block),
             &v3,
             &cam,
-            &mut data,
-            &mut shared,
-            &mut shared_bindings,
-            &mut empty_slot,
-            &mut scratch,
-            &mut override_scratch,
+            &mut caches,
         );
         assert_ne!(d3.offsets[1], d1.offsets[1]);
         assert_eq!(
-            &data[d1.offsets[1] as usize..d1.offsets[1] as usize + 16384],
+            &caches.data[d1.offsets[1] as usize..d1.offsets[1] as usize + 16384],
             &tiles_v1[..]
         );
         assert_eq!(
-            &data[d3.offsets[1] as usize..d3.offsets[1] as usize + 16384],
+            &caches.data[d3.offsets[1] as usize..d3.offsets[1] as usize + 16384],
             &tiles_v2[..]
         );
 
@@ -4138,24 +4445,19 @@ mod tests {
             Some(&block),
             &v4,
             &cam,
-            &mut data,
-            &mut shared,
-            &mut shared_bindings,
-            &mut empty_slot,
-            &mut scratch,
-            &mut override_scratch,
+            &mut caches,
         );
         assert_ne!(d4.offsets[1], d1.offsets[1]);
         assert_eq!(
             f32::from_le_bytes(
-                data[d4.offsets[1] as usize..d4.offsets[1] as usize + 4]
+                caches.data[d4.offsets[1] as usize..d4.offsets[1] as usize + 4]
                     .try_into()
                     .unwrap()
             ),
             9.0
         );
         assert_eq!(
-            &data[d1.offsets[1] as usize..d1.offsets[1] as usize + 16384],
+            &caches.data[d1.offsets[1] as usize..d1.offsets[1] as usize + 16384],
             &tiles_v1[..]
         );
 
@@ -4181,19 +4483,14 @@ mod tests {
             Some(&block),
             &v5,
             &cam,
-            &mut data,
-            &mut shared,
-            &mut shared_bindings,
-            &mut empty_slot,
-            &mut scratch,
-            &mut override_scratch,
+            &mut caches,
         );
         assert_eq!(
-            &data[d5.offsets[1] as usize..d5.offsets[1] as usize + 64],
+            &caches.data[d5.offsets[1] as usize..d5.offsets[1] as usize + 64],
             &short_tiles[..]
         );
         assert!(
-            data[d5.offsets[1] as usize + 64..d5.offsets[1] as usize + 16384]
+            caches.data[d5.offsets[1] as usize + 64..d5.offsets[1] as usize + 16384]
                 .iter()
                 .all(|&b| b == 0)
         );
@@ -4382,12 +4679,7 @@ mod tests {
             element: None,
         };
         let cam = CachedCamera::compute(1, CameraInput::from_values(&base), &base);
-        let mut data = Vec::new();
-        let mut shared_constants = HashMap::default();
-        let mut shared_bindings = HashMap::default();
-        let mut empty_slot = None;
-        let mut scratch = String::new();
-        let mut override_scratch = Vec::new();
+        let mut caches = UniformCaches::default();
         // Pushes a draw; returns its binding offsets after checking each binding's bytes.
         let mut draw = |values: &DrawValues, block: &MaterialBlock| {
             let offsets = push_program_uniforms(
@@ -4399,12 +4691,7 @@ mod tests {
                 Some(block),
                 values,
                 &cam,
-                &mut data,
-                &mut shared_constants,
-                &mut shared_bindings,
-                &mut empty_slot,
-                &mut scratch,
-                &mut override_scratch,
+                &mut caches,
             );
             let mut full = vec![0u8; program.uniform_size as usize];
             fill(&program, &plan, values, &mut full);
@@ -4412,7 +4699,7 @@ mod tests {
                 let b = &layout.bindings[k];
                 let at = offsets.offsets[k] as usize;
                 assert_eq!(
-                    &data[at..at + b.size as usize],
+                    &caches.data[at..at + b.size as usize],
                     &full[b.offset as usize..(b.offset + b.size) as usize],
                     "binding {k}"
                 );
@@ -4700,12 +4987,7 @@ mod tests {
             );
         }
 
-        let mut data = Vec::new();
-        let mut shared_constants = HashMap::default();
-        let mut shared_bindings = HashMap::default();
-        let mut empty_slot = None;
-        let mut scratch = String::new();
-        let mut override_scratch = Vec::new();
+        let mut caches = UniformCaches::default();
 
         // Draw 1 (mat_a, model1) populates bindings 0, 1, 2.
         let d1 = push_program_uniforms(
@@ -4717,14 +4999,9 @@ mod tests {
             Some(&block_a),
             &base,
             &cam1,
-            &mut data,
-            &mut shared_constants,
-            &mut shared_bindings,
-            &mut empty_slot,
-            &mut scratch,
-            &mut override_scratch,
+            &mut caches,
         );
-        let len_after_d1 = data.len();
+        let len_after_d1 = caches.data.len();
 
         // Draw 2 (mat_b, model2, same camera & globals) MUST reuse BOTH binding 1 and binding 2!
         let v2 = DrawValues {
@@ -4741,12 +5018,7 @@ mod tests {
             Some(&block_b),
             &v2,
             &cam1,
-            &mut data,
-            &mut shared_constants,
-            &mut shared_bindings,
-            &mut empty_slot,
-            &mut scratch,
-            &mut override_scratch,
+            &mut caches,
         );
         assert_ne!(
             d1.offsets[0], d2.offsets[0],
@@ -4761,7 +5033,7 @@ mod tests {
             "shared AdditionalLights reused across materials"
         );
         assert_eq!(
-            data.len() - len_after_d1,
+            caches.data.len() - len_after_d1,
             DRAW_SLOT as usize,
             "second draw only allocates per-draw binding 0"
         );
@@ -4774,7 +5046,7 @@ mod tests {
             let lo = bp.offset as usize;
             let len = if k == 1 { 96 } else { bp.size as usize };
             assert_eq!(
-                &data[at..at + len],
+                &caches.data[at..at + len],
                 &full2[lo..lo + len],
                 "binding {k} read bytes must match uncached fill"
             );
@@ -4796,12 +5068,7 @@ mod tests {
             Some(&block_a),
             &v3,
             &cam2,
-            &mut data,
-            &mut shared_constants,
-            &mut shared_bindings,
-            &mut empty_slot,
-            &mut scratch,
-            &mut override_scratch,
+            &mut caches,
         );
         assert_ne!(
             d3.offsets[1], d1.offsets[1],
@@ -4840,12 +5107,7 @@ mod tests {
             Some(&block_a),
             &v4,
             &cam1,
-            &mut data,
-            &mut shared_constants,
-            &mut shared_bindings,
-            &mut empty_slot,
-            &mut scratch,
-            &mut override_scratch,
+            &mut caches,
         );
         assert_ne!(d4.offsets[1], d1.offsets[1]);
         assert_ne!(d4.offsets[2], d1.offsets[2]);
@@ -4868,12 +5130,7 @@ mod tests {
             Some(&block_a),
             &v5,
             &cam1,
-            &mut data,
-            &mut shared_constants,
-            &mut shared_bindings,
-            &mut empty_slot,
-            &mut scratch,
-            &mut override_scratch,
+            &mut caches,
         );
         assert_ne!(
             d5.offsets[1], d1.offsets[1],
@@ -4885,7 +5142,7 @@ mod tests {
         );
         assert_eq!(
             f32::from_le_bytes(
-                data[d5.offsets[1] as usize + 80..d5.offsets[1] as usize + 84]
+                caches.data[d5.offsets[1] as usize + 80..d5.offsets[1] as usize + 84]
                     .try_into()
                     .unwrap()
             ),
@@ -4893,7 +5150,7 @@ mod tests {
         );
         assert_eq!(
             f32::from_le_bytes(
-                data[d1.offsets[1] as usize + 80..d1.offsets[1] as usize + 84]
+                caches.data[d1.offsets[1] as usize + 80..d1.offsets[1] as usize + 84]
                     .try_into()
                     .unwrap()
             ),
@@ -5096,12 +5353,7 @@ mod tests {
             element: None,
         };
         let cam = CachedCamera::compute(1, CameraInput::from_values(&values), &values);
-        let mut data = Vec::new();
-        let mut shared_constants = HashMap::default();
-        let mut shared_bindings = HashMap::default();
-        let mut empty_slot = None;
-        let mut scratch = String::new();
-        let mut override_scratch = Vec::new();
+        let mut caches = UniformCaches::default();
         let d = push_program_uniforms(
             0,
             &program,
@@ -5111,19 +5363,14 @@ mod tests {
             Some(&block),
             &values,
             &cam,
-            &mut data,
-            &mut shared_constants,
-            &mut shared_bindings,
-            &mut empty_slot,
-            &mut scratch,
-            &mut override_scratch,
+            &mut caches,
         );
         let mut full = vec![0u8; 48];
         fill(&program, &plan, &values, &mut full);
         let at = d.offsets[0] as usize;
-        assert_eq!(&data[at..at + 48], &full[..]);
+        assert_eq!(&caches.data[at..at + 48], &full[..]);
         assert!(
-            data[at + 48..at + DRAW_SLOT as usize]
+            caches.data[at + 48..at + DRAW_SLOT as usize]
                 .iter()
                 .all(|&b| b == 0)
         );

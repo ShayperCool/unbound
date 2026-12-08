@@ -1595,6 +1595,10 @@ pub struct UnityRenderer {
     indirect_args: IndirectArgsPool,
     draw_bind_group: Option<wgpu::BindGroup>,
     uniforms: Vec<DrawUniform>,
+    /// Cached offset of the white `[1.0; 4]` per-draw color uniform slot for the current batch.
+    white_draw_uniform: Option<u32>,
+    /// Deduplicated non-white per-draw color uniform slots for compiled draws in the current batch.
+    draw_color_uniforms: rustc_hash::FxHashMap<[u32; 4], u32>,
     /// The screen's ring of targets and the one this frame draws into.
     screens: [Option<ScreenTarget>; 3],
     screen_slot: usize,
@@ -1771,6 +1775,8 @@ impl UnityRenderer {
             indirect_args: IndirectArgsPool::default(),
             draw_bind_group: None,
             uniforms: Vec::new(),
+            white_draw_uniform: None,
+            draw_color_uniforms: Default::default(),
             screens: [None, None, None],
             screen_slot: 0,
             screen_size: (1, 1),
@@ -2041,6 +2047,8 @@ impl UnityRenderer {
 
     fn reset_pending_batch(&mut self) {
         self.uniforms.clear();
+        self.white_draw_uniform = None;
+        self.draw_color_uniforms.clear();
         self.compute_bindings.begin();
         self.compiled.begin_frame();
         self.staging_uploads.clear();
@@ -4457,6 +4465,39 @@ impl UnityRenderer {
         ((self.uniforms.len() - 1) as u64 * DRAW_SLOT) as u32
     }
 
+    /// Deduplicates the `@group(0) @binding(1)` per-draw uniform slot for compiled programs, which
+    /// only read its `color` field (vertex tint). Cuts thousands of redundant 256-byte slots down
+    /// to one slot per distinct vertex tint color per submission.
+    fn push_draw_color_uniform(&mut self, color: [f32; 4]) -> u32 {
+        const WHITE_BITS: [u32; 4] = [
+            1.0f32.to_bits(),
+            1.0f32.to_bits(),
+            1.0f32.to_bits(),
+            1.0f32.to_bits(),
+        ];
+        let bits = color.map(f32::to_bits);
+        if bits == WHITE_BITS {
+            if let Some(offset) = self.white_draw_uniform {
+                return offset;
+            }
+            let offset = self.push_uniform(DrawUniform {
+                color,
+                ..Zeroable::zeroed()
+            });
+            self.white_draw_uniform = Some(offset);
+            return offset;
+        }
+        if let Some(&offset) = self.draw_color_uniforms.get(&bits) {
+            return offset;
+        }
+        let offset = self.push_uniform(DrawUniform {
+            color,
+            ..Zeroable::zeroed()
+        });
+        self.draw_color_uniforms.insert(bits, offset);
+        offset
+    }
+
     /// The screen target of a ring slot, (re)created at the frame's size.
     fn ensure_screen(&mut self, slot: usize) -> &ScreenTarget {
         let (width, height) = self.screen_size;
@@ -6360,7 +6401,6 @@ impl UnityRenderer {
         };
         let resolved = material.resolved.clone();
         let mat_main_tex_handle = material.main_tex_handle;
-        let mat_main_tex_default = material.main_tex_default.clone();
         let mat_declares_main_tex = material.declares_main_tex;
         let Some(mesh) = self.meshes.get(&draw.mesh) else {
             self.warn_once(format!("mesh{}", draw.mesh), || {
@@ -6542,22 +6582,7 @@ impl UnityRenderer {
             (renderer, _) => renderer,
         };
         let mut main_texture_bg: Option<wgpu::BindGroup> = None;
-        let screen = [
-            tw as f32,
-            th as f32,
-            1.0 + 1.0 / tw as f32,
-            1.0 + 1.0 / th as f32,
-        ];
-        let uniform = DrawUniform {
-            model: draw.model,
-            view,
-            proj: gpu_projection,
-            color: vertex_tint(draw.tint, draw.color),
-            screen,
-            misc: [time, space as f32, 0.0, 0.0],
-            pad: [0.0; 4],
-        };
-        let offset = self.push_uniform(uniform);
+        let offset = self.push_draw_color_uniform(vertex_tint(draw.tint, draw.color));
         // A renderer's color for the vertices goes to a program declaring `unity_SpriteColor`
         // there instead (read or not): its vertex colors are left alone (the draw's uniform with a white color,
         // made for the first such pass).
@@ -6891,8 +6916,12 @@ impl UnityRenderer {
                 Some(
                     main_texture_bg
                         .get_or_insert_with(|| {
-                            self.main_bind_group(main_handle, &mat_main_tex_default, space)
-                                .0
+                            let default_name = self
+                                .materials
+                                .get(&draw.material)
+                                .map(|m| m.main_tex_default.clone())
+                                .unwrap_or_default();
+                            self.main_bind_group(main_handle, &default_name, space).0
                         })
                         .clone(),
                 )
@@ -7093,12 +7122,7 @@ impl UnityRenderer {
                 offset: if draw.tint == commands::DrawTint::Vertices
                     && self.compiled.declares_sprite_color(id)
                 {
-                    *untinted_offset.get_or_insert_with(|| {
-                        self.push_uniform(DrawUniform {
-                            color: [1.0; 4],
-                            ..uniform
-                        })
-                    })
+                    *untinted_offset.get_or_insert_with(|| self.push_draw_color_uniform([1.0; 4]))
                 } else {
                     offset
                 },

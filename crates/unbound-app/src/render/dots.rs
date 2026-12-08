@@ -42,6 +42,8 @@ const VISIBLE_STRIDE: usize = 16;
 pub struct DotsLayout {
     /// Each metadata uniform: its byte offset and the property name it is the metadata of.
     metadata: Vec<(u32, Box<str>)>,
+    /// Pre-indexed metadata offsets keyed by `"<DOTS><property>"` for O(O) draw-time lookup.
+    metadata_by_key: rustc_hash::FxHashMap<Box<str>, Vec<u32>>,
     /// The visible instance array's byte range.
     visibility: Option<(u32, u32)>,
     /// The instance data cbuffer's byte range (uniform buffer mode).
@@ -62,13 +64,33 @@ impl DotsLayout {
             || name.starts_with("UnityDOTSInstancing_")
     }
 
+    /// Whether a uniform name is written per draw by the DOTS metadata path (must stay per-draw).
+    pub fn is_metadata_uniform(name: &str) -> bool {
+        metadata_property(name).is_some()
+    }
+
+    fn index_metadata(metadata: &[(u32, Box<str>)]) -> rustc_hash::FxHashMap<Box<str>, Vec<u32>> {
+        let mut by_key: rustc_hash::FxHashMap<Box<str>, Vec<u32>> = Default::default();
+        for (offset, prop) in metadata {
+            let mut key = String::with_capacity(METADATA_PREFIX.len() + prop.len());
+            key.push_str(METADATA_PREFIX);
+            key.push_str(prop);
+            by_key
+                .entry(key.into_boxed_str())
+                .or_default()
+                .push(*offset);
+        }
+        by_key
+    }
+
     pub fn of(program: &Compiled) -> DotsLayout {
-        let metadata = program
+        let metadata: Vec<(u32, Box<str>)> = program
             .uniforms
             .iter()
             .filter(|u| u.count == 1 && u.rows * u.columns == 1)
             .filter_map(|u| Some((u.offset, metadata_property(&u.name)?.into())))
             .collect();
+        let metadata_by_key = Self::index_metadata(&metadata);
         let block = |name: &str| {
             program
                 .blocks
@@ -78,6 +100,7 @@ impl DotsLayout {
         };
         DotsLayout {
             metadata,
+            metadata_by_key,
             visibility: block(VISIBILITY_BLOCK),
             instance_data: block(INSTANCE_DATA_BLOCK),
         }
@@ -171,9 +194,32 @@ pub fn write_mapped(
     out: &mut [u8],
     map: impl Fn(u32) -> Option<usize>,
 ) {
-    for (offset, property) in &layout.metadata {
-        if let Some(at) = map(*offset) {
-            put(out, at, metadata_value(overrides, property));
+    if !layout.metadata.is_empty() {
+        for (offset, _) in &layout.metadata {
+            if let Some(at) = map(*offset) {
+                put(out, at, 0);
+            }
+        }
+        if !layout.metadata_by_key.is_empty() {
+            // Forward scan overwrites earlier duplicates, matching last-wins semantics in O(O).
+            for (name, value) in overrides {
+                if let PropertyValue::Int(v) = value
+                    && name.starts_with(METADATA_PREFIX)
+                    && let Some(offsets) = layout.metadata_by_key.get(name.as_str())
+                {
+                    for &offset in offsets {
+                        if let Some(at) = map(offset) {
+                            put(out, at, *v as u32);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (offset, property) in &layout.metadata {
+                if let Some(at) = map(*offset) {
+                    put(out, at, metadata_value(overrides, property));
+                }
+            }
         }
     }
     if let Some((offset, size)) = layout.visibility
@@ -244,12 +290,15 @@ mod tests {
     }
 
     fn layout() -> DotsLayout {
+        let metadata: Vec<(u32, Box<str>)> = vec![
+            (0, "unity_ObjectToWorld".into()),
+            (4, "_BaseColor".into()),
+            (8, "_Missing".into()),
+        ];
+        let metadata_by_key = DotsLayout::index_metadata(&metadata);
         DotsLayout {
-            metadata: vec![
-                (0, "unity_ObjectToWorld".into()),
-                (4, "_BaseColor".into()),
-                (8, "_Missing".into()),
-            ],
+            metadata,
+            metadata_by_key,
             visibility: Some((16, 32)),
             instance_data: Some((48, 32)),
         }
