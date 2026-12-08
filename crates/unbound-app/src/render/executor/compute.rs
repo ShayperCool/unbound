@@ -161,7 +161,8 @@ impl BindingCache {
     fn group(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        pre_stage_uploads: &mut Vec<u8>,
+        pre_stage_copies: &mut Vec<super::StageCopy>,
         gpu: &KernelGpu,
         bindings: &[(u32, Bound)],
         properties: &[(String, PropertyValue)],
@@ -188,7 +189,7 @@ impl BindingCache {
                 .enumerate()
                 .filter(|(_, block)| generated(block.binding))
                 .map(|(index, block)| {
-                    let size = block.size.max(16) as usize;
+                    let size = (block.size.max(16) as usize).next_multiple_of(4);
                     (
                         index,
                         UniformSlot {
@@ -254,7 +255,14 @@ impl BindingCache {
                     write_uniform(u, v, &mut uniform.data);
                 }
             }
-            queue.write_buffer(&uniform.buffer, 0, &uniform.data);
+            let copy = super::StageCopy::append(
+                pre_stage_uploads,
+                &uniform.buffer,
+                0,
+                &uniform.data,
+                uniform.data.len(),
+            );
+            pre_stage_copies.push(copy);
         }
         slot.group.clone()
     }
@@ -557,13 +565,38 @@ impl UnityRenderer {
             }
         };
         let bytes = value.to_le_bytes();
-        if !self.pending_buffer_handles.contains(&handle) {
+        let hazard = self.pending_buffer_handles.contains(&handle);
+        let staged_bytes = self.pre_stage_uploads.len() + self.staging_uploads.len();
+        if !hazard && staged_bytes + bytes.len() <= super::MAX_STAGING_BATCH_BYTES {
+            let copy = super::StageCopy::append(
+                &mut self.pre_stage_uploads,
+                &counter,
+                0,
+                &bytes,
+                bytes.len(),
+            );
+            self.pre_stage_copies.push(copy);
+            self.pre_stage_buffer_handles.insert(handle);
+            return;
+        }
+        if !hazard {
+            if self.pre_stage_buffer_handles.contains(&handle) {
+                self.flush_ops(passes, open, depth_mark);
+            }
             self.queue.write_buffer(&counter, 0, &bytes);
             return;
         }
-        if self.staging_uploads.len() + bytes.len() > super::MAX_STAGING_BATCH_BYTES {
+        if staged_bytes + bytes.len() > super::MAX_STAGING_BATCH_BYTES {
             self.flush_ops(passes, open, depth_mark);
-            self.queue.write_buffer(&counter, 0, &bytes);
+            let copy = super::StageCopy::append(
+                &mut self.pre_stage_uploads,
+                &counter,
+                0,
+                &bytes,
+                bytes.len(),
+            );
+            self.pre_stage_copies.push(copy);
+            self.pre_stage_buffer_handles.insert(handle);
             return;
         }
         let copy =
@@ -824,10 +857,22 @@ fn main() {
         let dst = b.buffer.clone();
         let slice = &data[..raw_len];
         let hazard = self.pending_buffer_handles.contains(&handle);
-        if hazard && padded_len <= super::MAX_COALESCED_UPLOAD_BYTES {
-            if self.staging_uploads.len() + padded_len > super::MAX_STAGING_BATCH_BYTES {
+        let staged_bytes = self.pre_stage_uploads.len() + self.staging_uploads.len();
+        if padded_len <= super::MAX_COALESCED_UPLOAD_BYTES {
+            if staged_bytes + padded_len > super::MAX_STAGING_BATCH_BYTES {
                 self.flush_ops(passes, open, depth_mark);
-            } else {
+                let copy = super::StageCopy::append(
+                    &mut self.pre_stage_uploads,
+                    &dst,
+                    offset,
+                    slice,
+                    padded_len,
+                );
+                self.pre_stage_copies.push(copy);
+                self.pre_stage_buffer_handles.insert(handle);
+                return;
+            }
+            if hazard {
                 let copy = super::StageCopy::append(
                     &mut self.staging_uploads,
                     &dst,
@@ -837,11 +882,22 @@ fn main() {
                 );
                 passes.push(Op::StageCopy(copy));
                 *open = false;
-                return;
+            } else {
+                let copy = super::StageCopy::append(
+                    &mut self.pre_stage_uploads,
+                    &dst,
+                    offset,
+                    slice,
+                    padded_len,
+                );
+                self.pre_stage_copies.push(copy);
+                self.pre_stage_buffer_handles.insert(handle);
             }
-        } else if hazard {
-            // Oversized in-batch hazard (> MAX_COALESCED_UPLOAD_BYTES): flush queued ops first so
-            // direct `queue.write_buffer` stays strictly ordered after them.
+            return;
+        } else if hazard || self.pre_stage_buffer_handles.contains(&handle) {
+            // Oversized upload (> MAX_COALESCED_UPLOAD_BYTES) with prior in-batch or pre-stage
+            // references: flush queued work first so direct `queue.write_buffer` stays strictly
+            // ordered after them.
             self.flush_ops(passes, open, depth_mark);
         }
         if padded_len == raw_len {
@@ -1575,7 +1631,8 @@ fn main() {
             };
             let bind_group = self.compute_bindings.group(
                 &self.device,
-                &self.queue,
+                &mut self.pre_stage_uploads,
+                &mut self.pre_stage_copies,
                 &gpu,
                 &bound,
                 &d.properties,

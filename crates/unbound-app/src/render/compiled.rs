@@ -1367,18 +1367,28 @@ impl CompiledPrograms {
             .join(" ")
     }
 
-    /// Uploads the frame's uniform blocks and ensures every used program has a cached group-0
-    /// bind group bound to the current uniform and per-draw buffers.
-    pub fn upload(
+    /// Whether any program was pushed into the current batch.
+    pub fn has_used(&self) -> bool {
+        !self.used.is_empty()
+    }
+
+    /// Packed uniform bytes accumulated for the current batch.
+    pub fn data_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Ensures the uniform buffer is large enough for the current batch and every used program
+    /// has a cached group-0 bind group bound to the current uniform and per-draw buffers.
+    /// Returns the uniform buffer to upload [`Self::data_bytes`] into.
+    pub fn prepare_buffers_and_groups(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         draws: &wgpu::Buffer,
         draws_gen: u64,
         draw_size: u64,
-    ) {
+    ) -> Option<&wgpu::Buffer> {
         if self.used.is_empty() {
-            return;
+            return None;
         }
         let bytes = (self.data.len() as u64).max(DRAW_SLOT);
         let mut invalidated = draws_gen != self.last_draws_gen;
@@ -1399,9 +1409,6 @@ impl CompiledPrograms {
             }
         }
         let buffer = self.buffer.as_ref().unwrap();
-        if !self.data.is_empty() {
-            queue.write_buffer(buffer, 0, &self.data);
-        }
         let range = |size: u64| {
             wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer,
@@ -1448,6 +1455,7 @@ impl CompiledPrograms {
             });
             gpu.uniform_group = Some((buffer_gen, draws_gen, group));
         }
+        self.buffer.as_ref()
     }
 
     /// The cached group-0 uniform bind group of program `id` prepared by [`Self::upload`].

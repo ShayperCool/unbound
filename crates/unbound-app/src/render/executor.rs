@@ -22,6 +22,7 @@ pub use plugins_vulkan::provide_interfaces as provide_vulkan_plugin_interfaces;
 #[cfg(target_os = "linux")]
 pub use plugins_vulkan::provide_interfaces_elsewhere as provide_vulkan_plugin_interfaces_elsewhere;
 pub(crate) mod readback;
+mod staging;
 mod warmup;
 
 use super::{
@@ -1084,9 +1085,9 @@ const STAGING_HIGH_WATER_BYTES: u64 = 1024 * 1024;
 /// Idle frames before an oversized reusable staging buffer is released.
 const STAGING_HIGH_WATER_IDLE_FRAMES: u64 = 8;
 
-/// A range of bytes uploaded once per submission into `UnityRenderer::staging_buffer` and copied
+/// A range of bytes uploaded once per submission via [`staging::StagingRing`] and copied
 /// into `destination` in exact command-stream order inside the same `wgpu::CommandEncoder`.
-struct StageCopy {
+pub(super) struct StageCopy {
     staging_offset: u64,
     destination: wgpu::Buffer,
     destination_offset: u64,
@@ -1094,7 +1095,7 @@ struct StageCopy {
 }
 
 impl StageCopy {
-    fn append(
+    pub(super) fn append(
         staging: &mut Vec<u8>,
         destination: &wgpu::Buffer,
         destination_offset: u64,
@@ -1114,10 +1115,10 @@ impl StageCopy {
         }
     }
 
-    fn encode(&self, encoder: &mut wgpu::CommandEncoder, staging: &wgpu::Buffer) {
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, staging: &wgpu::Buffer, base_offset: u64) {
         encoder.copy_buffer_to_buffer(
             staging,
-            self.staging_offset,
+            base_offset + self.staging_offset,
             &self.destination,
             self.destination_offset,
             self.size,
@@ -1442,9 +1443,17 @@ pub struct UnityRenderer {
     /// Coalesced CPU-to-GPU buffer upload bytes uploaded once per `encode()` and copied into
     /// destination buffers via `Op::StageCopy` for in-batch buffer-write hazards.
     staging_uploads: Vec<u8>,
-    /// Reusable GPU staging buffer backing `StageCopy` (`COPY_SRC | COPY_DST`).
-    staging_buffer: Option<wgpu::Buffer>,
-    /// Last frame where `staging_uploads` exceeded [`STAGING_HIGH_WATER_BYTES`].
+    /// Coalesced pre-pass CPU-to-GPU buffer upload bytes (non-hazard buffer/counter writes and
+    /// compute shader uniform blocks) copied at the top of `encode()`'s `CommandEncoder`.
+    pre_stage_uploads: Vec<u8>,
+    /// Pre-pass copies referencing [`Self::pre_stage_uploads`].
+    pre_stage_copies: Vec<StageCopy>,
+    /// Buffer handles written by pending [`Self::pre_stage_copies`] so oversized direct writes
+    /// flush ahead of them to preserve exact command-stream order.
+    pre_stage_buffer_handles: rustc_hash::FxHashSet<u64>,
+    /// Reusable `MAP_WRITE | COPY_SRC` staging ring backing all per-submission uploads.
+    staging_ring: staging::StagingRing,
+    /// Last frame where staging upload scratch exceeded [`STAGING_HIGH_WATER_BYTES`].
     staging_high_water_frame: u64,
     /// Mesh handles referenced by unsubmitted ops in `deferred_passes`.
     pending_mesh_handles: rustc_hash::FxHashSet<u64>,
@@ -1693,7 +1702,10 @@ impl UnityRenderer {
             deferred_open: false,
             deferred_depth_mark: 0,
             staging_uploads: Vec::new(),
-            staging_buffer: None,
+            pre_stage_uploads: Vec::new(),
+            pre_stage_copies: Vec::new(),
+            pre_stage_buffer_handles: Default::default(),
+            staging_ring: Default::default(),
             staging_high_water_frame: 0,
             pending_mesh_handles: Default::default(),
             pending_texture_handles: Default::default(),
@@ -2018,13 +2030,13 @@ impl UnityRenderer {
     }
 
     fn has_pending_work(&self) -> bool {
-        !self.deferred_passes.is_empty()
+        !self.deferred_passes.is_empty() || !self.pre_stage_copies.is_empty()
     }
 
     fn exceeds_pending_budget(&self, passes: &[Op]) -> bool {
         passes.len() >= MAX_DEFERRED_OPS
             || self.uniforms.len() >= MAX_DEFERRED_UNIFORMS
-            || self.staging_uploads.len() >= MAX_STAGING_BATCH_BYTES
+            || self.pre_stage_uploads.len() + self.staging_uploads.len() >= MAX_STAGING_BATCH_BYTES
     }
 
     fn reset_pending_batch(&mut self) {
@@ -2032,6 +2044,9 @@ impl UnityRenderer {
         self.compute_bindings.begin();
         self.compiled.begin_frame();
         self.staging_uploads.clear();
+        self.pre_stage_uploads.clear();
+        self.pre_stage_copies.clear();
+        self.pre_stage_buffer_handles.clear();
         self.pending_mesh_handles.clear();
         self.pending_texture_handles.clear();
         self.pending_texture_storage.clear();
@@ -4996,18 +5011,20 @@ impl UnityRenderer {
                         self.readback.frame(self.frame_number);
                         self.readback_hub.prune_idle(self.frame_number);
                         self.compute_bindings.frame(self.frame_number);
+                        self.staging_ring.prune_idle(self.frame_number);
                         if self.staging_uploads.is_empty()
-                            && self.staging_buffer.as_ref().is_some_and(|b| {
-                                b.size() > STAGING_HIGH_WATER_BYTES
-                                    && self
-                                        .frame_number
-                                        .saturating_sub(self.staging_high_water_frame)
-                                        >= STAGING_HIGH_WATER_IDLE_FRAMES
-                            })
+                            && self.pre_stage_uploads.is_empty()
+                            && self
+                                .frame_number
+                                .saturating_sub(self.staging_high_water_frame)
+                                >= STAGING_HIGH_WATER_IDLE_FRAMES
                         {
-                            self.staging_buffer = None;
                             if self.staging_uploads.capacity() > STAGING_HIGH_WATER_BYTES as usize {
                                 self.staging_uploads.shrink_to(64 * 1024);
+                            }
+                            if self.pre_stage_uploads.capacity() > STAGING_HIGH_WATER_BYTES as usize
+                            {
+                                self.pre_stage_uploads.shrink_to(64 * 1024);
                             }
                         }
                         let cutoff = self
@@ -7301,7 +7318,7 @@ impl UnityRenderer {
     /// Encodes and queues the work planned so far (before a GPU fence, readback, or budget overflow).
     /// Returns `true` if a GPU submission was issued.
     fn flush_ops(&mut self, ops: &mut Vec<Op>, open: &mut bool, depth_mark: &mut usize) -> bool {
-        if ops.is_empty() {
+        if ops.is_empty() && self.pre_stage_copies.is_empty() {
             return false;
         }
         self.copy_depth(ops, *depth_mark);
@@ -7878,85 +7895,208 @@ impl UnityRenderer {
         })
     }
 
-    /// Uploads the planned uniforms and in-batch staged writes, encodes the passes and queues them.
+    /// Uploads the planned uniforms and staged writes through [`StagingRing`], encodes the passes
+    /// into a single `CommandEncoder`, and submits once.
     fn encode(&mut self, mut passes: Vec<Op>) {
-        if passes.is_empty() {
+        if passes.is_empty() && self.pre_stage_copies.is_empty() {
             return;
         }
         self.encoded_ops += passes.len();
         let device = self.device.clone();
-        if !self.staging_uploads.is_empty() {
-            let bytes = self.staging_uploads.len() as u64;
-            if bytes > STAGING_HIGH_WATER_BYTES {
-                self.staging_high_water_frame = self.frame_number;
+        const _: () = assert!(size_of::<DrawUniform>() == DRAW_SLOT as usize);
+        let draw_bytes_len = self.uniforms.len() * size_of::<DrawUniform>();
+        let compiled_has_used = self.compiled.has_used();
+        if draw_bytes_len > 0 || compiled_has_used {
+            let bytes = self.uniforms.len().max(1) as u64 * DRAW_SLOT;
+            if self.draw_buffer.as_ref().is_none_or(|b| b.size() < bytes) {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("unbound draws"),
+                    size: bytes.next_power_of_two().max(DRAW_SLOT * 64),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.draw_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("unbound draws"),
+                    layout: &self.pipelines.draw_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &buffer,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(size_of::<DrawUniform>() as u64),
+                        }),
+                    }],
+                }));
+                self.draw_buffer = Some(buffer);
+                self.draw_buffer_gen = self.draw_buffer_gen.wrapping_add(1).max(1);
             }
-            if self
-                .staging_buffer
-                .as_ref()
-                .is_none_or(|b| b.size() < bytes)
+        }
+        let compiled_buffer = if compiled_has_used {
+            self.compiled
+                .prepare_buffers_and_groups(
+                    &device,
+                    self.draw_buffer.as_ref().unwrap(),
+                    self.draw_buffer_gen,
+                    size_of::<DrawUniform>() as u64,
+                )
+                .cloned()
+        } else {
+            None
+        };
+
+        let pre_len = self.pre_stage_uploads.len();
+        let pre_aligned = pre_len.next_multiple_of(4);
+        let in_batch_len = self.staging_uploads.len();
+        let in_batch_aligned = in_batch_len.next_multiple_of(4);
+        let draw_aligned = draw_bytes_len.next_multiple_of(4);
+        let compiled_len = if compiled_buffer.is_some() {
+            self.compiled.data_bytes().len()
+        } else {
+            0
+        };
+        let compiled_aligned = compiled_len.next_multiple_of(4);
+
+        let pre_off = 0u64;
+        let in_batch_off = pre_aligned as u64;
+        let draw_off = in_batch_off + in_batch_aligned as u64;
+        let compiled_off = draw_off + draw_aligned as u64;
+        let total_upload_bytes = compiled_off + compiled_aligned as u64;
+
+        if pre_len + in_batch_len > STAGING_HIGH_WATER_BYTES as usize {
+            self.staging_high_water_frame = self.frame_number;
+        }
+
+        let mut ring_chunk =
+            self.staging_ring
+                .acquire(&device, total_upload_bytes, self.frame_number);
+        let mut fallback_pre_buf: Option<wgpu::Buffer> = None;
+        let mut fallback_in_batch_buf: Option<wgpu::Buffer> = None;
+
+        let mut mapped_ok = false;
+        if let Some(chunk) = ring_chunk.as_ref() {
+            if let Ok(mut mapped) = chunk
+                .buffer
+                .slice(0..total_upload_bytes)
+                .get_mapped_range_mut()
             {
-                self.staging_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("unbound staging uploads"),
-                    size: bytes.next_power_of_two().max(64 * 1024),
+                if pre_len > 0 {
+                    mapped
+                        .slice(..pre_len)
+                        .copy_from_slice(&self.pre_stage_uploads);
+                    if pre_aligned > pre_len {
+                        mapped.slice(pre_len..pre_aligned).fill(0);
+                    }
+                }
+                if in_batch_len > 0 {
+                    let s = in_batch_off as usize;
+                    mapped
+                        .slice(s..s + in_batch_len)
+                        .copy_from_slice(&self.staging_uploads);
+                    if in_batch_aligned > in_batch_len {
+                        mapped.slice(s + in_batch_len..s + in_batch_aligned).fill(0);
+                    }
+                }
+                if draw_bytes_len > 0 {
+                    let s = draw_off as usize;
+                    mapped
+                        .slice(s..s + draw_bytes_len)
+                        .copy_from_slice(bytemuck::cast_slice(&self.uniforms));
+                }
+                if compiled_len > 0 {
+                    let s = compiled_off as usize;
+                    mapped
+                        .slice(s..s + compiled_len)
+                        .copy_from_slice(self.compiled.data_bytes());
+                    if compiled_aligned > compiled_len {
+                        mapped.slice(s + compiled_len..s + compiled_aligned).fill(0);
+                    }
+                }
+                drop(mapped);
+                chunk.buffer.unmap();
+                mapped_ok = true;
+            }
+        }
+        if !mapped_ok {
+            ring_chunk = None;
+        }
+        if ring_chunk.is_none() && total_upload_bytes > 0 {
+            // Fallback when total upload exceeds `device.limits().max_buffer_size`.
+            if pre_len > 0 {
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("unbound fallback pre-staging"),
+                    size: pre_aligned as u64,
                     usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                }));
+                });
+                self.queue.write_buffer(&buf, 0, &self.pre_stage_uploads);
+                fallback_pre_buf = Some(buf);
             }
-            self.queue.write_buffer(
-                self.staging_buffer.as_ref().unwrap(),
-                0,
-                &self.staging_uploads,
-            );
+            if in_batch_len > 0 {
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("unbound fallback staging"),
+                    size: in_batch_aligned as u64,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.queue.write_buffer(&buf, 0, &self.staging_uploads);
+                fallback_in_batch_buf = Some(buf);
+            }
+            if draw_bytes_len > 0 {
+                self.queue.write_buffer(
+                    self.draw_buffer.as_ref().unwrap(),
+                    0,
+                    bytemuck::cast_slice(&self.uniforms),
+                );
+            }
+            if compiled_len > 0 {
+                self.queue.write_buffer(
+                    compiled_buffer.as_ref().unwrap(),
+                    0,
+                    self.compiled.data_bytes(),
+                );
+            }
         }
-        let bytes = self.uniforms.len().max(1) as u64 * DRAW_SLOT;
-        if self.draw_buffer.as_ref().is_none_or(|b| b.size() < bytes) {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("unbound draws"),
-                size: bytes.next_power_of_two().max(DRAW_SLOT * 64),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.draw_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("unbound draws"),
-                layout: &self.pipelines.draw_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &buffer,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(size_of::<DrawUniform>() as u64),
-                    }),
-                }],
-            }));
-            self.draw_buffer = Some(buffer);
-            self.draw_buffer_gen = self.draw_buffer_gen.wrapping_add(1).max(1);
-        }
-        if !self.uniforms.is_empty() {
-            const _: () = assert!(size_of::<DrawUniform>() == DRAW_SLOT as usize);
-            self.queue.write_buffer(
-                self.draw_buffer.as_ref().unwrap(),
-                0,
-                bytemuck::cast_slice(&self.uniforms),
-            );
-        }
-        self.compiled.upload(
-            &device,
-            &self.queue,
-            self.draw_buffer.as_ref().unwrap(),
-            self.draw_buffer_gen,
-            size_of::<DrawUniform>() as u64,
-        );
-        let draw_bg = self.draw_bind_group.clone().unwrap();
+
+        let draw_bg = self.draw_bind_group.clone();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("unbound commands"),
         });
+        if let Some(chunk) = ring_chunk.as_ref() {
+            for copy in &self.pre_stage_copies {
+                copy.encode(&mut encoder, &chunk.buffer, pre_off);
+            }
+            if draw_bytes_len > 0 {
+                encoder.copy_buffer_to_buffer(
+                    &chunk.buffer,
+                    draw_off,
+                    self.draw_buffer.as_ref().unwrap(),
+                    0,
+                    draw_aligned as u64,
+                );
+            }
+            if compiled_len > 0 {
+                encoder.copy_buffer_to_buffer(
+                    &chunk.buffer,
+                    compiled_off,
+                    compiled_buffer.as_ref().unwrap(),
+                    0,
+                    compiled_aligned as u64,
+                );
+            }
+        } else if let Some(buf) = fallback_pre_buf.as_ref() {
+            for copy in &self.pre_stage_copies {
+                copy.encode(&mut encoder, buf, 0);
+            }
+        }
         let mut submitted_readbacks = Vec::new();
         for op in &mut passes {
             let pass = match op {
                 Op::Pass(pass) => pass,
                 Op::StageCopy(copy) => {
-                    if let Some(staging) = self.staging_buffer.as_ref() {
-                        copy.encode(&mut encoder, staging);
+                    if let Some(chunk) = ring_chunk.as_ref() {
+                        copy.encode(&mut encoder, &chunk.buffer, in_batch_off);
+                    } else if let Some(buf) = fallback_in_batch_buf.as_ref() {
+                        copy.encode(&mut encoder, buf, 0);
                     }
                     continue;
                 }
@@ -8141,7 +8281,8 @@ impl UnityRenderer {
                                         &repack.target,
                                         &pipeline,
                                         &group,
-                                        resize_uniform.map(|offset| (&draw_bg, offset)),
+                                        resize_uniform
+                                            .map(|offset| (draw_bg.as_ref().unwrap(), offset)),
                                     );
                                     repack.sample(srgb)
                                 } else {
@@ -8371,7 +8512,7 @@ impl UnityRenderer {
                             rp.set_pipeline(pipeline);
                             current_pipeline = Some(pipeline);
                         }
-                        rp.set_bind_group(0, &draw_bg, &[*offset]);
+                        rp.set_bind_group(0, draw_bg.as_ref().unwrap(), &[*offset]);
                         current_group1 = None;
                         current_group2 = None;
                         current_group3 = None;
@@ -8485,6 +8626,9 @@ impl UnityRenderer {
             }
         }
         let submission_index = self.submit_timed([encoder.finish()]);
+        if let Some(chunk) = ring_chunk.take() {
+            self.staging_ring.recycle(chunk);
+        }
         if !submitted_readbacks.is_empty() {
             self.readback_hub
                 .arm_submitted(submitted_readbacks, &submission_index);
@@ -8846,6 +8990,7 @@ enum TextureReadPlan {
 
 impl Drop for UnityRenderer {
     fn drop(&mut self) {
+        self.staging_ring.clear();
         self.readback_hub.clear();
     }
 }
