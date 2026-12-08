@@ -63,6 +63,9 @@ pub struct RuntimeState {
     /// Imported textures' sprites by GUID (asked for after the import). Only the name and the
     /// sprites stay: the pixels live on the GPU once uploaded.
     textures: RwLock<HashMap<Guid, TextureSprites>>,
+    /// Compact source/import headers of cached textures by their `AssetCache` entry key, so
+    /// repeated `texture-source` queries avoid re-opening or decompressing texture entries.
+    texture_sources: RwLock<HashMap<String, unbound_assets::texture::TextureSourceHeader>>,
     texture_mip_biases: RwLock<HashMap<u64, f32>>,
     /// Project shaders by declared name, built on first use.
     shaders: RwLock<Option<HashMap<String, Guid>>>,
@@ -112,6 +115,17 @@ pub fn record_startup_new_metas(files: Vec<PathBuf>) {
 
 pub fn state() -> &'static RuntimeState {
     STATE.get().expect("the runtime state is not initialized")
+}
+
+/// Persists the runtime import cache's file-hash index (`Imports/index.bin`) if dirty.
+/// `RuntimeState` lives in a process-global `OnceLock` whose `Drop` does not run at exit, so
+/// callers flush the index explicitly after startup and on shutdown.
+pub fn save_import_cache() {
+    if let Some(s) = STATE.get()
+        && let Err(e) = s.imports.save()
+    {
+        tracing::warn!("cannot save the import cache index: {e:#}");
+    }
 }
 
 /// The `Resources` keys of every asset of `db`.
@@ -703,6 +717,7 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
         model_importer: unbound_assets::ModelImporter::for_release(&project.version)
             .with_installation(&project.install.data),
         textures: RwLock::new(HashMap::new()),
+        texture_sources: RwLock::new(HashMap::new()),
         generated: RwLock::new(HashMap::new()),
         shaders: RwLock::new(None),
         builtin_shader_roots: builtin_shader_roots(
@@ -1609,14 +1624,14 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 guid: String,
             }
             let r: Request = serde_json::from_str(request)?;
-            let texture = imported_texture(s, &r.guid)?;
+            let header = texture_source_header(s, &r.guid)?;
             Ok(json!({
-                "width": texture.original_width,
-                "height": texture.original_height,
-                "alpha": texture.has_alpha,
-                "importedWidth": texture.width,
-                "importedHeight": texture.height,
-                "compressedFormat": texture.blocks.as_ref().map(|b| b.format.unity_format()),
+                "width": header.original_width,
+                "height": header.original_height,
+                "alpha": header.has_alpha,
+                "importedWidth": header.width,
+                "importedHeight": header.height,
+                "compressedFormat": header.compressed_format,
             })
             .to_string())
         }
@@ -1627,7 +1642,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 guid: String,
             }
             let r: Request = serde_json::from_str(request)?;
-            let texture = imported_texture(s, &r.guid)?;
+            let texture = imported_texture_shallow(s, &r.guid)?;
             let blocks = texture
                 .blocks
                 .as_ref()
@@ -4245,7 +4260,9 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
     let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
     note_guid_only_texture(s, asset, &meta);
     let importer = texture_importer(s);
-    let texture = s.imports.get_or_import(&importer, &asset.file, &meta)?;
+    let texture = s
+        .imports
+        .get_or_import_shallow(&importer, &asset.file, &meta)?;
     // The import is ours alone (the cache is on disk): take its data instead of copying it.
     let mut texture = Arc::try_unwrap(texture).unwrap_or_else(|shared| (*shared).clone());
     s.textures.write().unwrap().insert(
@@ -4436,6 +4453,22 @@ fn imported_texture(
     s: &RuntimeState,
     key: &str,
 ) -> Result<Arc<unbound_assets::texture::ImportedTexture>> {
+    imported_texture_with_mips(s, key, true)
+}
+
+/// Like [`imported_texture`], keeping offloaded CPU `mips` dehydrated when GPU blocks are present.
+fn imported_texture_shallow(
+    s: &RuntimeState,
+    key: &str,
+) -> Result<Arc<unbound_assets::texture::ImportedTexture>> {
+    imported_texture_with_mips(s, key, false)
+}
+
+fn imported_texture_with_mips(
+    s: &RuntimeState,
+    key: &str,
+    hydrate_mips: bool,
+) -> Result<Arc<unbound_assets::texture::ImportedTexture>> {
     if let Some(page) = key.strip_prefix(crate::sprite_atlases::PAGE_KEY_PREFIX) {
         let blob = with_page_set(s, |set| crate::sprite_atlases::page_blob(set, page))?;
         return Ok(Arc::new(crate::sprite_atlases::load_page(
@@ -4451,8 +4484,52 @@ fn imported_texture(
     let asset = db.by_guid(guid).context("no such asset")?;
     let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
     note_guid_only_texture(s, asset, &meta);
-    s.imports
-        .get_or_import(&texture_importer(s), &asset.file, &meta)
+    let importer = texture_importer(s);
+    if hydrate_mips {
+        s.imports.get_or_import(&importer, &asset.file, &meta)
+    } else {
+        s.imports
+            .get_or_import_shallow(&importer, &asset.file, &meta)
+    }
+}
+
+/// Compact source/import metadata for `texture-source` without loading or decompressing texture
+/// payloads when a cached `UAI2` header or in-memory entry is available.
+fn texture_source_header(
+    s: &RuntimeState,
+    key: &str,
+) -> Result<unbound_assets::texture::TextureSourceHeader> {
+    use unbound_assets::{Importer, texture::TextureSourceHeader};
+    if key.starts_with(crate::sprite_atlases::PAGE_KEY_PREFIX)
+        || key.starts_with(GENERATED_KEY_PREFIX)
+    {
+        let texture = imported_texture_shallow(s, key)?;
+        return Ok(TextureSourceHeader::from_texture(&texture));
+    }
+    let guid = Guid::parse(key).context("bad guid")?;
+    let db = s.db();
+    let asset = db.by_guid(guid).context("no such asset")?;
+    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+    note_guid_only_texture(s, asset, &meta);
+    let importer = texture_importer(s);
+    let cache_key = s.imports.entry_key(&importer, &asset.file, &meta)?;
+    if let Some(header) = s.texture_sources.read().unwrap().get(&cache_key).copied() {
+        return Ok(header);
+    }
+    let header = match s
+        .imports
+        .read_header::<TextureSourceHeader>(TextureImporter::KIND, &cache_key)
+    {
+        Some(header) => header,
+        None => {
+            let texture = s
+                .imports
+                .get_or_import_shallow(&importer, &asset.file, &meta)?;
+            TextureSourceHeader::from_texture(&texture)
+        }
+    };
+    s.texture_sources.write().unwrap().insert(cache_key, header);
+    Ok(header)
 }
 
 /// Runs `f` on the Play-mode sprite atlases, packing them on first use.
@@ -4531,6 +4608,7 @@ fn upload_imported(
                 && b.format != unbound_assets::texture::BlockFormat::Etc2Rgba1)
     });
     let (gpu_format, data) = if let Some(eac) = eac_blocks {
+        texture.ensure_mips(&s.imports)?;
         let measured = importer.project.encoders.measured_runtime_encoder;
         let mut data = Vec::new();
         for (mip, blocks) in texture.mips.iter().zip(&eac.mips) {
@@ -4562,6 +4640,7 @@ fn upload_imported(
             }
             (None, Some(blocks)) if gpu_bc => (format + texture_format::BC7_COLOR, concat(&blocks)),
             _ => {
+                texture.ensure_mips(&s.imports)?;
                 if dimension == 4 {
                     // The import cache keeps bottom-up rows for CPU reads. Cube sampling addresses
                     // each GPU face top-down, so reverse each face's mip rows only for this upload
@@ -5832,6 +5911,7 @@ mod tests {
             texture_importer: RwLock::new(TextureImporter::default()),
             model_importer: unbound_assets::ModelImporter::default(),
             textures: RwLock::new(HashMap::new()),
+            texture_sources: RwLock::new(HashMap::new()),
             generated: RwLock::new(HashMap::new()),
             shaders: RwLock::new(None),
             builtin_shader_roots: Vec::new(),

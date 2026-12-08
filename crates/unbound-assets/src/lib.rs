@@ -65,7 +65,7 @@ use std::path::Path;
 use unbound_yaml::Value;
 
 /// Bumped whenever the layout of any cached output changes; part of every cache key.
-pub const IMPORTER_FORMAT_VERSION: u32 = 1;
+pub const IMPORTER_FORMAT_VERSION: u32 = 2;
 
 /// An importer: a pure function of the source bytes, the parsed `.meta` and its own options.
 pub trait Importer: Sync {
@@ -102,6 +102,36 @@ pub trait Importer: Sync {
     /// store auxiliary blobs alongside the main entry). Returning `false` re-imports the asset.
     fn is_cache_valid(&self, _output: &Self::Output) -> bool {
         true
+    }
+
+    /// Whether a cached output decoded from `cache` is still complete and usable. Defaults to
+    /// [`Importer::is_cache_valid`].
+    fn is_cache_valid_in(&self, output: &Self::Output, _cache: &AssetCache) -> bool {
+        self.is_cache_valid(output)
+    }
+
+    /// Optional small uncompressed metadata header stored at the front of the cache entry so
+    /// header-only queries can answer without reading or decompressing the full entry payload.
+    fn cache_header(&self, _output: &Self::Output) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Encodes `output` for disk storage, optionally offloading bulky lazy payloads into auxiliary
+    /// blobs in `cache`. When `keep_in_memory` is true, `output` remains hydrated in memory; when
+    /// false, offloaded payloads may be dropped from `output`.
+    fn encode_for_cache(
+        &self,
+        output: &mut Self::Output,
+        _cache: &AssetCache,
+        _keep_in_memory: bool,
+    ) -> Result<Vec<u8>> {
+        Ok(postcard::to_allocvec(output)?)
+    }
+
+    /// Restores any lazy auxiliary blobs omitted from a cached entry when a caller requests the
+    /// full output via [`AssetCache::get_or_import`].
+    fn hydrate(&self, _output: &mut Self::Output, _cache: &AssetCache) -> Result<()> {
+        Ok(())
     }
 }
 

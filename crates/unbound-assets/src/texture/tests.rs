@@ -3166,3 +3166,71 @@ fn streaming_mitchell_and_bilinear_resize_preserve_large_dilated_image() {
     assert_eq!(up_m.data.len(), 41 * 35 * 4);
     assert_eq!(up_b.data.len(), 41 * 35 * 4);
 }
+
+#[test]
+fn texture_cache_header_and_lazy_mips_blob_roundtrip() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-texture-header-lazy-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let source = dir.join("brick.png");
+    let meta = dir.join("brick.png.meta");
+    let png_bytes = png(16, 16, |x, y| {
+        let i = y * 16 + x;
+        [(i % 256) as u8, ((i * 3) % 256) as u8, 90, 255]
+    });
+    std::fs::write(&source, &png_bytes).unwrap();
+    std::fs::write(
+        &meta,
+        "fileFormatVersion: 2\nguid: 1234567890abcdef1234567890abcdef\nTextureImporter:\n  textureType: 0\n  textureCompression: 1\n  mipmaps:\n    enableMipMap: 1\n",
+    )
+    .unwrap();
+
+    let cache = crate::AssetCache::new(dir.join("cache"));
+    let importer = TextureImporter::default();
+
+    // Cold shallow import offloads CPU mips to the auxiliary blob and writes the fast header.
+    let (shallow, outcome) = cache
+        .get_or_import_shallow_traced(&importer, &source, &meta)
+        .unwrap();
+    assert_eq!(outcome, crate::Outcome::Imported);
+    assert!(shallow.blocks.is_some());
+    assert!(shallow.mips_blob.is_some());
+    assert!(shallow.mips.is_empty());
+    assert_eq!(shallow.mip_count(), 5);
+
+    // Header fast path matches the full texture metadata without decoding blocks or mips.
+    let (_, header) = cache
+        .get_header::<_, TextureSourceHeader>(&importer, &source, &meta)
+        .unwrap();
+    let header = header.expect("cached texture header");
+    assert_eq!(header, TextureSourceHeader::from_texture(&shallow));
+    assert_eq!((header.original_width, header.original_height), (16, 16));
+    assert_eq!((header.width, header.height), (16, 16));
+    assert!(!header.has_alpha);
+    assert!(header.compressed_format.is_some());
+
+    // Hydrated read restores all CPU mips and matches explicit ensure_mips on the shallow entry.
+    let (full, outcome) = cache
+        .get_or_import_traced(&importer, &source, &meta)
+        .unwrap();
+    assert_eq!(outcome, crate::Outcome::Hit);
+    assert_eq!(full.mips.len(), 5);
+    let mut hydrated = (*shallow).clone();
+    hydrated.ensure_mips(&cache).unwrap();
+    assert_eq!(hydrated.mips, full.mips);
+
+    // Persisting index.bin lets a fresh cache instance serve the header via stat() alone.
+    cache.save().unwrap();
+    assert!(dir.join("cache/index.bin").is_file());
+    let fresh = crate::AssetCache::new(dir.join("cache"));
+    let (_, fresh_header) = fresh
+        .get_header::<_, TextureSourceHeader>(&importer, &source, &meta)
+        .unwrap();
+    assert_eq!(fresh_header, Some(header));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -32,8 +33,10 @@ use std::{
 };
 use unbound_yaml::Value;
 
-/// Magic and layout version of an entry file.
-const ENTRY_MAGIC: &[u8; 4] = b"UAI1";
+/// Magic and layout version of an entry file (`[magic: 4][header_len: u32][header][lz4_payload]`).
+const ENTRY_MAGIC: &[u8; 4] = b"UAI2";
+/// Maximum accepted uncompressed header size when reading a cache entry's fast header.
+const MAX_HEADER_BYTES: usize = 1024 * 1024;
 /// Layout version of the index file; a mismatch discards the index.
 const INDEX_VERSION: u32 = 1;
 
@@ -137,7 +140,90 @@ impl AssetCache {
         source: &Path,
         meta: &Path,
     ) -> Result<(Arc<I::Output>, Outcome)> {
-        let (source_hash, mut source_bytes) = self
+        self.get_or_import_internal(importer, source, meta, true)
+    }
+
+    /// Like [`AssetCache::get_or_import`], but leaves lazy auxiliary blobs dehydrated so callers
+    /// that do not need them (such as GPU-compressed texture uploads) skip reading and
+    /// decompressing CPU-only data.
+    pub fn get_or_import_shallow<I: Importer>(
+        &self,
+        importer: &I,
+        source: &Path,
+        meta: &Path,
+    ) -> Result<Arc<I::Output>> {
+        self.get_or_import_shallow_traced(importer, source, meta)
+            .map(|(output, _)| output)
+    }
+
+    /// [`AssetCache::get_or_import_shallow`], also telling whether the cache had it.
+    pub fn get_or_import_shallow_traced<I: Importer>(
+        &self,
+        importer: &I,
+        source: &Path,
+        meta: &Path,
+    ) -> Result<(Arc<I::Output>, Outcome)> {
+        self.get_or_import_internal(importer, source, meta, false)
+    }
+
+    /// Computes the content-addressed cache key for `(importer, source, meta)` without reading or
+    /// decoding the cached entry.
+    pub fn entry_key<I: Importer>(
+        &self,
+        importer: &I,
+        source: &Path,
+        meta: &Path,
+    ) -> Result<String> {
+        let (key, _, _, _) = self.compute_entry_key(importer, source, meta)?;
+        Ok(key)
+    }
+
+    /// Reads the small uncompressed header stored at the front of the cached entry for
+    /// `(importer, source, meta)` without reading or decompressing the entry payload. Returns the
+    /// cache key and `Some(header)` on a valid cached header hit, or `None` on a miss.
+    pub fn get_header<I: Importer, H: for<'de> Deserialize<'de>>(
+        &self,
+        importer: &I,
+        source: &Path,
+        meta: &Path,
+    ) -> Result<(String, Option<H>)> {
+        let (key, _, _, _) = self.compute_entry_key(importer, source, meta)?;
+        let header = self.read_header::<H>(I::KIND, &key);
+        Ok((key, header))
+    }
+
+    /// Reads only the uncompressed header of the cached entry at `(kind, key)`, returning `None`
+    /// when absent, corrupt, or headerless.
+    pub fn read_header<H: for<'de> Deserialize<'de>>(&self, kind: &str, key: &str) -> Option<H> {
+        let path = self.entry_path(kind, key);
+        let mut file = fs::File::open(&path).ok()?;
+        let mut prefix = [0u8; 8];
+        file.read_exact(&mut prefix).ok()?;
+        if &prefix[..4] != ENTRY_MAGIC {
+            return None;
+        }
+        let header_len = u32::from_le_bytes(prefix[4..8].try_into().ok()?) as usize;
+        if header_len == 0 || header_len > MAX_HEADER_BYTES {
+            return None;
+        }
+        let mut header_bytes = vec![0u8; header_len];
+        file.read_exact(&mut header_bytes).ok()?;
+        postcard::from_bytes(&header_bytes).ok()
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn compute_entry_key<I: Importer>(
+        &self,
+        importer: &I,
+        source: &Path,
+        meta: &Path,
+    ) -> Result<(
+        String,
+        Option<Vec<u8>>,
+        Option<(Arc<Value>, [u8; 32])>,
+        Option<Vec<u8>>,
+    )> {
+        let (source_hash, source_bytes) = self
             .content_hash(source)
             .with_context(|| format!("reading {}", source.display()))?;
         let settings = self.settings.lock().unwrap().get(meta).cloned();
@@ -175,12 +261,34 @@ impl AssetCache {
             inputs.update(tool.as_bytes());
         }
         let key = entry_key::<I>(importer, inputs.finalize().as_bytes(), &meta_hash);
+        Ok((key, source_bytes, settings, meta_bytes))
+    }
+
+    fn get_or_import_internal<I: Importer>(
+        &self,
+        importer: &I,
+        source: &Path,
+        meta: &Path,
+        hydrate: bool,
+    ) -> Result<(Arc<I::Output>, Outcome)> {
+        let (key, mut source_bytes, settings, meta_bytes) =
+            self.compute_entry_key(importer, source, meta)?;
         let path = self.entry_path(I::KIND, &key);
 
         if let Ok(bytes) = fs::read(&path) {
             match decode_entry::<I::Output>(&bytes) {
-                Ok(output) if importer.is_cache_valid(&output) => {
-                    return Ok((Arc::new(output), Outcome::Hit));
+                Ok(mut output) if importer.is_cache_valid_in(&output, self) => {
+                    if hydrate {
+                        match importer.hydrate(&mut output, self) {
+                            Ok(()) => return Ok((Arc::new(output), Outcome::Hit)),
+                            Err(e) => tracing::warn!(
+                                "reimporting cache entry {} whose auxiliary blob failed to decode: {e:#}",
+                                path.display()
+                            ),
+                        }
+                    } else {
+                        return Ok((Arc::new(output), Outcome::Hit));
+                    }
                 }
                 Ok(_) => tracing::warn!(
                     "reimporting cache entry {} with missing auxiliary data",
@@ -209,9 +317,17 @@ impl AssetCache {
                 &parsed
             }
         };
-        let output = importer.import(source, &source_bytes, meta_value)?;
-        if let Err(e) = self.write_entry(&path, &output) {
-            tracing::warn!("cannot write cache entry {}: {e:#}", path.display());
+        let mut output = importer.import(source, &source_bytes, meta_value)?;
+        let header = importer.cache_header(&output);
+        match importer.encode_for_cache(&mut output, self, hydrate) {
+            Ok(payload) => {
+                if let Err(e) = encode_payload(header.as_deref().unwrap_or(&[]), &payload)
+                    .and_then(|bytes| self.write_atomic(&path, &bytes))
+                {
+                    tracing::warn!("cannot write cache entry {}: {e:#}", path.display());
+                }
+            }
+            Err(e) => tracing::warn!("cannot encode cache entry {}: {e:#}", path.display()),
         }
         Ok((Arc::new(output), Outcome::Imported))
     }
@@ -268,7 +384,7 @@ impl AssetCache {
         hasher.update(&payload);
         let key = hasher.finalize().to_hex().to_string();
         let path = self.entry_path(kind, &key);
-        let bytes = encode_payload(&payload)?;
+        let bytes = encode_payload(&[], &payload)?;
         drop(payload);
         self.write_atomic(&path, &bytes)?;
         Ok(key)
@@ -299,13 +415,6 @@ impl AssetCache {
             .join(kind)
             .join(&key[..2])
             .join(format!("{key}.bin"))
-    }
-
-    fn write_entry<T: Serialize>(&self, path: &Path, output: &T) -> Result<()> {
-        let payload = postcard::to_allocvec(output)?;
-        let bytes = encode_payload(&payload)?;
-        drop(payload);
-        self.write_atomic(path, &bytes)
     }
 
     /// Writes `bytes` to a temporary file next to `path` and renames it into place.
@@ -361,23 +470,39 @@ fn entry_key<I: Importer>(importer: &I, source_hash: &[u8; 32], meta_hash: &[u8;
     hasher.finalize().to_hex().to_string()
 }
 
-fn encode_payload(payload: &[u8]) -> Result<Vec<u8>> {
+fn encode_payload(header_bytes: &[u8], payload: &[u8]) -> Result<Vec<u8>> {
+    let header_len =
+        u32::try_from(header_bytes.len()).context("cache header exceeds 4 GiB limit")?;
+    if header_bytes.len() > MAX_HEADER_BYTES {
+        bail!("cache header exceeds {MAX_HEADER_BYTES} bytes");
+    }
     let uncompressed_len =
         u32::try_from(payload.len()).context("cache entry exceeds LZ4 4 GiB size header")?;
     let max_compressed = lz4_flex::block::get_maximum_output_size(payload.len());
-    let header = ENTRY_MAGIC.len() + 4;
-    let mut bytes = vec![0u8; header + max_compressed];
+    let prefix_len = ENTRY_MAGIC.len() + 4 + header_bytes.len();
+    let payload_offset = prefix_len + 4;
+    let mut bytes = vec![0u8; payload_offset + max_compressed];
     bytes[..ENTRY_MAGIC.len()].copy_from_slice(ENTRY_MAGIC);
-    bytes[ENTRY_MAGIC.len()..header].copy_from_slice(&uncompressed_len.to_le_bytes());
-    let written = lz4_flex::block::compress_into(payload, &mut bytes[header..])?;
-    bytes.truncate(header + written);
+    bytes[ENTRY_MAGIC.len()..ENTRY_MAGIC.len() + 4].copy_from_slice(&header_len.to_le_bytes());
+    bytes[ENTRY_MAGIC.len() + 4..prefix_len].copy_from_slice(header_bytes);
+    bytes[prefix_len..payload_offset].copy_from_slice(&uncompressed_len.to_le_bytes());
+    let written = lz4_flex::block::compress_into(payload, &mut bytes[payload_offset..])?;
+    bytes.truncate(payload_offset + written);
     Ok(bytes)
 }
 
 fn decode_entry<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
-    let Some(compressed) = bytes.strip_prefix(ENTRY_MAGIC.as_slice()) else {
+    let Some(rest) = bytes.strip_prefix(ENTRY_MAGIC.as_slice()) else {
         bail!("not a cache entry");
     };
+    if rest.len() < 4 {
+        bail!("truncated cache entry header");
+    }
+    let header_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+    if header_len > MAX_HEADER_BYTES || rest.len() < 4 + header_len {
+        bail!("invalid cache entry header length");
+    }
+    let compressed = &rest[4 + header_len..];
     let payload = lz4_flex::decompress_size_prepended(compressed)?;
     Ok(postcard::from_bytes(&payload)?)
 }
@@ -542,12 +667,13 @@ mod tests {
             value
         );
 
-        // Encoding matches ENTRY_MAGIC + lz4_flex::compress_prepend_size byte for byte.
+        // Encoding matches ENTRY_MAGIC + header_len(0) + lz4_flex::compress_prepend_size byte for byte.
         let payload = postcard::to_allocvec(&value).unwrap();
         let mut expected = Vec::new();
         expected.extend_from_slice(ENTRY_MAGIC);
+        expected.extend_from_slice(&0u32.to_le_bytes());
         expected.extend_from_slice(&lz4_flex::compress_prepend_size(&payload));
-        assert_eq!(encode_payload(&payload).unwrap(), expected);
+        assert_eq!(encode_payload(&[], &payload).unwrap(), expected);
 
         // Invalid keys and missing blobs fail cleanly.
         assert!(!cache.has_blob("test-blobs", "../escape"));
@@ -611,6 +737,148 @@ mod tests {
             .unwrap();
         assert_eq!(third, Outcome::Imported);
         assert_eq!(importer.imports.load(Ordering::SeqCst), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_fast_path_and_shallow_blob_offload_invalidate_cleanly() {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct Summary {
+            len: usize,
+            tag: i64,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct Output {
+            summary: Summary,
+            #[serde(default)]
+            blob_key: Option<String>,
+            #[serde(default)]
+            heavy: Vec<u8>,
+        }
+
+        struct LazyImporter(AtomicUsize);
+        impl Importer for LazyImporter {
+            type Output = Output;
+            const KIND: &'static str = "lazy";
+            const VERSION: u32 = 1;
+
+            fn import(&self, _: &Path, bytes: &[u8], meta: &Value) -> Result<Output> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let tag = meta.get("n").and_then(Value::as_i64).unwrap_or(-1);
+                Ok(Output {
+                    summary: Summary {
+                        len: bytes.len(),
+                        tag,
+                    },
+                    blob_key: None,
+                    heavy: bytes.repeat(4),
+                })
+            }
+
+            fn cache_header(&self, output: &Output) -> Option<Vec<u8>> {
+                postcard::to_allocvec(&output.summary).ok()
+            }
+
+            fn encode_for_cache(
+                &self,
+                output: &mut Output,
+                cache: &AssetCache,
+                keep_in_memory: bool,
+            ) -> Result<Vec<u8>> {
+                let key = cache.put_blob("lazy-heavy", 1, &output.heavy)?;
+                output.blob_key = Some(key);
+                let saved = std::mem::take(&mut output.heavy);
+                let encoded = postcard::to_allocvec(output)?;
+                if keep_in_memory {
+                    output.heavy = saved;
+                }
+                Ok(encoded)
+            }
+
+            fn hydrate(&self, output: &mut Output, cache: &AssetCache) -> Result<()> {
+                if output.heavy.is_empty()
+                    && let Some(key) = output.blob_key.as_deref()
+                {
+                    output.heavy = cache.get_blob("lazy-heavy", key)?;
+                }
+                Ok(())
+            }
+
+            fn is_cache_valid_in(&self, output: &Output, cache: &AssetCache) -> bool {
+                output
+                    .blob_key
+                    .as_deref()
+                    .is_none_or(|key| cache.has_blob("lazy-heavy", key))
+            }
+        }
+
+        let dir = temp_dir("header-lazy");
+        let (source, meta) = (dir.join("a.bin"), dir.join("a.bin.meta"));
+        fs::write(&source, b"abcdef").unwrap();
+        fs::write(&meta, "n: 42\n").unwrap();
+        let cache = AssetCache::new(dir.join("cache"));
+        let importer = LazyImporter(AtomicUsize::new(0));
+
+        // Miss before first import.
+        let (_, missing) = cache
+            .get_header::<_, Summary>(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(missing, None);
+
+        // Cold shallow import writes header + offloaded blob and drops heavy bytes in memory.
+        let (shallow, outcome) = cache
+            .get_or_import_shallow_traced(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(outcome, Outcome::Imported);
+        assert!(shallow.heavy.is_empty());
+        let blob_key = shallow.blob_key.clone().expect("blob key stored");
+
+        // Header fast path hits without importing or decoding the payload.
+        let (key, header) = cache
+            .get_header::<_, Summary>(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(header, Some(Summary { len: 6, tag: 42 }));
+        assert_eq!(importer.0.load(Ordering::SeqCst), 1);
+
+        // Warm full import hydrates the offloaded blob from disk.
+        let (full, outcome) = cache
+            .get_or_import_traced(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(outcome, Outcome::Hit);
+        assert_eq!(full.heavy, b"abcdef".repeat(4));
+        assert_eq!(importer.0.load(Ordering::SeqCst), 1);
+
+        // Deleting the auxiliary blob forces a clean re-import on the next lookup.
+        let blob_path = cache.entry_path("lazy-heavy", &blob_key);
+        fs::remove_file(&blob_path).unwrap();
+        let (rebuilt, outcome) = cache
+            .get_or_import_traced(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(outcome, Outcome::Imported);
+        assert_eq!(rebuilt.heavy, b"abcdef".repeat(4));
+        assert_eq!(importer.0.load(Ordering::SeqCst), 2);
+
+        // Overwriting the entry with a stale UAI1 prefix causes both header and payload reads to reject it.
+        let entry_path = cache.entry_path(LazyImporter::KIND, &key);
+        fs::write(&entry_path, b"UAI1stale-payload").unwrap();
+        assert_eq!(cache.read_header::<Summary>(LazyImporter::KIND, &key), None);
+        let (_, outcome) = cache
+            .get_or_import_traced(&importer, &source, &meta)
+            .unwrap();
+        assert_eq!(outcome, Outcome::Imported);
+        assert_eq!(importer.0.load(Ordering::SeqCst), 3);
+
+        // Changing in-memory settings invalidates the header key immediately.
+        cache
+            .set_settings(&meta, parse_meta(b"n: 99\n").unwrap())
+            .unwrap();
+        let (override_key, override_header) = cache
+            .get_header::<_, Summary>(&importer, &source, &meta)
+            .unwrap();
+        assert_ne!(override_key, key);
+        assert_eq!(override_header, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

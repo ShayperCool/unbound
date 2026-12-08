@@ -688,6 +688,42 @@ pub struct ImportedTexture {
     /// says it (ARGB32 texels).
     #[serde(default)]
     pub source_format: Option<i32>,
+    /// Auxiliary cache blob key holding CPU-readable `mips` when block-compressed data is stored
+    /// in the main entry and `mips` are omitted on disk for fast GPU-only warm loads.
+    #[serde(default)]
+    pub mips_blob: Option<String>,
+    /// Cached mip count per layer when `mips` are offloaded to [`Self::mips_blob`].
+    #[serde(default)]
+    pub stored_mip_count: u32,
+}
+
+/// Cache blob kind and format version for offloaded CPU texture mip chains.
+pub const TEXTURE_MIPS_BLOB_KIND: &str = "texture-mips";
+pub const TEXTURE_MIPS_BLOB_VERSION: u32 = 1;
+
+/// Compact source/import summary stored in the uncompressed cache entry header so
+/// `texture-source` queries avoid reading or decompressing the full texture entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextureSourceHeader {
+    pub width: u32,
+    pub height: u32,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub has_alpha: bool,
+    pub compressed_format: Option<i32>,
+}
+
+impl TextureSourceHeader {
+    pub fn from_texture(texture: &ImportedTexture) -> Self {
+        Self {
+            width: texture.width,
+            height: texture.height,
+            original_width: texture.original_width,
+            original_height: texture.original_height,
+            has_alpha: texture.has_alpha,
+            compressed_format: texture.blocks.as_ref().map(|b| b.format.unity_format()),
+        }
+    }
 }
 
 /// An import's block-compressed mip chain.
@@ -1364,11 +1400,36 @@ impl ImportedTexture {
 
     /// Mip levels of each image (of the volume, for a Texture3D).
     pub fn mip_count(&self) -> usize {
-        if self.settings.shape == TextureShape::Texture3D {
-            self.mips.len()
+        if !self.mips.is_empty() {
+            if self.settings.shape == TextureShape::Texture3D {
+                self.mips.len()
+            } else {
+                self.mips.len() / self.layers.max(1) as usize
+            }
         } else {
-            self.mips.len() / self.layers.max(1) as usize
+            self.stored_mip_count as usize
         }
+    }
+
+    /// Whether this texture carries GPU-uploadable block data (`blocks` or `bc7`) so its decoded
+    /// CPU `mips` can be offloaded into a separate lazy cache blob.
+    pub fn can_offload_mips(&self) -> bool {
+        let gpu_blocks = self.blocks.as_ref().is_some_and(|b| {
+            b.format.is_bc()
+                || b.format.is_astc()
+                || (b.format.is_etc() && !b.format.is_eac() && b.format != BlockFormat::Etc2Rgba1)
+        });
+        gpu_blocks || (self.blocks.is_none() && self.bc7.is_some())
+    }
+
+    /// Loads CPU `mips` from [`Self::mips_blob`] if they were offloaded for shallow GPU loading.
+    pub fn ensure_mips(&mut self, cache: &crate::AssetCache) -> Result<()> {
+        if self.mips.is_empty()
+            && let Some(key) = self.mips_blob.as_deref()
+        {
+            self.mips = cache.get_blob(TEXTURE_MIPS_BLOB_KIND, key)?;
+        }
+        Ok(())
     }
 
     /// The mip `mip` of image `layer` (a Texture3D's level holds every depth slice; its only
@@ -1687,7 +1748,48 @@ impl Importer for TextureImporter {
     // 61: 24-bit truecolor TGAs with nonzero attribute bits decode as opaque RGB.
     // 63: Android HDR RGBM uses ties-to-even byte rounding, BC6H byte reads decode through
     //     bcdec_rs, and invalid LDR ASTC blocks decode to opaque white.
-    const VERSION: u32 = 63;
+    // 64: block-compressed texture cache entries carry a fast TextureSourceHeader and offload CPU
+    //     mips into a lazy auxiliary blob.
+    const VERSION: u32 = 64;
+
+    fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
+        postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()
+    }
+
+    fn encode_for_cache(
+        &self,
+        output: &mut ImportedTexture,
+        cache: &crate::AssetCache,
+        keep_in_memory: bool,
+    ) -> Result<Vec<u8>> {
+        if !output.mips.is_empty() && output.can_offload_mips() {
+            let key = cache.put_blob(
+                TEXTURE_MIPS_BLOB_KIND,
+                TEXTURE_MIPS_BLOB_VERSION,
+                &output.mips,
+            )?;
+            output.stored_mip_count = output.mip_count() as u32;
+            output.mips_blob = Some(key);
+            let saved = std::mem::take(&mut output.mips);
+            let encoded = postcard::to_allocvec(output)?;
+            if keep_in_memory {
+                output.mips = saved;
+            }
+            return Ok(encoded);
+        }
+        Ok(postcard::to_allocvec(output)?)
+    }
+
+    fn hydrate(&self, output: &mut ImportedTexture, cache: &crate::AssetCache) -> Result<()> {
+        output.ensure_mips(cache)
+    }
+
+    fn is_cache_valid_in(&self, output: &ImportedTexture, cache: &crate::AssetCache) -> bool {
+        output
+            .mips_blob
+            .as_deref()
+            .is_none_or(|key| cache.has_blob(TEXTURE_MIPS_BLOB_KIND, key))
+    }
 
     fn import(&self, source: &Path, bytes: &[u8], meta: &Value) -> Result<ImportedTexture> {
         // A DDS, KTX or ASTC file keeps its own data (the IHVImageFormatImporter's).
@@ -2137,6 +2239,8 @@ fn import_image(
         approximation: None,
         bc7: None,
         source_format: None,
+        mips_blob: None,
+        stored_mip_count: 0,
     })
 }
 
@@ -2221,6 +2325,8 @@ pub fn import_pixels(
         approximation: None,
         bc7: None,
         source_format: None,
+        mips_blob: None,
+        stored_mip_count: 0,
     }
 }
 
@@ -2440,6 +2546,8 @@ fn import_flipbook(
         approximation: None,
         bc7: None,
         source_format: None,
+        mips_blob: None,
+        stored_mip_count: 0,
     })
 }
 
@@ -2724,6 +2832,8 @@ fn import_cubemap(
         approximation: None,
         bc7: None,
         source_format: None,
+        mips_blob: None,
+        stored_mip_count: 0,
     })
 }
 

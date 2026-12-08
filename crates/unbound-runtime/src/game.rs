@@ -419,6 +419,7 @@ impl Game {
             bail!("the game failed to start (see the log above)");
         }
         tracing::info!("game started in {:.2?}", began.elapsed());
+        state::save_import_cache();
         Ok(Self {
             runtime,
             options: options.clone(),
@@ -792,6 +793,7 @@ impl Game {
                 }
             }
             unsafe { (self.shutdown)() };
+            state::save_import_cache();
             crate::clipboard::release();
         }
     }

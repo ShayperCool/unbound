@@ -196,6 +196,8 @@ pub fn import(source: &Path, bytes: &[u8], meta: &Value) -> Result<ImportedTextu
         approximation: None,
         bc7: None,
         source_format: blocks.is_none().then_some(file.format),
+        mips_blob: None,
+        stored_mip_count: 0,
     })
 }
 
