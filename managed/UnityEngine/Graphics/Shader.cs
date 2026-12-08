@@ -968,41 +968,78 @@ namespace UnityEngine
         public static bool IsKeywordEnabled(string keyword) => s_GlobalKeywords.Contains(keyword);
 
         // Global properties are render state: each change is a command, in order with the draws.
-        static void SetGlobal(int nameID, object value)
+        // Scalar/vector/matrix values update their existing box in s_Globals in place (nothing
+        // outside Shader.cs retains references to s_Globals entries), eliminating per-frame boxing.
+        static void SetGlobalFloatCore(int nameID, float value)
+        {
+            if (s_Globals.TryGetValue(nameID, out var held) && held is float)
+                System.Runtime.CompilerServices.Unsafe.Unbox<float>(held) = value;
+            else
+                s_Globals[nameID] = value;
+            var name = IdToName(nameID);
+            if (name != null) GfxStream.GlobalFloat(name, value);
+        }
+
+        static void SetGlobalIntCore(int nameID, int value)
+        {
+            if (s_Globals.TryGetValue(nameID, out var held) && held is int)
+                System.Runtime.CompilerServices.Unsafe.Unbox<int>(held) = value;
+            else
+                s_Globals[nameID] = value;
+            var name = IdToName(nameID);
+            if (name != null) GfxStream.GlobalInt(name, value);
+        }
+
+        static void SetGlobalVectorCore(int nameID, Vector4 value)
+        {
+            if (s_Globals.TryGetValue(nameID, out var held) && held is Vector4)
+                System.Runtime.CompilerServices.Unsafe.Unbox<Vector4>(held) = value;
+            else
+                s_Globals[nameID] = value;
+            var name = IdToName(nameID);
+            if (name != null) GfxStream.GlobalVector(name, value);
+        }
+
+        static void SetGlobalMatrixCore(int nameID, in Matrix4x4 value)
+        {
+            if (s_Globals.TryGetValue(nameID, out var held) && held is Matrix4x4)
+                System.Runtime.CompilerServices.Unsafe.Unbox<Matrix4x4>(held) = value;
+            else
+                s_Globals[nameID] = value;
+            var name = IdToName(nameID);
+            if (name != null) GfxStream.GlobalMatrix(name, value);
+        }
+
+        static void SetGlobalTextureCore(int nameID, Texture value)
         {
             s_Globals[nameID] = value;
             var name = IdToName(nameID);
             if (name == null) return;
-            switch (value)
+            if (value != null)
             {
-                case float f: GfxStream.GlobalFloat(name, f); break;
-                case int i: GfxStream.GlobalInt(name, i); break;
-                case Vector4 v: GfxStream.GlobalVector(name, v); break;
-                case Matrix4x4 m: GfxStream.GlobalMatrix(name, m); break;
-                case Texture t:
-                    GfxStream.GlobalTexture(name, TextureHandles.Of(t));
-                    // Its decode values with it (tests/projects/lightmapencoding global/*).
-                    GfxStream.GlobalVector(HdrDecode.NameOf(name), (Vector4)HdrDecode.Of(t));
-                    break;
-                case null:
-                    GfxStream.GlobalTexture(name, 0);
-                    GfxStream.GlobalVector(HdrDecode.NameOf(name), (Vector4)HdrDecode.Of(null));
-                    break;
+                GfxStream.GlobalTexture(name, TextureHandles.Of(value));
+                // Its decode values with it (tests/projects/lightmapencoding global/*).
+                GfxStream.GlobalVector(HdrDecode.NameOf(name), (Vector4)HdrDecode.Of(value));
+            }
+            else
+            {
+                GfxStream.GlobalTexture(name, 0);
+                GfxStream.GlobalVector(HdrDecode.NameOf(name), (Vector4)HdrDecode.Of(null));
             }
         }
 
-        public static void SetGlobalFloat(string name, float value) => SetGlobal(PropertyToID(name), value);
-        public static void SetGlobalFloat(int nameID, float value) => SetGlobal(nameID, value);
-        public static void SetGlobalInt(string name, int value) => SetGlobal(PropertyToID(name), (float)value);
-        public static void SetGlobalInt(int nameID, int value) => SetGlobal(nameID, (float)value);
-        public static void SetGlobalInteger(string name, int value) => SetGlobal(PropertyToID(name), value);
-        public static void SetGlobalInteger(int nameID, int value) => SetGlobal(nameID, value);
-        public static void SetGlobalVector(string name, Vector4 value) => SetGlobal(PropertyToID(name), value);
-        public static void SetGlobalVector(int nameID, Vector4 value) => SetGlobal(nameID, value);
-        public static void SetGlobalColor(string name, Color value) => SetGlobal(PropertyToID(name), (Vector4)value);
-        public static void SetGlobalColor(int nameID, Color value) => SetGlobal(nameID, (Vector4)value);
-        public static void SetGlobalTexture(string name, Texture value) => SetGlobal(PropertyToID(name), value);
-        public static void SetGlobalTexture(int nameID, Texture value) => SetGlobal(nameID, value);
+        public static void SetGlobalFloat(string name, float value) => SetGlobalFloatCore(PropertyToID(name), value);
+        public static void SetGlobalFloat(int nameID, float value) => SetGlobalFloatCore(nameID, value);
+        public static void SetGlobalInt(string name, int value) => SetGlobalFloatCore(PropertyToID(name), (float)value);
+        public static void SetGlobalInt(int nameID, int value) => SetGlobalFloatCore(nameID, (float)value);
+        public static void SetGlobalInteger(string name, int value) => SetGlobalIntCore(PropertyToID(name), value);
+        public static void SetGlobalInteger(int nameID, int value) => SetGlobalIntCore(nameID, value);
+        public static void SetGlobalVector(string name, Vector4 value) => SetGlobalVectorCore(PropertyToID(name), value);
+        public static void SetGlobalVector(int nameID, Vector4 value) => SetGlobalVectorCore(nameID, value);
+        public static void SetGlobalColor(string name, Color value) => SetGlobalVectorCore(PropertyToID(name), (Vector4)value);
+        public static void SetGlobalColor(int nameID, Color value) => SetGlobalVectorCore(nameID, (Vector4)value);
+        public static void SetGlobalTexture(string name, Texture value) => SetGlobalTextureCore(PropertyToID(name), value);
+        public static void SetGlobalTexture(int nameID, Texture value) => SetGlobalTextureCore(nameID, value);
 
         /// <summary>A global render texture element (CommandBuffer.SetGlobalTexture's): an element
         /// the texture lacks binds the gray default texture (Unbound.Runtime.TextureElements).</summary>
@@ -1010,14 +1047,14 @@ namespace UnityEngine
         {
             if (element == UnityEngine.Rendering.RenderTextureSubElement.Default || value == null)
             {
-                SetGlobal(nameID, value);
+                SetGlobalTextureCore(nameID, value);
                 return;
             }
             s_Globals[nameID] = value;
             var name = IdToName(nameID);
             if (name != null) GfxStream.GlobalTexture(name, TextureElements.GlobalHandle(value, element));
         }
-        public static void SetGlobalMatrix(string name, Matrix4x4 value) => SetGlobal(PropertyToID(name), value);
+        public static void SetGlobalMatrix(string name, Matrix4x4 value) => SetGlobalMatrixCore(PropertyToID(name), value);
 
         public static void SetGlobalBuffer(int nameID, ComputeBuffer value) => SetGlobalBuffer(nameID, value?.Handle ?? 0, value);
         public static void SetGlobalBuffer(string name, ComputeBuffer value) => SetGlobalBuffer(PropertyToID(name), value);
@@ -1049,23 +1086,82 @@ namespace UnityEngine
             var name = IdToName(nameID);
             if (name != null) GfxStream.GlobalBuffer(name, handle);
         }
-        public static void SetGlobalMatrix(int nameID, Matrix4x4 value) => SetGlobal(nameID, value);
-        public static void SetGlobalFloatArray(string name, float[] values) => SetGlobalArray(PropertyToID(name), values);
-        public static void SetGlobalFloatArray(int nameID, float[] values) => SetGlobalArray(nameID, values);
-        public static void SetGlobalVectorArray(string name, Vector4[] values) => SetGlobalArray(PropertyToID(name), values);
-        public static void SetGlobalVectorArray(int nameID, Vector4[] values) => SetGlobalArray(nameID, values);
-        public static void SetGlobalMatrixArray(string name, Matrix4x4[] values) => SetGlobalArray(PropertyToID(name), values);
-        public static void SetGlobalMatrixArray(int nameID, Matrix4x4[] values) => SetGlobalArray(nameID, values);
+        public static void SetGlobalMatrix(int nameID, Matrix4x4 value) => SetGlobalMatrixCore(nameID, value);
 
-        /// <summary>A global array (Unity keeps a copy: later changes to the array do not apply).</summary>
-        static void SetGlobalArray(int nameID, Array values)
+        static readonly Dictionary<int, float[]> s_GlobalArrayFloats = new Dictionary<int, float[]>();
+
+        internal static void ClearGlobalArrayPool() => s_GlobalArrayFloats.Clear();
+
+        static float[] GlobalFloatScratch(int nameID, int floatCount)
+        {
+            if (!s_GlobalArrayFloats.TryGetValue(nameID, out var buf) || buf.Length != floatCount)
+                s_GlobalArrayFloats[nameID] = buf = new float[floatCount];
+            return buf;
+        }
+
+        public static void SetGlobalFloatArray(string name, float[] values) => SetGlobalFloatArray(PropertyToID(name), values);
+        public static void SetGlobalFloatArray(int nameID, float[] values)
         {
             if (values == null) throw new ArgumentNullException(nameof(values));
             if (values.Length == 0) throw new ArgumentException("Zero-sized array is not allowed.");
-            var copy = (Array)values.Clone();
-            s_Globals[nameID] = copy;
+            if (s_Globals.TryGetValue(nameID, out var held) && held is float[] copy && copy.Length == values.Length)
+                Array.Copy(values, copy, values.Length);
+            else
+            {
+                copy = (float[])values.Clone();
+                s_Globals[nameID] = copy;
+            }
             var name = IdToName(nameID);
-            if (name != null && GfxStream.ArrayData(copy, out var components, out var data)) GfxStream.GlobalArray(name, components, data);
+            if (name != null) GfxStream.GlobalArray(name, 1, copy);
+        }
+
+        public static void SetGlobalVectorArray(string name, Vector4[] values) => SetGlobalVectorArray(PropertyToID(name), values);
+        public static void SetGlobalVectorArray(int nameID, Vector4[] values)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            if (values.Length == 0) throw new ArgumentException("Zero-sized array is not allowed.");
+            if (s_Globals.TryGetValue(nameID, out var held) && held is Vector4[] copy && copy.Length == values.Length)
+                Array.Copy(values, copy, values.Length);
+            else
+            {
+                copy = (Vector4[])values.Clone();
+                s_Globals[nameID] = copy;
+            }
+            var name = IdToName(nameID);
+            if (name == null) return;
+            var floats = GlobalFloatScratch(nameID, copy.Length * 4);
+            for (int i = 0; i < copy.Length; i++)
+            {
+                int j = i * 4;
+                floats[j] = copy[i].x;
+                floats[j + 1] = copy[i].y;
+                floats[j + 2] = copy[i].z;
+                floats[j + 3] = copy[i].w;
+            }
+            GfxStream.GlobalArray(name, 4, floats);
+        }
+
+        public static void SetGlobalMatrixArray(string name, Matrix4x4[] values) => SetGlobalMatrixArray(PropertyToID(name), values);
+        public static void SetGlobalMatrixArray(int nameID, Matrix4x4[] values)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            if (values.Length == 0) throw new ArgumentException("Zero-sized array is not allowed.");
+            if (s_Globals.TryGetValue(nameID, out var held) && held is Matrix4x4[] copy && copy.Length == values.Length)
+                Array.Copy(values, copy, values.Length);
+            else
+            {
+                copy = (Matrix4x4[])values.Clone();
+                s_Globals[nameID] = copy;
+            }
+            var name = IdToName(nameID);
+            if (name == null) return;
+            var floats = GlobalFloatScratch(nameID, copy.Length * 16);
+            for (int i = 0; i < copy.Length; i++)
+            {
+                int j = i * 16;
+                for (int k = 0; k < 16; k++) floats[j + k] = copy[i][k];
+            }
+            GfxStream.GlobalArray(name, 16, floats);
         }
 
         public static float GetGlobalFloat(string name) => GetGlobalFloat(PropertyToID(name));

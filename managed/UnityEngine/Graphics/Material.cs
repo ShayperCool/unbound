@@ -36,6 +36,8 @@ namespace UnityEngine
             internal Vector2 Offset;
             /// <summary>The renderer has the destroyed-texture stand-in for it (Material.Sync).</summary>
             internal bool SentDestroyed;
+            /// <summary>The last GPU handle sent for this slot by <see cref="Sync"/> (0: none/unsynced).</summary>
+            internal ulong SentHandle;
             /// <summary>The reference the material's data holds when it names no texture that loads
             /// (a GUID no asset has, an object its file lacks): kept as it was until a texture is
             /// set, as the Editor saves it (matches the Unity 6000.0.71f1 Editor,
@@ -534,6 +536,21 @@ namespace UnityEngine
             m_Version++;
             ObjectDispatch.Changed(this);
         }
+
+        /// <summary>Marks a write that left the synced GPU material packet bit-identical (preserves
+        /// version, asset dirtying and dispatcher notifications without forcing a redundant GPU upload).</summary>
+        void MarkUnchangedGpu(bool markAssetDirty)
+        {
+            m_Version++;
+            ObjectDispatch.Changed(this);
+            if (markAssetDirty && IsPersistentAsset) UnityEditor.EditorUtility.SetDirty(this);
+        }
+
+        static bool SameMatrixBits(in Matrix4x4 a, in Matrix4x4 b) =>
+            FloatBits.Same(a.m00, b.m00) && FloatBits.Same(a.m01, b.m01) && FloatBits.Same(a.m02, b.m02) && FloatBits.Same(a.m03, b.m03)
+            && FloatBits.Same(a.m10, b.m10) && FloatBits.Same(a.m11, b.m11) && FloatBits.Same(a.m12, b.m12) && FloatBits.Same(a.m13, b.m13)
+            && FloatBits.Same(a.m20, b.m20) && FloatBits.Same(a.m21, b.m21) && FloatBits.Same(a.m22, b.m22) && FloatBits.Same(a.m23, b.m23)
+            && FloatBits.Same(a.m30, b.m30) && FloatBits.Same(a.m31, b.m31) && FloatBits.Same(a.m32, b.m32) && FloatBits.Same(a.m33, b.m33);
 
         /// <summary>Counts changes, for copies made from this material (property blocks).</summary>
         internal int m_Version { get => m_State.m_Version; set => m_State.m_Version = value; }
@@ -1780,6 +1797,7 @@ namespace UnityEngine
             bool same = m_Floats.TryGetValue(nameID, out var held) && held == value && !m_RawBindings.Contains(nameID)
                 && m_State.m_ValidatedFloats?.ContainsKey(nameID) != true
                 && (m_Parent == null || m_Own?.Contains(nameID) == true);
+            bool gpuSame = same && FloatBits.Same(held, value) && PendingEditorValidation == PendingValidation.None && !m_Dirty && m_Handle != 0;
             m_RawBindings.Remove(nameID);
             m_Floats[nameID] = value;
             RecordProfilerPropertyWrite(nameID, ShaderProfilerPropertyType.Float);
@@ -1797,7 +1815,8 @@ namespace UnityEngine
                     (m_State.m_ValidatedFloats ??= new Dictionary<int, (float, float)>())[nameID] = (value, validated);
                 m_Floats[nameID] = value;
             }
-            if (same) MarkChanged();
+            if (gpuSame) MarkUnchangedGpu(markAssetDirty: false);
+            else if (same) MarkChanged();
             else MarkDirty();
         }
 
@@ -1825,10 +1844,14 @@ namespace UnityEngine
         public void SetInteger(int nameID, int value)
         {
             TouchSheet();
+            bool gpuSame = !m_Dirty && m_Handle != 0 && PendingEditorValidation == PendingValidation.None
+                && (m_Parent == null || m_Own?.Contains(nameID) == true)
+                && m_Ints.TryGetValue(nameID, out var held) && held == value;
             m_Ints[nameID] = value;
             RecordProfilerPropertyWrite(nameID, ShaderProfilerPropertyType.Int);
             ScriptSet(nameID);
-            MarkDirty();
+            if (gpuSame) MarkUnchangedGpu(markAssetDirty: true);
+            else MarkDirty();
         }
 
         public int GetInteger(string name) => GetInteger(Shader.PropertyToID(name));
@@ -1853,21 +1876,35 @@ namespace UnityEngine
             TouchSheet(validateDeferred: false);
             if (ScaleOffsetOf(nameID, out var texture))
             {
-                var slot = Slot(texture);
-                slot.Scale = new Vector2(value.x, value.y);
-                slot.Offset = new Vector2(value.z, value.w);
+                var scale = new Vector2(value.x, value.y);
+                var offset = new Vector2(value.z, value.w);
+                TextureSlot existingSlot = null;
+                bool stSame = !m_Dirty && m_Handle != 0 && PendingEditorValidation == PendingValidation.None
+                    && (m_Parent == null || m_Own?.Contains(texture) == true)
+                    && m_Textures.TryGetValue(texture, out existingSlot)
+                    && FloatBits.Same(existingSlot.Scale, scale) && FloatBits.Same(existingSlot.Offset, offset);
+                var slot = existingSlot ?? Slot(texture);
+                slot.Scale = scale;
+                slot.Offset = offset;
                 RecordProfilerTextureWrite(texture);
                 ValidateDeferredEditor();
-                MarkDirty();
+                if (stSame) MarkUnchangedGpu(markAssetDirty: true);
+                else MarkDirty();
                 return;
             }
+            bool gpuSame = !m_Dirty && m_Handle != 0 && PendingEditorValidation == PendingValidation.None
+                && (m_Parent == null || m_Own?.Contains(nameID) == true)
+                && !m_RawBindings.Contains(nameID)
+                && m_VectorsAfterTexture.Contains(nameID)
+                && m_Vectors.TryGetValue(nameID, out var held) && FloatBits.Same(held, value);
             m_RawBindings.Remove(nameID);
             m_Vectors[nameID] = value;
             m_VectorsAfterTexture.Add(nameID);
             RecordProfilerPropertyWrite(nameID, ShaderProfilerPropertyType.Vector);
             ScriptSet(nameID);
             ValidateDeferredEditor();
-            MarkDirty();
+            if (gpuSame) MarkUnchangedGpu(markAssetDirty: true);
+            else MarkDirty();
         }
 
         public Vector4 GetVector(string name) => GetVector(Shader.PropertyToID(name));
@@ -1895,10 +1932,14 @@ namespace UnityEngine
         public void SetMatrix(int nameID, Matrix4x4 value)
         {
             TouchSheet();
+            bool gpuSame = !m_Dirty && m_Handle != 0 && PendingEditorValidation == PendingValidation.None
+                && (m_Parent == null || m_Own?.Contains(nameID) == true)
+                && m_Matrices.TryGetValue(nameID, out var held) && SameMatrixBits(held, value);
             m_Matrices[nameID] = value;
             RecordProfilerPropertyWrite(nameID, ShaderProfilerPropertyType.Matrix);
             ScriptSet(nameID);
-            MarkDirty();
+            if (gpuSame) MarkUnchangedGpu(markAssetDirty: true);
+            else MarkDirty();
         }
 
         public Matrix4x4 GetMatrix(string name) => GetMatrix(Shader.PropertyToID(name));
@@ -1923,17 +1964,36 @@ namespace UnityEngine
         void SetTextureElement(int nameID, Texture value, RenderTextureSubElement element, bool elementBinding, bool profileAccess = true)
         {
             TouchSheet(profileAccess, validateDeferred: false);
+            bool gpuSame = false;
+            int hdrId = HdrDecode.IdOf(nameID);
+            if (!m_Dirty && m_Handle != 0 && PendingEditorValidation == PendingValidation.None
+                && (m_Parent == null || m_Own?.Contains(nameID) == true)
+                && !m_VectorsAfterTexture.Contains(hdrId)
+                && m_Textures.TryGetValue(nameID, out var existing)
+                && ReferenceEquals(existing.Texture, value)
+                && existing.Element == element
+                && existing.ElementBinding == elementBinding
+                && existing.SentDestroyed == (value is not null && !value))
+            {
+                if (value is null)
+                    gpuSame = existing.SentHandle == 0;
+                else if (value is RenderTexture rt)
+                    gpuSame = rt.m_NativeHandle != 0 && (existing.SentHandle & ~(3UL << 62)) == rt.m_NativeHandle;
+                else
+                    gpuSame = existing.SentHandle != 0;
+            }
             var slot = Slot(nameID);
             slot.Texture = value;
             slot.Unresolved = null;
             slot.Element = element;
             slot.ElementBinding = elementBinding;
-            m_VectorsAfterTexture.Remove(HdrDecode.IdOf(nameID));
+            m_VectorsAfterTexture.Remove(hdrId);
             if (profileAccess)
                 RecordProfilerTextureWrite(nameID);
             ScriptSetTexture(nameID);
             ValidateDeferredEditor();
-            MarkDirty();
+            if (gpuSame) MarkUnchangedGpu(markAssetDirty: true);
+            else MarkDirty();
         }
 
         // The immediate blit's texture binding is a draw input. Its pass decides the scope of
@@ -2000,6 +2060,8 @@ namespace UnityEngine
             slot.ElementBinding = false;
             slot.Scale = Vector2.one;
             slot.Offset = Vector2.zero;
+            slot.SentDestroyed = false;
+            slot.SentHandle = 0;
             return slot;
         }
 
@@ -2008,10 +2070,15 @@ namespace UnityEngine
         public void SetTextureOffset(int nameID, Vector2 value)
         {
             TouchSheet();
+            TextureSlot existing = null;
+            bool gpuSame = !m_Dirty && m_Handle != 0 && PendingEditorValidation == PendingValidation.None
+                && (m_Parent == null || m_Own?.Contains(nameID) == true)
+                && m_Textures.TryGetValue(nameID, out existing) && FloatBits.Same(existing.Offset, value);
             ScriptSetScaleOffset(nameID);
-            Slot(nameID).Offset = value;
+            (existing ?? Slot(nameID)).Offset = value;
             RecordProfilerTextureWrite(nameID);
-            MarkDirty();
+            if (gpuSame) MarkUnchangedGpu(markAssetDirty: true);
+            else MarkDirty();
         }
 
         public void SetTextureScale(string name, Vector2 value) => SetTextureScale(Shader.PropertyToID(name), value);
@@ -2019,24 +2086,46 @@ namespace UnityEngine
         public void SetTextureScale(int nameID, Vector2 value)
         {
             TouchSheet();
+            TextureSlot existing = null;
+            bool gpuSame = !m_Dirty && m_Handle != 0 && PendingEditorValidation == PendingValidation.None
+                && (m_Parent == null || m_Own?.Contains(nameID) == true)
+                && m_Textures.TryGetValue(nameID, out existing) && FloatBits.Same(existing.Scale, value);
             ScriptSetScaleOffset(nameID);
-            Slot(nameID).Scale = value;
+            (existing ?? Slot(nameID)).Scale = value;
             RecordProfilerTextureWrite(nameID);
-            MarkDirty();
+            if (gpuSame) MarkUnchangedGpu(markAssetDirty: true);
+            else MarkDirty();
         }
+
+        static readonly Dictionary<int, (int BaseId, string BaseName)> s_ScaleOffsetCache = new Dictionary<int, (int, string)>();
 
         /// <summary>Whether a name is a texture property's `_ST` (its scale and offset). Measured on the
         /// 6000.0 Editor: GetVector, SetVector, HasProperty and HasVector take `_MainTex_ST` as
         /// _MainTex's scale and offset; a name without such a texture is no property.</summary>
         bool ScaleOffsetOf(int nameID, out int texture)
         {
-            texture = 0;
-            var name = Shader.IdToName(nameID);
-            if (name == null || name.Length <= 3 || !name.EndsWith("_ST", StringComparison.Ordinal)) return false;
-            var baseName = name.Substring(0, name.Length - 3);
-            texture = Shader.PropertyToID(baseName);
+            if (!s_ScaleOffsetCache.TryGetValue(nameID, out var entry))
+            {
+                var name = Shader.IdToName(nameID);
+                if (name != null && name.Length > 3 && name.EndsWith("_ST", StringComparison.Ordinal))
+                {
+                    var baseName = name.Substring(0, name.Length - 3);
+                    entry = (Shader.PropertyToID(baseName), baseName);
+                }
+                else
+                {
+                    entry = (-1, null);
+                }
+                s_ScaleOffsetCache[nameID] = entry;
+            }
+            if (entry.BaseName == null)
+            {
+                texture = 0;
+                return false;
+            }
+            texture = entry.BaseId;
             if (m_Textures.ContainsKey(texture)) return true;
-            return m_Shader != null && m_Shader.TryGetDefault(baseName, out var info) && info.Type == UnityEngine.Rendering.ShaderPropertyType.Texture;
+            return m_Shader != null && m_Shader.TryGetDefault(entry.BaseName, out var info) && info.Type == UnityEngine.Rendering.ShaderPropertyType.Texture;
         }
 
         public Vector2 GetTextureOffset(string name) => GetTextureOffset(Shader.PropertyToID(name));
@@ -2866,6 +2955,200 @@ namespace UnityEngine
         internal static ulong SentTexture(Texture texture, RenderTextureSubElement element) =>
             texture is not null && !texture ? TextureHandles.Of(TextureElements.DestroyedTexture) : TextureElements.MaterialHandle(texture, element);
 
+        sealed class SyncScratch
+        {
+            static readonly Stack<SyncScratch> s_Pool = new Stack<SyncScratch>();
+
+            internal byte[] Bytes = new byte[4096];
+            internal int ByteLength;
+            internal float[] Floats = new float[256];
+            internal int FloatLength;
+            internal MaterialPropertyPacket[] Props = new MaterialPropertyPacket[64];
+            internal int[] NameOffsets = new int[64];
+            internal int[] DataOffsets = new int[64];
+            internal int PropCount;
+
+            internal static SyncScratch Rent() => s_Pool.Count > 0 ? s_Pool.Pop() : new SyncScratch();
+
+            internal static void Return(SyncScratch s)
+            {
+                s.ByteLength = 0;
+                s.FloatLength = 0;
+                s.PropCount = 0;
+                s_Pool.Push(s);
+            }
+
+            internal static void ClearDomainState() => s_Pool.Clear();
+
+            void EnsureBytes(int extra)
+            {
+                int need = ByteLength + extra;
+                if (need <= Bytes.Length) return;
+                Array.Resize(ref Bytes, Math.Max(Bytes.Length * 2, need));
+            }
+
+            void EnsureFloats(int extra)
+            {
+                int need = FloatLength + extra;
+                if (need <= Floats.Length) return;
+                Array.Resize(ref Floats, Math.Max(Floats.Length * 2, need));
+            }
+
+            void EnsureProps()
+            {
+                if (PropCount < Props.Length) return;
+                int next = Props.Length * 2;
+                Array.Resize(ref Props, next);
+                Array.Resize(ref NameOffsets, next);
+                Array.Resize(ref DataOffsets, next);
+            }
+
+            internal (int Offset, int Length) WriteUtf8(string s)
+            {
+                int offset = ByteLength;
+                if (string.IsNullOrEmpty(s)) return (offset, 0);
+                int count = Encoding.UTF8.GetByteCount(s);
+                EnsureBytes(count);
+                Encoding.UTF8.GetBytes(s, 0, s.Length, Bytes, offset);
+                ByteLength = offset + count;
+                return (offset, count);
+            }
+
+            internal (int Offset, int Length) WriteKeywords(HashSet<string> keywords)
+            {
+                int offset = ByteLength;
+                bool first = true;
+                foreach (var kw in keywords)
+                {
+                    if (!first)
+                    {
+                        EnsureBytes(1);
+                        Bytes[ByteLength++] = (byte)' ';
+                    }
+                    first = false;
+                    if (!string.IsNullOrEmpty(kw))
+                    {
+                        int count = Encoding.UTF8.GetByteCount(kw);
+                        EnsureBytes(count);
+                        Encoding.UTF8.GetBytes(kw, 0, kw.Length, Bytes, ByteLength);
+                        ByteLength += count;
+                    }
+                }
+                return (offset, ByteLength - offset);
+            }
+
+            internal (int Offset, int Length) WritePropertyName(int id)
+            {
+                int offset = ByteLength;
+                var framed = Shader.IdToFramedUtf8(id);
+                if (framed != null && framed.Length > 4)
+                {
+                    int len = framed.Length - 4;
+                    EnsureBytes(len);
+                    Buffer.BlockCopy(framed, 4, Bytes, offset, len);
+                    ByteLength = offset + len;
+                    return (offset, len);
+                }
+                return WriteUtf8(Shader.IdToName(id) ?? "");
+            }
+
+            internal int WriteMatrix(in Matrix4x4 m)
+            {
+                int offset = FloatLength;
+                EnsureFloats(16);
+                for (int i = 0; i < 16; i++) Floats[offset + i] = m[i];
+                FloatLength = offset + 16;
+                return offset;
+            }
+
+            internal int WriteArray(object value, out int components, out int length)
+            {
+                switch (value)
+                {
+                    case float[] fs:
+                    {
+                        components = 1;
+                        length = fs.Length;
+                        int offset = FloatLength;
+                        EnsureFloats(length);
+                        Array.Copy(fs, 0, Floats, offset, length);
+                        FloatLength = offset + length;
+                        return offset;
+                    }
+                    case Vector4[] vs:
+                    {
+                        components = 4;
+                        length = vs.Length * 4;
+                        int offset = FloatLength;
+                        EnsureFloats(length);
+                        for (int i = 0; i < vs.Length; i++)
+                        {
+                            int j = offset + i * 4;
+                            Floats[j] = vs[i].x;
+                            Floats[j + 1] = vs[i].y;
+                            Floats[j + 2] = vs[i].z;
+                            Floats[j + 3] = vs[i].w;
+                        }
+                        FloatLength = offset + length;
+                        return offset;
+                    }
+                    case Matrix4x4[] ms:
+                    {
+                        components = 16;
+                        length = ms.Length * 16;
+                        int offset = FloatLength;
+                        EnsureFloats(length);
+                        for (int i = 0; i < ms.Length; i++)
+                        {
+                            int j = offset + i * 16;
+                            for (int k = 0; k < 16; k++) Floats[j + k] = ms[i][k];
+                        }
+                        FloatLength = offset + length;
+                        return offset;
+                    }
+                    default:
+                        components = 0;
+                        length = 0;
+                        return -1;
+                }
+            }
+
+            internal void AddProp(int id, int kind, Vector4 value, ulong texture, Vector4 st, int dataOffset = -1, int dataLength = 0, int components = 0)
+            {
+                var (nameOffset, nameLen) = WritePropertyName(id);
+                EnsureProps();
+                int idx = PropCount++;
+                NameOffsets[idx] = nameOffset;
+                DataOffsets[idx] = dataOffset;
+                Props[idx] = new MaterialPropertyPacket
+                {
+                    Kind = kind,
+                    Value = value,
+                    Texture = texture,
+                    TextureST = st,
+                    NameLength = nameLen,
+                    DataLength = dataLength,
+                    Components = components,
+                };
+            }
+        }
+
+        internal static void ClearSyncPool()
+        {
+            SyncScratch.ClearDomainState();
+            s_ScaleOffsetCache.Clear();
+        }
+
+        bool ConvertsPropertyFast(int id, bool linear, ShaderPassInfo bindings)
+        {
+            if (!linear || m_RawBindings.Contains(id)) return false;
+            if (bindings != null && bindings.Found && bindings.ColorProperties != null)
+                return bindings.ColorProperties.Contains(Shader.IdToName(id) ?? "");
+            var p = m_Shader?.PropertyById(id);
+            return p != null && ((p.Flags & ShaderPropertyFlags.Gamma) != 0 ||
+                (p.Type == ShaderPropertyType.Color && (p.Flags & ShaderPropertyFlags.HDR) == 0));
+        }
+
         internal unsafe ulong Sync(bool profileDraw = true)
         {
             ValidateDeferredEditorForDraw();
@@ -2890,82 +3173,75 @@ namespace UnityEngine
             if (!m_Dirty) return m_Handle;
             m_Dirty = false;
             m_SentShader = m_Shader != null ? m_Shader.DrawnName : "Hidden/InternalErrorShader";
-            var name = Encoding.UTF8.GetBytes(m_SentShader);
-            var keywords = Encoding.UTF8.GetBytes(string.Join(" ", m_Keywords));
-            var names = new List<byte[]>();
-            var props = new List<MaterialPropertyPacket>();
-            var data = new List<float[]>();
-            void Add(int id, int kind, Vector4 value, ulong texture, Vector4 st, float[] values = null, int components = 0)
-            {
-                var n = Encoding.UTF8.GetBytes(Shader.IdToName(id) ?? "");
-                names.Add(n);
-                data.Add(values);
-                props.Add(new MaterialPropertyPacket { Kind = kind, Value = value, Texture = texture, TextureST = st, NameLength = n.Length, DataLength = values?.Length ?? 0, Components = components });
-            }
-            foreach (var p in m_Floats)
-                Add(p.Key, 0, new Vector4(ConvertsProperty(p.Key) ? Mathf.GammaToLinearSpace(p.Value) : p.Value, 0, 0, 0), 0, default);
-            foreach (var p in m_Ints) Add(p.Key, 3, new Vector4(p.Value, 0, 0, 0), 0, default);
-            // `<name>_HDR` of every texture property: the texture's decode values, which Unity sets
-            // with the texture, unless a vector of that name was set after it (matches the Unity
-            // 6000.0.71f1 Editor, tests/projects/lightmapencoding material/* and precedence/*).
-            foreach (var p in m_Textures) HdrDecode.IdOf(p.Key);
-            foreach (var p in m_Vectors)
-            {
-                if (TextureDecodeWins(p.Key)) continue;
-                Add(p.Key, 1, ConvertsProperty(p.Key) ? (Vector4)((Color)p.Value).linear : p.Value, 0, default);
-            }
-            foreach (var p in m_Textures)
-            {
-                p.Value.SentDestroyed = p.Value.Texture is not null && !p.Value.Texture;
-                Add(p.Key, 2, default, SentTexture(p.Value.Texture, p.Value.Element), new Vector4(p.Value.Scale.x, p.Value.Scale.y, p.Value.Offset.x, p.Value.Offset.y));
-                int hdr = HdrDecode.IdOf(p.Key);
-                if (TextureDecodeWins(hdr) || !m_Vectors.ContainsKey(hdr)) Add(hdr, 1, (Vector4)HdrDecode.Of(p.Value.Texture), 0, default);
-            }
-            foreach (var p in m_Buffers) Add(p.Key, 5, default, BufferHandle(p.Value), default);
-            foreach (var p in m_Matrices)
-            {
-                var m = new float[16];
-                for (int i = 0; i < 16; i++) m[i] = p.Value[i];
-                Add(p.Key, 4, default, 0, default, m, 16);
-            }
-            foreach (var p in m_Arrays)
-                if (GfxStream.ArrayData(p.Value, out var components, out var floats)) Add(p.Key, 6, default, 0, default, floats, (int)components);
-            var pinned = new System.Runtime.InteropServices.GCHandle[names.Count];
-            var pinnedData = new System.Runtime.InteropServices.GCHandle[names.Count];
+            bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
+            var bindings = linear ? ShaderPassInfo.Of(m_Shader) : null;
+            var scratch = SyncScratch.Rent();
             try
             {
-                var array = props.ToArray();
-                for (int i = 0; i < names.Count; i++)
+                var (shaderOffset, shaderLen) = scratch.WriteUtf8(m_SentShader);
+                var (kwOffset, kwLen) = scratch.WriteKeywords(m_Keywords);
+                foreach (var p in m_Floats)
+                    scratch.AddProp(p.Key, 0, new Vector4(ConvertsPropertyFast(p.Key, linear, bindings) ? Mathf.GammaToLinearSpace(p.Value) : p.Value, 0, 0, 0), 0, default);
+                foreach (var p in m_Ints)
+                    scratch.AddProp(p.Key, 3, new Vector4(p.Value, 0, 0, 0), 0, default);
+                // `<name>_HDR` of every texture property: the texture's decode values, which Unity sets
+                // with the texture, unless a vector of that name was set after it (matches the Unity
+                // 6000.0.71f1 Editor, tests/projects/lightmapencoding material/* and precedence/*).
+                foreach (var p in m_Textures) HdrDecode.IdOf(p.Key);
+                foreach (var p in m_Vectors)
                 {
-                    pinned[i] = System.Runtime.InteropServices.GCHandle.Alloc(names[i], System.Runtime.InteropServices.GCHandleType.Pinned);
-                    array[i].Name = (byte*)pinned[i].AddrOfPinnedObject();
-                    if (data[i] != null)
-                    {
-                        pinnedData[i] = System.Runtime.InteropServices.GCHandle.Alloc(data[i], System.Runtime.InteropServices.GCHandleType.Pinned);
-                        array[i].Data = (float*)pinnedData[i].AddrOfPinnedObject();
-                    }
+                    if (TextureDecodeWins(p.Key)) continue;
+                    scratch.AddProp(p.Key, 1, ConvertsPropertyFast(p.Key, linear, bindings) ? (Vector4)((Color)p.Value).linear : p.Value, 0, default);
                 }
-                fixed (byte* n = name)
-                fixed (byte* k = keywords)
-                fixed (MaterialPropertyPacket* p = array)
+                foreach (var p in m_Textures)
                 {
+                    p.Value.SentDestroyed = p.Value.Texture is not null && !p.Value.Texture;
+                    ulong texHandle = SentTexture(p.Value.Texture, p.Value.Element);
+                    p.Value.SentHandle = texHandle;
+                    scratch.AddProp(p.Key, 2, default, texHandle, new Vector4(p.Value.Scale.x, p.Value.Scale.y, p.Value.Offset.x, p.Value.Offset.y));
+                    int hdr = HdrDecode.IdOf(p.Key);
+                    if (TextureDecodeWins(hdr) || !m_Vectors.ContainsKey(hdr))
+                        scratch.AddProp(hdr, 1, (Vector4)HdrDecode.Of(p.Value.Texture), 0, default);
+                }
+                foreach (var p in m_Buffers)
+                    scratch.AddProp(p.Key, 5, default, BufferHandle(p.Value), default);
+                foreach (var p in m_Matrices)
+                {
+                    int dataOffset = scratch.WriteMatrix(p.Value);
+                    scratch.AddProp(p.Key, 4, default, 0, default, dataOffset, 16, 16);
+                }
+                foreach (var p in m_Arrays)
+                {
+                    int dataOffset = scratch.WriteArray(p.Value, out int components, out int length);
+                    if (dataOffset >= 0) scratch.AddProp(p.Key, 6, default, 0, default, dataOffset, length, components);
+                }
+                int count = scratch.PropCount;
+                fixed (byte* b = scratch.Bytes)
+                fixed (float* f = scratch.Floats)
+                fixed (MaterialPropertyPacket* p = scratch.Props)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        p[i].Name = b + scratch.NameOffsets[i];
+                        int dOff = scratch.DataOffsets[i];
+                        p[i].Data = dOff >= 0 ? f + dOff : null;
+                    }
                     var packet = new MaterialPacket
                     {
-                        ShaderName = n,
-                        ShaderNameLength = name.Length,
+                        ShaderName = b + shaderOffset,
+                        ShaderNameLength = shaderLen,
                         RenderQueue = renderQueue,
-                        Keywords = k,
-                        KeywordsLength = keywords.Length,
-                        PropertyCount = array.Length,
-                        Properties = p,
+                        Keywords = b + kwOffset,
+                        KeywordsLength = kwLen,
+                        PropertyCount = count,
+                        Properties = count > 0 ? p : null,
                     };
                     Native.UpdateMaterial(m_Handle, &packet);
                 }
             }
             finally
             {
-                foreach (var h in pinned) if (h.IsAllocated) h.Free();
-                foreach (var h in pinnedData) if (h.IsAllocated) h.Free();
+                SyncScratch.Return(scratch);
             }
             return m_Handle;
         }
