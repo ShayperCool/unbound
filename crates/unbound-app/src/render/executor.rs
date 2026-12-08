@@ -398,6 +398,19 @@ fn scan_draw_properties(properties: &[(String, owned::PropertyValue)]) -> DrawPr
     }
 }
 
+/// Fast-path cached group-1 texture bind group on [`GpuMaterial`] for draws without per-draw
+/// texture overrides or renderer `_MainTex` overrides when every slot takes the pure color path.
+struct FastTextureBindGroup {
+    space: i32,
+    globals_revision: u64,
+    texture_group_epoch: u64,
+    target_generation: u64,
+    pending_batch: u64,
+    last_frame: u64,
+    bound_handles: Vec<u64>,
+    bg: wgpu::BindGroup,
+}
+
 struct GpuMaterial {
     /// Shared: each draw holds it while it is planned (a copy per draw cost more than drawing).
     resolved: Arc<ResolvedMaterial>,
@@ -409,6 +422,9 @@ struct GpuMaterial {
     tagged_passes: Option<(u64, Vec<usize>)>,
     /// Precomputed per-slot texture plans per compiled program id.
     texture_plans: rustc_hash::FxHashMap<u32, Arc<MaterialTexturePlan>>,
+    /// Per-program fast texture bind group cache avoiding per-slot texture/global lookups on
+    /// repeated material draws with identical global/texture/target state.
+    fast_texture_bgs: rustc_hash::FxHashMap<u32, FastTextureBindGroup>,
     /// The program variant (and whether it is the error shader's) per (pass, global keyword
     /// set, linear colour space, standalone mesh replay).
     /// By pass, keyword set, color space, instancing mode ([`InstancingMode`]), whether the
@@ -441,6 +457,7 @@ impl GpuMaterial {
             declares_main_tex,
             tagged_passes: None,
             texture_plans: Default::default(),
+            fast_texture_bgs: Default::default(),
             variants: Default::default(),
             blocks: Default::default(),
         }
@@ -1588,6 +1605,13 @@ pub struct UnityRenderer {
     pass_indices_scratch: Vec<(usize, u8)>,
     /// The pass writing a counter at a byte offset that is not a multiple of 4.
     unaligned_count: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
+    /// Monotonic epoch bumped on any texture/sampler/anisotropy/eviction change invalidating
+    /// material fast-path texture bind groups.
+    texture_group_epoch: u64,
+    /// Monotonic counter bumped whenever the active render target changes (`drawn_into` check).
+    target_generation: u64,
+    /// Monotonic counter bumped on each `reset_pending_batch` for once-per-batch texture marking.
+    batch_id: u64,
     generation: u64,
     draw_buffer: Option<wgpu::Buffer>,
     /// Monotonic generation incremented whenever `draw_buffer` is allocated or resized.
@@ -1605,6 +1629,8 @@ pub struct UnityRenderer {
     screen_size: (u32, u32),
     /// The screen has been drawn into this frame.
     screen_touched: bool,
+    /// The current unflushed pending batch contains a pass targeting the screen.
+    screen_in_pending_batch: bool,
     frame_number: u64,
     color_space: i32,
     /// Pipeline-level default `unity_RenderingLayer.x` bitmask (`0` Built-in RP, `1` SRP).
@@ -1769,6 +1795,9 @@ impl UnityRenderer {
             planned_scratch: Vec::new(),
             pass_indices_scratch: Vec::new(),
             unaligned_count: None,
+            texture_group_epoch: 1,
+            target_generation: 1,
+            batch_id: 1,
             generation: 1,
             draw_buffer: None,
             draw_buffer_gen: 0,
@@ -1781,6 +1810,7 @@ impl UnityRenderer {
             screen_slot: 0,
             screen_size: (1, 1),
             screen_touched: false,
+            screen_in_pending_batch: false,
             frame_number: 0,
             color_space: 0,
             default_rendering_layer: 1,
@@ -2046,6 +2076,8 @@ impl UnityRenderer {
     }
 
     fn reset_pending_batch(&mut self) {
+        self.batch_id = self.batch_id.wrapping_add(1).max(1);
+        self.screen_in_pending_batch = false;
         self.uniforms.clear();
         self.white_draw_uniform = None;
         self.draw_color_uniforms.clear();
@@ -2384,11 +2416,16 @@ impl UnityRenderer {
 
     /// Drops cached program texture bind groups referencing `handle`.
     fn evict_texture_groups(&mut self, handle: u64) {
+        self.texture_group_epoch = self.texture_group_epoch.wrapping_add(1).max(1);
         self.program_texture_groups.retain(|key, _| {
             !key.slots
                 .iter()
                 .any(|slot| handle::split(slot.raw).0 == handle)
         });
+        for mat in self.materials.values_mut() {
+            mat.fast_texture_bgs
+                .retain(|_, entry| !entry.bound_handles.contains(&handle));
+        }
         self.program_buffer_groups.retain(|key, _| {
             !key.slots
                 .iter()
@@ -3020,6 +3057,24 @@ impl UnityRenderer {
         has_texture_override: bool,
         main_override: u64,
     ) -> Option<wgpu::BindGroup> {
+        if !has_texture_override
+            && main_override == 0
+            && let Some(mat) = self.materials.get_mut(&handle)
+            && let Some(fast) = mat.fast_texture_bgs.get_mut(&id)
+            && fast.space == space
+            && fast.globals_revision == self.globals_revision
+            && fast.texture_group_epoch == self.texture_group_epoch
+            && fast.target_generation == self.target_generation
+        {
+            fast.last_frame = self.frame_number;
+            if fast.pending_batch != self.batch_id {
+                fast.pending_batch = self.batch_id;
+                for &h in &fast.bound_handles {
+                    self.pending_texture_handles.insert(h);
+                }
+            }
+            return Some(fast.bg.clone());
+        }
         let program = self.compiled.program(id).clone();
         let plan = {
             let mat = self.materials.get_mut(&handle)?;
@@ -3046,6 +3101,7 @@ impl UnityRenderer {
 
         self.texture_slot_scratch.clear();
         let mut cached = !plan.any_uncacheable;
+        let mut all_pure_fast = !plan.any_uncacheable && !has_overrides && main_override == 0;
         for (k, entry) in plan.slots.iter().enumerate() {
             let mut raw_h = entry.material_handle;
             if has_overrides {
@@ -3097,6 +3153,7 @@ impl UnityRenderer {
             {
                 if self.drawn_into_entry(base, t) {
                     cached = false;
+                    all_pure_fast = false;
                 }
                 self.texture_slot_scratch.push(TextureSlotKey {
                     raw: raw_h,
@@ -3105,6 +3162,7 @@ impl UnityRenderer {
                 });
                 continue;
             }
+            all_pure_fast = false;
 
             let name = &program.textures[k];
             // A handle may name the texture's depth element (render protocol 6): its view comes
@@ -3176,7 +3234,33 @@ impl UnityRenderer {
             };
             if let Some((last_frame, bg)) = self.program_texture_groups.get_mut(&lookup) {
                 *last_frame = self.frame_number;
-                return Some(bg.clone());
+                let bg = bg.clone();
+                if all_pure_fast && let Some(mat) = self.materials.get_mut(&handle) {
+                    let mut bound_handles: Vec<u64> = self
+                        .texture_slot_scratch
+                        .iter()
+                        .filter_map(|s| {
+                            let plain = handle::split(s.raw).0;
+                            (plain != 0).then_some(plain)
+                        })
+                        .collect();
+                    bound_handles.sort_unstable();
+                    bound_handles.dedup();
+                    mat.fast_texture_bgs.insert(
+                        id,
+                        FastTextureBindGroup {
+                            space,
+                            globals_revision: self.globals_revision,
+                            texture_group_epoch: self.texture_group_epoch,
+                            target_generation: self.target_generation,
+                            pending_batch: self.batch_id,
+                            last_frame: self.frame_number,
+                            bound_handles,
+                            bg: bg.clone(),
+                        },
+                    );
+                }
+                return Some(bg);
             }
         }
 
@@ -3487,6 +3571,30 @@ impl UnityRenderer {
         });
 
         if cached {
+            if all_pure_fast && let Some(mat) = self.materials.get_mut(&handle) {
+                let mut bound_handles: Vec<u64> = slot_keys
+                    .iter()
+                    .filter_map(|s| {
+                        let plain = handle::split(s.raw).0;
+                        (plain != 0).then_some(plain)
+                    })
+                    .collect();
+                bound_handles.sort_unstable();
+                bound_handles.dedup();
+                mat.fast_texture_bgs.insert(
+                    id,
+                    FastTextureBindGroup {
+                        space,
+                        globals_revision: self.globals_revision,
+                        texture_group_epoch: self.texture_group_epoch,
+                        target_generation: self.target_generation,
+                        pending_batch: self.batch_id,
+                        last_frame: self.frame_number,
+                        bound_handles,
+                        bg: bg.clone(),
+                    },
+                );
+            }
             self.program_texture_groups.insert(
                 TextureGroupKey {
                     program: id,
@@ -4961,6 +5069,7 @@ impl UnityRenderer {
                 }
             }
             self.screen_touched = true;
+            self.screen_in_pending_batch = true;
         }
         pass
     }
@@ -5033,8 +5142,8 @@ impl UnityRenderer {
                         // Coalesce offscreen pre-BeginFrame work (compute dispatches, buffer
                         // writes, offscreen copies) into this frame's single CommandEncoder and
                         // queue submission. Only flush here if an unended prior frame already
-                        // touched the screen or the pending batch budget was reached.
-                        if self.screen_touched || self.exceeds_pending_budget(&passes) {
+                        // touched the screen in the pending batch or the batch budget was reached.
+                        if self.screen_in_pending_batch || self.exceeds_pending_budget(&passes) {
                             self.flush_ops(&mut passes, &mut open, &mut depth_mark);
                         } else if !passes.is_empty() {
                             self.switch_msaa_targets(Default::default(), &mut passes);
@@ -5075,7 +5184,14 @@ impl UnityRenderer {
                             .retain(|_, (last, _)| *last >= cutoff);
                         self.program_buffer_groups
                             .retain(|_, (last, _)| *last >= cutoff);
+                        if self.frame_number % 60 == 0 {
+                            for mat in self.materials.values_mut() {
+                                mat.fast_texture_bgs
+                                    .retain(|_, entry| entry.last_frame >= cutoff);
+                            }
+                        }
                         self.state.target = None;
+                        self.target_generation = self.target_generation.wrapping_add(1).max(1);
                         self.target_handles = (0, 0);
                         self.target_extra_handles.clear();
                         #[cfg(target_os = "macos")]
@@ -5275,6 +5391,7 @@ impl UnityRenderer {
                         self.mark_active_target_textures();
                         self.plugins.target = (mip, slice);
                         self.state.target = self.resolve_target(color, depth, mip, slice);
+                        self.target_generation = self.target_generation.wrapping_add(1).max(1);
                         // Further colors are drawn as the first is stored.
                         let stand_in = self.screen_stand_in;
                         if stand_in != 0 && color != stand_in && extra.contains(&stand_in) {
@@ -5496,7 +5613,12 @@ impl UnityRenderer {
                         if anisotropy != self.anisotropy {
                             self.anisotropy = anisotropy;
                             // Cached bind groups hold samplers of the old anisotropy levels.
+                            self.texture_group_epoch =
+                                self.texture_group_epoch.wrapping_add(1).max(1);
                             self.program_texture_groups.clear();
+                            for mat in self.materials.values_mut() {
+                                mat.fast_texture_bgs.clear();
+                            }
                             for texture in
                                 self.textures.values_mut().chain(self.defaults.values_mut())
                             {
@@ -6390,7 +6512,6 @@ impl UnityRenderer {
         shape: DrawShape,
         planned: &mut Vec<Planned>,
     ) -> Option<[f32; 4]> {
-        let device = self.device.clone();
         let space = self.color_space;
         let (tw, th) = (target.width, target.height);
         let Some(material) = self.materials.get(&draw.material) else {
@@ -6402,13 +6523,27 @@ impl UnityRenderer {
         let resolved = material.resolved.clone();
         let mat_main_tex_handle = material.main_tex_handle;
         let mat_declares_main_tex = material.declares_main_tex;
+        let mut pass_indices = std::mem::take(&mut self.pass_indices_scratch);
+        pass_indices.clear();
+        let mut tagged_passes_hit = false;
+        if draw.pass == -3
+            && let Some((cached_gen, cached_indices)) = material.tagged_passes.as_ref()
+            && *cached_gen == self.pass_tags_gen
+        {
+            for &i in cached_indices {
+                pass_indices.push((i, 1));
+            }
+            tagged_passes_hit = true;
+        }
         let Some(mesh) = self.meshes.get(&draw.mesh) else {
+            self.pass_indices_scratch = pass_indices;
             self.warn_once(format!("mesh{}", draw.mesh), || {
                 format!("a draw uses unknown mesh {}; skipped", draw.mesh)
             });
             return None;
         };
         let Some(mut sub) = mesh.submeshes.get(draw.submesh.max(0) as usize).cloned() else {
+            self.pass_indices_scratch = pass_indices;
             self.warn_once(format!("sub{}/{}", draw.mesh, draw.submesh), || {
                 format!(
                     "a draw uses missing submesh {} of mesh {}; skipped",
@@ -6418,6 +6553,7 @@ impl UnityRenderer {
             return None;
         };
         if sub.count == 0 {
+            self.pass_indices_scratch = pass_indices;
             return None;
         }
         // The indices read as another topology, and only the first ones (`DrawShape`).
@@ -6428,11 +6564,12 @@ impl UnityRenderer {
             sub.count = sub.count.min(shape.count);
         }
         let (vertex, index) = (mesh.vertex.clone(), mesh.index.clone());
-        let mesh_extra = mesh.extra.clone();
+        let has_mesh_extra = mesh.extra.is_some();
         let extra_size = vertex.size() / size_of::<resources::Vertex>() as u64
             * size_of::<resources::ExtraVertex>() as u64;
         let viewport = clamp_viewport(self.state.viewport, tw, th);
         if viewport[2] <= 0.0 || viewport[3] <= 0.0 {
+            self.pass_indices_scratch = pass_indices;
             return None;
         }
         let viewport_scissor = clamp_rect(viewport, tw, th);
@@ -6441,6 +6578,7 @@ impl UnityRenderer {
             None => viewport_scissor,
         };
         if scissor[2] == 0 || scissor[3] == 0 {
+            self.pass_indices_scratch = pass_indices;
             if trace_render() {
                 tracing::info!(
                     "[trace] draw of mesh {} clipped away (scissor {scissor:?})",
@@ -6460,8 +6598,6 @@ impl UnityRenderer {
         // Stored into a reusable scratch vector of `(index, source)` (0=forward, 1=all,
         // 2=explicit_all) to avoid per-draw heap allocations and `pass_tags` cloning.
         let forward = resolved.passes.len();
-        let mut pass_indices = std::mem::take(&mut self.pass_indices_scratch);
-        pass_indices.clear();
         let (explicit_all, explicit_source) = match &resolved.explicit_all {
             Some((_, all)) => (all.as_slice(), 2u8),
             None => (resolved.all.as_slice(), 1u8),
@@ -6474,17 +6610,8 @@ impl UnityRenderer {
             }
             // A renderer list's: per tag in order, the first pass with that LightMode.
             -3 => {
-                let tags_gen = self.pass_tags_gen;
-                if let Some((cached_gen, cached_indices)) = self
-                    .materials
-                    .get(&draw.material)
-                    .and_then(|m| m.tagged_passes.as_ref())
-                    && *cached_gen == tags_gen
-                {
-                    for &i in cached_indices {
-                        pass_indices.push((i, 1));
-                    }
-                } else {
+                if !tagged_passes_hit {
+                    let tags_gen = self.pass_tags_gen;
                     let mut chosen_all = Vec::new();
                     let mut errors: Vec<(usize, String)> = Vec::new();
                     for tag in &self.pass_tags {
@@ -6622,7 +6749,6 @@ impl UnityRenderer {
                 self.globals_index.refresh(&globals);
                 continue;
             }
-            let layout = self.pipelines.texture_layout.clone();
             // The pass's variant for the material's and the global keywords, chosen once per
             // keyword set (the material's cache goes with it when it changes).
             let mode = if dots.is_some() {
@@ -6668,6 +6794,7 @@ impl UnityRenderer {
             let (id, errored) = match cached {
                 Some(v) => v,
                 None => {
+                    let layout = self.pipelines.texture_layout.clone();
                     let mut keywords = resolved.material.keywords.clone();
                     keywords.extend(self.keywords.iter().cloned());
                     // The draw decides the instancing variant: a material's INSTANCING_ON
@@ -6815,7 +6942,7 @@ impl UnityRenderer {
                     determinant3(&draw.model) < 0.0
                 );
             }
-            let pipeline = match self.compiled.pipeline(&device, id, key) {
+            let pipeline = match self.compiled.pipeline(&self.device, id, key) {
                 Ok(pipeline) => pipeline,
                 Err(why) => {
                     let shader = resolved.shader.clone();
@@ -6827,9 +6954,13 @@ impl UnityRenderer {
                 }
             };
             let extra = if self.compiled.program(id).extra_vertex_inputs {
-                Some(match &mesh_extra {
-                    Some(e) => e.clone(),
-                    None => self.zero_extra(extra_size),
+                Some(if has_mesh_extra {
+                    self.meshes
+                        .get(&draw.mesh)
+                        .and_then(|m| m.extra.clone())
+                        .unwrap_or_else(|| self.zero_extra(extra_size))
+                } else {
+                    self.zero_extra(extra_size)
                 })
             } else {
                 None
