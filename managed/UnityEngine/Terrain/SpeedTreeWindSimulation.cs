@@ -1024,6 +1024,13 @@ namespace UnityEngine
         internal static Dictionary<int, object> ApplyTerrain(TerrainTreeWind instance, Material material, bool isBillboard,
             MotionVectorGenerationMode motionVectors, Dictionary<int, object> properties)
         {
+            bool owned = false;
+            return ApplyTerrain(instance, material, isBillboard, motionVectors, properties, ref owned);
+        }
+
+        internal static Dictionary<int, object> ApplyTerrain(TerrainTreeWind instance, Material material, bool isBillboard,
+            MotionVectorGenerationMode motionVectors, Dictionary<int, object> properties, ref bool owned)
+        {
             if (instance == null || instance.Asset == null) return properties;
             if (!Compat.RenderingMeasured)
             {
@@ -1061,7 +1068,7 @@ namespace UnityEngine
 
             bool withHistory = motionVectors == MotionVectorGenerationMode.Object;
             var values = wind.Constants;
-            var merged = DrawPropertyPool.Copy(properties);
+            var merged = DrawPropertyPool.EnsureMutable(properties, ref owned);
             if (asset.IsSpeedTree8)
             {
                 for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) merged[s_Ids8[i]] = values[i];
@@ -1075,6 +1082,8 @@ namespace UnityEngine
             return merged;
         }
 
+        internal static bool HasWindTrees => s_Trees.Count > 0;
+
         /// <summary>A draw's properties with the wind constants of its renderer's tree, if it has
         /// one. Standalone <see cref="BillboardRenderer"/> components do not bind SpeedTree wind in
         /// Unity 6000.0.71f1 (<c>tests/projects/speedtree7wind</c>); the previous frame's constants
@@ -1085,9 +1094,15 @@ namespace UnityEngine
 
         internal static Dictionary<int, object> Apply(Renderer renderer, Material material, Dictionary<int, object> properties)
         {
+            bool owned = false;
+            return Apply(renderer, material, properties, ref owned);
+        }
+
+        internal static Dictionary<int, object> Apply(Renderer renderer, Material material, Dictionary<int, object> properties, ref bool owned)
+        {
             if (renderer is TreeRenderer terrainTree && terrainTree.m_SpeedTreeWind != null)
                 return ApplyTerrain(terrainTree.m_SpeedTreeWind, material, terrainTree.m_IsBillboard,
-                    terrainTree.m_MotionVectorGenerationMode, properties);
+                    terrainTree.m_MotionVectorGenerationMode, properties, ref owned);
             if (Compat.RenderingMeasured && renderer is not MeshRenderer) return properties;
             if (s_Trees.Count == 0 || !s_Trees.TryGetValue(renderer.m_GameObject, out var tree)) return properties;
             var asset = tree.windAsset;
@@ -1097,7 +1112,7 @@ namespace UnityEngine
             {
                 var eight = tree.m_DrawnWithWind ? WindOf(tree, renderer, asset).Constants : s_Zero8;
                 var past = renderer.m_MotionVectorGenerationMode == MotionVectorGenerationMode.Object ? eight : s_Zero8;
-                var with8 = DrawPropertyPool.Copy(properties);
+                var with8 = DrawPropertyPool.EnsureMutable(properties, ref owned);
                 for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) with8[s_Ids8[i]] = eight[i];
                 for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) with8[s_Ids8[i]] = past[i];
                 if (tree.m_DrawnWithWind)
@@ -1110,7 +1125,7 @@ namespace UnityEngine
             var wind = WindOf(tree, renderer, asset);
             var values = tree.m_DrawnWithWind ? wind.Constants : s_Zero;
             var history = renderer.m_MotionVectorGenerationMode == MotionVectorGenerationMode.Object ? values : s_Zero;
-            var merged = DrawPropertyPool.Copy(properties);
+            var merged = DrawPropertyPool.EnsureMutable(properties, ref owned);
             for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) merged[s_Ids[i]] = values[i];
             for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) merged[s_Ids[i]] = history[i];
             return merged;

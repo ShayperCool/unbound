@@ -1611,67 +1611,84 @@ namespace Unbound.Runtime
                 bool lightmaps = (drawing.perObjectData & PerObjectData.Lightmaps) != 0;
                 bool probes = (drawing.perObjectData & PerObjectData.LightProbe) != 0;
                 bool proxyVolumes = (drawing.perObjectData & PerObjectData.LightProbeProxyVolume) != 0;
+                bool reflectionProbes = (drawing.perObjectData & (PerObjectData.ReflectionProbes | PerObjectData.ReflectionProbeData)) != 0;
                 // The probe state for the draws, taken after the collection: scripts run while it
                 // collects (OnBecameVisible of the shadow casters), none while it draws.
-                using var probeSnapshot = ReflectionProbe.PinSnapshot();
+                bool pinProbes = reflectionProbes && ReflectionProbe.HasEnabledProbes;
+                var probeSnapshot = pinProbes ? ReflectionProbe.PinSnapshot() : default;
+                var keywords = DrawKeywordTracker.Capture();
                 // Per-tag state blocks: switched between draws as their materials' tags change.
                 int block = -1;
                 Material lastPassCountMat = null;
                 int lastPassCount = 1;
-                for (int i = 0; i < count; i++)
+                bool hasOverride = overrideMaterial != null || overrideShader != null;
+                bool profileDraw = overrideMaterial == null;
+                bool isTaggedPass = pass == GfxStream.TaggedPasses;
+                bool hasTagged = tagged != null;
+                bool checkReflectionProbes = pinProbes;
+                bool checkWindTrees = SpeedTreeWindSystem.HasWindTrees;
+                bool measureDotsCrossFade = Compat.RenderingMeasured;
+                try
                 {
-                    // By reference: the draws emitted below may add to listItems (nothing does), so the
-                    // place is looked up for each draw.
-                    ref readonly var item = ref CollectionsMarshal.AsSpan(listItems)[order[i]];
-                    // The drawn material: an override's, else the renderer's.
-                    var drawn = overrideMaterial ?? (overrideShader != null ? null : item.Material);
-                    if (overrideMaterial == null && overrideShader == null && item.Material.HasDisabledPasses && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo info)
+                    var emitItems = CollectionsMarshal.AsSpan(listItems);
+                    for (int i = 0; i < count; i++)
                     {
-                        bool moving = motion && MovingObject(item);
-                        foreach (var p in TaggedPasses(item.Material, info, passTags, includeDisabled: moving))
+                        ref readonly var item = ref emitItems[order[i]];
+                        if (!hasOverride && item.Material.HasDisabledPasses && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo info)
                         {
-                            if (tagged != null) SelectTaggedState(tagged, item.Material, p, ref block);
-                            if (motion) NextDrawMotion(item);
-                            EmitDraw(item, materialHandles[i], p, lightmaps, probes, srp: true, proxyVolumes: proxyVolumes);
-                        }
-                        continue;
-                    }
-                    if (tagged != null)
-                    {
-                        // A pass tag is the drawn pass's: the list's first LightMode the material has
-                        // where the renderer picks it (several drawn passes share the first's block).
-                        int drawnPass = pass;
-                        if (tagged.PassTag && pass < 0)
-                        {
-                            // An override material's pass is its own (a negative index: no pass tag).
-                            drawnPass = -1;
-                            if (overrideMaterial == null && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo tags)
+                            bool moving = motion && MovingObject(item);
+                            foreach (var p in TaggedPasses(item.Material, info, passTags, includeDisabled: moving))
                             {
-                                var match = MatchListPasses(tags, scratch);
-                                if (match.Count > 0) drawnPass = match.FirstPass;
-                                if (match.Count > 1) WarnSharedPassTagOnce();
+                                if (hasTagged) SelectTaggedState(tagged, item.Material, p, ref block);
+                                if (motion) NextDrawMotion(item);
+                                EmitRendererListDraw(in item, materialHandles[i], p, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
+                                    measureDotsCrossFade, 1, profileDraw: true, ref keywords);
+                            }
+                            continue;
+                        }
+                        if (hasTagged)
+                        {
+                            // A pass tag is the drawn pass's: the list's first LightMode the material has
+                            // where the renderer picks it (several drawn passes share the first's block).
+                            int drawnPass = pass;
+                            if (tagged.PassTag && pass < 0)
+                            {
+                                // An override material's pass is its own (a negative index: no pass tag).
+                                drawnPass = -1;
+                                if (overrideMaterial == null && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo tags)
+                                {
+                                    var match = MatchListPasses(tags, scratch);
+                                    if (match.Count > 0) drawnPass = match.FirstPass;
+                                    if (match.Count > 1) WarnSharedPassTagOnce();
+                                }
+                            }
+                            var drawn = overrideMaterial ?? (overrideShader != null ? null : item.Material);
+                            SelectTaggedState(tagged, drawn ?? ReplacementMaterial(item.Material, overrideShader), drawnPass, ref block);
+                        }
+                        if (motion) NextDrawMotion(item);
+                        int drawnPasses;
+                        if (isTaggedPass)
+                        {
+                            if (ReferenceEquals(item.Material, lastPassCountMat))
+                                drawnPasses = lastPassCount;
+                            else
+                            {
+                                lastPassCountMat = item.Material;
+                                drawnPasses = lastPassCount = item.Material.shader?.PassInfo is { Found: true } listed
+                                    ? MatchListPasses(listed, scratch).Count : 1;
                             }
                         }
-                        SelectTaggedState(tagged, drawn ?? ReplacementMaterial(item.Material, overrideShader), drawnPass, ref block);
+                        else drawnPasses = 1;
+                        EmitRendererListDraw(in item, materialHandles[i], pass, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
+                            measureDotsCrossFade, drawnPasses, profileDraw, ref keywords);
                     }
-                    if (motion) NextDrawMotion(item);
-                    int drawnPasses;
-                    if (pass == GfxStream.TaggedPasses)
-                    {
-                        if (ReferenceEquals(item.Material, lastPassCountMat))
-                            drawnPasses = lastPassCount;
-                        else
-                        {
-                            lastPassCountMat = item.Material;
-                            drawnPasses = lastPassCount = item.Material.shader?.PassInfo is { Found: true } listed
-                                ? MatchListPasses(listed, scratch).Count : 1;
-                        }
-                    }
-                    else drawnPasses = 1;
-                    EmitDraw(item, materialHandles[i], pass, lightmaps, probes, srp: true, proxyVolumes: proxyVolumes,
-                        passes: drawnPasses, profileDraw: overrideMaterial == null);
                 }
-                if (block >= 0) GfxStream.StateOverride(null);
+                finally
+                {
+                    keywords.RestoreGlobals();
+                    if (block >= 0) GfxStream.StateOverride(null);
+                    if (pinProbes) probeSnapshot.Dispose();
+                }
             }
             finally
             {
@@ -1832,11 +1849,17 @@ namespace Unbound.Runtime
         /// this constant).</summary>
         internal static Dictionary<int, object> WithRenderingLayer(uint? renderingLayerMask, Dictionary<int, object> properties, bool srp = true)
         {
+            bool owned = false;
+            return WithRenderingLayer(renderingLayerMask, properties, ref owned, srp);
+        }
+
+        internal static Dictionary<int, object> WithRenderingLayer(uint? renderingLayerMask, Dictionary<int, object> properties, ref bool owned, bool srp = true)
+        {
             if ((!srp && Compat.RenderingMeasured) || renderingLayerMask is not uint mask) return properties;
             if (mask == DefaultRenderingLayerMask || (properties != null && properties.ContainsKey(s_RenderingLayerId))) return properties;
             if (!s_RenderingLayerValues.TryGetValue(mask, out var value))
                 s_RenderingLayerValues[mask] = value = new Vector4(BitConverter.Int32BitsToSingle((int)mask), 0f, 0f, 0f);
-            var merged = DrawPropertyPool.Copy(properties);
+            var merged = DrawPropertyPool.EnsureMutable(properties, ref owned);
             merged[s_RenderingLayerId] = value;
             return merged;
         }
@@ -1844,22 +1867,168 @@ namespace Unbound.Runtime
         /// <summary>Applies per-renderer baked lighting, probes, and wind to a draw's properties
         /// (shared by mesh-like renderers and <see cref="UnityEngine.VFX.VFXRenderer"/>).</summary>
         internal static Dictionary<int, object> ApplyRendererLighting(Renderer renderer, Material material,
-            Dictionary<int, object> properties, List<string> keywords, bool lightmaps, bool probes, bool proxyVolumes, bool srp)
+            Dictionary<int, object> properties, List<string> keywords, bool lightmaps, bool probes, bool proxyVolumes, bool srp,
+            bool reflectionProbes = true)
+        {
+            bool owned = false;
+            uint bits = 0;
+            properties = ApplyRendererLightingCore(renderer, material, properties, ref owned, ref bits, lightmaps, probes, proxyVolumes, srp,
+                reflectionProbes && ReflectionProbe.HasEnabledProbes, SpeedTreeWindSystem.HasWindTrees);
+            BakedLighting.AppendKeywordBits(bits, keywords);
+            return properties;
+        }
+
+        static Dictionary<int, object> ApplyRendererLightingCore(Renderer renderer, Material material,
+            Dictionary<int, object> properties, ref bool owned, ref uint keywordBits, bool lightmaps, bool probes, bool proxyVolumes, bool srp,
+            bool checkReflectionProbes, bool checkWindTrees)
         {
             if (IsMeshLike(renderer))
             {
                 if (lightmaps || probes)
-                    properties = BakedLighting.Apply(renderer, properties, keywords, lightmaps, probes, proxyVolumes);
+                    properties = BakedLighting.Apply(renderer, properties, ref owned, ref keywordBits, lightmaps, probes, proxyVolumes);
                 if (s_ShadowmaskLight != null)
-                    properties = BakedLighting.ApplyShadowmask(renderer, s_ShadowmaskLight, lightmaps, properties, keywords);
-                properties = ReflectionProbe.Apply(renderer, properties, srp);
-                properties = SpeedTreeWindSystem.Apply(renderer, material, properties);
+                    properties = BakedLighting.ApplyShadowmask(renderer, s_ShadowmaskLight, lightmaps, properties, ref owned, ref keywordBits);
+                if (checkReflectionProbes)
+                    properties = ReflectionProbe.Apply(renderer, properties, ref owned, srp);
+                if (checkWindTrees || renderer is TreeRenderer)
+                    properties = SpeedTreeWindSystem.Apply(renderer, material, properties, ref owned);
             }
             else if (probes && renderer is UnityEngine.VFX.VFXRenderer && Compat.RenderingMeasured)
             {
-                properties = BakedLighting.Apply(renderer, properties, keywords, lightmaps: false, probes, proxyVolumes);
+                properties = BakedLighting.Apply(renderer, properties, ref owned, ref keywordBits, lightmaps: false, probes, proxyVolumes);
             }
             return properties;
+        }
+
+        /// <summary>Tracks draw-scoped keyword overrides across consecutive draws in a renderer list
+        /// so identical consecutive draws emit zero <see cref="GfxStream.Keyword"/> commands.</summary>
+        internal struct DrawKeywordTracker
+        {
+            readonly uint m_GlobalBits;
+            uint m_CurrentBits;
+
+            DrawKeywordTracker(uint globalBits)
+            {
+                m_GlobalBits = globalBits;
+                m_CurrentBits = globalBits;
+            }
+
+            internal static DrawKeywordTracker Capture()
+            {
+                uint bits = 0;
+                var globals = Shader.s_GlobalKeywords;
+                if (globals.Count > 0)
+                {
+                    var names = BakedLighting.DrawKeywordNames;
+                    for (int i = 0; i < BakedLighting.DrawKeywordCount; i++)
+                        if (globals.Contains(names[i])) bits |= 1u << i;
+                }
+                return new DrawKeywordTracker(bits);
+            }
+
+            internal uint GlobalBits => m_GlobalBits;
+
+            internal void Apply(uint targetBits)
+            {
+                uint diff = m_CurrentBits ^ targetBits;
+                if (diff == 0) return;
+                EmitDiff(diff, targetBits);
+                m_CurrentBits = targetBits;
+            }
+
+            internal void RestoreGlobals()
+            {
+                uint diff = m_CurrentBits ^ m_GlobalBits;
+                if (diff == 0) return;
+                EmitDiff(diff, m_GlobalBits);
+                m_CurrentBits = m_GlobalBits;
+            }
+
+            static void EmitDiff(uint diff, uint target)
+            {
+                var names = BakedLighting.DrawKeywordNames;
+                while (diff != 0)
+                {
+                    int bit = System.Numerics.BitOperations.TrailingZeroCount(diff);
+                    GfxStream.Keyword(names[bit], (target & (1u << bit)) != 0);
+                    diff &= diff - 1;
+                }
+            }
+        }
+
+        /// <summary>Emits a single draw inside <see cref="DrawRendererList"/> with single-copy
+        /// property assembly and coalesced draw-scoped keywords.</summary>
+        static void EmitRendererListDraw(in DrawItem item, ulong material, int pass, bool lightmaps, bool probes,
+            bool proxyVolumes, bool checkReflectionProbes, bool checkWindTrees, bool measureDotsCrossFade,
+            int passes, bool profileDraw, ref DrawKeywordTracker keywords)
+        {
+            using var pooled = DrawPropertyPool.Begin();
+            Describe(item);
+            s_DrawCount++;
+            var properties = item.Properties;
+            bool owned = false;
+            uint targetBits = keywords.GlobalBits;
+            var renderer = item.Renderer;
+            if (renderer != null)
+            {
+                if (lightmaps || probes || checkReflectionProbes || checkWindTrees || renderer is TreeRenderer || s_ShadowmaskLight != null)
+                    properties = ApplyRendererLightingCore(renderer, item.Material, properties, ref owned, ref targetBits,
+                        lightmaps, probes, proxyVolumes, srp: true, checkReflectionProbes, checkWindTrees);
+                uint rlm = renderer.renderingLayerMask;
+                if (rlm != DefaultRenderingLayerMask)
+                    properties = WithRenderingLayer(rlm, properties, ref owned, srp: true);
+            }
+            else
+            {
+                if (item.Lighting != null)
+                {
+                    var lighting = item.Lighting;
+                    if (lightmaps && lighting.LightmapIndex >= 0)
+                        properties = BakedLighting.ApplyLightmap(lighting.LightmapIndex, properties, ref owned, ref targetBits);
+                    else if (probes && lighting.Probes == LightProbeUsage.BlendProbes)
+                        properties = BakedLighting.ApplyProbes(lighting.Anchor != null ? lighting.Anchor.position : lighting.ProbePosition ?? item.Bounds.center, properties, ref owned);
+                    if (checkReflectionProbes && lighting.Reflections != ReflectionProbeUsage.Off)
+                        properties = ReflectionProbe.Apply(item.Bounds, lighting.Reflections, properties, ref owned, srp: true);
+                }
+                if (item.RenderingLayerMask is uint rlm && rlm != DefaultRenderingLayerMask)
+                    properties = WithRenderingLayer(rlm, properties, ref owned, srp: true);
+            }
+            if (item.CanvasDraw)
+                targetBits &= ~BakedLighting.KeywordUiClipRect;
+            bool hasDots = item.Dots.HasValue;
+            if (hasDots && measureDotsCrossFade)
+            {
+                if (item.Dots.Value.LodCrossFadeKeyword) targetBits |= BakedLighting.KeywordLodFadeCrossFade;
+                else targetBits &= ~BakedLighting.KeywordLodFadeCrossFade;
+            }
+            var masked = item.Masked ?? renderer;
+            bool masking = masked != null && masked.MaskInteraction != SpriteMaskInteraction.None;
+            RenderStateBlock? previousState = null;
+            if (masking)
+            {
+                keywords.RestoreGlobals();
+                previousState = SpriteMasking.Before(item, masked, RenderDispatchContext.Unknown);
+            }
+            keywords.Apply(targetBits);
+            if (item.Setup.HasValue) GfxStream.DrawSetup(item.Setup.Value);
+            // (The pass count for the render counters, set just before each of the item's draws.)
+            if (hasDots)
+                BatchCulling.Draw(item, item.Dots.Value, material, pass, properties, passes, manageCrossFadeKeyword: false);
+            else
+            {
+                Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(item.Triangles, item.Vertices);
+                bool flipWinding = renderer is SkinnedMeshRenderer smr && smr.DrawFlipWinding(item.Model);
+                GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, item.MainTexture,
+                    item.ClipEnabled ? item.Clip : (Rect?)null, properties, flipWinding: flipWinding, tint: item.Tint);
+            }
+            if (profileDraw && passes > 0 && item.Material != null && item.Material.m_Handle == material)
+                item.Material.MarkProfilerDrawEmitted();
+            if (masking)
+            {
+                keywords.RestoreGlobals();
+                SpriteMasking.After(previousState);
+            }
         }
 
         /// <summary>A draw, with what the baked lighting gives its renderer (lightmap or light
@@ -1874,48 +2043,58 @@ namespace Unbound.Runtime
             s_DrawCount++;
             s_DrawKeywords.Clear();
             var properties = item.Properties;
-            if (item.Renderer != null)
-                properties = ApplyRendererLighting(item.Renderer, item.Material, properties, s_DrawKeywords, lightmaps, probes, proxyVolumes, srp);
+            bool owned = false;
+            uint keywordBits = 0;
+            var renderer = item.Renderer;
+            bool checkProbes = ReflectionProbe.HasEnabledProbes;
+            if (renderer != null)
+                properties = ApplyRendererLightingCore(renderer, item.Material, properties, ref owned, ref keywordBits,
+                    lightmaps, probes, proxyVolumes, srp, checkProbes, SpeedTreeWindSystem.HasWindTrees);
             else if (item.Lighting != null)
             {
                 var lighting = item.Lighting;
                 if (lightmaps && lighting.LightmapIndex >= 0)
-                    properties = BakedLighting.ApplyLightmap(lighting.LightmapIndex, properties, s_DrawKeywords);
+                    properties = BakedLighting.ApplyLightmap(lighting.LightmapIndex, properties, ref owned, ref keywordBits);
                 else if (probes && lighting.Probes == LightProbeUsage.BlendProbes)
-                    properties = BakedLighting.ApplyProbes(lighting.Anchor != null ? lighting.Anchor.position : lighting.ProbePosition ?? item.Bounds.center, properties);
-                properties = ReflectionProbe.Apply(item.Bounds, lighting.Reflections, properties, srp);
+                    properties = BakedLighting.ApplyProbes(lighting.Anchor != null ? lighting.Anchor.position : lighting.ProbePosition ?? item.Bounds.center, properties, ref owned);
+                if (checkProbes && lighting.Reflections != ReflectionProbeUsage.Off)
+                    properties = ReflectionProbe.Apply(item.Bounds, lighting.Reflections, properties, ref owned, srp);
             }
-            var rlm = item.Renderer != null ? item.Renderer.renderingLayerMask : item.RenderingLayerMask;
-            properties = WithRenderingLayer(rlm, properties, srp);
+            var rlm = renderer != null ? renderer.renderingLayerMask : item.RenderingLayerMask;
+            properties = WithRenderingLayer(rlm, properties, ref owned, srp);
             if (extra != null)
             {
-                var merged = DrawPropertyPool.Copy(properties);
+                var merged = DrawPropertyPool.EnsureMutable(properties, ref owned);
                 foreach (var pair in extra) merged[pair.Key] = pair.Value;
                 properties = merged;
             }
+            if (keywordBits != 0) BakedLighting.AppendKeywordBits(keywordBits, s_DrawKeywords);
             if (extraKeyword != null) s_DrawKeywords.Add(extraKeyword);
             if (extraKeyword2 != null) s_DrawKeywords.Add(extraKeyword2);
             if (extraKeyword3 != null) s_DrawKeywords.Add(extraKeyword3);
-            foreach (var k in s_DrawKeywords) if (!Shader.s_GlobalKeywords.Contains(k)) GfxStream.Keyword(k, true);
-            var masked = item.Masked ?? item.Renderer;
+            for (int k = 0; k < s_DrawKeywords.Count; k++)
+                if (!Shader.s_GlobalKeywords.Contains(s_DrawKeywords[k])) GfxStream.Keyword(s_DrawKeywords[k], true);
+            var masked = item.Masked ?? renderer;
             bool masking = masked != null && masked.MaskInteraction != SpriteMaskInteraction.None;
             var previousState = masking ? SpriteMasking.Before(item, masked, dispatch) : null;
-            if (item.Setup is DrawSetup setup) GfxStream.DrawSetup(setup);
+            if (item.Setup.HasValue) GfxStream.DrawSetup(item.Setup.Value);
             bool restoreCanvasClip = item.CanvasDraw && Shader.s_GlobalKeywords.Contains("UNITY_UI_CLIP_RECT");
             if (restoreCanvasClip) GfxStream.Keyword("UNITY_UI_CLIP_RECT", false);
             // (The pass count for the render counters, set just before each of the item's draws.)
-            if (item.Dots is BatchCulling.DrawRef dots) BatchCulling.Draw(item, dots, material, pass, properties, passes);
+            if (item.Dots.HasValue) BatchCulling.Draw(item, item.Dots.Value, material, pass, properties, passes);
             else
             {
                 Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
                 Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(item.Triangles, item.Vertices);
+                bool flipWinding = renderer is SkinnedMeshRenderer smr && smr.DrawFlipWinding(item.Model);
                 GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, item.MainTexture,
-                item.ClipEnabled ? item.Clip : (Rect?)null, properties, flipWinding: item.Renderer?.DrawFlipWinding(item.Model) ?? false, tint: item.Tint);
+                item.ClipEnabled ? item.Clip : (Rect?)null, properties, flipWinding: flipWinding, tint: item.Tint);
             }
-            if (profileDraw && passes > 0 && item.Material?.m_Handle == material) item.Material.MarkProfilerDrawEmitted();
+            if (profileDraw && passes > 0 && item.Material != null && item.Material.m_Handle == material) item.Material.MarkProfilerDrawEmitted();
             if (restoreCanvasClip) GfxStream.Keyword("UNITY_UI_CLIP_RECT", true);
             if (masking) SpriteMasking.After(previousState);
-            foreach (var k in s_DrawKeywords) if (!Shader.s_GlobalKeywords.Contains(k)) GfxStream.Keyword(k, false);
+            for (int k = 0; k < s_DrawKeywords.Count; k++)
+                if (!Shader.s_GlobalKeywords.Contains(s_DrawKeywords[k])) GfxStream.Keyword(s_DrawKeywords[k], false);
         }
 
         static readonly int s_LightDataId = Shader.PropertyToID("unity_LightData");

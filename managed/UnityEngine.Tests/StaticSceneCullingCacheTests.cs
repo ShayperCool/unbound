@@ -411,7 +411,7 @@ namespace UnityEngine.Tests
                 data.ShadowLights.Add(new LightShadowCasterCullingInfo { splitRange = new RangeInt(0, 1) });
                 var tags = new List<ShaderTagId> { new ShaderTagId("ShadowCaster") };
                 FrameBuilder.Sources.Clear();
-                FrameBuilder.DrawRendererList(data, new DrawingSettings(tags[0], new SortingSettings(camera)), new FilteringSettings(RenderQueueRange.all),
+                FrameBuilder.DrawRendererList(data, new DrawingSettings(tags[0], new SortingSettings(camera)) { perObjectData = PerObjectData.ReflectionProbes }, new FilteringSettings(RenderQueueRange.all),
                     tags, shadows: ShadowObjectsFilter.AllObjects, shadowLight: 0, shadowSplit: 0);
                 Assert.Equal(3f, probe.intensity);
                 Assert.Equal(before * 3f, ((Vector4)cached.m_ReflectionCache.Values[1]).x, 4);

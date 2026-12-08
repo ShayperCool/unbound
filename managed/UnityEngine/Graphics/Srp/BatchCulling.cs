@@ -972,8 +972,13 @@ namespace Unbound.Runtime
         /// draws of at most <see cref="MaxInstancesPerDraw"/>, each with its batch's window (a sorted
         /// instance's item draws that instance alone); an indirect command's one draw, its counts
         /// from its arguments buffer.</summary>
-        internal static void Draw(in FrameBuilder.DrawItem item, DrawRef dots, ulong material, int pass, Dictionary<int, object> properties, int passes = 1)
+        internal static void Draw(in FrameBuilder.DrawItem item, DrawRef dots, ulong material, int pass, Dictionary<int, object> properties, int passes = 1, bool manageCrossFadeKeyword = true)
         {
+            if (!manageCrossFadeKeyword)
+            {
+                DrawCore(item, dots, material, pass, properties, passes);
+                return;
+            }
             bool enableCrossFade = false, disableCrossFade = false;
             if (Compat.RenderingMeasured)
             {

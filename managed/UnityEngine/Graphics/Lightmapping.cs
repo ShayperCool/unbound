@@ -286,6 +286,48 @@ namespace UnityEngine
         static bool Lightmapped(Renderer renderer) =>
             renderer != null && IsLightmapIndex(renderer.lightmapIndex) && LightmapSettings.Of(renderer.lightmapIndex)?.m_Light != null;
 
+        internal const uint KeywordDynamicLightmapOn = 1u << 0;
+        internal const uint KeywordLightmapOn = 1u << 1;
+        internal const uint KeywordDirLightmapCombined = 1u << 2;
+        internal const uint KeywordShadowsShadowmask = 1u << 3;
+        internal const uint KeywordLightmapShadowMixing = 1u << 4;
+        internal const uint KeywordLodFadeCrossFade = 1u << 5;
+        internal const uint KeywordUiClipRect = 1u << 6;
+        internal const int DrawKeywordCount = 7;
+
+        internal static readonly string[] DrawKeywordNames =
+        {
+            "DYNAMICLIGHTMAP_ON",
+            "LIGHTMAP_ON",
+            "DIRLIGHTMAP_COMBINED",
+            "SHADOWS_SHADOWMASK",
+            "LIGHTMAP_SHADOW_MIXING",
+            "LOD_FADE_CROSSFADE",
+            "UNITY_UI_CLIP_RECT",
+        };
+
+        static readonly object s_ZeroVector = Vector4.zero;
+
+        internal static void AppendKeywordBits(uint bits, List<string> keywords, bool realtimeDirFirst = false)
+        {
+            if (bits == 0) return;
+            if ((bits & KeywordDynamicLightmapOn) != 0) keywords.Add("DYNAMICLIGHTMAP_ON");
+            if (realtimeDirFirst)
+            {
+                if ((bits & KeywordDirLightmapCombined) != 0) keywords.Add("DIRLIGHTMAP_COMBINED");
+                if ((bits & KeywordLightmapOn) != 0) keywords.Add("LIGHTMAP_ON");
+            }
+            else
+            {
+                if ((bits & KeywordLightmapOn) != 0) keywords.Add("LIGHTMAP_ON");
+                if ((bits & KeywordDirLightmapCombined) != 0) keywords.Add("DIRLIGHTMAP_COMBINED");
+            }
+            if ((bits & KeywordShadowsShadowmask) != 0) keywords.Add("SHADOWS_SHADOWMASK");
+            if ((bits & KeywordLightmapShadowMixing) != 0) keywords.Add("LIGHTMAP_SHADOW_MIXING");
+            if ((bits & KeywordLodFadeCrossFade) != 0) keywords.Add("LOD_FADE_CROSSFADE");
+            if ((bits & KeywordUiClipRect) != 0) keywords.Add("UNITY_UI_CLIP_RECT");
+        }
+
         /// <summary>
         /// The built-in pipeline's shadowmask keywords of a forward pass lit by <paramref name="light"/>,
         /// as Unity's UnityShadowLibrary.cginc lists them: a lightmapped renderer takes
@@ -296,17 +338,26 @@ namespace UnityEngine
         /// </summary>
         internal static Dictionary<int, object> ApplyShadowmask(Renderer renderer, Light light, bool lightmaps, Dictionary<int, object> properties, List<string> keywords)
         {
+            bool owned = false;
+            uint bits = 0;
+            properties = ApplyShadowmask(renderer, light, lightmaps, properties, ref owned, ref bits);
+            AppendKeywordBits(bits, keywords);
+            return properties;
+        }
+
+        internal static Dictionary<int, object> ApplyShadowmask(Renderer renderer, Light light, bool lightmaps, Dictionary<int, object> properties, ref bool owned, ref uint keywordBits)
+        {
             if (!MixesShadowmask(light)) return properties;
             bool shadowmaskMode = QualitySettings.shadowmaskMode == ShadowmaskMode.Shadowmask;
             if (Lightmapped(renderer))
             {
                 if (!lightmaps)
                 {
-                    properties = DrawPropertyPool.Copy(properties);
+                    properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
                     properties[s_ShadowMask] = LightmapSettings.Of(renderer.lightmapIndex).m_ShadowMask ?? DefaultTextures.White;
-                    properties[s_LightmapST] = renderer.lightmapScaleOffset;
+                    properties[s_LightmapST] = DrawPropertyPool.Vector4Box(renderer.lightmapScaleOffset);
                 }
-                keywords.Add("SHADOWS_SHADOWMASK");
+                keywordBits |= KeywordShadowsShadowmask;
             }
             else if (lightmaps)
             {
@@ -315,11 +366,11 @@ namespace UnityEngine
                 float occlusion = ProbeOcclusion(renderer, light);
                 if (occlusion != 1f)
                 {
-                    properties = DrawPropertyPool.Copy(properties);
-                    properties[s_LightColor0] = (Vector4)light.FinalColor(QualitySettings.activeColorSpace == ColorSpace.Linear) * occlusion;
+                    properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
+                    properties[s_LightColor0] = DrawPropertyPool.Vector4Box((Vector4)light.FinalColor(QualitySettings.activeColorSpace == ColorSpace.Linear) * occlusion);
                 }
             }
-            if (shadowmaskMode) keywords.Add("LIGHTMAP_SHADOW_MIXING");
+            if (shadowmaskMode) keywordBits |= KeywordLightmapShadowMixing;
             return properties;
         }
 
@@ -465,6 +516,21 @@ namespace UnityEngine
         internal static Dictionary<int, object> Apply(Renderer renderer, Dictionary<int, object> properties, List<string> keywords, bool lightmaps = true, bool probes = true,
             bool proxyVolumes = true)
         {
+            bool owned = false;
+            uint bits = 0;
+            properties = Apply(renderer, properties, ref owned, ref bits, out bool realtimeDirectional, lightmaps, probes, proxyVolumes);
+            AppendKeywordBits(bits, keywords, realtimeDirFirst: realtimeDirectional);
+            return properties;
+        }
+
+        internal static Dictionary<int, object> Apply(Renderer renderer, Dictionary<int, object> properties, ref bool owned, ref uint keywordBits, bool lightmaps = true, bool probes = true,
+            bool proxyVolumes = true) =>
+            Apply(renderer, properties, ref owned, ref keywordBits, out _, lightmaps, probes, proxyVolumes);
+
+        static Dictionary<int, object> Apply(Renderer renderer, Dictionary<int, object> properties, ref bool owned, ref uint keywordBits, out bool realtimeDirectional,
+            bool lightmaps = true, bool probes = true, bool proxyVolumes = true)
+        {
+            realtimeDirectional = false;
             if (renderer == null) return properties;
             // Precomputed realtime GI's lightmap (unity_DynamicLightmap with the renderer's realtime
             // scale and offset, DYNAMICLIGHTMAP_ON); a renderer with one takes no light probes.
@@ -477,7 +543,7 @@ namespace UnityEngine
             // the scene's realtime GI gave or has a lightmap at, which Unbound did not produce
             // for this renderer, keeps the fallback without it.
             bool indexed = lightmaps && IsLightmapIndex(renderer.realtimeLightmapIndex);
-            var made = renderer.realtimeLightmapIndex == renderer.m_RealtimeLightmapMadeFor ? renderer.m_RealtimeLightmap : null;
+            var made = indexed && renderer.realtimeLightmapIndex == renderer.m_RealtimeLightmapMadeFor ? renderer.m_RealtimeLightmap : null;
             var madeDirectionality = made != null ? renderer.m_RealtimeDirectionality : null;
             bool unmade = indexed && made == null;
             bool absent = unmade && !renderer.m_RealtimeLightmapFromData && !RealtimeGI.HasRealtimeLightmap(renderer.realtimeLightmapIndex);
@@ -489,18 +555,18 @@ namespace UnityEngine
             }
             bool realtime = indexed && (made != null || absent);
             bool directional = LightmapSettings.lightmapsMode == LightmapsMode.CombinedDirectional;
-            bool realtimeDirectional = realtime && directional && (madeDirectionality != null || absent);
+            realtimeDirectional = realtime && directional && (madeDirectionality != null || absent);
             if (realtime)
             {
-                properties = DrawPropertyPool.Copy(properties);
+                properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
                 properties[s_DynamicLightmap] = made ?? DefaultTextures.HalfGray;
-                properties[s_DynamicLightmapST] = renderer.realtimeLightmapScaleOffset;
+                properties[s_DynamicLightmapST] = DrawPropertyPool.Vector4Box(renderer.realtimeLightmapScaleOffset);
                 properties[s_DynamicLightmapHDR] = QualitySettings.activeColorSpace == ColorSpace.Gamma ? s_GammaRealtimeDecode : s_LinearRealtimeDecode;
-                keywords.Add("DYNAMICLIGHTMAP_ON");
+                keywordBits |= KeywordDynamicLightmapOn;
                 // The keyword is the baked lightmap's too: whichever of the two has no direction
                 // of its own under it gets one that changes nothing (unmeasured in the Editor).
                 if (directional) properties[s_DynamicDirectionality] = madeDirectionality ?? (absent ? DefaultTextures.HalfGray : FlatDirection);
-                if (realtimeDirectional) keywords.Add("DIRLIGHTMAP_COMBINED");
+                if (realtimeDirectional) keywordBits |= KeywordDirLightmapCombined;
             }
             var map = lightmaps ? LightmapSettings.Of(renderer.lightmapIndex) : null;
             // Terrain selects the lightmapped variant from its index, even for a missing
@@ -511,46 +577,58 @@ namespace UnityEngine
                 && renderer.lightmapIndex >= 0 && renderer.lightmapIndex < 0xFFFE;
             if ((map != null && map.m_Light != null) || terrainLightmapped)
             {
-                if (!realtime) properties = DrawPropertyPool.Copy(properties);
-                properties[s_LightmapST] = renderer.lightmapScaleOffset;
-                BindLightmap(map, terrainLightmapped, directional, realtimeDirectional, properties, keywords);
+                properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
+                properties[s_LightmapST] = DrawPropertyPool.Vector4Box(renderer.lightmapScaleOffset);
+                BindLightmap(map, terrainLightmapped, directional, realtimeDirectional, properties, ref keywordBits);
                 // Its light is in the lightmap: a render pipeline's draw gets no probe (zero SH;
                 // measured: tests/projects/urp per-object-constants.jsonl, the lightmapped
                 // renderers); the built-in pipeline's keeps the ambient probe whatever its probe
                 // usage (measured: tests/projects/reflectionprobes sh.*, with and without light
                 // probes in the scene).
-                return GraphicsSettings.currentRenderPipeline != null ? WithProbe(default, properties, copy: false, renderer) : properties;
+                if (GraphicsSettings.currentRenderPipeline != null) SetZeroProbe(properties);
+                return properties;
             }
-            if (realtime) return GraphicsSettings.currentRenderPipeline != null ? WithProbe(default, properties, copy: false, renderer) : properties;
-            if (probes && renderer.lightProbeUsage == LightProbeUsage.CustomProvided)
+            if (realtime)
+            {
+                if (GraphicsSettings.currentRenderPipeline != null) SetZeroProbe(properties);
+                return properties;
+            }
+            if (!probes) return properties;
+            var probeUsage = renderer.lightProbeUsage;
+            if (probeUsage == LightProbeUsage.CustomProvided)
             {
                 // VFXRenderer draws through its own output property sheets rather than
                 // Renderer.SetPropertyBlock; with no custom SH on the draw, CustomProvided binds
                 // zero SH (black) rather than the ambient probe (Unity 6000.0.71f1,
                 // tests/projects/vfxlitprobes).
                 if (renderer is UnityEngine.VFX.VFXRenderer && Compat.RenderingMeasured)
-                    return WithProbe(default, properties, owner: renderer);
-                properties = ProvidedProbes(properties, renderer.m_PropertyBlock);
+                {
+                    properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
+                    SetZeroProbe(properties);
+                    return properties;
+                }
+                properties = ProvidedProbes(properties, renderer.m_PropertyBlock, ref owned);
                 // Its occlusion, when its block has none, is the probes' as in normal lighting
                 // (LightProbeUsage.CustomProvided's documentation).
                 if (properties != null && properties.ContainsKey(s_ProbesOcclusion)) return properties;
                 var blended = ProbeOcclusionVector(renderer);
                 if (GraphicsSettings.currentRenderPipeline != null || blended == Vector4.one) return properties;
-                properties = DrawPropertyPool.Copy(properties);
+                properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
                 return WithOcclusion(renderer, blended, properties);
             }
             // Through a built proxy volume: its texture and constants; the renderer's probe
             // constants stay the ambient probe's (the frame's), none with Low quality (measured:
             // tests/projects/lppv *.sh). Without one it is lit as Blend Probes lights it.
-            if (probes && proxyVolumes && renderer.lightProbeUsage == LightProbeUsage.UseProxyVolume && LightProbeProxyVolume.Of(renderer) is { } volume)
+            if (proxyVolumes && probeUsage == LightProbeUsage.UseProxyVolume && LightProbeProxyVolume.Of(renderer) is { } volume)
             {
-                properties = volume.LowQuality ? WithProbe(default, properties, owner: renderer) : DrawPropertyPool.Copy(properties);
+                properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
+                if (volume.LowQuality) SetZeroProbe(properties);
                 volume.Apply(properties);
                 return properties;
             }
             var renderSet = LightProbes.CurrentRenderSet;
-            if (!probes || renderSet.Positions.Length == 0
-                || (renderer.lightProbeUsage != LightProbeUsage.BlendProbes && renderer.lightProbeUsage != LightProbeUsage.UseProxyVolume))
+            if (renderSet.Positions.Length == 0
+                || (probeUsage != LightProbeUsage.BlendProbes && probeUsage != LightProbeUsage.UseProxyVolume))
                 return properties;
             var position = ProbeInterpolationPosition(renderer);
             if (Compat.RenderingMeasured && renderSet.UseAmbientOutsideBounds(position)) return properties;
@@ -558,7 +636,7 @@ namespace UnityEngine
             if (!renderSet.Interpolate(position, ref cell, out var sh, out var occlusion)) return properties;
             renderer.m_ProbeCell = cell;
             KeepOcclusion(renderer, occlusion, position);
-            properties = WithProbe(sh, properties, owner: renderer);
+            properties = WithProbe(sh, properties, ref owned, owner: renderer);
             return WithOcclusion(renderer, occlusion, properties);
         }
 
@@ -599,15 +677,15 @@ namespace UnityEngine
         /// its decode values, LIGHTMAP_ON, its directions with directional lightmaps
         /// (DIRLIGHTMAP_COMBINED, unless the realtime lightmap's directions set it) and its shadow
         /// mask. The scale and offset are the caller's.</summary>
-        static void BindLightmap(LightmapData map, bool selected, bool directional, bool realtimeDirectional, Dictionary<int, object> properties, List<string> keywords)
+        static void BindLightmap(LightmapData map, bool selected, bool directional, bool realtimeDirectional, Dictionary<int, object> properties, ref uint keywordBits)
         {
             properties[s_Lightmap] = map?.m_Light ?? (map != null ? DefaultTextures.Black : DefaultTextures.AbsentLightmap);
             properties[s_LightmapHDR] = LightmapSettings.DecodeValues;
-            keywords.Add("LIGHTMAP_ON");
+            keywordBits |= KeywordLightmapOn;
             if ((map?.m_Dir != null || selected) && directional)
             {
                 properties[s_LightmapInd] = map?.m_Dir ?? DefaultTextures.Black;
-                if (!realtimeDirectional) keywords.Add("DIRLIGHTMAP_COMBINED");
+                if (!realtimeDirectional) keywordBits |= KeywordDirLightmapCombined;
             }
             else if (realtimeDirectional) properties[s_LightmapInd] = FlatDirection;
             // Mixed lighting's shadow masks are bound. A render pipeline mixes them with its
@@ -624,10 +702,19 @@ namespace UnityEngine
         /// 6000.0.71f1 Editor, tests/projects/residentdrawer lightmaps.</summary>
         internal static Dictionary<int, object> ApplyLightmap(int index, Dictionary<int, object> properties, List<string> keywords)
         {
+            bool owned = false;
+            uint bits = 0;
+            properties = ApplyLightmap(index, properties, ref owned, ref bits);
+            AppendKeywordBits(bits, keywords);
+            return properties;
+        }
+
+        internal static Dictionary<int, object> ApplyLightmap(int index, Dictionary<int, object> properties, ref bool owned, ref uint keywordBits)
+        {
             var map = LightmapSettings.Of(index);
             if (map == null || map.m_Light == null) return properties;
-            properties = DrawPropertyPool.Copy(properties);
-            BindLightmap(map, false, LightmapSettings.lightmapsMode == LightmapsMode.CombinedDirectional, false, properties, keywords);
+            properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
+            BindLightmap(map, false, LightmapSettings.lightmapsMode == LightmapsMode.CombinedDirectional, false, properties, ref keywordBits);
             return properties;
         }
 
@@ -639,11 +726,17 @@ namespace UnityEngine
         /// ambient alone).</summary>
         internal static Dictionary<int, object> ApplyProbes(Vector3 position, Dictionary<int, object> properties)
         {
+            bool owned = false;
+            return ApplyProbes(position, properties, ref owned);
+        }
+
+        internal static Dictionary<int, object> ApplyProbes(Vector3 position, Dictionary<int, object> properties, ref bool owned)
+        {
             var renderSet = LightProbes.CurrentRenderSet;
             if (renderSet.Positions.Length == 0) return properties;
             if (!renderSet.Interpolate(position, ref s_ImmediateCell, out var sh)) return properties;
             if (renderSet.IsOuterCell(s_ImmediateCell)) return properties;
-            return WithProbe(sh, properties);
+            return WithProbe(sh, properties, ref owned);
         }
 
         static readonly int s_ProbesOcclusion = Shader.PropertyToID("unity_ProbesOcclusion");
@@ -659,36 +752,57 @@ namespace UnityEngine
         /// renderer's block reaches its draws inside a material copy
         /// (<see cref="Renderer.DrawnMaterial"/>), not as draw properties, so the arrays are read
         /// from <paramref name="block"/> when the draw's properties lack them.</summary>
-        static Dictionary<int, object> ProvidedProbes(Dictionary<int, object> properties, MaterialPropertyBlock block)
+        static Dictionary<int, object> ProvidedProbes(Dictionary<int, object> properties, MaterialPropertyBlock block, ref bool owned)
         {
-            Dictionary<int, object> result = null;
             foreach (var id in s_ProvidedProbeIds)
             {
                 object value = null;
                 if ((properties == null || !properties.TryGetValue(id, out value)) && block != null) block.m_Values.TryGetValue(id, out value);
                 if (!(value is Vector4[] array) || array.Length == 0) continue;
-                result ??= DrawPropertyPool.Copy(properties);
-                result[id] = array[0];
+                properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
+                properties[id] = DrawPropertyPool.Vector4Box(array[0]);
             }
-            return result ?? properties;
+            return properties;
         }
 
-        /// <summary>The probe's ShadeSH9 constants on a copy of <paramref name="properties"/> (on
-        /// them, without <paramref name="copy"/>: a dictionary this draw already owns).</summary>
-        static Dictionary<int, object> WithProbe(SphericalHarmonicsL2 sh, Dictionary<int, object> properties, bool copy = true, Renderer owner = null)
+        static void SetZeroProbe(Dictionary<int, object> properties)
+        {
+            properties[s_ShIds[0]] = s_ZeroVector;
+            properties[s_ShIds[1]] = s_ZeroVector;
+            properties[s_ShIds[2]] = s_ZeroVector;
+            properties[s_ShIds[3]] = s_ZeroVector;
+            properties[s_ShIds[4]] = s_ZeroVector;
+            properties[s_ShIds[5]] = s_ZeroVector;
+            properties[s_ShIds[6]] = s_ZeroVector;
+        }
+
+        /// <summary>The probe's ShadeSH9 constants on a mutable copy of <paramref name="properties"/>.</summary>
+        static Dictionary<int, object> WithProbe(SphericalHarmonicsL2 sh, Dictionary<int, object> properties, ref bool owned, Renderer owner = null)
         {
             sh.ShaderConstants(out var ar, out var ag, out var ab, out var br, out var bg, out var bb, out var c);
-            if (copy || properties == null)
-                properties = DrawPropertyPool.Copy(properties);
+            properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
             // A renderer keeps its constants boxed while they stay the same.
-            var boxes = owner != null ? owner.m_ProbeBoxes ??= new BoxedVectors(s_ShIds.Length) : null;
-            properties[s_ShIds[0]] = BoxedVectors.Of(boxes, 0, ar);
-            properties[s_ShIds[1]] = BoxedVectors.Of(boxes, 1, ag);
-            properties[s_ShIds[2]] = BoxedVectors.Of(boxes, 2, ab);
-            properties[s_ShIds[3]] = BoxedVectors.Of(boxes, 3, br);
-            properties[s_ShIds[4]] = BoxedVectors.Of(boxes, 4, bg);
-            properties[s_ShIds[5]] = BoxedVectors.Of(boxes, 5, bb);
-            properties[s_ShIds[6]] = BoxedVectors.Of(boxes, 6, c);
+            if (owner != null)
+            {
+                var boxes = owner.m_ProbeBoxes ??= new BoxedVectors(s_ShIds.Length);
+                properties[s_ShIds[0]] = boxes.Box(0, ar);
+                properties[s_ShIds[1]] = boxes.Box(1, ag);
+                properties[s_ShIds[2]] = boxes.Box(2, ab);
+                properties[s_ShIds[3]] = boxes.Box(3, br);
+                properties[s_ShIds[4]] = boxes.Box(4, bg);
+                properties[s_ShIds[5]] = boxes.Box(5, bb);
+                properties[s_ShIds[6]] = boxes.Box(6, c);
+            }
+            else
+            {
+                properties[s_ShIds[0]] = DrawPropertyPool.Vector4Box(ar);
+                properties[s_ShIds[1]] = DrawPropertyPool.Vector4Box(ag);
+                properties[s_ShIds[2]] = DrawPropertyPool.Vector4Box(ab);
+                properties[s_ShIds[3]] = DrawPropertyPool.Vector4Box(br);
+                properties[s_ShIds[4]] = DrawPropertyPool.Vector4Box(bg);
+                properties[s_ShIds[5]] = DrawPropertyPool.Vector4Box(bb);
+                properties[s_ShIds[6]] = DrawPropertyPool.Vector4Box(c);
+            }
             return properties;
         }
     }

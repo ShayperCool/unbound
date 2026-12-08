@@ -64,6 +64,15 @@ namespace Unbound.Runtime
             return copy;
         }
 
+        /// <summary>Returns <paramref name="properties"/> directly when this draw already owns it;
+        /// otherwise copies it once into a pooled dictionary and marks it owned.</summary>
+        internal static Dictionary<int, object> EnsureMutable(Dictionary<int, object> properties, ref bool owned)
+        {
+            if (owned && properties != null) return properties;
+            owned = true;
+            return Copy(properties);
+        }
+
         /// <summary>A boxed <see cref="UnityEngine.Vector4"/> whose box is reused across scopes
         /// (updated in place while inside a scope; newly boxed outside any scope).</summary>
         internal static object Vector4Box(UnityEngine.Vector4 value)

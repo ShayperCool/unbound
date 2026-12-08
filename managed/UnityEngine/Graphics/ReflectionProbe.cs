@@ -392,11 +392,19 @@ namespace UnityEngine
             internal Dictionary<int, object> Standalone;
         }
 
+        internal static bool HasEnabledProbes => s_Enabled.Count > 0;
+
         /// <summary>A renderer's reflection: its probes' cubemaps, decode values, boxes and the
         /// first's weight (unity_SpecCube0_BoxMin.w, what the built-in shaders blend by). Nothing
         /// when it reflects the default reflection (the frame's globals). <paramref name="srp"/>:
         /// laid out as a render pipeline's draws get it (<see cref="ApplySrp"/>).</summary>
         internal static Dictionary<int, object> Apply(Renderer renderer, Dictionary<int, object> properties, bool srp = false)
+        {
+            bool owned = false;
+            return Apply(renderer, properties, ref owned, srp);
+        }
+
+        internal static Dictionary<int, object> Apply(Renderer renderer, Dictionary<int, object> properties, ref bool owned, bool srp = false)
         {
             if (renderer == null || s_Enabled.Count == 0) return properties;
             var usage = renderer.reflectionProbeUsage;
@@ -419,7 +427,7 @@ namespace UnityEngine
                     }
                     return standalone;
                 }
-                var merged = DrawPropertyPool.Copy(properties);
+                var merged = DrawPropertyPool.EnsureMutable(properties, ref owned);
                 for (int i = 0; i < 10; i++) merged[s_SlotKeys[i]] = cache.Values[i];
                 return merged;
             }
@@ -438,7 +446,7 @@ namespace UnityEngine
             }
             cache.HasBlend = true;
             var boxes = renderer.m_ReflectionBoxes ??= new BoxedVectors(2 * SlotVectors);
-            var target = properties == null ? (cache.Standalone = new Dictionary<int, object>(10)) : DrawPropertyPool.Copy(properties);
+            var target = properties == null ? (cache.Standalone = new Dictionary<int, object>(10)) : DrawPropertyPool.EnsureMutable(properties, ref owned);
             if (srp) ApplySrp(target, boxes);
             else ApplyBuiltIn(target, boxes, bounds, usage);
             for (int i = 0; i < 10; i++) cache.Values[i] = target[s_SlotKeys[i]];
@@ -454,11 +462,18 @@ namespace UnityEngine
         internal static Dictionary<int, object> Apply(Bounds bounds, ReflectionProbeUsage usage, Dictionary<int, object> properties, bool srp = false,
             Renderer owner = null)
         {
+            bool owned = false;
+            return Apply(bounds, usage, properties, ref owned, srp, owner);
+        }
+
+        internal static Dictionary<int, object> Apply(Bounds bounds, ReflectionProbeUsage usage, Dictionary<int, object> properties, ref bool owned, bool srp = false,
+            Renderer owner = null)
+        {
             if (s_Enabled.Count == 0) return properties;
             // A render pipeline blends by its own setting: Simple samples two probes as well.
             Closest(bounds, srp && usage == ReflectionProbeUsage.Simple ? ReflectionProbeUsage.BlendProbes : usage, s_Blend, drawn: true);
             if (s_Blend.Count == 0) return properties;
-            properties = DrawPropertyPool.Copy(properties);
+            properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
             var boxes = owner != null ? owner.m_ReflectionBoxes ??= new BoxedVectors(2 * SlotVectors) : null;
             if (srp) return ApplySrp(properties, boxes);
             return ApplyBuiltIn(properties, boxes, bounds, usage);
