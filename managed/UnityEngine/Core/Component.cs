@@ -70,7 +70,12 @@ namespace UnityEngine
         public T GetComponent<T>()
         {
             MainThreadCheck.Check("GetComponentFastPath");
-            return gameObject.GetComponent<T>();
+            ThrowIfUncreated();
+            ThrowIfDestroyed();
+            var go = m_GameObject;
+            go.ThrowIfDestroyed();
+            ObjectErrors.CheckComponentQuery<T>();
+            return go.FindComponent<T>();
         }
 
         public Component GetComponent(string type) => gameObject.GetComponent(type);

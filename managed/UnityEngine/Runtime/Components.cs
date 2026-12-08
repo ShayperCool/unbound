@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using UnityEngine;
 
 namespace Unbound.Runtime
@@ -247,10 +248,26 @@ namespace Unbound.Runtime
                 return DuplicateKind.OtherLimit;
             if (typeof(Effector2D).IsAssignableFrom(candidate) && typeof(Effector2D).IsAssignableFrom(existing))
                 return DuplicateKind.Effector;
-            for (var t = candidate; t != null && t != typeof(MonoBehaviour) && t != typeof(Component); t = t.BaseType)
-                if (t.IsAssignableFrom(existing) && t.IsDefined(typeof(DisallowMultipleComponent), inherit: false))
+            var disallowAncestors = DisallowMultipleAncestors(candidate);
+            for (int i = 0; i < disallowAncestors.Length; i++)
+                if (disallowAncestors[i].IsAssignableFrom(existing))
                     return DuplicateKind.DisallowMultiple;
             return DuplicateKind.None;
+        }
+
+        static readonly ConditionalWeakTable<Type, Type[]> s_DisallowMultipleAncestors = new ConditionalWeakTable<Type, Type[]>();
+        static readonly ConditionalWeakTable<Type, Type[]> s_RequiredComponents = new ConditionalWeakTable<Type, Type[]>();
+
+        static Type[] DisallowMultipleAncestors(Type type)
+        {
+            if (s_DisallowMultipleAncestors.TryGetValue(type, out var cached)) return cached;
+            List<Type> list = null;
+            for (var t = type; t != null && t != typeof(MonoBehaviour) && t != typeof(Component); t = t.BaseType)
+                if (t.IsDefined(typeof(DisallowMultipleComponent), inherit: false))
+                    (list ??= new List<Type>(2)).Add(t);
+            var result = list == null ? Array.Empty<Type>() : list.ToArray();
+            s_DisallowMultipleAncestors.AddOrUpdate(type, result);
+            return result;
         }
 
         static bool IsTerrainBodyConflict(Type a, Type b)
@@ -303,14 +320,29 @@ namespace Unbound.Runtime
             _ => $"The component '{type.Name}' can't be added to '{go.name}' because it already contains the same component ({existing.GetType().Name}).",
         };
 
-        internal static IEnumerable<Type> RequiredComponents(Type type)
+        internal static Type[] RequiredComponents(Type type)
         {
-            foreach (RequireComponent attribute in type.GetCustomAttributes(typeof(RequireComponent), inherit: true))
+            if (s_RequiredComponents.TryGetValue(type, out var cached)) return cached;
+            var attrs = type.GetCustomAttributes(typeof(RequireComponent), inherit: true);
+            Type[] result;
+            if (attrs.Length == 0)
             {
-                if (attribute.m_Type0 != null) yield return attribute.m_Type0;
-                if (attribute.m_Type1 != null) yield return attribute.m_Type1;
-                if (attribute.m_Type2 != null) yield return attribute.m_Type2;
+                result = Array.Empty<Type>();
             }
+            else
+            {
+                var list = new List<Type>(attrs.Length * 3);
+                for (int i = 0; i < attrs.Length; i++)
+                {
+                    var attribute = (RequireComponent)attrs[i];
+                    if (attribute.m_Type0 != null) list.Add(attribute.m_Type0);
+                    if (attribute.m_Type1 != null) list.Add(attribute.m_Type1);
+                    if (attribute.m_Type2 != null) list.Add(attribute.m_Type2);
+                }
+                result = list.Count == 0 ? Array.Empty<Type>() : list.ToArray();
+            }
+            s_RequiredComponents.AddOrUpdate(type, result);
+            return result;
         }
     }
 
@@ -319,6 +351,7 @@ namespace Unbound.Runtime
         /// <summary>Whether queries that skip inactive objects see this one: active in the hierarchy,
         /// or, for a prefab asset's objects (never in a scene), active by their own flags up the
         /// chain, as they would be once instantiated.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static bool Counts(GameObject go)
         {
             if (!go.m_IsPrefabAsset) return go.ActiveInHierarchyNoThrow;
@@ -330,9 +363,24 @@ namespace Unbound.Runtime
 
         internal static void OnSelf(GameObject go, Type type, List<Component> results)
         {
-            foreach (var c in go.m_Components)
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
                 if (!c.m_Destroyed && type.IsInstanceOfType(c))
                     results.Add(c);
+            }
+        }
+
+        internal static void OnSelf<T>(GameObject go, List<T> results)
+        {
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (!c.m_Destroyed && c is T typed)
+                    results.Add(typed);
+            }
         }
 
         /// <summary>The first match on the object or below it. As Unity's, the object itself is always
@@ -340,27 +388,65 @@ namespace Unbound.Runtime
         /// inactive ones are included. So a deactivated root still finds what its active children have.</summary>
         internal static Component InChildren(GameObject go, Type type, bool includeInactive)
         {
-            foreach (var c in go.m_Components)
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
                 if (!c.m_Destroyed && type.IsInstanceOfType(c))
                     return c;
-            foreach (var child in go.m_Transform.m_Children)
+            }
+            var children = go.m_Transform.m_Children;
+            for (int i = 0; i < children.Count; i++)
             {
-                var g = child.m_GameObject;
-                if (g.m_Destroyed || !includeInactive && !g.m_IsActive) continue;
+                var g = children[i].m_GameObject;
+                if (g.m_Destroyed || (!includeInactive && !g.m_IsActive)) continue;
                 var found = InChildren(g, type, includeInactive);
                 if (found != null) return found;
             }
             return null;
         }
 
+        internal static T InChildren<T>(GameObject go, bool includeInactive)
+        {
+            var comps = go.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (!c.m_Destroyed && c is T typed)
+                    return typed;
+            }
+            var children = go.m_Transform.m_Children;
+            for (int i = 0; i < children.Count; i++)
+            {
+                var g = children[i].m_GameObject;
+                if (g.m_Destroyed || (!includeInactive && !g.m_IsActive)) continue;
+                var found = InChildren<T>(g, includeInactive);
+                if (found != null) return found;
+            }
+            return default;
+        }
+
         internal static void AllInChildren(GameObject go, Type type, bool includeInactive, List<Component> results)
         {
             OnSelf(go, type, results);
-            foreach (var child in go.m_Transform.m_Children)
+            var children = go.m_Transform.m_Children;
+            for (int i = 0; i < children.Count; i++)
             {
-                var g = child.m_GameObject;
-                if (g.m_Destroyed || !includeInactive && !g.m_IsActive) continue;
+                var g = children[i].m_GameObject;
+                if (g.m_Destroyed || (!includeInactive && !g.m_IsActive)) continue;
                 AllInChildren(g, type, includeInactive, results);
+            }
+        }
+
+        internal static void AllInChildren<T>(GameObject go, bool includeInactive, List<T> results)
+        {
+            OnSelf(go, results);
+            var children = go.m_Transform.m_Children;
+            for (int i = 0; i < children.Count; i++)
+            {
+                var g = children[i].m_GameObject;
+                if (g.m_Destroyed || (!includeInactive && !g.m_IsActive)) continue;
+                AllInChildren(g, includeInactive, results);
             }
         }
 
@@ -370,11 +456,32 @@ namespace Unbound.Runtime
             {
                 var g = t.m_GameObject;
                 if (!includeInactive && !Counts(g)) continue;
-                foreach (var c in g.m_Components)
+                var comps = g.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    var c = comps[i];
                     if (!c.m_Destroyed && type.IsInstanceOfType(c))
                         return c;
+                }
             }
             return null;
+        }
+
+        internal static T InParent<T>(GameObject go, bool includeInactive)
+        {
+            for (var t = go.m_Transform; t != null; t = t.m_Parent)
+            {
+                var g = t.m_GameObject;
+                if (!includeInactive && !Counts(g)) continue;
+                var comps = g.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    var c = comps[i];
+                    if (!c.m_Destroyed && c is T typed)
+                        return typed;
+                }
+            }
+            return default;
         }
 
         internal static void AllInParent(GameObject go, Type type, bool includeInactive, List<Component> results)
@@ -384,6 +491,16 @@ namespace Unbound.Runtime
                 var g = t.m_GameObject;
                 if (!includeInactive && !Counts(g)) continue;
                 OnSelf(g, type, results);
+            }
+        }
+
+        internal static void AllInParent<T>(GameObject go, bool includeInactive, List<T> results)
+        {
+            for (var t = go.m_Transform; t != null; t = t.m_Parent)
+            {
+                var g = t.m_GameObject;
+                if (!includeInactive && !Counts(g)) continue;
+                OnSelf(g, results);
             }
         }
     }

@@ -558,17 +558,25 @@ namespace UnityEngine
         internal Component FindComponent(Type type)
         {
             if (type == null) return null;
-            foreach (var c in m_Components)
+            var comps = m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
                 if (!c.m_Destroyed && type.IsInstanceOfType(c))
                     return c;
+            }
             return null;
         }
 
         internal T FindComponent<T>()
         {
-            foreach (var c in m_Components)
+            var comps = m_Components;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
                 if (!c.m_Destroyed && c is T t)
                     return t;
+            }
             return default;
         }
 
@@ -577,8 +585,10 @@ namespace UnityEngine
         public Component GetComponent(string type)
         {
             ThrowIfDestroyed();
-            foreach (var c in m_Components)
+            var comps = m_Components;
+            for (int i = 0; i < comps.Count; i++)
             {
+                var c = comps[i];
                 if (c.m_Destroyed) continue;
                 var t = c.GetType();
                 if (t.Name == type || t.FullName == type)
@@ -615,7 +625,7 @@ namespace UnityEngine
         public T GetComponentInChildren<T>(bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery<T>();
-            return (T)(object)ComponentQueries.InChildren(this, typeof(T), includeInactive);
+            return ComponentQueries.InChildren<T>(this, includeInactive);
         }
 
         public Component GetComponentInParent(Type type) => GetComponentInParent(type, false);
@@ -631,23 +641,25 @@ namespace UnityEngine
         public T GetComponentInParent<T>(bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery<T>();
-            return (T)(object)ComponentQueries.InParent(this, typeof(T), includeInactive);
+            return ComponentQueries.InParent<T>(this, includeInactive);
         }
 
         public Component[] GetComponents(Type type)
         {
             MainThreadCheck.Check("GetComponentsInternal");
             ObjectErrors.CheckComponentQuery(type);
-            var list = new List<Component>();
+            using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var list);
             ComponentQueries.OnSelf(this, type, list);
-            return list.ToArray();
+            return list.Count == 0 ? Array.Empty<Component>() : list.ToArray();
         }
 
         public T[] GetComponents<T>()
         {
-            var list = new List<T>();
-            GetComponents(list);
-            return list.ToArray();
+            MainThreadCheck.Check("GetComponentsInternal");
+            ObjectErrors.CheckComponentQuery<T>();
+            using var lease = UnityEngine.Pool.ListPool<T>.Get(out var list);
+            ComponentQueries.OnSelf(this, list);
+            return list.Count == 0 ? Array.Empty<T>() : list.ToArray();
         }
 
         public void GetComponents(Type type, List<Component> results)
@@ -666,9 +678,7 @@ namespace UnityEngine
             ObjectErrors.CheckComponentQuery<T>();
             if (results == null) return;
             results.Clear();
-            foreach (var c in m_Components)
-                if (!c.m_Destroyed && c is T t)
-                    results.Add(t);
+            ComponentQueries.OnSelf(this, results);
         }
 
         public Component[] GetComponentsInChildren(Type type) => GetComponentsInChildren(type, false);
@@ -676,18 +686,19 @@ namespace UnityEngine
         public Component[] GetComponentsInChildren(Type type, [UnityEngine.Internal.DefaultValue("false")] bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery(type);
-            var list = new List<Component>();
+            using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var list);
             ComponentQueries.AllInChildren(this, type, includeInactive, list);
-            return list.ToArray();
+            return list.Count == 0 ? Array.Empty<Component>() : list.ToArray();
         }
 
         public T[] GetComponentsInChildren<T>() => GetComponentsInChildren<T>(false);
 
         public T[] GetComponentsInChildren<T>(bool includeInactive)
         {
-            var list = new List<T>();
-            GetComponentsInChildren(includeInactive, list);
-            return list.ToArray();
+            ObjectErrors.CheckComponentQuery<T>();
+            using var lease = UnityEngine.Pool.ListPool<T>.Get(out var list);
+            ComponentQueries.AllInChildren(this, includeInactive, list);
+            return list.Count == 0 ? Array.Empty<T>() : list.ToArray();
         }
 
         public void GetComponentsInChildren<T>(List<T> results) => GetComponentsInChildren(false, results);
@@ -697,9 +708,7 @@ namespace UnityEngine
             ObjectErrors.CheckComponentQuery<T>();
             if (results == null) return;
             results.Clear();
-            var list = new List<Component>();
-            ComponentQueries.AllInChildren(this, typeof(T), includeInactive, list);
-            foreach (var c in list) results.Add((T)(object)c);
+            ComponentQueries.AllInChildren(this, includeInactive, results);
         }
 
         public Component[] GetComponentsInParent(Type type) => GetComponentsInParent(type, false);
@@ -707,18 +716,19 @@ namespace UnityEngine
         public Component[] GetComponentsInParent(Type type, [UnityEngine.Internal.DefaultValue("false")] bool includeInactive)
         {
             ObjectErrors.CheckComponentQuery(type);
-            var list = new List<Component>();
+            using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var list);
             ComponentQueries.AllInParent(this, type, includeInactive, list);
-            return list.ToArray();
+            return list.Count == 0 ? Array.Empty<Component>() : list.ToArray();
         }
 
         public T[] GetComponentsInParent<T>() => GetComponentsInParent<T>(false);
 
         public T[] GetComponentsInParent<T>(bool includeInactive)
         {
-            var list = new List<T>();
-            GetComponentsInParent(includeInactive, list);
-            return list.ToArray();
+            ObjectErrors.CheckComponentQuery<T>();
+            using var lease = UnityEngine.Pool.ListPool<T>.Get(out var list);
+            ComponentQueries.AllInParent(this, includeInactive, list);
+            return list.Count == 0 ? Array.Empty<T>() : list.ToArray();
         }
 
         public void GetComponentsInParent<T>(bool includeInactive, List<T> results)
@@ -726,9 +736,7 @@ namespace UnityEngine
             ObjectErrors.CheckComponentQuery<T>();
             if (results == null) return;
             results.Clear();
-            var list = new List<Component>();
-            ComponentQueries.AllInParent(this, typeof(T), includeInactive, list);
-            foreach (var c in list) results.Add((T)(object)c);
+            ComponentQueries.AllInParent(this, includeInactive, results);
         }
 
         internal void AddComponentToList(Component component)
