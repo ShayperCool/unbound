@@ -72,38 +72,28 @@ namespace UnityEngine
                 sub.BaseVertex = 0;
             }
 
-            void PrepareGeometryUvBuffers(int channels, bool fastDefaultUv, bool meshUv1)
+            void PrepareGeometryUvBuffers(int channels, bool meshUv1)
             {
                 int uvCount = meshUv1 ? Math.Max(channels, 2) : channels;
-                if (fastDefaultUv && uvCount >= 1)
-                {
-                    m_PackedUvs[0] = Uvs;
-                }
-                else if (uvCount >= 1 && ReferenceEquals(m_PackedUvs[0], Uvs))
-                {
-                    m_PackedUvs[0] = new Vector4[Positions.Length];
-                }
                 for (int ch = 0; ch < uvCount; ch++)
                 {
-                    if (ch == 0 && fastDefaultUv) continue;
                     if (m_PackedUvs[ch] == null || m_PackedUvs[ch].Length < Positions.Length)
                         Array.Resize(ref m_PackedUvs[ch], Positions.Length);
                 }
             }
 
-            void ReserveBakeMetadata(int particles, bool withTransforms)
+            void ReserveBakeMetadata(int particles)
             {
-                if (ParticleFirst.Length < particles)
+                int minLen = Math.Min(
+                    Math.Min(ParticleFirst.Length, m_ParticleFirstIndex.Length),
+                    Math.Min(m_ParticleCentres.Length, m_ParticleTransforms.Length));
+                if (minLen < particles)
                 {
-                    int cap = Math.Max(particles, ParticleFirst.Length * 2);
-                    Array.Resize(ref ParticleFirst, cap);
-                    Array.Resize(ref m_ParticleFirstIndex, cap);
-                    Array.Resize(ref m_ParticleCentres, cap);
-                    if (withTransforms) Array.Resize(ref m_ParticleTransforms, cap);
-                }
-                else if (withTransforms && m_ParticleTransforms.Length < particles)
-                {
-                    Array.Resize(ref m_ParticleTransforms, Math.Max(particles, m_ParticleTransforms.Length * 2));
+                    int cap = Math.Max(particles, Math.Max(ParticleFirst.Length, 16) * 2);
+                    if (ParticleFirst.Length < cap) Array.Resize(ref ParticleFirst, cap);
+                    if (m_ParticleFirstIndex.Length < cap) Array.Resize(ref m_ParticleFirstIndex, cap);
+                    if (m_ParticleCentres.Length < cap) Array.Resize(ref m_ParticleCentres, cap);
+                    if (m_ParticleTransforms.Length < cap) Array.Resize(ref m_ParticleTransforms, cap);
                 }
             }
 
@@ -348,16 +338,12 @@ namespace UnityEngine
             internal bool BuildAndWriteStreaming(ParticleSystemRenderer r, ParticleSystem ps, View view, Camera camera, out Mesh mesh)
             {
                 mesh = null;
-                if (!ParticleMeshNative.Enabled)
+                if (ParticleMeshNative.Enabled
+                    && TryBuildNativeCore(r, ps, in view, null, isStreaming: true, camera, out mesh, out bool built))
                 {
-                    if (!Build(r, ps, view)) return false;
-                    mesh = r.MeshFor(camera);
-                    WriteTo(mesh, Matrix4x4.identity, streaming: true);
-                    return true;
-                }
-                if (TryBuildNativeCore(r, ps, in view, null, isStreaming: true, camera, out mesh, out bool built))
                     return built;
-                if (!Build(r, ps, view)) return false;
+                }
+                if (!BuildManaged(r, ps, view)) return false;
                 mesh = r.MeshFor(camera);
                 WriteTo(mesh, Matrix4x4.identity, streaming: true);
                 return true;
@@ -410,7 +396,7 @@ namespace UnityEngine
 
                 bool isMesh = r.m_RenderMode == ParticleSystemRenderMode.Mesh;
                 List<Mesh> liveMeshes = null;
-                int neededVerts, neededIndices;
+                long neededVertsLong, neededIndicesLong;
                 if (isMesh)
                 {
                     liveMeshes = m_LiveMeshes;
@@ -431,15 +417,16 @@ namespace UnityEngine
                     {
                         var m0 = liveMeshes[0];
                         m0.EnsureModelLoaded();
-                        neededVerts = activeCount * m0.m_Vertices.Length;
-                        neededIndices = activeCount * ParticleMeshNative.CountTriangleIndices(m0, out _);
+                        int vc = m0.m_Vertices.Length;
+                        neededVertsLong = (long)activeCount * vc;
+                        neededIndicesLong = vc > 0 ? (long)activeCount * ParticleMeshNative.CountTriangleIndices(m0, out _) : 0L;
                     }
                     else
                     {
                         int rendererMeshCount = ps.RendererMeshCount;
                         int mc = liveMeshes.Count;
-                        neededVerts = 0;
-                        neededIndices = 0;
+                        neededVertsLong = 0;
+                        neededIndicesLong = 0;
                         for (int mi = 0; mi < mc; mi++) liveMeshes[mi].EnsureModelLoaded();
                         var pArr = ps.m_Particles;
                         for (int i = 0; i < total; i++)
@@ -448,16 +435,21 @@ namespace UnityEngine
                             int idx = Math.Min(ParticleSystem.MeshIndexOf(ref pArr[i], rendererMeshCount), mc - 1) % mc;
                             if (idx < 0) idx += mc;
                             var m = liveMeshes[idx];
-                            neededVerts += m.m_Vertices.Length;
-                            neededIndices += ParticleMeshNative.CountTriangleIndices(m, out _);
+                            int vc = m.m_Vertices.Length;
+                            neededVertsLong += vc;
+                            if (vc > 0) neededIndicesLong += ParticleMeshNative.CountTriangleIndices(m, out _);
                         }
                     }
                 }
                 else
                 {
-                    neededVerts = activeCount * 4;
-                    neededIndices = activeCount * 6;
+                    neededVertsLong = (long)activeCount * 4;
+                    neededIndicesLong = (long)activeCount * 6;
                 }
+                if (neededVertsLong > Array.MaxLength || neededIndicesLong > Array.MaxLength)
+                    return false;
+                int neededVerts = (int)neededVertsLong;
+                int neededIndices = (int)neededIndicesLong;
 
                 var toWorld = simulationPose ?? ps.SimulationToWorld();
                 if (!TryPackParticleBuildParams(
@@ -504,10 +496,10 @@ namespace UnityEngine
                 {
                     Reserve(neededVerts, neededIndices);
                     int uvChannels = (m_StreamFloats + 3) / 4;
-                    PrepareGeometryUvBuffers(uvChannels, fastDefaultUv, m_MeshUv1);
+                    PrepareGeometryUvBuffers(uvChannels, m_MeshUv1);
                     if (Baking)
                     {
-                        ReserveBakeMetadata(activeCount, withTransforms: isMesh);
+                        ReserveBakeMetadata(activeCount);
                         outPF = ParticleFirst;
                         outPFI = m_ParticleFirstIndex;
                         outPC = m_ParticleCentres;
@@ -566,6 +558,10 @@ namespace UnityEngine
                     streamingMesh.m_IndicesVersion++;
                     streamingMesh.FinishStreamedWrite(VertexCount, IndexCount, streaming: true);
                 }
+                else if (fastDefaultUv && VertexCount > 0 && m_PackedUvs[0] != null)
+                {
+                    Array.Copy(m_PackedUvs[0], Uvs, VertexCount);
+                }
 
                 built = VertexCount > 0;
                 return true;
@@ -582,16 +578,12 @@ namespace UnityEngine
                 out Mesh mesh)
             {
                 mesh = null;
-                if (!ParticleMeshNative.Enabled)
+                if (ParticleMeshNative.Enabled
+                    && TryBuildTrailsNativeCore(r, ps, in view, streams, null, isStreaming: true, camera, out mesh, out bool built))
                 {
-                    if (!BuildTrails(ps, view, streams)) return false;
-                    mesh = r.TrailMeshFor(camera);
-                    WriteTo(mesh, Matrix4x4.identity, streaming: true);
-                    return true;
-                }
-                if (TryBuildTrailsNativeCore(r, ps, in view, streams, null, isStreaming: true, camera, out mesh, out bool built))
                     return built;
-                if (!BuildTrails(ps, view, streams)) return false;
+                }
+                if (!BuildTrailsManaged(ps, view, streams)) return false;
                 mesh = r.TrailMeshFor(camera);
                 WriteTo(mesh, Matrix4x4.identity, streaming: true);
                 return true;
@@ -633,16 +625,20 @@ namespace UnityEngine
                 int trailCount = m_DrawTrails.Count;
                 if (trailCount == 0) { built = false; return true; }
 
-                int maxVerts = 0, maxIndices = 0;
+                long maxVertsLong = 0, maxIndicesLong = 0;
                 for (int i = 0; i < trailCount; i++)
                 {
                     int pc = m_DrawTrails[i].Points.Count;
                     if (pc == 0) continue;
-                    int pts = pc + 1;
-                    maxVerts += pts * 2;
-                    maxIndices += (pts - 1) * 6;
+                    long pts = (long)pc + 1;
+                    maxVertsLong += pts * 2;
+                    maxIndicesLong += (pts - 1) * 6;
                 }
-                if (maxVerts == 0) { built = false; return true; }
+                if (maxVertsLong == 0) { built = false; return true; }
+                if (maxVertsLong > Array.MaxLength || maxIndicesLong > Array.MaxLength)
+                    return false;
+                int maxVerts = (int)maxVertsLong;
+                int maxIndices = (int)maxIndicesLong;
 
                 var T = ps.m_Trails;
                 var toWorld = simulationPose ?? (T.worldSpace ? Matrix4x4.identity : ps.SimulationToWorld());
@@ -723,7 +719,7 @@ namespace UnityEngine
                 else
                 {
                     Reserve(maxVerts, maxIndices);
-                    PrepareGeometryUvBuffers(uvChannels, fastDefaultUv, meshUv1: false);
+                    PrepareGeometryUvBuffers(uvChannels, meshUv1: false);
                     outPos = Positions;
                     outNrm = Normals;
                     outTan = Tangents;
@@ -763,6 +759,10 @@ namespace UnityEngine
                     if (VertexCount == 0) { built = false; return true; }
                     streamingMesh.m_IndicesVersion++;
                     streamingMesh.FinishStreamedWrite(VertexCount, IndexCount, streaming: true);
+                }
+                else if (fastDefaultUv && VertexCount > 0 && m_PackedUvs[0] != null)
+                {
+                    Array.Copy(m_PackedUvs[0], Uvs, VertexCount);
                 }
 
                 built = VertexCount > 0;

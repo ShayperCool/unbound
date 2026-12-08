@@ -1144,7 +1144,12 @@ fn key_step(time: f32) -> f32 {
 
 #[inline(always)]
 fn grad_step(time: f32, first: f32, last: f32) -> f32 {
-    (time * KEY_STEPS).max(first).min(last)
+    let v = time * KEY_STEPS;
+    if v.is_nan() {
+        return f32::NAN;
+    }
+    let v = if v < first { first } else { v };
+    if v > last { last } else { v }
 }
 
 #[inline(always)]
@@ -3236,8 +3241,8 @@ unsafe fn emit_mesh_particle(
         let write_tangents =
             (flags & BUILD_FLAG_STREAM_TANGENTS) != 0 && !outputs.tangents.is_null();
         let write_colors = (flags & BUILD_FLAG_STREAM_COLORS) != 0 && !outputs.colors.is_null();
-        let fast_uv = (flags & BUILD_FLAG_FAST_DEFAULT_UV) != 0;
-        let mesh_uv1 = (flags & BUILD_FLAG_MESH_UV1) != 0;
+        let fast_uv =
+            (flags & BUILD_FLAG_FAST_DEFAULT_UV) != 0 && (flags & BUILD_FLAG_MESH_UV1) == 0;
         let tint = [
             color[0] as f32 / 255.0_f32,
             color[1] as f32 / 255.0_f32,
@@ -3247,13 +3252,10 @@ unsafe fn emit_mesh_particle(
         let fallback_normal = vec3_neg(view.forward);
         let src_uv0 = sm.uvs[0];
         let src_uv0_len = sm.uv_lens[0] as usize;
-        let src_uv1 = sm.uvs[1];
-        let src_uv1_len = sm.uv_lens[1] as usize;
 
-        // If custom streams need base UV or base Color, we write base UVs into uv0 (or a small buffer)
+        // If custom streams need base UV or base Color, we write base UVs into uv0
         // before running write_particle_streams. When fast_uv is true, uv0 is final directly.
         let uv0_dst = outputs.uvs[0];
-        let uv1_dst = outputs.uvs[1];
 
         for v in 0..n {
             let dst_v = v0 + v;
@@ -3317,14 +3319,6 @@ unsafe fn emit_mesh_particle(
             ];
             if !uv0_dst.is_null() {
                 unsafe { *uv0_dst.add(dst_v) = mapped_uv };
-            }
-            if fast_uv && mesh_uv1 && !uv1_dst.is_null() {
-                let u1 = if !src_uv1.is_null() && v < src_uv1_len {
-                    unsafe { *src_uv1.add(v) }
-                } else {
-                    [0.0; 4]
-                };
-                unsafe { *uv1_dst.add(dst_v) = u1 };
             }
         }
 
@@ -3462,7 +3456,7 @@ fn build_trails_impl(
     alpha_keys: &[NativeGradientAlphaKey],
     streams: &[u8],
     outputs: &NativeParticleMeshOutputs,
-) -> NativeParticleMeshResult {
+) -> Option<NativeParticleMeshResult> {
     let flags = cfg.flags;
     let measured = (flags & TRAIL_FLAG_MEASURED) != 0;
     let linear = (flags & TRAIL_FLAG_LINEAR) != 0;
@@ -3483,7 +3477,7 @@ fn build_trails_impl(
     let mut min_pt = [f32::MAX, f32::MAX, f32::MAX];
     let mut max_pt = [-f32::MAX, -f32::MAX, -f32::MAX];
 
-    SCRATCH.with(|cell| {
+    let ok = SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let s = &mut *guard;
         for trail in trails {
@@ -3492,10 +3486,13 @@ fn build_trails_impl(
                 continue;
             }
             let p_off = trail.point_offset as usize;
-            if p_off.saturating_add(p_cnt) > all_points.len() {
-                continue;
+            let Some(p_end) = p_off.checked_add(p_cnt) else {
+                return false;
+            };
+            if p_end > all_points.len() {
+                return false;
             }
-            let t_points = &all_points[p_off..p_off + p_cnt];
+            let t_points = &all_points[p_off..p_end];
             let ribbon = (trail.flags & TRAIL_INPUT_RIBBON) != 0;
             let orphan = (trail.flags & TRAIL_INPUT_ORPHAN) != 0;
 
@@ -3609,10 +3606,26 @@ fn build_trails_impl(
             if n_pts < 2 {
                 continue;
             }
-            let needed_v = vertex_count + n_pts * 2;
-            let needed_i = index_count + (n_pts - 1) * 6;
-            if needed_v > v_cap || needed_i > i_cap {
-                break;
+            let Some(add_v) = n_pts.checked_mul(2) else {
+                return false;
+            };
+            let Some(add_i) = (n_pts - 1).checked_mul(6) else {
+                return false;
+            };
+            let Some(needed_v) = vertex_count.checked_add(add_v) else {
+                return false;
+            };
+            let Some(needed_i) = index_count.checked_add(add_i) else {
+                return false;
+            };
+            if needed_v > i32::MAX as usize
+                || needed_i > i32::MAX as usize
+                || needed_v > v_cap
+                || needed_i > i_cap
+                || outputs.positions.is_null()
+                || outputs.indices.is_null()
+            {
+                return false;
             }
 
             s.trail_distances.clear();
@@ -3860,20 +3873,24 @@ fn build_trails_impl(
                 index_count += 6;
             }
         }
+        true
     });
 
+    if !ok {
+        return None;
+    }
     if vertex_count == 0 {
-        return NativeParticleMeshResult::default();
+        return Some(NativeParticleMeshResult::default());
     }
     let last_finite = unsafe { vec3_is_finite(*outputs.positions.add(vertex_count - 1)) };
-    NativeParticleMeshResult {
+    Some(NativeParticleMeshResult {
         vertex_count: vertex_count as u32,
         index_count: index_count as u32,
         particle_count: (vertex_count / 2) as u32,
         last_vertex_finite: if last_finite { 1 } else { 0 },
         center: vec3_scale_scalar(vec3_add(min_pt, max_pt), 0.5_f32),
         _pad: 0,
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3920,6 +3937,7 @@ extern "C" fn ffi_sort_particles(
 ) -> u32 {
     if particles.is_null()
         || count == 0
+        || count > i32::MAX as u32
         || to_world.is_null()
         || view.is_null()
         || out_order.is_null()
@@ -3980,6 +3998,7 @@ extern "C" fn ffi_build_quads(
     unsafe { *out_result = NativeParticleMeshResult::default() };
     if particles.is_null()
         || count == 0
+        || count > i32::MAX as u32
         || config.is_null()
         || outputs.is_null()
         || curves.is_null()
@@ -3992,9 +4011,6 @@ extern "C" fn ffi_build_quads(
 
     let cfg = unsafe { &*config };
     let out = unsafe { &*outputs };
-    if out.positions.is_null() || out.indices.is_null() {
-        return 0;
-    }
 
     let p_slice = unsafe { std::slice::from_raw_parts(particles, count as usize) };
     let curves_slice = unsafe { std::slice::from_raw_parts(curves, curve_count as usize) };
@@ -4064,9 +4080,19 @@ extern "C" fn ffi_build_quads(
         if drawn == 0 {
             return true;
         }
-        let needed_v = drawn * 4;
-        let needed_i = drawn * 6;
-        if needed_v > out.vertex_capacity as usize || needed_i > out.index_capacity as usize {
+        let Some(needed_v) = drawn.checked_mul(4) else {
+            return false;
+        };
+        let Some(needed_i) = drawn.checked_mul(6) else {
+            return false;
+        };
+        if needed_v > i32::MAX as usize
+            || needed_i > i32::MAX as usize
+            || needed_v > out.vertex_capacity as usize
+            || needed_i > out.index_capacity as usize
+            || out.positions.is_null()
+            || out.indices.is_null()
+        {
             return false;
         }
         if (cfg.flags & BUILD_FLAG_WRITE_BAKE_META) != 0 && drawn > out.particle_capacity as usize {
@@ -4164,6 +4190,7 @@ extern "C" fn ffi_build_meshes(
     unsafe { *out_result = NativeParticleMeshResult::default() };
     if particles.is_null()
         || count == 0
+        || count > i32::MAX as u32
         || config.is_null()
         || outputs.is_null()
         || curves.is_null()
@@ -4172,15 +4199,13 @@ extern "C" fn ffi_build_meshes(
         || (gradient_count as usize) < MESH_GRADIENT_SLOTS
         || source_meshes.is_null()
         || source_mesh_count == 0
+        || source_mesh_count > i32::MAX as u32
     {
         return 0;
     }
 
     let cfg = unsafe { &*config };
     let out = unsafe { &*outputs };
-    if out.positions.is_null() || out.indices.is_null() {
-        return 0;
-    }
 
     let p_slice = unsafe { std::slice::from_raw_parts(particles, count as usize) };
     let curves_slice = unsafe { std::slice::from_raw_parts(curves, curve_count as usize) };
@@ -4226,7 +4251,7 @@ extern "C" fn ffi_build_meshes(
         if sm.vertex_count > 0 && sm.vertices.is_null() {
             return 0;
         }
-        if sm.index_count > 0 && sm.indices.is_null() {
+        if sm.vertex_count > 0 && sm.index_count > 0 && sm.indices.is_null() {
             return 0;
         }
     }
@@ -4283,14 +4308,29 @@ extern "C" fn ffi_build_meshes(
             let p = &p_slice[pi_i32 as usize];
             let raw_idx = mesh_index_of(p, cfg.renderer_mesh_count);
             let pick = (raw_idx.min(mesh_count_i32 - 1).rem_euclid(mesh_count_i32)) as usize;
+            let sm = &meshes_slice[pick];
+            let vc = sm.vertex_count as usize;
+            let ic = if vc > 0 { sm.index_count as usize } else { 0 };
+            let Some(next_v) = total_verts.checked_add(vc) else {
+                return false;
+            };
+            let Some(next_i) = total_indices.checked_add(ic) else {
+                return false;
+            };
+            if next_v > i32::MAX as usize || next_i > i32::MAX as usize {
+                return false;
+            }
             mesh_vert_offsets.push(total_verts as u32);
             mesh_idx_offsets.push(total_indices as u32);
             mesh_picks.push(pick as u32);
-            total_verts = total_verts.saturating_add(meshes_slice[pick].vertex_count as usize);
-            total_indices = total_indices.saturating_add(meshes_slice[pick].index_count as usize);
+            total_verts = next_v;
+            total_indices = next_i;
         }
 
-        if total_verts > out.vertex_capacity as usize || total_indices > out.index_capacity as usize
+        if total_verts > out.vertex_capacity as usize
+            || total_indices > out.index_capacity as usize
+            || (total_verts > 0 && out.positions.is_null())
+            || (total_indices > 0 && out.indices.is_null())
         {
             return false;
         }
@@ -4408,14 +4448,16 @@ extern "C" fn ffi_build_trails(
         return 0;
     }
     unsafe { *out_result = NativeParticleMeshResult::default() };
-    if trails.is_null() || trail_count == 0 || config.is_null() || outputs.is_null() {
+    if trails.is_null()
+        || trail_count == 0
+        || trail_count > i32::MAX as u32
+        || config.is_null()
+        || outputs.is_null()
+    {
         return 0;
     }
     let cfg = unsafe { &*config };
     let out = unsafe { &*outputs };
-    if out.positions.is_null() || out.indices.is_null() {
-        return 0;
-    }
 
     let t_slice = unsafe { std::slice::from_raw_parts(trails, trail_count as usize) };
     let pt_slice = if points.is_null() || point_count == 0 {
@@ -4459,7 +4501,7 @@ extern "C" fn ffi_build_trails(
         unsafe { std::slice::from_raw_parts(streams, cfg.stream_count as usize) }
     };
 
-    let res = build_trails_impl(
+    let Some(res) = build_trails_impl(
         t_slice,
         pt_slice,
         time_slice,
@@ -4471,7 +4513,9 @@ extern "C" fn ffi_build_trails(
         ak_slice,
         stream_slice,
         out,
-    );
+    ) else {
+        return 0;
+    };
     unsafe { *out_result = res };
     1
 }
@@ -4886,5 +4930,268 @@ mod tests {
         );
         assert_eq!(ok, 0);
         assert_eq!(res.vertex_count, 0);
+    }
+
+    #[test]
+    fn trail_capacity_exhaustion_returns_failure() {
+        let trails = [NativeTrailInput {
+            head: [0.0, 0.0, 0.0],
+            width: 0.5,
+            color: [255, 255, 255, 255],
+            lifetime: 2.0,
+            head_time: 1.0,
+            width_random: 0.5,
+            color_random: 0.5,
+            point_offset: 0,
+            point_count: 3,
+            ribbon_offset: 0,
+            flags: 0,
+        }];
+        let pts = [[0.0, 0.0, 1.0], [0.0, 0.0, 2.0], [0.0, 0.0, 3.0]];
+        let times = [0.2, 0.5, 0.8];
+        let cfg = NativeTrailBuildConfig {
+            flags: TRAIL_FLAG_MEASURED | TRAIL_FLAG_FAST_DEFAULT_UV,
+            to_world: identity_mat(),
+            trail_time: 1.0,
+            uniform_scale: 1.0,
+            maximum_size: 1.0,
+            texture_scale_x: 1.0,
+            view: default_view(),
+            width_over_trail: NativeCurve {
+                scalar: 1.0,
+                ..Default::default()
+            },
+            color_over_trail: NativeGradient {
+                color_max: [1.0, 1.0, 1.0, 1.0],
+                color_min: [1.0, 1.0, 1.0, 1.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // 4 points => needs 8 vertices and 18 indices; provide capacity for only 4 vertices.
+        let mut pos = [[0.0_f32; 3]; 4];
+        let mut idx = [0i32; 6];
+        let out = NativeParticleMeshOutputs {
+            positions: pos.as_mut_ptr(),
+            normals: std::ptr::null_mut(),
+            tangents: std::ptr::null_mut(),
+            colors: std::ptr::null_mut(),
+            uvs: [std::ptr::null_mut(); 8],
+            indices: idx.as_mut_ptr(),
+            vertex_capacity: 4,
+            index_capacity: 6,
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let mut res = NativeParticleMeshResult::default();
+        let ok = ffi_build_trails(
+            trails.as_ptr(),
+            trails.len() as u32,
+            pts.as_ptr(),
+            pts.len() as u32,
+            times.as_ptr(),
+            times.len() as u32,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            &cfg,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &out,
+            &mut res,
+        );
+        assert_eq!(ok, 0);
+        assert_eq!(res.vertex_count, 0);
+    }
+
+    #[test]
+    fn mesh_zero_vertex_and_zero_index_edge_cases_and_last_vertex_finite() {
+        let mut particles = [sample_particle(0), sample_particle(1)];
+        let curves = [NativeCurve::default(); MESH_CURVE_SLOTS];
+        let gradients = [NativeGradient::default(); MESH_GRADIENT_SLOTS];
+        let cfg = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED | BUILD_FLAG_FAST_DEFAULT_UV,
+            render_mode: RENDER_MODE_MESH,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale: [1.0; 3],
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            view: default_view(),
+            ..Default::default()
+        };
+
+        // Case 1: 0-vertex source mesh with non-empty index array must produce 0 vertices & 0 indices.
+        let orphan_indices = [0i32, 1, 2];
+        let empty_v_mesh = NativeSourceMesh {
+            vertices: std::ptr::null(),
+            normals: std::ptr::null(),
+            tangents: std::ptr::null(),
+            colors: std::ptr::null(),
+            uvs: [std::ptr::null(); 4],
+            uv_lens: [0; 4],
+            indices: orphan_indices.as_ptr(),
+            vertex_count: 0,
+            normal_count: 0,
+            tangent_count: 0,
+            color_count: 0,
+            index_count: orphan_indices.len() as u32,
+            bounds_size: [0.0; 3],
+        };
+        let empty_out = NativeParticleMeshOutputs {
+            positions: std::ptr::null_mut(),
+            normals: std::ptr::null_mut(),
+            tangents: std::ptr::null_mut(),
+            colors: std::ptr::null_mut(),
+            uvs: [std::ptr::null_mut(); 8],
+            indices: std::ptr::null_mut(),
+            vertex_capacity: 0,
+            index_capacity: 0,
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let mut res = NativeParticleMeshResult::default();
+        let ok = ffi_build_meshes(
+            particles.as_ptr(),
+            particles.len() as u32,
+            &cfg,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &empty_v_mesh,
+            1,
+            &empty_out,
+            &mut res,
+        );
+        assert_eq!(ok, 1);
+        assert_eq!(res.vertex_count, 0);
+        assert_eq!(res.index_count, 0);
+
+        // Case 2: Vertices with 0 triangle indices must succeed even when out.indices is null,
+        // and last_vertex_finite reflects finite vs NaN output vertices.
+        let src_verts = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let no_idx_mesh = NativeSourceMesh {
+            vertices: src_verts.as_ptr(),
+            normals: std::ptr::null(),
+            tangents: std::ptr::null(),
+            colors: std::ptr::null(),
+            uvs: [std::ptr::null(); 4],
+            uv_lens: [0; 4],
+            indices: std::ptr::null(),
+            vertex_count: src_verts.len() as u32,
+            normal_count: 0,
+            tangent_count: 0,
+            color_count: 0,
+            index_count: 0,
+            bounds_size: [1.0, 1.0, 0.0],
+        };
+        let mut out_pos = [[0.0_f32; 3]; 6];
+        let no_idx_out = NativeParticleMeshOutputs {
+            positions: out_pos.as_mut_ptr(),
+            normals: std::ptr::null_mut(),
+            tangents: std::ptr::null_mut(),
+            colors: std::ptr::null_mut(),
+            uvs: [std::ptr::null_mut(); 8],
+            indices: std::ptr::null_mut(),
+            vertex_capacity: 6,
+            index_capacity: 0,
+            particle_first: std::ptr::null_mut(),
+            particle_first_index: std::ptr::null_mut(),
+            particle_centres: std::ptr::null_mut(),
+            particle_transforms: std::ptr::null_mut(),
+            particle_capacity: 0,
+            _pad: 0,
+        };
+        let ok2 = ffi_build_meshes(
+            particles.as_ptr(),
+            particles.len() as u32,
+            &cfg,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &no_idx_mesh,
+            1,
+            &no_idx_out,
+            &mut res,
+        );
+        assert_eq!(ok2, 1);
+        assert_eq!(res.vertex_count, 6);
+        assert_eq!(res.index_count, 0);
+        assert_eq!(res.last_vertex_finite, 1);
+
+        // Non-finite last particle position sets last_vertex_finite = 0.
+        particles[1].position = [f32::NAN, 0.0, 0.0];
+        let ok3 = ffi_build_meshes(
+            particles.as_ptr(),
+            particles.len() as u32,
+            &cfg,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &no_idx_mesh,
+            1,
+            &no_idx_out,
+            &mut res,
+        );
+        assert_eq!(ok3, 1);
+        assert_eq!(res.last_vertex_finite, 0);
+
+        // grad_step propagates NaN like C# Math.Min(Math.Max(...)).
+        assert!(grad_step(f32::NAN, 0.0, KEY_STEPS).is_nan());
     }
 }

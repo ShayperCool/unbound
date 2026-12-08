@@ -938,6 +938,11 @@ namespace UnityEngine
             {
                 if (TryBuildTrailsNative(ps, in view, streams, simulationPose, out bool nativeBuilt))
                     return nativeBuilt;
+                return BuildTrailsManaged(ps, view, streams, simulationPose);
+            }
+
+            bool BuildTrailsManaged(ParticleSystem ps, View view, List<ParticleSystemVertexStream> streams, Matrix4x4? simulationPose = null)
+            {
                 ConfigureStreams(streams);
                 VertexCount = 0; IndexCount = 0; Texture = null;
                 var T = ps.m_Trails;
@@ -1152,6 +1157,11 @@ namespace UnityEngine
             {
                 if (TryBuildNative(r, ps, in view, simulationPose, out bool nativeBuilt))
                     return nativeBuilt;
+                return BuildManaged(r, ps, view, simulationPose);
+            }
+
+            bool BuildManaged(ParticleSystemRenderer r, ParticleSystem ps, View view, Matrix4x4? simulationPose = null)
+            {
                 ConfigureStreams(r.m_VertexStreams);
                 if (r.m_RenderMode == ParticleSystemRenderMode.Mesh && !r.m_CustomVertexStreams) ConfigureMeshLayout(r.m_Meshes);
                 r.RequestStreams(ps);

@@ -493,7 +493,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void ParallelQuadAndMeshPathsMatchManaged()
         {
-            // 1,600 particles (> PARALLEL_QUAD_THRESHOLD = 1024)
+            // 1,600 particles (> PARALLEL_QUAD_THRESHOLD = 512)
             var (psQ, rQ) = CreateSystem("parallel_quads", 1600);
             rQ.sortMode = ParticleSystemSortMode.Distance;
             rQ.renderMode = ParticleSystemRenderMode.Billboard;
@@ -644,6 +644,415 @@ namespace UnityEngine.Tests
             m_Output.WriteLine($"[O041 100k-particle synthetic: 50x2,000] managed={managedMs:F3} ms/f ({managedAllocPerFrame} B/f), native={nativeMs:F3} ms/f ({nativeAllocPerFrame} B/f), speedup={speedup:F2}x");
             Assert.Equal(0L, nativeAllocPerFrame);
             Assert.True(nativeMs < managedMs, $"Expected native ({nativeMs:F3}ms) faster than managed ({managedMs:F3}ms)");
+        }
+
+        static void AssertStreamingMeshesMatch(Mesh expected, Mesh actual, float tol = 1e-4f)
+        {
+            Assert.Equal(expected.m_StreamVertexCount, actual.m_StreamVertexCount);
+            Assert.Equal(expected.m_StreamIndexCount, actual.m_StreamIndexCount);
+            Assert.Equal(expected.indexFormat, actual.indexFormat);
+            int vCount = expected.m_StreamVertexCount;
+            int iCount = expected.m_StreamIndexCount;
+            for (int i = 0; i < vCount; i++)
+                AssertVec3Near(expected.m_Vertices[i], actual.m_Vertices[i], tol, $"stream pos[{i}]");
+
+            Assert.Equal(expected.m_Normals != null, actual.m_Normals != null);
+            if (expected.m_Normals != null)
+                for (int i = 0; i < vCount; i++)
+                    AssertVec3Near(expected.m_Normals[i], actual.m_Normals[i], tol, $"stream nrm[{i}]");
+
+            Assert.Equal(expected.m_Tangents != null, actual.m_Tangents != null);
+            if (expected.m_Tangents != null)
+                for (int i = 0; i < vCount; i++)
+                    AssertVec4Near(expected.m_Tangents[i], actual.m_Tangents[i], tol, $"stream tan[{i}]");
+
+            Assert.Equal(expected.m_Colors != null, actual.m_Colors != null);
+            if (expected.m_Colors != null)
+                for (int i = 0; i < vCount; i++)
+                {
+                    var ec = expected.m_Colors[i];
+                    var ac = actual.m_Colors[i];
+                    Assert.True(
+                        Math.Abs(ec.r - ac.r) <= 1 && Math.Abs(ec.g - ac.g) <= 1 &&
+                        Math.Abs(ec.b - ac.b) <= 1 && Math.Abs(ec.a - ac.a) <= 1,
+                        $"stream col[{i}]: expected {ec}, actual {ac}");
+                }
+
+            for (int ch = 0; ch < 8; ch++)
+            {
+                Assert.Equal(expected.m_UVDimensions[ch], actual.m_UVDimensions[ch]);
+                Assert.Equal(expected.m_UVs[ch] != null, actual.m_UVs[ch] != null);
+                if (expected.m_UVs[ch] != null)
+                    for (int i = 0; i < vCount; i++)
+                        AssertVec4Near(expected.m_UVs[ch][i], actual.m_UVs[ch][i], tol, $"stream uv{ch}[{i}]");
+            }
+
+            Assert.Single(expected.m_SubMeshes);
+            Assert.Single(actual.m_SubMeshes);
+            var eIdx = expected.m_SubMeshes[0].Indices;
+            var aIdx = actual.m_SubMeshes[0].Indices;
+            for (int i = 0; i < iCount; i++)
+                Assert.Equal(eIdx[i], aIdx[i]);
+        }
+
+        [Fact]
+        public void StreamingDrawAndTrailBuildersMatchManagedAcrossStreamChanges()
+        {
+            var (ps, r) = CreateSystem("streaming_parity", 64);
+            var tr = ps.trails;
+            tr.enabled = true;
+            tr.mode = ParticleSystemTrailMode.PerParticle;
+            tr.lifetime = 1.0f;
+            tr.minVertexDistance = 0.05f;
+            ps.Clear();
+            ps.Emit(48);
+            for (int step = 0; step < 5; step++) ps.Simulate(0.12f, true, false, false);
+
+            var camGoRef = Track(new GameObject("cam_ref"));
+            var camRef = camGoRef.AddComponent<Camera>();
+            var camGoNat = Track(new GameObject("cam_nat"));
+            var camNat = camGoNat.AddComponent<Camera>();
+            var view = PerspectiveView();
+
+            var streamConfigs = new[]
+            {
+                new List<ParticleSystemVertexStream>
+                {
+                    ParticleSystemVertexStream.Position,
+                    ParticleSystemVertexStream.Normal,
+                    ParticleSystemVertexStream.Color,
+                    ParticleSystemVertexStream.UV,
+                },
+                new List<ParticleSystemVertexStream>
+                {
+                    ParticleSystemVertexStream.Position,
+                    ParticleSystemVertexStream.Normal,
+                    ParticleSystemVertexStream.Tangent,
+                    ParticleSystemVertexStream.Color,
+                    ParticleSystemVertexStream.UV,
+                    ParticleSystemVertexStream.Center,
+                    ParticleSystemVertexStream.SizeXYZ,
+                    ParticleSystemVertexStream.AgePercent,
+                },
+                new List<ParticleSystemVertexStream>
+                {
+                    ParticleSystemVertexStream.Position,
+                    ParticleSystemVertexStream.UV,
+                },
+            };
+
+            var gRef = new ParticleSystemRenderer.Geometry();
+            var gNat = new ParticleSystemRenderer.Geometry();
+            foreach (var streams in streamConfigs)
+            {
+                r.SetActiveVertexStreams(streams);
+
+                ParticleNative.ForceManagedMeshFallback = true;
+                bool okRef = gRef.BuildAndWriteStreaming(r, ps, view, camRef, out var mRef);
+
+                ParticleNative.ForceManagedMeshFallback = false;
+                bool okNat = gNat.BuildAndWriteStreaming(r, ps, view, camNat, out var mNat);
+
+                Assert.Equal(okRef, okNat);
+                Assert.True(okNat);
+                AssertStreamingMeshesMatch(mRef, mNat);
+            }
+
+            var trailStreamConfigs = new[]
+            {
+                new List<ParticleSystemVertexStream>
+                {
+                    ParticleSystemVertexStream.Position,
+                    ParticleSystemVertexStream.Color,
+                    ParticleSystemVertexStream.UV,
+                },
+                new List<ParticleSystemVertexStream>
+                {
+                    ParticleSystemVertexStream.Position,
+                    ParticleSystemVertexStream.Normal,
+                    ParticleSystemVertexStream.Tangent,
+                    ParticleSystemVertexStream.Color,
+                    ParticleSystemVertexStream.UV,
+                    ParticleSystemVertexStream.NextTrailCenter,
+                    ParticleSystemVertexStream.PreviousTrailCenter,
+                    ParticleSystemVertexStream.PercentageAlongTrail,
+                    ParticleSystemVertexStream.TrailWidth,
+                },
+            };
+
+            var tgRef = new ParticleSystemRenderer.Geometry();
+            var tgNat = new ParticleSystemRenderer.Geometry();
+            foreach (var tStreams in trailStreamConfigs)
+            {
+                ParticleNative.ForceManagedMeshFallback = true;
+                bool okRef = tgRef.BuildTrailsAndWriteStreaming(r, ps, view, tStreams, camRef, out var mRef);
+
+                ParticleNative.ForceManagedMeshFallback = false;
+                bool okNat = tgNat.BuildTrailsAndWriteStreaming(r, ps, view, tStreams, camNat, out var mNat);
+
+                Assert.Equal(okRef, okNat);
+                Assert.True(okNat);
+                AssertStreamingMeshesMatch(mRef, mNat);
+            }
+        }
+
+        [Fact]
+        public void MeshParticlesMultiSubmeshBaseVertexTexCoord1AndZeroIndexStreamingMatchManaged()
+        {
+            // Multi-submesh source mesh with non-zero BaseVertex, tangents, and TexCoord1 (uv2).
+            var multi = Track(new Mesh());
+            multi.m_Vertices = new[]
+            {
+                new Vector3(0f, 0f, 0f), new Vector3(1f, 0f, 0f), new Vector3(0f, 1f, 0f),
+                new Vector3(0f, 0f, 1f), new Vector3(1f, 0f, 1f), new Vector3(0f, 1f, 1f),
+            };
+            multi.m_Normals = new[]
+            {
+                Vector3.back, Vector3.back, Vector3.back,
+                Vector3.forward, Vector3.forward, Vector3.forward,
+            };
+            multi.m_Tangents = new[]
+            {
+                new Vector4(1f, 0f, 0f, 1f), new Vector4(1f, 0f, 0f, 1f), new Vector4(1f, 0f, 0f, 1f),
+                new Vector4(1f, 0f, 0f, -1f), new Vector4(1f, 0f, 0f, -1f), new Vector4(1f, 0f, 0f, -1f),
+            };
+            multi.m_UVs[0] = new[]
+            {
+                new Vector4(0f, 0f, 0f, 0f), new Vector4(1f, 0f, 0f, 0f), new Vector4(0f, 1f, 0f, 0f),
+                new Vector4(0.2f, 0.2f, 0f, 0f), new Vector4(0.8f, 0.2f, 0f, 0f), new Vector4(0.2f, 0.8f, 0f, 0f),
+            };
+            multi.m_UVDimensions[0] = 2;
+            multi.m_UVs[1] = new[]
+            {
+                new Vector4(0.1f, 0.2f, 0.3f, 0.4f), new Vector4(0.5f, 0.6f, 0.7f, 0.8f), new Vector4(0.9f, 0.1f, 0.2f, 0.3f),
+                new Vector4(0.4f, 0.5f, 0.6f, 0.7f), new Vector4(0.8f, 0.9f, 0.1f, 0.2f), new Vector4(0.3f, 0.4f, 0.5f, 0.6f),
+            };
+            multi.m_UVDimensions[1] = 4;
+            multi.m_SubMeshes.Clear();
+            multi.m_SubMeshes.Add(new Mesh.SubMesh { Topology = MeshTopology.Triangles, BaseVertex = 0, Indices = new[] { 0, 1, 2 } });
+            multi.m_SubMeshes.Add(new Mesh.SubMesh { Topology = MeshTopology.Triangles, BaseVertex = 3, Indices = new[] { 0, 2, 1 } });
+            multi.UpdateBounds();
+
+            var (ps, r) = CreateSystem("mesh_multi_submesh", 24);
+            r.renderMode = ParticleSystemRenderMode.Mesh;
+            r.mesh = multi;
+            var view = PerspectiveView();
+            AssertNativeMatchesManaged(r, ps, view);
+
+            // Also verify streaming parity with a second mesh that has vertices but 0 triangle indices
+            // on a brand-new streaming mesh (sub.Indices is Array.Empty<int>()).
+            var vertOnly = Track(new Mesh());
+            vertOnly.m_Vertices = new[] { new Vector3(0f, 0f, 0f), new Vector3(1f, 0f, 0f), new Vector3(0f, 1f, 0f) };
+            vertOnly.m_SubMeshes.Clear();
+            vertOnly.m_SubMeshes.Add(new Mesh.SubMesh { Topology = MeshTopology.Triangles, BaseVertex = 0, Indices = Array.Empty<int>() });
+            vertOnly.UpdateBounds();
+
+            var (ps2, r2) = CreateSystem("mesh_zero_idx", 8);
+            r2.renderMode = ParticleSystemRenderMode.Mesh;
+            r2.mesh = vertOnly;
+            var camRef = Track(new GameObject("c_ref")).AddComponent<Camera>();
+            var camNat = Track(new GameObject("c_nat")).AddComponent<Camera>();
+            var gRef = new ParticleSystemRenderer.Geometry();
+            var gNat = new ParticleSystemRenderer.Geometry();
+
+            ParticleNative.ForceManagedMeshFallback = true;
+            bool okRef = gRef.BuildAndWriteStreaming(r2, ps2, view, camRef, out var mRef);
+
+            ParticleNative.ForceManagedMeshFallback = false;
+            bool okNat = gNat.BuildAndWriteStreaming(r2, ps2, view, camNat, out var mNat);
+
+            Assert.True(okRef);
+            Assert.True(okNat);
+            AssertStreamingMeshesMatch(mRef, mNat);
+        }
+
+        static void AssertBakeFloatNear(float a, float b, string label)
+        {
+            if (float.IsNaN(a) || float.IsNaN(b))
+            {
+                // Packed Color32 texels (e.g. alpha = 255) have all-1s exponent bits and appear as NaN floats.
+                int ba = BitConverter.SingleToInt32Bits(a);
+                int bb = BitConverter.SingleToInt32Bits(b);
+                for (int shift = 0; shift < 32; shift += 8)
+                {
+                    int ca = (ba >> shift) & 0xFF;
+                    int cb = (bb >> shift) & 0xFF;
+                    Assert.True(Math.Abs(ca - cb) <= 1, $"{label}: packed bytes 0x{ba:X8} vs 0x{bb:X8}");
+                }
+                return;
+            }
+            Assert.True(MathF.Abs(a - b) <= 1e-3f, $"{label}: ref={a} nat={b}");
+        }
+
+        [Fact]
+        public void BakeTextureAndBakeTrailsTextureMatchManaged()
+        {
+            var camGo = Track(new GameObject("bake_cam"));
+            camGo.transform.position = new Vector3(0f, 1f, -8f);
+            var cam = camGo.AddComponent<Camera>();
+
+            // Billboard & Mesh BakeTexture across PerVertex, PerParticle, and IncludeParticleIndices.
+            var optionsList = new[]
+            {
+                ParticleSystemBakeTextureOptions.PerVertex,
+                ParticleSystemBakeTextureOptions.PerParticle,
+                ParticleSystemBakeTextureOptions.PerVertex | ParticleSystemBakeTextureOptions.IncludeParticleIndices,
+                ParticleSystemBakeTextureOptions.PerParticle | ParticleSystemBakeTextureOptions.IncludeParticleIndices,
+            };
+
+            var cube = Track(GameObject.CreatePrimitive(PrimitiveType.Cube)).GetComponent<MeshFilter>().sharedMesh;
+            foreach (var mode in new[] { ParticleSystemRenderMode.Billboard, ParticleSystemRenderMode.Mesh })
+            {
+                var (ps, r) = CreateSystem($"bake_{mode}", 32);
+                r.renderMode = mode;
+                if (mode == ParticleSystemRenderMode.Mesh) r.mesh = cube;
+
+                foreach (var opt in optionsList)
+                {
+                    Texture2D vRef = null, iRef = null, vNat = null, iNat = null;
+                    ParticleNative.ForceManagedMeshFallback = true;
+                    int countRef = r.BakeTexture(ref vRef, ref iRef, cam, opt);
+
+                    ParticleNative.ForceManagedMeshFallback = false;
+                    int countNat = r.BakeTexture(ref vNat, ref iNat, cam, opt);
+
+                    if (vRef != null) Track(vRef);
+                    if (iRef != null) Track(iRef);
+                    if (vNat != null) Track(vNat);
+                    if (iNat != null) Track(iNat);
+
+                    Assert.Equal(countRef, countNat);
+                    Assert.True(countNat > 0);
+                    Assert.Equal(vRef.width, vNat.width);
+                    Assert.Equal(vRef.height, vNat.height);
+                    Assert.Equal(iRef.width, iNat.width);
+                    Assert.Equal(iRef.height, iNat.height);
+
+                    var vRefData = vRef.GetPixelData<float>(0);
+                    var vNatData = vNat.GetPixelData<float>(0);
+                    Assert.Equal(vRefData.Length, vNatData.Length);
+                    for (int k = 0; k < vRefData.Length; k++)
+                        AssertBakeFloatNear(vRefData[k], vNatData[k], $"{mode}/{opt} vert[{k}]");
+
+                    var iRefData = iRef.GetPixelData<float>(0);
+                    var iNatData = iNat.GetPixelData<float>(0);
+                    Assert.Equal(iRefData.Length, iNatData.Length);
+                    for (int k = 0; k < iRefData.Length; k++)
+                        Assert.Equal(iRefData[k], iNatData[k]);
+                }
+            }
+
+            // BakeTrailsTexture parity.
+            var (tps, trRenderer) = CreateSystem("bake_trails", 0);
+            var tr = tps.trails;
+            tr.enabled = true;
+            tr.mode = ParticleSystemTrailMode.PerParticle;
+            tr.lifetime = 1.0f;
+            tr.minVertexDistance = 0.05f;
+            tps.Emit(24);
+            for (int step = 0; step < 5; step++) tps.Simulate(0.12f, true, false, false);
+
+            Texture2D tvRef = null, tiRef = null, tvNat = null, tiNat = null;
+            ParticleNative.ForceManagedMeshFallback = true;
+            int tcRef = trRenderer.BakeTrailsTexture(ref tvRef, ref tiRef, cam, ParticleSystemBakeTextureOptions.PerVertex);
+
+            ParticleNative.ForceManagedMeshFallback = false;
+            int tcNat = trRenderer.BakeTrailsTexture(ref tvNat, ref tiNat, cam, ParticleSystemBakeTextureOptions.PerVertex);
+
+            if (tvRef != null) Track(tvRef);
+            if (tiRef != null) Track(tiRef);
+            if (tvNat != null) Track(tvNat);
+            if (tiNat != null) Track(tiNat);
+
+            Assert.Equal(tcRef, tcNat);
+            Assert.True(tcNat > 0);
+            Assert.Equal(tvRef.width, tvNat.width);
+            Assert.Equal(tvRef.height, tvNat.height);
+            var tvRefData = tvRef.GetPixelData<float>(0);
+            var tvNatData = tvNat.GetPixelData<float>(0);
+            for (int k = 0; k < tvRefData.Length; k++)
+                AssertBakeFloatNear(tvRefData[k], tvNatData[k], $"trail vert[{k}]");
+            var tiRefData = tiRef.GetPixelData<float>(0);
+            var tiNatData = tiNat.GetPixelData<float>(0);
+            for (int k = 0; k < tiRefData.Length; k++)
+                Assert.Equal(tiRefData[k], tiNatData[k]);
+        }
+
+        [Fact]
+        public void NativeBuildFollowedByManagedFallbackOnSameGeometryPreservesUvsAndBakeMetadata()
+        {
+            // Regression test for UV0 buffer aliasing (m_PackedUvs[0] vs Uvs) and
+            // bake metadata resize lockstep (billboard bake -> managed mesh bake on same Geometry).
+            var (ps, r) = CreateSystem("same_geom_fallback", 32);
+            var view = PerspectiveView();
+            var sharedGeom = new ParticleSystemRenderer.Geometry();
+
+            // 1. Run native fast-UV build, then managed fallback build on the exact same Geometry instance.
+            ParticleNative.ForceManagedMeshFallback = false;
+            Assert.True(sharedGeom.Build(r, ps, view));
+
+            var refMesh = Track(new Mesh());
+            var freshGeom = new ParticleSystemRenderer.Geometry();
+            ParticleNative.ForceManagedMeshFallback = true;
+            Assert.True(freshGeom.Build(r, ps, view));
+            freshGeom.WriteTo(refMesh, Matrix4x4.identity);
+
+            var fallbackMesh = Track(new Mesh());
+            Assert.True(sharedGeom.Build(r, ps, view));
+            sharedGeom.WriteTo(fallbackMesh, Matrix4x4.identity);
+            AssertMeshesMatch(refMesh, fallbackMesh);
+
+            // 2. Run native billboard bake (>16 particles) then managed mesh bake on the exact same Geometry.
+            sharedGeom.Baking = true;
+            ParticleNative.ForceManagedMeshFallback = false;
+            Assert.True(sharedGeom.Build(r, ps, view));
+
+            var cube = Track(GameObject.CreatePrimitive(PrimitiveType.Cube)).GetComponent<MeshFilter>().sharedMesh;
+            r.renderMode = ParticleSystemRenderMode.Mesh;
+            r.mesh = cube;
+            ParticleNative.ForceManagedMeshFallback = true;
+            Assert.True(sharedGeom.Build(r, ps, view));
+            sharedGeom.Baking = false;
+        }
+
+        [Fact]
+        public void DegenerateZeroVertexMeshWithNonEmptyIndicesProducesZeroGeometry()
+        {
+            var deg = Track(new Mesh());
+            deg.m_Vertices = Array.Empty<Vector3>();
+            deg.m_SubMeshes.Clear();
+            deg.m_SubMeshes.Add(new Mesh.SubMesh { Topology = MeshTopology.Triangles, BaseVertex = 0, Indices = new[] { 0, 1, 2 } });
+
+            var (ps, r) = CreateSystem("deg_zero_vert", 12);
+            r.renderMode = ParticleSystemRenderMode.Mesh;
+            r.mesh = deg;
+            var view = PerspectiveView();
+
+            var gRef = new ParticleSystemRenderer.Geometry();
+            var gNat = new ParticleSystemRenderer.Geometry();
+
+            ParticleNative.ForceManagedMeshFallback = true;
+            bool okRef = gRef.Build(r, ps, view);
+
+            ParticleNative.ForceManagedMeshFallback = false;
+            bool okNat = gNat.Build(r, ps, view);
+
+            Assert.False(okRef);
+            Assert.False(okNat);
+            Assert.Equal(0, gNat.VertexCount);
+            Assert.Equal(0, gNat.IndexCount);
+        }
+
+        [Fact]
+        public void TrySortParticlesRejectsUndersizedOrderBuffer()
+        {
+            var (ps, _) = CreateSystem("sort_bounds", 16);
+            var view = PerspectiveView();
+            var tiny = new int[4];
+            bool ok = ParticleMeshNative.TrySortParticles(
+                ps.m_Particles, ps.m_Count, ParticleSystemSortMode.Distance, Matrix4x4.identity, in view, tiny, out int drawn);
+            Assert.False(ok);
+            Assert.Equal(0, drawn);
         }
     }
 }

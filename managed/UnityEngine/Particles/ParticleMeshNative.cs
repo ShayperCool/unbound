@@ -467,11 +467,15 @@ namespace Unbound.Runtime
             out bool needCustom1,
             out bool needCustom2)
         {
-            streamCount = streams.Count;
-            streamIds = EnsureStreamIds(streamCount);
+            streamIds = null;
+            streamCount = 0;
+            fastDefaultUv = false;
             needNextUv = false;
             needCustom1 = false;
             needCustom2 = false;
+            if (streams == null || streams.Count > byte.MaxValue) return false;
+            streamCount = streams.Count;
+            streamIds = EnsureStreamIds(streamCount);
             int floatStreamCount = 0;
             bool onlySingleUv = true;
             for (int i = 0; i < streamCount; i++)
@@ -504,6 +508,10 @@ namespace Unbound.Runtime
             out int streamCount,
             out bool fastDefaultUv)
         {
+            streamIds = null;
+            streamCount = 0;
+            fastDefaultUv = false;
+            if (streams == null || streams.Count > byte.MaxValue) return false;
             streamCount = streams.Count;
             streamIds = EnsureStreamIds(streamCount);
             int floatStreamCount = 0;
@@ -542,6 +550,65 @@ namespace Unbound.Runtime
             return true;
         }
 
+        static uint ComputeVertexCapacity(
+            Vector3[] positions, Vector3[] normals, Vector4[] tangents, Color32[] colors,
+            Vector4[] uv0, Vector4[] uv1, Vector4[] uv2, Vector4[] uv3,
+            Vector4[] uv4, Vector4[] uv5, Vector4[] uv6, Vector4[] uv7)
+        {
+            if (positions == null) return 0u;
+            int cap = positions.Length;
+            if (normals != null && normals.Length < cap) cap = normals.Length;
+            if (tangents != null && tangents.Length < cap) cap = tangents.Length;
+            if (colors != null && colors.Length < cap) cap = colors.Length;
+            if (uv0 != null && uv0.Length < cap) cap = uv0.Length;
+            if (uv1 != null && uv1.Length < cap) cap = uv1.Length;
+            if (uv2 != null && uv2.Length < cap) cap = uv2.Length;
+            if (uv3 != null && uv3.Length < cap) cap = uv3.Length;
+            if (uv4 != null && uv4.Length < cap) cap = uv4.Length;
+            if (uv5 != null && uv5.Length < cap) cap = uv5.Length;
+            if (uv6 != null && uv6.Length < cap) cap = uv6.Length;
+            if (uv7 != null && uv7.Length < cap) cap = uv7.Length;
+            return (uint)cap;
+        }
+
+        static uint ComputeParticleCapacity(
+            int[] particleFirst, int[] particleFirstIndex, Vector3[] particleCentres, Matrix4x4[] particleTransforms)
+        {
+            int cap = int.MaxValue;
+            if (particleFirst != null && particleFirst.Length < cap) cap = particleFirst.Length;
+            if (particleFirstIndex != null && particleFirstIndex.Length < cap) cap = particleFirstIndex.Length;
+            if (particleCentres != null && particleCentres.Length < cap) cap = particleCentres.Length;
+            if (particleTransforms != null && particleTransforms.Length < cap) cap = particleTransforms.Length;
+            return cap == int.MaxValue ? 0u : (uint)cap;
+        }
+
+        static bool ValidateParticleBuildInputs(
+            ParticleSystem.Particle[] particles,
+            int count,
+            in NativeParticleBuildConfig config,
+            NativeParticleCurve[] curves,
+            NativeParticleKeyframe[] keys,
+            int keyCount,
+            NativeParticleGradient[] gradients,
+            GradientColorKey[] colorKeys,
+            int colorKeyCount,
+            GradientAlphaKey[] alphaKeys,
+            int alphaKeyCount,
+            Vector4[] spriteRects,
+            int spriteRectCount,
+            byte[] streamIds)
+        {
+            if (particles == null || count <= 0 || count > particles.Length) return false;
+            if (curves == null || curves.Length < MeshCurveSlots) return false;
+            if (gradients == null || gradients.Length < MeshGradientSlots) return false;
+            if (keyCount < 0 || (keyCount > 0 && (keys == null || keyCount > keys.Length))) return false;
+            if (colorKeyCount < 0 || (colorKeyCount > 0 && (colorKeys == null || colorKeyCount > colorKeys.Length))) return false;
+            if (alphaKeyCount < 0 || (alphaKeyCount > 0 && (alphaKeys == null || alphaKeyCount > alphaKeys.Length))) return false;
+            if (spriteRectCount < 0 || (spriteRectCount > 0 && (spriteRects == null || spriteRectCount > spriteRects.Length))) return false;
+            if (config.StreamCount > 0 && (streamIds == null || streamIds.Length < config.StreamCount)) return false;
+            return true;
+        }
+
         internal static bool TrySortParticles(
             ParticleSystem.Particle[] particles,
             int count,
@@ -553,7 +620,9 @@ namespace Unbound.Runtime
         {
             drawnCount = 0;
             if (!Enabled || s_Api->SortParticles == null) return false;
-            if (count <= 0) return true;
+            if (count == 0) return true;
+            if (count < 0 || particles == null || count > particles.Length || outOrder == null || outOrder.Length < count)
+                return false;
             var m = toWorld;
             var nv = PackView(in view);
             fixed (ParticleSystem.Particle* pPtr = particles)
@@ -595,6 +664,9 @@ namespace Unbound.Runtime
         {
             result = default;
             if (!Enabled || s_Api->BuildQuads == null) return false;
+            if (!ValidateParticleBuildInputs(particles, count, in config, curves, keys, keyCount,
+                gradients, colorKeys, colorKeyCount, alphaKeys, alphaKeyCount, spriteRects, spriteRectCount, streamIds))
+                return false;
             var cfg = config;
             fixed (ParticleSystem.Particle* pPtr = particles)
             fixed (NativeParticleCurve* cPtr = curves)
@@ -638,13 +710,14 @@ namespace Unbound.Runtime
                     Uv6 = u6Ptr,
                     Uv7 = u7Ptr,
                     Indices = idxPtr,
-                    VertexCapacity = positions != null ? (uint)positions.Length : 0u,
+                    VertexCapacity = ComputeVertexCapacity(positions, normals, tangents, colors,
+                        uv0, uv1, uv2, uv3, uv4, uv5, uv6, uv7),
                     IndexCapacity = indices != null ? (uint)indices.Length : 0u,
                     ParticleFirst = pfPtr,
                     ParticleFirstIndex = pfiPtr,
                     ParticleCentres = pcPtr,
                     ParticleTransforms = null,
-                    ParticleCapacity = particleFirst != null ? (uint)particleFirst.Length : 0u,
+                    ParticleCapacity = ComputeParticleCapacity(particleFirst, particleFirstIndex, particleCentres, null),
                 };
                 NativeParticleMeshResult res = default;
                 uint ok = s_Api->BuildQuads(
@@ -734,7 +807,10 @@ namespace Unbound.Runtime
             out NativeParticleMeshResult result)
         {
             result = default;
-            if (!Enabled || s_Api->BuildMeshes == null || liveMeshes.Count == 0) return false;
+            if (!Enabled || s_Api->BuildMeshes == null || liveMeshes == null || liveMeshes.Count == 0) return false;
+            if (!ValidateParticleBuildInputs(particles, count, in config, curves, keys, keyCount,
+                gradients, colorKeys, colorKeyCount, alphaKeys, alphaKeyCount, spriteRects, spriteRectCount, streamIds))
+                return false;
 
             var cfg = config;
             int meshCount = liveMeshes.Count;
@@ -808,7 +884,7 @@ namespace Unbound.Runtime
             }
 
             // Multi-mesh path: pack the N small source meshes into flat reusable thread-local arrays once.
-            int totalV = 0, totalN = 0, totalT = 0, totalC = 0, totalU0 = 0, totalU1 = 0, totalU2 = 0, totalU3 = 0, totalI = 0;
+            long totalV = 0, totalN = 0, totalT = 0, totalC = 0, totalU0 = 0, totalU1 = 0, totalU2 = 0, totalU3 = 0, totalI = 0;
             for (int mi = 0; mi < meshCount; mi++)
             {
                 var m = liveMeshes[mi];
@@ -821,17 +897,21 @@ namespace Unbound.Runtime
                 if (m.m_UVs[1] != null) totalU1 += m.m_UVs[1].Length;
                 if (m.m_UVs[2] != null) totalU2 += m.m_UVs[2].Length;
                 if (m.m_UVs[3] != null) totalU3 += m.m_UVs[3].Length;
-                totalI += CountTriangleIndices(m, out _);
+                if (m.m_Vertices.Length > 0) totalI += CountTriangleIndices(m, out _);
             }
-            var pv = Ensure(ref t_PackMeshVerts, Math.Max(totalV, 1), 64);
-            var pn = totalN > 0 ? Ensure(ref t_PackMeshNormals, totalN, 64) : null;
-            var pt = totalT > 0 ? Ensure(ref t_PackMeshTangents, totalT, 64) : null;
-            var pc = totalC > 0 ? Ensure(ref t_PackMeshColors, totalC, 64) : null;
-            var pu0 = totalU0 > 0 ? Ensure(ref t_PackMeshUv0, totalU0, 64) : null;
-            var pu1 = totalU1 > 0 ? Ensure(ref t_PackMeshUv1, totalU1, 64) : null;
-            var pu2 = totalU2 > 0 ? Ensure(ref t_PackMeshUv2, totalU2, 64) : null;
-            var pu3 = totalU3 > 0 ? Ensure(ref t_PackMeshUv3, totalU3, 64) : null;
-            var pi = Ensure(ref t_FlatMeshIndices, Math.Max(totalI, 1), 64);
+            if (totalV > Array.MaxLength || totalN > Array.MaxLength || totalT > Array.MaxLength
+                || totalC > Array.MaxLength || totalU0 > Array.MaxLength || totalU1 > Array.MaxLength
+                || totalU2 > Array.MaxLength || totalU3 > Array.MaxLength || totalI > Array.MaxLength)
+                return false;
+            var pv = Ensure(ref t_PackMeshVerts, Math.Max((int)totalV, 1), 64);
+            var pn = totalN > 0 ? Ensure(ref t_PackMeshNormals, (int)totalN, 64) : null;
+            var pt = totalT > 0 ? Ensure(ref t_PackMeshTangents, (int)totalT, 64) : null;
+            var pc = totalC > 0 ? Ensure(ref t_PackMeshColors, (int)totalC, 64) : null;
+            var pu0 = totalU0 > 0 ? Ensure(ref t_PackMeshUv0, (int)totalU0, 64) : null;
+            var pu1 = totalU1 > 0 ? Ensure(ref t_PackMeshUv1, (int)totalU1, 64) : null;
+            var pu2 = totalU2 > 0 ? Ensure(ref t_PackMeshUv2, (int)totalU2, 64) : null;
+            var pu3 = totalU3 > 0 ? Ensure(ref t_PackMeshUv3, (int)totalU3, 64) : null;
+            var pi = Ensure(ref t_FlatMeshIndices, Math.Max((int)totalI, 1), 64);
             var descs = Ensure(ref t_SourceMeshes, meshCount, 8);
 
             fixed (Vector3* svBase = pv)
@@ -866,7 +946,7 @@ namespace Unbound.Runtime
                     int u3l = m.m_UVs[3] != null ? m.m_UVs[3].Length : 0;
                     if (u3l > 0) Array.Copy(m.m_UVs[3], 0, pu3, ou3, u3l);
                     int idxStart = oi;
-                    FlattenTriangleIndices(m, pi, ref oi);
+                    if (vl > 0) FlattenTriangleIndices(m, pi, ref oi);
                     int il = oi - idxStart;
 
                     descPtr[mi] = new NativeSourceMesh
@@ -982,13 +1062,14 @@ namespace Unbound.Runtime
                     Uv6 = u6Ptr,
                     Uv7 = u7Ptr,
                     Indices = idxPtr,
-                    VertexCapacity = positions != null ? (uint)positions.Length : 0u,
+                    VertexCapacity = ComputeVertexCapacity(positions, normals, tangents, colors,
+                        uv0, uv1, uv2, uv3, uv4, uv5, uv6, uv7),
                     IndexCapacity = indices != null ? (uint)indices.Length : 0u,
                     ParticleFirst = pfPtr,
                     ParticleFirstIndex = pfiPtr,
                     ParticleCentres = pcPtr,
                     ParticleTransforms = ptPtr,
-                    ParticleCapacity = particleFirst != null ? (uint)particleFirst.Length : 0u,
+                    ParticleCapacity = ComputeParticleCapacity(particleFirst, particleFirstIndex, particleCentres, particleTransforms),
                 };
                 NativeParticleMeshResult res = default;
                 uint ok = s_Api->BuildMeshes(
@@ -1025,12 +1106,16 @@ namespace Unbound.Runtime
             out NativeParticleMeshResult result)
         {
             result = default;
-            if (!Enabled || s_Api->BuildTrails == null) return false;
+            if (!Enabled || s_Api->BuildTrails == null || drawTrails == null) return false;
+            if (keyCount < 0 || (keyCount > 0 && (keys == null || keyCount > keys.Length))) return false;
+            if (colorKeyCount < 0 || (colorKeyCount > 0 && (colorKeys == null || colorKeyCount > colorKeys.Length))) return false;
+            if (alphaKeyCount < 0 || (alphaKeyCount > 0 && (alphaKeys == null || alphaKeyCount > alphaKeys.Length))) return false;
+            if (config.StreamCount > 0 && (streamIds == null || streamIds.Length < config.StreamCount)) return false;
             int trailCount = drawTrails.Count;
             if (trailCount == 0) return true;
 
-            int totalPoints = 0;
-            int totalRibbon = 0;
+            long totalPoints = 0;
+            long totalRibbon = 0;
             for (int i = 0; i < trailCount; i++)
             {
                 var tr = drawTrails[i];
@@ -1039,12 +1124,13 @@ namespace Unbound.Runtime
                 if (tr.Ribbon) totalRibbon += pc;
             }
             if (totalPoints == 0) return true;
+            if (totalPoints > Array.MaxLength || totalRibbon > Array.MaxLength) return false;
 
             var inputs = Ensure(ref t_TrailInputs, trailCount, 16);
-            var pts = Ensure(ref t_TrailPoints, totalPoints, 64);
-            var times = Ensure(ref t_TrailTimes, totalPoints, 64);
-            var rw = totalRibbon > 0 ? Ensure(ref t_RibbonWidths, totalRibbon, 64) : null;
-            var rc = totalRibbon > 0 ? Ensure(ref t_RibbonColors, totalRibbon, 64) : null;
+            var pts = Ensure(ref t_TrailPoints, (int)totalPoints, 64);
+            var times = Ensure(ref t_TrailTimes, (int)totalPoints, 64);
+            var rw = totalRibbon > 0 ? Ensure(ref t_RibbonWidths, (int)totalRibbon, 64) : null;
+            var rc = totalRibbon > 0 ? Ensure(ref t_RibbonColors, (int)totalRibbon, 64) : null;
 
             int ptOff = 0;
             int ribOff = 0;
@@ -1122,7 +1208,8 @@ namespace Unbound.Runtime
                     Uv6 = u6Ptr,
                     Uv7 = u7Ptr,
                     Indices = idxPtr,
-                    VertexCapacity = positions != null ? (uint)positions.Length : 0u,
+                    VertexCapacity = ComputeVertexCapacity(positions, normals, tangents, colors,
+                        uv0, uv1, uv2, uv3, uv4, uv5, uv6, uv7),
                     IndexCapacity = indices != null ? (uint)indices.Length : 0u,
                 };
                 NativeParticleMeshResult res = default;
