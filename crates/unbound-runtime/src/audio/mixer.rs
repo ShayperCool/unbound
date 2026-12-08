@@ -1270,6 +1270,8 @@ pub struct Source {
     pub params: SourceParams,
     /// Computed once per render chunk and reused while mixing this source's voices.
     spatial: spatial::Spatialized,
+    /// Mixer spatial epoch for which `spatial` is valid (0 = dirty).
+    cached_spatial_epoch: u64,
     main: Option<Voice>,
     one_shots: Vec<Voice>,
     /// Where the next `Play` starts (`time` set while stopped).
@@ -1748,6 +1750,10 @@ pub struct Mixer {
     groups: HashMap<u64, Group>,
     group_nodes: HashMap<u64, GroupNode>,
     group_order: Vec<u64>,
+    /// Root mixer handles (`handle == node.spec.mixer`) cached whenever group topology changes.
+    root_mixers: Vec<u64>,
+    /// Monotonic epoch bumped once per top-level render/advance call so sub-blocks reuse spatialization.
+    spatial_epoch: u64,
     /// Signal sent to each Receive or Duck Volume unit (by unit id) in the current block.
     sidechains: HashMap<String, Vec<f32>>,
     activated_mixers: HashSet<u64>,
@@ -1999,6 +2005,8 @@ impl Mixer {
             groups: HashMap::new(),
             group_nodes: HashMap::new(),
             group_order: Vec::new(),
+            root_mixers: Vec::new(),
+            spatial_epoch: 1,
             sidechains: HashMap::new(),
             activated_mixers: HashSet::new(),
             active_roots: HashSet::new(),
@@ -2515,6 +2523,7 @@ impl Mixer {
             params.has(source_flags::SURROUND_EFFECTS),
         );
         source.params = params;
+        source.cached_spatial_epoch = 0;
         if source.params.has(source_flags::SPATIALIZE) {
             source.attach_spatializer(self.plugins.active_spatializer(), &self.config);
             say_generator_spatializer(source);
@@ -2852,6 +2861,12 @@ impl Mixer {
                 .or_insert_with(|| vec![0.0; group_buf_len]);
         }
         self.group_order = order;
+        self.root_mixers.clear();
+        for (&root_handle, node) in &self.group_nodes {
+            if node.spec.mixer == root_handle {
+                self.root_mixers.push(root_handle);
+            }
+        }
         self.ensure_dsp_buffers();
         self.active_roots.reserve(
             self.group_nodes
@@ -2941,23 +2956,29 @@ impl Mixer {
                 );
             }
         }
-        self.refresh_active_mixer_roots();
-        for (handle, node) in &mut self.group_nodes {
-            if node.spec.mixer != *handle {
-                continue;
-            }
-            if self.active_roots.contains(handle) || !node.spec.enable_suspend {
-                node.suspended = false;
-                node.last_active = self.frames;
-            } else if self.frames.saturating_sub(node.last_active) > self.config.sample_rate as u64
-            {
-                node.suspended = true;
+        if !self.root_mixers.is_empty() {
+            self.refresh_active_mixer_roots();
+            for &root_handle in &self.root_mixers {
+                let Some(node) = self.group_nodes.get_mut(&root_handle) else {
+                    continue;
+                };
+                if self.active_roots.contains(&root_handle) || !node.spec.enable_suspend {
+                    node.suspended = false;
+                    node.last_active = self.frames;
+                } else if self.frames.saturating_sub(node.last_active)
+                    > self.config.sample_rate as u64
+                {
+                    node.suspended = true;
+                }
             }
         }
     }
 
     fn refresh_active_mixer_roots(&mut self) {
         self.active_roots.clear();
+        if self.root_mixers.is_empty() {
+            return;
+        }
         // A playing clipless callback is activity even when it generates silence.
         for source in self.sources.values().filter(|s| s.active()) {
             let mut handle = source.params.group;
@@ -3852,6 +3873,7 @@ impl Mixer {
             }
             return;
         }
+        self.bump_spatial_epoch();
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(BLOCK);
@@ -3944,15 +3966,15 @@ impl Mixer {
     /// carries mid-window RMS energy or has an unmuted routed source that can emit samples
     /// (including through nested `outputAudioMixerGroup` ancestors).
     fn suspendable_roots_need_mix(&self) -> bool {
-        if self.group_nodes.is_empty() {
+        if self.root_mixers.is_empty() {
             return false;
         }
         let mut any_suspendable = false;
-        for (&handle, node) in &self.group_nodes {
-            if node.spec.mixer != handle
-                || !node.spec.enable_suspend
-                || node.spec.suspend_threshold <= 0.0
-            {
+        for &handle in &self.root_mixers {
+            let Some(node) = self.group_nodes.get(&handle) else {
+                continue;
+            };
+            if !node.spec.enable_suspend || node.spec.suspend_threshold <= 0.0 {
                 continue;
             }
             if !node.suspended && node.energy > 0.0 {
@@ -4037,6 +4059,7 @@ impl Mixer {
         if self.try_advance_suspendable_final_window(frames) {
             return;
         }
+        self.bump_spatial_epoch();
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(BLOCK);
@@ -4076,6 +4099,7 @@ impl Mixer {
 
         // Match `render_block`'s initial activation/wake at `t0`.
         self.activate_and_wake_mixers();
+        self.refresh_active_mixer_roots();
 
         let fade_done_at = self.input_fade_curve.len().max(dsp_frames as usize);
         for (&handle, node) in &self.group_nodes {
@@ -4335,6 +4359,7 @@ impl Mixer {
         self.frames = last_w;
 
         // Render the final single DSP window `[last_w, t1)` with exact `render_block`.
+        self.bump_spatial_epoch();
         let mut done = 0;
         while done < dsp_frames as usize {
             let n = (dsp_frames as usize - done).min(BLOCK);
@@ -4636,6 +4661,7 @@ impl Mixer {
             }
         }
 
+        self.bump_spatial_epoch();
         let mut listener_bypass_used = false;
         let mut off = 0;
         while off < dsp {
@@ -4722,7 +4748,30 @@ impl Mixer {
         self.dsp_deferred = deferred;
     }
 
+    fn bump_spatial_epoch(&mut self) {
+        self.spatial_epoch = self.spatial_epoch.wrapping_add(1);
+        if self.spatial_epoch == 0 {
+            self.spatial_epoch = 1;
+            for source in self.sources.values_mut() {
+                source.cached_spatial_epoch = 0;
+            }
+        }
+    }
+
     fn activate_and_wake_mixers(&mut self) {
+        if self.root_mixers.is_empty() {
+            return;
+        }
+        let all_activated_and_awake = self.root_mixers.iter().all(|root| {
+            self.activated_mixers.contains(root)
+                && self
+                    .group_nodes
+                    .get(root)
+                    .is_some_and(|node| !node.suspended)
+        });
+        if all_activated_and_awake {
+            return;
+        }
         // A graph first participates when a routed source starts, including a pending
         // voice. Merely loading it or registering a sink does not process its DSP.
         for source in self.sources.values().filter(|s| s.active()) {
@@ -4846,6 +4895,7 @@ impl Mixer {
         let pairs = config.extra_pairs();
 
         // Spatialize, then decide which voices are real: the most important `real_voices`.
+        let spatial_epoch = self.spatial_epoch;
         let playing = &mut self.voice_priority;
         playing.clear();
         for (&handle, source) in &mut self.sources {
@@ -4858,42 +4908,52 @@ impl Mixer {
             if !has_voices && !tail && !(filter && source.filter_started) && !has_queued {
                 continue;
             }
-            let mut s = source_spatial(p, &listener, config, speakers.as_ref());
-            source.spatializer_pre_attn = 1.0;
-            source.spatializer_post_attn = 1.0;
-            // A clipless OnAudioFilterRead source plays as before, without the spatializer
-            // (unmeasured, said in update_source).
-            if p.has(source_flags::SPATIALIZE)
+            let has_spat_dsp = p.has(source_flags::SPATIALIZE)
                 && !source.filter_only()
-                && let Some(dsp) = source.spatializer_dsp.as_mut()
-            {
-                let effective_attn = dsp.eval_distance_attenuation(s.distance, s.raw_attenuation);
-                let blend = s.panning.blend;
-                let blended_attn = 1.0 + (effective_attn - 1.0) * blend;
-                s.audibility = blended_attn;
-                let applies_attn = dsp.applies_distance_attenuation();
-                let post_effects = p.has(source_flags::SPATIALIZE_POST_EFFECTS)
-                    && !p.has(source_flags::BYPASS_EFFECTS);
-                source.spatializer_pre_attn = if applies_attn || post_effects {
-                    1.0
+                && source.spatializer_dsp.is_some();
+            let has_ambi_dsp = source.ambisonic_dsp.is_some();
+            let s =
+                if !has_spat_dsp && !has_ambi_dsp && source.cached_spatial_epoch == spatial_epoch {
+                    source.spatial
                 } else {
-                    blended_attn
+                    let mut s = source_spatial(p, &listener, config, speakers.as_ref());
+                    source.spatializer_pre_attn = 1.0;
+                    source.spatializer_post_attn = 1.0;
+                    // A clipless OnAudioFilterRead source plays as before, without the spatializer
+                    // (unmeasured, said in update_source).
+                    if has_spat_dsp && let Some(dsp) = source.spatializer_dsp.as_mut() {
+                        let effective_attn =
+                            dsp.eval_distance_attenuation(s.distance, s.raw_attenuation);
+                        let blend = s.panning.blend;
+                        let blended_attn = 1.0 + (effective_attn - 1.0) * blend;
+                        s.audibility = blended_attn;
+                        let applies_attn = dsp.applies_distance_attenuation();
+                        let post_effects = p.has(source_flags::SPATIALIZE_POST_EFFECTS)
+                            && !p.has(source_flags::BYPASS_EFFECTS);
+                        source.spatializer_pre_attn = if applies_attn || post_effects {
+                            1.0
+                        } else {
+                            blended_attn
+                        };
+                        source.spatializer_post_attn = if applies_attn || !post_effects {
+                            1.0
+                        } else {
+                            blended_attn
+                        };
+                    } else if let Some(dsp) = source.ambisonic_dsp.as_mut() {
+                        let effective_attn =
+                            dsp.eval_ambisonic_distance_attenuation(s.distance, s.raw_attenuation);
+                        let blend = s.panning.blend;
+                        s.audibility = 1.0 + (effective_attn - 1.0) * blend;
+                    } else {
+                        source.cached_spatial_epoch = spatial_epoch;
+                    }
+                    source.spatial = s;
+                    s
                 };
-                source.spatializer_post_attn = if applies_attn || !post_effects {
-                    1.0
-                } else {
-                    blended_attn
-                };
-            } else if let Some(dsp) = source.ambisonic_dsp.as_mut() {
-                let effective_attn =
-                    dsp.eval_ambisonic_distance_attenuation(s.distance, s.raw_attenuation);
-                let blend = s.panning.blend;
-                s.audibility = 1.0 + (effective_attn - 1.0) * blend;
-            }
             if source.active() {
                 playing.push((handle, p.priority, s.audibility * p.volume));
             }
-            source.spatial = s;
         }
         if playing.len() > config.real_voices {
             // Partition only: the total ordering selects the same real voices without a
@@ -4901,8 +4961,8 @@ impl Mixer {
             playing.select_nth_unstable_by(config.real_voices, |a, b| {
                 a.1.cmp(&b.1).then(b.2.total_cmp(&a.2)).then(a.0.cmp(&b.0))
             });
-            for (index, &(handle, _, _)) in playing.iter().enumerate() {
-                self.sources.get_mut(&handle).unwrap().is_virtual = index >= config.real_voices;
+            for &(handle, _, _) in &playing[config.real_voices..] {
+                self.sources.get_mut(&handle).unwrap().is_virtual = true;
             }
         }
 
@@ -7099,6 +7159,69 @@ fn render_voice(
     }
     if out.is_none() && voice.stream.is_none() && zone_send.is_none() {
         return move_unheard_voice(voice, clip, n, t0, step, looping, measured_matrix, entries);
+    }
+    if measured_matrix
+        && voice.stream.is_none()
+        && zone_send.is_none()
+        && extra.is_none()
+        && inputs == 2
+        && entries == 4
+        && voice.fade_frames >= VOICE_GAIN_RAMP_FRAMES
+        && t0 >= voice.start_at
+        && t0.saturating_add(n as u64) <= voice.end_at
+        && step > 0.0
+        && (clip.channels == 1 || clip.channels == 2)
+        && clip.frames >= 2
+        && clip.samples.len() >= clip.frames * clip.channels
+        && voice.position >= 0.0
+        && voice.position + step * (n as f64) < (clip.frames - 2) as f64
+        && let Some(out_buf) = out.as_deref_mut()
+        && out_buf.len() >= n * 2
+    {
+        let m0 = voice.fade_matrix[0];
+        let m1 = voice.fade_matrix[1];
+        let m2 = voice.fade_matrix[2];
+        let m3 = voice.fade_matrix[3];
+        let v = voice.volume_scale;
+        let mut pos = voice.position;
+        if (m0 == 0.0 && m1 == 0.0 && m2 == 0.0 && m3 == 0.0) || v == 0.0 {
+            for _ in 0..n {
+                pos += step;
+            }
+        } else if clip.channels == 1 {
+            let samples = &clip.samples;
+            for f in 0..n {
+                let integer = pos.floor();
+                let fraction = (pos - integer) as f32;
+                let idx = integer as usize;
+                let s = samples[idx] * (1.0 - fraction) + samples[idx + 1] * fraction;
+                let left = (m0 * s + m1 * s) * v;
+                let right = (m2 * s + m3 * s) * v;
+                out_buf[f * 2] += left;
+                out_buf[f * 2 + 1] += right;
+                pos += step;
+            }
+        } else {
+            let samples = &clip.samples;
+            for f in 0..n {
+                let integer = pos.floor();
+                let fraction = (pos - integer) as f32;
+                let base = (integer as usize) * 2;
+                let one_minus = 1.0 - fraction;
+                let s0 = samples[base] * one_minus + samples[base + 2] * fraction;
+                let s1 = samples[base + 1] * one_minus + samples[base + 3] * fraction;
+                let left = (m0 * s0 + m1 * s1) * v;
+                let right = (m2 * s0 + m3 * s1) * v;
+                out_buf[f * 2] += left;
+                out_buf[f * 2 + 1] += right;
+                pos += step;
+            }
+        }
+        voice.position = pos;
+        voice.rendered = true;
+        voice.zone_send.next_at = t0 + n as u64;
+        voice.zone_send.next_position = voice.position;
+        return None;
     }
     let inv_n = 1.0 / n as f32;
     // The ramped gains of a voice without the measured matrix ramp, frame by frame.
