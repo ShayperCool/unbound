@@ -161,15 +161,6 @@ namespace UnityEditor
         readonly Dictionary<SourceAssetIdentifier, (string Guid, long FileId)> m_UnloadedRemaps = new Dictionary<SourceAssetIdentifier, (string, long)>();
         readonly List<YNode> m_PreservedExternalObjects = new List<YNode>();
 
-        internal IEnumerable<string> ExternalObjectGuids()
-        {
-            foreach (var pair in m_UnloadedRemaps)
-                if (!string.IsNullOrEmpty(pair.Value.Guid)) yield return pair.Value.Guid;
-            foreach (var pair in m_ExternalObjects)
-                if (pair.Value != null && AssetDatabaseRuntime.TryGetLocation(pair.Value, out var guid, out _) && !string.IsNullOrEmpty(guid))
-                    yield return guid;
-        }
-
         public Dictionary<SourceAssetIdentifier, Object> GetExternalObjectMap()
         {
             if (m_UnloadedRemaps.Count > 0)
@@ -524,40 +515,27 @@ namespace UnityEditor.AssetImporters
             foreach (var (_, o) in m_Objects) objects.Add(o);
         }
 
-        // Dependencies recorded for artifact-cache invalidation when ScriptedImporterArtifactCache is active.
-        const string Reimported = "records dependencies for ScriptedImporter artifact-cache invalidation";
-        [Unbound.EditorFaithful(Reimported)] public void DependsOnSourceAsset(string path) => ScriptedImporterArtifactCache.RecordSourcePath(path);
-        [Unbound.EditorFaithful(Reimported)] public void DependsOnSourceAsset(GUID guid) => ScriptedImporterArtifactCache.RecordSourceGuid(guid);
-        [Unbound.EditorFaithful(Reimported)] public void DependsOnArtifact(GUID guid) => ScriptedImporterArtifactCache.RecordArtifactGuid(guid);
-        [Unbound.EditorFaithful(Reimported)] public void DependsOnArtifact(string path) => ScriptedImporterArtifactCache.RecordArtifactPath(path);
-        [Unbound.EditorFaithful(Reimported)] public void DependsOnCustomDependency(string dependency) => ScriptedImporterArtifactCache.RecordCustomDependency(dependency);
+        // Dependencies drive re-imports in the Editor; Unbound re-imports when the asset is reloaded.
+        const string Reimported = "dependencies only schedule re-imports; Unbound imports the asset each time it loads, so it is always current";
+        [Unbound.EditorFaithful(Reimported)] public void DependsOnSourceAsset(string path) { }
+        [Unbound.EditorFaithful(Reimported)] public void DependsOnSourceAsset(GUID guid) { }
+        [Unbound.EditorFaithful(Reimported)] public void DependsOnArtifact(GUID guid) { }
+        [Unbound.EditorFaithful(Reimported)] public void DependsOnArtifact(string path) { }
+        [Unbound.EditorFaithful(Reimported)] public void DependsOnCustomDependency(string dependency) { }
 
-        public Object GetReferenceToAssetMainObject(string path)
-        {
-            ScriptedImporterArtifactCache.RecordArtifactPath(path);
-            return AssetDatabase.LoadMainAssetAtPath(path);
-        }
+        public Object GetReferenceToAssetMainObject(string path) => AssetDatabase.LoadMainAssetAtPath(path);
 
         public string GetOutputArtifactFilePath(string fileName)
         {
             var dir = ProjectInfo.UnboundPath("ImportArtifacts",
                 AssetDatabase.AssetPathToGUID(assetPath));
             System.IO.Directory.CreateDirectory(dir);
-            ScriptedImporterArtifactCache.RecordOutputArtifactFile(fileName);
             return System.IO.Path.Combine(dir, fileName);
         }
 
-        public void LogImportError(string msg, Object obj = null)
-        {
-            ScriptedImporterArtifactCache.RecordImportError();
-            Debug.LogError($"{assetPath}: {msg}", obj);
-        }
+        public void LogImportError(string msg, Object obj = null) => Debug.LogError($"{assetPath}: {msg}", obj);
 
-        public void LogImportWarning(string msg, Object obj = null)
-        {
-            ScriptedImporterArtifactCache.RecordImportWarning(msg, obj);
-            Debug.LogWarning($"{assetPath}: {msg}", obj);
-        }
+        public void LogImportWarning(string msg, Object obj = null) => Debug.LogWarning($"{assetPath}: {msg}", obj);
     }
 }
 
@@ -616,17 +594,6 @@ namespace Unbound.Runtime
             ["tss"] = typeof(UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter),
             ["uxml"] = typeof(UnityEditor.UIElements.UIElementsViewImporter),
         };
-
-        static string s_LastRegistrationProject;
-        static string s_LastRegistrationPayload;
-        static string s_LastRegistrationReply;
-
-        internal static void InvalidateRegistrationCache()
-        {
-            s_LastRegistrationProject = null;
-            s_LastRegistrationPayload = null;
-            s_LastRegistrationReply = null;
-        }
 
         internal static void ClearDomainCache()
         {
@@ -747,29 +714,16 @@ namespace Unbound.Runtime
                 }
             foreach (var (ext, type) in byExtension)
                 if (GameDomain.ScriptOf(type) is { } own) scripts[ext] = new { guid = own.Guid, fileId = own.FileId };
-            var payload = System.Text.Json.JsonSerializer.Serialize(new { extensions = scripts, unsupported, rejected = selection.Rejected, loaded, overrides = hashes });
             string reply;
-            bool reusedReply = false;
-            if (!rewriteStale
-                && s_LastRegistrationReply != null
-                && string.Equals(s_LastRegistrationProject, ProjectInfo.ProjectPath, StringComparison.Ordinal)
-                && string.Equals(s_LastRegistrationPayload, payload, StringComparison.Ordinal))
+            try { reply = Native.Call("scripted-importers", System.Text.Json.JsonSerializer.Serialize(new { extensions = scripts, unsupported, rejected = selection.Rejected, loaded, overrides = hashes })); }
+            catch (InvalidOperationException) // No native side (tests).
             {
-                reply = s_LastRegistrationReply;
-                reusedReply = true;
-            }
-            else
-            {
-                try { reply = Native.Call("scripted-importers", payload); }
-                catch (InvalidOperationException) // No native side (tests).
-                {
-                    s_ByExtension = byExtension;
-                    s_OverridesByExtension = overrides;
-                    s_ByOverrideHash = byHash;
-                    s_Rejected = new HashSet<string>(selection.Rejected, StringComparer.Ordinal);
-                    SetNativeDeclared(Array.Empty<string>());
-                    return;
-                }
+                s_ByExtension = byExtension;
+                s_OverridesByExtension = overrides;
+                s_ByOverrideHash = byHash;
+                s_Rejected = new HashSet<string>(selection.Rejected, StringComparer.Ordinal);
+                SetNativeDeclared(Array.Empty<string>());
+                return;
             }
             using var json = System.Text.Json.JsonDocument.Parse(reply);
             var nativeDeclared = new HashSet<string>(StringComparer.Ordinal);
@@ -787,15 +741,8 @@ namespace Unbound.Runtime
             SetNativeDeclared(nativeDeclared);
             // The files the project's opening left without a .meta, whose importer the scripts
             // decide, imported by the engine now (importerpick open/New.*).
-            bool hasFound = json.RootElement.TryGetProperty("found", out var found) && found.GetArrayLength() > 0;
-            if (hasFound)
+            if (json.RootElement.TryGetProperty("found", out var found) && found.GetArrayLength() > 0)
                 UnityEditor.AssetDatabase.ApplyFound(found.GetRawText());
-            if (!reusedReply && !hasFound)
-            {
-                s_LastRegistrationProject = ProjectInfo.ProjectPath;
-                s_LastRegistrationPayload = payload;
-                s_LastRegistrationReply = reply;
-            }
             if (!rewriteStale) return;
             foreach (var path in json.RootElement.GetProperty("stale").EnumerateArray())
                 WriteOwnSection(path.GetString());
@@ -1019,45 +966,24 @@ namespace Unbound.Runtime
 
         internal static LoadedFile Import(AssetDatabaseRuntime.AssetInfo info)
         {
-            var importerType = string.IsNullOrEmpty(info.Importer) ? null : GameDomain.ResolveScript(info.Importer, info.ImporterFileId);
-            if (importerType != null && typeof(ScriptedImporter).IsAssignableFrom(importerType) && !importerType.IsAbstract
-                && ScriptedImporterArtifactCache.TryLoad(info, importerType, out var cached))
-            {
-                return cached;
-            }
-
             var settings = Native.LoadDocuments("meta:" + info.Guid);
+            var importer = CreateImporter(info.Importer, info.ImporterFileId, info.Path, info.Guid, settings.Count > 0 ? settings[0].Body : null);
             var ctx = new AssetImportContext(info.Path);
-            bool mutatedByPreprocess = false;
-            int writeGenBefore = UnityEditor.ProjectImports.WriteGeneration;
-            ScriptedImporter importer;
-            ScriptedImporterArtifactCache.DependencyRecorder recorded;
-            using (var recordScope = ScriptedImporterArtifactCache.BeginRecording(info.Guid, info.Path))
+            using (Scope())
+            using (UnityEditor.AssetImporter.Importing(info.Path, importer))
+            using (ObjectRegistry.AsAssets())
             {
-                recorded = recordScope.Recorder;
-                importer = CreateImporter(info.Importer, info.ImporterFileId, info.Path, info.Guid, settings.Count > 0 ? settings[0].Body : null);
-                using (Scope())
-                using (UnityEditor.AssetImporter.Importing(info.Path, importer))
-                using (ObjectRegistry.AsAssets())
+                // Every asset's import starts with OnPreprocessAsset (matches the Unity 6000.0.71f1
+                // Editor, tests/projects/assetpostprocessors Calm.st9), on the importer that imports it.
+                // Loading the asset from its own import (OnImportAsset, the postprocessors of the
+                // textures it generates) gives nothing, without an error (tests/projects/importselfload
+                // first.import, first.post: a PSD importer's sprite postprocessors load the PSD).
+                using (AssetDatabaseRuntime.ImportCallbacks(info.Guid))
                 {
-                    // Every asset's import starts with OnPreprocessAsset (matches the Unity 6000.0.71f1
-                    // Editor, tests/projects/assetpostprocessors Calm.st9), on the importer that imports it.
-                    // Loading the asset from its own import (OnImportAsset, the postprocessors of the
-                    // textures it generates) gives nothing, without an error (tests/projects/importselfload
-                    // first.import, first.post: a PSD importer's sprite postprocessors load the PSD).
-                    using (AssetDatabaseRuntime.ImportCallbacks(info.Guid))
-                    {
-                        if (!UnityEditor.AssetPostprocessing.Preprocessed(info.Path))
-                        {
-                            string fieldsBefore = importer.SnapshotCustomFields();
-                            string userDataBefore = importer.userData;
-                            AssetPostprocessorHooks.Run(UnityEditor.AssetPostprocessing.Hooks("OnPreprocessAsset"),
-                                new ImportSession(info.Path, ctx, importer), Array.Empty<object>());
-                            if (fieldsBefore != importer.SnapshotCustomFields() || userDataBefore != importer.userData)
-                                mutatedByPreprocess = true;
-                        }
-                        importer.OnImportAsset(ctx);
-                    }
+                    if (!UnityEditor.AssetPostprocessing.Preprocessed(info.Path))
+                        AssetPostprocessorHooks.Run(UnityEditor.AssetPostprocessing.Hooks("OnPreprocessAsset"),
+                            new ImportSession(info.Path, ctx, importer), Array.Empty<object>());
+                    importer.OnImportAsset(ctx);
                 }
             }
             foreach (var (_, obj) in ctx.m_Objects) MarkImported(obj);
@@ -1066,11 +992,7 @@ namespace Unbound.Runtime
             var repeated = new List<(string Key, string Type)>();
             var inHierarchy = HierarchyFileIds(ctx.m_Objects, file.Objects, repeated);
             foreach (var (key, type) in repeated)
-            {
-                var warnMsg = $"Identifier uniqueness violation: 'Name:{key}, Type:{type}'. Multiple Objects with the same name/type are generated by this Importer. There is no guarantee that subsequent imports of this asset will properly re-link to these targets.";
-                recorded.Warnings.Add((warnMsg, null));
-                Debug.LogWarning($"{info.Path}: {warnMsg}", null);
-            }
+                ctx.LogImportWarning($"Identifier uniqueness violation: 'Name:{key}, Type:{type}'. Multiple Objects with the same name/type are generated by this Importer. There is no guarantee that subsequent imports of this asset will properly re-link to these targets.");
             foreach (var (identifier, obj) in ctx.m_Objects)
                 if (!inHierarchy.Contains(obj)) file.Objects[FileId(identifier, obj, table)] = obj;
             // The main object takes the asset's file name, whatever the importer named it
@@ -1079,12 +1001,6 @@ namespace Unbound.Runtime
             // its source declares, which Shader.Find looks up (tests/projects/shadergraph).
             if (ctx.mainObject != null && !(ctx.mainObject is Shader))
                 ctx.mainObject.m_Name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
-
-            bool wroteExternal = UnityEditor.ProjectImports.WriteGeneration != writeGenBefore;
-            if (!mutatedByPreprocess && !wroteExternal && importerType != null)
-                ScriptedImporterArtifactCache.TrySave(info, importerType, importer, file, recorded);
-            else
-                ScriptedImporterArtifactCache.InvalidateAsset(info.Guid);
             return file;
         }
 

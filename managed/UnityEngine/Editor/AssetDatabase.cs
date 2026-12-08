@@ -79,8 +79,6 @@ namespace UnityEditor
             s_Entries = null;
             s_UnicodeIconPaths = null;
             s_DependencyHashes.Clear();
-            ScriptedImports.InvalidateRegistrationCache();
-            ScriptedImporterArtifactCache.ClearSessionMemo();
             UnityEditor.Presets.Preset.ResetDefaultsCache();
         }
 
@@ -1454,8 +1452,7 @@ namespace UnityEditor
         {
             AssetDatabaseRuntime.ImportedInSession(guid);
             AssetPostprocessing.ForgetPreprocessed(GUIDToAssetPath(guid));
-            using (ScriptedImporterArtifactCache.BypassScope())
-                AssetDatabaseRuntime.LoadFile(guid);
+            AssetDatabaseRuntime.LoadFile(guid);
         }
 
         [Unbound.EditorFaithful("Unbound keeps no asset files open")]

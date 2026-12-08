@@ -102,79 +102,40 @@ namespace Unbound.Runtime
 
         static bool s_WarnedNoPackage, s_WarnedVariantLock;
         static readonly HashSet<string> s_EvictedResources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        static readonly Dictionary<string, HashSet<string>> s_SubgraphObservedDeps = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-
-        internal static void CollectTransitiveSubgraphDeps(HashSet<string> seedGuids, HashSet<string> destination)
-        {
-            if (seedGuids == null || destination == null) return;
-            var queue = new Queue<string>();
-            foreach (var g in seedGuids)
-            {
-                if (!string.IsNullOrEmpty(g) && destination.Add(g))
-                    queue.Enqueue(g);
-            }
-            while (queue.Count > 0)
-            {
-                var cur = queue.Dequeue();
-                if (!s_SubgraphObservedDeps.TryGetValue(cur, out var children) || children == null) continue;
-                foreach (var child in children)
-                {
-                    if (!string.IsNullOrEmpty(child) && destination.Add(child))
-                        queue.Enqueue(child);
-                }
-            }
-        }
 
         internal static LoadedFile Import(AssetDatabaseRuntime.AssetInfo info, Action<LoadedFile> publish)
         {
             s_EvictedResources.Remove(info.Guid);
-            if (VisualEffectCompiledCache.TryLoad(info, out var cached))
-            {
-                s_EvictedResources.Add(info.Guid);
-                publish(cached);
-                return cached;
-            }
-            ScriptedImporterArtifactCache.DependencyRecorder recorded;
-            LoadedFile file;
+            var documents = Native.LoadDocuments(info.Guid);
             VisualEffectObject main = null;
-            VisualEffectResource resource;
-            using (var recordScope = ScriptedImporterArtifactCache.BeginRecording(info.Guid, info.Path))
+            var file = ObjectGraphBuilder.Build(documents, info.Path, info.Guid, ObjectGraphBuilder.Kind.Asset, null, created =>
             {
-                recorded = recordScope.Recorder;
-                var documents = Native.LoadDocuments(info.Guid);
-                file = ObjectGraphBuilder.Build(documents, info.Path, info.Guid, ObjectGraphBuilder.Kind.Asset, null, created =>
-                {
-                    using (ObjectRegistry.AsAssets()) main = CreateObject(info.Path);
-                    created.Objects[AssetFileId] = main;
-                    created.MainObject = main;
-                    // The file's objects exist: the graph's models find their asset while they load.
-                    publish(created);
-                });
-                file.MainObject = main;
-                resource = FindResource(file);
-                if (resource == null)
-                {
-                    Debug.LogWarning($"Unbound: {info.Path} holds no VisualEffectResource; its asset has no compiled graph.");
-                    return file;
-                }
-                var contents = new List<Object>();
-                foreach (var o in file.Objects.Values)
-                    if (!ReferenceEquals(o, resource) && !ReferenceEquals(o, main)) contents.Add(o);
-                resource.m_Contents = contents.ToArray();
-                resource.m_Object = main;
-                resource.m_AssetGuid = info.Guid;
-                // The asset is what the import makes: the file's own objects are its source.
-                file.SourceObjects = new HashSet<Object>(contents, ReferenceEqualityComparer.Instance) { resource };
-                if (main is VisualEffectAsset asset) Build(resource, asset, file, null);
-                // Compiling an unloaded graph on first load replays the package's sanitize/reimport
-                // hook; silence SessionImports so an on-demand Play-mode load does not report a
-                // session import to unrelated OnPostprocessAllAssets listeners.
-                using (SessionImports.Muted()) NotifyImported(info.Path);
+                using (ObjectRegistry.AsAssets()) main = CreateObject(info.Path);
+                created.Objects[AssetFileId] = main;
+                created.MainObject = main;
+                // The file's objects exist: the graph's models find their asset while they load.
+                publish(created);
+            });
+            file.MainObject = main;
+            var resource = FindResource(file);
+            if (resource == null)
+            {
+                Debug.LogWarning($"Unbound: {info.Path} holds no VisualEffectResource; its asset has no compiled graph.");
+                return file;
             }
-            if (main is VisualEffectAsset compiledAsset && !s_EvictedResources.Contains(info.Guid))
-                VisualEffectCompiledCache.TrySave(info, resource, compiledAsset, file, recorded);
-            else if (main != null && !(main is VisualEffectAsset))
-                s_SubgraphObservedDeps[info.Guid] = new HashSet<string>(recorded.ArtifactGuids, StringComparer.OrdinalIgnoreCase);
+            var contents = new List<Object>();
+            foreach (var o in file.Objects.Values)
+                if (!ReferenceEquals(o, resource) && !ReferenceEquals(o, main)) contents.Add(o);
+            resource.m_Contents = contents.ToArray();
+            resource.m_Object = main;
+            resource.m_AssetGuid = info.Guid;
+            // The asset is what the import makes: the file's own objects are its source.
+            file.SourceObjects = new HashSet<Object>(contents, ReferenceEqualityComparer.Instance) { resource };
+            if (main is VisualEffectAsset asset) Build(resource, asset, file, null);
+            // Compiling an unloaded graph on first load replays the package's sanitize/reimport
+            // hook; silence SessionImports so an on-demand Play-mode load does not report a
+            // session import to unrelated OnPostprocessAllAssets listeners.
+            using (SessionImports.Muted()) NotifyImported(info.Path);
             return file;
         }
 
@@ -295,8 +256,6 @@ namespace Unbound.Runtime
                 return true;
             }
             AssetDatabase.InvalidateDependencyHash(guid, path);
-            VisualEffectCompiledCache.Invalidate(guid);
-            s_SubgraphObservedDeps.Remove(guid);
             if (resource.m_Object is VisualEffectAsset asset)
             {
                 var removed = new List<long>();

@@ -171,10 +171,6 @@ namespace UnityEditor
 
         static readonly Dictionary<string, Hash128> s_CustomDependencies = new Dictionary<string, Hash128>(StringComparer.Ordinal);
 
-        /// <summary>Looks up a registered custom import dependency hash (for artifact cache validation).</summary>
-        internal static bool TryGetCustomDependencyHash(string dependency, out Hash128 hash) =>
-            s_CustomDependencies.TryGetValue(dependency ?? "", out hash);
-
         /// <summary>Registers or updates a custom import dependency hash; an invalid (all-zero) hash
         /// removes any existing entry for <paramref name="dependency"/> (matches Unity 6000.0.71f1,
         /// tests/projects/assetdbhelpers customDep.*).</summary>
@@ -191,7 +187,6 @@ namespace UnityEditor
                 s_CustomDependencies.Remove(key);
             else
                 s_CustomDependencies[key] = hashOfValue;
-            ScriptedImporterArtifactCache.ClearSessionMemo();
         }
 
         /// <summary>Removes all custom dependencies whose names start with <paramref name="prefixFilter"/>
@@ -210,7 +205,6 @@ namespace UnityEditor
             {
                 uint all = (uint)s_CustomDependencies.Count;
                 s_CustomDependencies.Clear();
-                ScriptedImporterArtifactCache.ClearSessionMemo();
                 return all;
             }
             List<string> toRemove = null;
@@ -222,7 +216,6 @@ namespace UnityEditor
             if (toRemove == null) return 0;
             for (int i = 0; i < toRemove.Count; i++)
                 s_CustomDependencies.Remove(toRemove[i]);
-            ScriptedImporterArtifactCache.ClearSessionMemo();
             return (uint)toRemove.Count;
         }
 

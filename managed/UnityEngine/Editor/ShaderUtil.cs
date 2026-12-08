@@ -238,10 +238,9 @@ namespace UnityEditor
         public static Shader CreateShaderAsset(AssetImportContext context, string source, bool compileInitialShaderVariants)
         {
             if (source == null) throw new System.ArgumentNullException(nameof(source));
-            var file = GeneratedShaders.Write(context?.assetPath ?? "", source, ".shader", out string key);
+            GeneratedShaders.Write(context?.assetPath ?? "", source, ".shader", out string key);
             var shader = CreateShaderAsset(source, compileInitialShaderVariants);
             shader.m_SourceKey = key;
-            GeneratedShaders.RememberFile(shader, file);
             return shader;
         }
 
@@ -254,7 +253,6 @@ namespace UnityEditor
             shader.m_Name = ShaderLab.Name(source) ?? shader.m_Name;
             shader.m_RenderQueue = ShaderLab.Queue(source);
             // Without a generated file the renderer knows the new source by its name only.
-            GeneratedShaders.RememberFile(shader, null);
             SetSourceKey(shader, null);
             Fill(shader, source);
         }
@@ -271,10 +269,8 @@ namespace UnityEditor
         public static void UpdateShaderAsset(AssetImportContext context, Shader shader, string source, bool compileInitialShaderVariants)
         {
             string key = null;
-            string file = null;
-            if (source != null) file = GeneratedShaders.Write(context?.assetPath ?? "", source, ".shader", out key);
+            if (source != null) GeneratedShaders.Write(context?.assetPath ?? "", source, ".shader", out key);
             UpdateShaderAsset(shader, source, compileInitialShaderVariants);
-            GeneratedShaders.RememberFile(shader, file);
             SetSourceKey(shader, key);
         }
 
@@ -1050,18 +1046,6 @@ namespace Unbound.Runtime
     /// <c>LibraryUnbound/GeneratedShaders/&lt;hash&gt;&lt;extension&gt;</c>.</summary>
     internal static class GeneratedShaders
     {
-        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Shader, string> s_GeneratedFiles = new();
-
-        internal static void RememberFile(Shader shader, string file)
-        {
-            if (shader == null) return;
-            if (string.IsNullOrEmpty(file)) s_GeneratedFiles.Remove(shader);
-            else s_GeneratedFiles.AddOrUpdate(shader, file);
-        }
-
-        internal static string FileOf(Shader shader) =>
-            shader != null && s_GeneratedFiles.TryGetValue(shader, out var file) ? file : null;
-
         static readonly Regex s_Include = new Regex(@"^([ \t]*#[ \t]*include(?:_with_pragmas)?[ \t]+"")([^""]+)("")", RegexOptions.Multiline);
 
         /// <summary>The format of the files written: part of every file's name, so a change of

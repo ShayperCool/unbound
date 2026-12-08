@@ -28,61 +28,9 @@ namespace UnityEditor
         const string InitializeOnLoad = "UnityEditor.InitializeOnLoadAttribute";
         const string InitializeOnLoadMethod = "UnityEditor.InitializeOnLoadMethodAttribute";
         const string InitializeOnEnterPlayMode = "UnityEditor.InitializeOnEnterPlayModeAttribute";
-        const string DidReloadScriptsName = "UnityEditor.Callbacks.DidReloadScripts";
         /// <summary>Set by the host for a session it relaunched for a script edit (crates/unbound).</summary>
         const string ScriptReloadVariable = "UNBOUND_SCRIPT_RELOAD";
         static bool? s_ContinuesScriptReload;
-
-        /// <summary>Single-pass reflection cache for the current domain's initialization callbacks,
-        /// avoiding repeated full-domain <c>GetTypes</c>/<c>GetMethods</c>/<c>CustomAttributes</c>
-        /// sweeps during startup and domain reload.</summary>
-        sealed class DomainCallbackScan
-        {
-            internal readonly Dictionary<Assembly, List<Type>> InitializeOnLoadByAssembly = new Dictionary<Assembly, List<Type>>();
-            internal readonly List<MethodInfo> InitializeOnLoadMethods = new List<MethodInfo>();
-            internal readonly List<MethodInfo> EnterPlayModeMethods = new List<MethodInfo>();
-            internal readonly List<OrderedMethod> DidReloadScripts = new List<OrderedMethod>();
-
-            internal static DomainCallbackScan Collect()
-            {
-                var scan = new DomainCallbackScan();
-                foreach (var assembly in GameDomain.Assemblies())
-                {
-                    List<Type> initTypes = null;
-                    foreach (var type in TypesOf(assembly))
-                    {
-                        if (Has(type, InitializeOnLoad))
-                            (initTypes ??= new List<Type>()).Add(type);
-                        foreach (var method in StaticMethods(type))
-                        {
-                            if (method.ContainsGenericParameters) continue;
-                            bool hasLoadMethod = false, hasEnterPlay = false, hasDidReload = false;
-                            try
-                            {
-                                foreach (var data in method.CustomAttributes)
-                                {
-                                    var attrName = data.AttributeType.FullName;
-                                    if (attrName == InitializeOnLoadMethod) hasLoadMethod = true;
-                                    else if (attrName == InitializeOnEnterPlayMode) hasEnterPlay = true;
-                                    else if (attrName == DidReloadScriptsName) hasDidReload = true;
-                                }
-                            }
-                            catch (Exception)
-                            {
-                                // An attribute type that does not load: not one of ours.
-                            }
-                            if (hasLoadMethod) scan.InitializeOnLoadMethods.Add(method);
-                            if (hasEnterPlay) scan.EnterPlayModeMethods.Add(method);
-                            if (hasDidReload && TryGetAttribute(method, out DidReloadScripts attribute))
-                                scan.DidReloadScripts.Add(new OrderedMethod(attribute.callbackOrder, method));
-                        }
-                    }
-                    if (initTypes != null) scan.InitializeOnLoadByAssembly[assembly] = initTypes;
-                }
-                scan.DidReloadScripts.Sort(CompareOrder);
-                return scan;
-            }
-        }
 
         /// <summary>Whether this session was relaunched for a script edit: read once, and the variable
         /// cleared from the managed environment, so that processes started from managed code do not
@@ -195,13 +143,12 @@ namespace UnityEditor
                     Unbound.Runtime.ScriptedImports.RegisterExtensions(rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly);
                     s_ExtensionsRegistered = true;
                     MainView.Open();
-                    var scan = DomainCallbackScan.Collect();
                     DomainLoading = true;
                     try
                     {
-                        RunInitializeOnLoad(scan);
-                        foreach (var method in scan.InitializeOnLoadMethods) Invoke(method);
-                        foreach (var m in scan.DidReloadScripts) Invoke(m.Method);
+                        RunInitializeOnLoad();
+                        ForEachStaticMethod(InitializeOnLoadMethod, method => Invoke(method));
+                        DidReloadScriptsMethods();
                     }
                     finally { DomainLoading = false; }
                     UnityEditor.AssemblyReloadEvents.RaiseAfter();
@@ -224,16 +171,16 @@ namespace UnityEditor
             }
         }
 
-        static void RunInitializeOnLoad(DomainCallbackScan scan)
+        static void RunInitializeOnLoad()
         {
             // [InitializeOnLoad] classes by assembly: the assemblies by name, each after those
             // its code references (matches the Unity 6000.0.71f1 Editor,
             // tests/projects/initializeorder order.initializers).
             foreach (var assembly in InDependencyOrder(GameDomain.Assemblies()))
             {
-                if (!scan.InitializeOnLoadByAssembly.TryGetValue(assembly, out var types)) continue;
-                foreach (var type in types)
+                foreach (var type in TypesOf(assembly))
                 {
+                    if (!Has(type, InitializeOnLoad)) continue;
                     try { RuntimeHelpers.RunClassConstructor(type.TypeHandle); }
                     catch (TypeInitializationException e) { Debug.LogException(e.InnerException ?? e); }
                     catch (Exception e) { Debug.LogException(e); }
@@ -270,7 +217,6 @@ namespace UnityEditor
             Unbound.Runtime.ScriptedImports.RegisterExtensions(rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly);
             s_ExtensionsRegistered = true;
             MainView.Open();
-            var scan = DomainCallbackScan.Collect();
             DomainLoading = true;
             string preProblem = null;
             UnityEditor.SceneManagement.EditorSceneManager.PreparedSceneSetup[] preparedInitial = null;
@@ -278,7 +224,7 @@ namespace UnityEditor
             try
             {
                 PlayModeDomainLoading = enteringPlayMode;
-                RunInitializeOnLoad(scan);
+                RunInitializeOnLoad();
                 if (enteringPlayMode && !EditorSession.KeepsScenesForPlay
                     && !EditorSession.CanStartDirectPlayFromEditMode(out preProblem, out preparedInitial))
                 {
@@ -287,8 +233,8 @@ namespace UnityEditor
                     PlayModeDomainLoading = false;
                     EditorSession.EndEnteringPlayMode(entered: false);
                 }
-                if (enteringPlayMode && !preRefused) InvokeEnterPlayModeMethods(scan.EnterPlayModeMethods);
-                foreach (var method in scan.InitializeOnLoadMethods) Invoke(method);
+                if (enteringPlayMode && !preRefused) EnterPlayModeMethods();
+                ForEachStaticMethod(InitializeOnLoadMethod, method => Invoke(method));
             }
             catch
             {
@@ -333,7 +279,7 @@ namespace UnityEditor
             {
                 PlayModeDomainLoading = enteredPlayMode;
                 DomainLoading = true;
-                foreach (var m in scan.DidReloadScripts) Invoke(m.Method);
+                DidReloadScriptsMethods();
             }
             finally
             {
@@ -523,20 +469,29 @@ namespace UnityEditor
         }
 
         /// <summary>[InitializeOnEnterPlayMode] methods, as Play mode is entered.</summary>
-        internal static void EnterPlayModeMethods() =>
-            ForEachStaticMethod(InitializeOnEnterPlayMode, InvokeEnterPlayModeMethod);
-
-        static void InvokeEnterPlayModeMethods(List<MethodInfo> methods)
+        internal static void EnterPlayModeMethods()
         {
-            foreach (var method in methods) InvokeEnterPlayModeMethod(method);
+            ForEachStaticMethod(InitializeOnEnterPlayMode, method =>
+            {
+                var parameters = method.GetParameters();
+                if (parameters.Length == 0) Invoke(method);
+                else if (parameters.Length == 1 && parameters[0].ParameterType.IsEnum)
+                    Invoke(method, Enum.ToObject(parameters[0].ParameterType, (int)EditorSettings.ActiveEnterPlayModeOptions)); // the options Play mode is entered with
+            });
         }
 
-        static void InvokeEnterPlayModeMethod(MethodInfo method)
+        /// <summary>[DidReloadScripts] methods after the domain's scripts loaded: by callback order,
+        /// methods of equal order as the assemblies list them.</summary>
+        static void DidReloadScriptsMethods()
         {
-            var parameters = method.GetParameters();
-            if (parameters.Length == 0) Invoke(method);
-            else if (parameters.Length == 1 && parameters[0].ParameterType.IsEnum)
-                Invoke(method, Enum.ToObject(parameters[0].ParameterType, (int)EditorSettings.ActiveEnterPlayModeOptions)); // the options Play mode is entered with
+            var methods = new List<OrderedMethod>();
+            ForEachType(type =>
+            {
+                foreach (var method in StaticMethods(type))
+                    if (TryGetAttribute(method, out DidReloadScripts attribute)) methods.Add(new OrderedMethod(attribute.callbackOrder, method));
+            });
+            methods.Sort(CompareOrder);
+            foreach (var m in methods) Invoke(m.Method);
         }
 
         /// <summary>Play mode counts as entered at the end of its first frame, after LateUpdate and
