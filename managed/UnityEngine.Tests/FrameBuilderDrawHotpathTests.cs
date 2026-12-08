@@ -1065,8 +1065,10 @@ namespace UnityEngine.Tests
         [Fact]
         public void BakedLighting_ApplyShadowmaskSetsKeywordsWithoutBoxingLightmapST()
         {
-            var prevPipeline = GraphicsSettings.currentRenderPipeline;
+            var prevDefaultPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevQualityPipeline = QualitySettings.renderPipeline;
             GraphicsSettings.defaultRenderPipeline = null;
+            QualitySettings.renderPipeline = null;
             var prevMode = QualitySettings.shadowmaskMode;
             var lmColor = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
             var lmMask = Track(new Texture2D(4, 4, TextureFormat.RGBA32, false));
@@ -1114,7 +1116,8 @@ namespace UnityEngine.Tests
             finally
             {
                 QualitySettings.shadowmaskMode = prevMode;
-                GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                GraphicsSettings.defaultRenderPipeline = prevDefaultPipeline;
+                QualitySettings.renderPipeline = prevQualityPipeline;
             }
         }
 
@@ -1179,7 +1182,8 @@ namespace UnityEngine.Tests
         public void BuiltinShadowCasters_SkipReflectionProbeProperties()
         {
             var prevPassInfo = ShaderPassInfo.s_CallForTests;
-            var prevPipeline = GraphicsSettings.currentRenderPipeline;
+            var prevDefaultPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevQualityPipeline = QualitySettings.renderPipeline;
             var prevShadows = QualitySettings.shadows;
             var prevShadowDist = QualitySettings.shadowDistance;
             var prevCascades = QualitySettings.shadowCascades;
@@ -1199,6 +1203,7 @@ namespace UnityEngine.Tests
             try
             {
                 GraphicsSettings.defaultRenderPipeline = null;
+                QualitySettings.renderPipeline = null;
                 QualitySettings.shadows = ShadowQuality.All;
                 QualitySettings.shadowDistance = 50f;
                 QualitySettings.shadowCascades = 1;
@@ -1234,26 +1239,31 @@ namespace UnityEngine.Tests
                 r.sharedMaterial = mat;
                 r.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
 
-                byte[] specCube0 = Encoding.UTF8.GetBytes("unity_SpecCube0");
+                // EmitLightingGlobals(srp: false) never emits unity_SpecCube0_BoxMax; only
+                // per-object ReflectionProbe.Apply does.
+                byte[] specCube0BoxMax = Encoding.UTF8.GetBytes("unity_SpecCube0_BoxMax");
 
                 // ShadowsOnly draws only in the built-in ShadowCaster pass: must NOT bind per-object reflection probes.
                 GfxStream.Flush();
                 FrameBuilder.s_DrawCount = 0;
                 cam.Render();
                 Assert.True(FrameBuilder.s_DrawCount > 0);
-                Assert.Equal(0, CountOccurrences(GfxStream.Recorded, specCube0));
+                Assert.Null(r.m_ReflectionCache);
+                Assert.Equal(0, CountOccurrences(GfxStream.Recorded, specCube0BoxMax));
 
-                // Control: switching to ShadowCastingMode.On also draws ForwardBase, which DOES bind unity_SpecCube0.
+                // Control: switching to ShadowCastingMode.On also draws ForwardBase, which DOES bind per-object reflection probes.
                 r.shadowCastingMode = ShadowCastingMode.On;
                 GfxStream.Flush();
                 cam.Render();
-                Assert.True(CountOccurrences(GfxStream.Recorded, specCube0) > 0);
+                Assert.NotNull(r.m_ReflectionCache);
+                Assert.True(CountOccurrences(GfxStream.Recorded, specCube0BoxMax) > 0);
             }
             finally
             {
                 ShaderPassInfo.ResetForTests();
                 ShaderPassInfo.s_CallForTests = prevPassInfo;
-                GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                GraphicsSettings.defaultRenderPipeline = prevDefaultPipeline;
+                QualitySettings.renderPipeline = prevQualityPipeline;
                 QualitySettings.shadows = prevShadows;
                 QualitySettings.shadowDistance = prevShadowDist;
                 QualitySettings.shadowCascades = prevCascades;
