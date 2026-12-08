@@ -351,6 +351,7 @@ fn shader_declaration_key(inputs: &Inputs, name: &str) -> String {
     h.settings(&inputs.settings);
     h.path(&inputs.install_cg_includes);
     h.path(&inputs.unity_data);
+    h.path(&inputs.cache_root);
     h.u32(inputs.project_roots.len() as u32);
     for root in &inputs.project_roots {
         h.path(root);
@@ -368,6 +369,7 @@ fn shader_passes_key(inputs: &Inputs, shader: &str, pipeline: &str) -> String {
     hash_rules(&mut h, inputs.rules);
     h.str(unbound_runtime::graphics_device::get().name());
     h.path(&inputs.unity_data);
+    h.path(&inputs.cache_root);
     h.u32(inputs.project_roots.len() as u32);
     for root in &inputs.project_roots {
         h.path(root);
@@ -730,11 +732,43 @@ impl State {
         name: &str,
         tracker: &mut EvalTracker,
     ) -> Option<ShaderLab> {
+        self.project_get_tracked_at(inputs, name, tracker, 0)
+    }
+
+    fn project_get_tracked_at(
+        &mut self,
+        inputs: &Inputs,
+        name: &str,
+        tracker: &mut EvalTracker,
+        use_pass_depth: u32,
+    ) -> Option<ShaderLab> {
         let lab = self.project(inputs).get(name).cloned();
         let path = lab.as_ref().map(|l| l.path.clone());
         tracker.record_project_lookup(name.to_string(), path.clone());
         if let Some(p) = path {
             tracker.record_file(&p, &mut self.file_hashes);
+        }
+        // `ShaderIndex::get` runs `filter_use_pass_siblings` on mixed SubShaders (moving matching
+        // `UsePass` entries into `sub.dropped`) and resolves `UsePass` donors up to depth 5.
+        // Track those donor shaders here so an early fixed error on another pass cannot leave a
+        // sibling-dropped `UsePass` donor unrecorded in `deps` / `project_lookups`.
+        if use_pass_depth < 5
+            && let Some(ref parsed) = lab
+        {
+            for sub in &parsed.subshaders {
+                if sub.dropped.is_empty() {
+                    continue;
+                }
+                for pass in sub.dropped.iter().chain(sub.declared.iter()) {
+                    if let Some(target) = &pass.use_pass
+                        && let Some((donor, _)) = target.rsplit_once('/')
+                        && !tracker.project_lookups.contains_key(donor)
+                    {
+                        let _ =
+                            self.project_get_tracked_at(inputs, donor, tracker, use_pass_depth + 1);
+                    }
+                }
+            }
         }
         lab
     }
@@ -744,7 +778,13 @@ impl State {
         inputs: &Inputs,
         tracker: &mut EvalTracker,
     ) -> Result<Arc<DeclarationMap>, Unknown> {
-        let map = self.builtin(inputs)?;
+        let map = match self.builtin(inputs) {
+            Ok(map) => map,
+            Err(u) => {
+                tracker.cacheable = false;
+                return Err(u);
+            }
+        };
         for file in unbound_assets::builtin_shaders::declaration_sources(&inputs.unity_data) {
             tracker.record_file(&file, &mut self.file_hashes);
         }
@@ -763,7 +803,13 @@ impl State {
         } else {
             tracker.deps.record_absent(install_cg);
         }
-        let compiler = self.compiler_mut(inputs).map_err(Ok)?;
+        let compiler = match self.compiler_mut(inputs) {
+            Ok(c) => c,
+            Err(u) => {
+                tracker.cacheable = false;
+                return Err(Ok(u));
+            }
+        };
         match compiler.pragma_lines_with_deps(program) {
             Ok((pragmas, deps)) => {
                 tracker.deps.merge(&deps);
@@ -1141,11 +1187,16 @@ impl State {
                 {
                     queue.push_back((format!("{fb}{suf}"), fb_depth + 1, up_depth));
                 }
-                if up_depth < 4 {
+                if up_depth < 5 {
                     for pass in lab
                         .subshaders
                         .iter()
-                        .flat_map(|s| s.passes.iter())
+                        .flat_map(|s| {
+                            s.declared
+                                .iter()
+                                .chain(s.passes.iter())
+                                .chain(s.dropped.iter())
+                        })
                         .chain(lab.passes.iter())
                     {
                         if let Some(target) = &pass.use_pass
@@ -1169,7 +1220,7 @@ impl State {
     fn shader_passes_cached(&mut self, inputs: &Inputs, shader: &str, pipeline: &str) -> String {
         let mem_key = (shader.to_string(), pipeline.to_string());
         if let Some(cached) = self.shader_passes_mem.get(&mem_key).cloned()
-            && self.passes_entry_valid(inputs, pipeline, &cached)
+            && self.file_hashes.deps_valid(&cached.deps)
         {
             return cached.answer;
         }
@@ -1228,7 +1279,6 @@ impl State {
             file: path.clone(),
             source,
         };
-        let file_hash = self.file_hashes.hash_file(&path);
         let compiler = match self.compiler_mut(inputs) {
             Ok(c) => c,
             Err(_) => return None,
@@ -1236,11 +1286,7 @@ impl State {
         match compiler.kernel_workgroup_size_with_deps(&program, kernel, keywords) {
             Ok((size, include_deps)) => {
                 let mut recorder = DepRecorder::default();
-                if let Some(hash) = file_hash {
-                    recorder.record_resolved_hash(path, hash);
-                } else {
-                    recorder.record_resolved(path, program.source.as_bytes());
-                }
+                recorder.record_resolved(path, program.source.as_bytes());
                 recorder.merge(&include_deps);
                 self.kernel_threads_mem
                     .insert(mem_key, (size, recorder.into_deps()));
@@ -1704,13 +1750,23 @@ impl State {
             Some(lab) => lab,
             None => {
                 let lab = {
-                    let index = self.sources_index(inputs).map_err(|u| {
-                        Unknown::transient(format!(
-                            "its UsePass \"{target}\" is not known: {}",
-                            u.reason
-                        ))
-                    })?;
-                    index.get(shader).cloned().ok_or_else(unresolved)?
+                    let index = match self.sources_index(inputs) {
+                        Ok(index) => index,
+                        Err(u) => {
+                            tracker.cacheable = false;
+                            return Err(Unknown::transient(format!(
+                                "its UsePass \"{target}\" is not known: {}",
+                                u.reason
+                            )));
+                        }
+                    };
+                    match index.get(shader).cloned() {
+                        Some(lab) => lab,
+                        None => {
+                            tracker.cacheable = false;
+                            return Err(unresolved());
+                        }
+                    }
                 };
                 tracker.record_file(&lab.path, &mut self.file_hashes);
                 lab

@@ -1166,17 +1166,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             .graphics_fence(request == "insert")
             .map(|sequence| sequence.to_string())
             .map_err(|e| anyhow::anyhow!("{e}")),
-        "shader-passes" => {
-            let b = backend();
-            if !b.is_null()
-                && let Some(answer) = crate::shader_declarations::shader_passes_request(request)
-            {
-                Ok(answer)
-            } else {
-                b.shader_passes(request)
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-            }
-        }
+        "shader-passes" => dispatch_shader_passes(backend().as_ref(), request),
         "shader-warmup" => backend()
             .shader_warmup(serde_json::from_str(request)?)
             .map_err(|e| anyhow::anyhow!("{e}")),
@@ -1189,19 +1179,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 keywords: Vec<String>,
             }
             let r: Request = serde_json::from_str(request)?;
-            let b = backend();
-            let threads = if !b.is_null()
-                && let Some(res) = crate::shader_declarations::compute_kernel_threads_request(
-                    &r.file,
-                    &r.kernel,
-                    &r.keywords,
-                ) {
-                res.map_err(|e| anyhow::anyhow!("{e}"))?
-            } else {
-                b.kernel_threads(&r.file, &r.kernel, &r.keywords)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
-            };
-            Ok(json!({ "x": threads[0], "y": threads[1], "z": threads[2] }).to_string())
+            dispatch_compute_kernel_threads(backend().as_ref(), &r.file, &r.kernel, &r.keywords)
         }
         "asset-info" => {
             let r: AssetInfoRequest = serde_json::from_str(request)?;
@@ -3788,6 +3766,34 @@ fn listed_kind(asset: &unbound_project::assetdb::Asset) -> &'static str {
     asset_kind(&asset.path)
 }
 
+fn dispatch_shader_passes(b: &dyn RenderBackend, request: &str) -> Result<String> {
+    if !b.is_null()
+        && let Some(answer) = crate::shader_declarations::shader_passes_request(request)
+    {
+        Ok(answer)
+    } else {
+        b.shader_passes(request).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+}
+
+fn dispatch_compute_kernel_threads(
+    b: &dyn RenderBackend,
+    file: &str,
+    kernel: &str,
+    keywords: &[String],
+) -> Result<String> {
+    let threads = if !b.is_null()
+        && let Some(res) =
+            crate::shader_declarations::compute_kernel_threads_request(file, kernel, keywords)
+    {
+        res.map_err(|e| anyhow::anyhow!("{e}"))?
+    } else {
+        b.kernel_threads(file, kernel, keywords)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+    };
+    Ok(json!({ "x": threads[0], "y": threads[1], "z": threads[2] }).to_string())
+}
+
 /// Installs the renderer that executes the managed side's render protocol.
 pub fn set_backend(backend: Arc<dyn RenderBackend>) {
     *state().backend.write().unwrap() = backend;
@@ -5987,5 +5993,106 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn shader_passes_and_compute_kernel_threads_preserve_null_backend_and_reset_pipeline() {
+        struct MockRenderer;
+        impl RenderBackend for MockRenderer {
+            fn upload_mesh(&self, _: u64, _: owned::Mesh) {}
+            fn release_mesh(&self, _: u64) {}
+            fn upload_texture(&self, _: u64, _: owned::Texture) {}
+            fn release_texture(&self, _: u64) {}
+            fn update_material(&self, _: u64, _: owned::Material) {}
+            fn release_material(&self, _: u64) {}
+            fn submit_commands(&self, _: Vec<crate::render_commands::Command>) {}
+            fn shader_passes(&self, shader: &str) -> std::result::Result<String, String> {
+                Ok(format!("{{\"from\":\"backend\",\"shader\":\"{shader}\"}}"))
+            }
+            fn kernel_threads(
+                &self,
+                _file: &str,
+                _kernel: &str,
+                _keywords: &[String],
+            ) -> std::result::Result<[u32; 3], String> {
+                Ok([1, 1, 1])
+            }
+        }
+
+        struct TestProvider;
+        impl crate::shader_declarations::Provider for TestProvider {
+            fn shader(&self, _name: &str) -> String {
+                "{}".into()
+            }
+            fn compute(&self, _file: &str) -> String {
+                "{}".into()
+            }
+            fn shader_passes(&self, shader: &str, pipeline: &str) -> Option<String> {
+                Some(format!(
+                    "{{\"from\":\"provider\",\"shader\":\"{shader}\",\"pipeline\":\"{pipeline}\"}}"
+                ))
+            }
+            fn compute_kernel_threads(
+                &self,
+                _file: &str,
+                _kernel: &str,
+                _keywords: &[String],
+            ) -> Option<std::result::Result<[u32; 3], String>> {
+                Some(Ok([8, 4, 2]))
+            }
+        }
+
+        let _turn = crate::shader_declarations::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::shader_declarations::set_provider(Some(Arc::new(TestProvider)));
+        crate::shader_declarations::set_render_pipeline("UniversalPipeline");
+
+        // Headless (`NullBackend`) must still return "no renderer" even when a provider is installed.
+        let null = NullBackend;
+        assert!(
+            dispatch_shader_passes(&null, "Standard")
+                .unwrap_err()
+                .to_string()
+                .contains("no renderer")
+        );
+        assert!(
+            dispatch_compute_kernel_threads(&null, "a.compute", "CSMain", &[])
+                .unwrap_err()
+                .to_string()
+                .contains("no renderer")
+        );
+
+        // Non-null renderer routes through provider with tracked pipeline tag.
+        let renderer = MockRenderer;
+        assert_eq!(
+            dispatch_shader_passes(&renderer, "Standard").unwrap(),
+            r#"{"from":"provider","shader":"Standard","pipeline":"UniversalPipeline"}"#
+        );
+        assert_eq!(
+            dispatch_compute_kernel_threads(&renderer, "a.compute", "CSMain", &[]).unwrap(),
+            r#"{"x":8,"y":4,"z":2}"#
+        );
+
+        // Removing provider falls back to backend.
+        crate::shader_declarations::set_provider(None);
+        assert_eq!(
+            dispatch_shader_passes(&renderer, "Standard").unwrap(),
+            r#"{"from":"backend","shader":"Standard"}"#
+        );
+        assert_eq!(
+            dispatch_compute_kernel_threads(&renderer, "a.compute", "CSMain", &[]).unwrap(),
+            r#"{"x":1,"y":1,"z":1}"#
+        );
+
+        // Resetting pipeline clears previous tag.
+        crate::shader_declarations::set_provider(Some(Arc::new(TestProvider)));
+        crate::shader_declarations::set_render_pipeline("HDRenderPipeline");
+        crate::shader_declarations::set_render_pipeline("");
+        assert_eq!(
+            dispatch_shader_passes(&renderer, "Standard").unwrap(),
+            r#"{"from":"provider","shader":"Standard","pipeline":""}"#
+        );
+        crate::shader_declarations::set_provider(None);
     }
 }

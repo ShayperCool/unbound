@@ -2977,3 +2977,295 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         Some(Ok([4, 4, 1]))
     );
 }
+
+#[test]
+fn disk_caches_skip_errors_handle_sibling_dropped_usepass_and_cg_switch() {
+    let scratch = Scratch::new("decl-cache-controls");
+    let roots = vec![scratch.0.join("Assets"), scratch.0.join("Packages/PkgA")];
+
+    // 1. Provider::new with declarations_cache_dir: Some(...) creates nothing until queried.
+    let lazy_provider = Provider::new(cached_inputs(&scratch, roots.clone(), vec![], MEASURED));
+    assert!(
+        entries(&scratch.0).is_empty(),
+        "Provider::new must create no files or directories: {:?}",
+        entries(&scratch.0)
+    );
+    drop(lazy_provider);
+
+    scratch.write(
+        "CGIncludes/UnityCG.cginc",
+        "#pragma multi_compile _ CG_INSTALL\n",
+    );
+    scratch.write(
+        "sources/CGIncludes/UnityCG.cginc",
+        "#pragma multi_compile _ CG_BUILTIN_SRC\n",
+    );
+
+    let make_with_sources = |cache_sub: &str| {
+        let mut inp = cached_inputs(&scratch, roots.clone(), vec![], MEASURED);
+        inp.cache_root = scratch.0.join(cache_sub);
+        let src_cg = scratch.0.join("sources/CGIncludes");
+        inp.builtin_sources = Arc::new(move || {
+            Ok(BuiltinSources {
+                cg_includes: src_cg.clone(),
+                shader_roots: Vec::new(),
+            })
+        });
+        Provider::new(inp)
+    };
+
+    // 2. `found: false` and `known: false` are never cached: creating the shader later succeeds.
+    let p_miss = make_with_sources("cache-a");
+    assert_eq!(ask(&p_miss, "Tests/Later")["found"], false);
+    let sp_miss: Value =
+        serde_json::from_str(&p_miss.shader_passes("Tests/Later", "").unwrap()).unwrap();
+    assert_eq!(sp_miss["known"], false);
+
+    scratch.write(
+        "Assets/Later.shader",
+        r#"Shader "Tests/Later" {
+            SubShader { Pass { Name "LATER" Tags { "LightMode"="Always" } } }
+        }"#,
+    );
+    let p_found = make_with_sources("cache-a");
+    assert_eq!(ask(&p_found, "Tests/Later")["found"], true);
+    let sp_found: Value =
+        serde_json::from_str(&p_found.shader_passes("Tests/Later", "").unwrap()).unwrap();
+    assert_eq!(sp_found["known"], true);
+    assert_eq!(sp_found["passes"][0]["name"], "LATER");
+
+    // 3. Broken `#include` error is never cached: adding the missing include later succeeds.
+    scratch.write(
+        "Assets/NeedsInc.shader",
+        r#"Shader "Tests/NeedsInc" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #include_with_pragmas "LateInclude.hlsl"
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    let p_err = make_with_sources("cache-a");
+    assert_eq!(ask(&p_err, "Tests/NeedsInc")["keywords_known"], false);
+    scratch.write(
+        "Assets/LateInclude.hlsl",
+        "#pragma multi_compile _ LATE_KW\n",
+    );
+    let p_fixed = make_with_sources("cache-a");
+    let a_fixed = ask(&p_fixed, "Tests/NeedsInc");
+    assert_eq!(a_fixed["keywords_known"], true);
+    assert!(names(&a_fixed).contains(&"LATE_KW".to_string()));
+
+    // 4. Compute compile failure is never cached: fixing the compute shader later succeeds.
+    let broken_comp = scratch.write(
+        "Assets/Recover.compute",
+        "#pragma kernel CSMain\nvoid CSMain() { missing_fn(); }\n",
+    );
+    let broken_str = broken_comp.to_str().unwrap();
+    let c_err = make_with_sources("cache-a");
+    assert!(
+        c_err
+            .compute_kernel_threads(broken_str, "CSMain", &[])
+            .unwrap()
+            .is_err()
+    );
+    scratch.write(
+        "Assets/Recover.compute",
+        "#pragma kernel CSMain\nRWStructuredBuffer<float> _Out;\n[numthreads(4, 2, 1)]\nvoid CSMain(uint3 id : SV_DispatchThreadID) { _Out[id.x] = 1.0; }\n",
+    );
+    let c_ok = make_with_sources("cache-a");
+    assert_eq!(
+        c_ok.compute_kernel_threads(broken_str, "CSMain", &[]),
+        Some(Ok([4, 2, 1]))
+    );
+
+    // 5. Switching between install CGIncludes and builtin_sources invalidates cleanly.
+    scratch.write(
+        "Assets/CgSwitch.shader",
+        r#"Shader "Tests/CgSwitch" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #include_with_pragmas "UnityCG.cginc"
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    let cg_p1 = make_with_sources("cache-a");
+    let cg_a1 = ask(&cg_p1, "Tests/CgSwitch");
+    assert!(names(&cg_a1).contains(&"CG_INSTALL".to_string()));
+
+    std::fs::remove_file(scratch.0.join("CGIncludes/UnityCG.cginc")).unwrap();
+    let cg_p2 = make_with_sources("cache-a");
+    let cg_a2 = ask(&cg_p2, "Tests/CgSwitch");
+    assert!(cg_p2.preprocess_runs() > 0);
+    assert!(names(&cg_a2).contains(&"CG_BUILTIN_SRC".to_string()));
+    assert!(!names(&cg_a2).contains(&"CG_INSTALL".to_string()));
+
+    scratch.write(
+        "CGIncludes/UnityCG.cginc",
+        "#pragma multi_compile _ CG_INSTALL\n",
+    );
+    let cg_p3 = make_with_sources("cache-a");
+    let cg_a3 = ask(&cg_p3, "Tests/CgSwitch");
+    assert!(names(&cg_a3).contains(&"CG_INSTALL".to_string()));
+    assert!(!names(&cg_a3).contains(&"CG_BUILTIN_SRC".to_string()));
+
+    scratch.write(
+        "CGIncludes/UnityCG.cginc",
+        "#pragma multi_compile _ CG_INSTALL_V2\n",
+    );
+    let cg_p4 = make_with_sources("cache-a");
+    let cg_a4 = ask(&cg_p4, "Tests/CgSwitch");
+    assert!(cg_p4.preprocess_runs() > 0);
+    assert!(names(&cg_a4).contains(&"CG_INSTALL_V2".to_string()));
+
+    // 6. Sibling-dropped UsePass donor edit invalidates BOTH shader-declarations (even when an
+    // earlier GLSLPROGRAM pass fails keyword extraction) AND shader-passes.
+    scratch.write(
+        "Assets/SiblingDonor.shader",
+        r#"Shader "Tests/SiblingDonor" {
+            SubShader {
+                Pass { Name "DONOR" Tags { "LightMode"="ForwardAdd" } }
+            }
+        }"#,
+    );
+    scratch.write(
+        "Packages/PkgA/SiblingConsumer.shader",
+        r#"Shader "Tests/SiblingConsumer" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+                UsePass "Tests/SiblingDonor/DONOR"
+                Pass {
+                    Name "GLSL"
+                    Tags { "LightMode"="CustomSrp" }
+                    GLSLPROGRAM
+                    void main() {}
+                    ENDGLSL
+                }
+            }
+        }"#,
+    );
+    let sd1 = make_with_sources("cache-a");
+    let decl1 = ask(&sd1, "Tests/SiblingConsumer");
+    assert_eq!(
+        decl1["subshaders"][0]["passes"].as_array().unwrap().len(),
+        1
+    );
+    let sp1: Value =
+        serde_json::from_str(&sd1.shader_passes("Tests/SiblingConsumer", "").unwrap()).unwrap();
+    assert_eq!(sp1["passes"].as_array().unwrap().len(), 1);
+
+    // Edit donor so its LightMode is no longer dropped as a sibling of ForwardBase.
+    scratch.write(
+        "Assets/SiblingDonor.shader",
+        r#"Shader "Tests/SiblingDonor" {
+            SubShader {
+                Pass { Name "DONOR" Tags { "LightMode"="CustomDonor" } }
+            }
+        }"#,
+    );
+    let sd2 = make_with_sources("cache-a");
+    let decl2 = ask(&sd2, "Tests/SiblingConsumer");
+    assert_eq!(
+        decl2["subshaders"][0]["passes"].as_array().unwrap().len(),
+        2
+    );
+    let sp2: Value =
+        serde_json::from_str(&sd2.shader_passes("Tests/SiblingConsumer", "").unwrap()).unwrap();
+    assert_eq!(sp2["passes"].as_array().unwrap().len(), 2);
+
+    // 7. shader-passes invalidates on Fallback edit, shadowing shader creation/deletion, and
+    // corrupt `sp-*.json` recovery.
+    scratch.write(
+        "Packages/PkgA/FbBase.shader",
+        r#"Shader "Tests/FbBase" {
+            SubShader { Tags { "RenderPipeline"="OtherPipe" } Pass { Name "OTHER" } }
+            Fallback "Tests/FbTarget"
+        }"#,
+    );
+    scratch.write(
+        "Packages/PkgA/FbTarget.shader",
+        r#"Shader "Tests/FbTarget" {
+            SubShader { Pass { Name "FB_V1" } }
+        }"#,
+    );
+    let fb1 = make_with_sources("cache-a");
+    let fb_sp1: Value =
+        serde_json::from_str(&fb1.shader_passes("Tests/FbBase", "").unwrap()).unwrap();
+    assert_eq!(fb_sp1["passes"][0]["name"], "FB_V1");
+
+    scratch.write(
+        "Packages/PkgA/FbTarget.shader",
+        r#"Shader "Tests/FbTarget" {
+            SubShader { Pass { Name "FB_V2" } }
+        }"#,
+    );
+    let fb2 = make_with_sources("cache-a");
+    let fb_sp2: Value =
+        serde_json::from_str(&fb2.shader_passes("Tests/FbBase", "").unwrap()).unwrap();
+    assert_eq!(fb_sp2["passes"][0]["name"], "FB_V2");
+
+    // Higher-priority shadowing shader creation and deletion.
+    let shadow_fb = scratch.write(
+        "Assets/FbShadow.shader",
+        r#"Shader "Tests/FbBase" {
+            SubShader { Pass { Name "SHADOWED" } }
+        }"#,
+    );
+    let fb3 = make_with_sources("cache-a");
+    let fb_sp3: Value =
+        serde_json::from_str(&fb3.shader_passes("Tests/FbBase", "").unwrap()).unwrap();
+    assert_eq!(fb_sp3["passes"][0]["name"], "SHADOWED");
+
+    std::fs::remove_file(&shadow_fb).unwrap();
+    let fb4 = make_with_sources("cache-a");
+    let fb_sp4: Value =
+        serde_json::from_str(&fb4.shader_passes("Tests/FbBase", "").unwrap()).unwrap();
+    assert_eq!(fb_sp4["passes"][0]["name"], "FB_V2");
+
+    // Corrupt `sp-*.json` recovers cleanly.
+    let cache_dir =
+        declarations_cache_dir(&cached_inputs(&scratch, roots.clone(), vec![], MEASURED)).unwrap();
+    let mut sp_corrupted = 0;
+    for entry in std::fs::read_dir(&cache_dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("sp-") {
+            std::fs::write(entry.path(), "{corrupt").unwrap();
+            sp_corrupted += 1;
+        }
+    }
+    assert!(sp_corrupted > 0);
+    let fb5 = make_with_sources("cache-a");
+    let fb_sp5: Value =
+        serde_json::from_str(&fb5.shader_passes("Tests/FbBase", "").unwrap()).unwrap();
+    assert_eq!(fb_sp5, fb_sp4);
+
+    // 8. Different `cache_root` produces distinct declaration and pass cache keys.
+    let mut inp_a = cached_inputs(&scratch, roots.clone(), vec![], MEASURED);
+    let mut inp_b = cached_inputs(&scratch, roots, vec![], MEASURED);
+    inp_a.cache_root = scratch.0.join("cache-a");
+    inp_b.cache_root = scratch.0.join("cache-b");
+    assert_ne!(
+        shader_declaration_key(&inp_a, "Tests/FbBase"),
+        shader_declaration_key(&inp_b, "Tests/FbBase")
+    );
+    assert_ne!(
+        shader_passes_key(&inp_a, "Tests/FbBase", ""),
+        shader_passes_key(&inp_b, "Tests/FbBase", "")
+    );
+}

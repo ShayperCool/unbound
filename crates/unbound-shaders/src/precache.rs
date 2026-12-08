@@ -153,6 +153,10 @@ impl FileHashCache {
     /// Computes (or reuses, when older than [`STABLE_AGE`] with matching metadata) the BLAKE3 hex
     /// hash of `path`, returning `None` if `path` is missing, not a regular file, or unreadable.
     pub fn hash_file(&mut self, path: &Path) -> Option<String> {
+        self.current_hash(path).map(std::borrow::Cow::into_owned)
+    }
+
+    fn current_hash(&mut self, path: &Path) -> Option<std::borrow::Cow<'_, str>> {
         let Ok(meta) = std::fs::metadata(path) else {
             self.entries.remove(path);
             return None;
@@ -171,13 +175,17 @@ impl FileHashCache {
         let stable = modified
             .and_then(|m| SystemTime::now().duration_since(m).ok())
             .is_some_and(|age| age >= STABLE_AGE);
-        if stable && let Some(cached) = self.entries.get(path) {
-            let same_meta = cached.len == len && Some(cached.modified) == modified;
-            #[cfg(unix)]
-            let same_meta = same_meta && cached.ino == ino && cached.dev == dev;
-            if same_meta {
-                return Some(cached.hash.clone());
-            }
+        if stable
+            && self.entries.get(path).is_some_and(|cached| {
+                let same_meta = cached.len == len && Some(cached.modified) == modified;
+                #[cfg(unix)]
+                let same_meta = same_meta && cached.ino == ino && cached.dev == dev;
+                same_meta
+            })
+        {
+            return Some(std::borrow::Cow::Borrowed(
+                self.entries.get(path).unwrap().hash.as_str(),
+            ));
         }
         let Ok(bytes) = std::fs::read(path) else {
             self.entries.remove(path);
@@ -200,59 +208,12 @@ impl FileHashCache {
         } else {
             self.entries.remove(path);
         }
-        Some(hash)
+        Some(std::borrow::Cow::Owned(hash))
     }
 
     fn matches(&mut self, dep: &FileDep) -> bool {
-        let Ok(meta) = std::fs::metadata(&dep.path) else {
-            self.entries.remove(&dep.path);
-            return false;
-        };
-        if !meta.is_file() {
-            self.entries.remove(&dep.path);
-            return false;
-        }
-        let len = meta.len();
-        let modified = meta.modified().ok();
-        #[cfg(unix)]
-        let (ino, dev) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.ino(), meta.dev())
-        };
-        let stable = modified
-            .and_then(|m| SystemTime::now().duration_since(m).ok())
-            .is_some_and(|age| age >= STABLE_AGE);
-        if stable && let Some(cached) = self.entries.get(&dep.path) {
-            let same_meta = cached.len == len && Some(cached.modified) == modified;
-            #[cfg(unix)]
-            let same_meta = same_meta && cached.ino == ino && cached.dev == dev;
-            if same_meta {
-                return cached.hash == dep.hash;
-            }
-        }
-        let Ok(bytes) = std::fs::read(&dep.path) else {
-            self.entries.remove(&dep.path);
-            return false;
-        };
-        let hash = blake3::hash(&bytes).to_hex().to_string();
-        let ok = hash == dep.hash;
-        if stable && let Some(modified) = modified {
-            self.entries.insert(
-                dep.path.clone(),
-                CachedFileHash {
-                    len,
-                    modified,
-                    #[cfg(unix)]
-                    ino,
-                    #[cfg(unix)]
-                    dev,
-                    hash,
-                },
-            );
-        } else {
-            self.entries.remove(&dep.path);
-        }
-        ok
+        self.current_hash(&dep.path)
+            .is_some_and(|hash| hash.as_ref() == dep.hash)
     }
 }
 

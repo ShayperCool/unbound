@@ -177,12 +177,15 @@ pub(crate) fn compute_kernel_threads_request(
 }
 
 #[cfg(test)]
+pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
 
     /// The provider is process-wide: tests that install one take turns.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    static SERIAL: &Mutex<()> = &TEST_SERIAL;
 
     struct Fixed;
 
