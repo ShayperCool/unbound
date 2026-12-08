@@ -2303,6 +2303,18 @@ fn render_pass_overlaps_discards(
     commands: &[ArcRenderCommand],
     texture_memory_actions: &CommandBufferTextureMemoryActions,
 ) -> bool {
+    // A single render pass can attach multiple `depth_slice`s of one 3D texture
+    // (all sharing `layer: 0` in `TextureInitTracker`): if one slice has
+    // `StoreOp::Discard` and another has `LoadOp::Load`, `RenderPassInfo::start`
+    // records the discard immediately and the subsequent attachment triggers a
+    // discard fixup inside this same pass.
+    if color_attachments
+        .iter()
+        .flatten()
+        .any(|at| at.depth_slice.is_some() && at.store_op == StoreOp::Discard)
+    {
+        return true;
+    }
     if !texture_memory_actions.has_discards() {
         return false;
     }

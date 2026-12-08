@@ -820,3 +820,317 @@ fn indirect_draw_and_neighboring_passes_preserve_ordering() {
         "indirect draw following a coalesced compute pass must draw green"
     );
 }
+
+#[test]
+fn coalesced_compute_passes_flush_storage_texture_before_sampling() {
+    let _guard = crate::render::gpu_test_lock();
+    let Some((device, queue)) = new_gpu_device() else {
+        return;
+    };
+
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("storage_tex"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sampled_out"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+
+    let write_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("write_storage_tex"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+            @group(0) @binding(0) var dst: texture_storage_2d<rgba8unorm, write>;
+            @compute @workgroup_size(1)
+            fn main() {
+                textureStore(dst, vec2<i32>(0, 0), vec4<f32>(0.25, 0.5, 0.75, 1.0));
+            }
+            "#
+            .into(),
+        ),
+    });
+    let read_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("read_sampled_tex"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+            @group(0) @binding(0) var src: texture_2d<f32>;
+            @group(0) @binding(1) var<storage, read_write> out_data: array<u32, 4>;
+            @compute @workgroup_size(1)
+            fn main() {
+                let c = textureLoad(src, vec2<i32>(0, 0), 0);
+                out_data[0] = u32(round(c.r * 255.0));
+                out_data[1] = u32(round(c.g * 255.0));
+                out_data[2] = u32(round(c.b * 255.0));
+                out_data[3] = u32(round(c.a * 255.0));
+            }
+            "#
+            .into(),
+        ),
+    });
+
+    let write_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("write_pipe"),
+        layout: None,
+        module: &write_shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let read_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("read_pipe"),
+        layout: None,
+        module: &read_shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
+    let write_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &write_pipe.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view),
+        }],
+    });
+    let read_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &read_pipe.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: out_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    // Pass 1 writes storage texture (triggers compute_needs_end_on_pass_exit on Metal);
+    // Pass 2 reads it as a sampled texture in the same CommandEncoder.
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut p1 = enc.begin_compute_pass(&Default::default());
+        p1.set_pipeline(&write_pipe);
+        p1.set_bind_group(0, &write_bg, &[]);
+        p1.dispatch_workgroups(1, 1, 1);
+    }
+    {
+        let mut p2 = enc.begin_compute_pass(&Default::default());
+        p2.set_pipeline(&read_pipe);
+        p2.set_bind_group(0, &read_bg, &[]);
+        p2.dispatch_workgroups(1, 1, 1);
+    }
+    queue.submit([enc.finish()]);
+
+    let got = read_u32_buffer(&device, &queue, &out_buf, 4);
+    assert!((63..=65).contains(&got[0]), "expected R~64, got {got:?}");
+    assert!((126..=129).contains(&got[1]), "expected G~128, got {got:?}");
+    assert!((190..=192).contains(&got[2]), "expected B~191, got {got:?}");
+    assert_eq!(got[3], 255, "expected A=255, got {got:?}");
+}
+
+#[test]
+fn coalesced_compute_pass_followed_by_timestamp_pass_transitions_cleanly() {
+    let _guard = crate::render::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) =
+        crate::render::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        return;
+    }
+    let Ok((device, queue)) =
+        crate::render::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::TIMESTAMP_QUERY,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("ts_compute"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+            @group(0) @binding(0) var<storage, read_write> data: array<u32>;
+            @compute @workgroup_size(1)
+            fn inc() {
+                data[0] = data[0] + 5u;
+            }
+            "#
+            .into(),
+        ),
+    });
+    let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &shader,
+        entry_point: Some("inc"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ts_data"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipe.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buf.as_entire_binding(),
+        }],
+    });
+    let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+        label: Some("compute_ts"),
+        ty: wgpu::QueryType::Timestamp,
+        count: 2,
+    });
+    let ts_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ts_resolve"),
+        size: 16,
+        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+
+    // Pass 1: timestamp-free buffer compute pass (kept open on Metal).
+    // Pass 2: timestamp_writes compute pass (must close Pass 1's encoder cleanly first).
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut p1 = enc.begin_compute_pass(&Default::default());
+        p1.set_pipeline(&pipe);
+        p1.set_bind_group(0, &bg, &[]);
+        p1.dispatch_workgroups(1, 1, 1);
+    }
+    {
+        let mut p2 = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("timestamped_pass"),
+            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                query_set: &queries,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            }),
+        });
+        p2.set_pipeline(&pipe);
+        p2.set_bind_group(0, &bg, &[]);
+        p2.dispatch_workgroups(1, 1, 1);
+    }
+    enc.resolve_query_set(&queries, 0..2, &ts_buf, 0);
+    queue.submit([enc.finish()]);
+
+    assert_eq!(read_u32_buffer(&device, &queue, &buf, 1)[0], 10);
+    let ts_words = read_u32_buffer(&device, &queue, &ts_buf, 4);
+    let t0 = (ts_words[0] as u64) | ((ts_words[1] as u64) << 32);
+    let t1 = (ts_words[2] as u64) | ((ts_words[3] as u64) << 32);
+    assert!(
+        t1 >= t0,
+        "expected monotonic timestamps, got t0={t0}, t1={t1}"
+    );
+}
+
+#[test]
+fn multi_slice_3d_discard_and_load_in_same_render_pass_does_not_panic() {
+    let _guard = crate::render::gpu_test_lock();
+    let Some((device, queue)) = new_gpu_device() else {
+        return;
+    };
+
+    let tex3d = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vol_rt"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    // Initialize both depth slices to solid red so `fully_initialized` starts true.
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex3d,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[255u8, 0, 0, 255].repeat(32),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(16),
+            rows_per_image: Some(4),
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 2,
+        },
+    );
+    let view = tex3d.create_view(&Default::default());
+
+    // Single render pass attaching depth_slice 0 (Discard) and depth_slice 1 (Load):
+    // must take the pre-pass path cleanly rather than tripping debug_assert on discard fixups.
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vol_multi_slice"),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: Some(0),
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::GREEN),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: Some(1),
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    queue.submit([enc.finish()]);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+}

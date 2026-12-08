@@ -4,13 +4,13 @@ use objc2::{
 };
 use objc2_foundation::{NSRange, NSString, NSUInteger};
 use objc2_metal::{
-    MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder, MTLBlitCommandEncoder,
-    MTLBlitPassDescriptor, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLCounterDontSample,
-    MTLDevice, MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLResidencySet, MTLResidencySetDescriptor, MTLSamplerState, MTLScissorRect, MTLSize,
-    MTLStoreAction, MTLTexture, MTLVertexAmplificationViewMapping, MTLViewport,
-    MTLVisibilityResultMode,
+    MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder, MTLBarrierScope,
+    MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLBuffer, MTLCommandBuffer,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
+    MTLComputePassDescriptor, MTLCounterDontSample, MTLDevice, MTLLoadAction, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLResidencySet, MTLResidencySetDescriptor,
+    MTLSamplerState, MTLScissorRect, MTLSize, MTLStoreAction, MTLTexture,
+    MTLVertexAmplificationViewMapping, MTLViewport, MTLVisibilityResultMode,
 };
 
 use super::{
@@ -39,6 +39,7 @@ impl Default for super::CommandState {
             in_compute_pass: false,
             compute_has_timestamps: false,
             compute_needs_end_on_pass_exit: false,
+            compute_reused: false,
             raw_primitive_type: MTLPrimitiveType::Point,
             index: None,
             stage_infos: Default::default(),
@@ -295,6 +296,7 @@ impl super::CommandEncoder {
         self.state.in_compute_pass = false;
         self.state.compute_has_timestamps = false;
         self.state.compute_needs_end_on_pass_exit = false;
+        self.state.compute_reused = false;
         if let Some(encoder) = self.state.compute.take() {
             encoder.endEncoding();
         }
@@ -1218,6 +1220,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
             if let Some(ref encoder) = self.state.compute {
                 if group.counters.cs.textures > 0 || !group.resources_to_use.is_empty() {
                     self.state.compute_needs_end_on_pass_exit = true;
+                    if self.state.compute_reused && !group.resources_to_use.is_empty() {
+                        // Metal's serial compute encoder tracks hazards on directly-bound buffers,
+                        // not indirect argument-buffer `useResource` accesses from an earlier
+                        // coalesced pass; emit a buffer memory barrier before indirect reads.
+                        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                        self.state.compute_reused = false;
+                    }
                 }
                 Self::update_bind_group_state_split(
                     &mut self.state.storage_buffer_length_map,
@@ -1781,6 +1790,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.state.in_compute_pass = true;
             self.state.compute_has_timestamps = false;
             self.state.compute_needs_end_on_pass_exit = false;
+            self.state.compute_reused = true;
             return;
         }
 
@@ -1859,6 +1869,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.state.in_compute_pass = true;
             self.state.compute_has_timestamps = has_timestamps;
             self.state.compute_needs_end_on_pass_exit = false;
+            self.state.compute_reused = false;
         });
     }
     unsafe fn end_compute_pass(&mut self) {

@@ -435,18 +435,20 @@ altering public WebGPU APIs or cross-backend barrier/zero-init semantics.
 - **Metal command-buffer coalescing (`wgpu-core/src/command/{mod.rs,compute.rs,render.rs}`):**
   - On `wgt::Backend::Metal`, keeps a single HAL `CommandEncoder` (`MTLCommandBuffer`) open across
     sequential compute passes, render passes, and copies whenever `*debug_scope_depth == 0`, no
-    attachment or bound texture overlaps `texture_memory_actions.discards`, and (for render passes)
-    no `DrawIndirect`/`MultiDrawIndirectCount`/`ExecuteBundle` is present when
+    attachment or bound texture overlaps `texture_memory_actions.discards` (including multi-slice
+    3D attachments with `StoreOp::Discard`), and (for render passes) no
+    `DrawIndirect`/`MultiDrawIndirectCount`/`ExecuteBundle` is present when
     `device.indirect_validation.is_some()`.
   - Reuses one `intermediate_trackers` across compute passes in `CommandEncoder::encode_commands`
     with sparse `clear_preserving_size` (`track/{metadata.rs,buffer.rs,texture.rs,mod.rs,stateless.rs}`)
     and avoids barrier `Vec` allocations on Metal (`clear_pending_transitions`).
 - **Metal serial compute-encoder coalescing and split-borrow bind-group updates (`wgpu-hal/src/metal/{mod.rs,command.rs}`):**
   - Lazily keeps an open `MTLDispatchTypeSerial` `MTLComputeCommandEncoder` across consecutive
-    timestamp-free buffer-only compute passes; immediately ends the compute encoder on pass exit
-    whenever textures (`group.counters.cs.textures > 0`), bindless `resources_to_use`, or
-    timestamps were touched, and skips allocating `MTLComputePassDescriptor` when no timestamps are
-    requested.
+    timestamp-free buffer-only compute passes; emits `memoryBarrierWithScope(MTLBarrierScope::Buffers)`
+    when a reused compute encoder binds indirect `resources_to_use`, immediately ends the compute
+    encoder on pass exit whenever textures (`group.counters.cs.textures > 0`), bindless
+    `resources_to_use`, or timestamps were touched, and skips allocating `MTLComputePassDescriptor`
+    when no timestamps are requested.
   - Uses split borrows (`update_bind_group_state_split`) to avoid cloning retained encoder handles
     and skips stages with zero bindings in the group.
 - **Per-group bind-group dirty mask (`wgpu-core/src/command/{bind.rs,pass.rs,bundle.rs}`):**

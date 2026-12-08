@@ -918,10 +918,10 @@ index 59b3d487b..316d57984 100644
          &mut self,
          raw_encoder: &mut dyn hal::DynCommandEncoder,
 diff --git a/wgpu-core/src/command/render.rs b/wgpu-core/src/command/render.rs
-index c18a2083a..e1ec187aa 100644
+index c18a2083a..80a844768 100644
 --- a/wgpu-core/src/command/render.rs
 +++ b/wgpu-core/src/command/render.rs
-@@ -2297,6 +2297,56 @@ impl Global {
+@@ -2297,6 +2297,68 @@ impl Global {
      }
  }
  
@@ -931,6 +931,18 @@ index c18a2083a..e1ec187aa 100644
 +    commands: &[ArcRenderCommand],
 +    texture_memory_actions: &CommandBufferTextureMemoryActions,
 +) -> bool {
++    // A single render pass can attach multiple `depth_slice`s of one 3D texture
++    // (all sharing `layer: 0` in `TextureInitTracker`): if one slice has
++    // `StoreOp::Discard` and another has `LoadOp::Load`, `RenderPassInfo::start`
++    // records the discard immediately and the subsequent attachment triggers a
++    // discard fixup inside this same pass.
++    if color_attachments
++        .iter()
++        .flatten()
++        .any(|at| at.depth_slice.is_some() && at.store_op == StoreOp::Discard)
++    {
++        return true;
++    }
 +    if !texture_memory_actions.has_discards() {
 +        return false;
 +    }
@@ -978,7 +990,7 @@ index c18a2083a..e1ec187aa 100644
  pub(super) fn encode_render_pass(
      parent_state: &mut EncodingState<InnerCommandEncoder>,
      mut base: BasePass<ArcRenderCommand, Infallible>,
-@@ -2311,20 +2361,43 @@ pub(super) fn encode_render_pass(
+@@ -2311,20 +2373,43 @@ pub(super) fn encode_render_pass(
      let pass_scope = PassErrorScope::Pass;
  
      let device = parent_state.device;
@@ -1033,7 +1045,7 @@ index c18a2083a..e1ec187aa 100644
  
      let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
          let mut pending_query_resets = QueryResetMap::new();
-@@ -2725,14 +2798,33 @@ pub(super) fn encode_render_pass(
+@@ -2725,14 +2810,33 @@ pub(super) fn encode_render_pass(
  
          let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
  
@@ -1069,7 +1081,7 @@ index c18a2083a..e1ec187aa 100644
          let transit = encoder
              .open_pass(hal_label(
                  Some("(wgpu internal) Pre Pass"),
-@@ -2772,9 +2864,45 @@ pub(super) fn encode_render_pass(
+@@ -2772,9 +2876,45 @@ pub(super) fn encode_render_pass(
                  )
                  .map_pass_err(pass_scope)?;
          }
@@ -1117,7 +1129,7 @@ index c18a2083a..e1ec187aa 100644
  
      Ok(())
  }
-@@ -2882,13 +3010,12 @@ fn set_index_buffer(
+@@ -2882,13 +3022,12 @@ fn set_index_buffer(
      let end = offset + resolved_size;
      state.index.update_buffer(offset..end, index_format);
  
@@ -1137,7 +1149,7 @@ index c18a2083a..e1ec187aa 100644
  
      unsafe {
          hal::DynCommandEncoder::set_index_buffer(
-@@ -2945,13 +3072,12 @@ fn set_vertex_buffer(
+@@ -2945,13 +3084,12 @@ fn set_vertex_buffer(
              .buffers
              .merge_single(&buffer, wgt::BufferUses::VERTEX)?;
  
@@ -1157,7 +1169,7 @@ index c18a2083a..e1ec187aa 100644
  
          state
              .vertex
-@@ -3595,26 +3721,17 @@ fn execute_bundle(
+@@ -3595,26 +3733,17 @@ fn execute_bundle(
          );
      }
  
@@ -1722,20 +1734,42 @@ index 6cea59290..fbb7a199a 100644
      pub fn drain_transitions<'a>(
          &'a mut self,
 diff --git a/wgpu-hal/src/metal/command.rs b/wgpu-hal/src/metal/command.rs
-index ba41a6312..0051f06ca 100644
+index ba41a6312..f6564be68 100644
 --- a/wgpu-hal/src/metal/command.rs
 +++ b/wgpu-hal/src/metal/command.rs
-@@ -36,6 +36,9 @@ impl Default for super::CommandState {
+@@ -4,13 +4,13 @@ use objc2::{
+ };
+ use objc2_foundation::{NSRange, NSString, NSUInteger};
+ use objc2_metal::{
+-    MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder, MTLBlitCommandEncoder,
+-    MTLBlitPassDescriptor, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+-    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePassDescriptor, MTLCounterDontSample,
+-    MTLDevice, MTLLoadAction, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+-    MTLResidencySet, MTLResidencySetDescriptor, MTLSamplerState, MTLScissorRect, MTLSize,
+-    MTLStoreAction, MTLTexture, MTLVertexAmplificationViewMapping, MTLViewport,
+-    MTLVisibilityResultMode,
++    MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder, MTLBarrierScope,
++    MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLBuffer, MTLCommandBuffer,
++    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
++    MTLComputePassDescriptor, MTLCounterDontSample, MTLDevice, MTLLoadAction, MTLPrimitiveType,
++    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLResidencySet, MTLResidencySetDescriptor,
++    MTLSamplerState, MTLScissorRect, MTLSize, MTLStoreAction, MTLTexture,
++    MTLVertexAmplificationViewMapping, MTLViewport, MTLVisibilityResultMode,
+ };
+ 
+ use super::{
+@@ -36,6 +36,10 @@ impl Default for super::CommandState {
              acceleration_structure_builder: None,
              render: None,
              compute: None,
 +            in_compute_pass: false,
 +            compute_has_timestamps: false,
 +            compute_needs_end_on_pass_exit: false,
++            compute_reused: false,
              raw_primitive_type: MTLPrimitiveType::Point,
              index: None,
              stage_infos: Default::default(),
-@@ -159,6 +162,7 @@ impl super::CommandEncoder {
+@@ -159,6 +163,7 @@ impl super::CommandEncoder {
  
      fn enter_blit(&mut self) -> Retained<ProtocolObject<dyn MTLBlitCommandEncoder>> {
          if self.state.blit.is_none() {
@@ -1743,7 +1777,7 @@ index ba41a6312..0051f06ca 100644
              self.leave_acceleration_structure_builder();
              debug_assert!(self.state.render.is_none() && self.state.compute.is_none());
              let cmd_buf = self.raw_cmd_buf.as_ref().unwrap();
-@@ -266,6 +270,7 @@ impl super::CommandEncoder {
+@@ -266,6 +271,7 @@ impl super::CommandEncoder {
      ) -> Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>> {
          if self.state.acceleration_structure_builder.is_none() {
              self.leave_blit();
@@ -1751,7 +1785,7 @@ index ba41a6312..0051f06ca 100644
              debug_assert!(
                  self.state.render.is_none()
                      && self.state.compute.is_none()
-@@ -286,13 +291,25 @@ impl super::CommandEncoder {
+@@ -286,13 +292,26 @@ impl super::CommandEncoder {
          }
      }
  
@@ -1759,6 +1793,7 @@ index ba41a6312..0051f06ca 100644
 +        self.state.in_compute_pass = false;
 +        self.state.compute_has_timestamps = false;
 +        self.state.compute_needs_end_on_pass_exit = false;
++        self.state.compute_reused = false;
 +        if let Some(encoder) = self.state.compute.take() {
 +            encoder.endEncoding();
 +        }
@@ -1779,7 +1814,7 @@ index ba41a6312..0051f06ca 100644
          } else if let Some(ref encoder) = self.state.blit {
              Some(ProtocolObject::from_ref(&**encoder))
          } else {
-@@ -303,12 +320,20 @@ impl super::CommandEncoder {
+@@ -303,12 +322,20 @@ impl super::CommandEncoder {
      fn begin_pass(&mut self) {
          self.state.reset();
          self.leave_blit();
@@ -1802,7 +1837,7 @@ index ba41a6312..0051f06ca 100644
          encoder: Encoder<'_>,
          index_base: super::ResourceData<u32>,
          bg_info: &super::BindGroupLayoutInfo,
-@@ -317,7 +342,22 @@ impl super::CommandEncoder {
+@@ -317,7 +344,22 @@ impl super::CommandEncoder {
          group: &super::BindGroup,
      ) {
          use naga::ShaderStage as S;
@@ -1826,7 +1861,7 @@ index ba41a6312..0051f06ca 100644
              S::Vertex => &bg_info.base_resource_indices.vs,
              S::Fragment => &bg_info.base_resource_indices.fs,
              S::Task => &bg_info.base_resource_indices.ts,
-@@ -325,14 +365,7 @@ impl super::CommandEncoder {
+@@ -325,14 +367,7 @@ impl super::CommandEncoder {
              S::Compute => &bg_info.base_resource_indices.cs,
              S::RayGeneration | S::AnyHit | S::ClosestHit | S::Miss => unimplemented!(),
          };
@@ -1842,7 +1877,7 @@ index ba41a6312..0051f06ca 100644
          let mut changes_sizes_buffer = false;
          for index in 0..buffers {
              let res = &group.buffers[(index_base.buffers + index) as usize];
-@@ -355,7 +388,7 @@ impl super::CommandEncoder {
+@@ -355,7 +390,7 @@ impl super::CommandEncoder {
                          binding: *binding_location,
                      };
                      if let Some(size) = binding_size {
@@ -1851,7 +1886,7 @@ index ba41a6312..0051f06ca 100644
                          changes_sizes_buffer = true;
                      }
                  }
-@@ -372,9 +405,7 @@ impl super::CommandEncoder {
+@@ -372,9 +407,7 @@ impl super::CommandEncoder {
                          binding: *binding_location,
                      };
                      for &(array_idx, size) in array_element_sizes {
@@ -1862,7 +1897,7 @@ index ba41a6312..0051f06ca 100644
                          changes_sizes_buffer = true;
                      }
                  }
-@@ -386,24 +417,20 @@ impl super::CommandEncoder {
+@@ -386,24 +419,20 @@ impl super::CommandEncoder {
              }
          }
          if changes_sizes_buffer {
@@ -1895,7 +1930,7 @@ index ba41a6312..0051f06ca 100644
          for index in 0..samplers {
              let res = group.samplers[(index_base.samplers + index) as usize];
              let index = (resource_indices.samplers + index) as usize;
-@@ -411,14 +438,7 @@ impl super::CommandEncoder {
+@@ -411,14 +440,7 @@ impl super::CommandEncoder {
              encoder.set_sampler_state(state, index);
          }
  
@@ -1911,7 +1946,7 @@ index ba41a6312..0051f06ca 100644
          for index in 0..textures {
              let res = group.textures[(index_base.textures + index) as usize];
              let index = (resource_indices.textures + index) as usize;
-@@ -440,17 +460,42 @@ impl super::CommandState {
+@@ -440,17 +462,42 @@ impl super::CommandState {
          self.immediates.clear();
      }
  
@@ -1956,7 +1991,7 @@ index ba41a6312..0051f06ca 100644
                  .get(&(*br, *array_idx))
                  .map(|size| u32::try_from(size.get()).unwrap_or(u32::MAX))
                  .unwrap_or_default()
-@@ -459,7 +504,7 @@ impl super::CommandState {
+@@ -459,7 +506,7 @@ impl super::CommandState {
          // Extend with the sizes of the mapped vertex buffers, in the order
          // they were added to the map.
          result_sizes.extend(stage_info.vertex_buffer_mappings.iter().map(|vbm| {
@@ -1965,7 +2000,7 @@ index ba41a6312..0051f06ca 100644
                  .get(&vbm.id)
                  .map(|size| u32::try_from(size.get()).unwrap_or(u32::MAX))
                  .unwrap_or_default()
-@@ -532,15 +577,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -532,15 +579,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
  
      unsafe fn discard_encoding(&mut self) {
          self.leave_blit();
@@ -1982,7 +2017,7 @@ index ba41a6312..0051f06ca 100644
          self.state.pending_timer_queries.clear();
          let had_command_buffer = self.raw_cmd_buf.is_some();
          // Clear the Option first so the underlying `metal::CommandBuffer` is
-@@ -554,6 +597,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -554,6 +599,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
  
      unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
@@ -1990,7 +2025,7 @@ index ba41a6312..0051f06ca 100644
          // Handle pending timer query if any.
          if !self.state.pending_timer_queries.is_empty() {
              self.leave_blit();
-@@ -826,10 +870,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -826,10 +872,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      with_barrier,
                  )
              };
@@ -2004,7 +2039,7 @@ index ba41a6312..0051f06ca 100644
              unsafe {
                  encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
                      sample_buffer,
-@@ -838,6 +884,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -838,6 +886,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  )
              };
          } else {
@@ -2014,7 +2049,7 @@ index ba41a6312..0051f06ca 100644
              // If we're here it means we either have no encoder open, or it's not supported to sample within them.
              // If this happens with render/compute open, this is an invalid usage!
              debug_assert!(self.state.render.is_none() && self.state.compute.is_none());
-@@ -1095,11 +1144,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1095,11 +1146,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
          let bg_info = layout.bind_group_infos[group_index as usize]
              .as_ref()
              .unwrap();
@@ -2033,7 +2068,7 @@ index ba41a6312..0051f06ca 100644
                  // All zeros, as vs comes first
                  super::ResourceData::default(),
                  bg_info,
-@@ -1107,8 +1158,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1107,8 +1160,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  group_index,
                  group,
              );
@@ -2048,7 +2083,7 @@ index ba41a6312..0051f06ca 100644
                  // All zeros, as ts comes first
                  super::ResourceData::default(),
                  bg_info,
-@@ -1116,16 +1171,24 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1116,16 +1173,24 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  group_index,
                  group,
              );
@@ -2077,7 +2112,7 @@ index ba41a6312..0051f06ca 100644
                  super::ResourceData {
                      buffers: group.counters.vs.buffers
                          + group.counters.ts.buffers
-@@ -1151,34 +1214,43 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1151,34 +1216,50 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  );
              }
          }
@@ -2111,6 +2146,13 @@ index ba41a6312..0051f06ca 100644
 +            if let Some(ref encoder) = self.state.compute {
 +                if group.counters.cs.textures > 0 || !group.resources_to_use.is_empty() {
 +                    self.state.compute_needs_end_on_pass_exit = true;
++                    if self.state.compute_reused && !group.resources_to_use.is_empty() {
++                        // Metal's serial compute encoder tracks hazards on directly-bound buffers,
++                        // not indirect argument-buffer `useResource` accesses from an earlier
++                        // coalesced pass; emit a buffer memory barrier before indirect reads.
++                        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
++                        self.state.compute_reused = false;
++                    }
 +                }
 +                Self::update_bind_group_state_split(
 +                    &mut self.state.storage_buffer_length_map,
@@ -2148,7 +2190,7 @@ index ba41a6312..0051f06ca 100644
              }
          }
      }
-@@ -1199,14 +1271,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1199,14 +1280,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
          state_pc[offset_words..offset_words + data.len()].copy_from_slice(data);
  
          let bytes = NonNull::new(state_pc.as_ptr().cast_mut().cast()).unwrap();
@@ -2173,7 +2215,7 @@ index ba41a6312..0051f06ca 100644
          }
          if let Some(ref render) = self.state.render {
              if let Some(vs) = layout.immediates_infos.vs {
-@@ -1253,11 +1327,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1253,11 +1336,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
  
      unsafe fn insert_debug_marker(&mut self, label: &str) {
@@ -2191,7 +2233,7 @@ index ba41a6312..0051f06ca 100644
          if let Some(encoder) = self.active_encoder() {
              encoder.pushDebugGroup(&NSString::from_str(group_label));
          } else if let Some(ref buf) = self.raw_cmd_buf {
-@@ -1265,6 +1345,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1265,6 +1354,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
          }
      }
      unsafe fn end_debug_marker(&mut self) {
@@ -2201,7 +2243,7 @@ index ba41a6312..0051f06ca 100644
          if let Some(encoder) = self.active_encoder() {
              encoder.popDebugGroup();
          } else if let Some(ref buf) = self.raw_cmd_buf {
-@@ -1683,6 +1766,24 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1683,6 +1775,25 @@ impl crate::CommandEncoder for super::CommandEncoder {
      // compute
  
      unsafe fn begin_compute_pass(&mut self, desc: &crate::ComputePassDescriptor<super::QuerySet>) {
@@ -2220,13 +2262,14 @@ index ba41a6312..0051f06ca 100644
 +            self.state.in_compute_pass = true;
 +            self.state.compute_has_timestamps = false;
 +            self.state.compute_needs_end_on_pass_exit = false;
++            self.state.compute_reused = true;
 +            return;
 +        }
 +
          self.begin_pass();
  
          debug_assert!(self.state.blit.is_none());
-@@ -1692,9 +1793,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1692,9 +1803,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
          let raw = self.raw_cmd_buf.as_ref().unwrap();
  
          autoreleasepool(|_| {
@@ -2241,13 +2284,14 @@ index ba41a6312..0051f06ca 100644
                  raw.computeCommandEncoder().unwrap()
              } else {
                  let descriptor = MTLComputePassDescriptor::new();
-@@ -1753,10 +1856,17 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1753,10 +1866,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
  
              self.state.compute = Some(encoder.to_owned());
 +            self.state.in_compute_pass = true;
 +            self.state.compute_has_timestamps = has_timestamps;
 +            self.state.compute_needs_end_on_pass_exit = false;
++            self.state.compute_reused = false;
          });
      }
      unsafe fn end_compute_pass(&mut self) {
@@ -2261,16 +2305,17 @@ index ba41a6312..0051f06ca 100644
  
      unsafe fn set_compute_pipeline(&mut self, pipeline: &super::ComputePipeline) {
 diff --git a/wgpu-hal/src/metal/mod.rs b/wgpu-hal/src/metal/mod.rs
-index cdf349010..6fb8fea94 100644
+index cdf349010..467df955e 100644
 --- a/wgpu-hal/src/metal/mod.rs
 +++ b/wgpu-hal/src/metal/mod.rs
-@@ -1322,6 +1322,9 @@ struct CommandState {
+@@ -1322,6 +1322,10 @@ struct CommandState {
          Option<Retained<ProtocolObject<dyn MTLAccelerationStructureCommandEncoder>>>,
      render: Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>>,
      compute: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
 +    in_compute_pass: bool,
 +    compute_has_timestamps: bool,
 +    compute_needs_end_on_pass_exit: bool,
++    compute_reused: bool,
      raw_primitive_type: MTLPrimitiveType,
      index: Option<IndexState>,
      stage_infos: MultiStageData<PipelineStageInfo>,

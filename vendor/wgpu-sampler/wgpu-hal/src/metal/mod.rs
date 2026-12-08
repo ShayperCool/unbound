@@ -1325,6 +1325,7 @@ struct CommandState {
     in_compute_pass: bool,
     compute_has_timestamps: bool,
     compute_needs_end_on_pass_exit: bool,
+    compute_reused: bool,
     raw_primitive_type: MTLPrimitiveType,
     index: Option<IndexState>,
     stage_infos: MultiStageData<PipelineStageInfo>,
