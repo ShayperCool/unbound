@@ -1,6 +1,7 @@
 //! Compiled programs (by `unbound-shaders`): their modules and pipelines, and each draw's uniform
 //! block, filled by name with Unity's built-in variables, the material's properties and global
 //! shader properties.
+use super::dots::ByteWriter;
 use super::pipelines::{
     DRAW_SLOT, OutputKind, PipelineKey, create_pipeline, create_pipeline_native_stages,
 };
@@ -82,6 +83,11 @@ struct ProgramBindings {
     /// Single-lookup override resolution table keyed by interned read uniform name and by stripped
     /// `_ST`/`_TexelSize` texture base name.
     override_targets: rustc_hash::FxHashMap<PropName, OverrideTarget>,
+    /// 512-bit prefilter over `override_targets` keys (`PropName::id() & 511`) so per-draw
+    /// overrides not declared by this program are rejected without touching the hash table.
+    override_bits: [u64; 8],
+    /// Upper-bound byte allocation for one draw of this program (sum of aligned binding sizes).
+    max_draw_bytes: usize,
 }
 
 impl ProgramBindings {
@@ -276,6 +282,18 @@ impl ProgramBindings {
             }
         }
 
+        let mut override_bits = [0u64; 8];
+        for &prop in override_targets.keys() {
+            let bidx = (prop.id() as usize) & 511;
+            override_bits[bidx >> 6] |= 1u64 << (bidx & 63);
+        }
+
+        let max_draw_bytes = bindings
+            .iter()
+            .map(|b| binding_alloc_size(b.size))
+            .sum::<usize>()
+            .max(DRAW_SLOT as usize);
+
         ProgramBindings {
             bindings,
             uniform_names,
@@ -285,6 +303,8 @@ impl ProgramBindings {
             uniform_binding,
             uniform_local_offset,
             override_targets,
+            override_bits,
+            max_draw_bytes,
         }
     }
 
@@ -642,11 +662,210 @@ struct SharedBindingKey {
     cbuffers_hash: u64,
 }
 
+/// An active mapped staging chunk that [`CompiledPrograms`] streams uniform bytes directly into,
+/// eliminating the intermediate CPU uniform `Vec<u8>` and second per-frame copy in `encode()`.
+struct ActiveMappedChunk {
+    // Field drop order matters: `view` is explicitly dropped before `buffer` is unmapped/dropped.
+    view: Option<wgpu::BufferViewMut>,
+    buffer: wgpu::Buffer,
+    size: u64,
+    last_used_frame: u64,
+    dst_offset: u64,
+    written: usize,
+}
+
+impl ActiveMappedChunk {
+    fn new(buffer: wgpu::Buffer, size: u64, last_used_frame: u64, dst_offset: u64) -> Option<Self> {
+        let view = buffer.slice(0..size).get_mapped_range_mut().ok()?;
+        Some(Self {
+            view: Some(view),
+            buffer,
+            size,
+            last_used_frame,
+            dst_offset,
+            written: 0,
+        })
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.view
+            .as_ref()
+            .map_or(0, |v| v.len().saturating_sub(self.written))
+    }
+
+    fn finish(mut self) -> FinishedMappedChunk {
+        let _ = self.view.take();
+        self.buffer.unmap();
+        FinishedMappedChunk {
+            buffer: self.buffer,
+            size: self.size,
+            last_used_frame: self.last_used_frame,
+            dst_offset: self.dst_offset,
+            written: self.written as u64,
+        }
+    }
+
+    fn into_unused(mut self) -> (wgpu::Buffer, u64, u64) {
+        let _ = self.view.take();
+        (self.buffer, self.size, self.last_used_frame)
+    }
+}
+
+/// An unmapped staging chunk ready for `copy_buffer_to_buffer` into the frame's uniform buffer.
+pub struct FinishedMappedChunk {
+    pub buffer: wgpu::Buffer,
+    pub size: u64,
+    pub last_used_frame: u64,
+    pub dst_offset: u64,
+    pub written: u64,
+}
+
+/// Upload payload produced by [`CompiledPrograms::take_mapped_upload`] for `encode()`.
+pub struct CompiledUpload {
+    pub chunks: Vec<FinishedMappedChunk>,
+    pub unused_mapped: Vec<(wgpu::Buffer, u64, u64)>,
+    pub fallback_dst_offset: u64,
+    pub has_fallback: bool,
+}
+
+/// Byte sink over one binding's range inside either a CPU `Vec<u8>` or an [`ActiveMappedChunk`].
+enum UniformRange<'a> {
+    Slice(&'a mut [u8]),
+    Mapped(wgpu::WriteOnly<'a, [u8]>),
+}
+
+impl ByteWriter for UniformRange<'_> {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        match self {
+            UniformRange::Slice(s) => s.len(),
+            UniformRange::Mapped(m) => m.len(),
+        }
+    }
+
+    #[inline]
+    fn write_at(&mut self, offset: usize, bytes: &[u8]) {
+        match self {
+            UniformRange::Slice(s) => s.write_at(offset, bytes),
+            UniformRange::Mapped(m) => m.write_at(offset, bytes),
+        }
+    }
+
+    #[inline]
+    fn fill_zero(&mut self, offset: usize, len: usize) {
+        match self {
+            UniformRange::Slice(s) => s.fill_zero(offset, len),
+            UniformRange::Mapped(m) => m.fill_zero(offset, len),
+        }
+    }
+}
+
+/// Write cursor over either direct mapped GPU staging memory or fallback CPU `Vec<u8>`.
+struct UniformSink<'a> {
+    mapped: Option<&'a mut ActiveMappedChunk>,
+    data: &'a mut Vec<u8>,
+    fallback_dst_offset: u64,
+}
+
+impl<'a> UniformSink<'a> {
+    #[inline]
+    fn append_zeroes(&mut self, alloc: usize) -> u32 {
+        if let Some(active) = self.mapped.as_mut() {
+            let at = active.dst_offset + active.written as u64;
+            let start = active.written;
+            active
+                .view
+                .as_mut()
+                .expect("active mapped view")
+                .slice(start..start + alloc)
+                .fill(0);
+            active.written += alloc;
+            return at as u32;
+        }
+        let at = self.fallback_dst_offset + self.data.len() as u64;
+        self.data.resize(self.data.len() + alloc, 0);
+        at as u32
+    }
+
+    #[inline]
+    fn append_slice(&mut self, src: &[u8]) -> u32 {
+        if let Some(active) = self.mapped.as_mut() {
+            let at = active.dst_offset + active.written as u64;
+            let start = active.written;
+            active
+                .view
+                .as_mut()
+                .expect("active mapped view")
+                .slice(start..start + src.len())
+                .copy_from_slice(src);
+            active.written += src.len();
+            return at as u32;
+        }
+        let at = self.fallback_dst_offset + self.data.len() as u64;
+        self.data.extend_from_slice(src);
+        at as u32
+    }
+
+    #[inline]
+    fn append_slice_padded(&mut self, src: &[u8], alloc: usize) -> u32 {
+        if let Some(active) = self.mapped.as_mut() {
+            let at = active.dst_offset + active.written as u64;
+            let start = active.written;
+            let view = active.view.as_mut().expect("active mapped view");
+            view.slice(start..start + src.len()).copy_from_slice(src);
+            if alloc > src.len() {
+                view.slice(start + src.len()..start + alloc).fill(0);
+            }
+            active.written += alloc;
+            return at as u32;
+        }
+        let at = self.fallback_dst_offset + self.data.len() as u64;
+        let start = self.data.len();
+        self.data.extend_from_slice(src);
+        if alloc > src.len() {
+            self.data.resize(start + alloc, 0);
+        }
+        at as u32
+    }
+
+    #[inline]
+    fn binding_mut(&mut self, global_offset: u32, len: usize) -> UniformRange<'_> {
+        if let Some(active) = self.mapped.as_mut() {
+            let local = (u64::from(global_offset) - active.dst_offset) as usize;
+            let view = active.view.as_mut().expect("active mapped view");
+            UniformRange::Mapped(view.slice(local..local + len))
+        } else {
+            let local = (u64::from(global_offset) - self.fallback_dst_offset) as usize;
+            UniformRange::Slice(&mut self.data[local..local + len])
+        }
+    }
+}
+
+/// Consecutive batches where the GPU uniform buffer must remain over 2x the recent high-water mark
+/// before being shrunk back down to the active working set.
+const UNIFORM_BUFFER_SHRINK_BATCHES: u64 = 60;
+/// Minimum uniform buffer size above which idle shrinking applies (2 MiB).
+const UNIFORM_BUFFER_SHRINK_MIN_BYTES: u64 = 2 * 1024 * 1024;
+/// Fallback CPU uniform `Vec` capacity threshold above which it is released when mapped streaming
+/// is active.
+const FALLBACK_DATA_SHRINK_CAP: usize = 256 * 1024;
+/// CPU template/override arena capacity threshold above which idle excess capacity is trimmed.
+const TEMPLATE_ARENA_SHRINK_CAP: usize = 1024 * 1024;
+
 /// Reusable per-submission uniform data slab, sharing caches, and pass-wide base templates.
 #[derive(Default)]
 struct UniformCaches {
-    /// Packed GPU uniform bytes for the current submission.
+    /// Fallback/test CPU uniform bytes for the current submission.
     data: Vec<u8>,
+    /// Active mapped GPU staging chunk when streaming uniforms directly to staging memory.
+    mapped_active: Option<ActiveMappedChunk>,
+    /// Completed mapped staging chunks from rollovers in the current submission.
+    mapped_finished: Vec<FinishedMappedChunk>,
+    /// Unused mapped chunks retained briefly if rollover occurred with zero bytes written.
+    mapped_unused: Vec<(wgpu::Buffer, u64, u64)>,
+    /// Destination byte offset where `data` starts when spilling past mapped chunks.
+    fallback_dst_offset: u64,
     /// Standalone constant buffers already copied into `data` this submission:
     /// `(buffer handle, buffer revision, binding size) -> byte offset in data`.
     shared_constants: HashMap<(u64, u64, u32), u32>,
@@ -674,8 +893,23 @@ struct UniformCaches {
 }
 
 impl UniformCaches {
+    #[inline]
+    fn total_len(&self) -> u64 {
+        if let Some(active) = &self.mapped_active {
+            active.dst_offset + active.written as u64
+        } else {
+            self.fallback_dst_offset + self.data.len() as u64
+        }
+    }
+
     fn clear(&mut self) {
         self.data.clear();
+        if let Some(active) = self.mapped_active.take() {
+            let _ = active.into_unused();
+        }
+        self.mapped_finished.clear();
+        self.mapped_unused.clear();
+        self.fallback_dst_offset = 0;
         self.shared_constants.clear();
         self.shared_bindings.clear();
         self.shared_override_bindings.clear();
@@ -701,8 +935,14 @@ pub struct CompiledPrograms {
     used_mask: Vec<bool>,
     used_list: Vec<u32>,
     buffer: Option<wgpu::Buffer>,
-    /// Monotonic generation incremented whenever `buffer` is allocated or grown.
+    /// Monotonic generation incremented whenever `buffer` is allocated, grown, or shrunk.
     buffer_gen: u64,
+    /// Last non-zero batch uniform byte length, used to size the next batch's mapped chunk.
+    last_batch_bytes: u64,
+    /// Recent maximum uniform byte length across the current idle-shrink window.
+    recent_max_bytes: u64,
+    /// Consecutive submissions where `buffer` exceeded 2x `recent_max_bytes`.
+    oversized_batches: u64,
     /// Last `draws_gen` seen by [`Self::prepare_buffers_and_groups`]; when it changes, cached
     /// group-0 bind groups are cleared so no program keeps a stale reference to a replaced
     /// per-draw uniform buffer.
@@ -899,6 +1139,9 @@ impl CompiledPrograms {
             used_list: Vec::new(),
             buffer: None,
             buffer_gen: 0,
+            last_batch_bytes: 0,
+            recent_max_bytes: 0,
+            oversized_batches: 0,
             last_draws_gen: 0,
             camera_cache: None,
             next_camera_id: 1,
@@ -1480,6 +1723,94 @@ impl CompiledPrograms {
         self.programs[id as usize].dots.instanced()
     }
 
+    /// Ensures an active mapped staging chunk has room for one draw of `id`, acquiring or rolling
+    /// over through `acquire` as needed. Falls back cleanly to CPU `caches.data` if `acquire`
+    /// returns `None` or mapping fails.
+    pub fn ensure_mapped_chunk(
+        &mut self,
+        id: u32,
+        mut acquire: impl FnMut(u64) -> Option<(wgpu::Buffer, u64, u64)>,
+    ) {
+        if !self.caches.data.is_empty() {
+            return;
+        }
+        let need = self.programs[id as usize].bindings.max_draw_bytes;
+        if let Some(active) = &self.caches.mapped_active
+            && active.remaining() >= need
+        {
+            return;
+        }
+        let next_dst = if let Some(active) = self.caches.mapped_active.take() {
+            if active.written > 0 {
+                let end = active.dst_offset + active.written as u64;
+                self.caches.mapped_finished.push(active.finish());
+                end
+            } else {
+                let dst = active.dst_offset;
+                self.caches.mapped_unused.push(active.into_unused());
+                dst
+            }
+        } else {
+            self.caches.fallback_dst_offset
+        };
+        let want = if next_dst == 0 {
+            (need as u64).max(self.last_batch_bytes)
+        } else {
+            (need as u64).saturating_mul(8).max(256 * 1024)
+        };
+        if let Some((buf, size, frame)) = acquire(want) {
+            if let Some(active) = ActiveMappedChunk::new(buf, size, frame, next_dst) {
+                self.caches.mapped_active = Some(active);
+                return;
+            }
+        }
+        // Fallback: spill remaining bytes of this batch to CPU `caches.data`.
+        self.caches.fallback_dst_offset = next_dst;
+    }
+
+    /// Finalizes any active mapped staging chunks for `encode()` and returns them along with any
+    /// unused mapped chunks and fallback CPU slice metadata.
+    pub fn take_mapped_upload(&mut self) -> CompiledUpload {
+        let total = self.caches.total_len();
+        if total > 0 {
+            self.last_batch_bytes = total;
+            self.recent_max_bytes = self.recent_max_bytes.max(total);
+        }
+        let mut chunks = std::mem::take(&mut self.caches.mapped_finished);
+        let mut unused_mapped = std::mem::take(&mut self.caches.mapped_unused);
+        if let Some(active) = self.caches.mapped_active.take() {
+            if active.written > 0 {
+                chunks.push(active.finish());
+            } else {
+                unused_mapped.push(active.into_unused());
+            }
+        }
+        let has_fallback = !self.caches.data.is_empty();
+        if !has_fallback && self.caches.data.capacity() > FALLBACK_DATA_SHRINK_CAP {
+            self.caches.data = Vec::new();
+        }
+        if self.caches.template_data.capacity() > TEMPLATE_ARENA_SHRINK_CAP
+            && self.caches.template_data.len() * 4 < self.caches.template_data.capacity()
+        {
+            self.caches
+                .template_data
+                .shrink_to(self.caches.template_data.len().max(64 * 1024));
+        }
+        if self.caches.override_key_arena.capacity() > TEMPLATE_ARENA_SHRINK_CAP / 4
+            && self.caches.override_key_arena.len() * 4 < self.caches.override_key_arena.capacity()
+        {
+            self.caches
+                .override_key_arena
+                .shrink_to(self.caches.override_key_arena.len().max(16 * 1024));
+        }
+        CompiledUpload {
+            chunks,
+            unused_mapped,
+            fallback_dst_offset: self.caches.fallback_dst_offset,
+            has_fallback,
+        }
+    }
+
     /// Writes a BatchRendererGroup draw's DOTS instancing data into the uniform bindings pushed at
     /// `offsets` ([`super::dots::write_mapped`]). Returns the batch buffer's window to copy into
     /// the frame's uniform buffer, in uniform buffer mode ([`super::dots::window_mapped`]): the
@@ -1494,14 +1825,36 @@ impl CompiledPrograms {
         buffer_size: u64,
     ) -> Option<(u64, u64, u64)> {
         let gpu = &self.programs[id as usize];
-        super::dots::write_mapped(
-            &gpu.dots,
-            draw,
-            visible,
-            overrides,
-            &mut self.caches.data,
-            |logical| gpu.bindings.map_offset(offsets, logical),
-        );
+        if let Some(active) = self.caches.mapped_active.as_mut() {
+            let base = active.dst_offset as usize;
+            let mut slice = active.view.as_mut().expect("active mapped view").slice(..);
+            super::dots::write_mapped_to(
+                &gpu.dots,
+                draw,
+                visible,
+                overrides,
+                &mut slice,
+                |logical| {
+                    gpu.bindings
+                        .map_offset(offsets, logical)
+                        .and_then(|g| g.checked_sub(base))
+                },
+            );
+        } else {
+            let base = self.caches.fallback_dst_offset as usize;
+            super::dots::write_mapped(
+                &gpu.dots,
+                draw,
+                visible,
+                overrides,
+                &mut self.caches.data,
+                |logical| {
+                    gpu.bindings
+                        .map_offset(offsets, logical)
+                        .and_then(|g| g.checked_sub(base))
+                },
+            );
+        }
         super::dots::window_mapped(&gpu.dots, draw, buffer_size, |logical| {
             gpu.bindings.map_offset(offsets, logical)
         })
@@ -1567,9 +1920,14 @@ impl CompiledPrograms {
         !self.used_list.is_empty()
     }
 
-    /// Packed uniform bytes accumulated for the current batch.
+    /// Packed fallback CPU uniform bytes accumulated for the current batch.
     pub fn data_bytes(&self) -> &[u8] {
         &self.caches.data
+    }
+
+    /// Total packed uniform bytes accumulated for the current batch (mapped + fallback).
+    pub fn total_data_len(&self) -> u64 {
+        self.caches.total_len()
     }
 
     /// Ensures the uniform buffer is large enough for the current batch and every used program
@@ -1585,16 +1943,37 @@ impl CompiledPrograms {
         if self.used_list.is_empty() {
             return None;
         }
-        let bytes = (self.caches.data.len() as u64).max(DRAW_SLOT);
+        let bytes = self.caches.total_len().max(DRAW_SLOT);
+        let max_size = device.limits().max_buffer_size;
         let mut invalidated = draws_gen != self.last_draws_gen;
-        if self.buffer.as_ref().is_none_or(|b| b.size() < bytes) {
+        let should_shrink = self.buffer.as_ref().is_some_and(|b| {
+            let sz = b.size();
+            if sz > UNIFORM_BUFFER_SHRINK_MIN_BYTES
+                && sz > self.recent_max_bytes.max(bytes).saturating_mul(2)
+            {
+                self.oversized_batches += 1;
+                if self.oversized_batches >= UNIFORM_BUFFER_SHRINK_BATCHES {
+                    self.oversized_batches = 0;
+                    self.recent_max_bytes = bytes;
+                    return true;
+                }
+            } else {
+                self.oversized_batches = 0;
+            }
+            false
+        });
+        if self.buffer.as_ref().is_none_or(|b| b.size() < bytes) || should_shrink {
+            let alloc_size =
+                super::executor::staging::rounded_buffer_size(bytes, DRAW_SLOT * 64, max_size);
             self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("unbound program uniforms"),
-                size: bytes.next_power_of_two().max(DRAW_SLOT * 64),
+                size: alloc_size,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
             self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+            self.oversized_batches = 0;
+            self.recent_max_bytes = bytes;
             invalidated = true;
         }
         if invalidated {
@@ -2391,7 +2770,7 @@ fn write_uniform(program: &Compiled, plan: &[Source], i: usize, v: &DrawValues, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_uniform_at(
+fn write_uniform_at<W: ByteWriter + ?Sized>(
     program: &Compiled,
     plan: &[Source],
     u_name: PropName,
@@ -2400,7 +2779,7 @@ fn write_uniform_at(
     i: usize,
     offset: usize,
     v: &DrawValues,
-    out: &mut [u8],
+    out: &mut W,
 ) {
     let u = &program.uniforms[i];
     if u.count != 1 || u.stride > 0 {
@@ -2455,29 +2834,35 @@ fn write_uniform_at(
 
 /// A value's components at `offset`: a matrix's columns are 8 bytes apart with 2 rows, 16
 /// otherwise; values are 4x4.
-fn write_value_at(u: &unbound_shaders::Uniform, offset: usize, value: &Value, out: &mut [u8]) {
+fn write_value_at<W: ByteWriter + ?Sized>(
+    u: &unbound_shaders::Uniform,
+    offset: usize,
+    value: &Value,
+    out: &mut W,
+) {
+    let out_len = out.byte_len();
     if u.scalar == Scalar::Float {
         match (value, u.rows, u.columns) {
             (Value::Vector(v), 1..=4, 1) => {
                 let n = u.rows as usize;
                 let end = offset + n * 4;
-                if end <= out.len() {
-                    out[offset..end].copy_from_slice(bytemuck::cast_slice(&v[..n]));
+                if end <= out_len {
+                    out.write_at(offset, bytemuck::cast_slice(&v[..n]));
                     return;
                 }
             }
             (Value::Matrix(m), 4, 4) => {
                 let end = offset + 64;
-                if end <= out.len() {
-                    out[offset..end].copy_from_slice(bytemuck::cast_slice(m));
+                if end <= out_len {
+                    out.write_at(offset, bytemuck::cast_slice(m));
                     return;
                 }
             }
             (Value::Matrix(m), 3, 3) => {
-                if offset + 44 <= out.len() {
-                    out[offset..offset + 12].copy_from_slice(bytemuck::cast_slice(&m[0..3]));
-                    out[offset + 16..offset + 28].copy_from_slice(bytemuck::cast_slice(&m[4..7]));
-                    out[offset + 32..offset + 44].copy_from_slice(bytemuck::cast_slice(&m[8..11]));
+                if offset + 44 <= out_len {
+                    out.write_at(offset, bytemuck::cast_slice(&m[0..3]));
+                    out.write_at(offset + 16, bytemuck::cast_slice(&m[4..7]));
+                    out.write_at(offset + 32, bytemuck::cast_slice(&m[8..11]));
                     return;
                 }
             }
@@ -2490,7 +2875,7 @@ fn write_value_at(u: &unbound_shaders::Uniform, offset: usize, value: &Value, ou
         for r in 0..u.rows as usize {
             let x = values.get(c * 4 + r).copied().unwrap_or(0.0);
             let at = offset + c * column_stride + r * 4;
-            if at + 4 > out.len() {
+            if at + 4 > out_len {
                 continue;
             }
             let bytes = match u.scalar {
@@ -2498,7 +2883,7 @@ fn write_value_at(u: &unbound_shaders::Uniform, offset: usize, value: &Value, ou
                 Scalar::Int => (x as i32).to_le_bytes(),
                 Scalar::Uint => (x as u32).to_le_bytes(),
             };
-            out[at..at + 4].copy_from_slice(&bytes);
+            out.write_at(at, &bytes);
         }
     }
 }
@@ -2614,7 +2999,7 @@ fn material_block(
 /// `Shared::Global` derived fallback and `Shared::Draw` paths clear `overrides` lazily, avoiding
 /// copying the 560-byte `DrawValues` struct on every draw.
 #[allow(clippy::too_many_arguments)]
-fn write_dynamic_list(
+fn write_dynamic_list<W: ByteWriter + ?Sized>(
     program: &Compiled,
     plan: &[Source],
     layout: &ProgramBindings,
@@ -2622,7 +3007,7 @@ fn write_dynamic_list(
     values: &DrawValues,
     strip_overrides: bool,
     cam: &CachedCamera,
-    out: &mut [u8],
+    out: &mut W,
 ) {
     let needs_strip = strip_overrides && !values.overrides.is_empty();
     for entry in dynamics {
@@ -2701,23 +3086,24 @@ fn write_dynamic_list(
 }
 
 /// Copies any bound constant buffers belonging to binding `bp` into `out`.
-fn write_binding_blocks(
+fn write_binding_blocks<W: ByteWriter + ?Sized>(
     program: &Compiled,
     block_names: &[PropName],
     bp: &BindingPlan,
     values: &DrawValues,
-    out: &mut [u8],
+    out: &mut W,
 ) {
+    let out_len = out.byte_len();
     for &bi in &bp.blocks {
         let b = &program.blocks[bi as usize];
         let Some(cb) = (values.constant_buffer)(block_names[bi as usize]) else {
             continue;
         };
         let start = b.offset.saturating_sub(bp.offset) as usize;
-        let end = (start + b.size as usize).min(out.len());
+        let end = (start + b.size as usize).min(out_len);
         if end > start {
             let n = (end - start).min(cb.bytes.len());
-            out[start..start + n].copy_from_slice(&cb.bytes[..n]);
+            out.write_at(start, &cb.bytes[..n]);
         }
     }
 }
@@ -2818,14 +3204,15 @@ fn push_program_uniforms_with_hints(
     use std::hash::{Hash, Hasher};
 
     let mut offsets = [0u32; MAX_UNIFORM_BINDINGS];
+    let mut sink = UniformSink {
+        mapped: caches.mapped_active.as_mut(),
+        data: &mut caches.data,
+        fallback_dst_offset: caches.fallback_dst_offset,
+    };
     if layout.bindings.is_empty() {
-        let slot = *caches.empty_slot.get_or_insert_with(|| {
-            let at = caches.data.len() as u32;
-            caches
-                .data
-                .resize(caches.data.len() + DRAW_SLOT as usize, 0);
-            at
-        });
+        let slot = *caches
+            .empty_slot
+            .get_or_insert_with(|| sink.append_zeroes(DRAW_SLOT as usize));
         offsets[0] = slot;
         return DrawOffsets { offsets, count: 0 };
     }
@@ -2840,7 +3227,11 @@ fn push_program_uniforms_with_hints(
     if block.is_some() && !values.overrides.is_empty() {
         let hidden = values.hidden;
         for (idx, (property, value)) in values.overrides.iter().enumerate() {
-            if hidden == Some(*property) {
+            if hidden == Some(*property) || matches!(value, PropertyValue::Buffer(_)) {
+                continue;
+            }
+            let bidx = (property.id() as usize) & 511;
+            if (layout.override_bits[bidx >> 6] >> (bidx & 63)) & 1 == 0 {
                 continue;
             }
             if let Some(&target) = layout.override_targets.get(property) {
@@ -2902,13 +3293,8 @@ fn push_program_uniforms_with_hints(
             shared_mask |= bit;
             let key = (cb.handle, cb.revision, bp.size);
             offsets[k] = *caches.shared_constants.entry(key).or_insert_with(|| {
-                let at = caches.data.len();
                 let n = bp.size as usize;
-                caches.data.extend_from_slice(&cb.bytes[..n]);
-                if alloc > n {
-                    caches.data.resize(at + alloc, 0);
-                }
-                at as u32
+                sink.append_slice_padded(&cb.bytes[..n], alloc)
             });
             continue;
         }
@@ -2947,18 +3333,17 @@ fn push_program_uniforms_with_hints(
                     shared_mask |= bit;
                     continue;
                 }
-                let at = caches.data.len();
-                if let Some(src) = block.binding_bytes.get(k)
+                let at = if let Some(src) = block.binding_bytes.get(k)
                     && !src.is_empty()
                 {
                     debug_assert_eq!(src.len(), alloc);
-                    caches.data.extend_from_slice(src);
+                    sink.append_slice(src)
                 } else {
-                    caches.data.resize(at + alloc, 0);
-                }
-                offsets[k] = at as u32;
+                    sink.append_zeroes(alloc)
+                };
+                offsets[k] = at;
                 if pending_count < MAX_UNIFORM_BINDINGS {
-                    pending_cache[pending_count] = (key, at as u32);
+                    pending_cache[pending_count] = (key, at);
                     pending_count += 1;
                 }
                 continue;
@@ -3104,41 +3489,33 @@ fn push_program_uniforms_with_hints(
                     caches.last_binding_template = Some((key, entry.0, entry.1));
                     entry
                 };
-                let at = caches.data.len();
-                caches.data.extend_from_slice(
+                let at = sink.append_slice(
                     &caches.template_data[tpl_start as usize..(tpl_start + tpl_len) as usize],
                 );
-                offsets[k] = at as u32;
+                offsets[k] = at;
                 templated_mask |= bit;
                 if let Some((sig_hash, arena_start, arena_len)) = override_cache_entry
                     && pending_override_count < MAX_UNIFORM_BINDINGS
                 {
                     pending_override_cache[pending_override_count] =
-                        (sig_hash, key, arena_start, arena_len, at as u32);
+                        (sig_hash, key, arena_start, arena_len, at);
                     pending_override_count += 1;
                 }
                 continue;
             }
         }
 
-        let at = caches.data.len();
-        if let Some(block) = block
+        let at = if let Some(block) = block
             && let Some(src) = block.binding_bytes.get(k)
             && !src.is_empty()
         {
             debug_assert_eq!(src.len(), alloc);
-            caches.data.extend_from_slice(src);
+            sink.append_slice(src)
         } else {
-            caches.data.resize(at + alloc, 0);
-        }
-        offsets[k] = at as u32;
+            sink.append_zeroes(alloc)
+        };
+        offsets[k] = at;
     }
-
-    let binding_range = |k: usize| -> std::ops::Range<usize> {
-        let start = offsets[k] as usize;
-        let len = layout.bindings[k].size as usize;
-        start..start + len
-    };
 
     // Arrays in non-shared, non-templated bindings (templated bindings have no draw array
     // overrides and already contain material/global arrays).
@@ -3151,7 +3528,7 @@ fn push_program_uniforms_with_hints(
         if (shared_mask | templated_mask) & bit != 0 || bp.arrays.is_empty() {
             continue;
         }
-        let out = &mut caches.data[binding_range(k)];
+        let mut out = sink.binding_mut(offsets[k], bp.size as usize);
         for &i in &bp.arrays {
             let u = &program.uniforms[i as usize];
             let u_name = layout.uniform_names[i as usize];
@@ -3168,7 +3545,7 @@ fn push_program_uniforms_with_hints(
                     layout.uniform_local_offset[i as usize] as usize,
                     *components,
                     data,
-                    out,
+                    &mut out,
                 );
             }
         }
@@ -3188,18 +3565,27 @@ fn push_program_uniforms_with_hints(
                 if shared_mask & bit != 0 {
                     continue;
                 }
-                let out = &mut caches.data[binding_range(k)];
+                let mut out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                 if templated_mask & bit == 0 {
                     let shared_dyn = &block.binding_shared_dynamic[k];
                     if !shared_dyn.is_empty() {
                         write_dynamic_list(
-                            program, plan, layout, shared_dyn, values, true, cam, out,
+                            program, plan, layout, shared_dyn, values, true, cam, &mut out,
                         );
                     }
                 }
                 let per_draw_dyn = &block.binding_per_draw_dynamic[k];
                 if !per_draw_dyn.is_empty() {
-                    write_dynamic_list(program, plan, layout, per_draw_dyn, values, true, cam, out);
+                    write_dynamic_list(
+                        program,
+                        plan,
+                        layout,
+                        per_draw_dyn,
+                        values,
+                        true,
+                        cam,
+                        &mut out,
+                    );
                     if templated_mask & bit != 0 && cb_present_mask & bit != 0 {
                         templated_cb_dirty |= bit;
                     }
@@ -3210,8 +3596,7 @@ fn push_program_uniforms_with_hints(
             // derive from the texture property's name) before the bound constant buffers; each
             // uniform of an override's name, and the `_ST` / `_TexelSize` of a texture override,
             // after them.
-            let data = &mut caches.data;
-            let redo_derived = |data: &mut [u8], i: u32, texture: bool| -> u8 {
+            let redo_derived = |sink: &mut UniformSink<'_>, i: u32, texture: bool| -> u8 {
                 if i != u32::MAX && (texture || block.is_dynamic[i as usize]) {
                     let k = layout.uniform_binding[i as usize] as usize;
                     let bit = if k < MAX_UNIFORM_BINDINGS {
@@ -3221,7 +3606,8 @@ fn push_program_uniforms_with_hints(
                     };
                     if shared_mask & bit == 0 {
                         let local = layout.uniform_local_offset[i as usize] as usize;
-                        let out = &mut data[binding_range(k)];
+                        let mut out =
+                            sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                         write_uniform_at(
                             program,
                             plan,
@@ -3231,7 +3617,7 @@ fn push_program_uniforms_with_hints(
                             i as usize,
                             local,
                             values,
-                            out,
+                            &mut out,
                         );
                         return bit;
                     }
@@ -3246,8 +3632,9 @@ fn push_program_uniforms_with_hints(
                             PropertyValue::Texture { .. }
                         )
                     {
-                        templated_cb_dirty |= redo_derived(data, target.tex_st_uniform, false);
-                        templated_cb_dirty |= redo_derived(data, target.tex_size_uniform, false);
+                        templated_cb_dirty |= redo_derived(&mut sink, target.tex_st_uniform, false);
+                        templated_cb_dirty |=
+                            redo_derived(&mut sink, target.tex_size_uniform, false);
                     }
                 }
             }
@@ -3268,8 +3655,8 @@ fn push_program_uniforms_with_hints(
                     {
                         continue;
                     }
-                    let out = &mut data[binding_range(k)];
-                    write_binding_blocks(program, &layout.block_names, bp, values, out);
+                    let mut out = sink.binding_mut(offsets[k], bp.size as usize);
+                    write_binding_blocks(program, &layout.block_names, bp, values, &mut out);
                 }
             }
             if !caches.override_scratch.is_empty() {
@@ -3288,7 +3675,8 @@ fn push_program_uniforms_with_hints(
                         }
                         let u = &program.uniforms[i];
                         let local = layout.uniform_local_offset[i] as usize;
-                        let out = &mut data[binding_range(k)];
+                        let mut out =
+                            sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                         let value = &values.overrides[idx as usize].1;
                         let direct = match (plan[i], value) {
                             (Source::Named, PropertyValue::Float(f)) => {
@@ -3323,7 +3711,7 @@ fn push_program_uniforms_with_hints(
                             _ => None,
                         };
                         if let Some(val) = direct {
-                            write_value_at(u, local, &val, out);
+                            write_value_at(u, local, &val, &mut out);
                         } else {
                             write_uniform_at(
                                 program,
@@ -3334,7 +3722,7 @@ fn push_program_uniforms_with_hints(
                                 i,
                                 local,
                                 values,
-                                out,
+                                &mut out,
                             );
                         }
                     }
@@ -3345,7 +3733,8 @@ fn push_program_uniforms_with_hints(
                             let k = layout.uniform_binding[i] as usize;
                             if shared_mask & (1 << k) == 0 {
                                 let local = layout.uniform_local_offset[i] as usize;
-                                let out = &mut data[binding_range(k)];
+                                let mut out =
+                                    sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                                 write_uniform_at(
                                     program,
                                     plan,
@@ -3355,7 +3744,7 @@ fn push_program_uniforms_with_hints(
                                     i,
                                     local,
                                     values,
-                                    out,
+                                    &mut out,
                                 );
                             }
                         }
@@ -3365,22 +3754,21 @@ fn push_program_uniforms_with_hints(
                                 PropertyValue::Texture { .. }
                             )
                         {
-                            redo_derived(data, target.tex_st_uniform, true);
-                            redo_derived(data, target.tex_size_uniform, true);
+                            redo_derived(&mut sink, target.tex_st_uniform, true);
+                            redo_derived(&mut sink, target.tex_size_uniform, true);
                         }
                     }
                 }
             }
         }
         None => {
-            let data = &mut caches.data;
             for i in 0..program.uniforms.len() {
                 let k = layout.uniform_binding[i] as usize;
                 if shared_mask & (1 << k) != 0 {
                     continue;
                 }
                 let local = layout.uniform_local_offset[i] as usize;
-                let out = &mut data[binding_range(k)];
+                let mut out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                 write_uniform_at(
                     program,
                     plan,
@@ -3390,7 +3778,7 @@ fn push_program_uniforms_with_hints(
                     i,
                     local,
                     values,
-                    out,
+                    &mut out,
                 );
             }
             if has_constant_buffers {
@@ -3398,8 +3786,8 @@ fn push_program_uniforms_with_hints(
                     if shared_mask & (1 << k) != 0 {
                         continue;
                     }
-                    let out = &mut data[binding_range(k)];
-                    write_binding_blocks(program, &layout.block_names, bp, values, out);
+                    let mut out = sink.binding_mut(offsets[k], bp.size as usize);
+                    write_binding_blocks(program, &layout.block_names, bp, values, &mut out);
                 }
             }
         }
@@ -3481,15 +3869,82 @@ fn fill_constant_buffers(program: &Compiled, v: &DrawValues, out: &mut [u8]) {
 
 /// An array uniform's elements: `components` floats each (0: consecutive values from `offset`),
 /// as many as the array holds.
-fn write_array_at(
+fn write_array_at<W: ByteWriter + ?Sized>(
     u: &unbound_shaders::Uniform,
     offset: usize,
     components: u32,
     data: &[f32],
-    out: &mut [u8],
+    out: &mut W,
 ) {
+    let out_len = out.byte_len();
+    if offset >= out_len {
+        return;
+    }
+    if cfg!(target_endian = "little") && u.scalar == Scalar::Float {
+        if components == 0 {
+            let take = data.len().min((out_len - offset) / 4);
+            if take > 0 {
+                out.write_at(offset, bytemuck::cast_slice(&data[..take]));
+            }
+            return;
+        }
+        let n = components as usize;
+        let (rows, columns) = (u.rows.max(1) as usize, u.columns.max(1) as usize);
+        let count = (u.count as usize).min(data.len() / n);
+        let stride = u.stride as usize;
+        // Contiguous std140 array layouts match `data: &[f32]` bit-for-bit on little-endian.
+        let packed_elems = match (n, rows, columns, stride) {
+            (4, 4, 1, 16) => Some(4),
+            (16, 4, 4, 64) => Some(16),
+            (1, 1, 1, 4) => Some(1),
+            _ => None,
+        };
+        if let Some(pe) = packed_elems {
+            let full = count.min((out_len - offset) / (pe * 4));
+            if full > 0 {
+                out.write_at(offset, bytemuck::cast_slice(&data[..full * pe]));
+            }
+            if full < count {
+                let base = offset + full * stride;
+                let element = &data[full * n..(full + 1) * n];
+                for c in 0..columns {
+                    for r in 0..rows {
+                        let at = base + c * 16 + r * 4;
+                        if at + 4 <= out_len
+                            && let Some(x) = element.get(c * 4 + r)
+                        {
+                            out.write_at(at, &x.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if rows <= 4 {
+            for i in 0..count {
+                let base = offset + i * stride;
+                if base >= out_len {
+                    break;
+                }
+                let element = &data[i * n..(i + 1) * n];
+                for c in 0..columns {
+                    let col_start = c * 4;
+                    let avail = element.len().saturating_sub(col_start).min(rows);
+                    let col_at = base + c * 16;
+                    let fit = (out_len.saturating_sub(col_at) / 4).min(avail);
+                    if fit > 0 {
+                        out.write_at(
+                            col_at,
+                            bytemuck::cast_slice(&element[col_start..col_start + fit]),
+                        );
+                    }
+                }
+            }
+            return;
+        }
+    }
     let mut put = |at: usize, x: f32| {
-        if at + 4 > out.len() {
+        if at + 4 > out_len {
             return;
         }
         let bytes = match u.scalar {
@@ -3497,7 +3952,7 @@ fn write_array_at(
             Scalar::Int => (x as i32).to_le_bytes(),
             Scalar::Uint => (x as u32).to_le_bytes(),
         };
-        out[at..at + 4].copy_from_slice(&bytes);
+        out.write_at(at, &bytes);
     };
     if components == 0 {
         for (i, x) in data.iter().enumerate() {

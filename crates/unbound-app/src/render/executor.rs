@@ -22,7 +22,7 @@ pub use plugins_vulkan::provide_interfaces as provide_vulkan_plugin_interfaces;
 #[cfg(target_os = "linux")]
 pub use plugins_vulkan::provide_interfaces_elsewhere as provide_vulkan_plugin_interfaces_elsewhere;
 pub(crate) mod readback;
-mod staging;
+pub(super) mod staging;
 mod warmup;
 
 use super::{
@@ -422,10 +422,58 @@ fn scan_draw_properties(properties: &[(PropName, owned::PropertyValue)]) -> Draw
     }
 }
 
-/// Fast-path cached group-1 texture bind group on [`GpuMaterial`] for draws without per-draw
-/// texture overrides or renderer `_MainTex` overrides when every slot takes the pure color path.
+/// Maximum cached override variants in [`GpuMaterial::fast_texture_bgs`] per material.
+const MAX_FAST_TEXTURE_BGS_PER_MATERIAL: usize = 32;
+
+#[inline]
+fn texture_overrides_hash(
+    overrides: &[(PropName, owned::PropertyValue)],
+    has_texture_override: bool,
+    main_override: u64,
+) -> u64 {
+    if !has_texture_override && main_override == 0 {
+        return 0;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    main_override.hash(&mut h);
+    if has_texture_override {
+        for (name, v) in overrides {
+            if let owned::PropertyValue::Texture { handle, .. } = *v {
+                name.hash(&mut h);
+                handle.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+#[inline]
+fn texture_overrides_match(
+    overrides: &[(PropName, owned::PropertyValue)],
+    has_texture_override: bool,
+    expected: &[(PropName, u64)],
+) -> bool {
+    if !has_texture_override {
+        return expected.is_empty();
+    }
+    let mut i = 0usize;
+    for (name, v) in overrides {
+        if let owned::PropertyValue::Texture { handle, .. } = *v {
+            if expected.get(i) != Some(&(*name, handle)) {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    i == expected.len()
+}
+
+/// Fast-path cached group-1 texture bind group on [`GpuMaterial`] when every slot takes the pure
+/// color path (supporting both unoverridden draws and repeated per-draw texture/main overrides).
 struct FastTextureBindGroup {
     space: i32,
+    main_override: u64,
     global_textures_revision: u64,
     texture_group_epoch: u64,
     target_generation: u64,
@@ -433,6 +481,7 @@ struct FastTextureBindGroup {
     any_render_target: bool,
     pending_batch: u64,
     last_frame: u64,
+    override_textures: Box<[(PropName, u64)]>,
     bound_handles: Vec<u64>,
     bg: wgpu::BindGroup,
 }
@@ -471,9 +520,9 @@ struct GpuMaterial {
     tagged_passes: Option<(u64, Vec<usize>)>,
     /// Precomputed per-slot texture plans per compiled program id.
     texture_plans: rustc_hash::FxHashMap<u32, Arc<MaterialTexturePlan>>,
-    /// Per-program fast texture bind group cache avoiding per-slot texture/global lookups on
-    /// repeated material draws with identical global/texture/target state.
-    fast_texture_bgs: rustc_hash::FxHashMap<u32, FastTextureBindGroup>,
+    /// Per-(program, override signature hash) fast texture bind group cache avoiding per-slot
+    /// texture/global lookups on repeated material draws with identical global/texture/target state.
+    fast_texture_bgs: rustc_hash::FxHashMap<(u32, u64), FastTextureBindGroup>,
     /// 1-entry inline cache for the common no-UAV variant lookup `(pass_index, keyword_set, flags)`.
     last_variant: Option<((usize, u32, u8), (Option<u32>, bool))>,
     /// Compact variant map when no random-write UAV textures are bound (`uav_textures == [0; 8]`),
@@ -1177,6 +1226,10 @@ const MAX_POOLED_PASS_ITEMS: usize = 32;
 const MAX_POOLED_PASS_ITEM_CAP: usize = 16_384;
 /// Maximum retained capacity of `passes_scratch`.
 const MAX_POOLED_PASSES_CAP: usize = 512;
+/// Idle frames before transient feedback/repack/resolve helper GPU resources are released.
+const TRANSIENT_GPU_CACHE_IDLE_FRAMES: u64 = 60;
+/// Idle frames before unused GrabPass/framebuffer-fetch textures are released from VRAM.
+const GRAB_TEXTURE_IDLE_FRAMES: u64 = 120;
 
 /// A range of bytes uploaded once per submission via [`staging::StagingRing`] and copied
 /// into `destination` in exact command-stream order inside the same `wgpu::CommandEncoder`.
@@ -1634,8 +1687,8 @@ pub struct UnityRenderer {
     /// Depth copies the dispatch being planned made four-channel (`fill_depth_copy`): copied
     /// right before it.
     dispatch_fills: Vec<u64>,
-    /// [`Self::repack_texture`]'s textures and views, oldest first.
-    repack_textures: Vec<RepackTexture>,
+    /// [`Self::repack_texture`]'s textures and views, oldest first, with last-used frame.
+    repack_textures: Vec<(RepackTexture, u64)>,
     framebuffer_resolve_layout: Option<wgpu::BindGroupLayout>,
     framebuffer_resolve_pipelines: HashMap<
         (
@@ -1645,7 +1698,7 @@ pub struct UnityRenderer {
         ),
         wgpu::RenderPipeline,
     >,
-    framebuffer_resolve_groups: Vec<(wgpu::TextureView, bool, wgpu::BindGroup)>,
+    framebuffer_resolve_groups: Vec<(wgpu::TextureView, bool, wgpu::BindGroup, u64)>,
     /// The pipelines (and their layouts) that copy a depth buffer into a float color texture:
     /// single-sample and multisampled.
     depth_copy_pipelines: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>;
@@ -1672,8 +1725,8 @@ pub struct UnityRenderer {
     /// Copies of the textures the draw being planned samples while it draws into them
     /// ([`Self::feedback_view`]), made before it.
     pre_copies: Vec<Copy>,
-    /// The copy each such texture is sampled through, by handle.
-    feedback_copies: HashMap<u64, (wgpu::Texture, wgpu::MetalPackedFormat)>,
+    /// The copy each such texture is sampled through, by handle, with last-used frame.
+    feedback_copies: HashMap<u64, (wgpu::Texture, wgpu::MetalPackedFormat, u64)>,
     /// Render targets whose depth element the draw being planned samples, and whether their depth
     /// copy must be brought up to date before it (made just now, or the current target's).
     depth_reads: HashMap<u64, bool>,
@@ -1792,6 +1845,8 @@ pub struct UnityRenderer {
     /// `GrabPass` textures by name and storage, and the named ones grabbed in this camera's
     /// render.
     grabs: GrabSlots,
+    /// Last frame each grab texture handle was touched (for idle VRAM eviction).
+    grab_last_frame: HashMap<u64, u64>,
     grabbed: HashSet<String>,
     /// Unity 6000.0 measured Vulkan comparison samplers use strict `Greater` rather than
     /// `GreaterEqual`; measured Metal (tests/projects/lighting `shadow_compare_eq`), OpenGL Core,
@@ -1991,6 +2046,7 @@ impl UnityRenderer {
             multiplied_past_batch_warned: false,
             traced_frames: 0,
             grabs: GrabSlots::default(),
+            grab_last_frame: HashMap::default(),
             grabbed: HashSet::default(),
             compiled,
             vulkan_strict_shadow_compare: rendering_measured
@@ -2039,24 +2095,12 @@ impl UnityRenderer {
                     self.compute_bindings.release_texture(previous);
                     self.mipmaps.release(previous);
                     self.pending_mips.remove(previous);
+                    self.pending_packed.retain(|(t, _, _), _| *t != *previous);
                     self.release_resolve_history(previous);
                 }
-            }
-        }
-        if gpu.render_target && !resources::is_integer(gpu.texture.format()) {
-            self.mipmaps.prepare(
-                &device,
-                &gpu.texture,
-                gpu.target_format(0),
-                gpu.native_packed,
-            );
-            if gpu.srgb_view.is_some() {
-                self.mipmaps.prepare(
-                    &device,
-                    &gpu.texture,
-                    gpu.target_format(1),
-                    gpu.native_packed,
-                );
+                self.bit_views.retain(|(h, _), _| *h != handle);
+                self.depth_main_groups.retain(|(h, _), _| *h != handle);
+                self.feedback_copies.remove(&handle);
             }
         }
         self.prepare_resolve_history(&gpu, packet.retain_resolve, packet.dimension);
@@ -2480,6 +2524,7 @@ impl UnityRenderer {
                 self.bit_views.retain(|(h, _), _| *h != handle);
                 self.depth_main_groups.retain(|(h, _), _| *h != handle);
                 self.feedback_copies.remove(&handle);
+                self.grab_last_frame.remove(&handle);
                 self.full_resolution.remove(&handle);
                 self.evict_texture_groups(handle);
             }
@@ -2690,7 +2735,7 @@ impl UnityRenderer {
         // The copy's sRGB view takes the source's channel order (a screen camera's stand-in is
         // stored blue first where the screen is).
         let srgb_format = source.format().add_srgb_suffix();
-        let fits = self.feedback_copies.get(&handle).is_some_and(|(c, p)| {
+        let fits = self.feedback_copies.get(&handle).is_some_and(|(c, p, _)| {
             c.size() == source.size()
                 && c.format() == source.format()
                 && c.mip_level_count() == source.mip_level_count()
@@ -2715,7 +2760,10 @@ impl UnityRenderer {
             } else {
                 self.device.create_texture(&desc)
             };
-            self.feedback_copies.insert(handle, (copy, native_packed));
+            self.feedback_copies
+                .insert(handle, (copy, native_packed, self.frame_number));
+        } else if let Some(entry) = self.feedback_copies.get_mut(&handle) {
+            entry.2 = self.frame_number;
         }
         let copy = self.feedback_copies[&handle].0.clone();
         for mip in 0..source.mip_level_count() {
@@ -3273,14 +3321,26 @@ impl UnityRenderer {
         Ok(Some(group))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cache_fast_texture_bg(
         &mut self,
         handle: u64,
         id: u32,
+        override_hash: u64,
+        main_override: u64,
+        overrides: &[(PropName, owned::PropertyValue)],
+        override_indices: &[usize],
         space: i32,
         slots: &[TextureSlotKey],
         bg: wgpu::BindGroup,
     ) {
+        let key = (id, override_hash);
+        if let Some(mat) = self.materials.get(&handle)
+            && mat.fast_texture_bgs.len() >= MAX_FAST_TEXTURE_BGS_PER_MATERIAL
+            && !mat.fast_texture_bgs.contains_key(&key)
+        {
+            return;
+        }
         let mut bound_handles: Vec<u64> = slots
             .iter()
             .filter_map(|s| {
@@ -3295,19 +3355,36 @@ impl UnityRenderer {
                 .get(h)
                 .is_some_and(|t| t.render_target || t.depth_only)
         });
+        let override_textures: Box<[(PropName, u64)]> = if override_indices.is_empty() {
+            Box::new([])
+        } else {
+            override_indices
+                .iter()
+                .filter_map(|&idx| {
+                    let (name, v) = overrides.get(idx)?;
+                    if let owned::PropertyValue::Texture { handle: h, .. } = *v {
+                        Some((*name, h))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
         let Some(mat) = self.materials.get_mut(&handle) else {
             return;
         };
         mat.fast_texture_bgs.insert(
-            id,
+            key,
             FastTextureBindGroup {
                 space,
+                main_override,
                 global_textures_revision: self.global_textures_revision,
                 texture_group_epoch: self.texture_group_epoch,
                 target_generation: self.target_generation,
                 any_render_target,
                 pending_batch: self.batch_id,
                 last_frame: self.frame_number,
+                override_textures,
                 bound_handles,
                 bg,
             },
@@ -3323,14 +3400,15 @@ impl UnityRenderer {
         has_texture_override: bool,
         main_override: u64,
     ) -> Option<wgpu::BindGroup> {
-        if !has_texture_override
-            && main_override == 0
-            && let Some(mat) = self.materials.get_mut(&handle)
-            && let Some(fast) = mat.fast_texture_bgs.get_mut(&id)
+        let override_hash = texture_overrides_hash(overrides, has_texture_override, main_override);
+        if let Some(mat) = self.materials.get_mut(&handle)
+            && let Some(fast) = mat.fast_texture_bgs.get_mut(&(id, override_hash))
             && fast.space == space
+            && fast.main_override == main_override
             && fast.global_textures_revision == self.global_textures_revision
             && fast.texture_group_epoch == self.texture_group_epoch
             && (!fast.any_render_target || fast.target_generation == self.target_generation)
+            && texture_overrides_match(overrides, has_texture_override, &fast.override_textures)
         {
             fast.last_frame = self.frame_number;
             if fast.pending_batch != self.batch_id {
@@ -3371,7 +3449,7 @@ impl UnityRenderer {
 
         self.texture_slot_scratch.clear();
         let mut cached = !plan.any_uncacheable;
-        let mut all_pure_fast = !plan.any_uncacheable && !has_overrides && main_override == 0;
+        let mut all_pure_fast = !plan.any_uncacheable;
         for (k, entry) in plan.slots.iter().enumerate() {
             let mut raw_h = entry.material_handle;
             if has_overrides {
@@ -3505,7 +3583,19 @@ impl UnityRenderer {
                 let bg = bg.clone();
                 if all_pure_fast {
                     let slots = std::mem::take(&mut self.texture_slot_scratch);
-                    self.cache_fast_texture_bg(handle, id, space, &slots, bg.clone());
+                    let ov_idx = std::mem::take(&mut self.texture_override_scratch);
+                    self.cache_fast_texture_bg(
+                        handle,
+                        id,
+                        override_hash,
+                        main_override,
+                        overrides,
+                        &ov_idx,
+                        space,
+                        &slots,
+                        bg.clone(),
+                    );
+                    self.texture_override_scratch = ov_idx;
                     self.texture_slot_scratch = slots;
                 }
                 return Some(bg);
@@ -3820,7 +3910,19 @@ impl UnityRenderer {
 
         if cached {
             if all_pure_fast {
-                self.cache_fast_texture_bg(handle, id, space, &slot_keys, bg.clone());
+                let ov_idx = std::mem::take(&mut self.texture_override_scratch);
+                self.cache_fast_texture_bg(
+                    handle,
+                    id,
+                    override_hash,
+                    main_override,
+                    overrides,
+                    &ov_idx,
+                    space,
+                    &slot_keys,
+                    bg.clone(),
+                );
+                self.texture_override_scratch = ov_idx;
             }
             self.program_texture_groups.insert(
                 TextureGroupKey {
@@ -4125,12 +4227,13 @@ impl UnityRenderer {
         size: wgpu::Extent3d,
         sampled: bool,
     ) -> RepackTexture {
-        if let Some(entry) = self.repack_textures.iter().find(|entry| {
+        if let Some((entry, last_frame)) = self.repack_textures.iter_mut().find(|(entry, _)| {
             entry.texture.format() == format
                 && entry.native_packed == native_packed
                 && entry.texture.size() == size
                 && entry.alternate.is_some() == sampled
         }) {
+            *last_frame = self.frame_number;
             return entry.clone();
         }
         let alternate = (sampled && native_packed == wgpu::MetalPackedFormat::None).then(|| {
@@ -4178,7 +4281,8 @@ impl UnityRenderer {
             texture,
             native_packed,
         };
-        self.repack_textures.push(entry.clone());
+        self.repack_textures
+            .push((entry.clone(), self.frame_number));
         entry
     }
 
@@ -4235,11 +4339,12 @@ impl UnityRenderer {
                 )
             })
             .clone();
-        if let Some((_, _, group)) = self
+        if let Some((_, _, group, last_frame)) = self
             .framebuffer_resolve_groups
-            .iter()
-            .find(|(view, filtered, _)| view == source && *filtered == resize)
+            .iter_mut()
+            .find(|(view, filtered, _, _)| view == source && *filtered == resize)
         {
+            *last_frame = self.frame_number;
             return (pipeline, group.clone());
         }
         let group = if resize {
@@ -4264,8 +4369,12 @@ impl UnityRenderer {
         if self.framebuffer_resolve_groups.len() >= REPACK_TEXTURES_KEPT {
             self.framebuffer_resolve_groups.remove(0);
         }
-        self.framebuffer_resolve_groups
-            .push((source.clone(), resize, group.clone()));
+        self.framebuffer_resolve_groups.push((
+            source.clone(),
+            resize,
+            group.clone(),
+            self.frame_number,
+        ));
         (pipeline, group)
     }
 
@@ -5448,6 +5557,46 @@ impl UnityRenderer {
                             for mat in self.materials.values_mut() {
                                 mat.fast_texture_bgs
                                     .retain(|_, entry| entry.last_frame >= cutoff);
+                            }
+                            let transient_cutoff = self
+                                .frame_number
+                                .saturating_sub(TRANSIENT_GPU_CACHE_IDLE_FRAMES);
+                            self.feedback_copies
+                                .retain(|_, (_, _, last)| *last >= transient_cutoff);
+                            self.repack_textures
+                                .retain(|(_, last)| *last >= transient_cutoff);
+                            self.framebuffer_resolve_groups
+                                .retain(|(_, _, _, last)| *last >= transient_cutoff);
+                            let grab_cutoff =
+                                self.frame_number.saturating_sub(GRAB_TEXTURE_IDLE_FRAMES);
+                            let mut stale_grabs = Vec::new();
+                            self.grab_last_frame.retain(|&h, last| {
+                                if *last < grab_cutoff
+                                    && !self.globals.iter().any(|(_, v)| {
+                                        matches!(
+                                            v,
+                                            owned::PropertyValue::Texture { handle: th, .. }
+                                                if *th == h
+                                        )
+                                    })
+                                {
+                                    stale_grabs.push(h);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            for h in stale_grabs {
+                                if let Some(texture) = self.textures.remove(&h) {
+                                    self.generation += 1;
+                                    self.compute_bindings.release_texture(&texture.texture);
+                                    self.mipmaps.release(&texture.texture);
+                                    self.pending_mips.remove(&texture.texture);
+                                    self.pending_packed
+                                        .retain(|(t, _, _), _| *t != texture.texture);
+                                    self.release_resolve_history(&texture.texture);
+                                    self.evict_texture_groups(h);
+                                }
                             }
                         }
                         self.state.target = None;
@@ -7580,6 +7729,14 @@ impl UnityRenderer {
                     self.compiled.describe(id, &values)
                 );
             }
+            let device = &self.device;
+            let staging_ring = &mut self.staging_ring;
+            let frame_number = self.frame_number;
+            self.compiled.ensure_mapped_chunk(id, |bytes| {
+                staging_ring
+                    .acquire(device, bytes, frame_number)
+                    .map(staging::AcquiredChunk::into_parts)
+            });
             let block = self
                 .materials
                 .get(&draw.material)
@@ -7740,6 +7897,7 @@ impl UnityRenderer {
         let handle = self
             .grabs
             .handle(name, source.format(), native_packed, samples);
+        self.grab_last_frame.insert(handle, self.frame_number);
         let fits = self.textures.get(&handle).is_some_and(|t| {
             t.width == width
                 && t.height == height
@@ -8471,7 +8629,11 @@ impl UnityRenderer {
             if self.draw_buffer.as_ref().is_none_or(|b| b.size() < bytes) {
                 let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("unbound draws"),
-                    size: bytes.next_power_of_two().max(DRAW_SLOT * 64),
+                    size: staging::rounded_buffer_size(
+                        bytes,
+                        DRAW_SLOT * 64,
+                        device.limits().max_buffer_size,
+                    ),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -8503,24 +8665,37 @@ impl UnityRenderer {
         } else {
             None
         };
+        let mut compiled_upload = if compiled_buffer.is_some() {
+            let mut upload = self.compiled.take_mapped_upload();
+            for (buf, sz, frame) in upload.unused_mapped.drain(..) {
+                self.staging_ring
+                    .return_mapped_unused(staging::AcquiredChunk::from_parts(buf, sz, frame));
+            }
+            Some(upload)
+        } else {
+            None
+        };
 
         let pre_len = self.pre_stage_uploads.len();
         let pre_aligned = pre_len.next_multiple_of(4);
         let in_batch_len = self.staging_uploads.len();
         let in_batch_aligned = in_batch_len.next_multiple_of(4);
         let draw_aligned = draw_bytes_len.next_multiple_of(4);
-        let compiled_len = if compiled_buffer.is_some() {
+        let compiled_fallback_len = if compiled_upload.as_ref().is_some_and(|u| u.has_fallback) {
             self.compiled.data_bytes().len()
         } else {
             0
         };
-        let compiled_aligned = compiled_len.next_multiple_of(4);
+        let compiled_fallback_aligned = compiled_fallback_len.next_multiple_of(4);
+        let compiled_fallback_dst = compiled_upload
+            .as_ref()
+            .map_or(0, |u| u.fallback_dst_offset);
 
         let pre_off = 0u64;
         let in_batch_off = pre_aligned as u64;
         let draw_off = in_batch_off + in_batch_aligned as u64;
         let compiled_off = draw_off + draw_aligned as u64;
-        let total_upload_bytes = compiled_off + compiled_aligned as u64;
+        let total_upload_bytes = compiled_off + compiled_fallback_aligned as u64;
 
         if pre_len + in_batch_len > STAGING_HIGH_WATER_BYTES as usize {
             self.staging_high_water_frame = self.frame_number;
@@ -8562,13 +8737,15 @@ impl UnityRenderer {
                         .slice(s..s + draw_bytes_len)
                         .copy_from_slice(bytemuck::cast_slice(&self.uniforms));
                 }
-                if compiled_len > 0 {
+                if compiled_fallback_len > 0 {
                     let s = compiled_off as usize;
                     mapped
-                        .slice(s..s + compiled_len)
+                        .slice(s..s + compiled_fallback_len)
                         .copy_from_slice(self.compiled.data_bytes());
-                    if compiled_aligned > compiled_len {
-                        mapped.slice(s + compiled_len..s + compiled_aligned).fill(0);
+                    if compiled_fallback_aligned > compiled_fallback_len {
+                        mapped
+                            .slice(s + compiled_fallback_len..s + compiled_fallback_aligned)
+                            .fill(0);
                     }
                 }
                 drop(mapped);
@@ -8608,10 +8785,10 @@ impl UnityRenderer {
                     bytemuck::cast_slice(&self.uniforms),
                 );
             }
-            if compiled_len > 0 {
+            if compiled_fallback_len > 0 {
                 self.queue.write_buffer(
                     compiled_buffer.as_ref().unwrap(),
-                    0,
+                    compiled_fallback_dst,
                     self.compiled.data_bytes(),
                 );
             }
@@ -8621,6 +8798,13 @@ impl UnityRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("unbound commands"),
         });
+        if let Some(upload) = compiled_upload.as_ref()
+            && let Some(dst_buf) = compiled_buffer.as_ref()
+        {
+            for c in &upload.chunks {
+                encoder.copy_buffer_to_buffer(&c.buffer, 0, dst_buf, c.dst_offset, c.written);
+            }
+        }
         if let Some(chunk) = ring_chunk.as_ref() {
             for copy in &self.pre_stage_copies {
                 copy.encode(&mut encoder, &chunk.buffer, pre_off);
@@ -8634,13 +8818,13 @@ impl UnityRenderer {
                     draw_aligned as u64,
                 );
             }
-            if compiled_len > 0 {
+            if compiled_fallback_len > 0 {
                 encoder.copy_buffer_to_buffer(
                     &chunk.buffer,
                     compiled_off,
                     compiled_buffer.as_ref().unwrap(),
-                    0,
-                    compiled_aligned as u64,
+                    compiled_fallback_dst,
+                    compiled_fallback_aligned as u64,
                 );
             }
         } else if let Some(buf) = fallback_pre_buf.as_ref() {
@@ -8661,6 +8845,7 @@ impl UnityRenderer {
                     continue;
                 }
                 Op::Mips(texture, format, packed, layers) => {
+                    self.mipmaps.prepare(&device, texture, *format, *packed);
                     self.mipmaps
                         .encode(&mut encoder, texture, *format, *packed, 0, *layers);
                     continue;
@@ -9160,6 +9345,8 @@ impl UnityRenderer {
                 if let (Some((texture, layer, _)), Some(format)) =
                     (&pass.target.texture, pass.target.format)
                 {
+                    self.mipmaps
+                        .prepare(&device, texture, format, pass.target.native_packed);
                     self.mipmaps.encode(
                         &mut encoder,
                         texture,
@@ -9173,6 +9360,8 @@ impl UnityRenderer {
             for extra in &pass.target.extra {
                 if extra.auto_mips {
                     if let Some((texture, layer, _)) = &extra.texture {
+                        self.mipmaps
+                            .prepare(&device, texture, extra.format, extra.native_packed);
                         self.mipmaps.encode(
                             &mut encoder,
                             texture,
@@ -9188,6 +9377,16 @@ impl UnityRenderer {
         let submission_index = self.submit_timed([encoder.finish()]);
         if let Some(chunk) = ring_chunk.take() {
             self.staging_ring.recycle(chunk);
+        }
+        if let Some(mut upload) = compiled_upload.take() {
+            for c in upload.chunks.drain(..) {
+                self.staging_ring
+                    .recycle(staging::AcquiredChunk::from_parts(
+                        c.buffer,
+                        c.size,
+                        c.last_used_frame,
+                    ));
+            }
         }
         if !submitted_readbacks.is_empty() {
             self.readback_hub

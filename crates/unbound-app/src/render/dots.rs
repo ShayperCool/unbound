@@ -126,10 +126,60 @@ fn metadata_property(uniform: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-fn put(out: &mut [u8], at: usize, value: u32) {
-    if let Some(slot) = out.get_mut(at..at + 4) {
-        slot.copy_from_slice(&value.to_le_bytes());
+/// Write-only byte sink supporting both CPU `&mut [u8]` slices and mapped GPU staging buffers.
+pub(crate) trait ByteWriter {
+    fn byte_len(&self) -> usize;
+    fn write_at(&mut self, offset: usize, bytes: &[u8]);
+    fn fill_zero(&mut self, offset: usize, len: usize);
+}
+
+impl ByteWriter for [u8] {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.len()
     }
+
+    #[inline]
+    fn write_at(&mut self, offset: usize, bytes: &[u8]) {
+        if let Some(slot) = self.get_mut(offset..offset + bytes.len()) {
+            slot.copy_from_slice(bytes);
+        }
+    }
+
+    #[inline]
+    fn fill_zero(&mut self, offset: usize, len: usize) {
+        if let Some(slot) = self.get_mut(offset..offset + len) {
+            slot.fill(0);
+        }
+    }
+}
+
+impl ByteWriter for wgpu::WriteOnly<'_, [u8]> {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn write_at(&mut self, offset: usize, bytes: &[u8]) {
+        let end = offset.saturating_add(bytes.len());
+        if end <= self.len() {
+            self.slice(offset..end).copy_from_slice(bytes);
+        }
+    }
+
+    #[inline]
+    fn fill_zero(&mut self, offset: usize, len: usize) {
+        let end = offset.saturating_add(len);
+        if end <= self.len() {
+            self.slice(offset..end).fill(0);
+        }
+    }
+}
+
+#[inline]
+fn put<W: ByteWriter + ?Sized>(out: &mut W, at: usize, value: u32) {
+    out.write_at(at, &value.to_le_bytes());
 }
 
 /// The part of a batch buffer a draw's uniform block reads in uniform buffer mode: the block's
@@ -184,6 +234,18 @@ pub fn write_mapped(
     out: &mut [u8],
     map: impl Fn(u32) -> Option<usize>,
 ) {
+    write_mapped_to(layout, draw, visible, overrides, out, map);
+}
+
+/// Like [`write_mapped`], writing into any [`ByteWriter`] (CPU slice or mapped GPU staging buffer).
+pub(crate) fn write_mapped_to<W: ByteWriter + ?Sized>(
+    layout: &DotsLayout,
+    draw: &DotsDraw,
+    visible: &[u32],
+    overrides: &[(PropName, PropertyValue)],
+    out: &mut W,
+    map: impl Fn(u32) -> Option<usize>,
+) {
     if !layout.metadata.is_empty() {
         for (offset, _) in &layout.metadata {
             if let Some(at) = map(*offset) {
@@ -214,10 +276,8 @@ pub fn write_mapped(
         }
         for (i, index) in visible.iter().take(elements).enumerate() {
             let at = offset + i * VISIBLE_STRIDE;
-            put(out, at, *index);
-            put(out, at + 4, 0);
-            put(out, at + 8, 0);
-            put(out, at + 12, 0);
+            let words = [*index, 0, 0, 0];
+            out.write_at(at, bytemuck::cast_slice(&words));
         }
         // The header in the z and w of the first elements.
         for (k, word) in draw
@@ -235,9 +295,8 @@ pub fn write_mapped(
     }
     if let Some((offset, size)) = layout.instance_data
         && let Some(offset) = map(offset)
-        && let Some(region) = out.get_mut(offset..offset + size as usize)
     {
-        region.fill(0);
+        out.fill_zero(offset, size as usize);
     }
 }
 

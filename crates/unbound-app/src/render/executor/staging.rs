@@ -9,12 +9,38 @@ use std::sync::{Arc, Mutex};
 
 /// Minimum ring chunk size (256 KB) so steady-state frames reuse one chunk without tiny allocs.
 const MIN_CHUNK_BYTES: u64 = 256 * 1024;
-/// Chunks larger than this threshold are released after [`IDLE_CHUNK_FRAMES`] idle frames.
+/// Chunks larger than this threshold use 1 MiB granularity instead of power-of-two doubling,
+/// and are released after [`IDLE_CHUNK_FRAMES`] idle frames.
 const HIGH_WATER_CHUNK_BYTES: u64 = 1024 * 1024;
 /// Idle frames before releasing an oversized staging chunk.
 const IDLE_CHUNK_FRAMES: u64 = 16;
 /// Maximum number of free staging chunks retained in the pool to bound steady-state VRAM/RSS.
 const MAX_RETAINED_CHUNKS: usize = 6;
+
+/// Smooth GPU buffer sizing: power-of-two up to 1 MiB, then 1 MiB steps with ~6.25% headroom so
+/// multi-megabyte uniform/staging buffers avoid 2x power-of-two VRAM bloat while preventing
+/// frame-to-frame draw-count jitter from triggering reallocations.
+pub(crate) fn rounded_buffer_size(required: u64, min_bytes: u64, max_bytes: u64) -> u64 {
+    let clamped_min = min_bytes.min(max_bytes);
+    if required <= HIGH_WATER_CHUNK_BYTES {
+        required
+            .checked_next_power_of_two()
+            .unwrap_or(max_bytes)
+            .max(clamped_min)
+            .min(max_bytes)
+            .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+    } else {
+        let with_headroom = required.saturating_add(required >> 4);
+        let step = HIGH_WATER_CHUNK_BYTES;
+        let rounded = with_headroom
+            .checked_next_multiple_of(step)
+            .unwrap_or(max_bytes);
+        rounded
+            .max(clamped_min)
+            .min(max_bytes)
+            .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+    }
+}
 
 struct Chunk {
     buffer: wgpu::Buffer,
@@ -27,6 +53,20 @@ pub(super) struct AcquiredChunk {
     pub(super) buffer: wgpu::Buffer,
     size: u64,
     last_used_frame: u64,
+}
+
+impl AcquiredChunk {
+    pub(super) fn into_parts(self) -> (wgpu::Buffer, u64, u64) {
+        (self.buffer, self.size, self.last_used_frame)
+    }
+
+    pub(super) fn from_parts(buffer: wgpu::Buffer, size: u64, last_used_frame: u64) -> Self {
+        Self {
+            buffer,
+            size,
+            last_used_frame,
+        }
+    }
 }
 
 /// Asynchronous staging buffer ring recycled via `map_async(MapMode::Write)` after GPU submission.
@@ -48,10 +88,13 @@ impl StagingRing {
     }
 
     fn take_best_fit(&mut self, required: u64) -> Option<Chunk> {
+        // Avoid handing a multi-megabyte uniform chunk to a tiny pre-stage upload (which would
+        // force the next uniform stream acquisition to allocate a duplicate large chunk).
+        let max_acceptable = required.max(MIN_CHUNK_BYTES).saturating_mul(4);
         let mut best_idx: Option<usize> = None;
         let mut best_size = u64::MAX;
         for (idx, chunk) in self.free.iter().enumerate() {
-            if chunk.size >= required && chunk.size < best_size {
+            if chunk.size >= required && chunk.size <= max_acceptable && chunk.size < best_size {
                 best_idx = Some(idx);
                 best_size = chunk.size;
             }
@@ -102,12 +145,7 @@ impl StagingRing {
             self.free.remove(0);
         }
 
-        let alloc_size = required
-            .checked_next_power_of_two()
-            .unwrap_or(max_size)
-            .max(MIN_CHUNK_BYTES)
-            .min(max_size)
-            .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        let alloc_size = rounded_buffer_size(required, MIN_CHUNK_BYTES, max_size);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("unbound staging ring"),
             size: alloc_size,
@@ -146,6 +184,17 @@ impl StagingRing {
                     });
                 }
             });
+    }
+
+    /// Returns an acquired chunk that was never unmapped/submitted directly to the free pool.
+    pub(super) fn return_mapped_unused(&mut self, chunk: AcquiredChunk) {
+        if self.free.len() < MAX_RETAINED_CHUNKS {
+            self.free.push(Chunk {
+                buffer: chunk.buffer,
+                size: chunk.size,
+                last_used_frame: chunk.last_used_frame,
+            });
+        }
     }
 
     /// Drops oversized idle chunks and enforces the retained chunk cap.

@@ -1,5 +1,5 @@
 //! GPU mip filtering, independent of a project's shaders and render pipeline.
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 const FILTER: &str = r#"
 @group(0) @binding(0) var source: SOURCE_TYPE<f32>;
