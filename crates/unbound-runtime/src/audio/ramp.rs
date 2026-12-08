@@ -100,6 +100,15 @@ impl ParameterRamp {
     /// ramp transitions across at most two active periods.
     pub(crate) fn advance_by(&mut self, target: f32, frames: u32, mut count: usize) {
         let period = frames.max(1) as usize;
+        if !target.is_finite() {
+            if count > 0 {
+                self.value = target;
+                self.target = target;
+                self.step = f32::NAN;
+                self.position = ((self.position as usize + count) % period) as u32;
+            }
+            return;
+        }
         while count > 0 {
             if self.position == 0 && self.target == target {
                 self.value = target;

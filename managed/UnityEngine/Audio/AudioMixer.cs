@@ -608,15 +608,22 @@ namespace UnityEngine.Audio
             return true;
         }
 
+        /// <summary>Pushes this group to <paramref name="backend"/> unconditionally, clearing
+        /// cached sync state first so a throwing validation never leaves the group marked clean.</summary>
+        internal void ForceSync(AudioBackend backend)
+        {
+            m_HasSyncedState = false;
+            backend.UpdateGroup(this);
+            MarkSynced(backend);
+        }
+
         /// <summary>Pushes this group to <paramref name="backend"/> only when its state changed
         /// since the last successful submission, avoiding per-frame JSON/object allocations.</summary>
         internal void SyncIfDirty(AudioBackend backend)
         {
             if (TryComputeSyncState(backend, out var state) && m_HasSyncedState && m_SyncedState.Equals(state))
                 return;
-            m_HasSyncedState = false;
-            backend.UpdateGroup(this);
-            MarkSynced(backend);
+            ForceSync(backend);
         }
 
         internal void MarkSynced(AudioBackend backend)

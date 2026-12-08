@@ -1341,10 +1341,18 @@ namespace Unbound.Runtime
 
         internal readonly Dictionary<ulong, Dictionary<string, string>> m_GroupEffectKinds = new Dictionary<ulong, Dictionary<string, string>>();
         internal int GroupUpdateCount;
+        internal bool ValidateGroupDsp;
+        internal bool FailNextGroupUpdate;
 
         internal override void UpdateGroup(UnityEngine.Audio.AudioMixerGroup group)
         {
             GroupUpdateCount++;
+            if (FailNextGroupUpdate)
+            {
+                FailNextGroupUpdate = false;
+                throw new InvalidOperationException("Simulated group sync failure");
+            }
+            if (ValidateGroupDsp && group != null) group.DspConfiguration();
             base.UpdateGroup(group);
             if (group != null && group.m_Handle != 0)
             {

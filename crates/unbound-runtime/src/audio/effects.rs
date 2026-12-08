@@ -2003,6 +2003,10 @@ impl Effect {
         }
     }
 
+    pub fn attenuation_peak_gain(&self) -> f32 {
+        self.spec.gain.abs().max(self.gain.abs())
+    }
+
     fn advance_attenuation_only(&mut self, frames: usize, bypass: bool) {
         if self.kind != Some(EffectKind::Attenuation) {
             return;

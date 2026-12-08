@@ -258,9 +258,7 @@ namespace Unbound.Runtime
         {
             if (!s_Groups.Contains(group)) s_Groups.Add(group);
             if (group.m_Mixer != null) Add(group.m_Mixer);
-            var backend = AudioBackend.Current;
-            backend.UpdateGroup(group);
-            group.MarkSynced(backend);
+            group.ForceSync(AudioBackend.Current);
         }
 
         static ulong s_ClipResetEpoch;
