@@ -16,7 +16,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSRange;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLDevice, MTLResourceOptions,
+    MTLDevice, MTLEvent, MTLResourceOptions, MTLSharedEvent,
 };
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -232,6 +232,12 @@ const MAX_GPU_FRAMES_IN_FLIGHT: usize = 2;
 pub(super) struct MetalFrameTiming {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     scratch: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Shared event signaled at the tail of each `wgpu::Queue::submit` in the frame and waited on
+    /// by the frame's closing timing marker so Metal cannot execute the closing blit marker in
+    /// parallel with coalesced render/compute command buffers.
+    completion_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
+    next_event_value: u64,
+    frame_wait_event_value: Option<u64>,
     ring: Arc<MetalGpuTimingRing>,
     next_frame_id: u64,
     frame_prepared: bool,
@@ -259,9 +265,13 @@ impl MetalFrameTiming {
         let raw_queue = unsafe { queue.as_hal::<Metal>() }?.as_raw().retain();
         let scratch =
             raw_device.newBufferWithLength_options(4, MTLResourceOptions::StorageModePrivate)?;
+        let completion_event = raw_device.newSharedEvent();
         Some(Self {
             queue: raw_queue,
             scratch,
+            completion_event,
+            next_event_value: 0,
+            frame_wait_event_value: None,
             ring: Arc::new(MetalGpuTimingRing::new()),
             next_frame_id: 1,
             frame_prepared: false,
@@ -307,14 +317,42 @@ impl MetalFrameTiming {
     where
         I: IntoIterator<Item = wgpu::CommandBuffer>,
     {
+        let stage_signal = |this: &mut Self| -> Option<u64> {
+            let event = this.completion_event.as_ref()?;
+            // SAFETY: Staging a completion signal event on wgpu's Metal queue uses its documented
+            // `add_signal_event` API without mutating command buffer state.
+            let raw_queue = unsafe { queue.as_hal::<Metal>() }?;
+            this.next_event_value = this.next_event_value.wrapping_add(1).max(1);
+            let value = this.next_event_value;
+            raw_queue.add_signal_event(event.clone(), value);
+            Some(value)
+        };
+        let finish_signal = |this: &mut Self, staged: Option<u64>| {
+            if let (Some(value), Some(event)) = (staged, this.completion_event.as_ref()) {
+                // If `queue.submit` returned early before HAL submit, remove the staged signal so
+                // `end_frame` never waits on an unsignaled event.
+                let still_pending = unsafe { queue.as_hal::<Metal>() }
+                    .is_some_and(|raw_queue| raw_queue.remove_signal_event(event));
+                if !still_pending {
+                    this.frame_wait_event_value = Some(value);
+                }
+            }
+        };
+
         if self.frame_had_submission {
-            return queue.submit(commands);
+            let staged = stage_signal(self);
+            let index = queue.submit(commands);
+            finish_signal(self, staged);
+            return index;
         }
         self.ensure_prepared();
         let frame_id = self.next_frame_id;
         autoreleasepool(|_| {
             let Some(start_cb) = self.make_marker() else {
-                return queue.submit(commands);
+                let staged = stage_signal(self);
+                let index = queue.submit(commands);
+                finish_signal(self, staged);
+                return index;
             };
             let pair = self.ring.begin_submission(frame_id);
 
@@ -334,7 +372,9 @@ impl MetalFrameTiming {
             {
                 self.markers_committed += 1;
             }
+            let staged = stage_signal(self);
             let index = queue.submit(commands);
+            finish_signal(self, staged);
             self.frame_pair = Some(pair);
             self.frame_had_submission = true;
             index
@@ -349,9 +389,21 @@ impl MetalFrameTiming {
     pub(super) fn end_frame(&mut self) {
         self.ensure_prepared();
         let frame_id = self.next_frame_id;
+        let wait_event_value = self.frame_wait_event_value.take();
         autoreleasepool(|_| {
             if let Some(pair) = self.frame_pair.take() {
-                if let Some(end_cb) = self.make_marker() {
+                if let Some(end_cb) = self.queue.commandBuffer() {
+                    if let (Some(event), Some(value)) =
+                        (self.completion_event.as_ref(), wait_event_value)
+                    {
+                        let base_event: &ProtocolObject<dyn MTLEvent> =
+                            ProtocolObject::from_ref(&**event);
+                        end_cb.encodeWaitForEvent_value(base_event, value);
+                    }
+                    if let Some(blit) = end_cb.blitCommandEncoder() {
+                        blit.fillBuffer_range_value(&self.scratch, NSRange::new(0, 1), 0);
+                        blit.endEncoding();
+                    }
                     let end_ring = Arc::clone(&self.ring);
                     let end_block =
                         RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
