@@ -1,0 +1,673 @@
+using System;
+using System.Collections.Generic;
+using Unity.Collections;
+using UnityEngine.Rendering;
+using Unbound.Runtime;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Frames")]
+    public class FrameBuilderPoolAndBatchTests
+    {
+        [Fact]
+        public void CommandBuffer_PreservesOrderingReuseMpbIsolationAndZeroSteadyAllocations()
+        {
+            int floatId = Shader.PropertyToID("_PoolTest_TestFloat");
+            int intId = Shader.PropertyToID("_PoolTest_TestInt");
+            int integerId = Shader.PropertyToID("_PoolTest_TestInteger");
+            int vecId = Shader.PropertyToID("_PoolTest_TestVec");
+            int colorId = Shader.PropertyToID("_PoolTest_TestColor");
+            int matId = Shader.PropertyToID("_PoolTest_TestMat");
+            int floatArrId = Shader.PropertyToID("_PoolTest_TestFloatArr");
+            int vecArrId = Shader.PropertyToID("_PoolTest_TestVecArr");
+            int matArrId = Shader.PropertyToID("_PoolTest_TestMatArr");
+            int texId = Shader.PropertyToID("_PoolTest_TestTex");
+            int mpbValId = Shader.PropertyToID("_PoolTest_MpbVal");
+            const string globalKw = "_PoolTest_GLOBAL_KW";
+            const string localKw = "_PoolTest_LOCAL_KW";
+
+            var rt = new RenderTexture(16, 16, 16);
+            rt.Create();
+            var rt2 = new RenderTexture(16, 16, 0);
+            rt2.Create();
+            var mesh = new Mesh
+            {
+                vertices = new[] { Vector3.zero, Vector3.up, Vector3.right },
+                triangles = new[] { 0, 1, 2 },
+            };
+            var shader = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"PoolTest/CmdTest\" { SubShader { Pass { } } }");
+            var material = new Material(shader);
+            var mpb = new MaterialPropertyBlock();
+            var floats = new[] { 1f, 2f, 3f };
+            var vecs = new[] { new Vector4(1, 2, 3, 4), new Vector4(5, 6, 7, 8) };
+            var mats = new[] { Matrix4x4.identity, Matrix4x4.Translate(new Vector3(1, 2, 3)) };
+            var view = Matrix4x4.Translate(new Vector3(0, 0, -5));
+            var proj = Matrix4x4.Perspective(60f, 1f, 0.1f, 100f);
+            var rtId1 = new RenderTargetIdentifier(rt);
+            var rtId2 = new RenderTargetIdentifier(rt2);
+            var gk = GlobalKeyword.Create(globalKw);
+            var lk = new LocalKeyword(shader, localKw);
+
+            var attachments = new NativeArray<AttachmentDescriptor>(1, Allocator.Temp);
+            attachments[0] = new AttachmentDescriptor(rt.graphicsFormat)
+            {
+                loadStoreTarget = rtId1,
+                loadAction = RenderBufferLoadAction.DontCare,
+                storeAction = RenderBufferStoreAction.Store,
+            };
+            var subPasses = new NativeArray<SubPassDescriptor>(1, Allocator.Temp);
+            subPasses[0] = new SubPassDescriptor { colorOutputs = new AttachmentIndexArray(0) };
+
+            using var cb = new CommandBuffer { name = "PoolTestCmd" };
+            try
+            {
+                // Verify ordering, multiple executions without Clear(), and MPB snapshot isolation.
+                cb.SetGlobalFloat(floatId, 1.5f);
+                cb.SetGlobalFloat(floatId, 4.25f);
+                cb.SetGlobalInt(intId, 7);
+                cb.SetGlobalInteger(integerId, 19);
+                cb.SetGlobalVector(vecId, new Vector4(1, 2, 3, 4));
+                cb.SetGlobalColor(colorId, new Color(0.25f, 0.5f, 0.75f, 1f));
+                cb.SetGlobalMatrix(matId, view);
+                cb.EnableKeyword(gk);
+                cb.SetKeyword(material, lk, true);
+                mpb.SetFloat(mpbValId, 99f);
+                cb.DrawMesh(mesh, Matrix4x4.identity, material, 0, 0, mpb);
+                // Mutating MPB after recording must not mutate the recorded snapshot.
+                mpb.SetFloat(mpbValId, -1f);
+
+                int countBefore = cb.CommandCount;
+                int sizeBefore = cb.sizeInBytes;
+                Assert.True(countBefore > 0);
+                Assert.True(sizeBefore > 0);
+
+                // Execute twice without Clear(): second execution must still see recorded state.
+                Graphics.ExecuteCommandBuffer(cb);
+                Assert.Equal(4.25f, Shader.GetGlobalFloat(floatId));
+                Assert.Equal(7, Shader.GetGlobalInt(intId));
+                Assert.Equal(19, Shader.GetGlobalInteger(integerId));
+                Assert.Equal(new Vector4(1, 2, 3, 4), Shader.GetGlobalVector(vecId));
+                Assert.Equal(new Vector4(0.25f, 0.5f, 0.75f, 1f), Shader.GetGlobalVector(colorId));
+                Assert.Equal(view, Shader.GetGlobalMatrix(matId));
+                Assert.True(Shader.IsKeywordEnabled(globalKw));
+                Assert.True(material.IsKeywordEnabled(localKw));
+
+                Shader.SetGlobalFloat(floatId, 0f);
+                Shader.DisableKeyword(globalKw);
+                Graphics.ExecuteCommandBuffer(cb);
+                Assert.Equal(4.25f, Shader.GetGlobalFloat(floatId));
+                Assert.True(Shader.IsKeywordEnabled(globalKw));
+                Assert.Equal(countBefore, cb.CommandCount);
+                Assert.Equal(sizeBefore, cb.sizeInBytes);
+
+                void RecordOnly(float v)
+                {
+                    cb.Clear();
+                    cb.SetGlobalFloat(floatId, v);
+                    cb.SetGlobalInt(intId, 3);
+                    cb.SetGlobalInteger(integerId, 11);
+                    cb.SetGlobalVector(vecId, new Vector4(v, 2f, 3f, 4f));
+                    cb.SetGlobalColor(colorId, Color.red);
+                    cb.SetGlobalMatrix(matId, view);
+                    cb.SetGlobalFloatArray(floatArrId, floats);
+                    cb.SetGlobalVectorArray(vecArrId, vecs);
+                    cb.SetGlobalMatrixArray(matArrId, mats);
+                    cb.SetGlobalTexture(texId, rtId2);
+                    cb.EnableShaderKeyword(globalKw);
+                    cb.DisableShaderKeyword(globalKw);
+                    cb.SetKeyword(gk, true);
+                    cb.SetKeyword(gk, false);
+                    cb.SetKeyword(material, lk, true);
+                    cb.SetKeyword(material, lk, false);
+                    cb.SetRenderTarget(rtId1);
+                    cb.ClearRenderTarget(true, true, Color.black);
+                    cb.SetViewport(new Rect(0, 0, 16, 16));
+                    cb.EnableScissorRect(new Rect(0, 0, 8, 8));
+                    cb.DisableScissorRect();
+                    cb.SetViewProjectionMatrices(view, proj);
+                    cb.SetViewMatrix(view);
+                    cb.SetProjectionMatrix(proj);
+                    cb.SetGlobalDepthBias(1f, 2f);
+                    cb.SetInvertCulling(true);
+                    cb.SetInvertCulling(false);
+                    cb.SetWireframe(false);
+                    cb.SetInstanceMultiplier(1u);
+                    cb.DrawMesh(mesh, Matrix4x4.identity, material, 0, 0, mpb);
+                    cb.Blit(rtId2, rtId1, material, 0);
+                    cb.BeginRenderPass(16, 16, 1, 1, attachments, -1, subPasses);
+                    cb.NextSubPass();
+                    cb.EndRenderPass();
+                }
+
+                void RecordAndExecute(float v)
+                {
+                    RecordOnly(v);
+                    Graphics.ExecuteCommandBuffer(cb);
+                    GfxStream.Flush();
+                }
+
+                // Warm up backing buffers, material sync scratch, and global array pools.
+                RecordAndExecute(1f);
+                RecordAndExecute(2f);
+
+                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 10; i++)
+                    RecordAndExecute(3f + i);
+                long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+
+                Assert.Equal(0L, allocAfter - allocBefore);
+                Assert.Equal(12f, Shader.GetGlobalFloat(floatId));
+            }
+            finally
+            {
+                attachments.Dispose();
+                subPasses.Dispose();
+                Shader.DisableKeyword(globalKw);
+                GfxStream.Flush();
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(shader);
+                Object.DestroyImmediate(mesh);
+                rt.Release();
+                rt2.Release();
+                Object.DestroyImmediate(rt);
+                Object.DestroyImmediate(rt2);
+            }
+        }
+
+        [Fact]
+        public void Material_SyncAllocatesZeroBytesAndInvalidatesOnEveryMutation()
+        {
+            int floatId = Shader.PropertyToID("_PoolTest_MatFloat");
+            int intId = Shader.PropertyToID("_PoolTest_MatInt");
+            int vecId = Shader.PropertyToID("_PoolTest_MatVec");
+            int colorId = Shader.PropertyToID("_PoolTest_MatColor");
+            int matId = Shader.PropertyToID("_PoolTest_MatMatrix");
+            int texId = Shader.PropertyToID("_MainTex");
+            int texStId = Shader.PropertyToID("_MainTex_ST");
+            int bufId = Shader.PropertyToID("_PoolTest_MatBuf");
+            const string kw = "_PoolTest_MAT_KW";
+
+            var shaderA = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"PoolTest/MatA\" { SubShader { Pass { } } }");
+            var shaderB = UnityEditor.ShaderUtil.CreateShaderAsset("Shader \"PoolTest/MatB\" { SubShader { Pass { } } }");
+            var material = new Material(shaderA);
+            var copySrc = new Material(shaderA);
+            var tex1 = new Texture2D(4, 4, TextureFormat.RGBA32, false);
+            var tex2 = new Texture2D(4, 4, TextureFormat.RGBA32, false);
+            var rt = new RenderTexture(8, 8, 16);
+            rt.Create();
+            var buffer = new ComputeBuffer(4, 4);
+
+            try
+            {
+                // Initial population and warmup sync.
+                material.SetFloat(floatId, 1f);
+                material.SetInteger(intId, 2);
+                material.SetVector(vecId, new Vector4(1, 2, 3, 4));
+                material.SetColor(colorId, Color.green);
+                material.SetMatrix(matId, Matrix4x4.identity);
+                material.SetTexture(texId, tex1);
+                material.SetTextureScale(texId, new Vector2(2f, 2f));
+                material.SetTextureOffset(texId, new Vector2(0.5f, 0.25f));
+                material.SetFloatArray("_PoolTest_ArrF", new[] { 1f, 2f });
+                material.SetVectorArray("_PoolTest_ArrV", new[] { Vector4.one });
+                material.SetMatrixArray("_PoolTest_ArrM", new[] { Matrix4x4.identity });
+                material.EnableKeyword(kw);
+                material.Sync();
+                Assert.False(material.m_Dirty);
+
+                // Bit-identical repeats keep m_Dirty == false.
+                material.SetFloat(floatId, 1f);
+                Assert.False(material.m_Dirty);
+                material.SetInteger(intId, 2);
+                Assert.False(material.m_Dirty);
+                material.SetVector(vecId, new Vector4(1, 2, 3, 4));
+                Assert.False(material.m_Dirty);
+                material.SetColor(colorId, Color.green);
+                Assert.False(material.m_Dirty);
+                material.SetMatrix(matId, Matrix4x4.identity);
+                Assert.False(material.m_Dirty);
+                material.SetTexture(texId, tex1);
+                Assert.False(material.m_Dirty);
+                material.SetTextureScale(texId, new Vector2(2f, 2f));
+                Assert.False(material.m_Dirty);
+                material.SetTextureOffset(texId, new Vector2(0.5f, 0.25f));
+                Assert.False(material.m_Dirty);
+                material.SetVector(texStId, new Vector4(2f, 2f, 0.5f, 0.25f));
+                Assert.False(material.m_Dirty);
+                material.EnableKeyword(kw);
+                Assert.False(material.m_Dirty);
+
+                // Every real mutation invalidates m_Dirty.
+                material.SetFloat(floatId, 0f);
+                Assert.True(material.m_Dirty);
+                material.Sync();
+                // IEEE 754 negative zero differs bit-for-bit from +0f.
+                material.SetFloat(floatId, -0f);
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                material.SetInteger(intId, 5);
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                material.SetColor(colorId, Color.blue);
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                material.SetVector(vecId, new Vector4(9, 8, 7, 6));
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                material.SetVector(texStId, new Vector4(3f, 3f, 0f, 0f));
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                material.SetTextureScale(texId, new Vector2(4f, 4f));
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                material.SetTextureOffset(texId, new Vector2(0.1f, 0.2f));
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                material.SetMatrix(matId, Matrix4x4.Translate(Vector3.one));
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                material.SetTexture(texId, tex2);
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                // Recreating a RenderTexture assigns a new native handle; re-setting must invalidate.
+                material.SetTexture(texId, rt);
+                Assert.True(material.m_Dirty);
+                material.Sync();
+                material.SetTexture(texId, rt);
+                Assert.False(material.m_Dirty);
+                rt.Release();
+                rt.Create();
+                material.SetTexture(texId, rt);
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                // Element change on the same RenderTexture must invalidate.
+                material.SetTexture(texId, rt, RenderTextureSubElement.Depth);
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                // SetBuffer must invalidate.
+                material.SetBuffer(bufId, buffer);
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                // DisableKeyword / EnableKeyword must invalidate.
+                material.DisableKeyword(kw);
+                Assert.True(material.m_Dirty);
+                material.Sync();
+                material.EnableKeyword(kw);
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                // CopyPropertiesFromMaterial must invalidate.
+                copySrc.SetFloat(floatId, 42f);
+                material.CopyPropertiesFromMaterial(copySrc);
+                Assert.True(material.m_Dirty);
+                Assert.Equal(42f, material.GetFloat(floatId));
+                material.Sync();
+
+                // renderQueue and shader changes must invalidate.
+                material.renderQueue = 2501;
+                Assert.True(material.m_Dirty);
+                material.Sync();
+                material.shader = shaderB;
+                Assert.True(material.m_Dirty);
+                material.Sync();
+
+                // Zero steady-state allocations for both clean Sync() and dirty Sync().
+                material.SetFloat(floatId, 100f);
+                material.Sync();
+
+                long cleanBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 20; i++) material.Sync();
+                long cleanAfter = GC.GetAllocatedBytesForCurrentThread();
+                Assert.Equal(0L, cleanAfter - cleanBefore);
+
+                long dirtyBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 20; i++)
+                {
+                    material.SetFloat(floatId, 200f + i);
+                    material.SetVector(vecId, new Vector4(i, 1f, 2f, 3f));
+                    material.SetMatrix(matId, Matrix4x4.Translate(new Vector3(i, 0f, 0f)));
+                    material.Sync();
+                }
+                long dirtyAfter = GC.GetAllocatedBytesForCurrentThread();
+                Assert.Equal(0L, dirtyAfter - dirtyBefore);
+            }
+            finally
+            {
+                buffer.Release();
+                rt.Release();
+                Object.DestroyImmediate(rt);
+                Object.DestroyImmediate(tex1);
+                Object.DestroyImmediate(tex2);
+                Object.DestroyImmediate(material);
+                Object.DestroyImmediate(copySrc);
+                Object.DestroyImmediate(shaderA);
+                Object.DestroyImmediate(shaderB);
+            }
+        }
+
+        [Fact]
+        public void Shader_SetGlobalAllocatesZeroBytesInSteadyStateAndCopiesArrays()
+        {
+            int fId = Shader.PropertyToID("_PoolTest_GFloat");
+            int iId = Shader.PropertyToID("_PoolTest_GInt");
+            int vId = Shader.PropertyToID("_PoolTest_GVec");
+            int mId = Shader.PropertyToID("_PoolTest_GMat");
+            int faId = Shader.PropertyToID("_PoolTest_GFArr");
+            int vaId = Shader.PropertyToID("_PoolTest_GVArr");
+            int maId = Shader.PropertyToID("_PoolTest_GMArr");
+
+            var fa = new[] { 1f, 2f, 3f, 4f };
+            var va = new[] { new Vector4(10, 20, 30, 40), new Vector4(50, 60, 70, 80) };
+            var ma = new[] { Matrix4x4.identity, Matrix4x4.Scale(new Vector3(2, 3, 4)) };
+
+            void Push(float x)
+            {
+                Shader.SetGlobalFloat(fId, x);
+                Shader.SetGlobalInteger(iId, (int)x);
+                Shader.SetGlobalVector(vId, new Vector4(x, 1, 2, 3));
+                Shader.SetGlobalMatrix(mId, Matrix4x4.Translate(new Vector3(x, 0, 0)));
+                fa[0] = x;
+                va[0] = new Vector4(x, 20, 30, 40);
+                Shader.SetGlobalFloatArray(faId, fa);
+                Shader.SetGlobalVectorArray(vaId, va);
+                Shader.SetGlobalMatrixArray(maId, ma);
+                GfxStream.Flush();
+            }
+
+            // Warm up boxes and array scratch buffers.
+            Push(1f);
+            Push(2f);
+
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 10; i++) Push(10f + i);
+            long after = GC.GetAllocatedBytesForCurrentThread();
+
+            Assert.Equal(0L, after - before);
+            Assert.Equal(19f, Shader.GetGlobalFloat(fId));
+            Assert.Equal(19, Shader.GetGlobalInteger(iId));
+            Assert.Equal(new Vector4(19f, 20f, 30f, 40f), Shader.GetGlobalVector(vaId));
+
+            // Mutating caller array after SetGlobalVectorArray must not change stored global.
+            va[0] = new Vector4(-999f, 0f, 0f, 0f);
+            Assert.Equal(new Vector4(19f, 20f, 30f, 40f), Shader.GetGlobalVector(vaId));
+        }
+
+        sealed class NestedDrawSource : FrameBuilder.IDrawSource
+        {
+            readonly CullingData m_InnerData;
+            readonly List<ShaderTagId> m_InnerTags;
+            internal bool RanInner;
+            internal Vector3 OuterPositionBeforeInner;
+            internal Vector3 OuterPositionAfterInner;
+
+            internal NestedDrawSource(CullingData innerData, List<ShaderTagId> innerTags)
+            {
+                m_InnerData = innerData;
+                m_InnerTags = innerTags;
+            }
+
+            public void CollectCameraDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
+            {
+                if (RanInner) return;
+                RanInner = true;
+                OuterPositionBeforeInner = camera.Position;
+                var innerDrawing = new DrawingSettings(m_InnerTags[0], new SortingSettings(m_InnerData.Camera)
+                {
+                    cameraPosition = new Vector3(100f, 200f, 300f),
+                });
+                FrameBuilder.DrawRendererList(m_InnerData, innerDrawing, new FilteringSettings(RenderQueueRange.transparent), m_InnerTags);
+                OuterPositionAfterInner = camera.Position;
+            }
+
+            public void CollectOverlayDraws(List<FrameBuilder.DrawItem> into) { }
+        }
+
+        [Fact]
+        public void CameraContextAndRendererListPooling_NestedRendersDoNotAlias()
+        {
+            var camA = new GameObject("CamA").AddComponent<Camera>();
+            var camB = new GameObject("CamB").AddComponent<Camera>();
+            camA.transform.position = new Vector3(1f, 2f, 3f);
+            camB.transform.position = new Vector3(10f, 20f, 30f);
+            camA.cullingMask = 1 << 0;
+            camB.cullingMask = 1 << 2;
+            camA.layerCullDistances = new float[32];
+            camA.layerCullDistances[0] = 25f;
+            camB.layerCullDistances = new float[32];
+            camB.layerCullDistances[2] = 75f;
+
+            var savedSources = new List<FrameBuilder.IDrawSource>(FrameBuilder.Sources);
+            var outerData = new CullingData { Camera = camA };
+            var innerData = new CullingData { Camera = camB };
+            try
+            {
+                // Nested RentContext must return distinct instances with no cross-camera aliasing.
+                FrameBuilder.CameraContext firstRef;
+                using (var outer = FrameBuilder.RentContext(camA))
+                {
+                    firstRef = outer.Context;
+                    Assert.Same(camA, outer.Context.Camera);
+                    Assert.Equal(new Vector3(1f, 2f, 3f), outer.Context.Position);
+                    Assert.Equal(25f, outer.Context.LayerCullDistanceSpan[0]);
+                    using (var inner = FrameBuilder.RentContext(camB))
+                    {
+                        Assert.NotSame(outer.Context, inner.Context);
+                        Assert.Same(camB, inner.Context.Camera);
+                        Assert.Equal(new Vector3(10f, 20f, 30f), inner.Context.Position);
+                        Assert.Equal(75f, inner.Context.LayerCullDistanceSpan[2]);
+                    }
+                    // Outer context must remain untouched after inner scope disposes.
+                    Assert.Same(camA, outer.Context.Camera);
+                    Assert.Equal(new Vector3(1f, 2f, 3f), outer.Context.Position);
+                    Assert.Equal(25f, outer.Context.LayerCullDistanceSpan[0]);
+                }
+
+                // Pool reuses instances and allocates 0 bytes on steady-state rent/return.
+                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 10; i++)
+                {
+                    using var a = FrameBuilder.RentContext(camA);
+                    using var b = FrameBuilder.RentContext(camB);
+                    Assert.NotSame(a.Context, b.Context);
+                }
+                long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+                Assert.Equal(0L, allocAfter - allocBefore);
+
+                // Nested DrawRendererList during collection must not corrupt outer context or scratch.
+                var outerTags = new List<ShaderTagId> { new ShaderTagId("UniversalForward") };
+                var innerTags = new List<ShaderTagId> { new ShaderTagId("ShadowCaster") };
+                var nestedSource = new NestedDrawSource(innerData, innerTags);
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.Add(nestedSource);
+
+                var outerDrawing = new DrawingSettings(outerTags[0], new SortingSettings(camA)
+                {
+                    cameraPosition = new Vector3(5f, 6f, 7f),
+                });
+                FrameBuilder.DrawRendererList(outerData, outerDrawing, new FilteringSettings(RenderQueueRange.opaque), outerTags);
+
+                Assert.True(nestedSource.RanInner);
+                Assert.Equal(new Vector3(5f, 6f, 7f), nestedSource.OuterPositionBeforeInner);
+                Assert.Equal(new Vector3(5f, 6f, 7f), nestedSource.OuterPositionAfterInner);
+
+                // Domain reload cleanup empties pools safely.
+                FrameBuilder.ClearDomainState();
+                using (var fresh = FrameBuilder.RentContext(camA))
+                {
+                    Assert.NotSame(firstRef, fresh.Context);
+                }
+            }
+            finally
+            {
+                outerData.Dispose();
+                innerData.Dispose();
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.AddRange(savedSources);
+                Object.DestroyImmediate(camA.gameObject);
+                Object.DestroyImmediate(camB.gameObject);
+            }
+        }
+
+        [Fact]
+        public void SplitCullContext_MatchesSeesSplitAndAllocatesZeroBytes()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var camera = new GameObject("ShadowCam").AddComponent<Camera>();
+            var sun = new GameObject("Sun").AddComponent<Light>();
+            CullingData data = null;
+            try
+            {
+                sun.type = LightType.Directional;
+                sun.shadows = LightShadows.Hard;
+                sun.transform.rotation = Quaternion.Euler(90f, 0f, 0f);
+                Assert.True(camera.TryGetCullingParameters(out var parameters));
+                parameters.shadowDistance = 50f;
+                var ctx = new ScriptableRenderContext();
+                var results = ctx.Cull(ref parameters);
+                data = results.Data;
+
+                var splits = new NativeArray<ShadowSplitData>(2, Allocator.Temp);
+                var lights = new NativeArray<LightShadowCasterCullingInfo>(1, Allocator.Temp);
+                try
+                {
+                    var s0 = new ShadowSplitData { cullingSphere = new Vector4(0f, 0f, 10f, 10f), shadowCascadeBlendCullingFactor = 1f, cullingPlaneCount = 1 };
+                    s0.SetCullingPlane(0, new Plane(Vector3.right, 5f));
+                    var s1 = new ShadowSplitData { cullingSphere = new Vector4(0f, 0f, 30f, 20f), shadowCascadeBlendCullingFactor = 1f, cullingPlaneCount = 1 };
+                    s1.SetCullingPlane(0, new Plane(Vector3.right, 5f));
+                    splits[0] = s0;
+                    splits[1] = s1;
+                    lights[0] = new LightShadowCasterCullingInfo { splitRange = new RangeInt(0, 2) };
+                    ctx.CullShadowCasters(results, new ShadowCastersCullingInfos { splitBuffer = splits, perLightInfos = lights });
+                }
+                finally
+                {
+                    splits.Dispose();
+                    lights.Dispose();
+                }
+
+                var testBounds = new[]
+                {
+                    new Bounds(new Vector3(0f, 0f, 10f), Vector3.one),
+                    new Bounds(new Vector3(0f, 0f, 25f), Vector3.one),
+                    new Bounds(new Vector3(-20f, 0f, 10f), Vector3.one),
+                    new Bounds(new Vector3(50f, 0f, 50f), Vector3.one),
+                };
+
+                var camForward = ShadowCasterCulling.CameraForward(data);
+                for (int split = 0; split < 2; split++)
+                {
+                    var hoisted = ShadowCasterCulling.SplitCullContext.Create(data, 0, split, default,
+                        sun, data.LayerCullDistancesSnapshot, data.CameraLayerCullSpherical,
+                        data.Parameters.origin, camForward);
+                    foreach (var b in testBounds)
+                    {
+                        bool expected = ShadowCasterCulling.SeesSplit(data, 0, split, b, default, 0, true);
+                        bool actual = hoisted.Sees(in b, 0, true);
+                        Assert.Equal(expected, actual);
+                    }
+                }
+
+                // Warm up frustum storage once, then assert zero allocations on SplitCullContext + LightVisible + CasterBounds.
+                var warm = ShadowCasterCulling.SplitCullContext.Create(data, 0, 0, default,
+                    sun, data.LayerCullDistancesSnapshot, data.CameraLayerCullSpherical,
+                    data.Parameters.origin, camForward);
+                warm.Sees(in testBounds[0], 0, true);
+                ShadowCasterCulling.LightVisible(sun, ref parameters);
+                ShadowCasterCulling.CasterBounds(data, data.Lights[0], out _);
+
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 10; i++)
+                {
+                    var sc = ShadowCasterCulling.SplitCullContext.Create(data, 0, i & 1, default,
+                        sun, data.LayerCullDistancesSnapshot, data.CameraLayerCullSpherical,
+                        data.Parameters.origin, camForward);
+                    for (int j = 0; j < testBounds.Length; j++) sc.Sees(in testBounds[j], 0, true);
+                    ShadowCasterCulling.LightVisible(sun, ref parameters);
+                    ShadowCasterCulling.CasterBounds(data, data.Lights[0], out _);
+                }
+                long after = GC.GetAllocatedBytesForCurrentThread();
+                Assert.Equal(0L, after - before);
+            }
+            finally
+            {
+                data?.Reset();
+                Object.DestroyImmediate(sun.gameObject);
+                Object.DestroyImmediate(camera.gameObject);
+            }
+        }
+
+        [Fact]
+        public void RendererLists_StructEntriesAndPassNamesAllocateZeroBytesInSteadyState()
+        {
+            var cam = new GameObject("RlCam").AddComponent<Camera>();
+            var data = new CullingData { Camera = cam };
+            var tag = new ShaderTagId("UniversalForward");
+            var drawing = new DrawingSettings(tag, new SortingSettings(cam));
+            var filtering = new FilteringSettings(RenderQueueRange.opaque);
+            var passNames = new List<ShaderTagId>(4);
+            var rlParams = new RendererListParams(default, drawing, filtering);
+            var tagValues = new NativeArray<ShaderTagId>(1, Allocator.Temp);
+            var stateBlocks = new NativeArray<RenderStateBlock>(1, Allocator.Temp);
+            tagValues[0] = new ShaderTagId("Opaque");
+            stateBlocks[0] = new RenderStateBlock(RenderStateMask.Depth) { depthState = new DepthState(true, CompareFunction.Less) };
+            rlParams.tagName = new ShaderTagId("RenderType");
+            rlParams.tagValues = tagValues;
+            rlParams.stateBlocks = stateBlocks;
+
+            try
+            {
+                // Warm up s_Lists and s_TaggedPool capacities.
+                for (int i = 0; i < 4; i++)
+                {
+                    RendererLists.Create(rlParams);
+                    RendererLists.Empty();
+                    RendererLists.Skybox(cam);
+                    drawing.FillPassNames(passNames);
+                }
+                RendererLists.EndFrame();
+
+                bool allValid = true;
+                bool allSingle = true;
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int frame = 0; frame < 10; frame++)
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        var rl = RendererLists.Create(rlParams);
+                        allValid &= RendererLists.IsValid(rl);
+                        RendererLists.Empty();
+                        RendererLists.Skybox(cam);
+                        drawing.FillPassNames(passNames);
+                        allSingle &= passNames.Count == 1;
+                    }
+                    RendererLists.EndFrame();
+                }
+                long after = GC.GetAllocatedBytesForCurrentThread();
+                Assert.True(allValid);
+                Assert.True(allSingle);
+                Assert.Equal(0L, after - before);
+            }
+            finally
+            {
+                tagValues.Dispose();
+                stateBlocks.Dispose();
+                RendererLists.EndFrame();
+                data.Dispose();
+                Object.DestroyImmediate(cam.gameObject);
+            }
+        }
+    }
+}
