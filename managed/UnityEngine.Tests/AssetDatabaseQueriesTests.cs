@@ -505,7 +505,7 @@ namespace UnityEngine.Tests
                 }
 
                 // Uninitialized NativeArrays throw ArgumentException("NativeArray is uninitialized", paramName)
-                // before the length check (matching Unity 6000.0 AssetDatabase.bindings.cs).
+                // before the length check (matching Unity 6000.0).
                 {
                     var exBoth = Assert.Throws<ArgumentException>(() => AssetDatabase.InstanceIDsToGUIDs(default, default));
                     Assert.Equal("instanceIDs", exBoth.ParamName);

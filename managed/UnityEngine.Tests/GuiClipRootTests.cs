@@ -130,7 +130,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void AMouseEventsKeyCodeIsItsButtonsAndAWheelEventsItsDirection()
         {
-            // Unity's Event.keyCode (Event.bindings.cs): Mouse0 + button for a mouse event,
+            // Unity 6000.0 Event.keyCode: Mouse0 + button for a mouse event,
             // WheelUp or WheelDown for a wheel event, whatever key code was set.
             Assert.Equal(KeyCode.Mouse0, new Event { type = EventType.MouseMove }.keyCode);
             Assert.Equal(KeyCode.Mouse2, new Event { type = EventType.MouseDown, button = 2, keyCode = KeyCode.A }.keyCode);
