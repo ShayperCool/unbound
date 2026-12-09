@@ -1,0 +1,11 @@
+{
+  "commands": [
+    "python3 tests/projects/vfxclone/run.py gate"
+  ],
+  "summary": "vfxclone: .*",
+  "engine_paths": [
+    "managed/UnityEngine/VFX/",
+    "managed/UnityEngine/Graphics/Renderer.cs",
+    "managed/UnityEngine/Runtime/Instantiation.cs"
+  ]
+}

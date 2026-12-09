@@ -1,0 +1,10 @@
+{"k": "clone/prefab_active", "v": "vfxEnabled=1 renEnabled=1 sortingLayerID=1471039481 sortingLayerName=Objects sortingOrder=95 renderingLayerMask=3 rendererPriority=7 lightProbeUsage=1 reflectionProbeUsage=3 probeAnchor=expected materials=1"}
+{"k": "clone/control_behind", "v": "vfxEnabled=1 renEnabled=1 sortingLayerID=0 sortingLayerName=Default sortingOrder=0 renderingLayerMask=3 rendererPriority=7 lightProbeUsage=1 reflectionProbeUsage=3 probeAnchor=expected materials=1"}
+{"k": "clone/prefab_inactive", "v": "vfxEnabled=1 renEnabled=1 sortingLayerID=1471039481 sortingLayerName=Objects sortingOrder=95 renderingLayerMask=3 rendererPriority=7 lightProbeUsage=1 reflectionProbeUsage=3 probeAnchor=expected materials=1"}
+{"k": "clone/prefab_disabled", "v": "vfxEnabled=0 renEnabled=0 sortingLayerID=1471039481 sortingLayerName=Objects sortingOrder=42 renderingLayerMask=1 rendererPriority=-5 lightProbeUsage=0 reflectionProbeUsage=0 probeAnchor=null materials=1"}
+{"k": "clone/scene_clone", "v": "vfxEnabled=1 renEnabled=1 sortingLayerID=1471039481 sortingLayerName=Objects sortingOrder=5 renderingLayerMask=5 rendererPriority=-3 lightProbeUsage=0 reflectionProbeUsage=1 probeAnchor=expected materials=1"}
+{"k": "clone/scene_ren_off", "v": "vfxEnabled=1 renEnabled=1 sortingLayerID=1471039481 sortingLayerName=Objects sortingOrder=11 renderingLayerMask=1 rendererPriority=0 lightProbeUsage=0 reflectionProbeUsage=0 probeAnchor=null materials=1"}
+{"k": "draw/prefab_front/f008", "v": "alive=4 culled=0 awake=1 sortingLayerID=1471039481 sortingOrder=95 enabled=1 visible=1"}
+{"k": "draw/control_behind/f008", "v": "alive=4 culled=0 awake=1 sortingLayerID=0 sortingOrder=0 enabled=1 visible=1"}
+{"k": "draw/scene_clone_front/f008", "v": "alive=4 culled=0 awake=1 sortingLayerID=1471039481 sortingOrder=5 enabled=1 visible=1"}
+{"k": "complete", "v": true}
