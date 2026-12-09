@@ -970,12 +970,17 @@ class Gate:
         before = checkout_state(self.worktree, ('managed',))
         code = self.step('generated stubs', command, env=env)
         written = checkout_writes(self.worktree, before, ('managed',))
+        generated_dir = self.worktree/GENERATED
+        stray_generated = (
+            sorted(str(p.relative_to(self.worktree)) for p in generated_dir.rglob('*') if p.is_file())
+            if generated_dir.exists() else []
+        )
         if code:
             print(tail(self.log), file=sys.stderr)
             die(5, 'gate failed at generated stubs: gen-stubs failed (does the hand-written code build '
                    f'with -p:UnboundNoStubs=true?); full log: {self.log}')
-        if written:
-            listing = '\n  '.join(written[:20])
+        if written or stray_generated:
+            listing = '\n  '.join((written + stray_generated)[:20])
             die(5, f'gate failed at generated stubs: gen-stubs wrote into the checkout:\n  {listing}\n'
                    f'Generated stubs belong under target/managed-build/generated-stubs/; full log: {self.log}')
 

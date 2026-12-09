@@ -67,12 +67,12 @@ public static class StubGenerationCache
             {
                 return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
-            catch (IOException)
+            catch (IOException ex) when (IsLockContention(ex))
             {
                 if (watch.Elapsed >= timeout)
                 {
                     throw new TimeoutException(
-                        $"Timed out after {timeout.TotalSeconds:0.#}s waiting for stub generation lock '{lockPath}'.");
+                        $"Timed out after {timeout.TotalSeconds:0.#}s waiting for stub generation lock '{lockPath}'.", ex);
                 }
                 if (!loggedWait && watch.ElapsedMilliseconds >= 2000)
                 {
@@ -144,7 +144,7 @@ public static class StubGenerationCache
         FeedString("stamp-version", StampVersion);
         FeedString("stub-format", StubGenerator.FormatVersion);
         FeedString("family", releaseFamily);
-        FeedString("framework-ref", ResolveFrameworkRefIdentity());
+        FeedString("framework-ref", StubBuilder.ResolveFrameworkRefDir(implementation: false));
 
         // Generator implementation (Deterministic=true): hashes StubGenerator, StubEmitter, StubDefaults, etc.
         var apiToolsDll = typeof(StubGenerator).Assembly.Location;
@@ -405,23 +405,54 @@ public static class StubGenerationCache
         return reader.GetGuid(reader.GetModuleDefinition().Mvid);
     }
 
-    static string ResolveFrameworkRefIdentity()
+    /// <summary>Whether every hand-written input file under <paramref name="implSourceDir"/> (and
+    /// sibling build/source-generator inputs) was last modified strictly before
+    /// <paramref name="utcThreshold"/>, confirming a separately compiled no-stubs assembly is not
+    /// older than the current sources.</summary>
+    public static bool SourcesUnchangedSince(string implSourceDir, DateTime utcThreshold)
     {
-        var runtimeDir = RuntimeEnvironment.GetRuntimeDirectory();
-        var dotnetRoot = Path.GetFullPath(Path.Combine(runtimeDir, "../../.."));
-        var packs = Path.Combine(dotnetRoot, "packs", "Microsoft.NETCore.App.Ref");
-        var major = Environment.Version.Major;
-        if (Directory.Exists(packs))
+        if (string.IsNullOrEmpty(implSourceDir) || !Directory.Exists(implSourceDir))
+            return false;
+        var fullSource = Path.GetFullPath(implSourceDir);
+        var managedRoot = Path.GetDirectoryName(fullSource);
+        if (managedRoot != null)
         {
-            var refDir = Directory.GetDirectories(packs)
-                .Where(d => Path.GetFileName(d).StartsWith(major + ".", StringComparison.Ordinal))
-                .OrderBy(d => Version.TryParse(Path.GetFileName(d).Split('-')[0], out var v) ? v : new Version())
-                .Select(d => Path.Combine(d, $"ref/net{major}.0"))
-                .LastOrDefault(Directory.Exists);
-            if (refDir != null)
-                return Path.GetFullPath(refDir);
+            foreach (var buildFile in new[] { "Directory.Build.props", "Directory.Build.targets" })
+            {
+                var path = Path.Combine(managedRoot, buildFile);
+                if (File.Exists(path) && File.GetLastWriteTimeUtc(path) >= utcThreshold)
+                    return false;
+            }
+            var readerFieldsDir = Path.Combine(managedRoot, "Unbound.ReaderFields");
+            if (Directory.Exists(readerFieldsDir))
+            {
+                foreach (var file in EnumerateSourceFiles(readerFieldsDir, new[] { ".cs", ".csproj" }))
+                {
+                    if (File.GetLastWriteTimeUtc(file) >= utcThreshold)
+                        return false;
+                }
+            }
         }
-        return Path.GetFullPath(runtimeDir);
+        foreach (var file in EnumerateSourceFiles(fullSource, new[] { ".cs", ".csproj" }))
+        {
+            if (File.GetLastWriteTimeUtc(file) >= utcThreshold)
+                return false;
+        }
+        return true;
+    }
+
+    static bool IsLockContention(IOException ex)
+    {
+        // Structural IOException subclasses (DirectoryNotFoundException, PathTooLongException, etc.)
+        // are permanent errors, not lock contention.
+        if (ex.GetType() != typeof(IOException))
+            return false;
+        // Windows ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33)
+        int win32 = ex.HResult & 0xFFFF;
+        if ((ex.HResult & unchecked((int)0xFFFF0000)) == unchecked((int)0x80070000) && win32 is 32 or 33)
+            return true;
+        // Unix EAGAIN/EWOULDBLOCK (Linux: 11, macOS: 35) or CLR sharing violation HResults.
+        return ex.HResult is 11 or 35 or unchecked((int)0x80070020) or unchecked((int)0x80070021);
     }
 
     static string SanitizeFileName(string name)

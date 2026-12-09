@@ -29,6 +29,7 @@ static class Program
         string implSourceDir = "";
         string outputDir = "";
         string noStubsDll = "";
+        string? unboundTarget = null;
         string dotnetExe = "dotnet";
         string? unityPath = null;
         bool requireApiReference = IsTruthy(Environment.GetEnvironmentVariable("UNBOUND_REQUIRE_API_REFERENCE"));
@@ -46,6 +47,7 @@ static class Program
                 case "--impl-source-dir": implSourceDir = Next("--impl-source-dir"); break;
                 case "--output-dir": outputDir = Next("--output-dir"); break;
                 case "--nostubs-dll": noStubsDll = Next("--nostubs-dll"); break;
+                case "--unbound-target": unboundTarget = Next("--unbound-target"); break;
                 case "--dotnet": dotnetExe = Next("--dotnet"); break;
                 case "--unity": unityPath = Next("--unity"); break;
                 case "--require-api-reference": requireApiReference = true; break;
@@ -74,7 +76,7 @@ static class Program
             ImplProjectPath = implProject,
             OutputDir = outputDir,
             Log = message => Console.Error.WriteLine($"Unbound.StubGen: {message}"),
-            BuildNoStubsAssembly = () => BuildNoStubs(dotnetExe, implProject, family, noStubsDll),
+            BuildNoStubsAssembly = () => BuildNoStubs(dotnetExe, implProject, family, noStubsDll, unboundTarget),
         });
 
         if (verbose)
@@ -87,7 +89,7 @@ static class Program
         return 0;
     }
 
-    static string BuildNoStubs(string dotnetExe, string implProject, string family, string expectedDll)
+    static string BuildNoStubs(string dotnetExe, string implProject, string family, string expectedDll, string? unboundTarget)
     {
         var psi = new ProcessStartInfo
         {
@@ -106,6 +108,13 @@ static class Program
         psi.ArgumentList.Add("-nr:false");
         psi.ArgumentList.Add("-p:UnboundNoStubs=true");
         psi.ArgumentList.Add($"-p:UnboundStubFamily={family}");
+        if (!string.IsNullOrWhiteSpace(unboundTarget))
+        {
+            var normalized = unboundTarget.EndsWith('/') || unboundTarget.EndsWith('\\')
+                ? unboundTarget
+                : unboundTarget + Path.DirectorySeparatorChar;
+            psi.ArgumentList.Add($"-p:UnboundTarget={normalized}");
+        }
         psi.ArgumentList.Add(implProject);
 
         // Clear MSBuild/Cargo vars that should not leak into the nested no-stubs build.

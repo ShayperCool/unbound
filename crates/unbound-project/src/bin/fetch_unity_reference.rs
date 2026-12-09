@@ -1,7 +1,7 @@
 //! Populates the local cache with a Unity release's canonical Linux Editor API reference
 //! (`Managed/UnityEngine` + `AndroidPlayer`, `LinuxStandaloneSupport`, `iOSSupport` modules) so
 //! build-time stub generation can run on machines without Unity Hub (such as CI runners).
-use anyhow::{Result, bail};
+use anyhow::Result;
 use std::path::Path;
 use unbound_compat::{MeasuredFamily, UnityVersion};
 use unbound_project::{UnityInstall, editor_archive, install};
@@ -14,13 +14,6 @@ fn resolve_release(arg: &str) -> Result<UnityVersion> {
         .map_err(|e| anyhow::anyhow!("invalid Unity release or family '{arg}': {e}"))
 }
 
-fn has_reference_platforms(data: &Path) -> bool {
-    data.ends_with("Editor/Data")
-        && install::API_REFERENCE_PLATFORMS
-            .iter()
-            .all(|platform| data.join("PlaybackEngines").join(platform).is_dir())
-}
-
 fn main() -> Result<()> {
     let arg = std::env::args()
         .nth(1)
@@ -30,17 +23,11 @@ fn main() -> Result<()> {
     if let Ok(explicit) = std::env::var("UNBOUND_UNITY")
         && !explicit.is_empty()
     {
-        let Some(data) = install::data_dir(Path::new(&explicit)) else {
-            bail!("UNBOUND_UNITY ('{explicit}') is not a Unity installation");
-        };
-        if has_reference_platforms(&data) {
-            println!("{}", data.display());
+        let install = UnityInstall::at(Path::new(&explicit), release)?;
+        if install::has_api_reference_platforms(&install.data) {
+            println!("{}", install.data.display());
             return Ok(());
         }
-        let install = UnityInstall {
-            data,
-            version: release,
-        };
         let reference = install.api_reference()?;
         println!(
             "{}",
@@ -56,7 +43,7 @@ fn main() -> Result<()> {
 
     if cfg!(target_os = "linux")
         && let Some(data) = install::installed_data(&release.to_string())
-        && has_reference_platforms(&data)
+        && install::has_api_reference_platforms(&data)
     {
         println!("{}", data.display());
         return Ok(());

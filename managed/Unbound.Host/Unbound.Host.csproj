@@ -8,9 +8,9 @@
     <InternalsVisibleTo Include="UnityEngine.Tests" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../Unbound.ApiTools/Unbound.ApiTools.csproj" />
-    <ProjectReference Include="../Unbound.Compiler/Unbound.Compiler.csproj" />
-    <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
+    <ProjectReference Include="../Unbound.ApiTools/Unbound.ApiTools.csproj" GlobalPropertiesToRemove="OutputPath;OutDir" />
+    <ProjectReference Include="../Unbound.Compiler/Unbound.Compiler.csproj" GlobalPropertiesToRemove="OutputPath;OutDir" />
+    <ProjectReference Include="../UnityEngine/UnityEngine.csproj" GlobalPropertiesToRemove="OutputPath;OutDir" />
     <!-- The math structs' sources built without IL optimization: read as data by WideFloats.EngineMath.cs. -->
     <ProjectReference Include="../Unbound.ScriptMath/Unbound.ScriptMath.csproj" ReferenceOutputAssembly="false" OutputItemType="UnboundScriptMath" />
   </ItemGroup>

@@ -195,11 +195,10 @@ sealed partial class StubBuilder
         OutputKind.DynamicallyLinkedLibrary,
         metadataImportOptions: MetadataImportOptions.All);
 
-    /// <summary>The .NET reference assemblies the implementation is compiled against (the targeting
-    /// pack matching the running runtime), or the runtime's own assemblies when it is absent.</summary>
-    /// <param name="implementation">The running runtime's own assemblies instead (what assemblies
-    /// built against the implementation assemblies, rather than reference assemblies, need).</param>
-    static IEnumerable<MetadataReference> FrameworkReferences(bool implementation = false)
+    /// <summary>The directory of .NET reference assemblies the implementation is compiled against
+    /// (the targeting pack matching the running runtime), or the runtime's own directory when absent
+    /// or when <paramref name="implementation"/> is requested.</summary>
+    internal static string ResolveFrameworkRefDir(bool implementation = false)
     {
         var runtimeDir = RuntimeEnvironment.GetRuntimeDirectory();
         var dotnetRoot = Path.GetFullPath(Path.Combine(runtimeDir, "../../.."));
@@ -214,7 +213,16 @@ sealed partial class StubBuilder
                 .Select(d => Path.Combine(d, $"ref/net{major}.0"))
                 .LastOrDefault(Directory.Exists);
         }
-        var dir = refDir ?? runtimeDir;
+        return Path.GetFullPath(refDir ?? runtimeDir);
+    }
+
+    /// <summary>The .NET reference assemblies the implementation is compiled against (the targeting
+    /// pack matching the running runtime), or the runtime's own assemblies when it is absent.</summary>
+    /// <param name="implementation">The running runtime's own assemblies instead (what assemblies
+    /// built against the implementation assemblies, rather than reference assemblies, need).</param>
+    static IEnumerable<MetadataReference> FrameworkReferences(bool implementation = false)
+    {
+        var dir = ResolveFrameworkRefDir(implementation);
         foreach (var file in Directory.GetFiles(dir, "*.dll").OrderBy(f => f, StringComparer.Ordinal))
         {
             using (var pe = new PEReader(File.OpenRead(file)))

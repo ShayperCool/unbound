@@ -898,6 +898,7 @@ fn build_without_stubs(family: &str) -> Result<NoStubsBuild> {
             "-clp:ErrorsOnly",
         ])
         .arg("-p:UnboundNoStubs=true")
+        .arg("-p:UnboundNoStubsDirName=UnityEngine-nostubs-cli")
         .arg(format!("-p:UnboundStubFamily={family}"))
         // Its own intermediate directory, so the normal build stays incremental.
         .arg(format!(

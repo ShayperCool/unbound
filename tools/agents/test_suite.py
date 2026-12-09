@@ -1238,6 +1238,13 @@ class StubGateTests(unittest.TestCase):
     def test_writes_into_managed_or_tracked_generated_fail(self):
         self.assertEqual(self.run_stubs('echo "// stray" > managed/UnityEngine/Stray.cs'), 5)
         (self.tree/'managed/UnityEngine/Stray.cs').unlink()
+        # Untracked writes into gitignored managed/UnityEngine/Generated/ must also fail.
+        self.assertEqual(
+            self.run_stubs('mkdir -p managed/UnityEngine/Generated/6000.0 && '
+                           'echo "// stray" > managed/UnityEngine/Generated/6000.0/A.g.cs'),
+            5,
+        )
+        shutil.rmtree(self.tree/land.GENERATED)
         tracked = self.tree/land.GENERATED/'6000.0'
         tracked.mkdir(parents=True)
         (tracked/'A.g.cs').write_text('// a\n')

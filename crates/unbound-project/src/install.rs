@@ -34,7 +34,7 @@ impl UnityInstall {
         })
     }
 
-    fn at(path: &Path, version: UnityVersion) -> Result<Self> {
+    pub fn at(path: &Path, version: UnityVersion) -> Result<Self> {
         let mut path = path.to_path_buf();
         if path.file_name().is_some_and(|n| n == "Unity") && path.is_file() {
             path.pop();
@@ -185,7 +185,7 @@ pub struct ApiReference {
     pub platform_modules: Vec<PathBuf>,
 }
 
-fn has_api_reference_platforms(data: &Path) -> bool {
+pub fn has_api_reference_platforms(data: &Path) -> bool {
     data.ends_with("Editor/Data")
         && API_REFERENCE_PLATFORMS
             .iter()

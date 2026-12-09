@@ -349,4 +349,116 @@ namespace UnityEngine
             Directory.Delete(temp, recursive: true);
         }
     }
+
+    [Fact]
+    public void FailedGenerationInvalidatesPreviousStampAndForcesRegeneration()
+    {
+        var temp = TestAssemblies.TempDir();
+        try
+        {
+            var unityDir = Path.Combine(temp, "unity");
+            TestAssemblies.Compile(unityDir, "UnityEngine.CoreModule", @"
+namespace UnityEngine
+{
+    public class Sample { public int Value() => 0; }
+}");
+            var sourceDir = Path.Combine(temp, "managed", "UnityEngine");
+            var outputDir = Path.Combine(temp, "generated", "6000.0");
+            var implBinDir = Path.Combine(temp, "nostubs");
+            var sampleSource = Path.Combine(sourceDir, "Sample.cs");
+            Touch(sampleSource, "namespace UnityEngine { public partial class Sample { } }");
+
+            bool failBuild = false;
+            int buildCalls = 0;
+            var options = new StubGenerationCache.EnsureOptions
+            {
+                ReleaseFamily = "test-family",
+                UnityManagedEngineDir = unityDir,
+                ImplSourceDir = sourceDir,
+                OutputDir = outputDir,
+                BuildNoStubsAssembly = () =>
+                {
+                    buildCalls++;
+                    if (failBuild)
+                        throw new InvalidOperationException("simulated no-stubs build failure");
+                    return TestAssemblies.Compile(implBinDir, "UnityEngine.CoreModule", File.ReadAllText(sampleSource));
+                },
+            };
+
+            var ok = StubGenerationCache.EnsureGenerated(options);
+            Assert.False(ok.CacheHit);
+            Assert.True(File.Exists(Path.Combine(outputDir, StubGenerationCache.StampFileName)));
+
+            // Edit source and fail the next regeneration: the previous stamp must be removed.
+            File.WriteAllText(sampleSource, "namespace UnityEngine { public partial class Sample { public int Extra() => 1; } }");
+            failBuild = true;
+            Assert.Throws<InvalidOperationException>(() => StubGenerationCache.EnsureGenerated(options));
+            Assert.False(File.Exists(Path.Combine(outputDir, StubGenerationCache.StampFileName)));
+
+            // Even if the source is reverted back to the original content, the missing stamp forces regeneration.
+            File.WriteAllText(sampleSource, "namespace UnityEngine { public partial class Sample { } }");
+            failBuild = false;
+            var afterRecovery = StubGenerationCache.EnsureGenerated(options);
+            Assert.False(afterRecovery.CacheHit);
+            Assert.Equal(3, buildCalls);
+            Assert.True(File.Exists(Path.Combine(outputDir, StubGenerationCache.StampFileName)));
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void UnityAssemblyMvidChangeInvalidatesInputKey()
+    {
+        var temp = TestAssemblies.TempDir();
+        try
+        {
+            var unityDir = Path.Combine(temp, "unity");
+            var sourceDir = Path.Combine(temp, "managed", "UnityEngine");
+            Touch(Path.Combine(sourceDir, "Empty.cs"), "namespace UnityEngine { }");
+
+            TestAssemblies.Compile(unityDir, "UnityEngine.CoreModule",
+                "namespace UnityEngine { public class Alpha { public int V() => 1; } }");
+            var key1 = StubGenerationCache.ComputeInputKey("test-family", unityDir, null, sourceDir);
+
+            // Recompiling produces a different module version id (MVID) even with identical length/mtime.
+            var dllPath = Path.Combine(unityDir, "UnityEngine.CoreModule.dll");
+            var originalMtime = File.GetLastWriteTimeUtc(dllPath);
+            TestAssemblies.Compile(unityDir, "UnityEngine.CoreModule",
+                "namespace UnityEngine { public class Alpha { public int V() => 2; } }");
+            File.SetLastWriteTimeUtc(dllPath, originalMtime);
+            var key2 = StubGenerationCache.ComputeInputKey("test-family", unityDir, null, sourceDir);
+
+            Assert.NotEqual(key1, key2);
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AcquireLockFailsImmediatelyOnNonContentionIOError()
+    {
+        var temp = TestAssemblies.TempDir();
+        try
+        {
+            var outputDir = Path.Combine(temp, "generated", "6000.0");
+            var lockCollisionDir = Path.Combine(temp, "generated", ".stubgen-6000.0.lock");
+            Directory.CreateDirectory(lockCollisionDir);
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            Assert.ThrowsAny<Exception>(() =>
+                StubGenerationCache.AcquireLock(outputDir, TimeSpan.FromSeconds(30)));
+            watch.Stop();
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5),
+                $"Expected immediate failure on non-contention lock error, took {watch.Elapsed}");
+        }
+        finally
+        {
+            Directory.Delete(temp, recursive: true);
+        }
+    }
 }

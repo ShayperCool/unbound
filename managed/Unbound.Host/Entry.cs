@@ -96,11 +96,19 @@ public static unsafe class Entry
                     ?? throw new ArgumentException("empty gen-stubs request");
                 using var _ = StubGenerationCache.AcquireLock(stubs.OutputDir, TimeSpan.FromMinutes(10));
                 StubGenerationCache.InvalidateStamp(stubs.OutputDir);
+                string? keyBefore = !string.IsNullOrEmpty(stubs.ImplSourceDir)
+                    ? StubGenerationCache.ComputeInputKey(stubs.ReleaseFamily, stubs.UnityManagedEngineDir, stubs.PlatformModules, stubs.ImplSourceDir)
+                    : null;
                 var report = StubGenerator.Generate(stubs.UnityManagedEngineDir, stubs.ImplAssembly, stubs.OutputDir, stubs.ImplSourceDir, stubs.PlatformModules, releaseFamily: stubs.ReleaseFamily);
-                if (report.Errors.Count == 0 && !string.IsNullOrEmpty(stubs.ImplSourceDir))
+                if (report.Errors.Count == 0
+                    && keyBefore != null
+                    && !string.IsNullOrEmpty(stubs.ImplSourceDir)
+                    && System.IO.File.Exists(stubs.ImplAssembly)
+                    && StubGenerationCache.SourcesUnchangedSince(stubs.ImplSourceDir, System.IO.File.GetLastWriteTimeUtc(stubs.ImplAssembly)))
                 {
-                    var key = StubGenerationCache.ComputeInputKey(stubs.ReleaseFamily, stubs.UnityManagedEngineDir, stubs.PlatformModules, stubs.ImplSourceDir);
-                    StubGenerationCache.WriteStamp(stubs.OutputDir, key);
+                    var keyAfter = StubGenerationCache.ComputeInputKey(stubs.ReleaseFamily, stubs.UnityManagedEngineDir, stubs.PlatformModules, stubs.ImplSourceDir);
+                    if (string.Equals(keyBefore, keyAfter, StringComparison.Ordinal))
+                        StubGenerationCache.WriteStamp(stubs.OutputDir, keyAfter);
                 }
                 return JsonSerializer.Serialize(report, Json);
             }

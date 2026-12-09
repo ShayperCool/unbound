@@ -37,7 +37,8 @@
                       Private="false"
                       ExcludeAssets="all"
                       OutputItemType="UnboundStubGen"
-                      RemoveProperties="OutputPath;OutDir"
+                      SetConfiguration="Configuration=Release"
+                      GlobalPropertiesToRemove="OutputPath;OutDir"
                       Condition="'$(UnboundNoStubs)' != 'true'" />
   </ItemGroup>
 
@@ -51,7 +52,7 @@
     </PropertyGroup>
     <Error Condition="'$(_UnboundStubGenDll)' == ''"
            Text="Unbound.StubGen output assembly was not resolved before UnboundGenerateStubs." />
-    <Exec Command="&quot;$(_UnboundDotnet)&quot; &quot;$(_UnboundStubGenDll)&quot; --family &quot;$(UnboundStubFamily)&quot; --impl-project &quot;$(MSBuildProjectFullPath)&quot; --impl-source-dir &quot;$(MSBuildProjectDirectory)&quot; --output-dir &quot;$(UnboundGeneratedStubsDir)&quot; --nostubs-dll &quot;$(UnboundNoStubsAssembly)&quot; --dotnet &quot;$(_UnboundDotnet)&quot;"
+    <Exec Command="&quot;$(_UnboundDotnet)&quot; &quot;$(_UnboundStubGenDll)&quot; --family &quot;$(UnboundStubFamily)&quot; --impl-project &quot;$(MSBuildProjectFullPath)&quot; --impl-source-dir &quot;$(MSBuildProjectDirectory)&quot; --output-dir &quot;$(UnboundGeneratedStubsDir)&quot; --nostubs-dll &quot;$(UnboundNoStubsAssembly)&quot; --unbound-target &quot;$(UnboundTarget)&quot; --dotnet &quot;$(_UnboundDotnet)&quot;"
           StandardOutputImportance="normal"
           StandardErrorImportance="high" />
   </Target>
