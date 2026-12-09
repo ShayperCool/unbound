@@ -36,7 +36,9 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 }
 
 pub struct AndroidRenderer {
-    surface: wgpu::Surface<'static>,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -120,7 +122,9 @@ impl AndroidRenderer {
 
         let [r, g, b, a] = manifest.clear_color;
         Ok(Self {
-            surface,
+            instance,
+            adapter,
+            surface: Some(surface),
             device,
             queue,
             config,
@@ -134,6 +138,43 @@ impl AndroidRenderer {
         })
     }
 
+    /// Drops the active `ANativeWindow`-backed `wgpu::Surface` on `onPause` / surface loss
+    /// while preserving `wgpu::Device`, `Queue`, and native plugin `VkDevice` handles.
+    pub fn suspend_surface(&mut self) {
+        if self.surface.is_some() {
+            plugins::notify_before_reset();
+            self.surface = None;
+        }
+    }
+
+    /// Recreates the `wgpu::Surface` after `onResume` (e.g. returning from a full-screen ad or
+    /// billing Activity) on the existing `wgpu::Instance` and `Device`.
+    pub fn recreate_surface(&mut self, window: Arc<Window>) -> Result<()> {
+        let surface = self
+            .instance
+            .create_surface(window.clone())
+            .context("recreating Android wgpu surface after resume")?;
+        let size = window.inner_size();
+        self.config.width = size.width.max(1);
+        self.config.height = size.height.max(1);
+        let caps = surface.get_capabilities(&self.adapter);
+        if !caps.formats.is_empty() && !caps.formats.contains(&self.config.format) {
+            self.config.format = caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| f.is_srgb())
+                .unwrap_or(caps.formats[0]);
+        }
+        if !caps.alpha_modes.is_empty() && !caps.alpha_modes.contains(&self.config.alpha_mode) {
+            self.config.alpha_mode = caps.alpha_modes[0];
+        }
+        surface.configure(&self.device, &self.config);
+        self.surface = Some(surface);
+        plugins::notify_after_reset();
+        Ok(())
+    }
+
     pub fn backend(&self) -> wgpu::Backend {
         self.backend
     }
@@ -144,15 +185,20 @@ impl AndroidRenderer {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
     }
 
     pub fn render_frame(&mut self) -> Result<()> {
-        let output = match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else {
+            return Ok(());
+        };
+        let output = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
+                surface.configure(&self.device, &self.config);
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Timeout => {

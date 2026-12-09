@@ -594,8 +594,22 @@ namespace UnityEngine
 
         public static IntPtr CreateJavaRunnable(AndroidJavaRunnable jrunnable) => CreateJavaProxy(new AndroidJavaRunnableProxy(jrunnable));
 
-        public static IntPtr CreateJavaProxy(AndroidJavaProxy proxy) =>
-            AndroidReflection.NewProxyInstance(IntPtr.Zero, IntPtr.Zero, proxy.javaInterface.GetRawClass());
+        public static IntPtr CreateJavaProxy(AndroidJavaProxy proxy)
+        {
+            if (proxy == null) return IntPtr.Zero;
+            if (!AndroidBridge.IsActive)
+                return AndroidReflection.NewProxyInstance(IntPtr.Zero, IntPtr.Zero, proxy.javaInterface.GetRawClass());
+            long handle = AndroidProxyRegistry.Register(proxy);
+            IntPtr localProxy = AndroidReflection.NewProxyInstance(IntPtr.Zero, (IntPtr)handle, proxy.javaInterface.GetRawClass());
+            if (localProxy == IntPtr.Zero)
+            {
+                AndroidProxyRegistry.Release(handle);
+                return IntPtr.Zero;
+            }
+            IntPtr weakProxy = AndroidJNI.NewWeakGlobalRef(localProxy);
+            AndroidJNI.DeleteLocalRef(localProxy);
+            return weakProxy;
+        }
 
         public static IntPtr ConvertToJNIArray(Array array) => IntPtr.Zero;
 
@@ -737,6 +751,7 @@ namespace UnityEngine
         public static IntPtr GetFieldMember(IntPtr jclass, string fieldName, string signature, bool isStatic) => IntPtr.Zero;
         public static IntPtr GetFieldClass(IntPtr field) => IntPtr.Zero;
         public static string GetFieldSignature(IntPtr field) => null;
-        public static IntPtr NewProxyInstance(IntPtr player, IntPtr delegateHandle, IntPtr interfaze) => IntPtr.Zero;
+        public static IntPtr NewProxyInstance(IntPtr player, IntPtr delegateHandle, IntPtr interfaze) =>
+            AndroidBridge.IsActive ? AndroidBridge.NewProxyInstance(delegateHandle.ToInt64(), interfaze) : IntPtr.Zero;
     }
 }
