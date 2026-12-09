@@ -308,9 +308,57 @@ fn estimate_pcm_bytes(pcm: &PreparedClipPcm) -> usize {
     }
 }
 
+/// Whether a YAML line ending before `guid:` is PrefabInstance structural metadata (`m_SourcePrefab`,
+/// `m_CorrespondingSourceObject`, `m_PrefabInstance`, `m_PrefabAsset`, `target`,
+/// `targetCorrespondingSourceObject`). Prefabs referenced only through these metadata lines are
+/// expanded inline by `unbound-scene` and never loaded as standalone managed `LoadedFile` assets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuidRefKind {
+    Direct,
+    SourcePrefab,
+    PrefabMeta,
+}
+
+fn classify_guid_line(bytes: &[u8], guid_pos: usize) -> GuidRefKind {
+    let mut line_start = guid_pos;
+    while line_start > 0 && bytes[line_start - 1] != b'\n' && bytes[line_start - 1] != b'\r' {
+        line_start -= 1;
+    }
+    let mut p = line_start;
+    while p < guid_pos && (bytes[p] == b' ' || bytes[p] == b'\t') {
+        p += 1;
+    }
+    if p + 1 < guid_pos && bytes[p] == b'-' && (bytes[p + 1] == b' ' || bytes[p + 1] == b'\t') {
+        p += 1;
+        while p < guid_pos && (bytes[p] == b' ' || bytes[p] == b'\t') {
+            p += 1;
+        }
+    }
+    let prefix = &bytes[p..guid_pos];
+    if prefix.starts_with(b"m_SourcePrefab:") {
+        GuidRefKind::SourcePrefab
+    } else if prefix.starts_with(b"m_CorrespondingSourceObject:")
+        || prefix.starts_with(b"m_PrefabInstance:")
+        || prefix.starts_with(b"m_PrefabAsset:")
+        || prefix.starts_with(b"target:")
+        || prefix.starts_with(b"targetCorrespondingSourceObject:")
+    {
+        GuidRefKind::PrefabMeta
+    } else {
+        GuidRefKind::Direct
+    }
+}
+
 /// Scans raw Unity YAML bytes for `guid: <32-hex>` references, appending newly discovered GUIDs to
-/// `out` and recording them in `seen`.
-pub(crate) fn scan_yaml_guids(bytes: &[u8], seen: &mut HashSet<Guid>, out: &mut Vec<Guid>) {
+/// `out` and recording them in `seen`. Also records GUIDs referenced outside PrefabInstance metadata
+/// in `direct` and `m_SourcePrefab:` targets in `source_prefabs`.
+fn scan_yaml_guids_classified(
+    bytes: &[u8],
+    seen: &mut HashSet<Guid>,
+    out: &mut Vec<Guid>,
+    direct: &mut HashSet<Guid>,
+    source_prefabs: &mut HashSet<Guid>,
+) {
     let mut i = 0;
     let len = bytes.len();
     while i + 5 < len {
@@ -331,9 +379,19 @@ pub(crate) fn scan_yaml_guids(bytes: &[u8], seen: &mut HashSet<Guid>, out: &mut 
                 && let Ok(text) = std::str::from_utf8(&bytes[j..j + 32])
                 && let Some(guid) = Guid::parse(text)
                 && guid.0 != 0
-                && seen.insert(guid)
             {
-                out.push(guid);
+                if seen.insert(guid) {
+                    out.push(guid);
+                }
+                match classify_guid_line(bytes, i) {
+                    GuidRefKind::Direct => {
+                        direct.insert(guid);
+                    }
+                    GuidRefKind::SourcePrefab => {
+                        source_prefabs.insert(guid);
+                    }
+                    GuidRefKind::PrefabMeta => {}
+                }
             }
             i = j + 32;
         } else {
@@ -342,12 +400,22 @@ pub(crate) fn scan_yaml_guids(bytes: &[u8], seen: &mut HashSet<Guid>, out: &mut 
     }
 }
 
-/// Returns whether a file extension is a Unity YAML asset whose text may reference other assets
-/// (prefabs, materials, ScriptableObjects, animation controllers/clips, timelines, etc.).
+/// Scans raw Unity YAML bytes for `guid: <32-hex>` references, appending newly discovered GUIDs to
+/// `out` and recording them in `seen`.
+#[cfg(test)]
+pub(crate) fn scan_yaml_guids(bytes: &[u8], seen: &mut HashSet<Guid>, out: &mut Vec<Guid>) {
+    let mut direct = HashSet::new();
+    let mut source_prefabs = HashSet::new();
+    scan_yaml_guids_classified(bytes, seen, out, &mut direct, &mut source_prefabs);
+}
+
+/// Returns whether a dependency file extension is a Unity YAML asset whose text may reference other
+/// assets that load with the scene (prefabs, materials, ScriptableObjects, controllers, animations,
+/// timelines, etc.). Other `.unity` files referenced from a scene or asset are `SceneAsset` metadata
+/// placeholders and are never walked transitively.
 pub(crate) fn is_scannable_yaml_extension(file: &Path) -> bool {
     file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        e.eq_ignore_ascii_case("unity")
-            || e.eq_ignore_ascii_case("prefab")
+        e.eq_ignore_ascii_case("prefab")
             || e.eq_ignore_ascii_case("mat")
             || e.eq_ignore_ascii_case("asset")
             || e.eq_ignore_ascii_case("controller")
@@ -368,13 +436,26 @@ pub(crate) fn looks_like_yaml_prefix(bytes: &[u8]) -> bool {
     trimmed.starts_with(b"%YAML")
 }
 
+/// Transitive GUID discovery result for a scene file.
+pub(crate) struct DiscoveredGuids {
+    /// All transitively reachable GUIDs (including `PrefabInstance` links, used for native prefetch).
+    pub(crate) all: Vec<Guid>,
+    /// GUIDs referenced outside `PrefabInstance` structural metadata (used to decide which prefabs
+    /// are actually loaded as managed `LoadedFile` assets rather than expanded inline).
+    pub(crate) direct: HashSet<Guid>,
+    /// GUIDs appearing on `m_SourcePrefab:` lines (prefab sources expanded during scene flattening).
+    pub(crate) source_prefabs: HashSet<Guid>,
+}
+
 /// Discovers transitive external asset GUIDs reachable from `root_file` via YAML `guid:` links.
 pub(crate) fn discover_referenced_guids(
     root_file: &Path,
     locate: impl Fn(Guid) -> Option<PathBuf>,
-) -> Vec<Guid> {
+) -> DiscoveredGuids {
     let mut seen_guids = HashSet::new();
     let mut discovered = Vec::new();
+    let mut direct = HashSet::new();
+    let mut source_prefabs = HashSet::new();
     let mut queue = VecDeque::new();
     let mut scanned_files = 0usize;
     queue.push_back((root_file.to_path_buf(), 0usize));
@@ -398,7 +479,13 @@ pub(crate) fn discover_referenced_guids(
         }
         scanned_files += 1;
         batch.clear();
-        scan_yaml_guids(&bytes, &mut seen_guids, &mut batch);
+        scan_yaml_guids_classified(
+            &bytes,
+            &mut seen_guids,
+            &mut batch,
+            &mut direct,
+            &mut source_prefabs,
+        );
         for &g in &batch {
             discovered.push(g);
             if depth < MAX_SCAN_DEPTH
@@ -409,7 +496,11 @@ pub(crate) fn discover_referenced_guids(
             }
         }
     }
-    discovered
+    DiscoveredGuids {
+        all: discovered,
+        direct,
+        source_prefabs,
+    }
 }
 
 #[cfg(test)]
@@ -571,11 +662,91 @@ mod tests {
         .collect();
 
         let found = discover_referenced_guids(&scene, |g| map.get(&g).cloned());
-        assert!(found.contains(&prefab_g));
-        assert!(found.contains(&mat_g));
-        assert!(found.contains(&tex_g));
-        assert!(found.contains(&bin_g));
-        assert!(!found.contains(&hidden_g));
+        assert!(found.all.contains(&prefab_g));
+        assert!(found.all.contains(&mat_g));
+        assert!(found.all.contains(&tex_g));
+        assert!(found.all.contains(&bin_g));
+        assert!(!found.all.contains(&hidden_g));
+        assert!(found.direct.contains(&prefab_g));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_referenced_guids_does_not_recurse_into_other_scenes_and_classifies_prefab_refs() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-prefetch-classify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let other_scene_g = Guid::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let other_only_tex_g = Guid::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
+        let inst_prefab_g = Guid::parse("cccccccccccccccccccccccccccccccc").unwrap();
+        let field_prefab_g = Guid::parse("dddddddddddddddddddddddddddddddd").unwrap();
+        let inst_tex_g = Guid::parse("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap();
+
+        let root_scene = dir.join("Game.unity");
+        let other_scene = dir.join("Menu.unity");
+        let inst_prefab = dir.join("Placed.prefab");
+        let field_prefab = dir.join("Bullet.prefab");
+        let inst_tex = dir.join("Placed.png");
+        let other_tex = dir.join("MenuOnly.png");
+
+        std::fs::write(
+            &root_scene,
+            format!(
+                "%YAML 1.1\n\
+                 m_NextScene: {{fileID: 102900000, guid: {other_scene_g}, type: 3}}\n\
+                 m_Modification:\n\
+                   m_Modifications:\n\
+                   - target: {{fileID: 123, guid: {inst_prefab_g}, type: 3}}\n\
+                 m_SourcePrefab: {{fileID: 100100000, guid: {inst_prefab_g}, type: 3}}\n\
+                 m_CorrespondingSourceObject: {{fileID: 123, guid: {inst_prefab_g}, type: 3}}\n\
+                 m_BulletPrefab: {{fileID: 100100000, guid: {field_prefab_g}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &other_scene,
+            format!("%YAML 1.1\nm_Tex: {{fileID: 2800000, guid: {other_only_tex_g}, type: 3}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &inst_prefab,
+            format!("%YAML 1.1\nm_Tex: {{fileID: 2800000, guid: {inst_tex_g}, type: 3}}\n"),
+        )
+        .unwrap();
+        std::fs::write(&field_prefab, "%YAML 1.1\n").unwrap();
+        std::fs::write(&inst_tex, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&other_tex, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let map: HashMap<Guid, PathBuf> = [
+            (other_scene_g, other_scene),
+            (other_only_tex_g, other_tex),
+            (inst_prefab_g, inst_prefab),
+            (field_prefab_g, field_prefab),
+            (inst_tex_g, inst_tex),
+        ]
+        .into_iter()
+        .collect();
+
+        let found = discover_referenced_guids(&root_scene, |g| map.get(&g).cloned());
+        // Other scene GUID is seen as a SceneAsset, but its contents are NOT traversed.
+        assert!(found.all.contains(&other_scene_g));
+        assert!(!found.all.contains(&other_only_tex_g));
+        // Placed PrefabInstance is traversed for its textures and recorded in source_prefabs,
+        // but is NOT in direct (so managed preload skips loading it as a standalone PrefabAsset).
+        assert!(found.all.contains(&inst_prefab_g));
+        assert!(found.all.contains(&inst_tex_g));
+        assert!(found.source_prefabs.contains(&inst_prefab_g));
+        assert!(!found.direct.contains(&inst_prefab_g));
+        // Field-referenced prefab IS in direct.
+        assert!(found.direct.contains(&field_prefab_g));
+        assert!(!found.source_prefabs.contains(&field_prefab_g));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -600,8 +600,13 @@ namespace UnityEngine.SceneManagement
             List<YDocument> documents = null;
             ulong prefetchGen = 0;
             string[] preloadGuids = null;
+            string[] warmPrefabs = null;
+            int warmIndex = 0;
             int preloadIndex = 0;
             List<LoadedFile> pinnedAssets = null;
+            List<YDocument> prefetchedDocuments = null;
+            bool triedOffMainDocs = false;
+            System.Threading.Tasks.Task<List<YDocument>> bgDocsTask = null;
             int prefetchStarted = 0;
             int prefetchEpoch = System.Threading.Volatile.Read(ref s_PrefetchEpoch);
             string prefetchKey = data.LoadKey ?? data.Path;
@@ -617,15 +622,28 @@ namespace UnityEngine.SceneManagement
                 if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch) return;
                 var result = Unbound.Runtime.Native.PrefetchSceneAssets(prefetchKey);
                 System.Threading.Volatile.Write(ref preloadGuids, result.Guids);
+                System.Threading.Volatile.Write(ref warmPrefabs, result.WarmPrefabs);
                 System.Threading.Volatile.Write(ref prefetchGen, result.Generation);
-                if (result.Generation != 0 && System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch
-                    && Unbound.Runtime.Native.IsReady)
-                    Unbound.Runtime.Native.ClearScenePrefetch(result.Generation);
+                if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch)
+                {
+                    if (result.Generation != 0 && Unbound.Runtime.Native.IsReady)
+                        Unbound.Runtime.Native.ClearScenePrefetch(result.Generation);
+                    return;
+                }
+                if (async && (result.WarmPrefabs == null || result.WarmPrefabs.Length == 0))
+                {
+                    System.Threading.Volatile.Write(ref triedOffMainDocs, true);
+                    var decoded = Unbound.Runtime.Native.TryLoadDocumentsOffMain(prefetchKey);
+                    if (decoded != null && System.Threading.Volatile.Read(ref s_PrefetchEpoch) == prefetchEpoch)
+                        System.Threading.Volatile.Write(ref prefetchedDocuments, decoded);
+                }
             }
             void CleanupPrefetch()
             {
                 pinnedAssets?.Clear();
                 pinnedAssets = null;
+                System.Threading.Volatile.Write(ref prefetchedDocuments, null);
+                bgDocsTask = null;
                 ulong gen = (ulong)System.Threading.Interlocked.Exchange(ref prefetchGen, 0UL);
                 if (gen != 0 && Unbound.Runtime.Native.IsReady)
                     Unbound.Runtime.Native.ClearScenePrefetch(gen);
@@ -636,26 +654,65 @@ namespace UnityEngine.SceneManagement
             Func<double, Func<double>, float?> stepPreload = (async && canPrefetch)
                 ? (budgetMs, clock) =>
                 {
-                    var guids = System.Threading.Volatile.Read(ref preloadGuids);
-                    if (guids == null || preloadIndex >= guids.Length) return null;
                     double start = clock();
-                    int loadedThisStep = 0;
-                    while (preloadIndex < guids.Length)
+                    var warms = System.Threading.Volatile.Read(ref warmPrefabs);
+                    if (warms != null && warmIndex < warms.Length)
                     {
-                        string guid = guids[preloadIndex++];
-                        if (string.IsNullOrEmpty(guid) || AssetDatabaseRuntime.IsFileLoaded(guid)) continue;
-                        try
+                        int warmedThisStep = 0;
+                        while (warmIndex < warms.Length)
                         {
-                            var loaded = AssetDatabaseRuntime.LoadFile(guid);
-                            if (loaded != null) (pinnedAssets ??= new List<LoadedFile>()).Add(loaded);
+                            string guid = warms[warmIndex++];
+                            if (!string.IsNullOrEmpty(guid))
+                                Unbound.Runtime.Native.WarmPrefab(guid);
+                            warmedThisStep++;
+                            if (warmedThisStep > 0 && warmIndex < warms.Length && (clock() - start) >= budgetMs)
+                                return 0.12f;
                         }
-                        catch (Exception e)
+                    }
+                    if (!System.Threading.Volatile.Read(ref triedOffMainDocs)
+                        && System.Threading.Volatile.Read(ref prefetchedDocuments) == null
+                        && bgDocsTask == null
+                        && System.Threading.Volatile.Read(ref s_PrefetchEpoch) == prefetchEpoch)
+                    {
+                        System.Threading.Volatile.Write(ref triedOffMainDocs, true);
+                        bgDocsTask = System.Threading.Tasks.Task.Run(() =>
+                            System.Threading.Volatile.Read(ref s_PrefetchEpoch) == prefetchEpoch
+                                ? Unbound.Runtime.Native.TryLoadDocumentsOffMain(prefetchKey)
+                                : null);
+                    }
+                    var guids = System.Threading.Volatile.Read(ref preloadGuids);
+                    if (guids != null && preloadIndex < guids.Length)
+                    {
+                        int loadedThisStep = 0;
+                        while (preloadIndex < guids.Length)
                         {
-                            Debug.LogException(e);
+                            string guid = guids[preloadIndex++];
+                            if (string.IsNullOrEmpty(guid) || AssetDatabaseRuntime.IsFileLoaded(guid)) continue;
+                            try
+                            {
+                                var loaded = AssetDatabaseRuntime.LoadFile(guid);
+                                if (loaded != null) (pinnedAssets ??= new List<LoadedFile>()).Add(loaded);
+                            }
+                            catch (Exception e)
+                            {
+                                Debug.LogException(e);
+                            }
+                            loadedThisStep++;
+                            if (loadedThisStep > 0 && preloadIndex < guids.Length && (clock() - start) >= budgetMs)
+                                return 0.15f + 0.70f * ((float)preloadIndex / guids.Length);
                         }
-                        loadedThisStep++;
-                        if (loadedThisStep > 0 && preloadIndex < guids.Length && (clock() - start) >= budgetMs)
-                            return 0.15f + 0.70f * ((float)preloadIndex / guids.Length);
+                    }
+                    if (bgDocsTask != null)
+                    {
+                        if (!bgDocsTask.IsCompleted)
+                            return 0.85f;
+                        if (bgDocsTask.Status == System.Threading.Tasks.TaskStatus.RanToCompletion
+                            && bgDocsTask.Result != null
+                            && System.Threading.Volatile.Read(ref s_PrefetchEpoch) == prefetchEpoch)
+                        {
+                            System.Threading.Volatile.Write(ref prefetchedDocuments, bgDocsTask.Result);
+                        }
+                        bgDocsTask = null;
                     }
                     return null;
                 }
@@ -670,7 +727,22 @@ namespace UnityEngine.SceneManagement
                 Unbound.Runtime.Trace.Scenes($"loaded scene '{data.Name}'");
             }, SceneOperationQueue.Kind.Load, async: async, frame: Time.frameCount, prepare: () => {
                 RunPrefetchOnce();
-                documents = SceneLoader.ReadDocuments(data);
+                var decoded = System.Threading.Volatile.Read(ref prefetchedDocuments);
+                if (decoded == null && bgDocsTask != null)
+                {
+                    try
+                    {
+                        if (!bgDocsTask.IsCompleted) bgDocsTask.Wait();
+                        if (bgDocsTask.Status == System.Threading.Tasks.TaskStatus.RanToCompletion)
+                            decoded = bgDocsTask.Result;
+                    }
+                    catch (Exception) { }
+                    bgDocsTask = null;
+                }
+                System.Threading.Volatile.Write(ref prefetchedDocuments, null);
+                documents = (decoded != null && SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments)
+                    ? decoded
+                    : SceneLoader.ReadDocuments(data);
             }, startBackgroundPrepare: startBackground, stepPreload: stepPreload, cleanup: CleanupPrefetch);
             // The Editor unloads unused assets and collects the managed heap after a Single load
             // when EditorSettings.forceAssetUnloadAndGCOnSceneLoad is on (Scripting API 6000.0), as

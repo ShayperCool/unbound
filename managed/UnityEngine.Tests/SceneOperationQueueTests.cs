@@ -600,5 +600,84 @@ namespace Unbound.Tests
             Assert.False(cleared.isDone);
             Assert.Empty(m_Events);
         }
+
+        [Theory]
+        [InlineData(ThreadPriority.Low, 24)]
+        [InlineData(ThreadPriority.BelowNormal, 32)]
+        [InlineData(ThreadPriority.Normal, 40)]
+        [InlineData(ThreadPriority.High, 50)]
+        [InlineData((ThreadPriority)3, 32)]
+        [InlineData((ThreadPriority)(-1), 32)]
+        public void PreloadSliceBudgetAvoidsLowFrameRateStarvation(ThreadPriority priority, int expectedMs) =>
+            Assert.Equal(expectedMs, SceneOperationQueue.PreloadSliceMilliseconds(priority));
+
+        [Fact]
+        public void HeavyAsyncPreloadCompletesInFewFramesAndRespectsAllowSceneActivationControl()
+        {
+            // Simulate 200 assets costing 2 ms each (400 ms total) under Low and BelowNormal:
+            // previously, capping StepPreload to the 2-4 ms integration limit stretched 400 ms
+            // across 100-200 frames (3-7s at 30 FPS). With PreloadSliceMilliseconds it finishes
+            // in <= 20 frames while keeping every frame bounded and honoring allowSceneActivation.
+            foreach (var priority in new[] { ThreadPriority.BelowNormal, ThreadPriority.Low })
+            {
+                Application.backgroundLoadingPriority = priority;
+                m_Events.Clear();
+                int totalItems = 200;
+                int index = 0;
+                int preloadFrames = 0;
+                double maxSliceMs = 0;
+                var op = new AsyncOperation();
+                m_Queue.Enqueue(op, null, () => m_Events.Add("integrate"), SceneOperationQueue.Kind.Load, async: true, frame: 0,
+                    prepare: () => m_Events.Add("prepare"),
+                    stepPreload: (budgetMs, clock) =>
+                    {
+                        preloadFrames++;
+                        double start = clock();
+                        while (index < totalItems)
+                        {
+                            index++;
+                            m_Now += 2.0;
+                            if (index < totalItems && (clock() - start) >= budgetMs)
+                            {
+                                maxSliceMs = Math.Max(maxSliceMs, clock() - start);
+                                return 0.15f + 0.70f * ((float)index / totalItems);
+                            }
+                        }
+                        maxSliceMs = Math.Max(maxSliceMs, clock() - start);
+                        return null;
+                    });
+                op.allowSceneActivation = false;
+
+                int frame = 1;
+                while (op.progress < 0.9f && frame < 40)
+                {
+                    m_Queue.Prepare(frame);
+                    m_Queue.Process(frame);
+                    frame++;
+                }
+                Assert.Equal(totalItems, index);
+                Assert.Equal(0.9f, op.progress);
+                Assert.InRange(preloadFrames, 2, 20);
+                Assert.InRange(maxSliceMs, 20.0, SceneOperationQueue.PreloadSliceMilliseconds(priority) + 2.0);
+                Assert.False(op.isDone);
+                Assert.Equal(new[] { "prepare" }, m_Events);
+
+                // Control: allowSceneActivation = false holds at 0.9 across extra frames until released.
+                for (int hold = 0; hold < 4; hold++, frame++)
+                {
+                    m_Queue.Prepare(frame);
+                    m_Queue.Process(frame);
+                    Assert.Equal(0.9f, op.progress);
+                    Assert.False(op.isDone);
+                }
+
+                op.allowSceneActivation = true;
+                m_Queue.Prepare(frame);
+                m_Queue.Process(frame);
+                Assert.True(op.isDone);
+                Assert.Equal(1f, op.progress);
+                Assert.Equal(new[] { "prepare", "integrate" }, m_Events);
+            }
+        }
     }
 }

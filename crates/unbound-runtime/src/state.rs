@@ -1222,8 +1222,27 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 key: String,
             }
             let r: Request = serde_json::from_str(request)?;
-            let (generation, guids) = prefetch_scene_assets(s, &r.key)?;
-            Ok(json!({ "generation": generation, "guids": guids }).to_string())
+            let (generation, guids, warm_prefabs) = prefetch_scene_assets(s, &r.key)?;
+            Ok(json!({ "generation": generation, "guids": guids, "warmPrefabs": warm_prefabs })
+                .to_string())
+        }
+        "warm-prefab" => {
+            #[derive(Deserialize)]
+            struct Request {
+                guid: String,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let warmed = if let Some(guid) = Guid::parse(&r.guid) {
+                if s.loader.is_prefab_cached(guid) {
+                    true
+                } else {
+                    use unbound_scene::PrefabSource;
+                    s.loader.prefab(guid, &mut Vec::new()).is_ok()
+                }
+            } else {
+                false
+            };
+            Ok(if warmed { "true" } else { "false" }.to_owned())
         }
         "scene-prefetch-clear" => {
             #[derive(Deserialize)]
@@ -3035,6 +3054,9 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
 /// absolute path, encoded for the managed side.
 pub fn load_documents(key: &str) -> Result<Vec<u8>> {
     let s = state();
+    if let Some(inner) = key.strip_prefix("offmain:") {
+        return load_documents_off_main(s, inner);
+    }
     if let Some(guid) = key.strip_prefix("meta:") {
         return load_importer_settings(guid);
     }
@@ -3575,13 +3597,16 @@ fn prefetch_audio_clip(
 }
 
 /// Pure-native background prefetching of a scene's flattened YAML documents and transitively
-/// referenced textures, sprite atlas pages, large YAML assets, and audio clips. Returns the
-/// prefetch generation id alongside a leaf-first ordered list of referenced asset GUIDs that the
-/// main thread can time-slice preload before scene activation.
-fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String>)> {
+/// referenced textures (including uncompressed mips), sprite atlas pages, large YAML assets, and
+/// audio clips. Returns `(generation, preload_guids, warm_prefabs)`:
+/// - `preload_guids`: leaf-first ordered list of referenced asset GUIDs for main-thread preload
+///   (excluding scene-only `PrefabInstance` prefabs that are expanded inline by `unbound-scene`).
+/// - `warm_prefabs`: uncached `m_SourcePrefab` GUIDs requiring a main-thread callback before the
+///   scene can be expanded off the main thread.
+fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String>, Vec<String>)> {
     use rayon::prelude::*;
     if key.starts_with("meta:") || key.starts_with("bundle:") || key.starts_with("raw:") {
-        return Ok((0, Vec::new()));
+        return Ok((0, Vec::new(), Vec::new()));
     }
     let db = s.db();
     let Some(scene_file) = (if let Some(guid) = Guid::parse(key) {
@@ -3591,10 +3616,10 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
     } else {
         db.by_path(key).map(|a| a.file.clone())
     }) else {
-        return Ok((0, Vec::new()));
+        return Ok((0, Vec::new(), Vec::new()));
     };
     if !scene_file.exists() {
-        return Ok((0, Vec::new()));
+        return Ok((0, Vec::new(), Vec::new()));
     }
     let generation = s.scene_prefetch.lock().unwrap().begin_generation();
     let discovered = crate::scene_prefetch::discover_referenced_guids(&scene_file, |g| {
@@ -3609,13 +3634,21 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
     let mut seen_yaml = HashSet::new();
     seen_yaml.insert(scene_file.clone());
     let mut preload_entries: Vec<(u8, String)> = Vec::new();
+    let mut warm_prefab_entries: Vec<(u8, String)> = Vec::new();
 
-    for &guid in &discovered {
+    for &guid in &discovered.all {
         let Some(asset) = db.by_guid(guid) else {
             continue;
         };
         let kind = asset_kind(&asset.path);
         let is_scripted = effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some();
+        if discovered.source_prefabs.contains(&guid)
+            && !s.loader.is_prefab_cached(guid)
+            && !can_expand_prefab_off_main(s, guid, &asset.file)
+        {
+            let order = if kind == "prefab" { 1u8 } else { 0u8 };
+            warm_prefab_entries.push((order, format!("{guid}")));
+        }
         if asset.file != scene_file && asset.file.is_file() {
             let ext = path_extension(&asset.path);
             let tier = if is_scripted {
@@ -3628,7 +3661,10 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
                     "vfx" => Some(2u8),
                     "uss" | "tss" | "uxml" => Some(3u8),
                     "yaml" => Some(if ext == "mat" { 3u8 } else { 4u8 }),
-                    "prefab" => Some(5u8),
+                    // Scene-embedded PrefabInstance sources are expanded inline by unbound-scene
+                    // and never loaded as standalone managed LoadedFile assets unless also
+                    // referenced by a direct asset/component field.
+                    "prefab" if discovered.direct.contains(&guid) => Some(5u8),
                     _ => None,
                 }
             };
@@ -3662,12 +3698,14 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
     }
     preload_entries.sort_by_key(|(tier, _)| *tier);
     let preload_guids: Vec<String> = preload_entries.into_iter().map(|(_, g)| g).collect();
+    warm_prefab_entries.sort_by_key(|(order, _)| *order);
+    let warm_prefabs: Vec<String> = warm_prefab_entries.into_iter().map(|(_, g)| g).collect();
 
     let mut atlas_page_blobs = Vec::new();
     {
         let atlas_guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
         if let Some(set) = atlas_guard.as_ref() {
-            let discovered_u128: HashSet<u128> = discovered.iter().map(|g| g.0).collect();
+            let discovered_u128: HashSet<u128> = discovered.all.iter().map(|g| g.0).collect();
             let mut seen_blobs = HashSet::new();
             for (atlas_guid, atlas) in &set.atlases {
                 let whole_atlas = discovered_u128.contains(&atlas_guid.0);
@@ -3708,6 +3746,7 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
 
     let tex_importer = texture_importer(s);
     let aud_importer = s.audio_importer.read().unwrap().clone();
+    let gpu_bc = GPU_BC.load(std::sync::atomic::Ordering::Relaxed);
 
     crate::scene_prefetch::prefetch_pool().install(|| {
         rayon::scope(|scope| {
@@ -3737,7 +3776,10 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
                         if s.scene_prefetch.lock().unwrap().contains_atlas_page(blob) {
                             return;
                         }
-                        if let Ok(tex) = crate::sprite_atlases::load_page(&s.imports, blob) {
+                        if let Ok(mut tex) = crate::sprite_atlases::load_page(&s.imports, blob) {
+                            if texture_needs_cpu_mips(&tex, gpu_bc) {
+                                let _ = tex.ensure_mips(&s.imports);
+                            }
                             s.scene_prefetch.lock().unwrap().insert_atlas_page(
                                 generation,
                                 blob.clone(),
@@ -3766,8 +3808,11 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
                         if let Ok(texture) =
                             s.imports.get_or_import_shallow(&tex_importer, file, meta)
                         {
-                            let owned =
+                            let mut owned =
                                 Arc::try_unwrap(texture).unwrap_or_else(|shared| (*shared).clone());
+                            if texture_needs_cpu_mips(&owned, gpu_bc) {
+                                let _ = owned.ensure_mips(&s.imports);
+                            }
                             s.scene_prefetch
                                 .lock()
                                 .unwrap()
@@ -3787,7 +3832,107 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
             tracing::warn!("cannot save the audio metadata cache after prefetch: {e:#}");
         }
     }
-    Ok((generation, preload_guids))
+    Ok((generation, preload_guids, warm_prefabs))
+}
+
+/// Whether `upload_imported` will require CPU mip pixel buffers (`ensure_mips`) for `texture`.
+fn texture_needs_cpu_mips(
+    texture: &unbound_assets::texture::ImportedTexture,
+    gpu_bc: bool,
+) -> bool {
+    if let Some(blocks) = &texture.blocks {
+        if blocks.format.is_eac() {
+            return true;
+        }
+        if blocks.format.is_bc()
+            || blocks.format.is_astc()
+            || (blocks.format.is_etc()
+                && blocks.format != unbound_assets::texture::BlockFormat::Etc2Rgba1)
+        {
+            return false;
+        }
+    }
+    !(gpu_bc && texture.bc7.is_some())
+}
+
+/// Loads encoded `YBinary` documents for a YAML scene/asset without invoking any main-thread
+/// managed callbacks. Returns an empty buffer when a main-thread callback is still required.
+fn load_documents_off_main(s: &RuntimeState, key: &str) -> Result<Vec<u8>> {
+    if key.starts_with("meta:") || key.starts_with("bundle:") || key.starts_with("raw:") {
+        return Ok(Vec::new());
+    }
+    let db = s.db();
+    let Some(file) = (if let Some(guid) = Guid::parse(key) {
+        db.by_guid(guid).map(|a| a.file.clone())
+    } else if key.starts_with('/') {
+        Some(PathBuf::from(key))
+    } else {
+        db.by_path(key).map(|a| a.file.clone())
+    }) else {
+        return Ok(Vec::new());
+    };
+    if !file.is_file() {
+        return Ok(Vec::new());
+    }
+    if file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        unbound_assets::model::EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())
+    }) {
+        return Ok(Vec::new());
+    }
+    if file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+        && is_binary_asset_file(&file).unwrap_or(true)
+    {
+        return Ok(Vec::new());
+    }
+    let root_hash = s.imports.content_hash_of(&file).ok();
+    if let Some(root_hash) = root_hash
+        && let Some(prefetched) = s
+            .scene_prefetch
+            .lock()
+            .unwrap()
+            .take_documents(&file, &root_hash)
+        && prefetched_doc_deps_valid(s, &prefetched.deps)
+    {
+        return Ok(prefetched.bytes);
+    }
+    let cache_key = if should_cache_yaml_file(&file) {
+        root_hash.map(|hash| yaml_docs_cache_key(&file, &hash))
+    } else {
+        None
+    };
+    if let Some(key) = &cache_key
+        && let Ok(cached) = s
+            .imports
+            .get_blob::<CachedYamlDocs>(YAML_DOCS_CACHE_KIND, key)
+        && cached.encoded.0.starts_with(unbound_scene::BINARY_MAGIC)
+        && cached_yaml_deps_valid(s, &cached.deps)
+    {
+        return Ok(cached.encoded.0);
+    }
+    let Some((docs, deps)) = s
+        .loader
+        .try_load_with_deps_off_main(&file, &|dep_guid, dep_file| {
+            can_expand_prefab_off_main(s, dep_guid, dep_file)
+        })?
+    else {
+        return Ok(Vec::new());
+    };
+    let encoded = unbound_scene::encode_documents(&docs);
+    if let Some(key) = &cache_key
+        && !docs.is_empty()
+        && let Some(cached_deps) = build_cacheable_yaml_deps(s, &deps)
+    {
+        let entry = CachedYamlDocs {
+            deps: cached_deps,
+            encoded: RawBytes(encoded.clone()),
+        };
+        if let Err(e) = s.imports.put_keyed_blob(YAML_DOCS_CACHE_KIND, key, &entry) {
+            tracing::warn!("cannot cache yaml documents for {}: {e:#}", file.display());
+        }
+    }
+    Ok(encoded)
 }
 
 fn load_yaml_documents_cached(s: &RuntimeState, file: &Path) -> Result<Vec<u8>> {

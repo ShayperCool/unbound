@@ -243,7 +243,7 @@ namespace UnityEngine.SceneManagement
                 float? pendingProgress = null;
                 try
                 {
-                    int limit = LoadingLimitMilliseconds(Application.backgroundLoadingPriority);
+                    int limit = PreloadSliceMilliseconds(Application.backgroundLoadingPriority);
                     pendingProgress = request.StepPreload(limit, m_Clock);
                 }
                 catch (Exception e)
@@ -406,6 +406,23 @@ namespace UnityEngine.SceneManagement
             ThreadPriority.Normal => 10,
             ThreadPriority.High => 50,
             _ => 4,
+        };
+
+        /// <summary>Main-thread time slice per frame for asynchronous scene asset preloading.
+        /// Unity reads and prepares scene assets continuously on its background loader thread
+        /// regardless of frame rate, while <see cref="Application.backgroundLoadingPriority"/>
+        /// bounds main-thread integration (<see cref="LoadingLimitMilliseconds"/>). Unbound's
+        /// preload step creates managed/GPU assets on the main thread, so using the 2-4 ms
+        /// integration cap would stretch large scene loads across hundreds of frames at 30-60 FPS.
+        /// This keeps individual preload frames bounded while completing loads promptly across
+        /// frame rates.</summary>
+        internal static int PreloadSliceMilliseconds(ThreadPriority priority) => priority switch
+        {
+            ThreadPriority.Low => 24,
+            ThreadPriority.BelowNormal => 32,
+            ThreadPriority.Normal => 40,
+            ThreadPriority.High => 50,
+            _ => 32,
         };
 
         internal void Clear()

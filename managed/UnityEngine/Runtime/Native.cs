@@ -151,23 +151,68 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Attempts to load and decode a YAML scene/asset's resolved documents off the
+        /// main thread without invoking any main-thread managed callbacks. Returns null when a
+        /// main-thread callback is still required or the file cannot be read off-thread.</summary>
+        internal static System.Collections.Generic.List<YDocument> TryLoadDocumentsOffMain(string pathOrGuid)
+        {
+            var fn = s_Api.LoadDocuments;
+            if (!s_Ready || fn == null || string.IsNullOrEmpty(pathOrGuid)) return null;
+            try
+            {
+                var key = Encoding.UTF8.GetBytes("offmain:" + pathOrGuid);
+                NativeBuffer buffer;
+                int status;
+                fixed (byte* k = key) status = fn(k, key.Length, &buffer);
+                try
+                {
+                    if (status != 0 || buffer.Length == 0 || buffer.Data == null) return null;
+                    return YBinary.DecodeDocuments(buffer.Data, buffer.Length);
+                }
+                finally
+                {
+                    Free(buffer);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         internal readonly struct ScenePrefetchResult
         {
             internal readonly ulong Generation;
             internal readonly string[] Guids;
+            internal readonly string[] WarmPrefabs;
 
-            internal ScenePrefetchResult(ulong generation, string[] guids)
+            internal ScenePrefetchResult(ulong generation, string[] guids, string[] warmPrefabs)
             {
                 Generation = generation;
                 Guids = guids ?? Array.Empty<string>();
+                WarmPrefabs = warmPrefabs ?? Array.Empty<string>();
             }
+        }
+
+        static string[] ReadJsonStringArray(System.Text.Json.JsonElement root, string property)
+        {
+            if (!root.TryGetProperty(property, out var arr) || arr.ValueKind != System.Text.Json.JsonValueKind.Array)
+                return Array.Empty<string>();
+            int len = arr.GetArrayLength();
+            if (len <= 0) return Array.Empty<string>();
+            var values = new string[len];
+            int idx = 0;
+            foreach (var el in arr.EnumerateArray())
+                values[idx++] = el.GetString() ?? "";
+            return values;
         }
 
         /// <summary>Pre-warms a scene's flattened YAML documents and transitively referenced
         /// textures, sprite atlas pages, large YAML assets, and audio clips on the native worker
         /// pool. Safe to invoke from a background thread; returns a generation id (to pass to
-        /// <see cref="ClearScenePrefetch"/> once the scene load finishes, or 0 when skipped) and a
-        /// leaf-first list of referenced asset GUIDs suitable for time-sliced main-thread preload.</summary>
+        /// <see cref="ClearScenePrefetch"/> once the scene load finishes, or 0 when skipped), a
+        /// leaf-first list of referenced asset GUIDs for main-thread preload, and any uncached
+        /// scripted/postprocessed source prefabs to warm before off-thread scene expansion.</summary>
         internal static ScenePrefetchResult PrefetchSceneAssets(string pathOrGuid)
         {
             if (!s_Ready || s_Api.Call == null || string.IsNullOrEmpty(pathOrGuid)) return default;
@@ -177,23 +222,30 @@ namespace Unbound.Runtime
                 var json = Call("scene-prefetch", payload);
                 using var doc = System.Text.Json.JsonDocument.Parse(json);
                 ulong generation = doc.RootElement.TryGetProperty("generation", out var gen) ? gen.GetUInt64() : 0;
-                string[] guids = Array.Empty<string>();
-                if (doc.RootElement.TryGetProperty("guids", out var arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array)
-                {
-                    int len = arr.GetArrayLength();
-                    if (len > 0)
-                    {
-                        guids = new string[len];
-                        int idx = 0;
-                        foreach (var el in arr.EnumerateArray())
-                            guids[idx++] = el.GetString() ?? "";
-                    }
-                }
-                return new ScenePrefetchResult(generation, guids);
+                return new ScenePrefetchResult(
+                    generation,
+                    ReadJsonStringArray(doc.RootElement, "guids"),
+                    ReadJsonStringArray(doc.RootElement, "warmPrefabs"));
             }
             catch
             {
                 return default;
+            }
+        }
+
+        /// <summary>Warms a single prefab in the native scene loader's in-memory prefab cache on the
+        /// main thread (needed for scripted/postprocessed prefabs before off-thread scene
+        /// expansion).</summary>
+        internal static bool WarmPrefab(string guid)
+        {
+            if (!s_Ready || s_Api.Call == null || string.IsNullOrEmpty(guid)) return false;
+            try
+            {
+                return Call("warm-prefab", System.Text.Json.JsonSerializer.Serialize(new { guid })) == "true";
+            }
+            catch
+            {
+                return false;
             }
         }
 
