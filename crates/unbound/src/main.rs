@@ -320,8 +320,12 @@ fn exit_after(result: anyhow::Result<()>) -> anyhow::Result<()> {
     unsafe {
         libc::_exit(code)
     }
+    // The error is reported above; returning it would print it a second time.
     #[cfg(not(unix))]
-    result
+    {
+        drop(result);
+        std::process::exit(code)
+    }
 }
 
 fn main() -> anyhow::Result<()> {

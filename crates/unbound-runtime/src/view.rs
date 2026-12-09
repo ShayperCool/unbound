@@ -68,7 +68,7 @@ pub fn build(project: &Project) -> Result<PathBuf> {
     let view = dir(project);
     if view.exists() {
         // Only links live here: removing them leaves their targets alone.
-        std::fs::remove_dir_all(&view).with_context(|| format!("clearing {}", view.display()))?;
+        clear(&view).with_context(|| format!("clearing {}", view.display()))?;
     }
     let packages = view.join("Packages");
     std::fs::create_dir_all(&packages)?;
@@ -134,9 +134,71 @@ pub fn build(project: &Project) -> Result<PathBuf> {
     Ok(view)
 }
 
+#[cfg(not(windows))]
+fn clear(view: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(view)
+}
+
+/// Windows: the view's entries, not the folder itself, which is the game's working directory when
+/// it restarts (Windows does not remove a process's working directory). A link (junction or
+/// symbolic link) is removed as a link, its target left alone.
+#[cfg(windows)]
+fn clear(view: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(view)? {
+        let path = entry?.path();
+        let kind = std::fs::symlink_metadata(&path)?.file_type();
+        if kind.is_dir() {
+            // A real folder (Temp/ the game wrote): its contents go too.
+            std::fs::remove_dir_all(&path)?;
+        } else if kind.is_symlink() || std::fs::remove_file(&path).is_err() {
+            // A directory link (junction or symbolic) is removed as a directory, without its
+            // contents; a file link as a file.
+            std::fs::remove_dir(&path).or_else(|_| std::fs::remove_file(&path))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn link(target: &Path, at: &Path) -> Result<()> {
     std::os::unix::fs::symlink(target, at)
         .with_context(|| format!("linking {} to {}", at.display(), target.display()))
+}
+
+/// Windows: a symbolic link where the account may make one (Developer Mode or elevation), else a
+/// directory junction for a folder and a hard link (or, across volumes, a copy) for a file.
+#[cfg(windows)]
+fn link(target: &Path, at: &Path) -> Result<()> {
+    let context = || format!("linking {} to {}", at.display(), target.display());
+    if target.is_dir() {
+        if std::os::windows::fs::symlink_dir(target, at).is_ok() {
+            return Ok(());
+        }
+        // cmd's mklink takes neither verbatim (`\\?\`) paths nor forward slashes.
+        let plain = |path: &Path| {
+            let text = path.to_string_lossy().replace('/', "\\");
+            text.strip_prefix(r"\\?\")
+                .map(str::to_string)
+                .unwrap_or(text)
+        };
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(plain(at))
+            .arg(plain(target))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .with_context(context)?;
+        anyhow::ensure!(status.success(), "{}: mklink /J failed", context());
+        Ok(())
+    } else {
+        std::os::windows::fs::symlink_file(target, at)
+            .or_else(|_| std::fs::hard_link(target, at))
+            .or_else(|_| std::fs::copy(target, at).map(|_| ()))
+            .with_context(context)
+    }
 }
 
 /// The packages as the Package Manager reports them (`PackageInfo`).

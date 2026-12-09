@@ -62,7 +62,8 @@ impl FreeTypeFace {
                 library,
                 data.as_ptr(),
                 data_length,
-                index.into(),
+                // FT_Long: 32 bits on Windows.
+                index.try_into()?,
                 &mut face,
             );
             if result != 0 {

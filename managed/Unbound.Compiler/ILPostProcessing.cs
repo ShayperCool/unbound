@@ -322,6 +322,13 @@ public sealed class ILPostProcessing
         File.Move(temp, path, overwrite: true);
     }
 
+    static void CopyAtomically(string from, string to)
+    {
+        var temp = to + "." + Environment.ProcessId + ".tmp";
+        File.Copy(from, temp, overwrite: true);
+        File.Move(temp, to, overwrite: true);
+    }
+
     static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
     /// <summary>Links named after the assemblies, to the compiler's outputs.</summary>
@@ -344,6 +351,17 @@ public sealed class ILPostProcessing
                 catch (IOException) when (File.Exists(link))
                 {
                 }
+                catch (Exception e) when ((e is IOException || e is UnauthorizedAccessException) && OperatingSystem.IsWindows())
+                {
+                    // Windows without the symbolic-link privilege (no Developer Mode, not
+                    // elevated): a copy under the assembly's name.
+                    CopyAtomically(path, link);
+                }
+            }
+            else if (OperatingSystem.IsWindows() && new FileInfo(link).LinkTarget == null
+                     && File.GetLastWriteTimeUtc(path) > File.GetLastWriteTimeUtc(link))
+            {
+                CopyAtomically(path, link);
             }
             view[path] = link;
         }

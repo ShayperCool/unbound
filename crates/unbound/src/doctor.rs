@@ -148,7 +148,7 @@ fn message_coverage(
         .context("checking the project's unsupported script messages")?;
     for message in &mut coverage.messages {
         if let Ok(relative) = std::path::Path::new(&message.file).strip_prefix(&project.root) {
-            message.file = relative.to_string_lossy().into_owned();
+            message.file = unbound_project::unity_path(relative);
         }
     }
     Ok(coverage)

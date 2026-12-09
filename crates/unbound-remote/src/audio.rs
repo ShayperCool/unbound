@@ -34,22 +34,59 @@ struct Library {
     describe: Describe,
 }
 
+/// The system's libopus, by its platform name.
+#[cfg(not(windows))]
+const OPUS_LIBRARY: &CStr = c"libopus.so.0";
+#[cfg(windows)]
+const OPUS_LIBRARY: &CStr = c"opus.dll";
+
+#[cfg(not(windows))]
+unsafe fn open_library(name: &CStr) -> *mut c_void {
+    // SAFETY: the caller passes a NUL-terminated name; a failed load returns null.
+    unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW) }
+}
+
+#[cfg(not(windows))]
+unsafe fn library_symbol(handle: *mut c_void, name: &CStr) -> *mut c_void {
+    // SAFETY: the caller passes a loaded library and a NUL-terminated name.
+    unsafe { libc::dlsym(handle, name.as_ptr()) }
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+#[cfg(windows)]
+unsafe fn open_library(name: &CStr) -> *mut c_void {
+    // SAFETY: the caller passes a NUL-terminated name; a failed load returns null.
+    unsafe { LoadLibraryA(name.as_ptr()) }
+}
+
+#[cfg(windows)]
+unsafe fn library_symbol(handle: *mut c_void, name: &CStr) -> *mut c_void {
+    // SAFETY: the caller passes a loaded module and a NUL-terminated name.
+    unsafe { GetProcAddress(handle, name.as_ptr()) }
+}
+
 // The library stays loaded for the life of the process once found.
 fn library() -> Result<&'static Library, String> {
     static LIBRARY: std::sync::OnceLock<Result<Library, String>> = std::sync::OnceLock::new();
     LIBRARY
         .get_or_init(|| {
+            let library_name = OPUS_LIBRARY.to_string_lossy();
             // SAFETY: the name is a NUL-terminated literal; a failed load returns null.
-            let handle = unsafe { libc::dlopen(c"libopus.so.0".as_ptr(), libc::RTLD_NOW) };
+            let handle = unsafe { open_library(OPUS_LIBRARY) };
             if handle.is_null() {
-                return Err("libopus.so.0 is not installed".into());
+                return Err(format!("{library_name} is not installed"));
             }
             let symbol = |name: &CStr| {
                 // SAFETY: `handle` is a loaded library and `name` is NUL-terminated.
-                let found = unsafe { libc::dlsym(handle, name.as_ptr()) };
+                let found = unsafe { library_symbol(handle, name) };
                 (!found.is_null())
                     .then_some(found)
-                    .ok_or_else(|| format!("libopus.so.0 lacks {}", name.to_string_lossy()))
+                    .ok_or_else(|| format!("{library_name} lacks {}", name.to_string_lossy()))
             };
             // SAFETY: each symbol is libopus' own function of the signature named
             // by its public header.
