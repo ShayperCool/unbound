@@ -91,9 +91,19 @@ public static unsafe class Entry
                     ?? throw new ArgumentException("empty api-defaults request");
                 return JsonSerializer.Serialize(DefaultState.Inspect(defaults.UnityManagedEngineDir, defaults.ImplAssembly, defaults.PlatformModules), Json);
             case "gen-stubs":
+            {
                 var stubs = JsonSerializer.Deserialize<StubsRequest>(body, Json)
                     ?? throw new ArgumentException("empty gen-stubs request");
-                return JsonSerializer.Serialize(StubGenerator.Generate(stubs.UnityManagedEngineDir, stubs.ImplAssembly, stubs.OutputDir, stubs.ImplSourceDir, stubs.PlatformModules, releaseFamily: stubs.ReleaseFamily), Json);
+                using var _ = StubGenerationCache.AcquireLock(stubs.OutputDir, TimeSpan.FromMinutes(10));
+                StubGenerationCache.InvalidateStamp(stubs.OutputDir);
+                var report = StubGenerator.Generate(stubs.UnityManagedEngineDir, stubs.ImplAssembly, stubs.OutputDir, stubs.ImplSourceDir, stubs.PlatformModules, releaseFamily: stubs.ReleaseFamily);
+                if (report.Errors.Count == 0 && !string.IsNullOrEmpty(stubs.ImplSourceDir))
+                {
+                    var key = StubGenerationCache.ComputeInputKey(stubs.ReleaseFamily, stubs.UnityManagedEngineDir, stubs.PlatformModules, stubs.ImplSourceDir);
+                    StubGenerationCache.WriteStamp(stubs.OutputDir, key);
+                }
+                return JsonSerializer.Serialize(report, Json);
+            }
             case "message-coverage":
                 var scripts = JsonSerializer.Deserialize<MessageCoverageRequest>(body, Json)
                     ?? throw new ArgumentException("empty message-coverage request");

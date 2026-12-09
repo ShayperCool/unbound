@@ -28,27 +28,21 @@ fn main() {
         if reused { "hit" } else { "built" },
     );
     println!("cargo:rerun-if-env-changed=UNBOUND_SKIP_MANAGED_BUILD");
+    println!("cargo:rerun-if-env-changed=UNBOUND_UNITY");
+    println!("cargo:rerun-if-env-changed=UNBOUND_CACHE");
+    println!("cargo:rerun-if-env-changed=XDG_CACHE_HOME");
+    println!("cargo:rerun-if-env-changed=UNBOUND_REQUIRE_API_REFERENCE");
     if std::env::var_os("UNBOUND_SKIP_MANAGED_BUILD").is_some() {
         return;
     }
     let dotnet = dotnet_executable();
-    if build(&dotnet, &target, &managed, false) {
-        return;
-    }
-    // Hand-written code that changed under its generated stubs (a signature now implemented by
-    // hand) stops the build until `unbound gen-stubs` runs, which needs this build: without stubs
-    // the tools still work, the game misses the stubbed members.
-    if build(&dotnet, &target, &managed, true) {
-        println!(
-            "cargo:warning=the managed engine was built WITHOUT compatibility stubs because they no \
-             longer fit the hand-written code; run `unbound gen-stubs -p <project>` and rebuild"
-        );
+    if build(&dotnet, &target, &managed) {
         return;
     }
     panic!("building the managed engine failed");
 }
 
-fn build(dotnet: &PathBuf, target: &Path, managed: &Path, no_stubs: bool) -> bool {
+fn build(dotnet: &PathBuf, target: &Path, managed: &Path) -> bool {
     let started = Instant::now();
     let mut command = Command::new(dotnet);
     command.args([
@@ -62,23 +56,12 @@ fn build(dotnet: &PathBuf, target: &Path, managed: &Path, no_stubs: bool) -> boo
         "-o",
     ]);
     command.arg(target.join("managed"));
-    if no_stubs {
-        command.arg("-p:UnboundNoStubs=true");
-    }
     let success = command
         .arg(managed.join("Unbound.Host/Unbound.Host.csproj"))
         .status()
         .unwrap_or_else(|e| panic!("running {}: {e}", dotnet.display()))
         .success();
-    phase(
-        if no_stubs {
-            "managed-no-stubs"
-        } else {
-            "managed"
-        },
-        started,
-        if success { "ok" } else { "failed" },
-    );
+    phase("managed", started, if success { "ok" } else { "failed" });
     success
 }
 

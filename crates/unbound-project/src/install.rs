@@ -122,13 +122,14 @@ impl UnityInstall {
         out
     }
 
-    /// The release's API reference: the files `gen-stubs` and `api-check` read Unity's declarations
-    /// from. The stubs are committed, so they must not depend on the machine generating them, but
-    /// Editor builds for different OSes list the same members and attributes in different metadata
-    /// orders and ship different players (`LinuxStandaloneSupport`, `MacStandaloneSupport`), and an
-    /// installation has whichever modules its owner chose. The reference is therefore always the
-    /// release's Linux Editor with the default modules (android, ios): this installation when it is
-    /// one with those modules, else the release's downloads ([`crate::editor_archive`]).
+    /// The release's API reference: the files `gen-stubs`, `api-check`, and release builds read
+    /// Unity's declarations from. Canonical stubs and declaration checks must not depend on the
+    /// machine running them, while Editor builds for different OSes list the same members and
+    /// attributes in different metadata orders and ship different players (`LinuxStandaloneSupport`,
+    /// `MacStandaloneSupport`), and an installation has whichever modules its owner chose. The
+    /// reference is therefore always the release's Linux Editor with the default modules (android,
+    /// ios): this installation when it is one with those modules, else the release's downloads
+    /// ([`crate::editor_archive`]).
     pub fn api_reference(&self) -> Result<ApiReference> {
         let data = if cfg!(target_os = "linux") && has_api_reference_platforms(&self.data) {
             self.data.clone()

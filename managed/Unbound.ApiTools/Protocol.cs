@@ -32,7 +32,7 @@ public sealed class StubsRequest
     public string UnityManagedEngineDir { get; set; } = "";
     /// <summary>The implementation built without stubs (<c>-p:UnboundNoStubs=true</c>).</summary>
     public string ImplAssembly { get; set; } = "";
-    /// <summary><c>managed/UnityEngine/Generated/&lt;family&gt;</c>.</summary>
+    /// <summary><c>target/managed-build/generated-stubs/&lt;family&gt;</c>.</summary>
     public string OutputDir { get; set; } = "";
     /// <summary><c>managed/UnityEngine</c>: hand-written sources, read for partial modifiers and
     /// constructors.</summary>

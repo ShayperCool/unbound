@@ -927,9 +927,9 @@ fn build_without_stubs(family: &str) -> Result<NoStubsBuild> {
 
 /// Regenerates the release's compatibility stubs: builds the hand-written implementation alone
 /// (`-p:UnboundNoStubs=true`, into `target/managed-nostubs`), then has the managed generator write
-/// what Unity's modules have and it lacks into `managed/UnityEngine/Generated/<family>/`. Unity's
-/// modules are the release's API reference (`UnityInstall::api_reference`), so the output is the
-/// same on every machine.
+/// what Unity's modules have and it lacks into `target/managed-build/generated-stubs/<family>/`.
+/// Unity's modules are the release's API reference (`UnityInstall::api_reference`), so the output
+/// is the same on every machine.
 pub fn gen_stubs(args: &ProjectArgs) -> Result<()> {
     let start = Instant::now();
     let project = open(args)?;
@@ -938,6 +938,13 @@ pub fn gen_stubs(args: &ProjectArgs) -> Result<()> {
     let build_start = Instant::now();
     let NoStubsBuild { source, dll } = build_without_stubs(&family)?;
     let built = build_start.elapsed();
+    let checkout = source
+        .parent()
+        .and_then(Path::parent)
+        .context("the managed implementation has no checkout root")?;
+    let output_dir = checkout
+        .join("target/managed-build/generated-stubs")
+        .join(&family);
 
     let runtime = unbound_host::ManagedRuntime::start()?;
     let report: StubReport = runtime.call(
@@ -946,7 +953,7 @@ pub fn gen_stubs(args: &ProjectArgs) -> Result<()> {
             "unityManagedEngineDir": reference.managed_engine_dir,
             "platformModules": reference.platform_modules,
             "implAssembly": dll,
-            "outputDir": source.join("Generated").join(&family),
+            "outputDir": output_dir,
             "releaseFamily": family,
             "implSourceDir": source,
         }),

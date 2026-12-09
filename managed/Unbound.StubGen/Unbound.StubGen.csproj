@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="OutputPath;OutDir">
+  <!-- Build-time CLI wrapper over Unbound.ApiTools that ensures UnityEngine compatibility stubs
+       are generated and up to date before UnityEngine.csproj compiles. Uses its own OutputPath so
+       `dotnet build -o <target>/managed Unbound.Host.csproj` never copies it into the runtime dir. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <UseAppHost>false</UseAppHost>
+    <OutputPath>$(BaseOutputPath)$(Configuration)/</OutputPath>
+    <OutDir>$(BaseOutputPath)$(Configuration)/$(TargetFramework)/</OutDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Unbound.ApiTools/Unbound.ApiTools.csproj" RemoveProperties="OutputPath;OutDir" />
+  </ItemGroup>
+</Project>

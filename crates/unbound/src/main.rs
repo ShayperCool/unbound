@@ -207,10 +207,10 @@ enum Command {
         project: ProjectArgs,
     },
     /// Generate the compatibility stubs of the project's Unity release into
-    /// managed/UnityEngine/Generated/<family>/: every type and member Unity has that the
+    /// target/managed-build/generated-stubs/<family>/: every type and member Unity has that the
     /// hand-written implementation lacks. Unity's declarations come from the release's Linux
     /// Editor with the android and ios modules (downloaded once on other machines), so the output
-    /// is the same everywhere. Rebuild (cargo build) afterwards.
+    /// is the same everywhere. Normal builds also generate and cache these stubs automatically.
     GenStubs {
         #[command(flatten)]
         project: ProjectArgs,

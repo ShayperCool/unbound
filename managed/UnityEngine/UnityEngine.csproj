@@ -10,14 +10,16 @@
     <Nullable>disable</Nullable>
     <DefineConstants>$(DefineConstants);UNITY_ASSERTIONS;ENABLE_UNITY_COLLECTIONS_CHECKS;ENABLE_PROFILER</DefineConstants>
     <NoWarn>$(NoWarn);CS0649;CS0169;CS0414;CS0108;CS0114;CS1591;CS0618</NoWarn>
-    <!-- The release family whose compatibility stubs (Generated/<family>/, `unbound gen-stubs`) are
-         compiled in. UnboundNoStubs=true builds the hand-written implementation alone, which is what
-         the stub generator compares Unity's API against. -->
+    <!-- The release family whose compatibility stubs (`target/managed-build/generated-stubs/<family>/`,
+         generated automatically at build time or via `unbound gen-stubs`) are compiled in.
+         UnboundNoStubs=true builds the hand-written implementation alone, which is what the stub
+         generator compares Unity's API against. -->
     <UnboundStubFamily Condition="'$(UnboundStubFamily)' == ''">6000.0</UnboundStubFamily>
+    <UnboundGeneratedStubsDir Condition="'$(UnboundGeneratedStubsDir)' == ''">$(UnboundTarget)generated-stubs/$(UnboundStubFamily)</UnboundGeneratedStubsDir>
+    <UnboundNoStubsAssembly Condition="'$(UnboundNoStubsAssembly)' == ''">$(UnboundTarget)bin/UnityEngine-nostubs/Debug/$(TargetFramework)/UnityEngine.CoreModule.dll</UnboundNoStubsAssembly>
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="Generated/**" />
-    <Compile Include="Generated/$(UnboundStubFamily)/**/*.cs" Condition="'$(UnboundNoStubs)' != 'true'" />
     <!-- Settings classes' type trees, by release family (tests/projects/settings/schema.py). -->
     <EmbeddedResource Include="Editor/Data/*.json;Editor/Data/*.txt" LogicalName="Unbound.%(Filename)%(Extension)" />
     <EmbeddedResource Include="Runtime/Data/*.json" LogicalName="Unbound.%(Filename)%(Extension)" />
@@ -30,5 +32,37 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Unbound.ReaderFields/Unbound.ReaderFields.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="../Unbound.StubGen/Unbound.StubGen.csproj"
+                      ReferenceOutputAssembly="false"
+                      OutputItemType="UnboundStubGen"
+                      RemoveProperties="OutputPath;OutDir"
+                      Condition="'$(UnboundNoStubs)' != 'true'" />
   </ItemGroup>
+
+  <Target Name="UnboundGenerateStubs"
+          DependsOnTargets="ResolveProjectReferences"
+          Condition="'$(UnboundNoStubs)' != 'true' and '$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <_UnboundDotnet Condition="'$(DOTNET_HOST_PATH)' != ''">$(DOTNET_HOST_PATH)</_UnboundDotnet>
+      <_UnboundDotnet Condition="'$(_UnboundDotnet)' == ''">dotnet</_UnboundDotnet>
+      <_UnboundStubGenDll>@(UnboundStubGen)</_UnboundStubGenDll>
+    </PropertyGroup>
+    <Error Condition="'$(_UnboundStubGenDll)' == ''"
+           Text="Unbound.StubGen output assembly was not resolved before UnboundGenerateStubs." />
+    <Exec Command="&quot;$(_UnboundDotnet)&quot; &quot;$(_UnboundStubGenDll)&quot; --family &quot;$(UnboundStubFamily)&quot; --impl-project &quot;$(MSBuildProjectFullPath)&quot; --impl-source-dir &quot;$(MSBuildProjectDirectory)&quot; --output-dir &quot;$(UnboundGeneratedStubsDir)&quot; --nostubs-dll &quot;$(UnboundNoStubsAssembly)&quot; --dotnet &quot;$(_UnboundDotnet)&quot;"
+          StandardOutputImportance="normal"
+          StandardErrorImportance="high" />
+  </Target>
+
+  <Target Name="UnboundIncludeGeneratedStubs"
+          DependsOnTargets="UnboundGenerateStubs"
+          BeforeTargets="_GenerateCompileInputs;BeforeCompile;CoreCompile"
+          Condition="'$(UnboundNoStubs)' != 'true'">
+    <ItemGroup>
+      <_UnboundGeneratedStubFiles Include="$(UnboundGeneratedStubsDir)/*.g.cs" />
+      <Compile Include="@(_UnboundGeneratedStubFiles)" />
+    </ItemGroup>
+    <Error Condition="'$(DesignTimeBuild)' != 'true' and '@(_UnboundGeneratedStubFiles)' == ''"
+           Text="Unbound stub generation produced no *.g.cs files in $(UnboundGeneratedStubsDir)." />
+  </Target>
 </Project>

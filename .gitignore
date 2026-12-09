@@ -1,6 +1,7 @@
 /target
 /managed/**/bin
 /managed/**/obj
+/managed/UnityEngine/Generated/
 /out
 *.swp
 /.claude/

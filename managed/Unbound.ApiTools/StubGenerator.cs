@@ -61,7 +61,19 @@ public static class StubGenerator
             written.Add(name);
             if (File.Exists(path) && File.ReadAllText(path) == content)
                 continue;
-            File.WriteAllText(path, content);
+            var temp = Path.Combine(outputDir, $".{name}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                File.WriteAllText(temp, content);
+                File.Move(temp, path, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(temp))
+                {
+                    try { File.Delete(temp); } catch (IOException) { }
+                }
+            }
             report.ChangedFiles++;
         }
         foreach (var stale in Directory.GetFiles(outputDir, "*.g.cs"))
