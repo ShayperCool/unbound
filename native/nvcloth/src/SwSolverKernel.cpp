@@ -38,7 +38,10 @@
 
 using namespace physx;
 
+// Unbound: overridable, so Windows builds keep the SSE2 solver of the other platforms.
+#ifndef NV_AVX
 #define NV_AVX (NV_SIMD_SIMD&&(PX_WIN32 || PX_WIN64) && PX_VC >= 10)
+#endif
 #ifdef _MSC_VER 
 #pragma warning(disable : 4127) // conditional expression is constant
 #endif

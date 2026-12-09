@@ -19,15 +19,43 @@
 #if defined(MBEDTLS_PSA_CRYPTO_C)
 #include <psa/crypto.h>
 #endif
-#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <wincrypt.h>
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "bcrypt.lib")
+#else
+#include <pthread.h>
+#endif
 #if defined(__APPLE__)
 #include <Security/Security.h>
 #endif
 
+#if defined(_WIN32)
+#define UNITYTLS_API __declspec(dllexport)
+// pthread_once on Windows' one-time initialization.
+typedef INIT_ONCE unbound_once_t;
+#define UNBOUND_ONCE_INIT INIT_ONCE_STATIC_INIT
+static BOOL CALLBACK unbound_once_trampoline(PINIT_ONCE once, PVOID routine, PVOID *context) {
+    (void)once;
+    (void)context;
+    ((void (*)(void))routine)();
+    return TRUE;
+}
+static void unbound_once(unbound_once_t *once, void (*routine)(void)) {
+    InitOnceExecuteOnce(once, unbound_once_trampoline, (PVOID)routine, NULL);
+}
+#else
 #define UNITYTLS_API __attribute__((visibility("default")))
+typedef pthread_once_t unbound_once_t;
+#define UNBOUND_ONCE_INIT PTHREAD_ONCE_INIT
+static void unbound_once(unbound_once_t *once, void (*routine)(void)) { pthread_once(once, routine); }
+#endif
 
 enum {
     UNITYTLS_SUCCESS = 0,
@@ -233,11 +261,19 @@ static int parse_key(mbedtls_pk_context *target, unitytls_dataRef data, mbedtls_
 // such a client verifies public servers, and an explicit CA replaces them). Read once: the
 // keychain's anchors on macOS, the system's PEM bundle elsewhere.
 static mbedtls_x509_crt s_system_roots;
-static pthread_once_t s_system_roots_once = PTHREAD_ONCE_INIT;
+static unbound_once_t s_system_roots_once = UNBOUND_ONCE_INIT;
 
 static void load_system_roots(void) {
     mbedtls_x509_crt_init(&s_system_roots);
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    // The current user's and the machine's trusted root stores (the "ROOT" system store).
+    HCERTSTORE store = CertOpenSystemStoreW(0, L"ROOT");
+    if (store == NULL) return;
+    PCCERT_CONTEXT cert = NULL;
+    while ((cert = CertEnumCertificatesInStore(store, cert)) != NULL)
+        mbedtls_x509_crt_parse_der(&s_system_roots, cert->pbCertEncoded, cert->cbCertEncoded);
+    CertCloseStore(store, 0);
+#elif defined(__APPLE__)
     CFArrayRef anchors = NULL;
     if (SecTrustCopyAnchorCertificates(&anchors) != errSecSuccess || anchors == NULL) return;
     for (CFIndex i = 0; i < CFArrayGetCount(anchors); i++) {
@@ -257,7 +293,7 @@ static void load_system_roots(void) {
 
 #if defined(MBEDTLS_PSA_CRYPTO_C)
 static psa_status_t s_psa_status = PSA_ERROR_BAD_STATE;
-static pthread_once_t s_psa_once = PTHREAD_ONCE_INIT;
+static unbound_once_t s_psa_once = UNBOUND_ONCE_INIT;
 static void init_psa(void) { s_psa_status = psa_crypto_init(); }
 #endif
 
@@ -292,7 +328,7 @@ UNITYTLS_API int unitytls_client_init(unitytls_client *client) {
     unitytls_client_config *config = client->config;
     int server = client->role == ROLE_SERVER;
 #if defined(MBEDTLS_PSA_CRYPTO_C)
-    pthread_once(&s_psa_once, init_psa);
+    unbound_once(&s_psa_once, init_psa);
     if (s_psa_status != PSA_SUCCESS) return init_failed(client, NULL, UNITYTLS_INTERNAL_ERROR, 0);
 #endif
     // A server needs its certificate and key (measured: a PSK server without them does not start).
@@ -345,7 +381,7 @@ UNITYTLS_API int unitytls_client_init(unitytls_client *client) {
                                              : MBEDTLS_SSL_VERIFY_OPTIONAL;
     mbedtls_ssl_conf_authmode(&tls->conf, authmode);
     if (!server && !has(config->caPEM)) {
-        pthread_once(&s_system_roots_once, load_system_roots);
+        unbound_once(&s_system_roots_once, load_system_roots);
         mbedtls_ssl_conf_ca_chain(&tls->conf, &s_system_roots, NULL);
     } else {
         mbedtls_ssl_conf_ca_chain(&tls->conf, &tls->ca, NULL);

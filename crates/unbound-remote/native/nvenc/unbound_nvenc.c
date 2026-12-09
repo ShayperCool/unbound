@@ -6,7 +6,27 @@
 // ceiling with a quality floor, an infinite GOP and IDR frames only when the
 // caller asks. Every
 // call returns the complete access unit of the frame it was given.
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdio.h>
+#define UME_CUDA_LIBRARY "nvcuda.dll"
+#define UME_NVENC_LIBRARY "nvEncodeAPI64.dll"
+static void *ume_open(const char *name) { return (void *)LoadLibraryA(name); }
+static void *ume_symbol(void *library, const char *name) { return (void *)GetProcAddress((HMODULE)library, name); }
+static const char *ume_open_error(void) {
+    static char message[64];
+    snprintf(message, sizeof message, "Windows error %lu", (unsigned long)GetLastError());
+    return message;
+}
+#else
 #include <dlfcn.h>
+#define UME_CUDA_LIBRARY "libcuda.so.1"
+#define UME_NVENC_LIBRARY "libnvidia-encode.so.1"
+static void *ume_open(const char *name) { return dlopen(name, RTLD_NOW | RTLD_GLOBAL); }
+static void *ume_symbol(void *library, const char *name) { return dlsym(library, name); }
+static const char *ume_open_error(void) { return dlerror(); }
+#endif
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -47,7 +67,7 @@ static void report(char *error, size_t capacity, const char *format, ...) {
 }
 
 static void *symbol(void *library, const char *name, char *error, size_t capacity) {
-    void *found = dlsym(library, name);
+    void *found = ume_symbol(library, name);
     if (found == NULL) report(error, capacity, "%s is missing from the NVIDIA driver library", name);
     return found;
 }
@@ -84,10 +104,10 @@ int unbound_nvenc_open(uint32_t width, uint32_t height, uint32_t fps, uint32_t b
         report(error, capacity, "frame size must be even and the rate positive");
         return -1;
     }
-    void *cuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
-    if (cuda == NULL) { report(error, capacity, "libcuda.so.1 is unavailable: %s", dlerror()); return -1; }
-    void *library = dlopen("libnvidia-encode.so.1", RTLD_NOW | RTLD_GLOBAL);
-    if (library == NULL) { report(error, capacity, "libnvidia-encode.so.1 is unavailable: %s", dlerror()); return -1; }
+    void *cuda = ume_open(UME_CUDA_LIBRARY);
+    if (cuda == NULL) { report(error, capacity, UME_CUDA_LIBRARY " is unavailable: %s", ume_open_error()); return -1; }
+    void *library = ume_open(UME_NVENC_LIBRARY);
+    if (library == NULL) { report(error, capacity, UME_NVENC_LIBRARY " is unavailable: %s", ume_open_error()); return -1; }
     cu_init init = (cu_init)symbol(cuda, "cuInit", error, capacity);
     cu_device_get device_get = (cu_device_get)symbol(cuda, "cuDeviceGet", error, capacity);
     cu_ctx_create create = (cu_ctx_create)symbol(cuda, "cuCtxCreate_v2", error, capacity);

@@ -7,5 +7,7 @@ fn main() {
         .file("native/nvenc/unbound_nvenc.c")
         .include("native/nvenc")
         .compile("unbound_nvenc");
-    println!("cargo:rustc-link-lib=dl");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        println!("cargo:rustc-link-lib=dl");
+    }
 }

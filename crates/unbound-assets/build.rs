@@ -135,12 +135,22 @@ fn main() {
         .warnings(false)
         .compile("unbound_model_tess");
     // intel_tex_2's ISPC kernels come with C++ glue (exception personality): the platform's C++
-    // runtime, libc++ on Apple systems.
-    let cxx = match std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() {
-        Ok("apple") => "c++",
-        _ => "stdc++",
-    };
-    println!("cargo:rustc-link-lib=dylib={cxx}");
+    // runtime, libc++ on Apple systems. MSVC links its C++ runtime by itself.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        let cxx = match std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() {
+            Ok("apple") => "c++",
+            _ => "stdc++",
+        };
+        println!("cargo:rustc-link-lib=dylib={cxx}");
+    }
+}
+
+/// The Python 3 interpreter for the dependency preparations: `PYTHON` when set, else `python3`
+/// (`python` on Windows, where `python3` is often only the Microsoft Store launcher stub).
+fn python() -> std::ffi::OsString {
+    println!("cargo:rerun-if-env-changed=PYTHON");
+    std::env::var_os("PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into())
 }
 
 fn build_crunch(native: &Path) {
@@ -160,7 +170,7 @@ fn build_crunch(native: &Path) {
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
-    let output = std::process::Command::new("python3")
+    let output = std::process::Command::new(python())
         .arg(&prepare)
         .output()
         .expect("running the Crunch dependency preparation");
@@ -181,23 +191,43 @@ fn build_crunch(native: &Path) {
         .split("\n\n")
         .next()
         .unwrap();
+    let mut build = cc::Build::new();
+    build.cpp(true).std("c++14");
+    let msvc = build.get_compiler().is_like_msvc();
+    // On Windows, LZMA's Types.h always enables the multithreaded match finder.
+    let windows_only: &[&str] = if msvc {
+        &["lzma_LzFindMt.o", "lzma_Threads.o"]
+    } else {
+        &[]
+    };
     let files: Vec<_> = objects
         .split_whitespace()
+        .chain(windows_only.iter().copied())
         .filter_map(|word| word.strip_suffix(".o"))
+        // MSVC: Crunch's own Win32 platform layer (the adapter asks for no helper threads, so the
+        // threading layer does not change what is compressed).
+        .map(|name| match name {
+            "crn_threading_pthreads" if msvc => "crn_threading_win32",
+            name => name,
+        })
         .map(|name| source.join(format!("{name}.cpp")))
         .filter(|file| file.is_file())
         .collect();
-    cc::Build::new()
-        .cpp(true)
-        .std("c++14")
+    if msvc {
+        build.flag("/FIstdint.h").define("WIN32", None);
+    } else {
+        // The portable library path: no pthreads, no GCC-specific platform code.
+        build
+            .flag("-include")
+            .flag("stdint.h")
+            .define("CRNLIB_ANSI_CPLUSPLUS", "1");
+    }
+    build
         .files(files)
         .file(adapter)
         .include(&source)
         .include(root.join("inc"))
-        .define("CRNLIB_ANSI_CPLUSPLUS", "1")
         .define("NDEBUG", None)
-        .flag("-include")
-        .flag("stdint.h")
         .flag_if_supported("-fno-strict-aliasing")
         .flag_if_supported("-fno-fast-math")
         .flag_if_supported("-ffp-contract=off")
@@ -223,7 +253,7 @@ fn build_libxmp_lite(native: &Path) {
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
-    let output = std::process::Command::new("python3")
+    let output = std::process::Command::new(python())
         .arg(&prepare)
         .output()
         .expect("running the libxmp-lite dependency preparation");
