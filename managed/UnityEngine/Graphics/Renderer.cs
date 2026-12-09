@@ -606,10 +606,18 @@ namespace UnityEngine
         internal virtual void ResetLocalBoundsCore()
         {
             m_LocalBoundsOverride = null;
-            if (m_NativeRenderSlot >= 0 && !m_NativeDynamicBounds)
+            if (m_NativeRenderSlot >= 0)
             {
-                var lb = GetLocalBounds();
-                RenderWorldNative.UpdateRendererLocalBounds(this, in lb);
+                if (RenderWorldNative.UsesStaticBakedWorldBounds(this))
+                {
+                    var wb = BoundsFast;
+                    RenderWorldNative.UpdateRendererWorldBounds(this, in wb);
+                }
+                else if (!m_NativeDynamicBounds)
+                {
+                    var lb = GetLocalBounds();
+                    RenderWorldNative.UpdateRendererLocalBounds(this, in lb);
+                }
             }
         }
 
@@ -650,8 +658,18 @@ namespace UnityEngine
         internal virtual void SetLocalBounds(Bounds value)
         {
             m_LocalBoundsOverride = value;
-            if (m_NativeRenderSlot >= 0 && !m_NativeDynamicBounds)
-                RenderWorldNative.UpdateRendererLocalBounds(this, in value);
+            if (m_NativeRenderSlot >= 0)
+            {
+                if (RenderWorldNative.UsesStaticBakedWorldBounds(this))
+                {
+                    var wb = BoundsFast;
+                    RenderWorldNative.UpdateRendererWorldBounds(this, in wb);
+                }
+                else if (!m_NativeDynamicBounds)
+                {
+                    RenderWorldNative.UpdateRendererLocalBounds(this, in value);
+                }
+            }
         }
 
         /// <summary>The local bounds set through bounds / localBounds, if any.</summary>
@@ -1034,10 +1052,18 @@ namespace UnityEngine
             if (m_GameObject != null && m_GameObject.GetComponent<MeshRenderer>() is MeshRenderer renderer)
             {
                 renderer.InvalidateCachedMeshFilter();
-                if (renderer.m_NativeRenderSlot >= 0 && !renderer.m_NativeDynamicBounds && !renderer.LocalBoundsOverride.HasValue)
+                if (renderer.m_NativeRenderSlot >= 0)
                 {
-                    var lb = renderer.GetLocalBounds();
-                    RenderWorldNative.UpdateRendererLocalBounds(renderer, in lb);
+                    if (RenderWorldNative.UsesStaticBakedWorldBounds(renderer))
+                    {
+                        var wb = renderer.BoundsFast;
+                        RenderWorldNative.UpdateRendererWorldBounds(renderer, in wb);
+                    }
+                    else if (!renderer.m_NativeDynamicBounds && !renderer.LocalBoundsOverride.HasValue)
+                    {
+                        var lb = renderer.GetLocalBounds();
+                        RenderWorldNative.UpdateRendererLocalBounds(renderer, in lb);
+                    }
                 }
                 renderer.Dirty();
             }

@@ -388,6 +388,11 @@ namespace Unbound.Runtime
             return slot;
         }
 
+        /// <summary>True for a static-batched renderer with no movable batch root: its world
+        /// bounds are baked once in world space and stay fixed unless overridden.</summary>
+        internal static bool UsesStaticBakedWorldBounds(Renderer renderer) =>
+            renderer.m_StaticBatched && renderer.m_StaticBatchRoot == null;
+
         internal static uint ComputeFlags(Renderer renderer, bool dynamicBounds, bool trustsBounds, bool trustsShadowBounds, bool meshLikeShadow)
         {
             uint flags = FlagAlive | FlagActive;
@@ -395,7 +400,7 @@ namespace Unbound.Runtime
             if (renderer.m_GpuDriven) flags |= FlagGpuDriven;
             if (trustsBounds) flags |= FlagTrustsBounds;
             if (trustsShadowBounds) flags |= FlagTrustsShadowBounds;
-            if (renderer.HasWorldBoundsOverride) flags |= FlagWorldBoundsOverride;
+            if (renderer.HasWorldBoundsOverride || UsesStaticBakedWorldBounds(renderer)) flags |= FlagWorldBoundsOverride;
             if (dynamicBounds) flags |= FlagDynamicBounds;
             if (renderer.NothingToDraw) flags |= FlagNothingToDraw;
             if (renderer.isVisible) flags |= FlagVisible;
@@ -408,7 +413,7 @@ namespace Unbound.Runtime
 
         internal static bool IsDynamicBoundsRenderer(Renderer renderer)
         {
-            if (renderer.m_StaticBatched) return true;
+            if (renderer.m_StaticBatched) return renderer.m_StaticBatchRoot != null;
             var go = renderer.m_GameObject;
             var t = go?.m_Transform;
             if (t != null && t.m_Header != null
@@ -455,10 +460,13 @@ namespace Unbound.Runtime
                 tslot = (uint)t.m_Slot;
             }
 
+            bool staticBaked = UsesStaticBakedWorldBounds(renderer);
             Bounds local = default;
             Bounds world = default;
             if (renderer.HasWorldBoundsOverride)
                 world = renderer.WorldBoundsOverrideValue;
+            else if (staticBaked)
+                world = renderer.BoundsFast;
             else if (!dynamicBounds)
                 local = renderer.localBounds;
 
@@ -483,15 +491,19 @@ namespace Unbound.Runtime
             renderer.m_NativeDynamicBounds = dynamicBounds;
             renderer.m_LastNativeNothingToDraw = renderer.NothingToDraw;
             renderer.m_LastNativeTrustsBounds = trusts;
-            renderer.m_HasNativeWorldBounds = dynamicBounds;
-            if (dynamicBounds)
+            bool hasWorld = dynamicBounds || renderer.HasWorldBoundsOverride || staticBaked;
+            renderer.m_HasNativeWorldBounds = hasWorld;
+            if (hasWorld)
             {
                 renderer.m_LastNativeWorldCenter = wc;
                 renderer.m_LastNativeWorldExtents = we;
+            }
+            if (dynamicBounds)
+            {
                 renderer.m_DynamicListIndex = s_DynamicRenderers.Count;
                 s_DynamicRenderers.Add(renderer);
             }
-            else if (renderer is MeshRenderer mr)
+            else if (!staticBaked && renderer is MeshRenderer mr)
             {
                 var mesh = mr.CachedFilterMesh();
                 mr.m_NativeMeshRef = mesh;
@@ -638,9 +650,22 @@ namespace Unbound.Runtime
             if (slot < 0 || api == null || api->RendererSetMeta == null) return;
 
             bool dynamicBounds = IsDynamicBoundsRenderer(renderer);
+            bool staticBaked = UsesStaticBakedWorldBounds(renderer);
             bool transitionedToStatic = false;
-            if (!dynamicBounds && !renderer.HasWorldBoundsOverride)
+            if (!dynamicBounds && !renderer.HasWorldBoundsOverride && !staticBaked)
                 renderer.m_HasNativeWorldBounds = false;
+            if (staticBaked && renderer.m_MeshListIndex >= 0)
+            {
+                int last = s_MeshBoundRenderers.Count - 1;
+                if (renderer.m_MeshListIndex < last)
+                {
+                    var moved = s_MeshBoundRenderers[last];
+                    s_MeshBoundRenderers[renderer.m_MeshListIndex] = moved;
+                    moved.m_MeshListIndex = renderer.m_MeshListIndex;
+                }
+                s_MeshBoundRenderers.RemoveAt(last);
+                renderer.m_MeshListIndex = -1;
+            }
             if (dynamicBounds != renderer.m_NativeDynamicBounds)
             {
                 renderer.m_NativeDynamicBounds = dynamicBounds;
@@ -680,7 +705,7 @@ namespace Unbound.Runtime
                         s_DynamicRenderers.RemoveAt(last);
                         renderer.m_DynamicListIndex = -1;
                     }
-                    if (renderer is MeshRenderer mr)
+                    if (!staticBaked && renderer is MeshRenderer mr)
                     {
                         var mesh = mr.CachedFilterMesh();
                         mr.m_NativeMeshRef = mesh;
@@ -733,7 +758,12 @@ namespace Unbound.Runtime
             }
 
             api->RendererSetMeta((uint)slot, flags, layer, shadow, renderer.renderingLayerMask, sortingVal, lodSlot, lodMask);
-            if (transitionedToStatic && !renderer.HasWorldBoundsOverride)
+            if (staticBaked)
+            {
+                var wb = renderer.BoundsFast;
+                UpdateRendererWorldBounds(renderer, in wb);
+            }
+            else if (transitionedToStatic && !renderer.HasWorldBoundsOverride)
             {
                 var lb = renderer.localBounds;
                 UpdateRendererLocalBounds(renderer, in lb);
