@@ -351,7 +351,8 @@ namespace UnityEngine.Rendering
 
         static void SetFrustumCulling(ref ShadowSplitData split, Matrix4x4 worldToProjection, float near)
         {
-            var planes = GeometryUtility.CalculateFrustumPlanes(worldToProjection);
+            Span<Plane> planes = stackalloc Plane[6];
+            Camera.FrustumPlanes(in worldToProjection, planes);
             split.cullingPlaneCount = planes.Length;
             for (int i = 0; i < planes.Length; i++) split.SetCullingPlane(i, planes[i]);
             split.cullingSphere = new Vector4(0f, 0f, 0f, float.NegativeInfinity);
@@ -1420,6 +1421,12 @@ namespace Unbound.Runtime
         /// meshes') light indices, and visible non-ShadowsOnly renderers' reflection probe indices,
         /// plus each renderer's/queued draw's slice in <see cref="LightIndices"/>.</summary>
         internal readonly List<int> LightIndices = new List<int>();
+        /// <summary>Parallel to <see cref="LightIndices"/> when <see cref="HasSubtractiveLight"/>
+        /// is true: non-zero when the entry's light is baked into the Subtractive lightmap.</summary>
+        internal readonly List<byte> LightInLightmap = new List<byte>();
+        internal LightImportance.PreparedLight[] PreparedLights;
+        internal int PreparedLightCount;
+        internal bool PreparedLightsBuilt;
         internal readonly List<int> ProbeIndices = new List<int>();
         internal readonly Dictionary<Renderer, (int Offset, int Count)> RendererLightRanges = new Dictionary<Renderer, (int, int)>();
         internal readonly Dictionary<int, (int Offset, int Count)> QueuedLightRanges = new Dictionary<int, (int, int)>();
@@ -1545,6 +1552,9 @@ namespace Unbound.Runtime
             HasProbeIndexMap = false;
             ProbeIndexMapCount = 0;
             LightIndices.Clear();
+            LightInLightmap.Clear();
+            PreparedLightCount = 0;
+            PreparedLightsBuilt = false;
             ProbeIndices.Clear();
             RendererLightRanges.Clear();
             QueuedLightRanges.Clear();
@@ -1595,22 +1605,47 @@ namespace Unbound.Runtime
         /// queued draws, matching Unity 6000.0.71f1 (tests/projects/cullindexlists): ranked by
         /// <see cref="LightImportance"/> and mapped through <see cref="CullingData.MapLightIndex"/>
         /// (uncapped past 8).</summary>
+        internal static ReadOnlySpan<LightImportance.PreparedLight> EnsurePreparedLights(CullingData data, out bool hasSubtractiveLight)
+        {
+            if (data == null || !data.Lights.IsCreated || data.Lights.Length == 0)
+            {
+                hasSubtractiveLight = false;
+                return ReadOnlySpan<LightImportance.PreparedLight>.Empty;
+            }
+            if (!data.PreparedLightsBuilt)
+            {
+                int n = data.Lights.Length;
+                if (data.PreparedLights == null || data.PreparedLights.Length < n)
+                    data.PreparedLights = new LightImportance.PreparedLight[Math.Max(n, 16)];
+                int count = 0;
+                bool anySub = false;
+                for (int i = 0; i < n; i++)
+                {
+                    var vl = data.Lights[i];
+                    bool inLm = FrameBuilder.InLightmap(vl.light);
+                    if (inLm) anySub = true;
+                    if (LightImportance.Prepare(i, in vl, inLm, out var prep))
+                        data.PreparedLights[count++] = prep;
+                }
+                data.PreparedLightCount = count;
+                data.HasSubtractiveLight = anySub;
+                data.PreparedLightsBuilt = true;
+            }
+            hasSubtractiveLight = data.HasSubtractiveLight;
+            return data.PreparedLights.AsSpan(0, data.PreparedLightCount);
+        }
+
         internal static void EnsureLightIndices(CullingData data)
         {
             if (data == null || data.LightIndicesBuilt) return;
             data.LightIndices.Clear();
+            data.LightInLightmap.Clear();
             data.RendererLightRanges.Clear();
             data.QueuedLightRanges.Clear();
             var candidates = s_IndexCandidates;
             int visibleCount = data.Visible.Count;
-            bool hasLights = data.Lights.IsCreated && data.Lights.Length > 0;
-            bool hasSubtractiveLight = false;
-            if (hasLights)
-            {
-                for (int i = 0; i < data.Lights.Length; i++)
-                    if (FrameBuilder.InLightmap(data.Lights[i].light)) { hasSubtractiveLight = true; break; }
-            }
-            data.HasSubtractiveLight = hasSubtractiveLight;
+            var prepared = EnsurePreparedLights(data, out bool hasSubtractiveLight);
+            bool hasLights = prepared.Length > 0;
             for (int rIdx = 0; rIdx < visibleCount; rIdx++)
             {
                 var r = data.Visible[rIdx];
@@ -1620,11 +1655,17 @@ namespace Unbound.Runtime
                 {
                     if (hasSubtractiveLight && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE)
                         Stubs.Ignored("CullingResults.lightIndexCount(subtractive lightmap)", "is unmeasured for lightmapped renderers under Subtractive mixed lighting");
-                    FrameBuilder.CollectLightCandidates(data, r.bounds, r.m_GameObject.m_Layer, lightmapped: false, candidates);
+                    var bounds = r.BoundsFast;
+                    FrameBuilder.CollectLightCandidatesPrepared(prepared, in bounds, r.m_GameObject.m_Layer, lightmapped: false, candidates);
                     for (int i = 0; i < candidates.Count; i++)
                     {
-                        int mapped = data.MapLightIndex(candidates[i].Index);
-                        if (mapped >= 0) data.LightIndices.Add(mapped);
+                        int rawIdx = candidates[i].Index;
+                        int mapped = data.MapLightIndex(rawIdx);
+                        if (mapped >= 0)
+                        {
+                            data.LightIndices.Add(mapped);
+                            if (hasSubtractiveLight) data.LightInLightmap.Add(FrameBuilder.InLightmap(data.Lights[rawIdx].light) ? (byte)1 : (byte)0);
+                        }
                     }
                 }
                 data.RendererLightRanges[r] = (offset, data.LightIndices.Count - offset);
@@ -1645,11 +1686,16 @@ namespace Unbound.Runtime
                 if (hasLights)
                 {
                     var bounds = q.WorldBounds ?? FrameBuilder.WorldBounds(q.Mesh.bounds, q.Matrix);
-                    FrameBuilder.CollectLightCandidates(data, bounds, q.Layer, lightmapped: false, candidates);
+                    FrameBuilder.CollectLightCandidatesPrepared(prepared, in bounds, q.Layer, lightmapped: false, candidates);
                     for (int i = 0; i < candidates.Count; i++)
                     {
-                        int mapped = data.MapLightIndex(candidates[i].Index);
-                        if (mapped >= 0) data.LightIndices.Add(mapped);
+                        int rawIdx = candidates[i].Index;
+                        int mapped = data.MapLightIndex(rawIdx);
+                        if (mapped >= 0)
+                        {
+                            data.LightIndices.Add(mapped);
+                            if (hasSubtractiveLight) data.LightInLightmap.Add(FrameBuilder.InLightmap(data.Lights[rawIdx].light) ? (byte)1 : (byte)0);
+                        }
                     }
                 }
                 var range = (offset, data.LightIndices.Count - offset);

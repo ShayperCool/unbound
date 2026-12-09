@@ -826,7 +826,8 @@ namespace UnityEngine
                 orthoSize = orthographicSize,
                 cameraPixelHeight = pixelHeight,
             };
-            var planes = FrustumPlanes(matrix);
+            Span<Plane> planes = stackalloc Plane[6];
+            FrustumPlanes(in matrix, planes);
             if (m_CullingMatrix == null) CorrectClipPlanes(planes);
             cullingParameters.cullingPlaneCount = planes.Length;
             for (int i = 0; i < planes.Length; i++) cullingParameters.SetCullingPlane(i, planes[i]);
@@ -892,7 +893,7 @@ namespace UnityEngine
             planes[5] = new Plane(-forward, along + farClipPlane);
         }
 
-        static void FrustumPlanes(in Matrix4x4 m, Span<Plane> planes)
+        internal static void FrustumPlanes(in Matrix4x4 m, Span<Plane> planes)
         {
             Vector4 row0 = m.GetRow(0), row1 = m.GetRow(1), row2 = m.GetRow(2), row3 = m.GetRow(3);
             Span<Vector4> coefficients = stackalloc Vector4[] { row3 + row0, row3 - row0, row3 + row1, row3 - row1, row3 + row2, row3 - row2 };

@@ -141,6 +141,9 @@ namespace UnityEngine.Rendering
         List<Color> m_ClearColors;
         List<Dictionary<int, object>> m_PropDicts;
         internal int m_PropDictUsed;
+        byte[] m_BufferDataBytes;
+        int m_BufferDataLength;
+        const int MaxRetainedBufferDataSlab = 2 * 1024 * 1024;
 
         static readonly ulong[][] s_MrtHandles = NewMrtHandles();
         static readonly Color[][] s_ClearColorBuffers = NewClearColorBuffers();
@@ -289,6 +292,9 @@ namespace UnityEngine.Rendering
                 for (int i = 0; i < m_PropDictUsed; i++) m_PropDicts[i].Clear();
                 m_PropDictUsed = 0;
             }
+            m_BufferDataLength = 0;
+            if (m_BufferDataBytes != null && m_BufferDataBytes.Length > MaxRetainedBufferDataSlab)
+                m_BufferDataBytes = null;
         }
 
         void ExecuteCommand(in Cmd cmd, Context c)
@@ -649,7 +655,8 @@ namespace UnityEngine.Rendering
                     Shader.SetGlobalConstantBuffer(cmd.Int0, (GraphicsBuffer)cmd.Obj0, cmd.Int1, cmd.Int2);
                     return;
                 case CmdKind.SetBufferData:
-                    ((GpuBufferStorage)cmd.Obj0).Write((long)m_Ulongs[cmd.Int0], (byte[])cmd.Obj1);
+                    ((GpuBufferStorage)cmd.Obj0).Write((long)m_Ulongs[cmd.Int0],
+                        cmd.Int2 == 0 ? ReadOnlySpan<byte>.Empty : new ReadOnlySpan<byte>(m_BufferDataBytes, cmd.Int1, cmd.Int2));
                     return;
                 case CmdKind.SetBufferCounterValueCompute:
                     ((ComputeBuffer)cmd.Obj0).SetCounterValue((uint)cmd.Int0);

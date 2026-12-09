@@ -230,6 +230,7 @@ namespace UnityEngine.Rendering
         public void Dispose()
         {
             Clear();
+            m_BufferDataBytes = null;
             m_Disposed = true;
         }
 
@@ -934,18 +935,24 @@ namespace UnityEngine.Rendering
             AddCmd(new Cmd { Kind = CmdKind.SetGlobalConstantBufferGraphics, Obj0 = buffer, Int0 = nameID, Int1 = offset, Int2 = size }, 20);
         public void SetGlobalConstantBuffer(GraphicsBuffer buffer, string name, int offset, int size) => SetGlobalConstantBuffer(buffer, Shader.PropertyToID(name), offset, size);
 
-        // The data is checked and copied when recorded, written when the command runs.
+        // The data is checked and copied when recorded into the reusable byte slab, written when the command runs.
         void SetBufferData(GpuBufferStorage buffer, Array data, int start, int bufferStart, int count, GpuBufferStorage.Names names)
         {
-            var (offset, bytes) = buffer.Prepare(data, start, bufferStart, count, names);
-            AddCmd(new Cmd { Kind = CmdKind.SetBufferData, Obj0 = buffer, Obj1 = bytes, Int0 = AddUlong((ulong)offset) }, BufferDataSize + bytes.Length);
+            long offset = buffer.PrepareInto(data, start, bufferStart, count, names, ref m_BufferDataBytes, ref m_BufferDataLength, out int sliceStart, out int sliceLength);
+            AddCmd(new Cmd { Kind = CmdKind.SetBufferData, Obj0 = buffer, Int0 = AddUlong((ulong)offset), Int1 = sliceStart, Int2 = sliceLength }, BufferDataSize + sliceLength);
+        }
+
+        void SetBufferData<T>(GpuBufferStorage buffer, List<T> data, int start, int bufferStart, int count, GpuBufferStorage.Names names) where T : struct
+        {
+            long offset = buffer.PrepareInto(data, start, bufferStart, count, names, ref m_BufferDataBytes, ref m_BufferDataLength, out int sliceStart, out int sliceLength);
+            AddCmd(new Cmd { Kind = CmdKind.SetBufferData, Obj0 = buffer, Int0 = AddUlong((ulong)offset), Int1 = sliceStart, Int2 = sliceLength }, BufferDataSize + sliceLength);
         }
 
         unsafe void SetBufferData<T>(GpuBufferStorage buffer, NativeArray<T> data, int start, int bufferStart, int count, GpuBufferStorage.Names names) where T : struct
         {
-            var (offset, bytes) = buffer.Prepare(Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(data), data.Length,
-                Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<T>(), start, bufferStart, count, names);
-            AddCmd(new Cmd { Kind = CmdKind.SetBufferData, Obj0 = buffer, Obj1 = bytes, Int0 = AddUlong((ulong)offset) }, BufferDataSize + bytes.Length);
+            long offset = buffer.PrepareInto(Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafeReadOnlyPtr(data), data.Length,
+                Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<T>(), start, bufferStart, count, names, ref m_BufferDataBytes, ref m_BufferDataLength, out int sliceStart, out int sliceLength);
+            AddCmd(new Cmd { Kind = CmdKind.SetBufferData, Obj0 = buffer, Int0 = AddUlong((ulong)offset), Int1 = sliceStart, Int2 = sliceLength }, BufferDataSize + sliceLength);
         }
 
         static readonly GpuBufferStorage.Names s_GraphicsNames = GpuBufferStorage.Commands;
@@ -957,15 +964,15 @@ namespace UnityEngine.Rendering
         public void SetBufferData(ComputeBuffer buffer, Array data) => SetBufferData(buffer.Storage, data, 0, 0, data?.Length ?? 0, s_ComputeNames);
         public void SetBufferData(ComputeBuffer buffer, Array data, int managedBufferStartIndex, int graphicsBufferStartIndex, int count) =>
             SetBufferData(buffer.Storage, data, managedBufferStartIndex, graphicsBufferStartIndex, count, s_ComputeNames);
-        public void SetBufferData<T>(GraphicsBuffer buffer, List<T> data) where T : struct => SetBufferData(buffer.Storage, data.ToArray(), 0, 0, data.Count, s_GraphicsNames);
+        public void SetBufferData<T>(GraphicsBuffer buffer, List<T> data) where T : struct => SetBufferData(buffer.Storage, data, 0, 0, data?.Count ?? 0, s_GraphicsNames);
         public void SetBufferData<T>(GraphicsBuffer buffer, List<T> data, int managedBufferStartIndex, int graphicsBufferStartIndex, int count) where T : struct =>
-            SetBufferData(buffer.Storage, data.ToArray(), managedBufferStartIndex, graphicsBufferStartIndex, count, s_GraphicsNames);
+            SetBufferData(buffer.Storage, data, managedBufferStartIndex, graphicsBufferStartIndex, count, s_GraphicsNames);
         public void SetBufferData<T>(GraphicsBuffer buffer, NativeArray<T> data) where T : struct => SetBufferData(buffer.Storage, data, 0, 0, data.Length, s_GraphicsNames);
         public void SetBufferData<T>(GraphicsBuffer buffer, NativeArray<T> data, int nativeBufferStartIndex, int graphicsBufferStartIndex, int count) where T : struct =>
             SetBufferData(buffer.Storage, data, nativeBufferStartIndex, graphicsBufferStartIndex, count, s_GraphicsNames);
-        public void SetBufferData<T>(ComputeBuffer buffer, List<T> data) where T : struct => SetBufferData(buffer.Storage, data.ToArray(), 0, 0, data.Count, s_ComputeNames);
+        public void SetBufferData<T>(ComputeBuffer buffer, List<T> data) where T : struct => SetBufferData(buffer.Storage, data, 0, 0, data?.Count ?? 0, s_ComputeNames);
         public void SetBufferData<T>(ComputeBuffer buffer, List<T> data, int managedBufferStartIndex, int graphicsBufferStartIndex, int count) where T : struct =>
-            SetBufferData(buffer.Storage, data.ToArray(), managedBufferStartIndex, graphicsBufferStartIndex, count, s_ComputeNames);
+            SetBufferData(buffer.Storage, data, managedBufferStartIndex, graphicsBufferStartIndex, count, s_ComputeNames);
         public void SetBufferData<T>(ComputeBuffer buffer, NativeArray<T> data) where T : struct => SetBufferData(buffer.Storage, data, 0, 0, data.Length, s_ComputeNames);
         public void SetBufferData<T>(ComputeBuffer buffer, NativeArray<T> data, int nativeBufferStartIndex, int graphicsBufferStartIndex, int count) where T : struct =>
             SetBufferData(buffer.Storage, data, nativeBufferStartIndex, graphicsBufferStartIndex, count, s_ComputeNames);

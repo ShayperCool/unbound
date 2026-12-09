@@ -3500,8 +3500,10 @@ namespace Unbound.Runtime
                                 bool lightmapped = lightmaps && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE;
                                 int layer = r.m_GameObject.m_Layer;
                                 float mainLit = MainLightWeightHoisted(mainCullingMask, mainInLightmap, layer, lightmapped);
-                                if (measuredIndices && Culling.TryGetRendererLights(data, r, out int offset, out int count) && (!lightmapped || !data.HasSubtractiveLight))
-                                    plain = PerObjectLightsFromSliceFast(data, mainLit, offset, count, allowShared: true);
+                                if (measuredIndices && Culling.TryGetRendererLights(data, r, out int offset, out int count))
+                                    plain = (lightmapped && data.HasSubtractiveLight)
+                                        ? PerObjectLightsFromSliceFilteredFast(data, mainLit, offset, count, allowShared: true)
+                                        : PerObjectLightsFromSliceFast(data, mainLit, offset, count, allowShared: true);
                                 else
                                     plain = PerObjectLightsFast(data, r.BoundsFast, layer, lightmapped, mainLit,
                                         measuredIndices ? Culling.RendererLightOffset(data, r) : 0, allowShared: true);
@@ -3520,8 +3522,10 @@ namespace Unbound.Runtime
                                 int layer = r.m_GameObject.m_Layer;
                                 float mainLit = MainLightWeightHoisted(mainCullingMask, mainInLightmap, layer, lightmapped);
                                 bool needMutable = block != null;
-                                if (measuredIndices && Culling.TryGetRendererLights(data, r, out int offset, out int count) && (!lightmapped || !data.HasSubtractiveLight))
-                                    baseLights = PerObjectLightsFromSliceFast(data, mainLit, offset, count, allowShared: !needMutable);
+                                if (measuredIndices && Culling.TryGetRendererLights(data, r, out int offset, out int count))
+                                    baseLights = (lightmapped && data.HasSubtractiveLight)
+                                        ? PerObjectLightsFromSliceFilteredFast(data, mainLit, offset, count, allowShared: !needMutable)
+                                        : PerObjectLightsFromSliceFast(data, mainLit, offset, count, allowShared: !needMutable);
                                 else
                                     baseLights = PerObjectLightsFast(data, r.BoundsFast, layer, lightmapped, mainLit,
                                         measuredIndices ? Culling.RendererLightOffset(data, r) : 0, allowShared: !needMutable);
@@ -3595,19 +3599,22 @@ namespace Unbound.Runtime
 
         internal static void CollectLightCandidates(CullingData data, Bounds bounds, int layer, bool lightmapped, List<LightImportance.Candidate> candidates)
         {
+            var prepared = Culling.EnsurePreparedLights(data, out _);
+            CollectLightCandidatesPrepared(prepared, in bounds, layer, lightmapped, candidates);
+        }
+
+        internal static void CollectLightCandidatesPrepared(ReadOnlySpan<LightImportance.PreparedLight> prepared, in Bounds bounds, int layer, bool lightmapped, List<LightImportance.Candidate> candidates)
+        {
             candidates.Clear();
+            int layerBit = 1 << layer;
             var center = bounds.center;
-            for (int i = 0; i < data.Lights.Length; i++)
+            for (int i = 0; i < prepared.Length; i++)
             {
-                var light = data.Lights[i];
-                var l = light.light;
-                if (l == null || (l.cullingMask & (1 << layer)) == 0) continue;
-                if (lightmapped && InLightmap(l)) continue;
-                var matrix = light.localToWorldMatrix;
-                var position = (Vector3)matrix.GetColumn(3);
-                if (!LightImportance.Reaches(light.lightType, position, light.range, bounds)) continue;
-                if (light.lightType == LightType.Spot && !LightImportance.SpotReaches(matrix, light.range, light.spotAngle, bounds)) continue;
-                candidates.Add(new LightImportance.Candidate(i, LightImportance.Of(l, light.lightType, position, light.range, center), candidates.Count));
+                ref readonly var p = ref prepared[i];
+                if ((p.CullingMask & layerBit) == 0) continue;
+                if (lightmapped && p.InLightmap) continue;
+                if (!LightImportance.ReachesPrepared(in p, in bounds)) continue;
+                candidates.Add(new LightImportance.Candidate(p.Index, LightImportance.ImportancePrepared(in p, center), candidates.Count));
             }
             LightImportance.Sort(candidates);
         }
@@ -3621,6 +3628,29 @@ namespace Unbound.Runtime
                 if (main != null && (main.cullingMask & (1 << layer)) != 0 && !(lightmapped && InLightmap(main))) return 1f;
             }
             return 0f;
+        }
+
+        static Dictionary<int, object> PerObjectLightsFromSliceFilteredFast(CullingData data, float mainLit, int offset, int count, bool allowShared)
+        {
+            Span<float> indices = stackalloc float[MaxPerObjectLights];
+            var list = data.LightIndices;
+            var inLm = data.LightInLightmap;
+            int kept = 0;
+            for (int k = 0; k < count; k++)
+            {
+                int idx = offset + k;
+                if (inLm[idx] != 0) continue;
+                if (kept < MaxPerObjectLights) indices[kept] = list[idx];
+                kept++;
+            }
+            if (allowShared && kept == 0 && offset == 0)
+                return mainLit != 0f ? s_ZeroLightsMainLit : s_ZeroLightsUnlit;
+            var lights = DrawPropertyPool.Copy(null);
+            lights[s_LightDataId] = DrawPropertyPool.Vector4Box(new Vector4(offset, kept, mainLit, 0f));
+            lights[s_LightIndicesId] = DrawPropertyPool.Vector4Pair(
+                new Vector4(indices[0], indices[1], indices[2], indices[3]),
+                new Vector4(indices[4], indices[5], indices[6], indices[7]));
+            return lights;
         }
 
         static Dictionary<int, object> PerObjectLightsFromSliceFast(CullingData data, float mainLit, int offset, int count, bool allowShared)

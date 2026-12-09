@@ -99,7 +99,7 @@ namespace Unbound.Runtime.Jobs
         static readonly Dictionary<ulong, JobRecord> s_Records = new Dictionary<ulong, JobRecord>(64);
         static readonly object s_RecordPoolLock = new object();
         static readonly Stack<JobRecord> s_RecordPool = new Stack<JobRecord>(32);
-        const int MaxPooledRecords = 256;
+        const int MaxPooledRecords = 1024;
         static int s_PendingTransformJobs;
         [ThreadStatic] static List<JobRecord> t_CombineScratch;
         [ThreadStatic] static List<JobHandle> t_PendingTransforms;

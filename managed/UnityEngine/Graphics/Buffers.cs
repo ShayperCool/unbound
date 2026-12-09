@@ -202,29 +202,64 @@ namespace Unbound.Runtime
                 throw new ArgumentException($"{names.Api}: Accessing {size} bytes at offset {offset} for Buffer of size {Size} bytes is not possible.");
         }
 
-        /// <summary>Checks a write of elements [start, start + count) of an array at buffer element
-        /// <paramref name="bufferStart"/> (counted in the array's element size, as Unity's) and
-        /// copies its bytes: the Editor's exceptions for bad ranges and writes past the end.</summary>
-        internal unsafe (long Offset, byte[] Bytes) Prepare(Array data, int start, int bufferStart, int count, Names names)
+        internal unsafe long PrepareInto(Array data, int start, int bufferStart, int count, Names names, ref byte[] slab, ref int slabLength, out int sliceStart, out int sliceLength)
         {
             int elementSize = CheckedBlittableArrayElementSize(data);
             ValidateWrite(data.Length, elementSize, start, bufferStart, count, names, out long offset, out long size);
-            var bytes = size == 0 ? Array.Empty<byte>() : new byte[size];
-            if (size > 0)
+            sliceLength = checked((int)size);
+            if (sliceLength == 0)
             {
-                fixed (byte* ptr = &MemoryMarshal.GetArrayDataReference(data))
-                    new ReadOnlySpan<byte>(ptr + (long)start * elementSize, checked((int)size)).CopyTo(bytes);
+                sliceStart = 0;
+                return offset;
             }
-            return (offset, bytes);
+            sliceStart = ReserveSlab(ref slab, ref slabLength, sliceLength);
+            fixed (byte* ptr = &MemoryMarshal.GetArrayDataReference(data))
+                new ReadOnlySpan<byte>(ptr + (long)start * elementSize, sliceLength).CopyTo(slab.AsSpan(sliceStart, sliceLength));
+            return offset;
         }
 
-        internal unsafe (long Offset, byte[] Bytes) Prepare(void* data, int length, int elementSize, int start, int bufferStart, int count, Names names)
+        internal long PrepareInto<T>(List<T> data, int start, int bufferStart, int count, Names names, ref byte[] slab, ref int slabLength, out int sliceStart, out int sliceLength) where T : struct
+        {
+            if (data == null) throw new ArgumentNullException(nameof(data));
+            int elementSize = BlittableListElement<T>.Size;
+            if (elementSize < 0)
+                throw new ArgumentException($"List passed to SetData must be blittable. {typeof(T)} is not blittable.");
+            ValidateWrite(data.Count, elementSize, start, bufferStart, count, names, out long offset, out long size);
+            sliceLength = checked((int)size);
+            if (sliceLength == 0)
+            {
+                sliceStart = 0;
+                return offset;
+            }
+            sliceStart = ReserveSlab(ref slab, ref slabLength, sliceLength);
+            MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(data).Slice(start, count)).CopyTo(slab.AsSpan(sliceStart, sliceLength));
+            return offset;
+        }
+
+        internal unsafe long PrepareInto(void* data, int length, int elementSize, int start, int bufferStart, int count, Names names, ref byte[] slab, ref int slabLength, out int sliceStart, out int sliceLength)
         {
             ValidateWrite(length, elementSize, start, bufferStart, count, names, out long offset, out long size);
-            var bytes = size == 0 ? Array.Empty<byte>() : new byte[size];
-            if (size > 0)
-                new ReadOnlySpan<byte>((byte*)data + (long)start * elementSize, checked((int)size)).CopyTo(bytes);
-            return (offset, bytes);
+            sliceLength = checked((int)size);
+            if (sliceLength == 0)
+            {
+                sliceStart = 0;
+                return offset;
+            }
+            sliceStart = ReserveSlab(ref slab, ref slabLength, sliceLength);
+            new ReadOnlySpan<byte>((byte*)data + (long)start * elementSize, sliceLength).CopyTo(slab.AsSpan(sliceStart, sliceLength));
+            return offset;
+        }
+
+        static int ReserveSlab(ref byte[] slab, ref int slabLength, int bytes)
+        {
+            int start = slabLength;
+            int needed = checked(start + bytes);
+            if (slab == null)
+                slab = new byte[Math.Max(256, needed)];
+            else if (slab.Length < needed)
+                Array.Resize(ref slab, Math.Max(slab.Length * 2, needed));
+            slabLength = needed;
+            return start;
         }
 
         internal unsafe void SetData(Array data, int start, int bufferStart, int count, Names names)
