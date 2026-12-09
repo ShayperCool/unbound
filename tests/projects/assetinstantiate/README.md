@@ -103,7 +103,6 @@ mutation, GPU-only Texture2D cloning and other releases remain outside this scop
 The `--overrides` companion adds 43 strict values for unset, set and cleared
 overrides on an original/clone pair. The indexers report the effective clip;
 GetOverrides and deprecated clips report the raw replacement, which is null
-when no replacement is set. The
-[6000.0 Unity C# reference](https://github.com/Unity-Technologies/UnityCsReference/blob/6000.0/Modules/Animation/ScriptBindings/AnimatorOverrideController.bindings.cs)
+when no replacement is set. The Unity 6000.0 [AnimatorOverrideController API](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/AnimatorOverrideController.html)
 exposes these as separate queries. Two independent GPU Editor captures agree;
 the gate checks this additional reference without changing the existing oracles.

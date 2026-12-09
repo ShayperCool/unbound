@@ -518,7 +518,7 @@ namespace UnityEditor
             Redo = 1,
         }
 
-        /// <summary>A selection change undone or redone (Unity's own C#, Editor/Mono/Undo.cs).</summary>
+        /// <summary>Raised when a selection change is undone or redone (Unity 6000.0).</summary>
         internal static event Action<UndoRedoType> selectionUndoRedoPerformed;
 
         static void OnSelectionUndo(bool redo)

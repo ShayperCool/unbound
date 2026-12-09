@@ -10,10 +10,9 @@ Documented (Scripting API 6000.0,
 [RunAfterClassAttribute](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Callbacks.RunAfterClassAttribute.html)):
 it is called after the import of any number of assets, with the imported, deleted and moved
 assets; the `didDomainReload` form also after a domain reload; the RunAfter/RunBefore attributes
-order the callbacks. Unity's own C# (6000.0, `Editor/Mono/AssetPostprocessor.cs`
-`PostprocessAllAssets`, `Editor/Mono/OrderedCallbackCollection.cs`) calls the `didDomainReload`
-form always and the four-argument form only when a list holds an asset, and orders the callbacks
-by Kahn's algorithm over the classes sorted by full name.
+order the callbacks. In Unity 6000.0.71f1 (measured here), the `didDomainReload`
+form runs always and the four-argument form runs only when a list holds an asset, with callbacks
+ordered topologically (Kahn's algorithm) over the classes sorted by full name.
 
 The project is a URP project (`ProjectSettings/URPProjectSettings.asset` up to date, so the
 pipeline does not re-import every material) with materials in `Assets/M` (`LitV9`, saved by the

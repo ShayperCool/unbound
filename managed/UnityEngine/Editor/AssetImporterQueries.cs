@@ -85,7 +85,7 @@ namespace UnityEditor
         static string ExistingAssetGuid(string path) =>
             string.IsNullOrEmpty(path) ? "" : AssetPathToGUID(path, AssetPathToGUIDOptions.OnlyExistingAssets);
 
-        // Unity's own C# (UnityCsReference 6000.0, Modules/AssetDatabase/Editor/ScriptBindings/AssetDatabase.bindings.cs).
+        // Unity 6000.0 generic convenience wrapper for SetImporterOverride(string, Type).
         public static void SetImporterOverride<T>(string path)
             where T : AssetImporter
         {

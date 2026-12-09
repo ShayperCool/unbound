@@ -350,7 +350,7 @@ namespace UnityEngine.LightTransport
 
         public ReferenceContext() { }
 
-        [Unbound.EditorFaithful("Unity's CPU ReferenceContext.Initialize always returns true (UnityCsReference 6000.0 DeviceContext.bindings.cs)")]
+        [Unbound.EditorFaithful("CPU ReferenceContext.Initialize always returns true (Unity 6000.0)")]
         public bool Initialize() => true;
 
         public void Dispose()
@@ -448,13 +448,13 @@ namespace UnityEngine.LightTransport
         public void WriteBuffer<T>(BufferSlice<T> dst, NativeArray<T> src, EventID id) where T : struct => WriteBuffer(dst, src);
         public void ReadBuffer<T>(BufferSlice<T> src, NativeArray<T> dst, EventID id) where T : struct => ReadBuffer(src, dst);
         public EventID CreateEvent() { lock (m_Lock) return new EventID(m_NextFreeEventId++); }
-        [Unbound.EditorFaithful("Unity's CPU ReferenceContext.DestroyEvent is a no-op (UnityCsReference 6000.0 DeviceContext.bindings.cs)")]
+        [Unbound.EditorFaithful("CPU ReferenceContext.DestroyEvent is a no-op (Unity 6000.0)")]
         public void DestroyEvent(EventID id) { }
-        [Unbound.EditorFaithful("Unity's CPU ReferenceContext executes synchronously so IsCompleted always returns true (UnityCsReference 6000.0 DeviceContext.bindings.cs)")]
+        [Unbound.EditorFaithful("CPU ReferenceContext executes synchronously so IsCompleted always returns true (Unity 6000.0)")]
         public bool IsCompleted(EventID id) => true;
-        [Unbound.EditorFaithful("Unity's CPU ReferenceContext executes synchronously so Wait always returns true (UnityCsReference 6000.0 DeviceContext.bindings.cs)")]
+        [Unbound.EditorFaithful("CPU ReferenceContext executes synchronously so Wait always returns true (Unity 6000.0)")]
         public bool Wait(EventID id) => true;
-        [Unbound.EditorFaithful("Unity's CPU ReferenceContext executes synchronously so Flush always returns true (UnityCsReference 6000.0 DeviceContext.bindings.cs)")]
+        [Unbound.EditorFaithful("CPU ReferenceContext executes synchronously so Flush always returns true (Unity 6000.0)")]
         public bool Flush() => true;
     }
 
@@ -1303,7 +1303,7 @@ namespace UnityEngine.LightTransport.PostProcessing
     public unsafe partial class ReferenceProbePostProcessor : IProbePostProcessor, IDisposable
     {
         public ReferenceProbePostProcessor() { }
-        [Unbound.EditorFaithful("Unity's ReferenceProbePostProcessor.Initialize always returns true (UnityCsReference 6000.0 PostProcessing.bindings.cs)")]
+        [Unbound.EditorFaithful("ReferenceProbePostProcessor.Initialize always returns true (Unity 6000.0)")]
         public bool Initialize(IDeviceContext context) => true;
         public bool ConvolveRadianceToIrradiance(IDeviceContext context, BufferSlice<SphericalHarmonicsL2> radianceIn, BufferSlice<SphericalHarmonicsL2> irradianceOut, int probeCount) =>
             CpuProbePostProcess.ConvolveReference(context, radianceIn, irradianceOut, probeCount);
@@ -1317,7 +1317,7 @@ namespace UnityEngine.LightTransport.PostProcessing
             CpuProbePostProcess.WindowReference(context, shIn, shOut, probeCount);
         public bool DeringSphericalHarmonicsL2(IDeviceContext context, BufferSlice<SphericalHarmonicsL2> shIn, BufferSlice<SphericalHarmonicsL2> shOut, int probeCount) =>
             CpuProbePostProcess.DeringReference(context, shIn, shOut, probeCount);
-        [Unbound.EditorFaithful("Unity's ReferenceProbePostProcessor holds no native resources to release (UnityCsReference 6000.0 PostProcessing.bindings.cs)")]
+        [Unbound.EditorFaithful("ReferenceProbePostProcessor holds no native resources to release (Unity 6000.0)")]
         public void Dispose() { }
     }
 }

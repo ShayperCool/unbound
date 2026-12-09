@@ -298,8 +298,7 @@ namespace UnityEditor
             EditorUtility.SetDirty(this);
         }
 
-        // The public API, as Unity's TextureImporter.bindings.cs (6000.0) writes it around the
-        // methods above.
+        // Public TextureImporter platform settings wrappers (Unity 6000.0) over the methods above.
 
         public bool GetPlatformTextureSettings(string platform, out int maxTextureSize, out TextureImporterFormat textureFormat, out int compressionQuality, out bool etc1AlphaSplitEnabled)
         {

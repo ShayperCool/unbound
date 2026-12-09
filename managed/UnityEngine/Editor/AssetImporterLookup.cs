@@ -577,9 +577,8 @@ namespace UnityEditor
         internal bool GetCompatibleWithPlatformOrAnyPlatformBuildTarget(string buildTarget) =>
             GetCompatibleWithAnyPlatform() ? !GetExcludeFromAnyPlatform(buildTarget) : Enabled(buildTarget);
 
-        /// <summary>The plug-ins of a platform. As Unity's own C# (UnityCsReference 6000.0
-        /// PluginImporter.GetImporters): with an installed platform module's importer extension, of
-        /// the plug-ins that go to one place in a build (the extension's final path) a package's
+        /// <summary>The plug-ins of a platform (Unity 6000.0): with an installed platform module's
+        /// importer extension, of the plug-ins that go to one place in a build (the extension's final path) a package's
         /// overridable one is left out beside one of the project (tests/projects/plugindefaults
         /// `importers.Android`: a static library of one name in a package and in the project).</summary>
         public static PluginImporter[] GetImporters(string platformName)

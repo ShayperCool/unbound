@@ -244,7 +244,7 @@ namespace UnityEditor
             set => Lightmapping.GetOrCreateLightingsSettings().filteringAtrousPositionSigmaIndirect = value;
         }
 
-        // Matches Unity 6000.0 LightmapEditorSettings.bindings.cs (reads and writes filteringAtrousPositionSigmaIndirect, measured tests/projects/graphicsrest lm.def.atrous & lm.mut.denoiseFilter).
+        // Matches Unity 6000.0.71f1 (reads and writes filteringAtrousPositionSigmaIndirect; tests/projects/graphicsrest lm.def.atrous & lm.mut.denoiseFilter).
         [Obsolete("LightmapEditorSettings.filteringAtrousPositionSigmaIndirect is obsolete, use LightingSettings.filteringAtrousPositionSigmaIndirect instead. ", false)]
         public static float filteringAtrousPositionSigmaAO
         {

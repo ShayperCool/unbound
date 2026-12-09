@@ -27,7 +27,7 @@ namespace UnityEditor
 
     /// <summary>
     /// Tracks an <see cref="EditorWindow"/>'s supported, preferred, and active <see cref="DataMode"/>
-    /// (Unity 6000.0 <c>Editor/Mono/DataMode.cs</c>).
+    /// (Unity 6000.0).
     /// </summary>
     [Serializable]
     internal sealed partial class DataModeController : IDataModeController

@@ -383,7 +383,7 @@ namespace UnityEditor
             return EditorGUIUtility.TrTempContent(texts);
         }
 
-        // Unity 6000.0 LocalizationDatabase.cs:439-461: preserves tooltips when localization is off
+        // Unity 6000.0.71f1 (tests/projects/editorguihelpers): preserves tooltips when localization is off
         // or the calling assembly carries [Localization], else forwards to TempContent(texts).
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
         public static GUIContent[] TempContent(string[] texts, string[] tooltips)

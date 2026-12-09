@@ -6,8 +6,7 @@ using Xunit;
 
 namespace UnityEngine.Tests
 {
-    /// <summary>EnumField's entries are the enum data Unity's EnumField reads (UnityCsReference 6000.0
-    /// EnumField.PopulateDataFromType, EnumDataUtility): obsolete values only with
+    /// <summary>EnumField's entries match Unity 6000.0 enum population rules: obsolete values only with
     /// includeObsoleteValues and never those obsolete as errors, [InspectorOrder] applied to the
     /// values as the enum data orders them, one warning for duplicate names.</summary>
     public class EnumFieldDataTests

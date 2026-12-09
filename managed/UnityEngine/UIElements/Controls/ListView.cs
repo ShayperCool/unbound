@@ -1814,7 +1814,7 @@ namespace UnityEngine.UIElements
             {
                 if (serializedObjectList == null) return;
                 // Every index but the last is reported removed, and an empty list throws here before
-                // anything changes, as in Unity 6000.0 (UnityCsReference, BaseListViewController).
+                // anything changes, matching Unity 6000.0 BaseListViewController behavior.
                 var indices = Enumerable.Range(0, GetItemsMinCount() - 1);
                 serializedObjectList.arraySize = 0;
                 serializedObjectList.ApplyChanges();

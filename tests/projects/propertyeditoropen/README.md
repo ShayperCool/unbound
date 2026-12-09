@@ -33,8 +33,7 @@ release families are unmeasured.
 
 [Unity 6.0 Manual on focused inspectors](https://docs.unity.com/en-us/engine/6000.0/manual/unity-editor/editor-windows-views-reference/using-the-inspector/inspector-focused),
 [windowFocusChanged API](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/EditorWindow-windowFocusChanged.html),
-[EditorWindow.Focus API](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/EditorWindow.Focus.html),
-[Unity 6000.0.71f1 PropertyEditor source](https://github.com/Unity-Technologies/UnityCsReference/blob/6000.0.71f1/Editor/Mono/Inspector/Core/PropertyEditor.cs#L2666-L2694)
+[EditorWindow.Focus API](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/EditorWindow.Focus.html)
 
 ```sh
 python3 tests/projects/propertyeditoropen/run.py record --label a

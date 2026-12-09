@@ -6,13 +6,12 @@ using UnityEngine;
 namespace UnityEditor
 {
     /// <summary>
-    /// EditorGUI's text, password, number and delayed fields and its sliders, as Unity 6000.0's C#
-    /// does them: one recycled text editor edits the field with keyboard focus, number fields parse
-    /// as they are typed (expressions when committed), delayed fields return their text only when
-    /// editing ends, a field's label drags its value, and a slider pairs GUI.Slider with a number
-    /// field (measured: tests/projects/editorvaluefields, Layout and Repaint answers, control ids,
-    /// GUI.changed, layout rects and a scripted mouse and keyboard sequence). Other families report
-    /// these fields not implemented and return the value they are given.
+    /// Text, password, number, delayed, and slider fields for <see cref="EditorGUI"/> matching
+    /// Unity 6000.0.71f1 (<c>tests/projects/editorvaluefields</c>): a shared recycled text editor
+    /// handles keyboard focus, numeric fields parse while typing (evaluating expressions on commit),
+    /// delayed fields commit on editing end, labels act as value-drag zones, and sliders pair a
+    /// horizontal slider with a numeric field. Unmeasured families report these fields not
+    /// implemented and return the input value unchanged.
     /// </summary>
     public sealed partial class EditorGUI
     {

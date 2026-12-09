@@ -137,7 +137,7 @@ namespace UnityEditor
                 if (m_SerializedObject == null)
                 {
                     // Reading `targets` preserves the multi-object access error on the first read
-                    // inside OnSceneGUI/OnPreviewGUI (Unity 6000.0 Editor.cs CreateSerializedObject).
+                    // inside OnSceneGUI/OnPreviewGUI (Unity 6000.0).
                     _ = targets;
                 }
                 return GetSerializedObjectInternal();
@@ -1948,7 +1948,7 @@ namespace UnityEditor
 
         public static void Label(Vector3 position, string text) => DrawLabel();
 
-        // Unity's handle id hints (Handles.cs).
+        // Handle control id hints (Unity 6000.0).
         internal static int s_xAxisMoveHandleHash = "xAxisFreeMoveHandleHash".GetHashCode();
         internal static int s_yAxisMoveHandleHash = "yAxisFreeMoveHandleHash".GetHashCode();
         internal static int s_zAxisMoveHandleHash = "zAxisFreeMoveHandleHash".GetHashCode();

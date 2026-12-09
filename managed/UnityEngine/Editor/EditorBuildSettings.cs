@@ -382,9 +382,9 @@ namespace UnityEditor
         }
     }
 
-    /// <summary>A scene of the build settings' list, as Unity's own C# makes it (6000.0,
-    /// Editor/Mono/EditorBuildSettings.bindings.cs): a path with back slashes made forward ones
-    /// (null throws), the GUID of the asset at that path, the path of the asset of a GUID.</summary>
+    /// <summary>A scene of the build settings' list (Unity 6000.0): a path with back slashes
+    /// normalized to forward slashes (null throws), the GUID of the asset at that path, and the
+    /// path of the asset of a GUID.</summary>
     public partial class EditorBuildSettingsScene : IComparable
     {
         /// <summary>The path as kept (set here without Unity's setter, which refuses null).</summary>

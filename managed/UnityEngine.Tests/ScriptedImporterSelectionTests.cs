@@ -8,7 +8,7 @@ namespace UnityEngine.Tests
     /// Which importer imports a file whose .meta names a ScriptedImporter (Unity 6000.0.71f1 Editor,
     /// tests/projects/importselfload): the named one when it lists the file's extension among those it
     /// imports, or when the .meta sets an importer override; else the extension's own. The attribute's
-    /// constructors are Unity's (Modules/AssetPipelineEditor/Public/ScriptedImporter.cs).
+    /// constructors match Unity 6000.0.
     /// </summary>
     [Collection("EditorState")]
     public sealed class ScriptedImporterSelectionTests

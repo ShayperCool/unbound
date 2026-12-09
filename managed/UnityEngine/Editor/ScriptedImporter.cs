@@ -375,8 +375,7 @@ namespace UnityEditor
 namespace UnityEditor.AssetImporters
 {
     /// <summary>Names the file extensions a ScriptedImporter class imports, those it may override
-    /// the importer of, its version and its place in the import queue (Unity's own C#,
-    /// Modules/AssetPipelineEditor/Public/ScriptedImporter.cs).</summary>
+    /// the importer of, its version and its place in the import queue (Unity 6000.0).</summary>
     [AttributeUsage(AttributeTargets.Class, Inherited = false)]
     public partial class ScriptedImporterAttribute : Attribute
     {

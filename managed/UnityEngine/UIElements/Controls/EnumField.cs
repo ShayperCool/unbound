@@ -13,8 +13,8 @@ using System.Reflection;
 //   - `text` "Return the text value of the currently selected enum";
 //   - USS class names from the page's USS class table.
 // The menu is the same dropdown menu DropdownField opens (IGenericMenu, GenericDropdownMenu).
-// The items are the enum data Unity's EnumField reads (UnityCsReference 6000.0 EnumField,
-// EnumDataUtility): the value's InspectorName when it has one, else its nicified name,
+// The items are the enum entries EnumField populates in Unity 6000.0 (EnumDataUtility):
+// the value's InspectorName when it has one, else its nicified name,
 // [InspectorOrder] applied; obsolete values only with includeObsoleteValues.
 // Measured for Unity 6000.0.71f1 (Compat.UitkRuntimeControlsMeasured, tests/projects/uitkruntimecontrols):
 //   - plain TextElement (not EnumTextElement), visualInput.pickingMode = Ignore, pointer/mouse

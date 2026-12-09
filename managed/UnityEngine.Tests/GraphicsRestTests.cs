@@ -405,7 +405,7 @@ namespace UnityEngine.Tests
                     LightmapEditorSettings.maxAtlasHeight = origMaxHeight;
                 }
 
-                // filteringAtrousPositionSigmaAO aliases filteringAtrousPositionSigmaIndirect (UnityCsReference + graphicsrest).
+                // filteringAtrousPositionSigmaAO aliases filteringAtrousPositionSigmaIndirect (Unity 6000.0, graphicsrest).
                 LightmapEditorSettings.filteringAtrousPositionSigmaIndirect = 1.25f;
                 Xunit.Assert.Equal(1.25f, LightmapEditorSettings.filteringAtrousPositionSigmaAO);
                 LightmapEditorSettings.filteringAtrousPositionSigmaAO = 0.75f;

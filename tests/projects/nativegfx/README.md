@@ -462,9 +462,9 @@ on the direct explicit request.
 
 Command-buffer requests omit that entry-point diagnostic, including native-array
 and slice destinations. Recording is quiet; a bad mip reports its error when the
-buffer executes. The selected release's [direct bindings](https://github.com/Unity-Technologies/UnityCsReference/blob/6000.0/Runtime/Export/Graphics/AsyncGPUReadback.bindings.cs)
-and [command-buffer bindings](https://github.com/Unity-Technologies/UnityCsReference/blob/6000.0/Runtime/Export/Graphics/RenderingCommandBuffer.bindings.cs)
-use those different request paths. The shared conversion and completion code retains
+buffer executes. Direct [AsyncGPUReadback](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Rendering.AsyncGPUReadback.html)
+and [CommandBuffer.RequestAsyncReadback](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Rendering.CommandBuffer.RequestAsyncReadback.html)
+use those different request paths in Unity 6000.0.71f1 (measured here). The shared conversion and completion code retains
 that distinction.
 
 Vulkan Alpha8 readback reports ReadPixels support for its unnamed graphics-format

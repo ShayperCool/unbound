@@ -4,12 +4,11 @@ using UnityEngine;
 namespace UnityEditor
 {
     /// <summary>
-    /// EditorGUI's vector, rect and bounds fields and MultiFloatField/MultiIntField as Unity
-    /// 6000.0's C# lays them out: columns of number fields with short sub-labels that drag their
-    /// value, the prefix label beside the columns in wide mode and above them otherwise, a rect's
-    /// and a bound's second row below the first (measured: tests/projects/editormultifields, values,
-    /// control ids, layout rects and scripted clicks inside each sub-field). Other families report
-    /// these fields not implemented and return the value they are given.
+    /// Vector, rect, bounds, and <see cref="MultiFloatField"/>/<see cref="MultiIntField"/> controls
+    /// matching Unity 6000.0.71f1 (<c>tests/projects/editormultifields</c>): columns of number
+    /// fields with draggable sub-labels, prefix label beside columns in wide mode and above
+    /// otherwise, and multi-row layout for rect and bounds types. Unmeasured families report these
+    /// fields not implemented and return the input value unchanged.
     /// </summary>
     public sealed partial class EditorGUI
     {

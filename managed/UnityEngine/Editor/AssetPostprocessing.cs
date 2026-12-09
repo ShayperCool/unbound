@@ -196,8 +196,8 @@ namespace UnityEditor
             }
         }
 
-        /// <summary>One import's OnPostprocessAllAssets, as Unity's own C# dispatches it (6000.0,
-        /// Editor/Mono/AssetPostprocessor.cs PostprocessAllAssets): the callbacks in calling order,
+        /// <summary>Dispatches one import's OnPostprocessAllAssets callbacks matching Unity 6000.0.71f1
+        /// (<c>tests/projects/firstimport</c>): the callbacks in calling order,
         /// those with <c>didDomainReload</c> always, the four-argument ones only when some list
         /// holds an asset; an exception is logged and the next callback runs.</summary>
         static void PostprocessRound(List<MethodInfo> callbacks, string[] imported, string[] deleted, string[] moved, string[] movedFrom, bool didDomainReload)
@@ -218,9 +218,8 @@ namespace UnityEditor
         static readonly Type[] s_FourArguments = { typeof(string[]), typeof(string[]), typeof(string[]), typeof(string[]) };
         static readonly Type[] s_FiveArguments = { typeof(string[]), typeof(string[]), typeof(string[]), typeof(string[]), typeof(bool) };
 
-        /// <summary>The OnPostprocessAllAssets of an assembly's postprocessor classes, as Unity's own
-        /// C# finds them (6000.0, Editor/Mono/AssetPostprocessor.cs
-        /// OnPostprocessAllAssetsCallbackCollection): every class derived from AssetPostprocessor,
+        /// <summary>Discovers OnPostprocessAllAssets methods on postprocessor classes in an assembly
+        /// (Unity 6000.0.71f1, <c>tests/projects/firstimport</c>): every class derived from AssetPostprocessor,
         /// its static four-argument method, else its five-argument one.</summary>
         static MethodInfo[] Callbacks(Assembly assembly)
         {
@@ -239,8 +238,8 @@ namespace UnityEditor
             return callbacks.ToArray();
         }
 
-        /// <summary>OnPostprocessAllAssets callbacks in calling order, as Unity's own C# orders them
-        /// (6000.0, Editor/Mono/OrderedCallbackCollection.cs): GetPostprocessOrder does not order
+        /// <summary>Orders OnPostprocessAllAssets callbacks matching Unity 6000.0.71f1
+        /// (<c>tests/projects/firstimport</c>): GetPostprocessOrder does not order
         /// them (Scripting API 6000.0); the callbacks sorted by their class's full name are the
         /// nodes of a graph whose edges their RunAfterClass, RunBeforeClass, RunAfterPackage,
         /// RunBeforePackage, RunAfterAssembly and RunBeforeAssembly attributes ask for, taken

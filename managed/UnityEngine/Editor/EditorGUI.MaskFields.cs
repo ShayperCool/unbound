@@ -8,12 +8,11 @@ using UnityEngine;
 namespace UnityEditor
 {
     /// <summary>
-    /// EditorGUI's mask, enum-flags, layer, tag and enum popup fields as Unity 6000.0's C# does
-    /// them: keyboard-focusable popups whose menu (Unbound shows none, said once) sends its choice
-    /// back as a command to the control it was opened for; a mask's button names its single flag,
-    /// Nothing, Everything or Mixed... (measured: tests/projects/editorobjectfields, values, control
-    /// ids, GUI.changed, layout rects and the menus' commands). Other families report the fields
-    /// not implemented and return the value they are given.
+    /// Mask, enum-flags, layer, tag, and enum popup fields for <see cref="EditorGUI"/> matching
+    /// Unity 6000.0.71f1 (<c>tests/projects/editorobjectfields</c>): keyboard-focusable popups
+    /// whose menu command returns the chosen selection; mask fields summarize the selection as the
+    /// single flag name, Nothing, Everything, or Mixed... Unmeasured families report the fields
+    /// not implemented and return the input value unchanged.
     /// </summary>
     public sealed partial class EditorGUI
     {

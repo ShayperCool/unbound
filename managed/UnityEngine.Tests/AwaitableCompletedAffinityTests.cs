@@ -12,10 +12,9 @@ namespace UnityEngine.Tests
     /// and continuation"
     /// (https://docs.unity.com/en-us/engine/6000.0/manual/scripting/programming-distribute-work-threads/async-await-support/async-awaitable-continuations),
     /// states where the method's caller resumes; it does not cover readiness or a registration
-    /// after completion. The evidence for those is Unity's public 6000.0.71f1 C# reference source
-    /// (UnityCsReference 78d4b97c, Runtime/Export/Scripting/Awaitable.cs): public IsCompleted is
-    /// "_managedAwaitableDone && MatchCompletionThreadAffinity(...)", and SetContinuation on a
-    /// logically completed awaitable calls RunOrScheduleContinuation with the captured affinity.
+    /// after completion. Under Unity 6000.0.71f1 behavior, public IsCompleted checks both
+    /// logical completion and current thread-affinity match, and SetContinuation on an already
+    /// completed awaitable dispatches according to the captured affinity.
     /// That is implementation evidence for this release, unmeasured against the Editor.
     ///
     /// "Completed" (logical completion) and "ready to go on synchronously on this thread" stay two

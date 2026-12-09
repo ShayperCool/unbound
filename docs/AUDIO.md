@@ -620,9 +620,8 @@ reproduces every float of the reference within ATOL `2e-5`/RTOL `2e-4`.
   progression produces different parameters and master buffers under the same captureDeltaTime.
   These diagnostics are not oracles. A controllable unscaled reference clock remains a follow-up;
   an endpoint-only capture would not establish the running detector's timing.
-- The 6000.0 Editor exposes no Allow Wet Mixing or Wet Level control on Send or Duck Volume.
-  The published [6000.0 Inspector implementation](https://github.com/Unity-Technologies/UnityCsReference/blob/6000.0/Editor/Mono/Audio/Mixer/GUI/AudioMixerEffectView.cs)
-  excludes both units. Assets enabling wet mixing on either still fail explicitly.
+- The 6000.0 Editor exposes no Allow Wet Mixing or Wet Level control on Send or Duck Volume
+  in the Audio Mixer Inspector; both units are excluded. Assets enabling wet mixing on either still fail explicitly.
 - The Q141 PCM check verifies each device sample against saturating truncation of the master
   float multiplied by 32768, at both rates, for both the Editor and engine captures. Q167's eleven
   volume-placement controls also record the complete listener float stream: a prior mixer's

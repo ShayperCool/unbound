@@ -16,7 +16,7 @@ hide flags. The probe also assigns the flags directly, and records the order
 for both paths. The gate keeps the exact inherited root/child order difference
 visible. The two helpers prepare already-created objects. Animator preview
 creation and interactive rendering have their own native requirements.
-[Unity 6.0 HideFlags](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/HideFlags.html) · [Unity 6.0 Renderer.lightProbeUsage](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Renderer-lightProbeUsage.html) · [Unity 6000.0.71f1 C#](https://github.com/Unity-Technologies/UnityCsReference/blob/6000.0.71f1/Editor/Mono/EditorUtility.cs#L573-L588)
+[Unity 6.0 HideFlags](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/HideFlags.html) · [Unity 6.0 Renderer.lightProbeUsage](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Renderer-lightProbeUsage.html) · [Unity 6.0 EditorUtility](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/EditorUtility.html)
 
 Each capture uses a private project and records the mode. Publish a reference
 after two distinct agreeing Linux Editor launches for its mode.

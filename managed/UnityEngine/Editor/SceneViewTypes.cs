@@ -186,7 +186,7 @@ namespace UnityEditor
         internal const float k_MaxCameraFarClip = 1.844674E+19f;
         internal const float k_MinCameraNearClip = 1E-05f;
 
-        /// <summary>Scene view camera movement and clipping settings (Unity 6000.0 <c>SceneView.cs</c>).</summary>
+        /// <summary>Scene view camera movement and clipping settings (Unity 6000.0).</summary>
         [Serializable]
         public partial class CameraSettings
         {

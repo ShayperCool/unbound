@@ -22,7 +22,7 @@ namespace UnityEngine.LowLevelPhysics
 
     /// <summary>
     /// Low-level physics geometry structs and <see cref="GeometryHolder"/> container
-    /// (Unity 6000.0 <c>Modules/Physics/ScriptBindings/PhysicsGeometry.bindings.cs</c>).
+    /// (Unity 6000.0).
     /// Layout and conversion semantics match Unity 6000.0.71f1 (<c>tests/projects/defaultcontrols</c>
     /// <c>geom.*</c> and <c>tests/projects/defaultstate</c>).
     /// </summary>

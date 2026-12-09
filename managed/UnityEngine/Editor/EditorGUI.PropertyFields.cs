@@ -5,12 +5,11 @@ using UnityEngine;
 namespace UnityEditor
 {
     /// <summary>
-    /// PropertyField's controls for colour, object reference, curve, gradient, layer mask, rendering
-    /// layer mask, enum, character and the vector, rect and bounds property types, and
-    /// MultiPropertyField, as Unity 6000.0's DefaultPropertyField draws them (measured:
-    /// tests/projects/editorobjectfields sp/*, values, control ids, heights and layout rects and
-    /// scripted edits of a property; tests/projects/editorrenderinglayers rect/*/propertyField). Other
-    /// families keep the label in place of these controls and report them not implemented.
+    /// PropertyField controls for colour, object reference, curve, gradient, layer mask, rendering
+    /// layer mask, enum, character, vector, rect, and bounds properties, plus MultiPropertyField,
+    /// matching Unity 6000.0.71f1 (<c>tests/projects/editorobjectfields</c>,
+    /// <c>tests/projects/editorrenderinglayers</c>). Unmeasured families keep the label in place
+    /// of these controls and report them not implemented.
     /// </summary>
     public sealed partial class EditorGUI
     {

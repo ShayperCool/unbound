@@ -4,8 +4,8 @@ using System.Collections.Generic;
 
 namespace UnityEditor
 {
-    /// <summary>Array helpers (matches Unity's Editor/Mono/ArrayUtility.cs and the Unity 6000.0.71f1
-    /// Editor, tests/projects/editorutils array.*).</summary>
+    /// <summary>Array helpers matching the Unity 6000.0.71f1
+    /// Editor (<c>tests/projects/editorutils</c> <c>array.*</c>).</summary>
     public static partial class ArrayUtility
     {
         public static void Add<T>(ref T[] array, T item)

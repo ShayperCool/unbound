@@ -11,7 +11,7 @@ using Object = UnityEngine.Object;
 namespace UnityEditorInternal
 {
     /// <summary>
-    /// Drawing a list and its input (Unity's C#, ReorderableList.cs of 6000.0): the header, the
+    /// Drawing a list and its input (Unity 6000.0): the header, the
     /// elements (culled to a visible rect, sliding while one is dragged) and the footer, each by
     /// its callback or the default drawing, with the element rows the list measures; selection by
     /// clicks (with the action key and shift on a multi-select list), the arrow keys, Delete,

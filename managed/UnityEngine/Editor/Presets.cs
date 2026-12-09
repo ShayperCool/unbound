@@ -1002,13 +1002,13 @@ namespace UnityEditor.Presets
     }
 
     /// <summary>Applies ProjectSettings/PresetManager.asset default presets to newly imported assets
-    /// whose .meta was just created (Unity's Modules/PresetsEditor/PresetManagerPostProcessor.cs:
+    /// whose .meta was just created (Unity 6000.0:
     /// order -1000, gated on <see cref="AssetImporter.importSettingsMissing"/>).</summary>
     internal partial class PresetManagerPostProcessor : AssetPostprocessor
     {
         public PresetManagerPostProcessor() { }
 
-        [Unbound.EditorFaithful("Unity's PresetManagerPostProcessor.GetPostprocessOrder returns -1000 (Modules/PresetsEditor/PresetManagerPostProcessor.cs)")]
+        [Unbound.EditorFaithful("PresetManagerPostProcessor.GetPostprocessOrder returns -1000 (Unity 6000.0)")]
         public override int GetPostprocessOrder() => -1000;
 
         public void OnPreprocessAsset()

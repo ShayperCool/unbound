@@ -182,8 +182,8 @@ namespace UnityEditor
 
         /// <summary>Sets <paramref name="parent"/> as the parent of <paramref name="child"/>, resets
         /// local transform (or RectTransform anchoredPosition/z) and copies the parent's layer
-        /// recursively (matches Unity's Editor/Mono/GameObjectUtility.bindings.cs and the Unity
-        /// 6000.0.71f1 Editor, tests/projects/editorutils go.align.*).</summary>
+        /// recursively (matches the Unity 6000.0.71f1 Editor,
+        /// <c>tests/projects/editorutils</c> <c>go.align.*</c>).</summary>
         public static void SetParentAndAlign(GameObject child, GameObject parent)
         {
             if (parent == null) return;

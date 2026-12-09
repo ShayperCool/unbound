@@ -30,13 +30,10 @@ namespace UnityEditor
     }
 
     /// <summary>
-    /// EditorGUI's colour, curve and gradient fields as Unity 6000.0's C# does them: keyboard-
-    /// focusable controls that open their editor window on a click or Space/Return (the colour
-    /// picker, the eyedropper, the curve editor, the gradient editor: Unbound shows none, said
-    /// once, and the GUI exits as the Editor's does), take the window's change as its command, and
-    /// a colour field copies and pastes its colour with Control-C/V through the clipboard's text
-    /// (measured: tests/projects/editorobjectfields). Other families report the fields not
-    /// implemented and return the value they are given.
+    /// Colour, curve, and gradient fields for <see cref="EditorGUI"/> matching Unity 6000.0.71f1
+    /// (<c>tests/projects/editorobjectfields</c>): keyboard-focusable controls that handle picker
+    /// and editor window commands, and colour clipboard copy/paste via Control-C/V. Unmeasured
+    /// families report the fields not implemented and return the input value unchanged.
     /// </summary>
     public sealed partial class EditorGUI
     {

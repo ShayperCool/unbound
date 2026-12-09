@@ -9,8 +9,8 @@ namespace UnityEditor
 {
     /// <summary>
     /// The Editor's view tree, as far as editor code reads it: each view's position in its parent,
-    /// child hierarchy, size constraints, and where it is on the screen (Unity 6000.0
-    /// <c>Editor/Mono/View.cs</c>). Unbound's Editor has one main window, the game window, with the
+    /// child hierarchy, size constraints, and where it is on the screen (Unity 6000.0).
+    /// Unbound's Editor has one main window, the game window, with the
     /// toolbar along its top (<see cref="Toolbar.get"/>, which inspector plugins use to find the
     /// main window).
     /// </summary>

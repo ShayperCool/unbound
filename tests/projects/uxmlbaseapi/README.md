@@ -25,8 +25,7 @@ rejecting factory guard against replacing all base defaults with one blanket exc
 The Unity 6000.0 [migration guide](https://docs.unity3d.com/6000.0/Documentation/Manual/ui-systems/migrate-custom-control.html)
 documents legacy traits/factory fallback for elements without `UxmlElement`, and calls the base
 initializer before custom attribute assignments. Its example does not establish the base API's
-exact return values. The [public C# API reference source for 6000.0](https://github.com/Unity-Technologies/UnityCsReference/blob/6000.0/Modules/UIElements/Core/UXML/UxmlFactory.cs)
-also describes these APIs. Factory getter summaries that describe empty enumerables do not
+exact return values. Factory getter summaries that describe empty enumerables do not
 match the measured custom-traits controls, so the capture is the oracle for those getters.
 
 None of the five findings is an unsupported UXML feature or a Unity content error. Broader

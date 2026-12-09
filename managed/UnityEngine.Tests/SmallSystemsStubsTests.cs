@@ -9,8 +9,8 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
-    /// <summary>Members of the smaller systems that were stubs or absent, answered as Unity 6000.0's
-    /// own C# answers them (UnityCsReference 6000.0).</summary>
+    /// <summary>Members of the smaller systems that were stubs or absent, verified against
+    /// Unity 6000.0 behavior.</summary>
     public class SmallSystemsStubsTests
     {
         sealed class Capture : ILogHandler

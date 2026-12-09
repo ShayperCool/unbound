@@ -158,9 +158,7 @@ PluginImporter:
             return importer;
         }
 
-        /// <summary>Unity's own C# (UnityCsReference 6000.0
-        /// Editor/Mono/ImportSettings/DesktopPluginImporterExtension.cs CalculateFinalPluginPath):
-        /// where a standalone player puts a plug-in in a build.</summary>
+        /// <summary>Verifies standalone player final plugin output path resolution (Unity 6000.0).</summary>
         [Fact]
         public void TheStandalonePlayersPutAPluginByItsKindAndCpu()
         {

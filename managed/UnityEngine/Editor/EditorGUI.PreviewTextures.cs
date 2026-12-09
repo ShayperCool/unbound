@@ -7,14 +7,11 @@ using UnityEngine.Rendering;
 namespace UnityEditor
 {
     /// <summary>
-    /// EditorGUI's texture previews: Unity's C# (DrawPreviewTextureInternal, DrawTextureAlphaInternal,
-    /// DrawTextureTransparentInternal, DrawTransparencyCheckerTexture, GetMaterialForSpecialTexture)
-    /// drawing with the Editor's preview shaders, compiled from the release's built-in shader
-    /// sources (EditorDefaultResources/Previews) like any built-in shader. Measured against the
-    /// Unity 6000.0.71f1 Editor in Play mode (tests/projects/editorpreviewtexture): the pixels of a
-    /// colour texture, its mips, colour masks, exposure, scale modes, GUI.color, the alpha and
-    /// transparent previews, an alpha-only texture and a normal map; the properties set on a
-    /// caller's material; the error of a transparent preview without image or aspect; outside OnGUI.
+    /// Texture preview drawing for <see cref="EditorGUI"/> using the release's built-in preview
+    /// shaders. Matches the Unity 6000.0.71f1 Editor in Play mode
+    /// (<c>tests/projects/editorpreviewtexture</c>): colour texture pixels, mips, colour masks,
+    /// exposure, scale modes, <see cref="GUI.color"/>, alpha and transparent previews, alpha-only
+    /// textures, normal maps, caller material properties, error handling, and outside-OnGUI behavior.
     /// Virtual texturing previews are not supported (Unbound has no virtual texturing).
     /// </summary>
     public sealed partial class EditorGUI

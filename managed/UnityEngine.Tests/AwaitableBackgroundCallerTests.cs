@@ -12,9 +12,8 @@ namespace UnityEngine.Tests
     /// (https://docs.unity.com/en-us/engine/6000.0/manual/scripting/programming-distribute-work-threads/async-await-support/async-awaitable-continuations):
     /// "If the method is called from the main thread, it resumes on the main thread. Otherwise it
     /// resumes on a .NET ThreadPool thread." The effect of MainThreadAsync and BackgroundThreadAsync
-    /// is "local to the current method only". That is the default dispatch; Unity's 6000.0.71f1 C#
-    /// reference source (UnityCsReference 78d4b97c, Awaitable.cs MatchCompletionThreadAffinity)
-    /// continues a background caller inline on any thread but the main one, so only completion on
+    /// is "local to the current method only". In addition to that default dispatch, Unity 6000.0.71f1
+    /// continues a background caller inline on any thread other than the main thread, so only completion on
     /// the main thread queues it to the pool. Completion sources are not async methods and keep
     /// resuming their awaiter on the completing thread.
     ///

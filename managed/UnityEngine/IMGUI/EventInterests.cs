@@ -4,7 +4,7 @@ namespace UnityEngine
 {
     /// <summary>
     /// Events a <see cref="UnityEditor.GUIView"/> opts into receiving and laying out
-    /// (Unity 6000.0 <c>Modules/IMGUI/EventInterests.cs</c>).
+    /// (Unity 6000.0).
     /// </summary>
     internal partial struct EventInterests
     {

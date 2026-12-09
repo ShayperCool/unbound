@@ -6,15 +6,12 @@ using Object = UnityEngine.Object;
 namespace UnityEditor
 {
     /// <summary>
-    /// EditorGUI's object fields as Unity 6000.0's C# does them: a keyboard-focusable control that
-    /// takes a dropped object its validator accepts (a GameObject's component for a component
-    /// type; scene objects only where allowed), pings its object on a click, clears it with Delete,
-    /// Backspace or the Delete command while focused, and opens the object picker from its button
-    /// (Unbound shows no picker: said once, and the GUI exits as the Editor's does); a texture or
-    /// sprite field taller than a line is a square thumbnail (measured:
-    /// tests/projects/editorobjectfields, values, control ids, GUI.changed, layout rects and
-    /// scripted clicks, keys and drops). Other families report the fields not implemented and
-    /// return the object they are given.
+    /// Object picker fields for <see cref="EditorGUI"/> matching Unity 6000.0.71f1
+    /// (<c>tests/projects/editorobjectfields</c>): keyboard-focusable controls supporting drag-and-drop
+    /// validation (extracting matching components from GameObjects and enforcing scene-object rules),
+    /// click-to-ping, keyboard clear (Delete/Backspace/Delete command), object picker button
+    /// dispatch, and square thumbnail layout for tall texture/sprite fields. Unmeasured families
+    /// report these fields not implemented and return the input object unchanged.
     /// </summary>
     public sealed partial class EditorGUI
     {

@@ -183,10 +183,9 @@ namespace UnityEditor.UIElements
             if (colorCount != v.ColorKeyCount || alphaCount != v.AlphaKeyCount || rawValue.mode != v.mode)
                 return false;
 
-            // A key's time counts only when the incoming one is NaN: Unity 6000.0's equality compares
-            // the incoming key time with itself (UnityCsReference GradientField.EqualsCurrentValue,
-            // the same on later branches), so a time-only edit is no change (tests/projects/gradientbinding
-            // standalone.equality_and_null).
+            // A key's time counts only when the incoming one is NaN: in Unity 6000.0.71f1,
+            // equality compares the incoming key time with itself, so a time-only edit does not
+            // register as a change (tests/projects/gradientbinding standalone.equality_and_null).
             for (int i = 0; i < colorCount; i++)
             {
                 var currentKey = rawValue.ColorKeyAt(i);

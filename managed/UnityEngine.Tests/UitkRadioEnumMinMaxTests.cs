@@ -395,8 +395,7 @@ namespace UnityEngine.Tests
         // [doc] "Makes a dropdown for switching between enum values"; Init's includeObsoleteValues:
         // "Set to true to display obsolete values as choices".
         // [choice] Item texts as above, in declaration order; the current value is checked.
-        // An obsolete value reads "<name> (Obsolete)", as the enum data Unity's EnumField uses
-        // names it (UnityCsReference 6000.0 EnumDataUtility).
+        // An obsolete value reads "<name> (Obsolete)", matching Unity 6000.0 EnumField enum formatting.
         // Red on 9dbe3085: the stub ShowMenu adds no item.
         [Fact]
         public void MenuListsTheEnumValues()

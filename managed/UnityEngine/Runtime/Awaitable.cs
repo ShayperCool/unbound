@@ -64,10 +64,8 @@ namespace UnityEngine
         /// Awaitable` method called on the main thread, asked off it; one called off the main thread,
         /// asked on it). The awaiter's IsCompleted is this one, so an await on such a thread does not
         /// go on at once: it registers its continuation, which SetContinuation then moves to a
-        /// suitable thread. Unity's public 6000.0.71f1 C# reference source (UnityCsReference 78d4b97c,
-        /// Runtime/Export/Scripting/Awaitable.cs) returns IsCompletedNoLock here, "_managedAwaitableDone
-        /// && MatchCompletionThreadAffinity(_completionThreadAffinity)"; that is implementation
-        /// evidence for this release, not a documented guarantee. For None (frame waits, completion
+        /// suitable thread. Requiring both completion and thread-affinity match here is a Unity
+        /// 6000.0 behavior rather than a documented guarantee. For None (frame waits, completion
         /// sources, AsyncOperation awaitables) and on a thread that suits the affinity it equals
         /// IsLogicallyCompleted.
         /// </summary>
@@ -78,7 +76,7 @@ namespace UnityEngine
 
         /// <summary>Completed (with a result, an exception or a cancellation), whatever the calling
         /// thread. Engine code that asks whether completion has happened, rather than whether to
-        /// continue synchronously here, uses this one (the reference source's IsLogicallyCompletedNoLock).
+        /// continue synchronously here, uses this property.
         /// </summary>
         internal bool IsLogicallyCompleted
         {
@@ -142,16 +140,12 @@ namespace UnityEngine
         /// is the continuation queued to the pool, as a task, so that an exception thrown by it stays
         /// in that task instead of ending the process.
         ///
-        /// Two sources are distinguished here. The Manual ("Awaitable completion and continuation")
-        /// states the default dispatch: a method called off the main thread "resumes on a .NET
-        /// ThreadPool thread". Unity's public 6000.0.71f1 C# reference source (UnityCsReference
-        /// 78d4b97c, Awaitable.cs MatchCompletionThreadAffinity / RunOrScheduleContinuation) adds the
-        /// affinity optimization followed here: BackgroundThread matches "ManagedThreadId !=
-        /// _mainThreadId", so completion on any other thread continues inline without a hop, and
-        /// Task.Run is the fallback when completion happens on the main thread. That is
-        /// implementation evidence for this release, not a promise that every off-main completion
-        /// moves to a pool thread; it is unmeasured against the Editor. Used both by completion and
-        /// by a registration on an awaitable that has already completed (SetContinuation).
+        /// The Manual ("Awaitable completion and continuation") states the default dispatch: a method
+        /// called off the main thread "resumes on a .NET ThreadPool thread". For BackgroundThread
+        /// affinity, any non-main thread is accepted inline without a hop, and Task.Run is used as
+        /// the fallback when completion happens on the main thread (unmeasured against the Editor).
+        /// Used both by completion and by a registration on an awaitable that has already completed
+        /// (SetContinuation).
         /// </summary>
         static void RunOrScheduleContinuation(AwaiterCompletionThreadAffinity affinity, Action continuation)
         {
