@@ -252,10 +252,12 @@ namespace UnityEditor.AssetImporters
             var sprites = info.SpriteCount > 0
                 ? Unbound.Runtime.AssetImporters.ImportedSprites(texture, key, name).ConvertAll(p => p.Sprite).ToArray()
                 : Array.Empty<Sprite>();
-            if (sprites.Length > 0 && settings.secondarySpriteTextures is { Length: > 0 } secondary)
+            var secondary = settings.secondarySpriteTextures is { Length: > 0 } sec ? sec : null;
+            foreach (var sprite in sprites)
             {
-                foreach (var sprite in sprites)
-                    sprite.SetSecondaryTextures(secondary);
+                sprite.hideFlags = HideFlags.None;
+                sprite.IsPersistentAsset = false;
+                if (secondary != null) sprite.SetSecondaryTextures(secondary);
             }
             var output = new TextureGenerationOutput(texture, Thumbnail(source, texels, linearColor), sprites);
             if (settings.enablePostProcessor)
