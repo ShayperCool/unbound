@@ -1,0 +1,39 @@
+[package]
+name = "unbound-ios"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone iOS static runtime library (libunbound_ios.a): wgpu Metal surface, IUnityGraphicsMetal*, UnityRegisterRenderingPluginV5, and UnitySendMessage bridge"
+
+[lib]
+name = "unbound_ios"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+unbound-compat.workspace = true
+unbound-graphics.workspace = true
+unbound-plugin-api.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSRange", "NSString"] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "MTLAllocation",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "parking_lot", "metal"] }
