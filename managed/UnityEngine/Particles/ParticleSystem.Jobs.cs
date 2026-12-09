@@ -86,6 +86,7 @@ namespace UnityEngine
         {
             ParticleSystemManager.Sync();
             FinishStartedJobs();
+            m_ParticleStateVersion++;
         }
 
         /// <summary>A started job finishes and its writes are taken in before a change to the
@@ -117,7 +118,11 @@ namespace UnityEngine
             // No job started (each schedule threw after taking the data): no copy was made, none goes back.
             bool copied = !m_JobFillDue;
             m_JobFillDue = false;
-            if (copied && !m_Destroyed) m_JobBuffers.Flush(this);
+            if (copied && !m_Destroyed)
+            {
+                m_JobBuffers.Flush(this);
+                m_ParticleStateVersion++;
+            }
         }
 
         /// <summary>The system is gone: its jobs finish and their buffers go.</summary>

@@ -406,13 +406,36 @@ namespace UnityEngine
             }
         }
 
+        ParticleSystem m_CachedLocalBoundsSystem;
+        int m_CachedLocalBoundsVersion = -1;
+        int m_CachedLocalBoundsCount = -1;
+        int m_CachedLocalBoundsTransformVersion = -1;
+        Matrix4x4 m_CachedLocalBoundsToWorld;
+        Vector3 m_CachedLocalBoundsScale;
+        Bounds m_CachedLocalBounds;
+
         internal override Bounds GetLocalBounds()
         {
             var ps = System;
             if (ps == null || ps.m_Count == 0) return default;
-            var world = WorldBounds(ps);
+            var toWorld = ps.SimulationToWorld();
+            var scale = ps.EmitterScale();
+            var t = m_GameObject.m_Transform;
+            int tVer = t.SyncedVersion;
+            int psVer = ps.m_ParticleStateVersion;
+            int count = ps.m_Count;
+            if (ReferenceEquals(ps, m_CachedLocalBoundsSystem)
+                && psVer == m_CachedLocalBoundsVersion
+                && count == m_CachedLocalBoundsCount
+                && tVer == m_CachedLocalBoundsTransformVersion
+                && scale == m_CachedLocalBoundsScale
+                && toWorld == m_CachedLocalBoundsToWorld)
+            {
+                return m_CachedLocalBounds;
+            }
+            var world = WorldBounds(ps, in toWorld, scale);
             // The world box back in the transform's space (its corners' box).
-            var inv = transform.worldToLocalMatrix;
+            var inv = t.worldToLocalMatrix;
             var c = inv.MultiplyPoint3x4(world.center);
             var e = world.extents;
             var x = inv.MultiplyVector(new Vector3(e.x, 0, 0));
@@ -422,7 +445,15 @@ namespace UnityEngine
                 Mathf.Abs(x.x) + Mathf.Abs(y.x) + Mathf.Abs(z.x),
                 Mathf.Abs(x.y) + Mathf.Abs(y.y) + Mathf.Abs(z.y),
                 Mathf.Abs(x.z) + Mathf.Abs(y.z) + Mathf.Abs(z.z));
-            return new Bounds(c, extents * 2f);
+            var local = new Bounds(c, extents * 2f);
+            m_CachedLocalBoundsSystem = ps;
+            m_CachedLocalBoundsVersion = psVer;
+            m_CachedLocalBoundsCount = count;
+            m_CachedLocalBoundsTransformVersion = tVer;
+            m_CachedLocalBoundsToWorld = toWorld;
+            m_CachedLocalBoundsScale = scale;
+            m_CachedLocalBounds = local;
+            return local;
         }
 
         // ------------------------------------------------------------------ culling bounds
@@ -676,23 +707,41 @@ namespace UnityEngine
             return reach;
         }
 
-        static Bounds WorldBounds(ParticleSystem ps)
+        static Bounds WorldBounds(ParticleSystem ps, in Matrix4x4 toWorld, Vector3 scale)
         {
-            var toWorld = ps.SimulationToWorld();
-            var scale = ps.EmitterScale();
-            float maxScale = LargestAxis(scale);
-            Vector3 min = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), max = -min;
-            for (int i = 0; i < ps.m_Count; i++)
+            float halfMaxScale = 0.5f * LargestAxis(scale);
+            bool worldSpace = ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.World;
+            bool simpleSize = !ps.m_Size.enabled && !ps.m_SizeBySpeed.enabled && !ps.m_Noise.enabled;
+            bool size3D = ps.m_Storage3DSize;
+            float minX = float.MaxValue, minY = float.MaxValue, minZ = float.MaxValue;
+            float maxX = -float.MaxValue, maxY = -float.MaxValue, maxZ = -float.MaxValue;
+            var particles = ps.m_Particles;
+            int count = ps.m_Count;
+            for (int i = 0; i < count; i++)
             {
-                ref var p = ref ps.m_Particles[i];
-                var w = toWorld.MultiplyPoint3x4(p.m_Position);
-                var s = ps.CurrentSize3D(ref p);
-                float r = 0.5f * maxScale * LargestAxis(s);
-                min = Vector3.Min(min, w - new Vector3(r, r, r));
-                max = Vector3.Max(max, w + new Vector3(r, r, r));
+                ref var p = ref particles[i];
+                Vector3 w = worldSpace ? p.m_Position : toWorld.MultiplyPoint3x4(p.m_Position);
+                float maxAxisSize;
+                if (simpleSize)
+                {
+                    maxAxisSize = size3D ? LargestAxis(p.m_StartSize) : Mathf.Abs(p.m_StartSize.x);
+                }
+                else
+                {
+                    maxAxisSize = LargestAxis(ps.CurrentSize3D(ref p));
+                }
+                float r = halfMaxScale * maxAxisSize;
+                float lx = w.x - r, ly = w.y - r, lz = w.z - r;
+                float hx = w.x + r, hy = w.y + r, hz = w.z + r;
+                if (lx < minX) minX = lx;
+                if (ly < minY) minY = ly;
+                if (lz < minZ) minZ = lz;
+                if (hx > maxX) maxX = hx;
+                if (hy > maxY) maxY = hy;
+                if (hz > maxZ) maxZ = hz;
             }
             var b = new Bounds();
-            b.SetMinMax(min, max);
+            b.SetMinMax(new Vector3(minX, minY, minZ), new Vector3(maxX, maxY, maxZ));
             return b;
         }
 

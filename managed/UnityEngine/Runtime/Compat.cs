@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace Unbound.Runtime
 {
@@ -1140,7 +1141,11 @@ namespace Unbound.Runtime
 
         /// <summary>Transform local pose normalization and matrix zero signs, measured by transformmatrix
         /// on Unity 6000.0.71f1. Other families retain the previous unmeasured rounding.</summary>
-        internal static bool TransformLocalPoseMatrixMeasured => Family == ReleaseFamily.Unity6000_0;
+        internal static bool TransformLocalPoseMatrixMeasured
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Family == ReleaseFamily.Unity6000_0;
+        }
 
         /// <summary>Script-created sprite geometry reservations measured by spritememory on 6000.0.71f1.</summary>
         internal static bool SpriteGeometryMemoryMeasured => Family == ReleaseFamily.Unity6000_0;
@@ -1228,12 +1233,8 @@ namespace Unbound.Runtime
         /// <summary>The project's release's major version (2022, 6000, ...).</summary>
         internal static int Major
         {
-            get
-            {
-                var v = UnityEngine.ProjectInfo.UnityVersion ?? "";
-                int dot = v.IndexOf('.');
-                return int.TryParse(dot < 0 ? v : v.Substring(0, dot), NumberStyles.Integer, CultureInfo.InvariantCulture, out var m) ? m : 6000;
-            }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Current.Major;
         }
 
         /// <summary>Old GUILayer documents are discarded on scene load in the measured release
@@ -1489,7 +1490,11 @@ namespace Unbound.Runtime
         /// Reference/unity-6000.0.71f1). The rendering answers below give its measured behaviour
         /// to every release of the 6000.0 family; the other families' answers are listed in
         /// docs/COMPATIBILITY_GAPS.md ("Rendering rules measured on one release").</summary>
-        internal static bool RenderingMeasured => Family == ReleaseFamily.Unity6000_0;
+        internal static bool RenderingMeasured
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Family == ReleaseFamily.Unity6000_0;
+        }
 
         /// <summary>DrawMeshNow and CommandBuffer.DrawMesh keep the submitted winding, including
         /// negative determinants (samplerstates StencilFaces/RendererFaces). Other releases retain
@@ -1662,7 +1667,11 @@ namespace Unbound.Runtime
 
         // The Editor and renderer both preserve the extents of transformed bounds directly.
         internal const string BoundsTransformFamily = "6000.0";
-        internal static bool BoundsTransformMeasured => Family == ReleaseFamily.Unity6000_0;
+        internal static bool BoundsTransformMeasured
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Family == ReleaseFamily.Unity6000_0;
+        }
 
         /// <summary>Birth sub-emitter origins, emission intervals and ages measured by
         /// tests/projects/particlerandom (Simulate) and tests/projects/particlerender birthstart/*
@@ -1771,7 +1780,11 @@ namespace Unbound.Runtime
         /// family's <see cref="MeasuredRelease"/>. Another family (6000.1, 6000.3) is another
         /// version and keeps the unmeasured behaviour until it is measured. The Rust side asks
         /// the same question (unbound_compat::MeasuredFamily).</summary>
-        internal static ReleaseFamily Family => Current.Family;
+        internal static ReleaseFamily Family
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Current.Family;
+        }
 
         /// <summary>The measured family of <paramref name="release"/> (for a release other than
         /// the project's).</summary>
@@ -1795,35 +1808,57 @@ namespace Unbound.Runtime
         internal const string MeasuredFamilies = "the Unity 6000.0 release family (measured on 6000.0.71f1)";
 
         // Parsed once per version string: hot paths (per draw, per particle) ask. The cache is
-        // replaced whole, so another thread sees a consistent entry.
+        // replaced whole, so another thread sees a consistent entry. Steady-state reads hit the
+        // ReferenceEquals fast path with zero string comparison or allocation.
         static ParsedRelease Current
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
-                var v = UnityEngine.ProjectInfo.UnityVersion ?? "";
+                var v = UnityEngine.ProjectInfo.UnityVersion;
                 var cached = s_Release;
-                if (cached != null && string.Equals(cached.Version, v, StringComparison.Ordinal)) return cached;
-                var parsed = Parse(v);
-                cached = new ParsedRelease(v, parsed, FamilyOf(parsed));
-                s_Release = cached;
-                return cached;
+                if (ReferenceEquals(cached.RawVersion, v)) return cached;
+                return UpdateCurrent(v);
             }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static ParsedRelease UpdateCurrent(string v)
+        {
+            var normalized = v ?? "";
+            var cached = s_Release;
+            if (string.Equals(cached.Version, normalized, StringComparison.Ordinal))
+            {
+                var refreshed = new ParsedRelease(v, normalized, cached.Parsed, cached.Family, cached.Major);
+                s_Release = refreshed;
+                return refreshed;
+            }
+            var parsed = Parse(normalized);
+            int dot = normalized.IndexOf('.');
+            int major = int.TryParse(dot < 0 ? normalized.AsSpan() : normalized.AsSpan(0, dot), NumberStyles.Integer, CultureInfo.InvariantCulture, out var m) ? m : 6000;
+            var updated = new ParsedRelease(v, normalized, parsed, FamilyOf(parsed), major);
+            s_Release = updated;
+            return updated;
         }
 
         sealed class ParsedRelease
         {
+            internal readonly string RawVersion;
             internal readonly string Version;
             internal readonly (int Major, int Minor, int Patch, char Stage, int Build)? Parsed;
             internal readonly ReleaseFamily Family;
-            internal ParsedRelease(string version, (int, int, int, char, int)? parsed, ReleaseFamily family)
+            internal readonly int Major;
+            internal ParsedRelease(string rawVersion, string version, (int, int, int, char, int)? parsed, ReleaseFamily family, int major)
             {
+                RawVersion = rawVersion;
                 Version = version;
                 Parsed = parsed;
                 Family = family;
+                Major = major;
             }
         }
 
-        static ParsedRelease s_Release;
+        static ParsedRelease s_Release = new ParsedRelease(null, "", null, ReleaseFamily.Unmeasured, 6000);
 
         static (int Major, int Minor, int Patch, char Stage, int Build)? Parse(string v)
         {

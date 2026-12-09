@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Unbound.Runtime;
 
 namespace UnityEngine.Rendering
@@ -12,11 +13,18 @@ namespace UnityEngine.Rendering
         // Reserved lookup index recorded by tests/projects/sortinglookup on Unity 6000.0.71f1.
         internal const int InvalidIndex = (1 << 20) - 1;
         static readonly List<SortingGroup> s_ActiveGroups = new List<SortingGroup>();
-        static int s_LiveCount;
+        static readonly Dictionary<Transform, SortingGroup> s_ActiveByTransform = new Dictionary<Transform, SortingGroup>();
+        static int s_UnattachedCount;
         int m_Index = InvalidIndex;
-        bool m_LiveCounted;
+        bool m_CountedUnattached;
 
-        internal static bool HasAnyLive => s_LiveCount > 0;
+        internal static bool HasAnyLive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => s_ActiveGroups.Count > 0 || s_UnattachedCount > 0;
+        }
+
+        internal static int ActiveGroupCount => s_ActiveGroups.Count;
 
         internal static int invalidSortingGroupID
         {
@@ -34,8 +42,24 @@ namespace UnityEngine.Rendering
             return (uint)index < (uint)s_ActiveGroups.Count ? s_ActiveGroups[index] : null;
         }
 
+        internal override void OnAttached()
+        {
+            base.OnAttached();
+            ClearUnattached();
+        }
+
+        void ClearUnattached()
+        {
+            if (m_CountedUnattached)
+            {
+                m_CountedUnattached = false;
+                s_UnattachedCount--;
+            }
+        }
+
         internal override void OnEngineEnable()
         {
+            ClearUnattached();
             if (m_Index != InvalidIndex) return;
             RegisterGroups();
             // The renderers below a group that comes into force change: the GPU Resident Drawer
@@ -100,6 +124,8 @@ namespace UnityEngine.Rendering
                         throw new NotSupportedException("SortingGroup lookup has exhausted its active-group index range.");
                     group.m_Index = s_ActiveGroups.Count;
                     s_ActiveGroups.Add(group);
+                    if (!s_ActiveByTransform.ContainsKey(node))
+                        s_ActiveByTransform[node] = group;
                 }
             }
         }
@@ -107,12 +133,8 @@ namespace UnityEngine.Rendering
         internal override void OnEngineDisable() => Unregister();
         internal override void OnEngineDestroy()
         {
+            ClearUnattached();
             Unregister();
-            if (m_LiveCounted)
-            {
-                m_LiveCounted = false;
-                s_LiveCount--;
-            }
         }
 
         void Unregister()
@@ -124,6 +146,20 @@ namespace UnityEngine.Rendering
             moved.m_Index = m_Index;
             s_ActiveGroups.RemoveAt(last);
             m_Index = InvalidIndex;
+            var t = m_GameObject?.m_Transform;
+            if (t != null && s_ActiveByTransform.TryGetValue(t, out var current) && ReferenceEquals(current, this))
+            {
+                s_ActiveByTransform.Remove(t);
+                var comps = m_GameObject.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    if (comps[i] is SortingGroup other && !ReferenceEquals(other, this) && other.m_Index != InvalidIndex && other.isActiveAndEnabled)
+                    {
+                        s_ActiveByTransform[t] = other;
+                        break;
+                    }
+                }
+            }
         }
 
         internal int m_SortingLayerID;
@@ -132,8 +168,8 @@ namespace UnityEngine.Rendering
 
         public SortingGroup()
         {
-            s_LiveCount++;
-            m_LiveCounted = true;
+            s_UnattachedCount++;
+            m_CountedUnattached = true;
         }
 
         public string sortingLayerName
@@ -150,17 +186,33 @@ namespace UnityEngine.Rendering
 
         /// <summary>The nearest active and enabled sorting group on a renderer's GameObject or above
         /// it.</summary>
-        internal static SortingGroup Enclosing(Renderer renderer) => NearestFrom(renderer.m_GameObject?.m_Transform);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static SortingGroup Enclosing(Renderer renderer) =>
+            (s_ActiveGroups.Count | s_UnattachedCount) == 0 ? null : NearestFromActive(renderer.m_GameObject?.m_Transform);
 
         /// <summary>The nearest active and enabled sorting group on <paramref name="start"/>'s
         /// GameObject or above it; none from a null transform.</summary>
-        internal static SortingGroup NearestFrom(Transform start)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static SortingGroup NearestFrom(Transform start) =>
+            (s_ActiveGroups.Count | s_UnattachedCount) == 0 || start == null ? null : NearestFromActive(start);
+
+        static SortingGroup NearestFromActive(Transform start)
         {
-            if (s_LiveCount <= 0) return null;
+            if (s_UnattachedCount == 0)
+            {
+                for (var t = start; t != null; t = t.m_Parent)
+                {
+                    if (s_ActiveByTransform.TryGetValue(t, out var group) && group.isActiveAndEnabled)
+                        return group;
+                }
+                return null;
+            }
             for (var t = start; t != null; t = t.m_Parent)
             {
-                var group = t.m_GameObject.GetComponent<SortingGroup>();
-                if (group != null && group.isActiveAndEnabled) return group;
+                if (s_ActiveByTransform.TryGetValue(t, out var group) && group.isActiveAndEnabled)
+                    return group;
+                var fallback = t.m_GameObject.GetComponent<SortingGroup>();
+                if (fallback != null && fallback.isActiveAndEnabled) return fallback;
             }
             return null;
         }

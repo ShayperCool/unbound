@@ -142,9 +142,12 @@ namespace UnityEngine
 
         /// <summary>Called by the module setters: a property set while playing ends procedural
         /// mode until the next playback (see <see cref="proceduralSimulationSupported"/>).</summary>
+        internal int m_ParticleStateVersion;
+
         internal ParticleSystem ModifiedByScript()
         {
             if (m_IsPlaying) m_ProceduralLost = true;
+            m_ParticleStateVersion++;
             return this;
         }
 
@@ -848,6 +851,7 @@ namespace UnityEngine
         {
             m_Count = 0;
             m_RingIndex = 0;
+            m_ParticleStateVersion++;
             ClearTrails();
             DisableModuleLights();
         }
