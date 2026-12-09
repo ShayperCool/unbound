@@ -245,24 +245,85 @@ namespace Unbound.Runtime
                 if (Matches(handle) && RealNode(handle) is { ExternalWriter: true }) throw ExternalWriteError();
         }
 
-        internal static void SetFlag(in AtomicSafetyHandle handle, Action<Node> set)
+        internal static void SetExclusiveWeak(in AtomicSafetyHandle handle, bool enabled)
         {
             lock (s_Lock)
             {
                 var node = RealNode(handle);
                 if (node == null) return;
-                set(node);
+                node.ExclusiveWeak = enabled;
                 UpdateBits(node);
             }
         }
 
-        internal static bool GetFlag(in AtomicSafetyHandle handle, Func<Node, bool> get, bool fallback)
+        internal static bool GetExclusiveWeak(in AtomicSafetyHandle handle)
+        {
+            lock (s_Lock) return RealNode(handle)?.ExclusiveWeak ?? false;
+        }
+
+        internal static void SetUndisposable(in AtomicSafetyHandle handle)
         {
             lock (s_Lock)
             {
                 var node = RealNode(handle);
-                return node != null ? get(node) : fallback;
+                if (node == null) return;
+                node.Undisposable = true;
+                UpdateBits(node);
             }
+        }
+
+        internal static void SetAllowSecondaryWriting(in AtomicSafetyHandle handle, bool allowWriting)
+        {
+            lock (s_Lock)
+            {
+                var node = RealNode(handle);
+                if (node == null) return;
+                node.AllowSecondaryWriting = allowWriting;
+                UpdateBits(node);
+            }
+        }
+
+        internal static void SetBumpSecondaryOnScheduleWrite(in AtomicSafetyHandle handle, bool value)
+        {
+            lock (s_Lock)
+            {
+                var node = RealNode(handle);
+                if (node == null) return;
+                node.BumpSecondaryOnScheduleWrite = value;
+                UpdateBits(node);
+            }
+        }
+
+        internal static void SetAllowReadOrWrite(in AtomicSafetyHandle handle, bool allowReadWriteAccess)
+        {
+            lock (s_Lock)
+            {
+                var node = RealNode(handle);
+                if (node == null) return;
+                node.AllowReadOrWrite = allowReadWriteAccess;
+                UpdateBits(node);
+            }
+        }
+
+        internal static bool GetAllowReadOrWrite(in AtomicSafetyHandle handle)
+        {
+            lock (s_Lock) return RealNode(handle)?.AllowReadOrWrite ?? true;
+        }
+
+        internal static void SetNested(in AtomicSafetyHandle handle, bool isNestedContainer)
+        {
+            lock (s_Lock)
+            {
+                var node = RealNode(handle);
+                if (node == null) return;
+                node.Nested = isNestedContainer;
+                UpdateBits(node);
+            }
+        }
+
+        internal static bool GetNested(in AtomicSafetyHandle handle)
+        {
+            lock (s_Lock) return RealNode(handle)?.Nested ?? false;
         }
 
         /// <summary>Sets the deny bits of a node's versions from the jobs using it and its flags.</summary>

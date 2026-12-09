@@ -46,11 +46,11 @@ namespace Unity.Collections.LowLevel.Unsafe
 
         public static bool IsDefaultValue(in AtomicSafetyHandle handle) => handle.versionNode == IntPtr.Zero && handle.version == 0;
 
-        internal static void SetExclusiveWeak(ref AtomicSafetyHandle handle, bool enabled) => Safety.SetFlag(handle, n => n.ExclusiveWeak = enabled);
+        internal static void SetExclusiveWeak(ref AtomicSafetyHandle handle, bool enabled) => Safety.SetExclusiveWeak(handle, enabled);
 
-        internal static bool GetExclusiveWeak(in AtomicSafetyHandle handle) => Safety.GetFlag(handle, n => n.ExclusiveWeak, false);
+        internal static bool GetExclusiveWeak(in AtomicSafetyHandle handle) => Safety.GetExclusiveWeak(handle);
 
-        public static void PrepareUndisposable(ref AtomicSafetyHandle handle) => Safety.SetFlag(handle, n => n.Undisposable = true);
+        public static void PrepareUndisposable(ref AtomicSafetyHandle handle) => Safety.SetUndisposable(handle);
 
         /// <summary>Points the handle at the secondary version, which resizing the container bumps
         /// (views such as NativeList.AsArray).</summary>
@@ -62,20 +62,20 @@ namespace Unity.Collections.LowLevel.Unsafe
         }
 
         public static void SetAllowSecondaryVersionWriting(AtomicSafetyHandle handle, bool allowWriting) =>
-            Safety.SetFlag(handle, n => n.AllowSecondaryWriting = allowWriting);
+            Safety.SetAllowSecondaryWriting(handle, allowWriting);
 
         public static void SetBumpSecondaryVersionOnScheduleWrite(AtomicSafetyHandle handle, bool value) =>
-            Safety.SetFlag(handle, n => n.BumpSecondaryOnScheduleWrite = value);
+            Safety.SetBumpSecondaryOnScheduleWrite(handle, value);
 
         public static void SetAllowReadOrWriteAccess(AtomicSafetyHandle handle, bool allowReadWriteAccess) =>
-            Safety.SetFlag(handle, n => n.AllowReadOrWrite = allowReadWriteAccess);
+            Safety.SetAllowReadOrWrite(handle, allowReadWriteAccess);
 
-        public static bool GetAllowReadOrWriteAccess(AtomicSafetyHandle handle) => Safety.GetFlag(handle, n => n.AllowReadOrWrite, true);
+        public static bool GetAllowReadOrWriteAccess(AtomicSafetyHandle handle) => Safety.GetAllowReadOrWrite(handle);
 
         public static void SetNestedContainer(AtomicSafetyHandle handle, bool isNestedContainer) =>
-            Safety.SetFlag(handle, n => n.Nested = isNestedContainer);
+            Safety.SetNested(handle, isNestedContainer);
 
-        public static bool GetNestedContainer(AtomicSafetyHandle handle) => Safety.GetFlag(handle, n => n.Nested, false);
+        public static bool GetNestedContainer(AtomicSafetyHandle handle) => Safety.GetNested(handle);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         [Conditional("ENABLE_UNITY_COLLECTIONS_CHECKS")]

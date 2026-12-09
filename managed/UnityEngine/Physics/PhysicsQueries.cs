@@ -192,6 +192,27 @@ namespace Unbound.Runtime
         internal static List<RaycastHit> Raycast(Vector3 origin, Vector3 direction, float maxDistance, int layerMask, QueryTriggerInteraction triggers, bool closest) =>
             Collect(ReadCast(true, default, origin, default, Quaternion.identity, 0f, direction, maxDistance, layerMask, triggers, closest, false), Length(maxDistance), direction.normalized);
 
+        internal static bool RaycastSingle(Vector3 origin, Vector3 direction, float maxDistance, int layerMask, QueryTriggerInteraction triggers, out RaycastHit hitInfo)
+        {
+            int count = ReadCast(true, default, origin, default, Quaternion.identity, 0f, direction, maxDistance, layerMask, triggers, closest: true, bounded: false);
+            if (count > 0)
+            {
+                float length = Length(maxDistance);
+                var normalized = direction.normalized;
+                for (int i = 0; i < count; i++)
+                {
+                    var hit = ConvertedHit(i, length, normalized);
+                    if (hit.m_Collider != 0)
+                    {
+                        hitInfo = hit;
+                        return true;
+                    }
+                }
+            }
+            hitInfo = default;
+            return false;
+        }
+
         internal static List<RaycastHit> Cast(B3.Proxy kind, Vector3 a, Vector3 b, Quaternion rotation, float radius, Vector3 direction, float maxDistance, int layerMask, QueryTriggerInteraction triggers, bool closest) =>
             Collect(ReadCast(false, kind, a, b, rotation, radius, direction, maxDistance, layerMask, triggers, closest, false), Length(maxDistance), direction.normalized);
 

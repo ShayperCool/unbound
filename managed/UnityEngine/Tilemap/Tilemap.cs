@@ -731,6 +731,7 @@ namespace UnityEngine.Tilemaps
         void RemoveCell(Vector3Int position, Cell cell)
         {
             if (cell?.Instantiated != null) Object.DestroyImmediate(cell.Instantiated);
+            if (cell?.Frames != null && cell.Frames.Length > 0) m_AnimatedDirty = true;
             m_Cells.Remove(position);
         }
 
@@ -784,6 +785,7 @@ namespace UnityEngine.Tilemaps
             if (animated && animation.animatedSprites != null && animation.animatedSprites.Length > 0)
             {
                 bool sameFrames = cell.Frames != null && cell.Frames.Length == animation.animatedSprites.Length;
+                if (cell.Frames == null || cell.Frames.Length == 0) m_AnimatedDirty = true;
                 cell.Frames = animation.animatedSprites;
                 cell.AnimationSpeed = animation.animationSpeed;
                 cell.AnimationStartTime = animation.animationStartTime;
@@ -796,6 +798,7 @@ namespace UnityEngine.Tilemaps
             }
             else
             {
+                if (cell.Frames != null && cell.Frames.Length > 0) m_AnimatedDirty = true;
                 cell.Frames = null;
                 cell.Frame = -1;
             }
@@ -960,13 +963,28 @@ namespace UnityEngine.Tilemaps
             if (cell != null) cell.AnimationFlags &= ~flags;
         }
 
+        readonly List<(Vector3Int Pos, Cell Cell)> m_AnimatedCells = new List<(Vector3Int, Cell)>();
+        bool m_AnimatedDirty = true;
+
         /// <summary>Advances animated cells by a frame's time (in frames of the tile's speed).</summary>
         internal void AdvanceAnimations(float deltaTime, float unscaledDeltaTime)
         {
-            List<Vector3Int> ended = null;
-            foreach (var pair in m_Cells)
+            if (m_AnimatedDirty)
             {
-                var cell = pair.Value;
+                m_AnimatedCells.Clear();
+                if (m_Cells.Count > 0)
+                {
+                    foreach (var pair in m_Cells)
+                        if (pair.Value.Frames != null && pair.Value.Frames.Length > 0)
+                            m_AnimatedCells.Add((pair.Key, pair.Value));
+                }
+                m_AnimatedDirty = false;
+            }
+            if (m_AnimatedCells.Count == 0) return;
+            List<Vector3Int> ended = null;
+            for (int i = 0; i < m_AnimatedCells.Count; i++)
+            {
+                var (pos, cell) = m_AnimatedCells[i];
                 if (cell.Frames == null || cell.Frames.Length == 0) continue;
                 if ((cell.AnimationFlags & TileAnimationFlags.PauseAnimation) != 0)
                 {
@@ -981,7 +999,7 @@ namespace UnityEngine.Tilemaps
                 {
                     frame = cell.Frames.Length - 1;
                     cell.AnimationFlags |= TileAnimationFlags.PauseAnimation;
-                    (ended ??= new List<Vector3Int>()).Add(pair.Key);
+                    (ended ??= new List<Vector3Int>()).Add(pos);
                 }
                 int wrapped = ((frame % cell.Frames.Length) + cell.Frames.Length) % cell.Frames.Length;
                 if (wrapped != cell.Frame) m_RenderVersion++;
@@ -1125,6 +1143,7 @@ namespace UnityEngine.Tilemaps
             }
             m_Cells.Clear();
             foreach (var pair in moved) m_Cells[pair.Key] = pair.Value;
+            m_AnimatedDirty = true;
             if (insert) m_Size += delta;
             else m_Size = Vector3Int.Max(Vector3Int.zero, m_Size - delta);
             m_RenderVersion++;
@@ -1138,6 +1157,8 @@ namespace UnityEngine.Tilemaps
             foreach (var cell in m_Cells.Values)
                 if (cell.Instantiated != null) Object.DestroyImmediate(cell.Instantiated);
             m_Cells.Clear();
+            m_AnimatedCells.Clear();
+            m_AnimatedDirty = false;
             m_PreviewCells.Clear();
             m_Origin = Vector3Int.zero;
             m_Size = new Vector3Int(0, 0, 1);
@@ -1460,6 +1481,7 @@ namespace UnityEngine.Tilemaps
             var objects = Array("m_TileObjectToInstantiateArray", n => Resolve(n, typeof(GameObject)) as GameObject);
             T At<T>(T[] array, int index) => index >= 0 && index < array.Length && index != 65535 ? array[index] : default;
             m_Cells.Clear();
+            m_AnimatedDirty = true;
             foreach (var entry in body.Get("m_Tiles")?.Seq() ?? System.Array.Empty<YNode>())
             {
                 var key = entry.Get("first");
@@ -1529,6 +1551,7 @@ namespace UnityEngine.Tilemaps
         {
             var s = (Tilemap)source;
             m_Cells.Clear();
+            m_AnimatedDirty = true;
             foreach (var pair in s.m_Cells)
             {
                 var copy = pair.Value.Copy();
@@ -1603,15 +1626,37 @@ namespace Unbound.Runtime
 
         internal static void Remove(Tilemap tilemap) => s_Tilemaps.Remove(tilemap);
 
+        static readonly List<Tilemap> s_UpdateScratch = new List<Tilemap>();
+        static bool s_Updating;
+
         static void Update()
         {
-            foreach (var tilemap in s_Tilemaps.ToArray())
+            if (s_Tilemaps.Count == 0) return;
+            if (s_Updating)
             {
-                if (tilemap == null) continue;
-                tilemap.AdvanceAnimations(Time.deltaTime, Time.unscaledDeltaTime);
-                var collider = tilemap.GetComponent<TilemapCollider2D>();
-                if (collider != null && collider.hasTilemapChanges) collider.ProcessTilemapChanges();
+                foreach (var tilemap in s_Tilemaps.ToArray()) UpdateOne(tilemap);
+                return;
             }
+            s_Updating = true;
+            s_UpdateScratch.Clear();
+            s_UpdateScratch.AddRange(s_Tilemaps);
+            try
+            {
+                for (int i = 0; i < s_UpdateScratch.Count; i++) UpdateOne(s_UpdateScratch[i]);
+            }
+            finally
+            {
+                s_UpdateScratch.Clear();
+                s_Updating = false;
+            }
+        }
+
+        static void UpdateOne(Tilemap tilemap)
+        {
+            if (tilemap == null) return;
+            tilemap.AdvanceAnimations(Time.deltaTime, Time.unscaledDeltaTime);
+            var collider = tilemap.GetComponent<TilemapCollider2D>();
+            if (collider != null && collider.hasTilemapChanges) collider.ProcessTilemapChanges();
         }
     }
 }

@@ -448,7 +448,7 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ rays
 
-        public static bool Raycast(Vector3 origin, Vector3 direction, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Internal_RaycastTest"); return Q.Raycast(origin, direction, maxDistance, layerMask, queryTriggerInteraction, closest: true).Count > 0; }
+        public static bool Raycast(Vector3 origin, Vector3 direction, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Internal_RaycastTest"); return Q.RaycastSingle(origin, direction, maxDistance, layerMask, queryTriggerInteraction, out _); }
 
         public static bool Raycast(Vector3 origin, Vector3 direction, float maxDistance, int layerMask) => Raycast(origin, direction, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -456,7 +456,7 @@ namespace UnityEngine
 
         public static bool Raycast(Vector3 origin, Vector3 direction) => Raycast(origin, direction, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
-        public static bool Raycast(Vector3 origin, Vector3 direction, out RaycastHit hitInfo, float maxDistance, int layerMask, QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Internal_Raycast"); return Q.First(Q.Raycast(origin, direction, maxDistance, layerMask, queryTriggerInteraction, closest: true), out hitInfo); }
+        public static bool Raycast(Vector3 origin, Vector3 direction, out RaycastHit hitInfo, float maxDistance, int layerMask, QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Internal_Raycast"); return Q.RaycastSingle(origin, direction, maxDistance, layerMask, queryTriggerInteraction, out hitInfo); }
 
         public static bool Raycast(Vector3 origin, Vector3 direction, out RaycastHit hitInfo, float maxDistance, int layerMask) => Raycast(origin, direction, out hitInfo, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 

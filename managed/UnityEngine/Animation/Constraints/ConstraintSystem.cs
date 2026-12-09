@@ -9,6 +9,7 @@ namespace Unbound.Runtime
     {
         static readonly List<ConstraintData> s_Constraints = new List<ConstraintData>();
         static readonly Dictionary<Transform, List<ConstraintData>> s_ByTransform = new Dictionary<Transform, List<ConstraintData>>();
+        static readonly Stack<List<ConstraintData>> s_ListPool = new Stack<List<ConstraintData>>();
         static readonly Dictionary<ConstraintData, byte> s_Visited = new Dictionary<ConstraintData, byte>();
         static bool s_Registered;
 
@@ -24,15 +25,27 @@ namespace Unbound.Runtime
         internal static void Remove(ConstraintData data) => s_Constraints.Remove(data);
         static void Update()
         {
-            s_Visited.Clear(); s_ByTransform.Clear();
-            foreach (var c in s_Constraints)
+            if (s_Constraints.Count == 0) return;
+            s_Visited.Clear();
+            foreach (var list in s_ByTransform.Values)
             {
+                list.Clear();
+                s_ListPool.Push(list);
+            }
+            s_ByTransform.Clear();
+            for (int i = 0; i < s_Constraints.Count; i++)
+            {
+                var c = s_Constraints[i];
                 if (!c.Owner.isActiveAndEnabled || !c.Active) continue;
-                if (!s_ByTransform.TryGetValue(c.Owner.transform, out var list))
-                    s_ByTransform[c.Owner.transform] = list = new List<ConstraintData>();
+                var tr = c.Owner.transform;
+                if (!s_ByTransform.TryGetValue(tr, out var list))
+                {
+                    list = s_ListPool.Count > 0 ? s_ListPool.Pop() : new List<ConstraintData>(2);
+                    s_ByTransform[tr] = list;
+                }
                 list.Add(c);
             }
-            foreach (var c in s_Constraints) Visit(c);
+            for (int i = 0; i < s_Constraints.Count; i++) Visit(s_Constraints[i]);
         }
         static void Visit(ConstraintData c)
         {

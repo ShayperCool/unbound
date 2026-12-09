@@ -107,9 +107,10 @@ namespace Unbound.Runtime
         {
             if (!float.IsInfinity(distance) && distance < 1e6f) return Mathf.Max(0f, distance);
             if (!QueryWorld.ContactManager.BroadPhase.TryGetBounds(out var bounds)) return 1f;
-            float far = 0f;
-            foreach (var corner in new[] { bounds.LowerBound, bounds.UpperBound, new B2(bounds.LowerBound.X, bounds.UpperBound.Y), new B2(bounds.UpperBound.X, bounds.LowerBound.Y) })
-                far = Mathf.Max(far, (W.ToUnity(corner) - origin).magnitude);
+            float far = (W.ToUnity(bounds.LowerBound) - origin).magnitude;
+            far = Mathf.Max(far, (W.ToUnity(bounds.UpperBound) - origin).magnitude);
+            far = Mathf.Max(far, (W.ToUnity(new B2(bounds.LowerBound.X, bounds.UpperBound.Y)) - origin).magnitude);
+            far = Mathf.Max(far, (W.ToUnity(new B2(bounds.UpperBound.X, bounds.LowerBound.Y)) - origin).magnitude);
             return Mathf.Min(far + extent + 1f, distance);
         }
 
@@ -175,6 +176,89 @@ namespace Unbound.Runtime
                 }
             }
             return Sorted(best);
+        }
+
+        static readonly AabbQuery s_RayIntersectionQuery = new AabbQuery();
+        static readonly HashSet<Collider2D> s_RayIntersectionSeen = new HashSet<Collider2D>(ReferenceComparer.Instance);
+        static bool s_InRayIntersection;
+
+        /// <summary>Closest hit of a 3D ray against 2D colliders, without per-call allocations.</summary>
+        internal static RaycastHit2D GetRayIntersectionFirst(Ray ray, float distance, int layerMask)
+        {
+            W.PrepareQuery();
+            var world = QueryWorld;
+            if (world.BodyCount == 0 || float.IsNaN(distance) || distance < 0f || layerMask == 0) return default;
+            var dir = ray.direction.normalized;
+            var origin = ray.origin;
+            float length = float.IsInfinity(distance) ? 1e5f : distance;
+            var end = origin + dir * length;
+            var lower = new Vector2(Mathf.Min(origin.x, end.x), Mathf.Min(origin.y, end.y));
+            var upper = new Vector2(Mathf.Max(origin.x, end.x), Mathf.Max(origin.y, end.y));
+            bool useScratch = !s_InRayIntersection;
+            AabbQuery query;
+            HashSet<Collider2D> seen;
+            if (useScratch)
+            {
+                s_InRayIntersection = true;
+                query = s_RayIntersectionQuery;
+                seen = s_RayIntersectionSeen;
+                query.Clear();
+                seen.Clear();
+            }
+            else
+            {
+                query = new AabbQuery();
+                seen = new HashSet<Collider2D>(ReferenceComparer.Instance);
+            }
+            try
+            {
+                world.QueryAABB(query, new AABB(W.ToB2(lower), W.ToB2(upper)));
+                var found = query.Found;
+                if (found.Count == 0) return default;
+                RaycastHit2D best = default;
+                bool hasBest = false;
+                float bestDist = float.PositiveInfinity;
+                Vector2 normal2D = -new Vector2(dir.x, dir.y).normalized;
+                for (int i = 0; i < found.Count; i++)
+                {
+                    var c = found[i].UserData as Collider2D;
+                    if (c == null || c.m_Destroyed || !seen.Add(c)) continue;
+                    if ((layerMask & (1 << c.m_GameObject.m_Layer)) == 0) continue;
+                    if (c.m_IsTrigger && !Physics2D.s_QueriesHitTriggers) continue;
+                    float z = c.m_GameObject.m_Transform.position.z;
+                    float t;
+                    if (Mathf.Abs(dir.z) < 1e-6f)
+                    {
+                        if (Mathf.Abs(origin.z - z) > 1e-4f) continue;
+                        t = 0f;
+                    }
+                    else
+                    {
+                        t = (z - origin.z) / dir.z;
+                    }
+                    if (t < 0f || t > length || (hasBest && t >= bestDist)) continue;
+                    var p = origin + dir * t;
+                    bool hit = false;
+                    var fixtures = c.m_Fixtures;
+                    for (int j = 0; j < fixtures.Count; j++)
+                        if (fixtures[j].TestPoint(new B2(p.x, p.y))) { hit = true; break; }
+                    if (!hit) continue;
+                    hasBest = true;
+                    bestDist = t;
+                    var pt = new Vector2(p.x, p.y);
+                    best = new RaycastHit2D(c, pt, normal2D, t, length > 0f ? t / length : 0f, pt);
+                }
+                return best;
+            }
+            finally
+            {
+                if (useScratch)
+                {
+                    query.Clear();
+                    seen.Clear();
+                    s_InRayIntersection = false;
+                }
+            }
         }
 
         /// <summary>A 3D ray against the colliders, each in the XY plane at its own depth: the hits

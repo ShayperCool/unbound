@@ -695,7 +695,7 @@ namespace UnityEngine
 
         public static RaycastHit2D GetRayIntersection(Ray ray) => GetRayIntersection(ray, Inf, DefaultRaycastLayers);
         public static RaycastHit2D GetRayIntersection(Ray ray, float distance) => GetRayIntersection(ray, distance, DefaultRaycastLayers);
-        public static RaycastHit2D GetRayIntersection(Ray ray, float distance, int layerMask = -5) => First(Q.GetRayIntersection(ray, distance, layerMask));
+        public static RaycastHit2D GetRayIntersection(Ray ray, float distance, int layerMask = -5) => Q.GetRayIntersectionFirst(ray, distance, layerMask);
         public static int GetRayIntersection(Ray ray, float distance, List<RaycastHit2D> results, int layerMask = -5) => Copy(Q.GetRayIntersection(ray, distance, layerMask), results);
         public static RaycastHit2D[] GetRayIntersectionAll(Ray ray) => GetRayIntersectionAll(ray, Inf, DefaultRaycastLayers);
         public static RaycastHit2D[] GetRayIntersectionAll(Ray ray, float distance) => GetRayIntersectionAll(ray, distance, DefaultRaycastLayers);

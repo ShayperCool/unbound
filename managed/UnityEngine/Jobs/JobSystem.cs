@@ -39,7 +39,8 @@ namespace Unbound.Runtime.Jobs
         public byte* Data;
         public IntPtr AdditionalData;
         public IntPtr BufferRangePatchData;
-        public JobRecord[] Dependencies = Array.Empty<JobRecord>();
+        public readonly List<JobRecord> Dependencies = new List<JobRecord>(2);
+        internal int RefCount;
         /// <summary>The job's ranges (parallel jobs): a JobRanges, then per job index its element
         /// range, then per job index the next batch it will take.</summary>
         public JobRanges* Ranges;
@@ -92,8 +93,14 @@ namespace Unbound.Runtime.Jobs
     {
         internal delegate void Invoker(Delegate function, IntPtr data, IntPtr additional, IntPtr bufferRangePatchData, IntPtr ranges, int jobIndex);
 
-        static readonly ConcurrentDictionary<ulong, JobRecord> s_Records = new ConcurrentDictionary<ulong, JobRecord>();
+        static readonly object s_RecordsLock = new object();
+        static readonly Dictionary<ulong, JobRecord> s_Records = new Dictionary<ulong, JobRecord>(64);
+        static readonly object s_RecordPoolLock = new object();
+        static readonly Stack<JobRecord> s_RecordPool = new Stack<JobRecord>(32);
+        const int MaxPooledRecords = 256;
         static int s_PendingTransformJobs;
+        [ThreadStatic] static List<JobRecord> t_CombineScratch;
+        [ThreadStatic] static List<JobRecord> t_PendingTransforms;
 
         /// <summary>The logical processors (SystemInfo.processorCount), as the workers count them.</summary>
         internal static int ProcessorCount => Api->ProcessorCount();
@@ -254,8 +261,12 @@ namespace Unbound.Runtime.Jobs
 
         // ------------------------------------------------------------------ handles
 
-        static JobRecord Find(in JobHandle handle) =>
-            handle.jobGroup != 0 && s_Records.TryGetValue(handle.jobGroup, out var record) ? record : null;
+        static JobRecord Find(in JobHandle handle)
+        {
+            if (handle.jobGroup == 0) return null;
+            lock (s_RecordsLock)
+                return s_Records.TryGetValue(handle.jobGroup, out var record) ? record : null;
+        }
 
         /// <summary>The unsynced job of a handle, or null.</summary>
         internal static JobRecord RecordOf(JobHandle handle) => Find(handle);
@@ -275,40 +286,111 @@ namespace Unbound.Runtime.Jobs
 
         internal static JobHandle Combine(JobHandle* handles, int count)
         {
-            var dependencies = new List<JobRecord>();
+            var dependencies = t_CombineScratch ??= new List<JobRecord>();
+            dependencies.Clear();
             for (int i = 0; i < count; i++)
             {
                 var record = Find(handles[i]);
                 if (record != null && !record.Synced && !dependencies.Contains(record)) dependencies.Add(record);
             }
-            if (dependencies.Count == 0) return default;
-            if (dependencies.Count == 1) return dependencies[0].Handle;
-            var combined = NewRecord("CombineDependencies", null, dependencies.ToArray());
-            var ids = new ulong[dependencies.Count];
-            for (int i = 0; i < ids.Length; i++) ids[i] = dependencies[i].Id;
-            fixed (ulong* p = ids) combined.Id = Api->Combine(GCHandle.ToIntPtr(combined.Self), p, ids.Length);
-            s_Records[combined.Id] = combined;
+            int depCount = dependencies.Count;
+            if (depCount == 0) return default;
+            if (depCount == 1)
+            {
+                var single = dependencies[0].Handle;
+                dependencies.Clear();
+                return single;
+            }
+            var combined = RentRecord("CombineDependencies", null);
+            for (int i = 0; i < depCount; i++) AddDependency(combined, dependencies[i]);
+            dependencies.Clear();
+            if (depCount <= 64)
+            {
+                ulong* ids = stackalloc ulong[depCount];
+                for (int i = 0; i < depCount; i++) ids[i] = combined.Dependencies[i].Id;
+                combined.Id = Api->Combine(GCHandle.ToIntPtr(combined.Self), ids, depCount);
+            }
+            else
+            {
+                var ids = new ulong[depCount];
+                for (int i = 0; i < depCount; i++) ids[i] = combined.Dependencies[i].Id;
+                fixed (ulong* p = ids) combined.Id = Api->Combine(GCHandle.ToIntPtr(combined.Self), p, depCount);
+            }
+            lock (s_RecordsLock) s_Records[combined.Id] = combined;
             return combined.Handle;
         }
 
-        static JobRecord NewRecord(string name, JobReflection reflection, JobRecord[] dependencies)
+        static JobRecord RentRecord(string name, JobReflection reflection)
         {
-            var record = new JobRecord
+            JobRecord record;
+            lock (s_RecordPoolLock)
+                record = s_RecordPool.Count > 0 ? s_RecordPool.Pop() : null;
+            if (record == null)
             {
-                Name = name,
-                Reflection = reflection,
-                Dependencies = dependencies,
-            };
-            record.Self = GCHandle.Alloc(record);
+                record = new JobRecord();
+                record.Self = GCHandle.Alloc(record);
+            }
+            record.Id = 0;
+            record.Name = name;
+            record.Reflection = reflection;
+            record.Data = null;
+            record.AdditionalData = IntPtr.Zero;
+            record.BufferRangePatchData = IntPtr.Zero;
+            record.Ranges = null;
+            record.Participants = 1;
+            record.Held = false;
+            record.Parallel = false;
+            record.Transform = false;
+            record.TransformReadOnly = false;
+            record.Synced = false;
+            record.PrepareFailed = false;
+            record.OnFinished = null;
+            record.BeforeStart = null;
+            record.Prepared = 0;
+            record.DeferredList = null;
+            record.DeferredBatchSize = 0;
+            record.Dependencies.Clear();
+            record.Nodes.Clear();
+            record.Shadows.Clear();
+            record.Deallocations.Clear();
+            record.RefCount = 1;
             return record;
+        }
+
+        static void AddDependency(JobRecord parent, JobRecord dependency)
+        {
+            Interlocked.Increment(ref dependency.RefCount);
+            parent.Dependencies.Add(dependency);
+        }
+
+        static void ReleaseRecordRef(JobRecord record)
+        {
+            if (Interlocked.Decrement(ref record.RefCount) != 0) return;
+            record.Name = null;
+            record.Reflection = null;
+            record.OnFinished = null;
+            record.BeforeStart = null;
+            record.Dependencies.Clear();
+            record.Nodes.Clear();
+            record.Shadows.Clear();
+            record.Deallocations.Clear();
+            lock (s_RecordPoolLock)
+            {
+                if (s_RecordPool.Count < MaxPooledRecords)
+                {
+                    s_RecordPool.Push(record);
+                    return;
+                }
+            }
+            if (record.Self.IsAllocated) record.Self.Free();
         }
 
         /// <summary>Hands a checked and prepared job to the native batch.</summary>
         static void Register(JobRecord record)
         {
-            ulong dependency = record.Dependencies.Length != 0 ? record.Dependencies[0].Id : 0;
+            ulong dependency = record.Dependencies.Count != 0 ? record.Dependencies[0].Id : 0;
             record.Id = Api->Schedule(GCHandle.ToIntPtr(record.Self), dependency);
-            s_Records[record.Id] = record;
+            lock (s_RecordsLock) s_Records[record.Id] = record;
             if (record.Transform) Interlocked.Increment(ref s_PendingTransformJobs);
         }
 
@@ -345,7 +427,7 @@ namespace Unbound.Runtime.Jobs
             var layout = reflection.Layout;
             if (layout.Error != null) throw new InvalidOperationException(layout.Error);
             var dependency = Find(parameters.Dependency);
-            var dependencies = dependency != null && !dependency.Synced ? new[] { dependency } : Array.Empty<JobRecord>();
+            var activeDependency = dependency != null && !dependency.Synced ? dependency : null;
             bool parallel = mode != ScheduleMode.Single && kind != Kind.Single && mode != ScheduleMode.Run;
             var source = (byte*)parameters.JobDataPtr;
 
@@ -389,17 +471,18 @@ namespace Unbound.Runtime.Jobs
                     throw new InvalidOperationException($"The {Safety.TypeName(deferredListSafety.staticSafetyId)} the job's length is deferred to has been deallocated. All containers must be valid when scheduling a job.");
                 handles.Add((new JobLayout.Container { Path = reflection.User.Name + ".<deferred list>", Access = ContainerAccess.Read }, -1, deferredListSafety));
             }
-            var record = NewRecord(reflection.Name, reflection, dependencies);
+            var record = RentRecord(reflection.Name, reflection);
             foreach (var (container, _, handle) in handles)
             {
                 var error = Safety.CheckSchedule(handle, record, (container.Access & ContainerAccess.Write) != 0, reflection.Name,
                     Safety.TypeName(handle.staticSafetyId), container.Path, dependency);
                 if (error != null)
                 {
-                    record.Self.Free();
+                    ReleaseRecordRef(record);
                     throw new InvalidOperationException(error);
                 }
             }
+            if (activeDependency != null) AddDependency(record, activeDependency);
 
             // The job's own copy of its data, its containers patched for it.
             int size = Math.Max(reflection.Size, 1);
@@ -463,18 +546,29 @@ namespace Unbound.Runtime.Jobs
         static IntPtr RangePatchData(JobLayout layout, bool parallel)
         {
             if (!parallel) return IntPtr.Zero;
-            var offsets = new List<(int Min, int Max)>();
-            foreach (var container in layout.Containers)
+            int count = 0;
+            var containers = layout.Containers;
+            for (int i = 0; i < containers.Count; i++)
+            {
+                var container = containers[i];
                 if (container.SupportsMinMax && container.MinOffset >= 0 && container.MaxOffset >= 0 && !container.DisableParallelForRestriction &&
                     (container.Access & ContainerAccess.Write) != 0)
-                    offsets.Add((container.MinOffset, container.MaxOffset));
-            if (offsets.Count == 0) return IntPtr.Zero;
-            var data = (int*)NativeMemory.Alloc((nuint)(4 * (1 + 2 * offsets.Count)));
-            data[0] = offsets.Count;
-            for (int i = 0; i < offsets.Count; i++)
+                    count++;
+            }
+            if (count == 0) return IntPtr.Zero;
+            var data = (int*)NativeMemory.Alloc((nuint)(4 * (1 + 2 * count)));
+            data[0] = count;
+            int slot = 0;
+            for (int i = 0; i < containers.Count; i++)
             {
-                data[1 + 2 * i] = offsets[i].Min;
-                data[2 + 2 * i] = offsets[i].Max;
+                var container = containers[i];
+                if (container.SupportsMinMax && container.MinOffset >= 0 && container.MaxOffset >= 0 && !container.DisableParallelForRestriction &&
+                    (container.Access & ContainerAccess.Write) != 0)
+                {
+                    data[1 + 2 * slot] = container.MinOffset;
+                    data[2 + 2 * slot] = container.MaxOffset;
+                    slot++;
+                }
             }
             return (IntPtr)data;
         }
@@ -816,12 +910,11 @@ namespace Unbound.Runtime.Jobs
             if (record.Synced) return;
             record.Synced = true;
             if (Trace.JobsOn) Trace.Jobs($"synced {record.Name} #{record.Id}");
-            foreach (var dependency in record.Dependencies) Sync(dependency);
+            for (int i = 0; i < record.Dependencies.Count; i++) Sync(record.Dependencies[i]);
             Safety.JobSynced(record);
             if (record.Transform) Interlocked.Decrement(ref s_PendingTransformJobs);
-            s_Records.TryRemove(record.Id, out _);
+            lock (s_RecordsLock) s_Records.Remove(record.Id);
             Api->Release(record.Id);
-            if (record.Self.IsAllocated) record.Self.Free();
             if (record.Data != null) NativeMemory.AlignedFree(record.Data);
             record.Data = null;
             if (record.Ranges != null) NativeMemory.Free(record.Ranges);
@@ -832,6 +925,9 @@ namespace Unbound.Runtime.Jobs
             if (record.AdditionalData != IntPtr.Zero && record.Transform)
                 TransformAccessArrayData.ReleaseJobData(record.AdditionalData);
             record.AdditionalData = IntPtr.Zero;
+            for (int i = 0; i < record.Dependencies.Count; i++) ReleaseRecordRef(record.Dependencies[i]);
+            record.Dependencies.Clear();
+            ReleaseRecordRef(record);
         }
 
         internal static void CompleteAll(JobHandle* jobs, int count)
@@ -843,10 +939,15 @@ namespace Unbound.Runtime.Jobs
         internal static void SyncTransformJobs()
         {
             if (Volatile.Read(ref s_PendingTransformJobs) == 0 || t_Executing != null || !PlayerLoopDriver.IsMainThread) return;
-            List<JobRecord> pending = new List<JobRecord>();
-            foreach (var record in s_Records.Values)
-                if (record.Transform && !record.Synced) pending.Add(record);
-            foreach (var record in pending) Complete(record.Handle);
+            var pending = t_PendingTransforms ??= new List<JobRecord>();
+            pending.Clear();
+            lock (s_RecordsLock)
+            {
+                foreach (var pair in s_Records)
+                    if (pair.Value.Transform && !pair.Value.Synced) pending.Add(pair.Value);
+            }
+            for (int i = 0; i < pending.Count; i++) Complete(pending[i].Handle);
+            pending.Clear();
         }
 
         internal static bool TransformJobsPending => Volatile.Read(ref s_PendingTransformJobs) != 0;
