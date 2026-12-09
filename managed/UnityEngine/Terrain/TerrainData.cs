@@ -534,8 +534,6 @@ namespace UnityEngine
             }
         }
 
-        internal bool HasHeightmapStaging => false;
-        internal bool HasHolesStaging => false;
         internal bool HasHolesAllocation => m_HolesBits != null;
 
         public void CopyActiveRenderTextureToHeightmap(RectInt sourceRect, Vector2Int dest, TerrainHeightmapSyncControl syncControl) => ReportUnsupported("CopyActiveRenderTextureToHeightmap");

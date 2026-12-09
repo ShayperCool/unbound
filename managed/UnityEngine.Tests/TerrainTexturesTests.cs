@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using Unbound.Runtime;
 using UnityEngine.Experimental.Rendering;
 using Xunit;
@@ -122,10 +123,11 @@ namespace UnityEngine.Tests
             Texture holesLast = null;
             try
             {
+                int tex2dBefore = LiveTexture2DCount();
                 var hm0 = td.heightmapTexture;
                 var holes0 = td.holesTexture;
-                Assert.False(td.HasHeightmapStaging);
-                Assert.False(td.HasHolesStaging);
+                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                AssertNoRetainedStaging(td);
 
                 td.SetHeights(0, 0, new float[,] { { 0.5f } });
                 var hm1 = td.heightmapTexture;
@@ -158,10 +160,10 @@ namespace UnityEngine.Tests
                 Assert.False(holes2 == null);
 
                 td.heightmapResolution = 65;
-                Assert.False(td.HasHeightmapStaging);
-                Assert.False(td.HasHolesStaging);
+                Assert.Equal(tex2dBefore, LiveTexture2DCount());
                 var hm65 = td.heightmapTexture;
                 var holes64 = td.holesTexture;
+                Assert.Equal(tex2dBefore, LiveTexture2DCount());
                 Assert.NotSame(hm2, hm65);
                 Assert.True(hm2 == null);
                 Assert.Equal((65, 65), (hm65.width, hm65.height));
@@ -170,8 +172,7 @@ namespace UnityEngine.Tests
                 Assert.Equal((64, 64), (holes64.width, holes64.height));
 
                 td.heightmapResolution = 33;
-                Assert.False(td.HasHeightmapStaging);
-                Assert.False(td.HasHolesStaging);
+                Assert.Equal(tex2dBefore, LiveTexture2DCount());
 
                 hmLast = td.heightmapTexture;
                 holesLast = td.holesTexture;
@@ -196,12 +197,13 @@ namespace UnityEngine.Tests
             var td = new TerrainData();
             try
             {
+                int tex2dBefore = LiveTexture2DCount();
                 var hmBefore = td.heightmapTexture;
                 var holesBefore = td.holesTexture;
                 Assert.Equal((33, 33), (hmBefore.width, hmBefore.height));
                 Assert.Equal((32, 32), (holesBefore.width, holesBefore.height));
-                Assert.False(td.HasHeightmapStaging);
-                Assert.False(td.HasHolesStaging);
+                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                AssertNoRetainedStaging(td);
 
                 var doc = new YNode
                 {
@@ -225,8 +227,8 @@ namespace UnityEngine.Tests
 
                 Assert.True(hmBefore == null);
                 Assert.True(holesBefore == null);
-                Assert.False(td.HasHeightmapStaging);
-                Assert.False(td.HasHolesStaging);
+                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                AssertNoRetainedStaging(td);
 
                 var hmAfter = td.heightmapTexture;
                 var holesAfter = td.holesTexture;
@@ -329,9 +331,8 @@ namespace UnityEngine.Tests
                 var holesTex = td.holesTexture;
                 Assert.Equal((257, 257), (hm.width, hm.height));
                 Assert.Equal((256, 256), (holesTex.width, holesTex.height));
-                Assert.False(td.HasHeightmapStaging);
-                Assert.False(td.HasHolesStaging);
                 Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                AssertNoRetainedStaging(td);
 
                 // Paint holes spanning bit-byte and strip boundaries.
                 td.SetHoles(7, 127, new bool[,] { { false, true }, { true, false } });
@@ -351,8 +352,8 @@ namespace UnityEngine.Tests
                 // Re-materializing holesTexture with holes set releases staging immediately.
                 var holesTex2 = td.holesTexture;
                 Assert.NotSame(holesTex, holesTex2);
-                Assert.False(td.HasHolesStaging);
                 Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                AssertNoRetainedStaging(td);
 
                 // Filling all holes back to solid reclaims the compact bitset.
                 td.SetHoles(7, 127, new bool[,] { { true, true }, { true, true } });
@@ -393,10 +394,168 @@ namespace UnityEngine.Tests
                 Assert.False(td.IsHole(4, 1));
                 // Cells beyond m_Holes length remain solid.
                 Assert.False(td.IsHole(31, 31));
+
+                // Reloading an all-solid m_Holes over an already-holed TerrainData resets HasHoles and reclaims the bitset.
+                td.ReadSerialized(MakeHeightmapDoc(33, "01010101"), null);
+                Assert.False(td.HasHoles);
+                Assert.False(td.HasHolesAllocation);
+                Assert.False(td.IsHole(0, 0));
+                Assert.False(td.IsHole(3, 1));
+
+                // m_Holes longer than cellCount * 2 clamps to cellCount without throwing and decodes cells within bounds.
+                int cellCount = 32 * 32;
+                var overlong = new char[(cellCount + 10) * 2];
+                for (int i = 0; i < cellCount + 10; i++) { overlong[i * 2] = 'f'; overlong[i * 2 + 1] = 'f'; }
+                overlong[(cellCount - 1) * 2] = '0'; overlong[(cellCount - 1) * 2 + 1] = '0';
+                overlong[cellCount * 2] = '0'; overlong[cellCount * 2 + 1] = '0';
+                td.ReadSerialized(MakeHeightmapDoc(33, new string(overlong)), null);
+                Assert.True(td.HasHoles);
+                Assert.True(td.IsHole(31, 31));
+                Assert.False(td.IsHole(30, 31));
+
+                // Invalid non-hex character throws FormatException.
+                Assert.Throws<FormatException>(() => td.ReadSerialized(MakeHeightmapDoc(33, "01GG"), null));
             }
             finally
             {
                 Object.DestroyImmediate(td);
+            }
+        }
+
+        [Fact]
+        public void TerrainRendererHolesTextureUsesR8AndReleasesWhenHolesCleared()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var td = new TerrainData { heightmapResolution = 33 };
+            var go = new GameObject("renderer holes test");
+            var terrain = go.AddComponent<Terrain>();
+            var template = new Material { color = Color.white };
+            terrain.terrainData = td;
+            terrain.materialTemplate = template;
+            var renderer = TerrainRenderer.For(terrain);
+            int holesProp = Shader.PropertyToID("_TerrainHolesTexture");
+            try
+            {
+                // Initial UpdateMaterials with no holes (also warms singleton DefaultTextures used by SetLayers).
+                renderer.UpdateMaterials(terrain, td);
+                int tex2dBaseline = LiveTexture2DCount();
+                var pass0 = renderer.PassesForTest[0];
+                Assert.False(pass0.IsKeywordEnabled("_ALPHATEST_ON"));
+                Assert.Null(pass0.SlotTexture(holesProp));
+
+                // Adding a hole creates the internal R8 Texture2D overlay and enables _ALPHATEST_ON.
+                td.SetHoles(2, 3, new bool[,] { { false } });
+                renderer.UpdateMaterials(terrain, td);
+                var pass1 = renderer.PassesForTest[0];
+                Assert.True(pass1.IsKeywordEnabled("_ALPHATEST_ON"));
+                var holesTex = Assert.IsType<Texture2D>(pass1.SlotTexture(holesProp));
+                Assert.Equal(TextureFormat.R8, holesTex.format);
+                Assert.Equal(tex2dBaseline + 1, LiveTexture2DCount());
+                var pixels = holesTex.GetPixels32();
+                Assert.Equal(0, pixels[3 * 32 + 2].r);
+                Assert.Equal(255, pixels[0].r);
+
+                // Filling all holes back to solid destroys m_Holes, restores LiveTexture2DCount, disables _ALPHATEST_ON, and clears _TerrainHolesTexture.
+                td.SetHoles(2, 3, new bool[,] { { true } });
+                renderer.UpdateMaterials(terrain, td);
+                var pass2 = renderer.PassesForTest[0];
+                Assert.True(holesTex == null);
+                Assert.False(pass2.IsKeywordEnabled("_ALPHATEST_ON"));
+                Assert.Null(pass2.SlotTexture(holesProp));
+                Assert.Equal(tex2dBaseline, LiveTexture2DCount());
+            }
+            finally
+            {
+                renderer.OnEngineDestroy();
+                Object.DestroyImmediate(renderer);
+                Object.DestroyImmediate(template);
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(td);
+            }
+        }
+
+        [Fact]
+        public void TerrainLayersFirstLayerFillCoversBothInitialAndExistingAlphaTexturePaths()
+        {
+            var td = new TerrainData { alphamapResolution = 16 };
+            var layer0 = new TerrainLayer();
+            var layer1 = new TerrainLayer();
+            try
+            {
+                // Initial (!hadAlpha0) path: first layer fills SplatAlpha 0 with (255, 0, 0, 0).
+                td.terrainLayers = new[] { layer0, layer1 };
+                Assert.Equal(1, td.alphamapTextureCount);
+                var alpha0 = td.GetAlphamapTexture(0);
+                Assert.All(alpha0.GetPixels32(), c => Assert.Equal(new Color32(255, 0, 0, 0), c));
+
+                // Paint non-default weights into layer 1, clear layers to empty (keeping alpha0), then reassign (hadAlpha0 path).
+                var weights = new float[16, 16, 2];
+                for (int y = 0; y < 16; y++)
+                    for (int x = 0; x < 16; x++)
+                        weights[y, x, 1] = 1f;
+                td.SetAlphamaps(0, 0, weights);
+                Assert.Equal(new Color32(0, 255, 0, 0), alpha0.GetPixels32()[0]);
+
+                td.terrainLayers = Array.Empty<TerrainLayer>();
+                Assert.Equal(1, td.alphamapTextureCount);
+                td.terrainLayers = new[] { layer0 };
+                Assert.Same(alpha0, td.GetAlphamapTexture(0));
+                Assert.All(alpha0.GetPixels32(), c => Assert.Equal(new Color32(255, 0, 0, 0), c));
+            }
+            finally
+            {
+                Object.DestroyImmediate(layer0);
+                Object.DestroyImmediate(layer1);
+                Object.DestroyImmediate(td);
+            }
+        }
+
+        [Fact]
+        public void CompactHolesMaskRoundTripsAndReclaimsOnUnmeasuredRelease()
+        {
+            using var release = TestRelease.Pin(TestRelease.Unmeasured);
+            var td = new TerrainData { heightmapResolution = 65 };
+            try
+            {
+                Assert.False(td.HasHoles);
+                Assert.False(td.HasHolesAllocation);
+
+                td.SetHoles(5, 6, new bool[,] { { false, true }, { true, false } });
+                td.SetHolesDelayLOD(15, 20, new bool[,] { { false } });
+                Assert.True(td.HasHoles);
+                Assert.True(td.HasHolesAllocation);
+                Assert.True(td.IsHole(5, 6));
+                Assert.False(td.IsHole(6, 6));
+                Assert.True(td.IsHole(6, 7));
+                Assert.True(td.IsHole(15, 20));
+
+                var patch = td.GetHoles(5, 6, 2, 2);
+                Assert.False(patch[0, 0]);
+                Assert.True(patch[0, 1]);
+                Assert.True(patch[1, 0]);
+                Assert.False(patch[1, 1]);
+
+                td.SetHoles(5, 6, new bool[,] { { true, true }, { true, true } });
+                td.SetHolesDelayLOD(15, 20, new bool[,] { { true } });
+                Assert.False(td.HasHoles);
+                Assert.False(td.HasHolesAllocation);
+                Assert.False(td.IsHole(5, 6));
+                Assert.False(td.IsHole(15, 20));
+            }
+            finally
+            {
+                Object.DestroyImmediate(td);
+            }
+        }
+
+        static void AssertNoRetainedStaging(TerrainData td)
+        {
+            foreach (var field in typeof(TerrainData).GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
+            {
+                if (field.FieldType == typeof(Texture2D))
+                    Assert.Null(field.GetValue(td));
+                if (field.FieldType == typeof(byte[]) && field.Name != "m_HolesBits")
+                    Assert.Null(field.GetValue(td));
             }
         }
 
