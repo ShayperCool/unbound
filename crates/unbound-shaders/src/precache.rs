@@ -534,6 +534,10 @@ pub(crate) fn graphics_key(
             h.update(&[0]);
         }
     }
+    h.update(&(pragmas.instancing_options.len() as u64).to_le_bytes());
+    for opt in &pragmas.instancing_options {
+        hash_str(&mut h, opt);
+    }
     h.update(&variant.target.to_le_bytes());
     h.update(&variant.available.bits().to_le_bytes());
     h.finalize().to_hex().to_string()

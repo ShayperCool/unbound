@@ -5,7 +5,6 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
@@ -33,18 +32,9 @@ public sealed class ILPostProcessing
     /// <summary>Bump when processing the same inputs would give different outputs.</summary>
     const string FormatVersion = "unbound-ilpp-1";
 
-    sealed class Configuration
-    {
-        public string Key = "";
-        public ProcessorContext? Context;
-        public List<(string Name, Type Type)> Processors = new();
-    }
-
-    Configuration? _configuration;
-    readonly object _lock = new();
     readonly ConcurrentDictionary<string, (long, long, string)> _fileHashes = new();
 
-    /// <summary>Whether the most recent <see cref="Unload"/> confirmed the collectible
+    /// <summary>Whether the most recent ILPP run confirmed the collectible
     /// <see cref="ProcessorContext"/> was reclaimed before returning.</summary>
     public bool LastUnloadCollected { get; private set; } = true;
 
@@ -118,7 +108,7 @@ public sealed class ILPostProcessing
             result.UnprocessedDll = UnprocessedDll(result);
         }
         // Check the on-disk ILPP cache before loading processor assemblies into a collectible
-        // AssemblyLoadContext (which otherwise allocates, reflects, and runs 3x GC.Collect on unload).
+        // AssemblyLoadContext (which otherwise allocates, reflects, and triggers GC on unload).
         var pending = new ConcurrentBag<(AssemblySpec Spec, string[] Refs, string OutputDll, string OutputPdb, string UnchangedMarker)>();
         System.Threading.Tasks.Parallel.ForEach(work, spec =>
         {
@@ -143,40 +133,42 @@ public sealed class ILPostProcessing
         var orderedPending = pending.ToList();
         orderedPending.Sort((a, b) => string.CompareOrdinal(a.Spec.Name, b.Spec.Name));
 
-        try
-        {
-            RunOnDedicatedThread(orderedPending, results, configurationKey, processorPaths, hints, processorSpecs.Select(s => s.Name).ToList());
-        }
-        finally
-        {
-            // Outside the frame and thread that used the processors, so neither the caller stack nor
-            // long-lived ThreadPool workers retain collectible ALC references during unload.
-            Unload();
-        }
+        // Load, run, and initiate unload on a dedicated short-lived thread so neither caller stack
+        // frames nor long-lived ThreadPool workers retain collectible ALC references during GC.
+        var (contextWeak, failureMessage) = RunOnDedicatedThread(orderedPending, results, processorPaths, hints);
+        if (contextWeak != null)
+            LastUnloadCollected = WaitForUnload(contextWeak);
+        if (failureMessage != null)
+            throw new InvalidOperationException(failureMessage);
     }
 
-    /// <summary>Loads and executes the collectible IL post-processor context on a dedicated
-    /// short-lived thread that exits before <see cref="Unload"/> runs. Running collectible ALC
-    /// processors via <c>Parallel.ForEach</c> on ThreadPool workers leaves worker stacks/contextual
-    /// reflection holding the unloading context alive into subsequent collectible domain loads,
-    /// which corrupts CoreCLR type/MethodTable state on macOS arm64.</summary>
+    /// <summary>Loads, runs, and initiates unload of the collectible IL post-processor context on a
+    /// dedicated short-lived thread that exits before <see cref="WaitForUnload"/> runs. Running
+    /// collectible ALC processors via <c>Parallel.ForEach</c> on ThreadPool workers leaves worker
+    /// stacks/contextual reflection holding the unloading context alive into subsequent collectible
+    /// domain loads, which corrupts CoreCLR type metadata on macOS arm64.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    void RunOnDedicatedThread(List<(AssemblySpec Spec, string[] Refs, string OutputDll, string OutputPdb, string UnchangedMarker)> pending,
-        Dictionary<string, AssemblyResult> results, string configurationKey, List<string> processorPaths, List<string> hints, List<string> processorNames)
+    static (WeakReference? ContextWeak, string? FailureMessage) RunOnDedicatedThread(
+        List<(AssemblySpec Spec, string[] Refs, string OutputDll, string OutputPdb, string UnchangedMarker)> pending,
+        Dictionary<string, AssemblyResult> results, List<string> processorPaths, List<string> hints)
     {
-        ExceptionDispatchInfo? failure = null;
+        WeakReference? contextWeak = null;
+        string? failureMessage = null;
         var worker = new Thread(() =>
         {
+            ProcessorContext? context = null;
             try
             {
-                var configuration = Configure(configurationKey, processorPaths, hints, processorNames);
-                if (configuration.Processors.Count == 0) return;
+                context = new ProcessorContext(hints);
+                contextWeak = new WeakReference(context, trackResurrection: true);
+                var processors = LoadProcessors(context, processorPaths);
+                if (processors.Count == 0) return;
                 foreach (var item in pending)
                 {
                     var result = results[item.Spec.Name];
                     try
                     {
-                        Process(item.Spec, result, configuration, item.Refs, item.OutputDll, item.OutputPdb, item.UnchangedMarker);
+                        Process(item.Spec, result, context, processors, item.Refs, item.OutputDll, item.OutputPdb, item.UnchangedMarker);
                     }
                     catch (Exception e)
                     {
@@ -188,7 +180,13 @@ public sealed class ILPostProcessing
             }
             catch (Exception e)
             {
-                failure = ExceptionDispatchInfo.Capture(e);
+                // Keep only plain text so no Exception, InnerException, or StackTrace object can
+                // retain a strong reference into the collectible ProcessorContext across unload.
+                failureMessage = e is InvalidOperationException ? e.Message : $"{e.GetType().FullName}: {e.Message}";
+            }
+            finally
+            {
+                context?.Unload();
             }
         }, maxStackSize: 4 * 1024 * 1024)
         {
@@ -197,30 +195,7 @@ public sealed class ILPostProcessing
         };
         worker.Start();
         worker.Join();
-        failure?.Throw();
-    }
-
-    /// <summary>Unloads the processors' context and waits until its assemblies are gone.</summary>
-    void Unload()
-    {
-        var weak = BeginUnload();
-        if (weak == null) return;
-        LastUnloadCollected = WaitForUnload(weak);
-    }
-
-    /// <summary>Runs in a non-inlined frame so no local or register holding the context stays on
-    /// <see cref="Unload"/>'s stack while <see cref="WaitForUnload"/> runs GC.</summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    WeakReference? BeginUnload()
-    {
-        lock (_lock)
-        {
-            if (_configuration?.Context == null) return null;
-            var weak = new WeakReference(_configuration.Context, trackResurrection: true);
-            _configuration.Context.Unload();
-            _configuration = null;
-            return weak;
-        }
+        return (contextWeak, failureMessage);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -238,38 +213,33 @@ public sealed class ILPostProcessing
     /// <summary>The compiler's output a result had before post-processing.</summary>
     static string UnprocessedDll(AssemblyResult result) => result.UnprocessedDll ?? result.Dll!;
 
-    Configuration Configure(string key, List<string> processorPaths, List<string> hints, List<string> processorNames)
+    static List<(string Name, Type Type)> LoadProcessors(ProcessorContext context, List<string> processorPaths)
     {
-        lock (_lock)
+        var processors = new List<(string Name, Type Type)>();
+        using (context.EnterContextualReflection())
         {
-            if (_configuration != null && _configuration.Key == key) return _configuration;
-            _configuration?.Context?.Unload();
-            var context = new ProcessorContext(hints);
-            var configuration = new Configuration { Key = key, Context = context };
-            _configuration = configuration;
-            using (context.EnterContextualReflection())
+            foreach (var path in processorPaths)
             {
-                foreach (var path in processorPaths)
+                var assembly = context.LoadFromStream(new MemoryStream(File.ReadAllBytes(path)));
+                Type[] types;
+                try
                 {
-                    var assembly = context.LoadFromStream(new MemoryStream(File.ReadAllBytes(path)));
-                    Type[] types;
-                    try
-                    {
-                        types = assembly.GetTypes();
-                    }
-                    catch (ReflectionTypeLoadException e)
-                    {
-                        throw new InvalidOperationException($"loading the IL post-processors of {Path.GetFileName(path)}: " +
-                            string.Join("; ", e.LoaderExceptions.Where(l => l != null).Select(l => l!.Message).Distinct()), e);
-                    }
-                    foreach (var type in types)
-                        if (typeof(ILPostProcessor).IsAssignableFrom(type) && !type.IsAbstract)
-                            configuration.Processors.Add((type.FullName ?? type.Name, type));
+                    types = assembly.GetTypes();
                 }
+                catch (ReflectionTypeLoadException e)
+                {
+                    // Do not attach ReflectionTypeLoadException as InnerException: its Types array
+                    // roots every RuntimeType loaded into the collectible ProcessorContext.
+                    throw new InvalidOperationException($"loading the IL post-processors of {Path.GetFileName(path)}: " +
+                        string.Join("; ", e.LoaderExceptions.Where(l => l != null).Select(l => l!.Message).Distinct()));
+                }
+                foreach (var type in types)
+                    if (typeof(ILPostProcessor).IsAssignableFrom(type) && !type.IsAbstract)
+                        processors.Add((type.FullName ?? type.Name, type));
             }
-            configuration.Processors.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
-            return configuration;
         }
+        processors.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
+        return processors;
     }
 
     sealed class CompiledAssembly : ICompiledAssembly
@@ -280,7 +250,8 @@ public sealed class ILPostProcessing
         public string[] Defines { get; init; } = Array.Empty<string>();
     }
 
-    void Process(AssemblySpec spec, AssemblyResult result, Configuration configuration, string[] references,
+    static void Process(AssemblySpec spec, AssemblyResult result, ProcessorContext context,
+        List<(string Name, Type Type)> processors, string[] references,
         string outputDll, string outputPdb, string unchangedMarker)
     {
         var dll = UnprocessedDll(result);
@@ -294,9 +265,9 @@ public sealed class ILPostProcessing
         };
         bool changed = false;
         var errors = new List<string>();
-        using (configuration.Context!.EnterContextualReflection())
+        using (context.EnterContextualReflection())
         {
-            foreach (var (name, type) in configuration.Processors)
+            foreach (var (name, type) in processors)
             {
                 var processor = (ILPostProcessor?)Activator.CreateInstance(type) ?? throw new InvalidOperationException($"Can't create instance of {type}");
                 if (!processor.WillProcess(compiled)) continue;

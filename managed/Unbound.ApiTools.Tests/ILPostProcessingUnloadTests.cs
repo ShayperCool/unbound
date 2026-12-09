@@ -114,6 +114,7 @@ public class ILPostProcessingUnloadTests
 
                 var lines = File.ReadAllLines(markerFile);
                 Assert.Equal(6, lines.Length);
+                Assert.Equal(Enumerable.Range(0, 6).Select(i => $"Target{i}"), lines.Select(l => l.Split('|')[0]));
                 Assert.All(lines, l => Assert.Contains("|tp=False|", l));
                 Assert.All(lines, l => Assert.Contains("|ctx=ILPP context ", l));
 
@@ -164,6 +165,55 @@ public class ILPostProcessingUnloadTests
 
             Assert.Equal(2, response.Failed);
             Assert.True(service.LastIlppUnloadCollected, "ILPP collectible ProcessorContext must still be reclaimed when a processor throws.");
+            Assert.Equal(0, CountIlppContextsInAppDomain());
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void IlppReclaimsCollectibleContextWhenLoadProcessorsThrowsReflectionTypeLoadException()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            // Compile an external helper assembly that Roslyn references during compilation via
+            // BclReferences (so ILPP does not add it to ProcessorContext hints), causing
+            // assembly.GetTypes() to load LoadableType and then throw ReflectionTypeLoadException
+            // on BrokenProcessorType.
+            var depSrc = Path.Combine(root, "MissingIlppDep.cs");
+            File.WriteAllText(depSrc, "public abstract class MissingBase { }");
+            var depRequest = new CompileRequest
+            {
+                CacheDir = Path.Combine(root, "cache_dep"),
+                LanguageVersion = "latest",
+            };
+            depRequest.BclReferences.AddRange(
+                ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator));
+            depRequest.Assemblies.Add(new AssemblySpec
+            {
+                Name = "MissingIlppDep",
+                Sources = { depSrc },
+            });
+            var depService = new CompilerService();
+            var depResponse = depService.Compile(depRequest);
+            Assert.Equal(1, depResponse.Compiled);
+            var depDll = depResponse.Assemblies.Single(a => a.Name == "MissingIlppDep").Dll!;
+
+            var processorSource = """
+                public sealed class LoadableType { }
+                public sealed class BrokenProcessorType : MissingBase { }
+                """;
+            var request = BuildIlppRequest(root, processorSource, targetCount: 1, cacheSubdir: "cache_rtle");
+            request.BclReferences.Add(depDll);
+
+            var service = new CompilerService();
+            var ex = Assert.Throws<InvalidOperationException>(() => service.Compile(request));
+            Assert.Contains("loading the IL post-processors of Unity.TestIlpp.CodeGen.dll", ex.Message);
+            Assert.Null(ex.InnerException);
+            Assert.True(service.LastIlppUnloadCollected, "ILPP collectible ProcessorContext must be reclaimed even when LoadProcessors throws ReflectionTypeLoadException.");
             Assert.Equal(0, CountIlppContextsInAppDomain());
         }
         finally

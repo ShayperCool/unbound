@@ -189,7 +189,14 @@ impl ShaderCompiler {
             return Ok(entry);
         }
         let p = program.as_program();
-        let defines = self.defines(&p, &[], &Variant::COMPUTE, true, "SHADER_STAGE_COMPUTE");
+        let defines = self.defines(
+            &p,
+            &[],
+            &[],
+            &Variant::COMPUTE,
+            true,
+            "SHADER_STAGE_COMPUTE",
+        );
         let mut deps = crate::precache::DepRecorder::default();
         let out = self.preprocess_pragmas_only_tracked(&p, &defines, Some(&mut deps))?;
         let pragmas = ComputePragmas::read(&out.pragmas);
@@ -242,7 +249,14 @@ impl ShaderCompiler {
             return Ok(entry);
         }
         let p = program.as_program();
-        let defines = self.defines(&p, &[], &Variant::COMPUTE, true, "SHADER_STAGE_COMPUTE");
+        let defines = self.defines(
+            &p,
+            &[],
+            &[],
+            &Variant::COMPUTE,
+            true,
+            "SHADER_STAGE_COMPUTE",
+        );
         let mut deps = crate::precache::DepRecorder::default();
         let out = self.preprocess_pragmas_only_tracked(&p, &defines, Some(&mut deps))?;
         let keywords = crate::keywords::compute_space(&out.pragmas)?;
@@ -385,6 +399,7 @@ impl ShaderCompiler {
         let mut defines = self.defines(
             &p,
             &selected,
+            &[],
             &Variant::COMPUTE,
             true,
             "SHADER_STAGE_COMPUTE",
