@@ -99,6 +99,7 @@ namespace UnityEngine
                 m_Descriptor.depthStencilFormat = RenderableDepthFormat(d.depthStencilFormat);
             m_Width = w;
             m_Height = h;
+            s_SyncEpoch++;
             var settings = body.Get("m_TextureSettings");
             if (settings != null)
                 SetSamplerQuietly((FilterMode)settings.Int("m_FilterMode", 1), (TextureWrapMode)settings.Int("m_WrapU", 1), (TextureWrapMode)settings.Int("m_WrapV", 1),
@@ -207,6 +208,7 @@ namespace UnityEngine
         {
             if (m_Created)
                 Debug.LogError("Setting a property of a RenderTexture that is already created is not supported; release it first.");
+            s_SyncEpoch++;
         }
 
         public override int width { get => m_Descriptor.width; set { Change(); m_Descriptor.width = value; m_Width = value; if (!m_Created) m_AllocatedMipCount = null; } }
@@ -946,7 +948,11 @@ namespace UnityEngine
                 {
                     // Taken again it starts unscaled, as a new explicitly scaled one does
                     // (dynres.explicit.created; a reused one is unmeasured).
-                    (t.m_ExplicitWidthScale, t.m_ExplicitHeightScale) = (1f, 1f);
+                    if (t.m_ExplicitWidthScale != 1f || t.m_ExplicitHeightScale != 1f)
+                    {
+                        (t.m_ExplicitWidthScale, t.m_ExplicitHeightScale) = (1f, 1f);
+                        s_SyncEpoch++;
+                    }
                     t.m_PooledFree = false;
                     t.m_PoolLease = ++s_NextPoolLease;
                     t.m_LastUsedFrame = Time.frameCount;

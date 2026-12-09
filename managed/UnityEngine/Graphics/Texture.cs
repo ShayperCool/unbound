@@ -15,8 +15,9 @@ namespace UnityEngine
         internal static int s_DestroyedEpoch;
 
         /// <summary>Counts texture GPU-state transitions that bound materials must observe
-        /// (pending deferred uploads, native handle changes, dynamic-scale changes). Materials
-        /// check this single counter on their fast path so clean Sync() stays O(1) and 0-alloc.</summary>
+        /// (pending deferred uploads, native handle changes, HDR decode metadata changes,
+        /// render-texture descriptor/dynamic-scale changes). Materials check this single counter
+        /// on their fast path so clean Sync() stays O(1) and 0-alloc.</summary>
         internal static int s_SyncEpoch;
 
         /// <summary>Sets the mipmap streaming debug view's material properties: Unbound streams no

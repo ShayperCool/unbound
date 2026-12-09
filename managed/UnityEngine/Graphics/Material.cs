@@ -2963,28 +2963,25 @@ namespace UnityEngine
                 return slot.SentHandle == 0 && ReferenceEquals(slot.SentHdrDecode, HdrDecode.Of(null));
             if (!value)
                 return slot.SentDestroyed && slot.SentHandle != 0 && ReferenceEquals(slot.SentHdrDecode, HdrDecode.Of(value));
-            if (value.HasPendingGpuSync)
-                return false;
             if (!ReferenceEquals(slot.SentHdrDecode, HdrDecode.Of(value)))
                 return false;
-            ulong expected;
             if (value is RenderTexture rt)
             {
-                expected = TextureElements.Of(rt, element) switch
-                {
-                    TextureElements.Binding.Nothing => 0,
-                    TextureElements.Binding.Depth => rt.m_NativeHandle | TextureElements.DepthElement,
-                    _ => rt.m_NativeHandle,
-                };
+                var binding = TextureElements.Of(rt, element);
+                if (binding == TextureElements.Binding.Nothing)
+                    return slot.SentHandle == 0;
+                if (rt.HasPendingGpuSync)
+                    return false;
+                ulong rtExpected = binding == TextureElements.Binding.Depth
+                    ? rt.m_NativeHandle | TextureElements.DepthElement
+                    : rt.m_NativeHandle;
+                return slot.SentHandle == rtExpected;
             }
-            else if (value is SparseTexture sparse)
-            {
-                expected = sparse.Tiles != null ? sparse.Tiles.m_NativeHandle : 0;
-            }
-            else
-            {
-                expected = value.m_NativeHandle;
-            }
+            if (value.HasPendingGpuSync)
+                return false;
+            ulong expected = value is SparseTexture sparse
+                ? (sparse.Tiles != null ? sparse.Tiles.m_NativeHandle : 0)
+                : value.m_NativeHandle;
             return slot.SentHandle == expected;
         }
 
@@ -3233,11 +3230,13 @@ namespace UnityEngine
                 && (m_TextureSyncEpoch != Texture.s_SyncEpoch
                     || (m_HasDynamicScaleTexture && (m_DynamicScaleW != ScalableBufferManager.widthScaleFactor || m_DynamicScaleH != ScalableBufferManager.heightScaleFactor))))
             {
+                bool hasDynamicScale = false;
                 foreach (var p in m_Textures)
                 {
                     var slot = p.Value;
                     var tex = slot.Texture;
                     if (tex is null || !tex) continue;
+                    if (tex is RenderTexture rt && rt.useDynamicScale) hasDynamicScale = true;
                     if (MatchesSentTexture(slot, tex, slot.Element)) continue;
                     ulong texHandle = SentTexture(tex, slot.Element);
                     if (texHandle != slot.SentHandle || !ReferenceEquals(slot.SentHdrDecode, HdrDecode.Of(tex)))
@@ -3248,6 +3247,7 @@ namespace UnityEngine
                 }
                 if (!m_Dirty)
                 {
+                    m_HasDynamicScaleTexture = hasDynamicScale;
                     m_TextureSyncEpoch = Texture.s_SyncEpoch;
                     m_DynamicScaleW = ScalableBufferManager.widthScaleFactor;
                     m_DynamicScaleH = ScalableBufferManager.heightScaleFactor;

@@ -65,8 +65,30 @@ namespace UnityEngine
         Color[][][] m_Pixels { get => m_State.m_Pixels; set => m_State.m_Pixels = value; }
         /// <summary>How its HDR radiance is stored as bytes (<see cref="HdrDecode"/>; 5 RGBM, 7
         /// double LDR, 0 none) and whether that data is sRGB.</summary>
-        internal int m_UsageMode { get => m_State.m_UsageMode; set => m_State.m_UsageMode = value; }
-        internal bool m_UsageSrgb { get => m_State.m_UsageSrgb; set => m_State.m_UsageSrgb = value; }
+        internal int m_UsageMode
+        {
+            get => m_State.m_UsageMode;
+            set
+            {
+                if (m_State.m_UsageMode != value)
+                {
+                    m_State.m_UsageMode = value;
+                    s_SyncEpoch++;
+                }
+            }
+        }
+        internal bool m_UsageSrgb
+        {
+            get => m_State.m_UsageSrgb;
+            set
+            {
+                if (m_State.m_UsageSrgb != value)
+                {
+                    m_State.m_UsageSrgb = value;
+                    s_SyncEpoch++;
+                }
+            }
+        }
         /// <summary>An imported cubemap whose faces the importer gives on first access (an unreadable
         /// one's on its first clone).</summary>
         string m_AssetGuid { get => m_State.m_AssetGuid; set => m_State.m_AssetGuid = value; }

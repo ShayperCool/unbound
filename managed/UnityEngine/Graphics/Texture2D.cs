@@ -67,10 +67,32 @@ namespace UnityEngine
         /// <summary>Mip levels of the renderer's copy, kept for sampler-only updates.</summary>
         int m_GpuMipCount { get => m_State.m_GpuMipCount; set => m_State.m_GpuMipCount = value; }
         internal bool m_IsReadable { get => m_State.m_IsReadable; set => m_State.m_IsReadable = value; }
-        internal bool m_Linear { get => m_State.m_Linear; set => m_State.m_Linear = value; }
+        internal bool m_Linear
+        {
+            get => m_State.m_Linear;
+            set
+            {
+                if (m_State.m_Linear != value)
+                {
+                    m_State.m_Linear = value;
+                    s_SyncEpoch++;
+                }
+            }
+        }
         /// <summary>How an imported lightmap stores its HDR radiance as bytes
         /// (<see cref="HdrDecode"/>; 1 double LDR, 2 RGBM, 0 none).</summary>
-        internal int m_UsageMode { get => m_State.m_UsageMode; set => m_State.m_UsageMode = value; }
+        internal int m_UsageMode
+        {
+            get => m_State.m_UsageMode;
+            set
+            {
+                if (m_State.m_UsageMode != value)
+                {
+                    m_State.m_UsageMode = value;
+                    s_SyncEpoch++;
+                }
+            }
+        }
         /// <summary>CPU pixels of a texture made by code, bottom row first.</summary>
         internal Color32[] m_Pixels
         {
@@ -1455,6 +1477,7 @@ namespace UnityEngine
                 TextureStreamingManager.RemoveTexture(this);
                 TextureStreamingManager.RemoveTexture(fresh);
                 Unbound.Runtime.AssetDatabaseRuntime.SwapContent(fresh, this);
+                s_SyncEpoch++;
                 m_RegisteredGrouped = wasGrouped;
                 m_RegisteredImportedCandidate = wasCandidate;
                 fresh.m_RegisteredGrouped = false;

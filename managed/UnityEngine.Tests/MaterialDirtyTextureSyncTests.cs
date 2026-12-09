@@ -3,6 +3,7 @@ using System.Reflection;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using Xunit;
 using Object = UnityEngine.Object;
@@ -31,6 +32,16 @@ namespace Unbound.Tests
             object slot = textures[propertyId];
             Assert.NotNull(slot);
             return (ulong)slot.GetType().GetField("SentHandle", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(slot);
+        }
+
+        static object SlotSentHdrDecode(Material mat, int propertyId)
+        {
+            var textures = (System.Collections.IDictionary)typeof(Material)
+                .GetProperty("m_Textures", BindingFlags.Instance | BindingFlags.NonPublic)
+                .GetValue(mat);
+            object slot = textures[propertyId];
+            Assert.NotNull(slot);
+            return slot.GetType().GetField("SentHdrDecode", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(slot);
         }
 
         [Fact]
@@ -302,6 +313,183 @@ namespace Unbound.Tests
                 Object.DestroyImmediate(shader);
                 Object.DestroyImmediate(tex);
                 Object.DestroyImmediate(unrelated);
+            }
+        }
+
+        [Fact]
+        public void SyncUpdatesHdrDecodeWhenTexture2DMetadataChangesInPlace()
+        {
+            var prevSpace = QualitySettings.s_ColorSpace;
+            var prevReimport = Texture2D.Reimport;
+            QualitySettings.s_ColorSpace = ColorSpace.Linear;
+            var shader = MakeTestShader();
+            var mat = new Material(shader);
+            var tex = new Texture2D(4, 4, TextureFormat.RGBA32, false, linear: false);
+            try
+            {
+                tex.Apply(false);
+                ulong handle = tex.m_NativeHandle;
+                Assert.NotEqual(0UL, handle);
+
+                mat.SetTexture(MainTexId, tex);
+                mat.Sync(profileDraw: false);
+                Assert.Same(HdrDecode.Boxed(0, srgb: true), SlotSentHdrDecode(mat, MainTexId));
+
+                // In-place usage mode transition (e.g. lightmap reimport) under the same handle.
+                tex.m_UsageMode = HdrDecode.LightmapRgbm;
+                mat.Sync(profileDraw: false);
+                Assert.Equal(handle, tex.m_NativeHandle);
+                Assert.Same(HdrDecode.Boxed(HdrDecode.LightmapRgbm, srgb: true), SlotSentHdrDecode(mat, MainTexId));
+
+                // In-place Reinitialize changing sRGB -> linear on an encoded texture.
+                Assert.True(tex.Reinitialize(4, 4, GraphicsFormat.R8G8B8A8_UNorm, false));
+                Assert.True(tex.m_Linear);
+                mat.Sync(profileDraw: false);
+                Assert.Same(HdrDecode.Boxed(HdrDecode.LightmapRgbm, srgb: false), SlotSentHdrDecode(mat, MainTexId));
+
+                // In-place ReloadImported keeping the existing native handle while updating usage/sRGB.
+                tex.m_ImportedFrom = "test-hdr-reimport-guid";
+                Texture2D.Reimport = (h, guid) => (true, new ImportedTextureInfo
+                {
+                    Width = 4,
+                    Height = 4,
+                    MipCount = 1,
+                    Readable = 1,
+                    Srgb = 1,
+                    Format = 0,
+                    UsageMode = HdrDecode.LightmapDoubleLdr,
+                    FilterMode = (int)FilterMode.Bilinear,
+                    WrapU = (int)TextureWrapMode.Repeat,
+                    WrapV = (int)TextureWrapMode.Repeat,
+                    WrapW = (int)TextureWrapMode.Repeat,
+                    AnisoLevel = 1,
+                    Dimension = (int)TextureDimension.Tex2D,
+                });
+                Assert.True(tex.ReloadImported());
+                Assert.Equal(handle, tex.m_NativeHandle);
+                mat.Sync(profileDraw: false);
+                Assert.Same(HdrDecode.Boxed(HdrDecode.LightmapDoubleLdr, srgb: true), SlotSentHdrDecode(mat, MainTexId));
+
+                // In-place TakeImport swap keeping the existing native handle while updating usage/linear.
+                var fresh = new Texture2D(4, 4, TextureFormat.RGBA32, false, linear: true);
+                try
+                {
+                    fresh.m_NativeHandle = handle;
+                    fresh.m_UsageMode = HdrDecode.LightmapRgbm;
+                    Assert.Null(tex.TakeImport(fresh));
+                    Assert.Equal(handle, tex.m_NativeHandle);
+                    mat.Sync(profileDraw: false);
+                    Assert.Same(HdrDecode.Boxed(HdrDecode.LightmapRgbm, srgb: false), SlotSentHdrDecode(mat, MainTexId));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(fresh);
+                }
+            }
+            finally
+            {
+                Texture2D.Reimport = prevReimport;
+                QualitySettings.s_ColorSpace = prevSpace;
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
+        public void SyncUpdatesHdrDecodeWhenCubemapMetadataChangesInPlace()
+        {
+            var prevSpace = QualitySettings.s_ColorSpace;
+            QualitySettings.s_ColorSpace = ColorSpace.Linear;
+            var shader = MakeTestShader();
+            var mat = new Material(shader);
+            var cube = new Cubemap(4, TextureFormat.RGBA32, false);
+            try
+            {
+                cube.Apply(false);
+                ulong handle = cube.m_NativeHandle;
+                Assert.NotEqual(0UL, handle);
+
+                mat.SetTexture(CubeId, cube);
+                mat.Sync(profileDraw: false);
+                Assert.Same(HdrDecode.Boxed(0, srgb: false), SlotSentHdrDecode(mat, CubeId));
+
+                // In-place usage mode change under the same handle.
+                cube.m_UsageMode = HdrDecode.Rgbm;
+                mat.Sync(profileDraw: false);
+                Assert.Equal(handle, cube.m_NativeHandle);
+                Assert.Same(HdrDecode.Boxed(HdrDecode.Rgbm, srgb: false), SlotSentHdrDecode(mat, CubeId));
+
+                // In-place sRGB flag change under the same handle.
+                cube.m_UsageSrgb = true;
+                mat.Sync(profileDraw: false);
+                Assert.Equal(handle, cube.m_NativeHandle);
+                Assert.Same(HdrDecode.Boxed(HdrDecode.Rgbm, srgb: true), SlotSentHdrDecode(mat, CubeId));
+            }
+            finally
+            {
+                QualitySettings.s_ColorSpace = prevSpace;
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
+                Object.DestroyImmediate(cube);
+            }
+        }
+
+        [Fact]
+        public void UncreatedRenderTextureNothingBindingStaysCleanAndReactsToDescriptorChange()
+        {
+            var shader = MakeTestShader();
+            var mat = new Material(shader);
+            var colorOnlyRt = new RenderTexture(8, 8, 0);
+            var depthOnlyRt = new RenderTexture(8, 8, 16, RenderTextureFormat.Depth);
+            try
+            {
+                Assert.False(colorOnlyRt.IsCreated());
+                Assert.False(depthOnlyRt.IsCreated());
+
+                // Color-only RT bound for Depth resolves to Binding.Nothing: must not create RT.
+                mat.SetTexture(MainTexId, colorOnlyRt, RenderTextureSubElement.Depth);
+                mat.Sync(profileDraw: false);
+                Assert.False(colorOnlyRt.IsCreated());
+                Assert.Equal(0UL, SlotSentHandle(mat, MainTexId));
+                Assert.False(mat.m_Dirty);
+
+                // Repeating the identical Binding.Nothing SetTexture stays clean and does not create RT.
+                mat.SetTexture(MainTexId, colorOnlyRt, RenderTextureSubElement.Depth);
+                Assert.False(mat.m_Dirty);
+                Assert.False(colorOnlyRt.IsCreated());
+
+                long beforeAlloc = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 32; i++)
+                {
+                    mat.SetTexture(MainTexId, colorOnlyRt, RenderTextureSubElement.Depth);
+                    mat.Sync(profileDraw: false);
+                }
+                Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - beforeAlloc);
+                Assert.False(colorOnlyRt.IsCreated());
+
+                // Control: depth-only RT bound for Color also resolves to Binding.Nothing and stays clean.
+                mat.SetTexture(CubeId, depthOnlyRt, RenderTextureSubElement.Color);
+                mat.Sync(profileDraw: false);
+                Assert.False(depthOnlyRt.IsCreated());
+                Assert.Equal(0UL, SlotSentHandle(mat, CubeId));
+                mat.SetTexture(CubeId, depthOnlyRt, RenderTextureSubElement.Color);
+                Assert.False(mat.m_Dirty);
+                Assert.False(depthOnlyRt.IsCreated());
+
+                // Descriptor transition: adding depth to colorOnlyRt must be picked up by Sync() without rebinding.
+                colorOnlyRt.depth = 24;
+                mat.Sync(profileDraw: false);
+                Assert.True(colorOnlyRt.IsCreated());
+                Assert.NotEqual(0UL, colorOnlyRt.m_NativeHandle);
+                Assert.Equal(colorOnlyRt.m_NativeHandle | TextureElements.DepthElement, SlotSentHandle(mat, MainTexId));
+            }
+            finally
+            {
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
+                Object.DestroyImmediate(colorOnlyRt);
+                Object.DestroyImmediate(depthOnlyRt);
             }
         }
     }
