@@ -465,5 +465,64 @@ namespace UnityEngine.Tests
                 Directory.Delete(populatedDir, true);
             }
         }
+
+        [Fact]
+        public void RepeatedSameValueRunInBackgroundIsNoOpAndPreservesCaches()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var root = CreateProjectCopy();
+            var beforeProject = ProjectInfo.ProjectPath;
+            bool beforePlaying = EditorSession.IsPlaying;
+            try
+            {
+                ProjectInfo.ProjectPath = root;
+                EditorSession.IsPlaying = false;
+                SettingsAssets.Reset();
+
+                // Initial value in CreateProjectCopy is runInBackground: 0 (false).
+                Assert.False(Application.runInBackground);
+                // Setting the same value does not dirty ProjectSettings or trigger edits.
+                Application.runInBackground = false;
+                Assert.Empty(SettingsAssets.Unsaved());
+
+                // Changing the value persists and updates ProjectSettings.
+                Application.runInBackground = true;
+                Assert.True(Application.runInBackground);
+                Assert.True(PlayerSettings.runInBackground);
+                Assert.Contains(SettingsAssets.Unsaved(), f => f.Name == "ProjectSettings");
+                AssetDatabase.SaveAssets();
+                Assert.Empty(SettingsAssets.Unsaved());
+
+                // Repeated same-value writes in Play mode do not re-dirty or allocate per call.
+                EditorSession.IsPlaying = true;
+                _ = ProjectSettingsText.Text("runInBackground", "0");
+                long beforeAlloc = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 64; i++)
+                {
+                    Application.runInBackground = true;
+                    _ = ProjectSettingsText.Text("runInBackground", "0");
+                }
+                long deltaAlloc = GC.GetAllocatedBytesForCurrentThread() - beforeAlloc;
+                Assert.Equal(0L, deltaAlloc);
+                Assert.Empty(SettingsAssets.Unsaved());
+
+                // External SerializedObject edit still invalidates and syncs the cached value.
+                EditorSession.IsPlaying = false;
+                var psSo = new SerializedObject(AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/ProjectSettings.asset")[0]);
+                psSo.FindProperty("runInBackground").boolValue = false;
+                Assert.True(psSo.ApplyModifiedProperties());
+                Assert.False(Application.runInBackground);
+                Application.runInBackground = true;
+                Assert.True(Application.runInBackground);
+                Assert.True(PlayerSettings.runInBackground);
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = beforeProject;
+                EditorSession.IsPlaying = beforePlaying;
+                SettingsAssets.Reset();
+                Directory.Delete(root, true);
+            }
+        }
     }
 }

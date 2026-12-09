@@ -205,14 +205,24 @@ namespace UnityEngine
             }
             set
             {
+                if (Unbound.Runtime.Compat.SettingsPersistenceMeasured
+                    && s_RunInBackgroundLoaded
+                    && s_RunInBackground == value
+                    && string.Equals(s_RunInBackgroundProject, ProjectInfo.ProjectPath, System.StringComparison.Ordinal))
+                    return;
                 s_RunInBackground = value;
                 if (Unbound.Runtime.Compat.SettingsPersistenceMeasured)
                 {
                     s_RunInBackgroundLoaded = true;
                     s_RunInBackgroundProject = ProjectInfo.ProjectPath;
-                    if (Unbound.Runtime.SettingsAssets.ReadBody("ProjectSettings") != null)
-                        Unbound.Runtime.SettingsAssets.Edit("ProjectSettings",
-                            body => body.Set("runInBackground", Unbound.Runtime.YText.Scalar(value ? "1" : "0")));
+                    var body = Unbound.Runtime.SettingsAssets.ReadBody("ProjectSettings");
+                    if (body != null)
+                    {
+                        string desired = value ? "1" : "0";
+                        if (body.Get("runInBackground")?.Text.Trim() != desired)
+                            Unbound.Runtime.SettingsAssets.Edit("ProjectSettings",
+                                b => b.Set("runInBackground", Unbound.Runtime.YText.Scalar(desired)));
+                    }
                 }
             }
         }
