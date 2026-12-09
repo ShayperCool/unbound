@@ -8,11 +8,17 @@
 
 use crate::culling::{self, ShadowSplitCullParams};
 use crate::hierarchy::{
-    self, HIERARCHY_FLAG_RELEASED, NODE_FLAG_ALIVE, NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader,
+    self, HIERARCHY_FLAG_HAS_RENDER_LINK, HIERARCHY_FLAG_RELEASED, NODE_FLAG_ALIVE,
+    NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader,
 };
-use crate::render_world::RenderWorld;
+use crate::render_world::{
+    RENDERER_FLAG_ALIVE, RENDERER_FLAG_BOUNDS_DIRTY, RENDERER_FLAG_MOTION_OBJECT, RenderWorld,
+    SHADOW_CASTING_SHADOWS_ONLY,
+};
 use std::cmp::Ordering;
 use std::ptr;
+
+pub const MAX_DRAW_TABLES: usize = 8;
 
 pub const DRAW_SLOT_UNCACHED: u8 = 0;
 pub const DRAW_SLOT_SKIP: u8 = 1;
@@ -71,9 +77,9 @@ pub struct NativeDrawEntry {
     pub material_handle: u64,
     pub variant_key: u64,
     pub high_key: u64,
-    pub queue_shader: u64,
-    pub zero_queue_shader: u64,
     pub state_mat: u64,
+    pub queue_key: u32,
+    pub shader_id_key: u32,
     pub submesh_or_index_start: u32,
     pub submesh: i32,
     pub sb_index_start: u32,
@@ -89,18 +95,22 @@ pub struct NativeDrawEntry {
     pub model: [f32; 16],
 }
 
-/// Sort key matching managed `FrameBuilder.CameraContext.FastShadowKey` ordering identically.
+/// Sort key matching managed `FrameBuilder.CameraContext.OpaqueStateKey` and `FastShadowKey`
+/// ordering identically (`SortingLayer -> SortingOrder -> Queue -> DistBucket -> ShaderId ->
+/// VariantKey -> StateBits -> MaterialId -> Mesh -> SubmeshOrIndexStart -> Sequence`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NativeSortKey {
     pub high_key: u64,
-    pub queue_shader: u64,
+    pub queue_dist: u64,
     pub variant_key: u64,
     pub state_mat: u64,
     pub mesh: u64,
+    pub shader_id: u32,
     pub submesh_or_index_start: u32,
     /// `>= 0`: index into `DrawTable::entries`; `< 0`: `~fallback_item_index`.
     pub index: i32,
+    pub _pad: i32,
     pub sequence: i64,
 }
 
@@ -109,7 +119,8 @@ impl Ord for NativeSortKey {
     fn cmp(&self, other: &Self) -> Ordering {
         self.high_key
             .cmp(&other.high_key)
-            .then_with(|| self.queue_shader.cmp(&other.queue_shader))
+            .then_with(|| self.queue_dist.cmp(&other.queue_dist))
+            .then_with(|| self.shader_id.cmp(&other.shader_id))
             .then_with(|| self.variant_key.cmp(&other.variant_key))
             .then_with(|| self.state_mat.cmp(&other.state_mat))
             .then_with(|| self.mesh.cmp(&other.mesh))
@@ -126,6 +137,35 @@ impl PartialOrd for NativeSortKey {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// Parameters controlling native non-shadow visible 3D draw collection, sorting, batching, and
+/// binary `GfxStream` emission.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeVisibleEmitParams {
+    pub stamp: u32,
+    pub layer_mask: u32,
+    pub rendering_layer_mask: u32,
+    pub range_low: i32,
+    pub range_high: i32,
+    pub exclude_motion_object: u8,
+    pub use_queue: u8,
+    pub use_front_to_back: u8,
+    pub optimize_state: u8,
+    pub allow_auto_instancing: u8,
+    pub srp_batcher_set_pass: u8,
+    pub can_direct_emit: u8,
+    /// `0` = Perspective (`sqrMagnitude`), `1` = Orthographic or CustomAxis (`dot(p - pos, axis)`).
+    pub distance_axis_mode: u8,
+    pub transform_measured: u8,
+    pub bounds_measured: u8,
+    pub _pad0: [u8; 2],
+    pub cam_pos: [f32; 3],
+    pub cam_axis: [f32; 3],
+    pub default_rendering_layer_mask: u32,
+    pub rendering_layer_str_id: u32,
+    pub sequence_start: i64,
 }
 
 /// Parameters controlling native shadow key collection, sorting, batching, and binary emission.
@@ -271,6 +311,18 @@ impl DrawTable {
         }
     }
 
+    /// Scrubs references to a transform hierarchy header that is about to be destroyed.
+    pub fn scrub_transform_header(&mut self, header: *mut TransformHierarchyHeader) {
+        for meta in &mut self.slots {
+            if meta.model_header == header {
+                meta.stamp = 0;
+                meta.kind = DRAW_SLOT_UNCACHED;
+                meta.entry_count = 0;
+                meta.model_header = ptr::null_mut();
+            }
+        }
+    }
+
     /// Clears all cached slots and entries (called on `RendererTable::compact` / `reset_all`).
     pub fn clear_all(&mut self) {
         self.stamp = 0;
@@ -310,8 +362,16 @@ impl DrawTable {
         range_low: i32,
         range_high: i32,
         use_queue: bool,
+        dist_bucket_key: u32,
         sequence: &mut i64,
     ) {
+        if !model_header.is_null() {
+            // SAFETY: `model_header` is live while registered by the caller; setting this bit
+            // ensures `TransformWorld::destroy_hierarchy` scrubs `DrawTable` before freeing it.
+            unsafe {
+                (*model_header).flags |= HIERARCHY_FLAG_HAS_RENDER_LINK;
+            }
+        }
         let s = slot as usize;
         if s >= self.slots.len() {
             self.slots.resize(s + 1, DrawSlotMeta::default());
@@ -324,18 +384,17 @@ impl DrawTable {
                     if e.queue >= range_low && e.queue <= range_high {
                         let seq = *sequence;
                         *sequence += 1;
+                        let qk = if use_queue { e.queue_key } else { 0x8000_0000 };
                         self.sort_keys.push(NativeSortKey {
                             high_key: e.high_key,
-                            queue_shader: if use_queue {
-                                e.queue_shader
-                            } else {
-                                e.zero_queue_shader
-                            },
+                            queue_dist: ((qk as u64) << 32) | (dist_bucket_key as u64),
                             variant_key: e.variant_key,
                             state_mat: e.state_mat,
                             mesh: e.mesh_handle,
+                            shader_id: e.shader_id_key,
                             submesh_or_index_start: e.submesh_or_index_start,
                             index: (first_entry as i32) + (offset as i32),
+                            _pad: 0,
                             sequence: seq,
                         });
                     }
@@ -418,7 +477,7 @@ impl DrawTable {
                             mirrored
                         };
                     entry.state_mat =
-                        ((key_mirrored as u64) << 32) | (entry.state_mat & 0xFFFF_FFFF);
+                        (entry.state_mat & !(1u64 << 32)) | ((key_mirrored as u64) << 32);
                 }
             }
         }
@@ -737,6 +796,7 @@ impl DrawTable {
 /// and when pure-native immediately sorts, coalesces, and encodes binary `GfxStream` commands.
 pub unsafe fn cull_and_emit_shadow_split(
     rw: &mut RenderWorld,
+    table_id: u32,
     cull_params: &ShadowSplitCullParams,
     emit_params: &NativeShadowEmitParams,
 ) -> NativeShadowEmitResult {
@@ -746,8 +806,13 @@ pub unsafe fn cull_and_emit_shadow_split(
     };
 
     let live_cap = rw.renderers.flags.len().max(1);
-    let mut vis = std::mem::take(&mut rw.draw_table.vis_scratch);
-    let mut new_vis = std::mem::take(&mut rw.draw_table.new_vis_scratch);
+    let (mut vis, mut new_vis) = {
+        let dt = rw.draw_table_mut(table_id);
+        (
+            std::mem::take(&mut dt.vis_scratch),
+            std::mem::take(&mut dt.new_vis_scratch),
+        )
+    };
     if vis.len() < live_cap {
         vis.resize(live_cap, 0);
     }
@@ -759,15 +824,15 @@ pub unsafe fn cull_and_emit_shadow_split(
 
     let vis_count = counts.visible_count as usize;
     let new_count = counts.newly_visible_count as usize;
-    rw.draw_table.vis_scratch = vis;
-    rw.draw_table.new_vis_scratch = new_vis;
+    let dt = rw.draw_table_mut(table_id);
+    dt.vis_scratch = vis;
+    dt.new_vis_scratch = new_vis;
 
     out.vis_count = vis_count as u32;
     out.newly_visible_count = new_count as u32;
-    out.vis_ptr = rw.draw_table.vis_scratch.as_ptr();
-    out.newly_visible_ptr = rw.draw_table.new_vis_scratch.as_ptr();
+    out.vis_ptr = dt.vis_scratch.as_ptr();
+    out.newly_visible_ptr = dt.new_vis_scratch.as_ptr();
 
-    let dt = &mut rw.draw_table;
     dt.uncached_scratch.clear();
     dt.fallback_scratch.clear();
     dt.sort_keys.clear();
@@ -784,6 +849,7 @@ pub unsafe fn cull_and_emit_shadow_split(
     let use_queue = emit_params.use_queue != 0;
     let transform_measured = cull_params.transform_measured != 0;
     let mut sequence = emit_params.sequence_start;
+    const ZERO_DIST_KEY: u32 = 0x8000_0000;
 
     for idx in 0..vis_count {
         let slot = dt.vis_scratch[idx] as usize;
@@ -806,18 +872,17 @@ pub unsafe fn cull_and_emit_shadow_split(
                     if e.queue >= range_low && e.queue <= range_high {
                         let seq = sequence;
                         sequence += 1;
+                        let qk = if use_queue { e.queue_key } else { 0x8000_0000 };
                         dt.sort_keys.push(NativeSortKey {
                             high_key: e.high_key,
-                            queue_shader: if use_queue {
-                                e.queue_shader
-                            } else {
-                                e.zero_queue_shader
-                            },
+                            queue_dist: ((qk as u64) << 32) | (ZERO_DIST_KEY as u64),
                             variant_key: e.variant_key,
                             state_mat: e.state_mat,
                             mesh: e.mesh_handle,
+                            shader_id: e.shader_id_key,
                             submesh_or_index_start: e.submesh_or_index_start,
                             index: di as i32,
+                            _pad: 0,
                             sequence: seq,
                         });
                     }
@@ -850,15 +915,189 @@ pub unsafe fn cull_and_emit_shadow_split(
     out
 }
 
+/// Filters camera-visible `RenderWorld` slots for a non-shadow 3D `DrawRendererList` pass,
+/// refreshes moving `TransformWorld` matrices, computes optional quantized front-to-back distance
+/// buckets, collects native sort keys, and when pure-native immediately sorts, coalesces, and
+/// encodes binary `GfxStream` commands.
+pub unsafe fn collect_and_emit_visible(
+    rw: &mut RenderWorld,
+    table_id: u32,
+    visible_slots: &[u32],
+    params: &NativeVisibleEmitParams,
+) -> NativeShadowEmitResult {
+    let mut out = NativeShadowEmitResult {
+        next_sequence: params.sequence_start,
+        ..Default::default()
+    };
+
+    let t_idx = (table_id as usize).min(MAX_DRAW_TABLES - 1);
+    if t_idx >= rw.draw_tables.len() {
+        rw.draw_tables.resize_with(t_idx + 1, DrawTable::default);
+    }
+
+    let renderers = &mut rw.renderers;
+    let dt = &mut rw.draw_tables[t_idx];
+    dt.uncached_scratch.clear();
+    dt.fallback_scratch.clear();
+    dt.sort_keys.clear();
+
+    let stamp = params.stamp;
+    let layer_mask = params.layer_mask;
+    let rlm_mask = params.rendering_layer_mask;
+    let exclude_motion = params.exclude_motion_object != 0;
+    let range_low = params.range_low;
+    let range_high = params.range_high;
+    let use_queue = params.use_queue != 0;
+    let use_ftb = params.use_front_to_back != 0;
+    let axis_mode = params.distance_axis_mode;
+    let cam_pos = params.cam_pos;
+    let cam_axis = params.cam_axis;
+    let transform_measured = params.transform_measured != 0;
+    let bounds_measured = params.bounds_measured != 0;
+    let mut sequence = params.sequence_start;
+    let r_len = renderers.flags.len();
+    const ZERO_DIST_KEY: u32 = 0x8000_0000;
+
+    for &raw_slot in visible_slots {
+        let slot = raw_slot as usize;
+        if slot >= r_len {
+            continue;
+        }
+        let flags = renderers.flags[slot];
+        if (flags & RENDERER_FLAG_ALIVE) == 0 {
+            continue;
+        }
+        if renderers.shadow_modes[slot] == SHADOW_CASTING_SHADOWS_ONLY {
+            continue;
+        }
+        let layer = renderers.layers[slot];
+        if (layer_mask & (1u32 << (layer & 31))) == 0 {
+            continue;
+        }
+        if (rlm_mask & renderers.rendering_layer_masks[slot]) == 0 {
+            continue;
+        }
+        if exclude_motion && (flags & RENDERER_FLAG_MOTION_OBJECT) != 0 {
+            continue;
+        }
+        if slot >= dt.slots.len() || dt.slots[slot].stamp != stamp {
+            dt.uncached_scratch.push(raw_slot);
+            continue;
+        }
+        match dt.slots[slot].kind {
+            DRAW_SLOT_NATIVE => {
+                // SAFETY: `refresh_slot_transform` validates header released/count/alive flags.
+                if !unsafe { dt.refresh_slot_transform(slot, transform_measured) } {
+                    dt.uncached_scratch.push(raw_slot);
+                    continue;
+                }
+                let dist_key = if use_ftb {
+                    let center = if (renderers.flags[slot] & RENDERER_FLAG_BOUNDS_DIRTY) != 0 {
+                        renderers
+                            .get_world_bounds(raw_slot, transform_measured, bounds_measured)
+                            .map_or(
+                                [
+                                    renderers.world_cx[slot],
+                                    renderers.world_cy[slot],
+                                    renderers.world_cz[slot],
+                                ],
+                                |(c, _)| c,
+                            )
+                    } else {
+                        [
+                            renderers.world_cx[slot],
+                            renderers.world_cy[slot],
+                            renderers.world_cz[slot],
+                        ]
+                    };
+                    let dx = center[0] - cam_pos[0];
+                    let dy = center[1] - cam_pos[1];
+                    let dz = center[2] - cam_pos[2];
+                    let dist = if axis_mode != 0 {
+                        dx * cam_axis[0] + dy * cam_axis[1] + dz * cam_axis[2]
+                    } else {
+                        dx * dx + dy * dy + dz * dz
+                    };
+                    (quantize_opaque_distance(dist) as u32) ^ 0x8000_0000
+                } else {
+                    ZERO_DIST_KEY
+                };
+                let meta = dt.slots[slot];
+                let start = meta.first_entry as usize;
+                let end = start + meta.entry_count as usize;
+                for di in start..end {
+                    let e = &dt.entries[di];
+                    if e.queue >= range_low && e.queue <= range_high {
+                        let seq = sequence;
+                        sequence += 1;
+                        let qk = if use_queue { e.queue_key } else { 0x8000_0000 };
+                        dt.sort_keys.push(NativeSortKey {
+                            high_key: e.high_key,
+                            queue_dist: ((qk as u64) << 32) | (dist_key as u64),
+                            variant_key: e.variant_key,
+                            state_mat: e.state_mat,
+                            mesh: e.mesh_handle,
+                            shader_id: e.shader_id_key,
+                            submesh_or_index_start: e.submesh_or_index_start,
+                            index: di as i32,
+                            _pad: 0,
+                            sequence: seq,
+                        });
+                    }
+                }
+            }
+            DRAW_SLOT_SKIP => {}
+            DRAW_SLOT_FALLBACK => {
+                dt.fallback_scratch.push(raw_slot);
+            }
+            _ => {
+                dt.uncached_scratch.push(raw_slot);
+            }
+        }
+    }
+
+    out.vis_count = visible_slots.len() as u32;
+    out.uncached_count = dt.uncached_scratch.len() as u32;
+    out.uncached_ptr = dt.uncached_scratch.as_ptr();
+    out.fallback_count = dt.fallback_scratch.len() as u32;
+    out.fallback_ptr = dt.fallback_scratch.as_ptr();
+    out.native_key_count = dt.sort_keys.len() as u32;
+    out.next_sequence = sequence;
+
+    if params.can_direct_emit != 0
+        && dt.uncached_scratch.is_empty()
+        && dt.fallback_scratch.is_empty()
+    {
+        let emit_params = NativeShadowEmitParams {
+            stamp: params.stamp,
+            range_low: params.range_low,
+            range_high: params.range_high,
+            use_queue: params.use_queue,
+            optimize_state: params.optimize_state,
+            allow_auto_instancing: params.allow_auto_instancing,
+            srp_batcher_set_pass: params.srp_batcher_set_pass,
+            can_direct_emit: params.can_direct_emit,
+            _pad0: [0; 3],
+            default_rendering_layer_mask: params.default_rendering_layer_mask,
+            rendering_layer_str_id: params.rendering_layer_str_id,
+            sequence_start: sequence,
+        };
+        dt.emit_sorted_segments(&emit_params, sequence, &mut out);
+    }
+
+    out
+}
+
 /// Appends optional managed fallback sort keys to the active native `sort_keys`, sorts the
 /// combined draw list natively, and emits pre-encoded `GfxStream` segments interleaved with
 /// fallback indices.
 pub fn sort_and_emit_mixed(
     rw: &mut RenderWorld,
+    table_id: u32,
     emit_params: &NativeShadowEmitParams,
     fallback_keys: &[NativeSortKey],
 ) -> NativeShadowEmitResult {
-    let dt = &mut rw.draw_table;
+    let dt = rw.draw_table_mut(table_id);
     if !fallback_keys.is_empty() {
         dt.sort_keys.extend_from_slice(fallback_keys);
     }
@@ -869,6 +1108,17 @@ pub fn sort_and_emit_mixed(
     };
     dt.emit_sorted_segments(emit_params, emit_params.sequence_start, &mut out);
     out
+}
+
+#[inline]
+fn quantize_opaque_distance(d: f32) -> i32 {
+    if d.is_nan() {
+        i32::MIN
+    } else if d <= 0.0 {
+        0
+    } else {
+        (d.to_bits() as i32) >> 25
+    }
 }
 
 #[inline]
@@ -989,9 +1239,9 @@ mod tests {
             material_handle: mat,
             variant_key: variant,
             high_key: 0,
-            queue_shader: ((2000u32 ^ 0x8000_0000) as u64) << 32 | (1u32 ^ 0x8000_0000) as u64,
-            zero_queue_shader: (0x8000_0000u64 << 32) | (1u32 ^ 0x8000_0000) as u64,
             state_mat: (mat_id ^ 0x8000_0000) as u64,
+            queue_key: 2000u32 ^ 0x8000_0000,
+            shader_id_key: 1u32 ^ 0x8000_0000,
             submesh_or_index_start: if sb_count > 0 {
                 sb_start
             } else {
@@ -1015,55 +1265,30 @@ mod tests {
     #[test]
     fn static_batch_coalescing_and_controls() {
         let mut rw = RenderWorld::default();
-        rw.draw_table.reset(1);
+        rw.draw_table_mut(0).reset(1);
         let mut seq = 1i64;
         // Two contiguous static-batched draws with same material/mesh/root/rlm -> coalesced into 1 DrawIndexRange + 1 Draw.
         let e0 = make_entry(100, 0, 200, 1, 77, 0, 36, ENTRY_FLAG_IS_STATIC_BATCHED, 1);
         let e1 = make_entry(100, 1, 200, 1, 77, 36, 36, ENTRY_FLAG_IS_STATIC_BATCHED, 1);
         // Control: non-contiguous index start (100 != 72) must NOT coalesce.
         let e2 = make_entry(100, 2, 200, 1, 77, 100, 36, ENTRY_FLAG_IS_STATIC_BATCHED, 1);
-        rw.draw_table.set_slot(
-            0,
-            1,
-            DRAW_SLOT_NATIVE,
-            ptr::null_mut(),
-            0,
-            0,
-            &[e0],
-            true,
-            0,
-            5000,
-            true,
-            &mut seq,
-        );
-        rw.draw_table.set_slot(
-            1,
-            1,
-            DRAW_SLOT_NATIVE,
-            ptr::null_mut(),
-            0,
-            0,
-            &[e1],
-            true,
-            0,
-            5000,
-            true,
-            &mut seq,
-        );
-        rw.draw_table.set_slot(
-            2,
-            1,
-            DRAW_SLOT_NATIVE,
-            ptr::null_mut(),
-            0,
-            0,
-            &[e2],
-            true,
-            0,
-            5000,
-            true,
-            &mut seq,
-        );
+        for (slot, entry) in [e0, e1, e2].into_iter().enumerate() {
+            rw.draw_table_mut(0).set_slot(
+                slot as u32,
+                1,
+                DRAW_SLOT_NATIVE,
+                ptr::null_mut(),
+                0,
+                0,
+                &[entry],
+                true,
+                0,
+                5000,
+                true,
+                0x8000_0000,
+                &mut seq,
+            );
+        }
 
         let params = NativeShadowEmitParams {
             stamp: 1,
@@ -1079,10 +1304,11 @@ mod tests {
             sequence_start: seq,
             ..Default::default()
         };
-        let res = sort_and_emit_mixed(&mut rw, &params, &[]);
+        let res = sort_and_emit_mixed(&mut rw, 0, &params, &[]);
         assert_eq!(res.emitted_direct, 1);
         assert_eq!(res.segment_count, 1);
-        let seg = rw.draw_table.segments[0];
+        let dt = rw.draw_table_mut(0);
+        let seg = dt.segments[0];
         assert_eq!(seg.draw_commands, 2); // 1 coalesced + 1 non-contiguous control
         assert_eq!(seg.draws, 2);
         assert_eq!(seg.internal_set_passes, 0);
@@ -1090,64 +1316,38 @@ mod tests {
         assert_eq!(seg.vertices, 72);
         // Expected bytes: (13 DrawIndexRange + 134 Draw) + (134 Draw) = 281 bytes.
         assert_eq!(res.stream_bytes_len, 13 + 134 + 134);
-        assert_eq!(rw.draw_table.stream_bytes[0], GFX_OP_DRAW_INDEX_RANGE);
-        let coalesced_count =
-            u32::from_le_bytes(rw.draw_table.stream_bytes[5..9].try_into().unwrap());
+        assert_eq!(dt.stream_bytes[0], GFX_OP_DRAW_INDEX_RANGE);
+        let coalesced_count = u32::from_le_bytes(dt.stream_bytes[5..9].try_into().unwrap());
         assert_eq!(coalesced_count, 72);
     }
 
     #[test]
     fn auto_instancing_coalesces_matching_and_splits_on_mirrored_or_rlm() {
         let mut rw = RenderWorld::default();
-        rw.draw_table.reset(1);
+        rw.draw_table_mut(0).reset(1);
         let mut seq = 1i64;
         let flags = ENTRY_FLAG_HAS_MODEL | ENTRY_FLAG_AUTO_INSTANCING;
         let e0 = make_entry(10, 0, 20, 1, 99, 0, 0, flags, 1);
         let e1 = make_entry(10, 0, 20, 1, 99, 0, 0, flags, 1);
         // Different renderingLayerMask must split and emit custom RLM property.
         let e2 = make_entry(10, 0, 20, 1, 99, 0, 0, flags, 4);
-        rw.draw_table.set_slot(
-            0,
-            1,
-            DRAW_SLOT_NATIVE,
-            ptr::null_mut(),
-            0,
-            0,
-            &[e0],
-            true,
-            0,
-            5000,
-            true,
-            &mut seq,
-        );
-        rw.draw_table.set_slot(
-            1,
-            1,
-            DRAW_SLOT_NATIVE,
-            ptr::null_mut(),
-            0,
-            0,
-            &[e1],
-            true,
-            0,
-            5000,
-            true,
-            &mut seq,
-        );
-        rw.draw_table.set_slot(
-            2,
-            1,
-            DRAW_SLOT_NATIVE,
-            ptr::null_mut(),
-            0,
-            0,
-            &[e2],
-            true,
-            0,
-            5000,
-            true,
-            &mut seq,
-        );
+        for (slot, entry) in [e0, e1, e2].into_iter().enumerate() {
+            rw.draw_table_mut(0).set_slot(
+                slot as u32,
+                1,
+                DRAW_SLOT_NATIVE,
+                ptr::null_mut(),
+                0,
+                0,
+                &[entry],
+                true,
+                0,
+                5000,
+                true,
+                0x8000_0000,
+                &mut seq,
+            );
+        }
 
         let params = NativeShadowEmitParams {
             stamp: 1,
@@ -1163,13 +1363,14 @@ mod tests {
             sequence_start: seq,
             ..Default::default()
         };
-        let res = sort_and_emit_mixed(&mut rw, &params, &[]);
+        let res = sort_and_emit_mixed(&mut rw, 0, &params, &[]);
         assert_eq!(res.segment_count, 1);
-        let seg = rw.draw_table.segments[0];
+        let dt = rw.draw_table_mut(0);
+        let seg = dt.segments[0];
         assert_eq!(seg.draw_commands, 2); // 1 instanced batch of 2 + 1 single custom-RLM draw
         assert_eq!(seg.triangles, 36);
-        assert_eq!(rw.draw_table.stream_bytes[0], GFX_OP_INSTANCED_BATCH);
-        let inst_count = u32::from_le_bytes(rw.draw_table.stream_bytes[1..5].try_into().unwrap());
+        assert_eq!(dt.stream_bytes[0], GFX_OP_INSTANCED_BATCH);
+        let inst_count = u32::from_le_bytes(dt.stream_bytes[1..5].try_into().unwrap());
         assert_eq!(inst_count, 2);
         // (6 + 2*64 InstancedBatch + 134 Draw) + (155 custom-RLM Draw) = 423 bytes.
         assert_eq!(res.stream_bytes_len, 6 + 128 + 134 + 155);
@@ -1184,7 +1385,9 @@ mod tests {
             let mut dt = DrawTable::default();
             dt.reset(1);
             let mut seq = 1i64;
-            let entry = make_entry(1, 0, 2, 1, 5, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
+            let mut entry = make_entry(1, 0, 2, 1, 5, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
+            // Set lightmap bits in upper state_mat (bits 34..49) to verify they are preserved.
+            entry.state_mat |= 5u64 << 34;
             dt.set_slot(
                 0,
                 1,
@@ -1197,8 +1400,10 @@ mod tests {
                 0,
                 5000,
                 true,
+                0x8000_0000,
                 &mut seq,
             );
+            assert_ne!((*header).flags & HIERARCHY_FLAG_HAS_RENDER_LINK, 0);
 
             // Mutate transform scale to negative X (mirrored) and translation (3, 4, 5).
             *(*header).local_pos.add(0) = [3.0, 4.0, 5.0];
@@ -1214,6 +1419,12 @@ mod tests {
             assert_eq!(updated.model[14], 5.0);
             assert_eq!(updated.model[0], -1.0);
             assert_eq!((updated.state_mat >> 32) & 1, 1);
+            assert_eq!((updated.state_mat >> 34) & 0xFFFF, 5);
+
+            // Scrubbing the header invalidates the slot without dereferencing freed memory.
+            dt.scrub_transform_header(header);
+            assert_eq!(dt.slots[0].kind, DRAW_SLOT_UNCACHED);
+            assert!(dt.slots[0].model_header.is_null());
 
             hierarchy::destroy_header(header);
         }
@@ -1222,16 +1433,16 @@ mod tests {
     #[test]
     fn mixed_native_and_fallback_interleaves_segments_in_exact_sort_order() {
         let mut rw = RenderWorld::default();
-        rw.draw_table.reset(1);
+        rw.draw_table_mut(0).reset(1);
         let mut seq = 1i64;
         let mut e_low = make_entry(10, 0, 20, 1, 10, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
         e_low.queue = 2000;
-        e_low.queue_shader = ((2000u32 ^ 0x8000_0000) as u64) << 32;
+        e_low.queue_key = 2000u32 ^ 0x8000_0000;
         let mut e_high = make_entry(11, 0, 21, 2, 11, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
         e_high.queue = 2450;
-        e_high.queue_shader = ((2450u32 ^ 0x8000_0000) as u64) << 32;
+        e_high.queue_key = 2450u32 ^ 0x8000_0000;
 
-        rw.draw_table.set_slot(
+        rw.draw_table_mut(0).set_slot(
             0,
             1,
             DRAW_SLOT_NATIVE,
@@ -1243,9 +1454,10 @@ mod tests {
             0,
             5000,
             true,
+            0x8000_0000,
             &mut seq,
         );
-        rw.draw_table.set_slot(
+        rw.draw_table_mut(0).set_slot(
             1,
             1,
             DRAW_SLOT_NATIVE,
@@ -1257,17 +1469,20 @@ mod tests {
             0,
             5000,
             true,
+            0x8000_0000,
             &mut seq,
         );
 
         let fb_mid = NativeSortKey {
             high_key: 0,
-            queue_shader: ((2200u32 ^ 0x8000_0000) as u64) << 32,
+            queue_dist: ((2200u32 ^ 0x8000_0000) as u64) << 32 | 0x8000_0000,
             variant_key: 0,
             state_mat: 0,
             mesh: 0,
+            shader_id: 1u32 ^ 0x8000_0000,
             submesh_or_index_start: 0,
             index: !0, // fallback item 0
+            _pad: 0,
             sequence: seq,
         };
         let params = NativeShadowEmitParams {
@@ -1284,12 +1499,127 @@ mod tests {
             sequence_start: seq + 1,
             ..Default::default()
         };
-        let res = sort_and_emit_mixed(&mut rw, &params, &[fb_mid]);
+        let res = sort_and_emit_mixed(&mut rw, 0, &params, &[fb_mid]);
         assert_eq!(res.segment_count, 3);
-        assert_eq!(rw.draw_table.segments[0].fallback_index, -1); // e_low (queue 2000)
-        assert_eq!(rw.draw_table.segments[0].first_material, 20);
-        assert_eq!(rw.draw_table.segments[1].fallback_index, 0); // fallback (queue 2200)
-        assert_eq!(rw.draw_table.segments[2].fallback_index, -1); // e_high (queue 2450)
-        assert_eq!(rw.draw_table.segments[2].first_material, 21);
+        let dt = rw.draw_table_mut(0);
+        assert_eq!(dt.segments[0].fallback_index, -1); // e_low (queue 2000)
+        assert_eq!(dt.segments[0].first_material, 20);
+        assert_eq!(dt.segments[1].fallback_index, 0); // fallback (queue 2200)
+        assert_eq!(dt.segments[2].fallback_index, -1); // e_high (queue 2450)
+        assert_eq!(dt.segments[2].first_material, 21);
+    }
+
+    #[test]
+    fn collect_and_emit_visible_filters_shadows_only_layer_rlm_motion_and_sorts_front_to_back() {
+        let mut rw = RenderWorld::default();
+        let add_r = |rw: &mut RenderWorld,
+                     flags: u32,
+                     layer: u8,
+                     shadow_mode: u8,
+                     rlm: u32,
+                     z: f32|
+         -> u32 {
+            rw.renderers.add(
+                flags,
+                layer,
+                shadow_mode,
+                rlm,
+                0,
+                -1,
+                0,
+                1,
+                ptr::null_mut(),
+                0,
+                [0.0; 3],
+                [1.0; 3],
+                [0.0, 0.0, z],
+                [1.0; 3],
+            )
+        };
+        // Slot 0: far visible object (z = 100.0)
+        let s_far = add_r(&mut rw, RENDERER_FLAG_ALIVE, 0, 1, 1, 100.0);
+        // Slot 1: near visible object (z = 2.0) — must sort BEFORE s_far when front-to-back!
+        let s_near = add_r(&mut rw, RENDERER_FLAG_ALIVE, 0, 1, 1, 2.0);
+        // Slot 2: ShadowsOnly — must be excluded!
+        let s_shd_only = add_r(
+            &mut rw,
+            RENDERER_FLAG_ALIVE,
+            0,
+            SHADOW_CASTING_SHADOWS_ONLY,
+            1,
+            1.0,
+        );
+        // Slot 3: wrong layer (layer 5) — must be excluded!
+        let s_layer = add_r(&mut rw, RENDERER_FLAG_ALIVE, 5, 1, 1, 1.0);
+        // Slot 4: motion object — must be excluded when exclude_motion_object=1!
+        let s_motion = add_r(
+            &mut rw,
+            RENDERER_FLAG_ALIVE | RENDERER_FLAG_MOTION_OBJECT,
+            0,
+            1,
+            1,
+            1.0,
+        );
+
+        let table_id = 1u32;
+        rw.draw_table_mut(table_id).reset(1);
+        let mut seq = 1i64;
+        let e_far = make_entry(10, 0, 500, 1, 1, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
+        let e_near = make_entry(11, 0, 501, 2, 2, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
+        for (slot, entry) in [
+            (s_far, e_far),
+            (s_near, e_near),
+            (s_shd_only, e_near),
+            (s_layer, e_near),
+            (s_motion, e_near),
+        ] {
+            rw.draw_table_mut(table_id).set_slot(
+                slot,
+                1,
+                DRAW_SLOT_NATIVE,
+                ptr::null_mut(),
+                0,
+                0,
+                &[entry],
+                false,
+                0,
+                5000,
+                true,
+                0x8000_0000,
+                &mut seq,
+            );
+        }
+
+        let vis = [s_far, s_near, s_shd_only, s_layer, s_motion];
+        let params = NativeVisibleEmitParams {
+            stamp: 1,
+            layer_mask: 1u32 << 0,
+            rendering_layer_mask: 1,
+            range_low: 0,
+            range_high: 5000,
+            exclude_motion_object: 1,
+            use_queue: 1,
+            use_front_to_back: 1,
+            optimize_state: 1,
+            allow_auto_instancing: 0,
+            srp_batcher_set_pass: 1,
+            can_direct_emit: 1,
+            distance_axis_mode: 0,
+            transform_measured: 1,
+            bounds_measured: 1,
+            _pad0: [0; 2],
+            cam_pos: [0.0, 0.0, 0.0],
+            cam_axis: [0.0, 0.0, 1.0],
+            default_rendering_layer_mask: 1,
+            rendering_layer_str_id: 1,
+            sequence_start: 1,
+        };
+        let res = unsafe { collect_and_emit_visible(&mut rw, table_id, &vis, &params) };
+        assert_eq!(res.emitted_direct, 1);
+        assert_eq!(res.segment_count, 1);
+        let dt = rw.draw_table_mut(table_id);
+        assert_eq!(dt.segments[0].draw_commands, 2); // Only s_near and s_far survived!
+        assert_eq!(dt.segments[0].first_material, 501); // s_near sorted before s_far!
+        assert_eq!(dt.segments[0].last_material, 500);
     }
 }

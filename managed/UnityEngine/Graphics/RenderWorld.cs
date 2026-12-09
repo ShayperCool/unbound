@@ -223,9 +223,9 @@ namespace Unbound.Runtime
         internal ulong MaterialHandle;
         internal ulong VariantKey;
         internal ulong HighKey;
-        internal ulong QueueShader;
-        internal ulong ZeroQueueShader;
         internal ulong StateMat;
+        internal uint ShaderIdKey;
+        internal uint QueueKey;
         internal uint SubmeshOrIndexStart;
         internal int Submesh;
         internal uint SbIndexStart;
@@ -245,12 +245,14 @@ namespace Unbound.Runtime
     internal struct NativeSortKey
     {
         internal ulong HighKey;
-        internal ulong QueueShader;
+        internal ulong QueueDist;
         internal ulong VariantKey;
         internal ulong StateMat;
         internal ulong Mesh;
+        internal uint ShaderId;
         internal uint SubmeshOrIndexStart;
         internal int Index;
+        internal int Pad;
         internal long Sequence;
     }
 
@@ -268,6 +270,33 @@ namespace Unbound.Runtime
         internal byte Pad0;
         internal byte Pad1;
         internal byte Pad2;
+        internal uint DefaultRenderingLayerMask;
+        internal uint RenderingLayerStrId;
+        internal long SequenceStart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeVisibleEmitParams
+    {
+        internal uint Stamp;
+        internal uint LayerMask;
+        internal uint RenderingLayerMask;
+        internal int RangeLow;
+        internal int RangeHigh;
+        internal byte ExcludeMotionObject;
+        internal byte UseQueue;
+        internal byte UseFrontToBack;
+        internal byte OptimizeState;
+        internal byte AllowAutoInstancing;
+        internal byte SrpBatcherSetPass;
+        internal byte CanDirectEmit;
+        internal byte AxisMode;
+        internal byte TransformMeasured;
+        internal byte BoundsMeasured;
+        internal byte Pad0;
+        internal byte Pad1;
+        internal Vector3 CamPos;
+        internal Vector3 CamAxis;
         internal uint DefaultRenderingLayerMask;
         internal uint RenderingLayerStrId;
         internal long SequenceStart;
@@ -325,7 +354,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct RenderWorldApi
     {
-        internal const uint CurrentVersion = 3;
+        internal const uint CurrentVersion = 4;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<ulong*> TransformEpochPtr;
@@ -352,11 +381,12 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<TransformHierarchyHeader**, uint*, uint, int, int, float*, float*, float*, float*, int*, void> GatherTransformDispatch;
         internal delegate* unmanaged[Cdecl]<float*, float*, float*, int, float*, float*, void> TransformBoundsToWorld;
         internal delegate* unmanaged[Cdecl]<void> ResetAll;
-        internal delegate* unmanaged[Cdecl]<uint, void> DrawTableReset;
-        internal delegate* unmanaged[Cdecl]<uint, ulong, void> DrawTableUpdateMaterialHandle;
-        internal delegate* unmanaged[Cdecl]<uint, uint, byte, TransformHierarchyHeader*, uint, int, NativeDrawEntry*, uint, int, int, int, int, long*, void> DrawTableSetSlot;
-        internal delegate* unmanaged[Cdecl]<NativeShadowSplitCullParams*, NativeShadowEmitParams*, NativeShadowEmitResult*, void> DrawTableCullAndEmitShadowSplit;
-        internal delegate* unmanaged[Cdecl]<NativeShadowEmitParams*, NativeSortKey*, uint, NativeShadowEmitResult*, void> DrawTableSortAndEmitMixed;
+        internal delegate* unmanaged[Cdecl]<uint, uint, void> DrawTableReset;
+        internal delegate* unmanaged[Cdecl]<uint, uint, ulong, void> DrawTableUpdateMaterialHandle;
+        internal delegate* unmanaged[Cdecl]<uint, uint, uint, byte, TransformHierarchyHeader*, uint, int, NativeDrawEntry*, uint, int, int, int, int, uint, long*, void> DrawTableSetSlot;
+        internal delegate* unmanaged[Cdecl]<uint, NativeShadowSplitCullParams*, NativeShadowEmitParams*, NativeShadowEmitResult*, void> DrawTableCullAndEmitShadowSplit;
+        internal delegate* unmanaged[Cdecl]<uint, uint*, uint, NativeVisibleEmitParams*, NativeShadowEmitResult*, void> DrawTableCollectAndEmitVisible;
+        internal delegate* unmanaged[Cdecl]<uint, NativeShadowEmitParams*, NativeSortKey*, uint, NativeShadowEmitResult*, void> DrawTableSortAndEmitMixed;
     }
 
     /// <summary>
@@ -1387,36 +1417,37 @@ namespace Unbound.Runtime
             return true;
         }
 
-        internal static void DrawTableReset(uint stamp)
+        internal static void DrawTableReset(uint tableId, uint stamp)
         {
             var api = s_Api;
             if (api != null && api->DrawTableReset != null)
-                api->DrawTableReset(stamp);
+                api->DrawTableReset(tableId, stamp);
         }
 
-        internal static void DrawTableUpdateMaterialHandle(uint materialSlot, ulong newHandle)
+        internal static void DrawTableUpdateMaterialHandle(uint tableId, uint materialSlot, ulong newHandle)
         {
             var api = s_Api;
             if (api != null && api->DrawTableUpdateMaterialHandle != null)
-                api->DrawTableUpdateMaterialHandle(materialSlot, newHandle);
+                api->DrawTableUpdateMaterialHandle(tableId, materialSlot, newHandle);
         }
 
-        internal static void DrawTableSetSlot(uint slot, uint stamp, byte kind,
+        internal static void DrawTableSetSlot(uint tableId, uint slot, uint stamp, byte kind,
             TransformHierarchyHeader* modelHeader, uint modelSlot, int modelVersion,
-            ReadOnlySpan<NativeDrawEntry> entries, bool appendKeys, int rangeLow, int rangeHigh, bool useQueue, ref long sequence)
+            ReadOnlySpan<NativeDrawEntry> entries, bool appendKeys, int rangeLow, int rangeHigh, bool useQueue, uint distKey, ref long sequence)
         {
             var api = s_Api;
             if (api == null || api->DrawTableSetSlot == null) return;
             long seq = sequence;
             fixed (NativeDrawEntry* ePtr = entries)
             {
-                api->DrawTableSetSlot(slot, stamp, kind, modelHeader, modelSlot, modelVersion,
-                    ePtr, (uint)entries.Length, appendKeys ? 1 : 0, rangeLow, rangeHigh, useQueue ? 1 : 0, &seq);
+                api->DrawTableSetSlot(tableId, slot, stamp, kind, modelHeader, modelSlot, modelVersion,
+                    ePtr, (uint)entries.Length, appendKeys ? 1 : 0, rangeLow, rangeHigh, useQueue ? 1 : 0, distKey, &seq);
             }
             sequence = seq;
         }
 
         internal static void DrawTableCullAndEmitShadowSplit(
+            uint tableId,
             in NativeShadowSplitCullParams cullParams,
             in NativeShadowEmitParams emitParams,
             out NativeShadowEmitResult result)
@@ -1429,11 +1460,31 @@ namespace Unbound.Runtime
             fixed (NativeShadowEmitParams* ep = &emitParams)
             fixed (NativeShadowEmitResult* rp = &result)
             {
-                api->DrawTableCullAndEmitShadowSplit(cp, ep, rp);
+                api->DrawTableCullAndEmitShadowSplit(tableId, cp, ep, rp);
+            }
+        }
+
+        internal static void DrawTableCollectAndEmitVisible(
+            uint tableId,
+            uint[] visibleSlots,
+            int visibleCount,
+            in NativeVisibleEmitParams emitParams,
+            out NativeShadowEmitResult result)
+        {
+            result = default;
+            var api = s_Api;
+            if (api == null || api->DrawTableCollectAndEmitVisible == null || visibleCount <= 0 || visibleSlots == null) return;
+            Transform.SyncJobs();
+            fixed (uint* vsPtr = visibleSlots)
+            fixed (NativeVisibleEmitParams* ep = &emitParams)
+            fixed (NativeShadowEmitResult* rp = &result)
+            {
+                api->DrawTableCollectAndEmitVisible(tableId, vsPtr, (uint)visibleCount, ep, rp);
             }
         }
 
         internal static void DrawTableSortAndEmitMixed(
+            uint tableId,
             in NativeShadowEmitParams emitParams,
             ReadOnlySpan<NativeSortKey> fallbackKeys,
             out NativeShadowEmitResult result)
@@ -1445,7 +1496,7 @@ namespace Unbound.Runtime
             fixed (NativeSortKey* fbPtr = fallbackKeys)
             fixed (NativeShadowEmitResult* rp = &result)
             {
-                api->DrawTableSortAndEmitMixed(ep, fbPtr, (uint)fallbackKeys.Length, rp);
+                api->DrawTableSortAndEmitMixed(tableId, ep, fbPtr, (uint)fallbackKeys.Length, rp);
             }
         }
     }

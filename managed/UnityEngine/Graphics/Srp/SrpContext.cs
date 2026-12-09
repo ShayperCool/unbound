@@ -1402,6 +1402,8 @@ namespace Unbound.Runtime
         }
         /// <summary>Of those, the ones inside the culling planes: what the camera's lists draw.</summary>
         internal readonly List<Renderer> Visible = new List<Renderer>();
+        internal uint[] VisibleSlots = Array.Empty<uint>();
+        internal int VisibleSlotCount;
         /// <summary>The Graphics.DrawMesh / RenderMesh draws queued for the camera (or every
         /// camera) that its mask lets through, as <see cref="Renderers"/>, and the ones of them
         /// inside the culling planes, as <see cref="Visible"/>.</summary>
@@ -1539,6 +1541,7 @@ namespace Unbound.Runtime
             CanvasCopies = 0;
             m_Renderers.Clear();
             Visible.Clear();
+            VisibleSlotCount = 0;
             Queued.Clear();
             QueuedVisible.Clear();
             ShadowListsMade.Clear();
@@ -1916,6 +1919,10 @@ namespace Unbound.Runtime
                 // OnBecameVisible callback, which may trigger nested culling/rendering and reuse
                 // native scratch buffers.
                 int visCount = (int)counts.VisibleCount;
+                if (data.VisibleSlots.Length < visCount)
+                    data.VisibleSlots = new uint[Math.Max(visCount, Math.Max(64, data.VisibleSlots.Length * 2))];
+                if (visCount > 0) Array.Copy(visBuf, 0, data.VisibleSlots, 0, visCount);
+                data.VisibleSlotCount = visCount;
                 for (int i = 0; i < visCount; i++)
                 {
                     var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
@@ -1982,6 +1989,10 @@ namespace Unbound.Runtime
                             out _);
                         data.Visible.Clear();
                         visCount = (int)counts.VisibleCount;
+                        if (data.VisibleSlots.Length < visCount)
+                            data.VisibleSlots = new uint[Math.Max(visCount, Math.Max(64, data.VisibleSlots.Length * 2))];
+                        if (visCount > 0) Array.Copy(visBuf, 0, data.VisibleSlots, 0, visCount);
+                        data.VisibleSlotCount = visCount;
                         for (int i = 0; i < visCount; i++)
                         {
                             var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);

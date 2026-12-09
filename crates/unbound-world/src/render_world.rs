@@ -153,12 +153,37 @@ pub struct LodGroupTable {
 
 unsafe impl Send for LodGroupTable {}
 
-/// Global native `RenderWorld` holding renderer, LOD, and draw tables.
+/// Global native `RenderWorld` holding renderer, LOD, and per-pass draw tables.
 #[derive(Default)]
 pub struct RenderWorld {
     pub renderers: RendererTable,
     pub lod_groups: LodGroupTable,
-    pub draw_table: crate::draw_table::DrawTable,
+    pub draw_tables: Vec<crate::draw_table::DrawTable>,
+}
+
+impl RenderWorld {
+    #[inline]
+    pub fn draw_table_mut(&mut self, table_id: u32) -> &mut crate::draw_table::DrawTable {
+        let idx = (table_id as usize).min(crate::draw_table::MAX_DRAW_TABLES - 1);
+        if idx >= self.draw_tables.len() {
+            self.draw_tables
+                .resize_with(idx + 1, crate::draw_table::DrawTable::default);
+        }
+        &mut self.draw_tables[idx]
+    }
+
+    #[inline]
+    pub fn invalidate_draw_slot_all(&mut self, slot: usize) {
+        for dt in &mut self.draw_tables {
+            dt.invalidate_slot(slot);
+        }
+    }
+
+    pub fn clear_all_draw_tables(&mut self) {
+        for dt in &mut self.draw_tables {
+            dt.clear_all();
+        }
+    }
 }
 
 static RENDER_WORLD: Mutex<Option<RenderWorld>> = Mutex::new(None);
@@ -199,6 +224,9 @@ pub fn scrub_transform_header(header: *mut TransformHierarchyHeader) {
             *h = ptr::null_mut();
         }
     }
+    for dt in &mut rw.draw_tables {
+        dt.scrub_transform_header(header);
+    }
 }
 
 /// Scrubs all transform header pointers during `TransformWorld::reset_all`.
@@ -213,6 +241,7 @@ pub fn scrub_all_transform_headers() {
     for h in rw.lod_groups.transform_headers.iter_mut() {
         *h = ptr::null_mut();
     }
+    rw.clear_all_draw_tables();
 }
 
 impl RendererTable {
