@@ -41,7 +41,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 88;
+pub const FORMAT_VERSION: u32 = 89;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -472,6 +472,10 @@ pub struct Pragmas {
     /// A surface shader's `#pragma surface` words after `surface` (its function, lighting model
     /// and options); `vertex`, `fragment` and the keyword sets are then the generated pass's.
     pub surface: Option<Vec<String>>,
+    /// Options listed by `#pragma instancing_options` (such as `nomatrices` or
+    /// `assumeuniformscaling`).
+    #[serde(default)]
+    pub instancing_options: Vec<String>,
     /// A stage or kind of program Unbound cannot compile (`kernel`, `raytracing`, ...).
     pub unsupported: Option<String>,
 }
@@ -504,6 +508,7 @@ impl Pragmas {
                 "target" => p.requirements.target(rest),
                 "require" => p.requirements.require(rest),
                 "surface" => p.surface = Some(rest.to_vec()),
+                "instancing_options" => p.instancing_options.extend(rest.iter().cloned()),
                 "kernel" | "raytracing" => {
                     p.unsupported = Some(format!("#pragma {first}"));
                 }
@@ -715,6 +720,26 @@ pub const GPU_INSTANCING_BATCH: &str = "UNBOUND_GPU_INSTANCING_BATCH";
 
 /// Maximum instances packed into a single hardware GPU instanced draw batch.
 pub const GPU_INSTANCING_MAX_COUNT: u32 = 64;
+
+/// Applies `#pragma instancing_options` preprocessor macros for hardware GPU instanced variants,
+/// matching Unity's `UnityInstancing` headers (`nomatrices` keeps `unity_ObjectToWorld` per-draw
+/// instead of indexing a 64-entry matrix array; `assumeuniformscaling` moves `unity_WorldToObject`
+/// out of `PerDraw0` and enables direct uniform-scale normal transforms).
+fn append_instancing_option_defines(
+    defines: &mut Vec<(String, String)>,
+    keywords: &[String],
+    options: &[String],
+) {
+    if !keywords.iter().any(|k| k == GPU_INSTANCING_BATCH) {
+        return;
+    }
+    if options.iter().any(|o| o == "nomatrices") {
+        defines.push(("UNITY_DONT_INSTANCE_OBJECT_MATRICES".into(), "1".into()));
+    }
+    if options.iter().any(|o| o == "assumeuniformscaling") {
+        defines.push(("UNITY_ASSUME_UNIFORM_SCALING".into(), "1".into()));
+    }
+}
 
 /// Removes `cbuffer UnityInstancing_*` blocks whose sole struct-array body has no fields (which
 /// Unity's `UnityInstancing` headers emit under options like `nomatrices` or `nolightmap` and
@@ -1455,14 +1480,24 @@ impl ShaderCompiler {
             }
             None => program,
         };
-        let vertex_defines =
+        let mut vertex_defines =
             self.defines(program, &selected, &variant, linear, "SHADER_STAGE_VERTEX");
-        let fragment_defines = self.defines(
+        append_instancing_option_defines(
+            &mut vertex_defines,
+            &selected,
+            &pragmas.instancing_options,
+        );
+        let mut fragment_defines = self.defines(
             program,
             &selected,
             &variant,
             linear,
             "SHADER_STAGE_FRAGMENT",
+        );
+        append_instancing_option_defines(
+            &mut fragment_defines,
+            &selected,
+            &pragmas.instancing_options,
         );
         let opengl_tex_macros = has_extra_stages && self.settings.opengl_shading_language;
         let (vertex, hull_pp, domain_pp, geometry_pp, fragment) = if !has_extra_stages {
@@ -1501,7 +1536,13 @@ impl ShaderCompiler {
             )?;
             let hull_pp = match hull_entry.as_deref() {
                 Some(_) => {
-                    let d = self.defines(program, &selected, &variant, linear, "SHADER_STAGE_HULL");
+                    let mut d =
+                        self.defines(program, &selected, &variant, linear, "SHADER_STAGE_HULL");
+                    append_instancing_option_defines(
+                        &mut d,
+                        &selected,
+                        &pragmas.instancing_options,
+                    );
                     Some(self.preprocess_stage_tracked(
                         program,
                         &d,
@@ -1513,8 +1554,13 @@ impl ShaderCompiler {
             };
             let domain_pp = match domain_entry.as_deref() {
                 Some(_) => {
-                    let d =
+                    let mut d =
                         self.defines(program, &selected, &variant, linear, "SHADER_STAGE_DOMAIN");
+                    append_instancing_option_defines(
+                        &mut d,
+                        &selected,
+                        &pragmas.instancing_options,
+                    );
                     Some(self.preprocess_stage_tracked(
                         program,
                         &d,
@@ -1526,12 +1572,17 @@ impl ShaderCompiler {
             };
             let geometry_pp = match geometry_entry.as_deref() {
                 Some(_) => {
-                    let d = self.defines(
+                    let mut d = self.defines(
                         program,
                         &selected,
                         &variant,
                         linear,
                         "SHADER_STAGE_GEOMETRY",
+                    );
+                    append_instancing_option_defines(
+                        &mut d,
+                        &selected,
+                        &pragmas.instancing_options,
                     );
                     Some(self.preprocess_stage_tracked(
                         program,
@@ -2292,7 +2343,8 @@ impl ShaderCompiler {
             let Some(entry) = entry_opt else {
                 continue;
             };
-            let defines = self.defines(program, &selected, &variant, linear, stage_define);
+            let mut defines = self.defines(program, &selected, &variant, linear, stage_define);
+            append_instancing_option_defines(&mut defines, &selected, &pragmas.instancing_options);
             let preprocessed = match self.preprocess(program, &defines) {
                 Ok(pp) => pp,
                 Err(e) => {
@@ -4791,6 +4843,161 @@ float4 frag() : SV_Target { return float4(1, 1, 1, 1); }
         assert_eq!(tp.count, GPU_INSTANCING_MAX_COUNT);
         assert_eq!(tp.stride, 16);
         assert!(!tp.unread);
+    }
+
+    #[test]
+    fn gpu_instancing_batch_honors_nomatrices_and_assumeuniformscaling_options() {
+        let make_source = |options_pragma: &str| {
+            format!(
+                r#"
+#pragma vertex vert
+#pragma fragment frag
+#pragma multi_compile_instancing
+{options_pragma}
+#if defined(INSTANCING_ON)
+    #ifdef UNITY_FORCE_MAX_INSTANCE_COUNT
+        #define UNITY_INSTANCED_ARRAY_SIZE UNITY_FORCE_MAX_INSTANCE_COUNT
+    #else
+        #define UNITY_INSTANCED_ARRAY_SIZE 2
+    #endif
+    static uint unity_InstanceID;
+    cbuffer UnityDrawCallInfo {{ int unity_BaseInstanceID; int unity_InstanceCount; }};
+    cbuffer UnityInstancing_PerDraw0 {{
+        struct _type_PerDraw0 {{
+            #ifndef UNITY_DONT_INSTANCE_OBJECT_MATRICES
+                float4x4 unity_ObjectToWorldArray;
+                #ifndef UNITY_ASSUME_UNIFORM_SCALING
+                    float4x4 unity_WorldToObjectArray;
+                #endif
+            #endif
+        }} unity_Builtins0Array[UNITY_INSTANCED_ARRAY_SIZE];
+    }};
+    cbuffer UnityInstancing_Terrain {{
+        struct _type_Terrain {{
+            float4 _TerrainPatchInstanceData;
+        }} TerrainArray[UNITY_INSTANCED_ARRAY_SIZE];
+    }};
+#else
+    float4 _TerrainPatchInstanceData;
+#endif
+cbuffer UnityPerDraw {{
+    float4x4 unity_ObjectToWorld;
+    float4x4 unity_WorldToObject;
+}};
+struct A {{
+    float4 p : POSITION;
+#if defined(INSTANCING_ON)
+    uint instanceID : SV_InstanceID;
+#endif
+}};
+struct V {{
+    float4 p : SV_POSITION;
+    float4 c : TEXCOORD0;
+}};
+V vert(A a) {{
+    V o;
+#if defined(INSTANCING_ON)
+    unity_InstanceID = a.instanceID + unity_BaseInstanceID;
+    float4 patch = TerrainArray[unity_InstanceID]._TerrainPatchInstanceData;
+    #ifndef UNITY_DONT_INSTANCE_OBJECT_MATRICES
+        o.p = mul(unity_Builtins0Array[unity_InstanceID].unity_ObjectToWorldArray, a.p + patch);
+    #else
+        o.p = mul(unity_ObjectToWorld, a.p + patch);
+    #endif
+    #ifdef UNITY_ASSUME_UNIFORM_SCALING
+        o.c = float4(1, 0, 0, 1);
+    #else
+        o.c = float4(0, 1, 0, 1);
+    #endif
+#else
+    o.p = mul(unity_ObjectToWorld, a.p + _TerrainPatchInstanceData);
+    #ifdef UNITY_ASSUME_UNIFORM_SCALING
+        o.c = float4(1, 0, 0, 1);
+    #else
+        o.c = float4(0, 1, 0, 1);
+    #endif
+#endif
+    return o;
+}}
+float4 frag(V i) : SV_Target {{ return i.c; }}
+"#
+            )
+        };
+
+        let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+        let with_options = compiler
+            .compile(
+                &program(
+                    &make_source("#pragma instancing_options assumeuniformscaling nomatrices"),
+                    false,
+                ),
+                &["INSTANCING_ON".into(), GPU_INSTANCING_BATCH.into()],
+                false,
+            )
+            .unwrap();
+        assert!(
+            !with_options
+                .uniforms
+                .iter()
+                .any(|u| u.name == "unity_ObjectToWorldArray"),
+            "nomatrices must keep unity_ObjectToWorld scalar rather than instancing a matrix array"
+        );
+        assert!(
+            with_options
+                .uniforms
+                .iter()
+                .any(|u| u.name == "unity_ObjectToWorld" && u.count == 1 && !u.unread),
+            "nomatrices must still read per-draw unity_ObjectToWorld"
+        );
+        assert!(
+            with_options
+                .uniforms
+                .iter()
+                .any(|u| u.name == "_TerrainPatchInstanceData"
+                    && u.count == GPU_INSTANCING_MAX_COUNT
+                    && !u.unread)
+        );
+        assert!(
+            with_options.vertex.contains("vec4<f32>(1f, 0f, 0f, 1f)"),
+            "assumeuniformscaling must define UNITY_ASSUME_UNIFORM_SCALING in GPU_INSTANCING_BATCH"
+        );
+
+        // Control: without nomatrices/assumeuniformscaling, object matrices are instanced as arrays.
+        let without_options = compiler
+            .compile(
+                &program(&make_source(""), false),
+                &["INSTANCING_ON".into(), GPU_INSTANCING_BATCH.into()],
+                false,
+            )
+            .unwrap();
+        assert!(
+            without_options
+                .uniforms
+                .iter()
+                .any(|u| u.name == "unity_ObjectToWorldArray"
+                    && u.count == GPU_INSTANCING_MAX_COUNT
+                    && !u.unread)
+        );
+        assert!(
+            without_options.vertex.contains("vec4<f32>(0f, 1f, 0f, 1f)"),
+            "without assumeuniformscaling, UNITY_ASSUME_UNIFORM_SCALING must remain undefined"
+        );
+
+        // Control: non-instanced variant does not define UNITY_ASSUME_UNIFORM_SCALING.
+        let non_instanced = compiler
+            .compile(
+                &program(
+                    &make_source("#pragma instancing_options assumeuniformscaling nomatrices"),
+                    false,
+                ),
+                &[],
+                false,
+            )
+            .unwrap();
+        assert!(
+            non_instanced.vertex.contains("vec4<f32>(0f, 1f, 0f, 1f)"),
+            "non-instanced variant must not receive GPU_INSTANCING_BATCH instancing_options defines"
+        );
     }
 
     #[test]
