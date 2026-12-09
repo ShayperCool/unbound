@@ -62,6 +62,11 @@ pub fn documents(guid: Guid) -> Result<Vec<Document>> {
 static POSTPROCESS_MODELS: AtomicBool = AtomicBool::new(false);
 static POSTPROCESS_PREFABS: AtomicBool = AtomicBool::new(false);
 
+/// Whether any model or prefab import postprocessors are active in this session.
+pub fn postprocessing_active() -> bool {
+    POSTPROCESS_MODELS.load(Ordering::SeqCst) || POSTPROCESS_PREFABS.load(Ordering::SeqCst)
+}
+
 /// Sets which imports the postprocessors change; true when that differs from before (expanded
 /// prefabs are then stale).
 pub fn set_postprocessing(models: bool, prefabs: bool) -> bool {

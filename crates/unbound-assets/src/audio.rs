@@ -547,26 +547,79 @@ pub fn resample(samples: &[f32], channels: usize, from: u32, to: u32) -> Vec<f32
     out
 }
 
-/// Serializes `Vec<f32>` as one little-endian byte string (much faster than a sequence).
+/// Serializes `Vec<f32>` as one little-endian byte string without intermediate copies on
+/// little-endian hosts (much faster than a sequence or `ByteBuf` round-trip).
 mod f32_bytes {
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::{Deserializer, Serializer, de};
+    use std::fmt;
 
     pub fn serialize<S: Serializer>(samples: &[f32], s: S) -> Result<S::Ok, S::Error> {
-        let mut bytes = Vec::with_capacity(samples.len() * 4);
-        for v in samples {
-            bytes.extend_from_slice(&v.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            let byte_len = samples.len().checked_mul(4).ok_or_else(|| {
+                serde::ser::Error::custom("audio sample buffer byte length overflow")
+            })?;
+            // SAFETY: `samples` is a valid aligned slice of `f32` and `u8` has alignment 1;
+            // on little-endian hosts its in-memory representation is little-endian IEEE 754.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), byte_len) };
+            serde_bytes::serialize(bytes, s)
         }
-        serde_bytes::serialize(&bytes, s)
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut bytes = Vec::with_capacity(samples.len() * 4);
+            for v in samples {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            serde_bytes::serialize(&bytes, s)
+        }
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
-        let bytes: serde_bytes::ByteBuf = Deserialize::deserialize(d)?;
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect())
+        struct Visitor;
+
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = Vec<f32>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("little-endian f32 audio sample bytes")
+            }
+
+            fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                let count = bytes.len() / 4;
+                #[cfg(target_endian = "little")]
+                {
+                    let mut out = Vec::<f32>::with_capacity(count);
+                    // SAFETY: `out` has capacity for `count` `f32` values (`count * 4` bytes),
+                    // `bytes` has at least `count * 4` initialized bytes, and the buffers do not
+                    // overlap.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            out.as_mut_ptr().cast::<u8>(),
+                            count * 4,
+                        );
+                        out.set_len(count);
+                    }
+                    Ok(out)
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    Ok(bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect())
+                }
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
+                self.visit_bytes(&bytes)
+            }
+        }
+
+        d.deserialize_bytes(Visitor)
     }
 }
 

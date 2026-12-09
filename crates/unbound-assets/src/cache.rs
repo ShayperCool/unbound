@@ -378,6 +378,21 @@ impl AssetCache {
         Ok((hash, Some(bytes)))
     }
 
+    /// Returns the blake3 content hash of `path`, reusing the `(mtime, size)` fast path in the
+    /// index when unchanged.
+    pub fn content_hash_of(&self, path: &Path) -> Result<[u8; 32]> {
+        self.content_hash(path).map(|(hash, _)| hash)
+    }
+
+    /// Stores a blob under `<dir>/<kind>/<key[..2]>/<key>.bin` using an explicit 64-hex key.
+    pub fn put_keyed_blob<T: Serialize>(&self, kind: &str, key: &str, value: &T) -> Result<()> {
+        let path = self.blob_path(kind, key)?;
+        let payload = postcard::to_allocvec(value)?;
+        let bytes = encode_payload(&[], &payload)?;
+        drop(payload);
+        self.write_atomic(&path, &bytes)
+    }
+
     /// Stores a content-addressed auxiliary blob under `<dir>/<kind>/<key[..2]>/<key>.bin` and
     /// returns its 64-character hex key.
     ///

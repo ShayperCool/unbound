@@ -3053,8 +3053,7 @@ pub fn load_documents(key: &str) -> Result<Vec<u8>> {
             Err(err) => return Err(err),
         }
     }
-    let docs = s.loader.load(&file)?;
-    Ok(unbound_scene::encode_documents(&docs))
+    load_yaml_documents_cached(s, &file)
 }
 
 /// Reads up to 64 leading bytes and the file length, retrying `EINTR` and short reads until 64
@@ -3178,6 +3177,156 @@ fn load_binary_asset_documents(cache: &AssetCache, file: &Path) -> Result<Vec<u8
     Ok(Arc::try_unwrap(encoded)
         .map(|raw| raw.0)
         .unwrap_or_else(|shared| shared.0.clone()))
+}
+
+/// Cache kind for pre-flattened YAML scenes, prefabs, and large `.asset` documents encoded as
+/// `YBinary`.
+const YAML_DOCS_CACHE_KIND: &str = "yaml-docs";
+/// Bump whenever [`CachedYamlDocs`] layout or invalidation rules change.
+const YAML_DOCS_FORMAT_VERSION: u32 = 1;
+/// Minimum source file size (in bytes) for caching non-scene YAML files on disk.
+const YAML_DOCS_MIN_CACHE_BYTES: u64 = 16 * 1024;
+
+#[derive(Serialize, Deserialize)]
+enum CachedYamlDep {
+    Prefab {
+        guid: u128,
+        path: PathBuf,
+        hash: [u8; 32],
+    },
+    Missing {
+        guid: u128,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedYamlDocs {
+    deps: Vec<CachedYamlDep>,
+    encoded: RawBytes,
+}
+
+fn should_cache_yaml_file(file: &Path) -> bool {
+    if file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("unity"))
+    {
+        return true;
+    }
+    std::fs::metadata(file).is_ok_and(|m| m.len() >= YAML_DOCS_MIN_CACHE_BYTES)
+}
+
+fn yaml_docs_cache_key(file: &Path, root_hash: &[u8; 32]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"unbound-yaml-docs\0");
+    hasher.update(&unbound_assets::IMPORTER_FORMAT_VERSION.to_le_bytes());
+    hasher.update(&YAML_DOCS_FORMAT_VERSION.to_le_bytes());
+    hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+    let is_prefab = file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("prefab"));
+    hasher.update(&[u8::from(is_prefab)]);
+    if is_prefab && let Some(stem) = file.file_stem().and_then(|s| s.to_str()) {
+        hasher.update(&(stem.len() as u64).to_le_bytes());
+        hasher.update(stem.as_bytes());
+    }
+    hasher.update(root_hash);
+    hasher.finalize().to_hex().to_string()
+}
+
+fn cached_yaml_deps_valid(s: &RuntimeState, deps: &[CachedYamlDep]) -> bool {
+    if !deps.is_empty() && crate::imported_prefabs::postprocessing_active() {
+        return false;
+    }
+    let db = s.db();
+    for dep in deps {
+        match dep {
+            CachedYamlDep::Prefab { guid, path, hash } => {
+                let Some(asset) = db.by_guid(Guid(*guid)) else {
+                    return false;
+                };
+                if asset.file != *path {
+                    return false;
+                }
+                if s.imports.content_hash_of(path).ok().as_ref() != Some(hash) {
+                    return false;
+                }
+            }
+            CachedYamlDep::Missing { guid } => {
+                if db.by_guid(Guid(*guid)).is_some() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn build_cacheable_yaml_deps(s: &RuntimeState, deps: &[Guid]) -> Option<Vec<CachedYamlDep>> {
+    if !deps.is_empty() && crate::imported_prefabs::postprocessing_active() {
+        return None;
+    }
+    let db = s.db();
+    let mut out = Vec::with_capacity(deps.len());
+    for &guid in deps {
+        if s.loader.is_prefab_missing(guid) {
+            return None;
+        }
+        match db.by_guid(guid) {
+            None => out.push(CachedYamlDep::Missing { guid: guid.0 }),
+            Some(asset) => {
+                let is_plain_prefab = asset
+                    .file
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("prefab"))
+                    && effective_scripted_importer(s, Some(&asset.path), &asset.file).is_none();
+                if !is_plain_prefab {
+                    return None;
+                }
+                let hash = s.imports.content_hash_of(&asset.file).ok()?;
+                out.push(CachedYamlDep::Prefab {
+                    guid: guid.0,
+                    path: asset.file.clone(),
+                    hash,
+                });
+            }
+        }
+    }
+    Some(out)
+}
+
+fn load_yaml_documents_cached(s: &RuntimeState, file: &Path) -> Result<Vec<u8>> {
+    let cache_key = if should_cache_yaml_file(file) {
+        s.imports
+            .content_hash_of(file)
+            .ok()
+            .map(|root_hash| yaml_docs_cache_key(file, &root_hash))
+    } else {
+        None
+    };
+    if let Some(key) = &cache_key
+        && let Ok(cached) = s
+            .imports
+            .get_blob::<CachedYamlDocs>(YAML_DOCS_CACHE_KIND, key)
+        && cached.encoded.0.starts_with(unbound_scene::BINARY_MAGIC)
+        && cached_yaml_deps_valid(s, &cached.deps)
+    {
+        return Ok(cached.encoded.0);
+    }
+    let (docs, deps) = s.loader.load_with_deps(file)?;
+    let encoded = unbound_scene::encode_documents(&docs);
+    if let Some(key) = &cache_key
+        && !docs.is_empty()
+        && let Some(cached_deps) = build_cacheable_yaml_deps(s, &deps)
+    {
+        let entry = CachedYamlDocs {
+            deps: cached_deps,
+            encoded: RawBytes(encoded.clone()),
+        };
+        if let Err(e) = s.imports.put_keyed_blob(YAML_DOCS_CACHE_KIND, key, &entry) {
+            tracing::warn!("cannot cache yaml documents for {}: {e:#}", file.display());
+        }
+    }
+    Ok(encoded)
 }
 
 /// A model asset, imported through the import cache and held in a bounded in-memory LRU cache.

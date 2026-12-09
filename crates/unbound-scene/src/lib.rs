@@ -42,7 +42,7 @@ pub struct DocumentLoader<F> {
 /// hundreds of prefabs do not all stay in memory (a large project kept 500 MB).
 #[derive(Default)]
 struct PrefabCache {
-    entries: HashMap<Guid, (Arc<Vec<Document>>, usize, u64)>,
+    entries: HashMap<Guid, (Arc<Vec<Document>>, Arc<Vec<Guid>>, usize, u64)>,
     /// Variants found to have a missing parent: they do not load (until the content changes).
     missing: std::collections::HashSet<Guid>,
     bytes: usize,
@@ -53,19 +53,19 @@ struct PrefabCache {
 pub const PREFAB_CACHE_BYTES: usize = 16 << 20;
 
 impl PrefabCache {
-    fn get(&mut self, guid: &Guid) -> Option<Arc<Vec<Document>>> {
+    fn get(&mut self, guid: &Guid) -> Option<(Arc<Vec<Document>>, Arc<Vec<Guid>>)> {
         self.clock += 1;
         let clock = self.clock;
-        self.entries.get_mut(guid).map(|(docs, _, used)| {
+        self.entries.get_mut(guid).map(|(docs, deps, _, used)| {
             *used = clock;
-            docs.clone()
+            (docs.clone(), deps.clone())
         })
     }
 
-    fn insert(&mut self, guid: Guid, docs: Arc<Vec<Document>>) {
+    fn insert(&mut self, guid: Guid, docs: Arc<Vec<Document>>, deps: Arc<Vec<Guid>>) {
         let size = documents_size(&docs);
         self.clock += 1;
-        if let Some((_, old, _)) = self.entries.insert(guid, (docs, size, self.clock)) {
+        if let Some((_, _, old, _)) = self.entries.insert(guid, (docs, deps, size, self.clock)) {
             self.bytes -= old;
         }
         self.bytes += size;
@@ -74,10 +74,10 @@ impl PrefabCache {
                 .entries
                 .iter()
                 .filter(|(g, _)| **g != guid)
-                .min_by_key(|(_, (_, _, used))| *used)
+                .min_by_key(|(_, (_, _, _, used))| *used)
                 .map(|(g, _)| g)
                 .unwrap();
-            let (_, size, _) = self.entries.remove(&oldest).unwrap();
+            let (_, _, size, _) = self.entries.remove(&oldest).unwrap();
             self.bytes -= size;
         }
     }
@@ -119,10 +119,14 @@ where
     /// nests have theirs): what the postprocessors are given. Not kept.
     pub fn prefab_unprocessed(&self, guid: Guid) -> Result<Vec<Document>> {
         let mut stack = Vec::new();
-        self.expand(guid, &mut stack).map(|(_, docs, _)| docs)
+        self.expand(guid, &mut stack).map(|(_, docs, _, _)| docs)
     }
 
-    fn expand(&self, guid: Guid, stack: &mut Vec<Guid>) -> Result<(PathBuf, Vec<Document>, bool)> {
+    fn expand(
+        &self,
+        guid: Guid,
+        stack: &mut Vec<Guid>,
+    ) -> Result<(PathBuf, Vec<Document>, Vec<Guid>, bool)> {
         let Some(file) = (self.locate)(guid) else {
             return Err(MissingPrefab(format!("no asset has guid {guid}")).into());
         };
@@ -132,14 +136,15 @@ where
             Some(docs) => docs.with_context(|| format!("importing {}", file.display()))?,
             None => read_documents(&file)?,
         };
+        let tracker = DepTracker::new(self);
         stack.push(guid);
-        let expanded = flatten_owned(docs, self, stack);
+        let expanded = flatten_owned(docs, &tracker, stack);
         stack.pop();
         let mut expanded = expanded.with_context(|| format!("expanding {}", file.display()))?;
         if is_prefab && !root_is_missing_prefab(&expanded) {
             name_prefab_root(&mut expanded, &file);
         }
-        Ok((file, expanded, is_prefab))
+        Ok((file, expanded, tracker.into_deps(), is_prefab))
     }
 
     /// Prefab sources that are not YAML files (models) come from `synthesize`.
@@ -150,45 +155,48 @@ where
 
     /// The expanded documents of a scene, prefab or asset file.
     pub fn load(&self, file: &std::path::Path) -> Result<Vec<Document>> {
+        self.load_with_deps(file).map(|(docs, _)| docs)
+    }
+
+    /// The expanded documents of a scene, prefab or asset file, along with the deduplicated list
+    /// of every transitive prefab GUID requested while expanding it (including missing prefabs).
+    pub fn load_with_deps(&self, file: &std::path::Path) -> Result<(Vec<Document>, Vec<Guid>)> {
         let docs = read_documents(file)?;
         let mut stack = Vec::new();
-        let mut expanded = flatten_owned(docs, self, &mut stack)
+        let tracker = DepTracker::new(self);
+        let mut expanded = flatten_owned(docs, &tracker, &mut stack)
             .with_context(|| format!("expanding {}", file.display()))?;
+        let deps = tracker.into_deps();
         let prefab = is_prefab_file(file);
         if prefab && root_is_missing_prefab(&expanded) {
             tracing::warn!(
                 "{}: the prefab's root is an instance of a missing prefab; it has no objects",
                 file.display()
             );
-            return Ok(Vec::new());
+            return Ok((Vec::new(), deps));
         }
         if prefab {
             name_prefab_root(&mut expanded, file);
         }
-        Ok(expanded)
+        Ok((expanded, deps))
     }
 
-    /// The expanded prefabs kept: how many, and their documents' heap bytes (roughly).
-    pub fn cached_prefabs(&self) -> (usize, usize) {
+    /// Returns true if `guid` is currently present in the in-memory expanded prefab cache.
+    pub fn is_prefab_cached(&self, guid: Guid) -> bool {
         let prefabs = self.prefabs.lock().unwrap();
-        (prefabs.entries.len(), prefabs.bytes)
+        prefabs.entries.contains_key(&guid) || prefabs.missing.contains(&guid)
     }
 
-    /// Forgets expanded prefabs (after a content change).
-    pub fn invalidate(&self, guid: Option<Guid>) {
-        let mut prefabs = self.prefabs.lock().unwrap();
-        match guid {
-            // A prefab change can affect every prefab nesting it; drop all to stay correct.
-            Some(_) | None => prefabs.clear(),
-        }
+    /// Returns true if `guid` was recorded as a variant whose parent prefab is missing.
+    pub fn is_prefab_missing(&self, guid: Guid) -> bool {
+        self.prefabs.lock().unwrap().missing.contains(&guid)
     }
-}
 
-impl<F> PrefabSource for DocumentLoader<F>
-where
-    F: Fn(Guid) -> Option<PathBuf> + Send + Sync,
-{
-    fn prefab(&self, guid: Guid, stack: &mut Vec<Guid>) -> Result<Arc<Vec<Document>>> {
+    fn prefab_with_deps(
+        &self,
+        guid: Guid,
+        stack: &mut Vec<Guid>,
+    ) -> Result<(Arc<Vec<Document>>, Arc<Vec<Guid>>)> {
         {
             let mut prefabs = self.prefabs.lock().unwrap();
             if let Some(cached) = prefabs.get(&guid) {
@@ -198,7 +206,7 @@ where
                 return Err(MissingPrefab(format!("prefab {guid} is missing")).into());
             }
         }
-        let (file, mut expanded, is_prefab) = self.expand(guid, stack)?;
+        let (file, mut expanded, deps, is_prefab) = self.expand(guid, stack)?;
         if root_is_missing_prefab(&expanded) {
             self.prefabs.lock().unwrap().missing.insert(guid);
             return Err(MissingPrefab(format!(
@@ -224,8 +232,80 @@ where
             d.shrink_to_fit();
         }
         let expanded = Arc::new(expanded);
-        self.prefabs.lock().unwrap().insert(guid, expanded.clone());
-        Ok(expanded)
+        let deps = Arc::new(deps);
+        self.prefabs
+            .lock()
+            .unwrap()
+            .insert(guid, expanded.clone(), deps.clone());
+        Ok((expanded, deps))
+    }
+
+    /// The expanded prefabs kept: how many, and their documents' heap bytes (roughly).
+    pub fn cached_prefabs(&self) -> (usize, usize) {
+        let prefabs = self.prefabs.lock().unwrap();
+        (prefabs.entries.len(), prefabs.bytes)
+    }
+
+    /// Forgets expanded prefabs (after a content change).
+    pub fn invalidate(&self, guid: Option<Guid>) {
+        let mut prefabs = self.prefabs.lock().unwrap();
+        match guid {
+            // A prefab change can affect every prefab nesting it; drop all to stay correct.
+            Some(_) | None => prefabs.clear(),
+        }
+    }
+}
+
+struct DepTracker<'a, F> {
+    loader: &'a DocumentLoader<F>,
+    deps: Mutex<Vec<Guid>>,
+}
+
+impl<'a, F> DepTracker<'a, F> {
+    fn new(loader: &'a DocumentLoader<F>) -> Self {
+        Self {
+            loader,
+            deps: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record(&self, guid: Guid) {
+        let mut deps = self.deps.lock().unwrap();
+        if !deps.contains(&guid) {
+            deps.push(guid);
+        }
+    }
+
+    fn into_deps(self) -> Vec<Guid> {
+        self.deps.into_inner().unwrap()
+    }
+}
+
+impl<F> PrefabSource for DepTracker<'_, F>
+where
+    F: Fn(Guid) -> Option<PathBuf> + Send + Sync,
+{
+    fn prefab(&self, guid: Guid, stack: &mut Vec<Guid>) -> Result<Arc<Vec<Document>>> {
+        self.record(guid);
+        let (docs, child_deps) = self.loader.prefab_with_deps(guid, stack)?;
+        if !child_deps.is_empty() {
+            let mut deps = self.deps.lock().unwrap();
+            for &g in child_deps.iter() {
+                if !deps.contains(&g) {
+                    deps.push(g);
+                }
+            }
+        }
+        Ok(docs)
+    }
+}
+
+impl<F> PrefabSource for DocumentLoader<F>
+where
+    F: Fn(Guid) -> Option<PathBuf> + Send + Sync,
+{
+    fn prefab(&self, guid: Guid, stack: &mut Vec<Guid>) -> Result<Arc<Vec<Document>>> {
+        self.prefab_with_deps(guid, stack).map(|(docs, _)| docs)
     }
 }
 
@@ -340,15 +420,16 @@ mod cache_tests {
     fn the_prefab_cache_drops_the_least_recently_used_past_its_budget() {
         let mut cache = PrefabCache::default();
         let guid = |n: u8| Guid::parse(&format!("{n:032x}")).unwrap();
-        cache.insert(guid(1), docs(PREFAB_CACHE_BYTES / 2));
-        cache.insert(guid(2), docs(PREFAB_CACHE_BYTES / 3));
+        let no_deps = Arc::new(Vec::new());
+        cache.insert(guid(1), docs(PREFAB_CACHE_BYTES / 2), no_deps.clone());
+        cache.insert(guid(2), docs(PREFAB_CACHE_BYTES / 3), no_deps.clone());
         assert!(cache.get(&guid(1)).is_some()); // 1 is now the most recent
-        cache.insert(guid(3), docs(PREFAB_CACHE_BYTES / 3));
+        cache.insert(guid(3), docs(PREFAB_CACHE_BYTES / 3), no_deps.clone());
         assert!(cache.get(&guid(2)).is_none());
         assert!(cache.get(&guid(1)).is_some() && cache.get(&guid(3)).is_some());
         assert!(cache.bytes <= PREFAB_CACHE_BYTES);
         // One prefab over the budget alone still stays (it is being used).
-        cache.insert(guid(4), docs(PREFAB_CACHE_BYTES * 2));
+        cache.insert(guid(4), docs(PREFAB_CACHE_BYTES * 2), no_deps);
         assert!(cache.get(&guid(4)).is_some());
         assert_eq!(cache.entries.len(), 1);
     }
