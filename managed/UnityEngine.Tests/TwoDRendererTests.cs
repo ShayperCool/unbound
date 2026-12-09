@@ -121,6 +121,169 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public unsafe void DeformedMeshReadsDeformedNormalsAndTangentsAndFillsSpriteDefaults()
+        {
+            var tex = new Texture2D(16, 16, TextureFormat.RGBA32, false);
+            m_Made.Add(tex);
+            var go = new GameObject("DeformFrames");
+            m_Made.Add(go);
+            var sr = go.AddComponent<SpriteRenderer>();
+
+            // 1. Position-only sprite (12-byte stride): gets default normal (0,0,-1) and tangent (1,0,0,-1).
+            var plain = Sprite.Create(tex, new Rect(0, 0, 16, 16), new Vector2(0.5f, 0.5f), 16f, 0, SpriteMeshType.FullRect);
+            m_Made.Add(plain);
+            sr.sprite = plain;
+            var posBuf = new NativeArray<Vector3>(plain.GetVertexCount(), Allocator.Temp);
+            try
+            {
+                for (int i = 0; i < posBuf.Length; i++) posBuf[i] = new Vector3(i * 0.5f, i * 0.25f, 0f);
+                sr.SetDeformableBuffer(posBuf);
+                var mesh = sr.DeformedMesh();
+                Assert.NotNull(mesh);
+                Assert.Equal(posBuf.Length, mesh.m_Normals.Length);
+                Assert.Equal(posBuf.Length, mesh.m_Tangents.Length);
+                for (int i = 0; i < posBuf.Length; i++)
+                {
+                    Assert.Equal(posBuf[i], mesh.m_Vertices[i]);
+                    Assert.Equal(new Vector3(0f, 0f, -1f), mesh.m_Normals[i]);
+                    Assert.Equal(new Vector4(1f, 0f, 0f, -1f), mesh.m_Tangents[i]);
+                }
+            }
+            finally { posBuf.Dispose(); }
+
+            // 2. Position + Tangent sprite (28-byte stride, matching 2D Animation SpriteSkin).
+            var skinned = Limb();
+            sr.sprite = skinned;
+            int n = skinned.GetVertexCount();
+            var skinBuf = new NativeArray<byte>(n * 28, Allocator.Temp);
+            try
+            {
+                byte* ptr = (byte*)skinBuf.GetUnsafePtr();
+                for (int i = 0; i < n; i++)
+                {
+                    *(Vector3*)(ptr + i * 28) = new Vector3(i * 0.1f, i * 0.2f, 0f);
+                    *(Vector4*)(ptr + i * 28 + 12) = new Vector4(0f, 1f, 0f, -1f);
+                }
+                sr.SetDeformableBuffer(skinBuf);
+                var mesh = sr.DeformedMesh();
+                Assert.NotNull(mesh);
+                for (int i = 0; i < n; i++)
+                {
+                    Assert.Equal(new Vector3(i * 0.1f, i * 0.2f, 0f), mesh.m_Vertices[i]);
+                    Assert.Equal(new Vector3(0f, 0f, -1f), mesh.m_Normals[i]);
+                    Assert.Equal(new Vector4(0f, 1f, 0f, -1f), mesh.m_Tangents[i]);
+                }
+
+                // Updating tangents in place updates the same mesh instance.
+                for (int i = 0; i < n; i++)
+                    *(Vector4*)(ptr + i * 28 + 12) = new Vector4(-1f, 0f, 0f, -1f);
+                sr.SetDeformableBuffer(skinBuf);
+                var updated = sr.DeformedMesh();
+                Assert.Same(mesh, updated);
+                Assert.Equal(new Vector4(-1f, 0f, 0f, -1f), updated.m_Tangents[3]);
+            }
+            finally { skinBuf.Dispose(); }
+
+            // 3. Position + Normal + Tangent sprite (40-byte stride).
+            var full = Sprite.Create(tex, new Rect(0, 0, 16, 16), new Vector2(0.5f, 0.5f), 16f, 0, SpriteMeshType.FullRect);
+            m_Made.Add(full);
+            int m = full.GetVertexCount();
+            var normInit = new NativeArray<Vector3>(m, Allocator.Temp);
+            var tanInit = new NativeArray<Vector4>(m, Allocator.Temp);
+            try
+            {
+                for (int i = 0; i < m; i++) { normInit[i] = new Vector3(0f, 0f, -1f); tanInit[i] = new Vector4(1f, 0f, 0f, -1f); }
+                full.SetVertexAttribute(VertexAttribute.Normal, normInit);
+                full.SetVertexAttribute(VertexAttribute.Tangent, tanInit);
+            }
+            finally { normInit.Dispose(); tanInit.Dispose(); }
+            sr.sprite = full;
+            var customN = new Vector3(0.70710677f, 0f, -0.70710677f);
+            var customT = new Vector4(0f, 1f, 0f, -1f);
+            var fullBuf = new NativeArray<byte>(m * 40, Allocator.Temp);
+            try
+            {
+                byte* ptr = (byte*)fullBuf.GetUnsafePtr();
+                for (int i = 0; i < m; i++)
+                {
+                    *(Vector3*)(ptr + i * 40) = new Vector3(i, -i, 0f);
+                    *(Vector3*)(ptr + i * 40 + 12) = customN;
+                    *(Vector4*)(ptr + i * 40 + 24) = customT;
+                }
+                sr.SetDeformableBuffer(fullBuf);
+                var mesh = sr.DeformedMesh();
+                Assert.NotNull(mesh);
+                for (int i = 0; i < m; i++)
+                {
+                    Assert.Equal(new Vector3(i, -i, 0f), mesh.m_Vertices[i]);
+                    Assert.Equal(customN, mesh.m_Normals[i]);
+                    Assert.Equal(customT, mesh.m_Tangents[i]);
+                }
+            }
+            finally { fullBuf.Dispose(); }
+
+            // 4. Switching back to a position-only sprite of the same vertex count resets normals/tangents to defaults.
+            sr.sprite = plain;
+            var posBuf2 = new NativeArray<Vector3>(m, Allocator.Temp);
+            try
+            {
+                for (int i = 0; i < m; i++) posBuf2[i] = new Vector3(i, 0f, 0f);
+                sr.SetDeformableBuffer(posBuf2);
+                var mesh = sr.DeformedMesh();
+                Assert.NotNull(mesh);
+                Assert.Equal(new Vector3(0f, 0f, -1f), mesh.m_Normals[0]);
+                Assert.Equal(new Vector4(1f, 0f, 0f, -1f), mesh.m_Tangents[0]);
+            }
+            finally { posBuf2.Dispose(); }
+
+            // 5. Undersized buffer returns null safely.
+            sr.sprite = full;
+            var tooSmall = new NativeArray<byte>(m * 12, Allocator.Temp);
+            try
+            {
+                sr.SetDeformableBuffer(tooSmall);
+                Assert.Null(sr.DeformedMesh());
+            }
+            finally { tooSmall.Dispose(); }
+        }
+
+        [Fact]
+        public void RenderMeshPreservesSpriteNormalsAndTangentsOrUsesSpriteDefaults()
+        {
+            var tex = new Texture2D(16, 16, TextureFormat.RGBA32, false);
+            m_Made.Add(tex);
+            var sprite = Sprite.Create(tex, new Rect(0, 0, 16, 16), new Vector2(0.5f, 0.5f), 16f, 0, SpriteMeshType.FullRect);
+            m_Made.Add(sprite);
+
+            var defaultMesh = sprite.RenderMesh();
+            Assert.Equal(new Vector3(0f, 0f, -1f), defaultMesh.m_Normals[0]);
+            Assert.Equal(new Vector4(1f, 0f, 0f, -1f), defaultMesh.m_Tangents[0]);
+
+            int count = sprite.GetVertexCount();
+            var tan = new NativeArray<Vector4>(count, Allocator.Temp);
+            try
+            {
+                for (int i = 0; i < count; i++) tan[i] = new Vector4(0f, 1f, 0f, -1f);
+                sprite.SetVertexAttribute(VertexAttribute.Tangent, tan);
+            }
+            finally { tan.Dispose(); }
+            var tanMesh = sprite.RenderMesh();
+            Assert.Equal(new Vector3(0f, 0f, -1f), tanMesh.m_Normals[0]);
+            Assert.Equal(new Vector4(0f, 1f, 0f, -1f), tanMesh.m_Tangents[0]);
+
+            var norm = new NativeArray<Vector3>(count, Allocator.Temp);
+            try
+            {
+                for (int i = 0; i < count; i++) norm[i] = new Vector3(0.6f, 0f, -0.8f);
+                sprite.SetVertexAttribute(VertexAttribute.Normal, norm);
+            }
+            finally { norm.Dispose(); }
+            var bothMesh = sprite.RenderMesh();
+            Assert.Equal(new Vector3(0.6f, 0f, -0.8f), bothMesh.m_Normals[0]);
+            Assert.Equal(new Vector4(0f, 1f, 0f, -1f), bothMesh.m_Tangents[0]);
+        }
+
+        [Fact]
         public void SpriteShapeEdgesDrawBySpriteAfterTheFillAndTakeTheGeneratedBounds()
         {
             var go = new GameObject("Shape");

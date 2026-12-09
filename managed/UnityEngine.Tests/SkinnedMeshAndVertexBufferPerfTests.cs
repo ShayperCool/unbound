@@ -682,6 +682,62 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public unsafe void SpriteRendererDeformedMeshWithTangentsUpdatesInPlaceWithZeroAllocations()
+        {
+            var tex = new Texture2D(32, 32);
+            var sprite = Sprite.Create(tex, new Rect(0, 0, 32, 32), new Vector2(0.5f, 0.5f), 32f, 0, SpriteMeshType.FullRect);
+            int vertCount = sprite.GetVertexCount();
+            var initTan = new NativeArray<Vector4>(vertCount, Allocator.Temp);
+            try
+            {
+                for (int i = 0; i < vertCount; i++) initTan[i] = new Vector4(1f, 0f, 0f, -1f);
+                sprite.SetVertexAttribute(VertexAttribute.Tangent, initTan);
+            }
+            finally { initTan.Dispose(); }
+            var go = new GameObject("deformed-sprite-tan");
+            var sr = go.AddComponent<SpriteRenderer>();
+            sr.sprite = sprite;
+            var buf = new NativeArray<byte>(vertCount * 28, Allocator.Temp);
+            try
+            {
+                byte* ptr = (byte*)Unity.Collections.LowLevel.Unsafe.NativeArrayUnsafeUtility.GetUnsafePtr(buf);
+                for (int i = 0; i < vertCount; i++)
+                {
+                    *(Vector3*)(ptr + i * 28) = new Vector3(i * 0.25f, i * 0.5f, 0f);
+                    *(Vector4*)(ptr + i * 28 + 12) = new Vector4(1f, 0f, 0f, -1f);
+                }
+                sr.SetDeformableBuffer(buf);
+                var mesh1 = sr.DeformedMesh();
+                Assert.NotNull(mesh1);
+                Assert.Equal(new Vector3(0f, 0f, -1f), mesh1.m_Normals[1]);
+                Assert.Equal(new Vector4(1f, 0f, 0f, -1f), mesh1.m_Tangents[1]);
+
+                float angle = 0f;
+                long animAlloc = MeasureAlloc(() =>
+                {
+                    angle += 0.25f;
+                    var t = new Vector4(MathF.Cos(angle), MathF.Sin(angle), 0f, -1f);
+                    for (int i = 0; i < vertCount; i++)
+                        *(Vector4*)(ptr + i * 28 + 12) = t;
+                    sr.SetDeformableBuffer(buf);
+                    var drawn = sr.DeformedMesh();
+                    Assert.Same(mesh1, drawn);
+                });
+                Assert.Equal(0L, animAlloc);
+                Assert.True(MathF.Abs(mesh1.m_Tangents[1].x - MathF.Cos(angle)) < 1e-5f);
+                Assert.True(MathF.Abs(mesh1.m_Tangents[1].y - MathF.Sin(angle)) < 1e-5f);
+                Assert.Equal(-1f, mesh1.m_Tangents[1].w);
+            }
+            finally
+            {
+                buf.Dispose();
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(sprite);
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
         public void SyntheticBenchmarkSkinnedMeshesAndNativeVertexUpload()
         {
             const int rigCount = 50;
