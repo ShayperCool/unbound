@@ -1,0 +1,3258 @@
+//! Gradle, EDM4U, `.androidlib`, `google-services.json`, rich `AndroidManifest.xml` merging,
+//! `PluginImporter` Android metadata filtering, and `com.unity3d.player` / `com.unbound.android`
+//! Java compatibility layer for `unbound build android`.
+use crate::build_android::{AndroidAbi, AndroidToolchain};
+use anyhow::{Context, Result, anyhow, bail};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use unbound_project::Project;
+use walkdir::WalkDir;
+use zip::ZipArchive;
+
+/// An `<exclude>` entry inside an EDM4U `<androidPackage>`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EdmExclusion {
+    pub group: Option<String>,
+    pub module: Option<String>,
+}
+
+/// A single `<androidPackage>` dependency parsed from an EDM4U `*Dependencies.xml` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdmAndroidPackage {
+    pub group: String,
+    pub artifact: String,
+    pub version: String,
+    pub exclusions: BTreeSet<EdmExclusion>,
+    pub repositories: BTreeSet<String>,
+}
+
+impl EdmAndroidPackage {
+    pub fn coordinate(&self) -> String {
+        format!("{}:{}:{}", self.group, self.artifact, self.version)
+    }
+}
+
+/// Aggregated EDM4U resolution across all `*Dependencies.xml` files in a Unity project.
+#[derive(Debug, Default, Clone)]
+pub struct EdmResolution {
+    pub repositories: BTreeSet<String>,
+    pub packages: BTreeMap<String, EdmAndroidPackage>,
+    pub source_files: Vec<PathBuf>,
+}
+
+/// A Unity 6000.0 `.androidlib` Android library folder (e.g. `FirebaseApp.androidlib`).
+#[derive(Debug, Clone)]
+pub struct AndroidLibModule {
+    pub module_name: String,
+    pub namespace: String,
+    pub manifest: Option<PathBuf>,
+    pub res_dir: Option<PathBuf>,
+    pub assets_dir: Option<PathBuf>,
+    pub java_sources: Vec<PathBuf>,
+    pub kotlin_sources: Vec<PathBuf>,
+    pub jars: Vec<PathBuf>,
+    pub aars: Vec<PathBuf>,
+    pub native_libs: BTreeMap<String, Vec<PathBuf>>,
+}
+
+/// Full collected Android SDK / plugin artifacts across `Assets/` and `Packages/`.
+#[derive(Debug, Default)]
+pub struct AndroidSdkPlugins {
+    /// All ABI name (`arm64-v8a`, `armeabi-v7a`, `x86_64`) -> list of native `.so` files (including `.aar`/`.androidlib`).
+    pub native_libs: BTreeMap<String, Vec<PathBuf>>,
+    /// Direct project `.so` files only (excluding `.aar` and `.androidlib`, which AGP merges itself).
+    pub direct_native_libs: BTreeMap<String, Vec<PathBuf>>,
+    /// `.so` file names whose `PluginImporter` `.meta` sets `isPreloaded: 1`.
+    pub preloaded_native_libs: BTreeSet<String>,
+    /// Standalone `.jar` files (and jars extracted from `.aar` for direct mode).
+    pub jars: Vec<PathBuf>,
+    /// Direct standalone `.jar` files (not extracted from `.aar`, for Gradle `app/libs/`).
+    pub direct_jars: Vec<PathBuf>,
+    /// Raw `.aar` archive paths (copied directly into Gradle `app/libs/`).
+    pub aars: Vec<PathBuf>,
+    /// `.java` sources for direct mode (includes `.androidlib` java sources).
+    pub java_sources: Vec<PathBuf>,
+    /// Direct project `.java` sources only (for Gradle `:app`, excluding `.androidlib` subprojects).
+    pub direct_java_sources: Vec<PathBuf>,
+    /// `.kt` Kotlin sources (triggers Kotlin Gradle plugin when non-empty).
+    pub kotlin_sources: Vec<PathBuf>,
+    /// Extracted `.aar` and project `res/` directories for direct mode.
+    pub res_dirs: Vec<PathBuf>,
+    /// Direct project `Assets/Plugins/Android/res` directories (for Gradle mode).
+    pub project_res_dirs: Vec<PathBuf>,
+    /// Extracted `.aar` and project `assets/` directories.
+    pub asset_dirs: Vec<PathBuf>,
+    /// Direct project `Assets/Plugins/Android/assets` directories (for Gradle mode).
+    pub project_asset_dirs: Vec<PathBuf>,
+    /// Custom `AndroidManifest.xml` files (project override + `.aar` manifests for direct mode).
+    pub manifests: Vec<PathBuf>,
+    /// Project-level `AndroidManifest.xml` files (excluding `.aar`/`.androidlib` which AGP merges).
+    pub project_manifests: Vec<PathBuf>,
+    /// Unity `.androidlib` library subprojects.
+    pub androidlibs: Vec<AndroidLibModule>,
+    /// Parsed EDM4U `*Dependencies.xml` repositories and packages.
+    pub edm: EdmResolution,
+    /// Optional `google-services.json` detected in the project.
+    pub google_services_json: Option<PathBuf>,
+    /// Optional Unity Gradle templates.
+    pub main_template_gradle: Option<PathBuf>,
+    pub launcher_template_gradle: Option<PathBuf>,
+    pub base_project_template_gradle: Option<PathBuf>,
+    pub settings_template_gradle: Option<PathBuf>,
+    pub gradle_template_properties: Option<PathBuf>,
+    pub proguard_user: Option<PathBuf>,
+}
+
+impl AndroidSdkPlugins {
+    pub fn has_any_gradle_template(&self) -> bool {
+        self.main_template_gradle.is_some()
+            || self.launcher_template_gradle.is_some()
+            || self.base_project_template_gradle.is_some()
+            || self.settings_template_gradle.is_some()
+            || self.gradle_template_properties.is_some()
+            || self.proguard_user.is_some()
+    }
+
+    /// Returns `true` if the project contains any Android SDK feature that benefits from or
+    /// requires full Gradle / AGP resolution.
+    pub fn requires_gradle_mode(&self) -> bool {
+        !self.aars.is_empty()
+            || !self.androidlibs.is_empty()
+            || !self.edm.packages.is_empty()
+            || !self.edm.source_files.is_empty()
+            || !self.kotlin_sources.is_empty()
+            || self.google_services_json.is_some()
+            || self.has_any_gradle_template()
+    }
+
+    pub fn has_kotlin(&self) -> bool {
+        !self.kotlin_sources.is_empty()
+            || self
+                .androidlibs
+                .iter()
+                .any(|lib| !lib.kotlin_sources.is_empty())
+    }
+}
+
+/// Discovers a usable Gradle executable, checking explicit env vars, PATH, `~/.gradle/wrapper/dists`,
+/// Unity Hub AndroidPlayer, and Homebrew.
+pub fn find_gradle_executable() -> Option<PathBuf> {
+    let gradle_name = if cfg!(windows) {
+        "gradle.bat"
+    } else {
+        "gradle"
+    };
+    if let Ok(explicit) = std::env::var("UNBOUND_GRADLE") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(h) = std::env::var_os("GRADLE_HOME") {
+        let g = PathBuf::from(h).join("bin").join(gradle_name);
+        if g.is_file() {
+            return Some(g);
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH")
+        && let Some(found) = std::env::split_paths(&path)
+            .map(|dir| dir.join(gradle_name))
+            .find(|p| p.is_file())
+    {
+        return Some(found);
+    }
+    // Check cached Gradle wrapper distributions under `~/.gradle/wrapper/dists/`.
+    if let Some(home) = home_dir() {
+        let dists = home.join(".gradle/wrapper/dists");
+        if dists.is_dir() {
+            let mut found = Vec::new();
+            for entry in WalkDir::new(&dists)
+                .max_depth(5)
+                .into_iter()
+                .filter_map(|e| e.ok())
+            {
+                if entry.file_type().is_file()
+                    && entry.file_name().to_str() == Some(gradle_name)
+                    && entry
+                        .path()
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        == Some("bin")
+                {
+                    found.push(entry.path().to_path_buf());
+                }
+            }
+            found.sort_by(|a, b| {
+                compare_version_strings(&a.to_string_lossy(), &b.to_string_lossy())
+            });
+            if let Some(latest) = found.pop() {
+                return Some(latest);
+            }
+        }
+    }
+    // Check Homebrew common locations on macOS.
+    for candidate in ["/opt/homebrew/bin/gradle", "/usr/local/bin/gradle"] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    // Check Unity Hub AndroidPlayer bundled Gradle.
+    let hub_dirs: Vec<PathBuf> = if cfg!(target_os = "macos") {
+        vec![PathBuf::from("/Applications/Unity/Hub/Editor")]
+    } else if let Some(home) = home_dir() {
+        vec![home.join("Unity/Hub/Editor")]
+    } else {
+        Vec::new()
+    };
+    for hub in hub_dirs {
+        let Ok(entries) = fs::read_dir(&hub) else {
+            continue;
+        };
+        let mut versions: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        versions.sort();
+        versions.reverse();
+        for ver in versions {
+            let g = ver
+                .join("PlaybackEngines/AndroidPlayer/Tools/gradle/bin")
+                .join(gradle_name);
+            if g.is_file() {
+                return Some(g);
+            }
+        }
+    }
+    None
+}
+
+/// Detects the best Android Gradle Plugin version (prefers an already-cached AGP 8.x version).
+pub fn detect_agp_version() -> String {
+    if let Ok(v) = std::env::var("UNBOUND_AGP_VERSION")
+        && !v.trim().is_empty()
+    {
+        return v.trim().to_string();
+    }
+    if let Some(cached) =
+        find_highest_cached_gradle_module("com.android.tools.build", "gradle", "8.")
+    {
+        return cached;
+    }
+    "8.7.2".to_string()
+}
+
+/// Detects the best Kotlin Gradle plugin version when Kotlin sources are present.
+pub fn detect_kotlin_plugin_version() -> String {
+    if let Ok(v) = std::env::var("UNBOUND_KOTLIN_VERSION")
+        && !v.trim().is_empty()
+    {
+        return v.trim().to_string();
+    }
+    if let Some(cached) =
+        find_highest_cached_gradle_module("org.jetbrains.kotlin", "kotlin-gradle-plugin", "")
+    {
+        return cached;
+    }
+    "2.0.21".to_string()
+}
+
+fn find_highest_cached_gradle_module(group: &str, artifact: &str, prefix: &str) -> Option<String> {
+    let home = home_dir()?;
+    let dir = home
+        .join(".gradle/caches/modules-2/files-2.1")
+        .join(group)
+        .join(artifact);
+    let mut versions: Vec<String> = fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|v| prefix.is_empty() || v.starts_with(prefix))
+        .collect();
+    versions.sort_by(|a, b| compare_version_strings(a, b));
+    versions.pop()
+}
+
+/// Resolves a real `JAVA_HOME` suitable for Gradle (important on macOS where `/usr/bin/java` is a stub).
+pub fn resolve_java_home_for_gradle(toolchain_java_home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(h) = toolchain_java_home {
+        return Some(h.to_path_buf());
+    }
+    if let Some(h) = std::env::var_os("JAVA_HOME") {
+        let p = PathBuf::from(h);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for args in [&["-v", "17"][..], &[][..]] {
+            if let Ok(out) = Command::new("/usr/libexec/java_home").args(args).output()
+                && out.status.success()
+            {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    let p = PathBuf::from(path);
+                    if p.is_dir() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn compare_version_strings(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> Vec<u64> {
+        s.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse::<u64>().ok())
+            .collect()
+    };
+    parse(a).cmp(&parse(b)).then_with(|| a.cmp(b))
+}
+
+// =============================================================================
+// PluginImporter-aware Android SDK & Plugin Collection
+// =============================================================================
+
+/// Maps a Unity `PluginImporter` Android `CPU` setting or folder segment to an Android ABI name.
+pub fn map_android_cpu_to_abi(cpu: &str) -> Option<&'static str> {
+    match cpu.trim().to_ascii_lowercase().as_str() {
+        "arm64" | "arm64-v8a" | "aarch64" => Some("arm64-v8a"),
+        "armv7" | "armeabi-v7a" | "arm" => Some("armeabi-v7a"),
+        "x86_64" | "x64" => Some("x86_64"),
+        "x86" => Some("x86"),
+        _ => None,
+    }
+}
+
+fn detect_so_abi_from_path(path: &Path) -> Option<&'static str> {
+    for component in path.components() {
+        let Some(s) = component.as_os_str().to_str() else {
+            continue;
+        };
+        if let Some(abi) = map_android_cpu_to_abi(s) {
+            return Some(abi);
+        }
+    }
+    None
+}
+
+/// Checks whether a `.so` file should be included for Android, returning its target ABI and
+/// `isPreloaded` flag according to its `.meta` `PluginImporter` settings and folder layout.
+pub fn inspect_native_so_for_android(
+    project_root: &Path,
+    path: &Path,
+) -> Option<(&'static str, bool)> {
+    let rel = path
+        .strip_prefix(project_root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let under_android_dir = rel.to_ascii_lowercase().contains("plugins/android/");
+
+    if let Some(plugin) = unbound_project::plugins::native_plugin(path, &rel) {
+        if !plugin.compatible_with("Android") {
+            return None;
+        }
+        let abi = plugin
+            .android_cpu()
+            .as_deref()
+            .and_then(map_android_cpu_to_abi)
+            .or_else(|| detect_so_abi_from_path(path))
+            .unwrap_or("arm64-v8a");
+        return Some((abi, plugin.is_preloaded()));
+    }
+
+    if under_android_dir {
+        let abi = detect_so_abi_from_path(path).unwrap_or("arm64-v8a");
+        return Some((abi, false));
+    }
+    None
+}
+
+/// Collects all Android SDK artifacts from the project: `.androidlib`, `.aar`, `.jar`, `.java`,
+/// `.kt`, `.so`, `res/`, `assets/`, `AndroidManifest.xml`, Gradle templates, `google-services.json`,
+/// and EDM4U `*Dependencies.xml`.
+pub fn collect_android_sdk_plugins(
+    project: &Project,
+    abis: &[AndroidAbi],
+    aar_extract_root: &Path,
+) -> Result<AndroidSdkPlugins> {
+    let mut out = AndroidSdkPlugins::default();
+    let wanted_abis: BTreeSet<&str> = abis.iter().map(|a| a.android_name()).collect();
+
+    // 1. Scan EDM4U `*Dependencies.xml` across `Assets/` and `Packages/` (including `Editor/`).
+    out.edm = scan_edm4u_dependencies(&project.root)?;
+
+    // 2. Detect `google-services.json` anywhere under `Assets/`.
+    out.google_services_json = find_google_services_json(&project.root);
+
+    // 3. Discover `.androidlib` folders under `Assets/` (skipping `Editor/`).
+    let mut androidlib_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let assets_dir = project.root.join("Assets");
+    if assets_dir.is_dir() {
+        let mut iter = WalkDir::new(&assets_dir).into_iter();
+        while let Some(Ok(entry)) = iter.next() {
+            if !entry.file_type().is_dir() {
+                continue;
+            }
+            let p = entry.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("Editor"))
+            {
+                iter.skip_current_dir();
+                continue;
+            }
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".androidlib"))
+            {
+                let rel = p
+                    .strip_prefix(&project.root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let enabled = unbound_project::plugins::native_plugin(p, &rel)
+                    .map(|plug| plug.compatible_with("Android"))
+                    .unwrap_or(true);
+                if enabled {
+                    let lib = collect_androidlib_module(
+                        &project.root,
+                        p,
+                        &wanted_abis,
+                        aar_extract_root,
+                        out.androidlibs.len(),
+                    )?;
+                    // Also record native `.so`s from `.androidlib` for `manifest.json` preload list.
+                    for (abi, libs) in &lib.native_libs {
+                        out.native_libs
+                            .entry(abi.clone())
+                            .or_default()
+                            .extend(libs.iter().cloned());
+                    }
+                    out.androidlibs.push(lib);
+                    androidlib_dirs.insert(p.to_path_buf());
+                }
+                iter.skip_current_dir();
+            }
+        }
+    }
+
+    // 4. Scan `Assets/Plugins/Android/` and Android-compatible plugins under `Assets/Plugins/`.
+    let mut aar_index = 0usize;
+    let android_dir = project.root.join("Assets/Plugins/Android");
+    if android_dir.is_dir() {
+        let direct_res = android_dir.join("res");
+        if direct_res.is_dir() {
+            out.res_dirs.push(direct_res.clone());
+            out.project_res_dirs.push(direct_res);
+        }
+        let direct_assets = android_dir.join("assets");
+        if direct_assets.is_dir() {
+            out.asset_dirs.push(direct_assets.clone());
+            out.project_asset_dirs.push(direct_assets);
+        }
+    }
+
+    let plugins_dir = project.root.join("Assets/Plugins");
+    if plugins_dir.is_dir() {
+        let mut iter = WalkDir::new(&plugins_dir).into_iter();
+        while let Some(Ok(entry)) = iter.next() {
+            let path = entry.path();
+            if entry.file_type().is_dir() {
+                if androidlib_dirs.contains(path)
+                    || path == android_dir.join("res")
+                    || path == android_dir.join("assets")
+                    || path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("Editor"))
+                {
+                    iter.skip_current_dir();
+                }
+                continue;
+            }
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if file_name.ends_with(".meta") || file_name.starts_with('.') {
+                continue;
+            }
+
+            let in_android_dir = path.starts_with(&android_dir);
+            let rel = path
+                .strip_prefix(&project.root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            // Check PluginImporter compatibility for Android.
+            let plugin_meta = unbound_project::plugins::native_plugin(path, &rel);
+            if let Some(ref plugin) = plugin_meta
+                && !plugin.compatible_with("Android")
+            {
+                continue;
+            }
+            // Outside `Assets/Plugins/Android/`, only pick up files explicitly enabled for Android
+            // via `.meta` (or Android-specific extensions `.aar`/`.jar`/`.java`/`.kt`).
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !in_android_dir
+                && plugin_meta.is_none()
+                && !matches!(ext.as_str(), "aar" | "jar" | "java" | "kt")
+            {
+                continue;
+            }
+
+            if in_android_dir {
+                match file_name {
+                    "AndroidManifest.xml" => {
+                        out.manifests.push(path.to_path_buf());
+                        out.project_manifests.push(path.to_path_buf());
+                        continue;
+                    }
+                    "mainTemplate.gradle" => {
+                        out.main_template_gradle = Some(path.to_path_buf());
+                        continue;
+                    }
+                    "launcherTemplate.gradle" => {
+                        out.launcher_template_gradle = Some(path.to_path_buf());
+                        continue;
+                    }
+                    "baseProjectTemplate.gradle" => {
+                        out.base_project_template_gradle = Some(path.to_path_buf());
+                        continue;
+                    }
+                    "settingsTemplate.gradle" => {
+                        out.settings_template_gradle = Some(path.to_path_buf());
+                        continue;
+                    }
+                    "gradleTemplate.properties" => {
+                        out.gradle_template_properties = Some(path.to_path_buf());
+                        continue;
+                    }
+                    "proguard-user.txt" => {
+                        out.proguard_user = Some(path.to_path_buf());
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            match ext.as_str() {
+                "so" => {
+                    if let Some((abi, is_preloaded)) =
+                        inspect_native_so_for_android(&project.root, path)
+                        && wanted_abis.contains(abi)
+                    {
+                        out.native_libs
+                            .entry(abi.to_string())
+                            .or_default()
+                            .push(path.to_path_buf());
+                        out.direct_native_libs
+                            .entry(abi.to_string())
+                            .or_default()
+                            .push(path.to_path_buf());
+                        if is_preloaded {
+                            out.preloaded_native_libs.insert(file_name.to_string());
+                        }
+                    }
+                }
+                "jar" => {
+                    out.jars.push(path.to_path_buf());
+                    out.direct_jars.push(path.to_path_buf());
+                }
+                "java" => {
+                    out.java_sources.push(path.to_path_buf());
+                    out.direct_java_sources.push(path.to_path_buf());
+                }
+                "kt" => out.kotlin_sources.push(path.to_path_buf()),
+                "aar" => {
+                    out.aars.push(path.to_path_buf());
+                    let dir = aar_extract_root.join(format!("aar_{aar_index}"));
+                    aar_index += 1;
+                    extract_aar_into_plugins(path, &dir, &wanted_abis, &mut out)?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Also include `.androidlib` extracted artifacts in direct-mode lists so direct APK builds
+    // stay functional if forced.
+    for lib in &out.androidlibs {
+        if let Some(m) = &lib.manifest {
+            out.manifests.push(m.clone());
+        }
+        if let Some(r) = &lib.res_dir {
+            out.res_dirs.push(r.clone());
+        }
+        if let Some(a) = &lib.assets_dir {
+            out.asset_dirs.push(a.clone());
+        }
+        out.jars.extend(lib.jars.iter().cloned());
+        out.java_sources.extend(lib.java_sources.iter().cloned());
+    }
+
+    Ok(out)
+}
+
+fn collect_androidlib_module(
+    project_root: &Path,
+    dir: &Path,
+    wanted_abis: &BTreeSet<&str>,
+    aar_extract_root: &Path,
+    index: usize,
+) -> Result<AndroidLibModule> {
+    let raw_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("androidlib")
+        .trim_end_matches(".androidlib");
+    let sanitized: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let module_name = format!("androidlib_{}_{}", index, sanitized);
+
+    let manifest_path = dir.join("AndroidManifest.xml");
+    let manifest = manifest_path.is_file().then_some(manifest_path.clone());
+    let namespace = manifest
+        .as_ref()
+        .and_then(|m| fs::read_to_string(m).ok())
+        .and_then(|xml| extract_manifest_package(&xml))
+        .unwrap_or_else(|| format!("com.unbound.androidlib.{}", sanitized.to_ascii_lowercase()));
+
+    let res_dir = dir.join("res").is_dir().then(|| dir.join("res"));
+    let assets_dir = dir.join("assets").is_dir().then(|| dir.join("assets"));
+
+    let mut java_sources = Vec::new();
+    let mut kotlin_sources = Vec::new();
+    let mut jars = Vec::new();
+    let mut aars = Vec::new();
+    let mut native_libs: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+
+    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let p = entry.path();
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".meta") || n.starts_with('.'))
+        {
+            continue;
+        }
+        match p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "java" => java_sources.push(p.to_path_buf()),
+            "kt" => kotlin_sources.push(p.to_path_buf()),
+            "jar" => jars.push(p.to_path_buf()),
+            "aar" => {
+                aars.push(p.to_path_buf());
+                // Also inspect `.aar` inside `.androidlib` for native `.so` names.
+                let extract_dir = aar_extract_root.join(format!("androidlib_{index}_aar"));
+                let mut temp = AndroidSdkPlugins::default();
+                let _ = extract_aar_into_plugins(p, &extract_dir, wanted_abis, &mut temp);
+                for (abi, libs) in temp.native_libs {
+                    native_libs.entry(abi).or_default().extend(libs);
+                }
+            }
+            "so" => {
+                let abi = inspect_native_so_for_android(project_root, p)
+                    .map(|(a, _)| a)
+                    .or_else(|| detect_so_abi_from_path(p))
+                    .unwrap_or("arm64-v8a");
+                if wanted_abis.contains(abi) {
+                    native_libs
+                        .entry(abi.to_string())
+                        .or_default()
+                        .push(p.to_path_buf());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(AndroidLibModule {
+        module_name,
+        namespace,
+        manifest,
+        res_dir,
+        assets_dir,
+        java_sources,
+        kotlin_sources,
+        jars,
+        aars,
+        native_libs,
+    })
+}
+
+fn extract_aar_into_plugins(
+    aar_path: &Path,
+    dest: &Path,
+    wanted_abis: &BTreeSet<&str>,
+    out: &mut AndroidSdkPlugins,
+) -> Result<()> {
+    fs::create_dir_all(dest)?;
+    let file = File::open(aar_path).with_context(|| format!("opening {}", aar_path.display()))?;
+    let mut archive = ZipArchive::new(file)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let target = dest.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out_file = File::create(&target)?;
+        std::io::copy(&mut entry, &mut out_file)?;
+    }
+
+    let classes_jar = dest.join("classes.jar");
+    if classes_jar.is_file() {
+        out.jars.push(classes_jar);
+    }
+    let libs_dir = dest.join("libs");
+    if libs_dir.is_dir() {
+        for entry in WalkDir::new(&libs_dir).into_iter().filter_map(|e| e.ok()) {
+            if entry.file_type().is_file()
+                && entry.path().extension().and_then(|e| e.to_str()) == Some("jar")
+            {
+                out.jars.push(entry.path().to_path_buf());
+            }
+        }
+    }
+    let jni_dir = dest.join("jni");
+    if jni_dir.is_dir() {
+        for &abi in wanted_abis {
+            let abi_dir = jni_dir.join(abi);
+            if abi_dir.is_dir() {
+                for entry in WalkDir::new(&abi_dir).into_iter().filter_map(|e| e.ok()) {
+                    if entry.file_type().is_file()
+                        && entry.path().extension().and_then(|e| e.to_str()) == Some("so")
+                    {
+                        out.native_libs
+                            .entry(abi.to_string())
+                            .or_default()
+                            .push(entry.path().to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    if dest.join("res").is_dir() {
+        out.res_dirs.push(dest.join("res"));
+    }
+    if dest.join("assets").is_dir() {
+        out.asset_dirs.push(dest.join("assets"));
+    }
+    if dest.join("AndroidManifest.xml").is_file() {
+        out.manifests.push(dest.join("AndroidManifest.xml"));
+    }
+    Ok(())
+}
+
+// =============================================================================
+// EDM4U (`*Dependencies.xml`) Auto-Resolver
+// =============================================================================
+
+/// Scans `Assets/` and `Packages/` (including `Editor/` folders) for Unity EDM4U
+/// `*Dependencies.xml` files and aggregates all `<androidPackages>` specs, exclusions, and Maven
+/// repositories.
+pub fn scan_edm4u_dependencies(project_root: &Path) -> Result<EdmResolution> {
+    let mut resolution = EdmResolution::default();
+    for root_name in ["Assets", "Packages"] {
+        let dir = project_root.join(root_name);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut xml_files = Vec::new();
+        for entry in WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if name.to_ascii_lowercase().ends_with("dependencies.xml") {
+                xml_files.push(entry.path().to_path_buf());
+            }
+        }
+        xml_files.sort();
+        for path in xml_files {
+            let Ok(xml) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if !xml.contains("<androidPackages") && !xml.contains("<androidPackage") {
+                continue;
+            }
+            parse_edm4u_xml_into(&xml, project_root, &mut resolution)?;
+            resolution.source_files.push(path);
+        }
+    }
+    Ok(resolution)
+}
+
+/// Parses a single EDM4U `*Dependencies.xml` document into `EdmResolution`.
+pub fn parse_edm4u_xml_into(xml: &str, project_root: &Path, out: &mut EdmResolution) -> Result<()> {
+    let clean = strip_xml_comments(xml);
+    let blocks = extract_xml_elements(&clean, "androidPackages");
+    let targets: Vec<&str> = if blocks.is_empty() {
+        vec![clean.as_str()]
+    } else {
+        blocks.iter().map(String::as_str).collect()
+    };
+
+    for block in targets {
+        // Parse top-level `<repositories>` inside `<androidPackages>` (excluding ones nested in `<androidPackage>`).
+        let pkg_elements = extract_xml_elements(block, "androidPackage");
+        let mut stripped_for_top_repos = block.to_string();
+        for pkg_el in &pkg_elements {
+            stripped_for_top_repos = stripped_for_top_repos.replacen(pkg_el, "", 1);
+        }
+        for repo in extract_repository_urls(&stripped_for_top_repos, project_root) {
+            out.repositories.insert(repo);
+        }
+
+        for pkg_el in pkg_elements {
+            let header = opening_tag_slice(&pkg_el);
+            let Some(spec_raw) = extract_xml_attr(header, "spec") else {
+                continue;
+            };
+            let version_attr = extract_xml_attr(header, "version");
+            let Some((group, artifact, version)) =
+                parse_maven_spec(&spec_raw, version_attr.as_deref())
+            else {
+                continue;
+            };
+
+            let mut pkg_repos = BTreeSet::new();
+            for repo in extract_repository_urls(&pkg_el, project_root) {
+                out.repositories.insert(repo.clone());
+                pkg_repos.insert(repo);
+            }
+
+            let mut exclusions = BTreeSet::new();
+            for ex_el in extract_xml_elements(&pkg_el, "exclude") {
+                let ex_header = opening_tag_slice(&ex_el);
+                let ex_group = extract_xml_attr(ex_header, "group")
+                    .or_else(|| extract_first_tag_text(&ex_el, "group"));
+                let ex_module = extract_xml_attr(ex_header, "module")
+                    .or_else(|| extract_first_tag_text(&ex_el, "module"));
+                if ex_group.is_some() || ex_module.is_some() {
+                    exclusions.insert(EdmExclusion {
+                        group: ex_group,
+                        module: ex_module,
+                    });
+                }
+            }
+
+            let key = format!("{group}:{artifact}");
+            match out.packages.get_mut(&key) {
+                Some(existing) => {
+                    if compare_version_strings(&version, &existing.version)
+                        == std::cmp::Ordering::Greater
+                    {
+                        existing.version = version;
+                    }
+                    existing.exclusions.extend(exclusions);
+                    existing.repositories.extend(pkg_repos);
+                }
+                None => {
+                    out.packages.insert(
+                        key,
+                        EdmAndroidPackage {
+                            group,
+                            artifact,
+                            version,
+                            exclusions,
+                            repositories: pkg_repos,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_maven_spec(
+    spec: &str,
+    fallback_version: Option<&str>,
+) -> Option<(String, String, String)> {
+    let parts: Vec<&str> = spec.trim().split(':').collect();
+    if parts.len() >= 3 {
+        let group = parts[0].trim();
+        let artifact = parts[1].trim();
+        let version = parts[2].trim();
+        if !group.is_empty() && !artifact.is_empty() && !version.is_empty() {
+            return Some((
+                group.to_string(),
+                artifact.to_string(),
+                normalize_edm_version(version),
+            ));
+        }
+    } else if parts.len() == 2
+        && let Some(ver) = fallback_version
+    {
+        let group = parts[0].trim();
+        let artifact = parts[1].trim();
+        if !group.is_empty() && !artifact.is_empty() && !ver.trim().is_empty() {
+            return Some((
+                group.to_string(),
+                artifact.to_string(),
+                normalize_edm_version(ver.trim()),
+            ));
+        }
+    }
+    None
+}
+
+fn normalize_edm_version(version: &str) -> String {
+    // EDM4U uses `[1.2.3]` for exact pinned versions; Gradle supports it or plain `1.2.3`.
+    let trimmed = version.trim();
+    if trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && !trimmed.contains(',')
+        && trimmed.len() > 2
+    {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn extract_repository_urls(xml: &str, project_root: &Path) -> Vec<String> {
+    let mut repos = Vec::new();
+    for el in extract_xml_elements(xml, "repository") {
+        let raw = inner_xml_text(&el).trim().to_string();
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("file://") {
+            repos.push(raw);
+        } else {
+            // Relative path such as `Assets/GeneratedLocalRepo/Firebase/m2repository`.
+            let abs = project_root.join(&raw);
+            let abs = fs::canonicalize(&abs).unwrap_or(abs);
+            let url = format!("file://{}", abs.to_string_lossy().replace('\\', "/"));
+            repos.push(url);
+        }
+    }
+    repos
+}
+
+// =============================================================================
+// `google-services.json` -> `res/values/googleservices.xml`
+// =============================================================================
+
+/// Finds `google-services.json` in a Unity project (`Assets/google-services.json`,
+/// `Assets/StreamingAssets/google-services.json`, `Assets/Plugins/Android/google-services.json`,
+/// or anywhere under `Assets/`).
+pub fn find_google_services_json(project_root: &Path) -> Option<PathBuf> {
+    for rel in [
+        "Assets/google-services.json",
+        "Assets/StreamingAssets/google-services.json",
+        "Assets/Plugins/Android/google-services.json",
+    ] {
+        let p = project_root.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let assets = project_root.join("Assets");
+    if assets.is_dir() {
+        for entry in WalkDir::new(&assets).into_iter().filter_map(|e| e.ok()) {
+            if entry.file_type().is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("google-services.json"))
+            {
+                return Some(entry.path().to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+/// Parses a Firebase `google-services.json` file and emits Android `res/values/googleservices.xml`
+/// string resources read by `FirebaseInitProvider` and Firebase SDKs at runtime.
+pub fn generate_google_services_xml(json_path: &Path, package_name: &str) -> Result<String> {
+    let text = fs::read_to_string(json_path)
+        .with_context(|| format!("reading {}", json_path.display()))?;
+    generate_google_services_xml_from_str(&text, package_name)
+}
+
+pub fn generate_google_services_xml_from_str(
+    json_text: &str,
+    package_name: &str,
+) -> Result<String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json_text).context("parsing google-services.json")?;
+    let project_info = root.get("project_info").and_then(|v| v.as_object());
+    let clients = root
+        .get("client")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("google-services.json missing 'client' array"))?;
+
+    let client = clients
+        .iter()
+        .find(|c| {
+            c.pointer("/client_info/android_client_info/package_name")
+                .and_then(|v| v.as_str())
+                == Some(package_name)
+        })
+        .or_else(|| clients.first())
+        .ok_or_else(|| anyhow!("google-services.json has empty 'client' array"))?;
+
+    let mut entries: Vec<(&str, String)> = Vec::new();
+    let mut push_if = |key: &'static str, val: Option<&str>| {
+        if let Some(s) = val
+            && !s.trim().is_empty()
+        {
+            entries.push((key, s.trim().to_string()));
+        }
+    };
+
+    if let Some(pi) = project_info {
+        push_if(
+            "gcm_defaultSenderId",
+            pi.get("project_number").and_then(|v| v.as_str()),
+        );
+        push_if(
+            "firebase_database_url",
+            pi.get("firebase_url").and_then(|v| v.as_str()),
+        );
+        push_if("project_id", pi.get("project_id").and_then(|v| v.as_str()));
+        push_if(
+            "google_storage_bucket",
+            pi.get("storage_bucket").and_then(|v| v.as_str()),
+        );
+    }
+
+    push_if(
+        "google_app_id",
+        client
+            .pointer("/client_info/mobilesdk_app_id")
+            .and_then(|v| v.as_str()),
+    );
+
+    if let Some(api_key) = client
+        .pointer("/api_key/0/current_key")
+        .and_then(|v| v.as_str())
+    {
+        push_if("google_api_key", Some(api_key));
+        push_if("google_crash_reporting_api_key", Some(api_key));
+    }
+
+    // `default_web_client_id`: first `oauth_client` with `client_type == 3`.
+    let web_client = client
+        .get("oauth_client")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .chain(
+            client
+                .pointer("/services/appinvite_service/other_platform_oauth_client")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten(),
+        )
+        .find(|o| o.get("client_type").and_then(|v| v.as_i64()) == Some(3))
+        .and_then(|o| o.get("client_id").and_then(|v| v.as_str()));
+    push_if("default_web_client_id", web_client);
+
+    push_if(
+        "ga_trackingId",
+        client
+            .pointer("/services/analytics_service/analytics_property/tracking_id")
+            .and_then(|v| v.as_str()),
+    );
+
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n");
+    for (name, val) in entries {
+        xml.push_str(&format!(
+            "    <string name=\"{name}\" translatable=\"false\">{}</string>\n",
+            xml_escape(&val)
+        ));
+    }
+    xml.push_str("</resources>\n");
+    Ok(xml)
+}
+
+// =============================================================================
+// Rich XML-Aware `AndroidManifest.xml` Merger
+// =============================================================================
+
+/// Options for generating the merged `AndroidManifest.xml`.
+pub struct ManifestMergeOptions<'a> {
+    pub package_name: &'a str,
+    pub version_name: &'a str,
+    pub version_code: i32,
+    pub min_sdk: u32,
+    pub target_sdk: u32,
+    pub screen_orientation: &'a str,
+    pub is_game: bool,
+    /// When `true` (Gradle / AGP 8 mode), omit `package="..."`, `versionCode`, `versionName`,
+    /// `<uses-sdk>`, and keep `${applicationId}` placeholders for AGP expansion.
+    pub for_gradle_agp8: bool,
+    pub plugin_manifests: &'a [PathBuf],
+}
+
+/// Merges the base Unbound launcher manifest with any number of plugin / SDK `AndroidManifest.xml`
+/// files, supporting multi-line `<provider>`, `<activity>`, `<service>`, `<receiver>`, `<queries>`,
+/// `<meta-data>`, `<uses-permission>`, `<uses-feature>`, `<intent-filter>` deep links, and
+/// `${applicationId}` placeholders.
+pub fn generate_merged_manifest_xml(opts: &ManifestMergeOptions<'_>) -> Result<String> {
+    let mut manifest_texts = Vec::new();
+    for path in opts.plugin_manifests {
+        if let Ok(text) = fs::read_to_string(path) {
+            manifest_texts.push(text);
+        }
+    }
+    merge_manifest_strings(opts, &manifest_texts)
+}
+
+pub fn merge_manifest_strings(
+    opts: &ManifestMergeOptions<'_>,
+    plugin_manifest_texts: &[String],
+) -> Result<String> {
+    let mut permissions: BTreeMap<String, String> = BTreeMap::new();
+    let mut features: BTreeMap<String, String> = BTreeMap::new();
+    let mut queries_blocks: Vec<String> = Vec::new();
+    let mut meta_data: BTreeMap<String, String> = BTreeMap::new();
+    let mut providers: Vec<String> = Vec::new();
+    let mut services: Vec<String> = Vec::new();
+    let mut receivers: Vec<String> = Vec::new();
+    let mut activities: Vec<String> = Vec::new();
+    let mut custom_launcher_activity: Option<String> = None;
+    let mut uses_tools_ns = false;
+
+    for raw in plugin_manifest_texts {
+        let clean = strip_xml_comments(raw);
+        if clean.contains("tools:") {
+            uses_tools_ns = true;
+        }
+        let prepared = if opts.for_gradle_agp8 {
+            clean
+        } else {
+            clean
+                .replace("${applicationId}", opts.package_name)
+                .replace("${packageName}", opts.package_name)
+        };
+
+        for el in extract_xml_elements(&prepared, "uses-permission") {
+            let key = extract_xml_attr(opening_tag_slice(&el), "android:name")
+                .unwrap_or_else(|| el.clone());
+            permissions.insert(key, el);
+        }
+        for el in extract_xml_elements(&prepared, "uses-permission-sdk-23") {
+            let key = extract_xml_attr(opening_tag_slice(&el), "android:name")
+                .unwrap_or_else(|| el.clone());
+            permissions.insert(format!("sdk23:{key}"), el);
+        }
+        for el in extract_xml_elements(&prepared, "uses-feature") {
+            let hdr = opening_tag_slice(&el);
+            let key = extract_xml_attr(hdr, "android:name")
+                .or_else(|| extract_xml_attr(hdr, "android:glEsVersion"))
+                .unwrap_or_else(|| el.clone());
+            features.insert(key, el);
+        }
+        for el in extract_xml_elements(&prepared, "queries") {
+            queries_blocks.push(el);
+        }
+
+        // Extract `<application>` children so nested `<meta-data>` inside `<activity>`/`<provider>`/`<service>`
+        // stays attached to its parent element rather than being duplicated at `<application>` level.
+        for app_block in extract_xml_elements(&prepared, "application") {
+            let app_inner = strip_outer_tag(&app_block);
+            for child in extract_direct_child_elements(&app_inner) {
+                match child.tag.as_str() {
+                    "meta-data" => {
+                        let key = extract_xml_attr(opening_tag_slice(&child.raw), "android:name")
+                            .unwrap_or_else(|| child.raw.clone());
+                        meta_data.insert(key, child.raw);
+                    }
+                    "provider" => providers.push(child.raw),
+                    "service" => services.push(child.raw),
+                    "receiver" => receivers.push(child.raw),
+                    "activity" | "activity-alias" => {
+                        let is_launcher = child.raw.contains("android.intent.action.MAIN")
+                            && child.raw.contains("android.intent.category.LAUNCHER");
+                        if is_launcher {
+                            custom_launcher_activity = Some(ensure_lib_name_meta(&child.raw));
+                        } else {
+                            activities.push(child.raw);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let tools_ns = if uses_tools_ns {
+        "\n    xmlns:tools=\"http://schemas.android.com/tools\""
+    } else {
+        ""
+    };
+    let manifest_attrs = if opts.for_gradle_agp8 {
+        String::new()
+    } else {
+        format!(
+            "\n    package=\"{}\"\n    android:versionCode=\"{}\"\n    android:versionName=\"{}\"",
+            xml_escape(opts.package_name),
+            opts.version_code,
+            xml_escape(opts.version_name),
+        )
+    };
+    let uses_sdk_xml = if opts.for_gradle_agp8 {
+        String::new()
+    } else {
+        format!(
+            "    <uses-sdk\n        android:minSdkVersion=\"{}\"\n        android:targetSdkVersion=\"{}\" />\n",
+            opts.min_sdk, opts.target_sdk
+        )
+    };
+
+    let mut top_extra = String::new();
+    for perm in permissions.values() {
+        top_extra.push_str(&indent_xml(perm, "    "));
+        top_extra.push('\n');
+    }
+    for feat in features.values() {
+        if !feat.contains("0x00030000") {
+            top_extra.push_str(&indent_xml(feat, "    "));
+            top_extra.push('\n');
+        }
+    }
+    for q in &queries_blocks {
+        top_extra.push_str(&indent_xml(q, "    "));
+        top_extra.push('\n');
+    }
+
+    let launcher_activity = custom_launcher_activity.unwrap_or_else(|| {
+        format!(
+            r#"<activity
+    android:name="com.unity3d.player.UnityPlayerActivity"
+    android:exported="true"
+    android:launchMode="singleTask"
+    android:screenOrientation="{orientation}"
+    android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|fontScale|layoutDirection|density">
+    <meta-data android:name="android.app.lib_name" android:value="unbound" />
+    <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+    </intent-filter>
+</activity>"#,
+            orientation = opts.screen_orientation
+        )
+    });
+
+    let mut app_children = String::new();
+    app_children.push_str(&indent_xml(&launcher_activity, "        "));
+    app_children.push('\n');
+    for act in &activities {
+        app_children.push_str(&indent_xml(act, "        "));
+        app_children.push('\n');
+    }
+    for md in meta_data.values() {
+        app_children.push_str(&indent_xml(md, "        "));
+        app_children.push('\n');
+    }
+    for prov in &providers {
+        app_children.push_str(&indent_xml(prov, "        "));
+        app_children.push('\n');
+    }
+    for svc in &services {
+        app_children.push_str(&indent_xml(svc, "        "));
+        app_children.push('\n');
+    }
+    for rcv in &receivers {
+        app_children.push_str(&indent_xml(rcv, "        "));
+        app_children.push('\n');
+    }
+
+    let app_category = if opts.is_game {
+        " android:appCategory=\"game\""
+    } else {
+        ""
+    };
+
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"{tools_ns}{manifest_attrs}>
+
+{uses_sdk_xml}    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+{top_extra}
+    <application
+        android:label="@string/app_name"
+        android:hasCode="true"
+        android:extractNativeLibs="true"{app_category}>
+{app_children}    </application>
+</manifest>
+"#
+    ))
+}
+
+fn ensure_lib_name_meta(activity_xml: &str) -> String {
+    if activity_xml.contains("android.app.lib_name") {
+        return activity_xml.to_string();
+    }
+    if let Some(pos) = activity_xml.rfind("</activity>") {
+        let mut out = String::with_capacity(activity_xml.len() + 80);
+        out.push_str(&activity_xml[..pos]);
+        out.push_str(
+            "    <meta-data android:name=\"android.app.lib_name\" android:value=\"unbound\" />\n",
+        );
+        out.push_str(&activity_xml[pos..]);
+        out
+    } else {
+        activity_xml.to_string()
+    }
+}
+
+/// Extracts the `package="..."` attribute from a `<manifest ...>` element.
+pub fn extract_manifest_package(xml: &str) -> Option<String> {
+    let clean = strip_xml_comments(xml);
+    let idx = clean.find("<manifest")?;
+    let slice = &clean[idx..];
+    let end = slice.find('>')?;
+    extract_xml_attr(&slice[..=end], "package")
+}
+
+/// Strips the `package="..."` attribute from a `<manifest ...>` tag for AGP 8 compatibility.
+pub fn strip_manifest_package_attr(xml: &str) -> String {
+    let Some(m_start) = xml.find("<manifest") else {
+        return xml.to_string();
+    };
+    let Some(rel_end) = xml[m_start..].find('>') else {
+        return xml.to_string();
+    };
+    let tag_end = m_start + rel_end;
+    let header = &xml[m_start..tag_end];
+    let cleaned_header = remove_xml_attr(header, "package");
+    let mut out = String::with_capacity(xml.len());
+    out.push_str(&xml[..m_start]);
+    out.push_str(&cleaned_header);
+    out.push_str(&xml[tag_end..]);
+    out
+}
+
+fn remove_xml_attr(tag_header: &str, attr_name: &str) -> String {
+    let bytes = tag_header.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Look for whitespace followed by `attr_name` followed by `=`
+        if bytes[i].is_ascii_whitespace() {
+            let ws_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if tag_header[i..].starts_with(attr_name) {
+                let after_name = i + attr_name.len();
+                let mut j = after_name;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j];
+                        j += 1;
+                        while j < bytes.len() && bytes[j] != quote {
+                            j += 1;
+                        }
+                        if j < bytes.len() {
+                            j += 1;
+                        }
+                        let mut res = String::with_capacity(tag_header.len());
+                        res.push_str(&tag_header[..ws_start]);
+                        res.push_str(&tag_header[j..]);
+                        return res;
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    tag_header.to_string()
+}
+
+// =============================================================================
+// Full `com.unity3d.player` + `com.unbound.android` Java Compatibility Layer
+// =============================================================================
+
+/// Writes the complete `com.unity3d.player.*` and `com.unbound.android.UnboundProxyHandler`
+/// Java compatibility sources into `java_root`.
+pub fn write_full_java_compat_layer(java_root: &Path) -> Result<()> {
+    let unity_pkg = java_root.join("com/unity3d/player");
+    let unbound_pkg = java_root.join("com/unbound/android");
+    fs::create_dir_all(&unity_pkg)?;
+    fs::create_dir_all(&unbound_pkg)?;
+
+    fs::write(
+        unity_pkg.join("IUnityPlayerLifecycleEvents.java"),
+        IUNITY_PLAYER_LIFECYCLE_EVENTS_JAVA,
+    )?;
+    fs::write(
+        unity_pkg.join("IPermissionRequestCallbacks.java"),
+        IPERMISSION_REQUEST_CALLBACKS_JAVA,
+    )?;
+    fs::write(unity_pkg.join("UnityPlayer.java"), UNITY_PLAYER_JAVA)?;
+    fs::write(
+        unity_pkg.join("UnityPlayerActivity.java"),
+        UNITY_PLAYER_ACTIVITY_JAVA,
+    )?;
+    fs::write(
+        unbound_pkg.join("UnboundProxyHandler.java"),
+        UNBOUND_PROXY_HANDLER_JAVA,
+    )?;
+    Ok(())
+}
+
+/// Copies a `.java` or `.kt` source file into `java_root/<package-path>/<file_name>` by inspecting
+/// its `package ...;` declaration so Gradle and `javac` always see a valid package layout.
+pub fn copy_jvm_source_with_package_layout(src: &Path, java_root: &Path) -> Result<PathBuf> {
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| anyhow!("invalid JVM source path {}", src.display()))?;
+    let pkg_rel = fs::read_to_string(src)
+        .ok()
+        .and_then(|text| extract_jvm_package(&text))
+        .map(|pkg| pkg.replace('.', "/"));
+    let dest_dir = match pkg_rel {
+        Some(rel) => java_root.join(rel),
+        None => java_root.to_path_buf(),
+    };
+    fs::create_dir_all(&dest_dir)?;
+    let dest = dest_dir.join(file_name);
+    fs::copy(src, &dest)?;
+    Ok(dest)
+}
+
+fn extract_jvm_package(source: &str) -> Option<String> {
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("package ") {
+            let pkg = rest.trim().trim_end_matches(';').trim();
+            if !pkg.is_empty()
+                && pkg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+            {
+                return Some(pkg.to_string());
+            }
+        }
+    }
+    None
+}
+
+const IUNITY_PLAYER_LIFECYCLE_EVENTS_JAVA: &str = r#"package com.unity3d.player;
+
+/**
+ * Unity player lifecycle interface for Android Activities hosting UnityPlayer.
+ */
+public interface IUnityPlayerLifecycleEvents {
+    void onUnityPlayerUnloaded();
+    void onUnityPlayerQuitted();
+}
+"#;
+
+const IPERMISSION_REQUEST_CALLBACKS_JAVA: &str = r#"package com.unity3d.player;
+
+/**
+ * Callback interface mirrored from Unity's Android permission bridge, implemented in C# via
+ * UnityEngine.Android.PermissionCallbacks (AndroidJavaProxy).
+ */
+public interface IPermissionRequestCallbacks {
+    void onPermissionGranted(String permissionName);
+    void onPermissionDenied(String permissionName);
+    void onPermissionDeniedAndDontAskAgain(String permissionName);
+    void onPermissionRequestDismissed(String permissionName);
+}
+"#;
+
+const UNITY_PLAYER_JAVA: &str = r#"package com.unity3d.player;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.res.Configuration;
+import android.view.InputEvent;
+import android.view.View;
+import android.widget.FrameLayout;
+import java.util.concurrent.ConcurrentLinkedQueue;
+
+/**
+ * Full com.unity3d.player.UnityPlayer compatibility view and static bridge for third-party Unity
+ * Android SDKs (Firebase, AppLovin MAX, AppsFlyer, AdMob, Play Billing, WebViews, etc.).
+ *
+ * Extends FrameLayout so ad SDKs and WebView plugins can attach banner/overlay Views cleanly via
+ * addView / addViewToPlayer or Activity.addContentView.
+ */
+public class UnityPlayer extends FrameLayout {
+    public static volatile Activity currentActivity = null;
+
+    private static volatile boolean sNativeLoaded = false;
+    private static final ConcurrentLinkedQueue<PendingMessage> sPendingMessages =
+            new ConcurrentLinkedQueue<PendingMessage>();
+
+    private static final class PendingMessage {
+        final String gameObject;
+        final String methodName;
+        final String message;
+
+        PendingMessage(String gameObject, String methodName, String message) {
+            this.gameObject = gameObject;
+            this.methodName = methodName;
+            this.message = message;
+        }
+    }
+
+    private final IUnityPlayerLifecycleEvents mLifecycleEvents;
+
+    public UnityPlayer(Context context) {
+        this(context, null);
+    }
+
+    public UnityPlayer(Context context, IUnityPlayerLifecycleEvents lifecycleEvents) {
+        super(context);
+        this.mLifecycleEvents = lifecycleEvents;
+        setFocusable(false);
+        setFocusableInTouchMode(false);
+    }
+
+    /**
+     * Thread-safe message bridge callable from any Java/SDK thread. Queues messages into
+     * libunbound.so for main-thread dispatch via GameObject.Find(gameObject).SendMessage(...).
+     */
+    public static void UnitySendMessage(String gameObject, String methodName, String message) {
+        String go = gameObject != null ? gameObject : "";
+        String method = methodName != null ? methodName : "";
+        String msg = message != null ? message : "";
+        if (!sNativeLoaded) {
+            sPendingMessages.add(new PendingMessage(go, method, msg));
+            return;
+        }
+        try {
+            nativeSendMessage(go, method, msg);
+        } catch (UnsatisfiedLinkError e) {
+            sPendingMessages.add(new PendingMessage(go, method, msg));
+        }
+    }
+
+    static void markNativeLoaded() {
+        sNativeLoaded = true;
+        PendingMessage pending;
+        while ((pending = sPendingMessages.poll()) != null) {
+            try {
+                nativeSendMessage(pending.gameObject, pending.methodName, pending.message);
+            } catch (UnsatisfiedLinkError ignored) {
+                sPendingMessages.add(pending);
+                break;
+            }
+        }
+    }
+
+    public View getView() {
+        return this;
+    }
+
+    public FrameLayout getFrameLayout() {
+        return this;
+    }
+
+    public boolean addViewToPlayer(View child, boolean bringToFront) {
+        if (child == null) {
+            return false;
+        }
+        if (child.getParent() == null) {
+            addView(child);
+        }
+        if (bringToFront) {
+            child.bringToFront();
+        }
+        return true;
+    }
+
+    public void removeViewFromPlayer(View child) {
+        if (child != null) {
+            removeView(child);
+        }
+    }
+
+    public void resume() {}
+
+    public void pause() {}
+
+    public void newIntent(Intent intent) {}
+
+    public void windowFocusChanged(boolean hasFocus) {}
+
+    public void configurationChanged(Configuration newConfig) {}
+
+    public void lowMemory() {}
+
+    public boolean injectEvent(InputEvent event) {
+        return false;
+    }
+
+    public void destroy() {
+        if (mLifecycleEvents != null) {
+            mLifecycleEvents.onUnityPlayerQuitted();
+        }
+    }
+
+    public void quit() {
+        if (mLifecycleEvents != null) {
+            mLifecycleEvents.onUnityPlayerQuitted();
+        }
+    }
+
+    private static native void nativeSendMessage(
+            String gameObject,
+            String methodName,
+            String message
+    );
+}
+"#;
+
+const UNITY_PLAYER_ACTIVITY_JAVA: &str = r#"package com.unity3d.player;
+
+import android.app.Activity;
+import android.app.NativeActivity;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Extensible base Activity matching Unity's com.unity3d.player.UnityPlayerActivity.
+ *
+ * Hosts libunbound.so via NativeActivity while providing:
+ * - UnityPlayer.currentActivity and mUnityPlayer FrameLayout overlay container (banners/WebViews)
+ * - Full lifecycle forwarding to native and registered Java SDK listeners
+ * - Deep link / onNewIntent forwarding (AppsFlyer OneLink, Firebase Dynamic Links)
+ * - onActivityResult and onRequestPermissionsResult bridging
+ */
+public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerLifecycleEvents {
+    public interface ActivityLifecycleListener {
+        default void onCreate(Activity activity, Bundle savedInstanceState) {}
+        default void onNewIntent(Activity activity, Intent intent) {}
+        default void onStart(Activity activity) {}
+        default void onResume(Activity activity) {}
+        default void onPause(Activity activity) {}
+        default void onStop(Activity activity) {}
+        default void onDestroy(Activity activity) {}
+        default void onWindowFocusChanged(Activity activity, boolean hasFocus) {}
+        default void onConfigurationChanged(Activity activity, Configuration newConfig) {}
+        default void onActivityResult(Activity activity, int requestCode, int resultCode, Intent data) {}
+        default void onRequestPermissionsResult(
+                Activity activity, int requestCode, String[] permissions, int[] grantResults) {}
+        default void onLowMemory(Activity activity) {}
+        default void onTrimMemory(Activity activity, int level) {}
+    }
+
+    private static final CopyOnWriteArrayList<ActivityLifecycleListener> sListeners =
+            new CopyOnWriteArrayList<ActivityLifecycleListener>();
+    private static final AtomicInteger sNextPermissionCode = new AtomicInteger(1000);
+    private static final ConcurrentHashMap<Integer, IPermissionRequestCallbacks> sPermissionCallbacks =
+            new ConcurrentHashMap<Integer, IPermissionRequestCallbacks>();
+
+    protected UnityPlayer mUnityPlayer;
+
+    static {
+        System.loadLibrary("unbound");
+        UnityPlayer.markNativeLoaded();
+    }
+
+    public static void registerLifecycleListener(ActivityLifecycleListener listener) {
+        if (listener != null) {
+            sListeners.addIfAbsent(listener);
+        }
+    }
+
+    public static void unregisterLifecycleListener(ActivityLifecycleListener listener) {
+        if (listener != null) {
+            sListeners.remove(listener);
+        }
+    }
+
+    public int requestPermissionsWithCallback(
+            String[] permissions, IPermissionRequestCallbacks callbacks) {
+        int code = sNextPermissionCode.getAndIncrement();
+        if (callbacks != null) {
+            sPermissionCallbacks.put(code, callbacks);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && permissions != null) {
+            requestPermissions(permissions, code);
+        }
+        return code;
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        UnityPlayer.currentActivity = this;
+        nativeSetActivity(this, getClassLoader());
+        super.onCreate(savedInstanceState);
+
+        mUnityPlayer = new UnityPlayer(this, this);
+        addContentView(
+                mUnityPlayer,
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+
+        Intent launchIntent = getIntent();
+        if (launchIntent != null) {
+            forwardIntentToNative(launchIntent);
+        }
+        nativeOnLifecycleEvent("onCreate");
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onCreate(this, savedInstanceState);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (mUnityPlayer != null) {
+            mUnityPlayer.newIntent(intent);
+        }
+        if (intent != null) {
+            forwardIntentToNative(intent);
+        }
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onNewIntent(this, intent);
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        UnityPlayer.currentActivity = this;
+        nativeOnLifecycleEvent("onStart");
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onStart(this);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        UnityPlayer.currentActivity = this;
+        nativeSetActivity(this, getClassLoader());
+        super.onResume();
+        if (mUnityPlayer != null) {
+            mUnityPlayer.resume();
+        }
+        nativeOnLifecycleEvent("onResume");
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onResume(this);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        nativeOnLifecycleEvent("onPause");
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onPause(this);
+        }
+        if (mUnityPlayer != null) {
+            mUnityPlayer.pause();
+        }
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        nativeOnLifecycleEvent("onStop");
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onStop(this);
+        }
+        super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        nativeOnLifecycleEvent("onDestroy");
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onDestroy(this);
+        }
+        if (mUnityPlayer != null) {
+            mUnityPlayer.destroy();
+        }
+        if (UnityPlayer.currentActivity == this) {
+            UnityPlayer.currentActivity = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (mUnityPlayer != null) {
+            mUnityPlayer.windowFocusChanged(hasFocus);
+        }
+        nativeOnWindowFocusChanged(hasFocus);
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onWindowFocusChanged(this, hasFocus);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (mUnityPlayer != null) {
+            mUnityPlayer.configurationChanged(newConfig);
+        }
+        nativeOnLifecycleEvent("onConfigurationChanged");
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onConfigurationChanged(this, newConfig);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        nativeOnActivityResult(requestCode, resultCode, data);
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onActivityResult(this, requestCode, resultCode, data);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(
+            int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        IPermissionRequestCallbacks cb = sPermissionCallbacks.remove(requestCode);
+        if (cb != null && permissions != null && grantResults != null) {
+            int n = Math.min(permissions.length, grantResults.length);
+            for (int i = 0; i < n; i++) {
+                String perm = permissions[i];
+                if (grantResults[i] == PackageManager.PERMISSION_GRANTED) {
+                    cb.onPermissionGranted(perm);
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                        && !shouldShowRequestPermissionRationale(perm)) {
+                    cb.onPermissionDeniedAndDontAskAgain(perm);
+                } else {
+                    cb.onPermissionDenied(perm);
+                }
+            }
+        }
+        nativeOnRequestPermissionsResult(requestCode, permissions, grantResults);
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onRequestPermissionsResult(this, requestCode, permissions, grantResults);
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        if (mUnityPlayer != null) {
+            mUnityPlayer.lowMemory();
+        }
+        nativeOnLowMemory();
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onLowMemory(this);
+        }
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        nativeOnTrimMemory(level);
+        for (ActivityLifecycleListener l : sListeners) {
+            l.onTrimMemory(this, level);
+        }
+    }
+
+    @Override
+    public void onUnityPlayerUnloaded() {
+        moveTaskToBack(true);
+    }
+
+    @Override
+    public void onUnityPlayerQuitted() {
+        finish();
+    }
+
+    private void forwardIntentToNative(Intent intent) {
+        String action = intent.getAction();
+        Uri data = intent.getData();
+        nativeOnNewIntent(action != null ? action : "", data != null ? data.toString() : "");
+    }
+
+    private static native void nativeSetActivity(Activity activity, ClassLoader classLoader);
+    private static native void nativeOnLifecycleEvent(String event);
+    private static native void nativeOnNewIntent(String action, String dataUri);
+    private static native void nativeOnWindowFocusChanged(boolean hasFocus);
+    private static native void nativeOnActivityResult(int requestCode, int resultCode, Intent data);
+    private static native void nativeOnRequestPermissionsResult(
+            int requestCode, String[] permissions, int[] grantResults);
+    private static native void nativeOnLowMemory();
+    private static native void nativeOnTrimMemory(int level);
+}
+"#;
+
+const UNBOUND_PROXY_HANDLER_JAVA: &str = r#"package com.unbound.android;
+
+import android.app.Activity;
+import com.unity3d.player.UnityPlayer;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+
+/**
+ * Dynamic java.lang.reflect.InvocationHandler backing C# UnityEngine.AndroidJavaProxy.
+ *
+ * Creates real Java proxy objects for third-party SDK callback interfaces (AppsFlyer
+ * IAppsFlyerConversionData, AppLovin listeners, Google Play Billing, IPermissionRequestCallbacks)
+ * and trampolines method invocations through JNI into C# AndroidJavaProxy.Invoke(methodName, args).
+ */
+public final class UnboundProxyHandler implements InvocationHandler {
+    private static final Object[] EMPTY_ARGS = new Object[0];
+    private final long delegateHandle;
+
+    public UnboundProxyHandler(long delegateHandle) {
+        this.delegateHandle = delegateHandle;
+    }
+
+    public static Object newProxyInstance(long delegateHandle, Class<?> iface) {
+        if (iface == null) {
+            throw new IllegalArgumentException("UnboundProxyHandler: interface class is null");
+        }
+        return newProxyInstance(delegateHandle, new Class<?>[] { iface });
+    }
+
+    public static Object newProxyInstance(long delegateHandle, Class<?>[] interfaces) {
+        if (interfaces == null || interfaces.length == 0) {
+            throw new IllegalArgumentException("UnboundProxyHandler: interfaces array is empty");
+        }
+        ClassLoader loader = interfaces[0].getClassLoader();
+        if (loader == null) {
+            Activity act = UnityPlayer.currentActivity;
+            loader = act != null ? act.getClassLoader() : UnboundProxyHandler.class.getClassLoader();
+        }
+        return Proxy.newProxyInstance(loader, interfaces, new UnboundProxyHandler(delegateHandle));
+    }
+
+    @Override
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        String name = method.getName();
+        Object[] safeArgs = args != null ? args : EMPTY_ARGS;
+        Object result = nativeInvoke(delegateHandle, name, safeArgs);
+        if (result != null) {
+            return result;
+        }
+        // Safe defaults for java.lang.Object methods when C# proxy does not override them.
+        if ("toString".equals(name) && safeArgs.length == 0) {
+            return "UnboundProxyHandler@" + Long.toHexString(delegateHandle);
+        }
+        if ("hashCode".equals(name) && safeArgs.length == 0) {
+            return Long.hashCode(delegateHandle);
+        }
+        if ("equals".equals(name) && safeArgs.length == 1) {
+            return proxy == safeArgs[0];
+        }
+        return defaultReturnValue(method.getReturnType());
+    }
+
+    private static Object defaultReturnValue(Class<?> returnType) {
+        if (returnType == boolean.class) return Boolean.FALSE;
+        if (returnType == byte.class) return Byte.valueOf((byte) 0);
+        if (returnType == short.class) return Short.valueOf((short) 0);
+        if (returnType == int.class) return Integer.valueOf(0);
+        if (returnType == long.class) return Long.valueOf(0L);
+        if (returnType == float.class) return Float.valueOf(0f);
+        if (returnType == double.class) return Double.valueOf(0d);
+        if (returnType == char.class) return Character.valueOf('\0');
+        return null;
+    }
+
+    @Override
+    protected void finalize() throws Throwable {
+        try {
+            nativeRelease(delegateHandle);
+        } finally {
+            super.finalize();
+        }
+    }
+
+    private static native Object nativeInvoke(long delegateHandle, String methodName, Object[] args);
+    private static native void nativeRelease(long delegateHandle);
+}
+"#;
+
+// =============================================================================
+// Full Gradle Project Generation & Invocation (`.apk` + `.aab`)
+// =============================================================================
+
+pub struct GradleProjectConfig<'a> {
+    pub out_dir: &'a Path,
+    pub package_name: &'a str,
+    pub product_name: &'a str,
+    pub version_name: &'a str,
+    pub version_code: i32,
+    pub min_sdk: u32,
+    pub target_sdk: u32,
+    pub screen_orientation: &'a str,
+    pub is_game: bool,
+    pub abis: &'a [AndroidAbi],
+    pub toolchain: &'a AndroidToolchain,
+    pub res_stage: &'a Path,
+    pub java_stage: &'a Path,
+    pub lib_stage: &'a Path,
+    pub assets_stage: &'a Path,
+    pub plugins: &'a AndroidSdkPlugins,
+    pub signing: Option<GradleSigningConfig<'a>>,
+}
+
+pub struct GradleSigningConfig<'a> {
+    pub keystore: &'a Path,
+    pub keystore_pass: &'a str,
+    pub key_alias: &'a str,
+    pub key_pass: &'a str,
+}
+
+/// Generates a complete, standard Android Gradle project (root + `:app` + `:<androidlib>`
+/// subprojects + EDM4U repos & deps + `google-services.json` + signing config).
+pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
+    let out_dir = cfg.out_dir;
+    if out_dir.exists() {
+        fs::remove_dir_all(out_dir)?;
+    }
+    let app_dir = out_dir.join("app");
+    let app_main = app_dir.join("src/main");
+    fs::create_dir_all(&app_main)?;
+
+    // 1. `local.properties`
+    let sdk_escaped = cfg
+        .toolchain
+        .sdk_root
+        .to_string_lossy()
+        .replace('\\', "\\\\");
+    fs::write(
+        out_dir.join("local.properties"),
+        format!("sdk.dir={sdk_escaped}\n"),
+    )?;
+
+    // 2. `gradle.properties`
+    if let Some(props) = &cfg.plugins.gradle_template_properties {
+        let content = fs::read_to_string(props)?;
+        let content = substitute_unity_template_tokens(&content, cfg);
+        fs::write(out_dir.join("gradle.properties"), content)?;
+    } else {
+        fs::write(
+            out_dir.join("gradle.properties"),
+            "android.useAndroidX=true\nandroid.enableJetifier=true\norg.gradle.jvmargs=-Xmx2048m\n",
+        )?;
+    }
+
+    // 3. Generate `.androidlib` library subprojects
+    let mut subproject_names = Vec::new();
+    for lib in &cfg.plugins.androidlibs {
+        emit_androidlib_subproject(out_dir, lib, cfg)?;
+        subproject_names.push(lib.module_name.clone());
+    }
+
+    // 4. `settings.gradle`
+    let agp_version = detect_agp_version();
+    let kotlin_version = detect_kotlin_plugin_version();
+    let settings_gradle = generate_settings_gradle(cfg, &subproject_names)?;
+    fs::write(out_dir.join("settings.gradle"), settings_gradle)?;
+
+    // 5. Root `build.gradle`
+    let root_gradle = generate_root_build_gradle(cfg, &agp_version, &kotlin_version)?;
+    fs::write(out_dir.join("build.gradle"), root_gradle)?;
+
+    // 6. `:app` `build.gradle`
+    let app_gradle = generate_app_build_gradle(cfg, &subproject_names)?;
+    fs::write(app_dir.join("build.gradle"), app_gradle)?;
+
+    // 7. Optional `proguard-user.txt`
+    if let Some(pg) = &cfg.plugins.proguard_user {
+        fs::copy(pg, app_dir.join("proguard-user.txt"))?;
+    }
+
+    // 8. Merged `AndroidManifest.xml` (AGP 8 format: no `package="..."`, keep `${applicationId}`).
+    let merged_manifest = generate_merged_manifest_xml(&ManifestMergeOptions {
+        package_name: cfg.package_name,
+        version_name: cfg.version_name,
+        version_code: cfg.version_code,
+        min_sdk: cfg.min_sdk,
+        target_sdk: cfg.target_sdk,
+        screen_orientation: cfg.screen_orientation,
+        is_game: cfg.is_game,
+        for_gradle_agp8: true,
+        plugin_manifests: &cfg.plugins.project_manifests,
+    })?;
+    fs::write(app_main.join("AndroidManifest.xml"), merged_manifest)?;
+
+    // 9. Resources (`res/values/strings.xml`, `res/values/googleservices.xml`, project `res/`)
+    copy_dir_recursive(cfg.res_stage, &app_main.join("res"))?;
+    for proj_res in &cfg.plugins.project_res_dirs {
+        copy_dir_recursive(proj_res, &app_main.join("res"))?;
+    }
+    if let Some(gs_json) = &cfg.plugins.google_services_json {
+        fs::copy(gs_json, app_dir.join("google-services.json"))?;
+        let user_applies_gms = cfg
+            .plugins
+            .main_template_gradle
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .is_some_and(|t| t.contains("com.google.gms.google-services"));
+        if !user_applies_gms {
+            let gs_xml = generate_google_services_xml(gs_json, cfg.package_name)?;
+            let values_dir = app_main.join("res/values");
+            fs::create_dir_all(&values_dir)?;
+            fs::write(values_dir.join("googleservices.xml"), gs_xml)?;
+        }
+    }
+
+    // 10. Java / Kotlin sources (`com.unity3d.player.*`, `UnboundProxyHandler`, project `.java`/`.kt`)
+    copy_dir_recursive(cfg.java_stage, &app_main.join("java"))?;
+    for kt in &cfg.plugins.kotlin_sources {
+        copy_jvm_source_with_package_layout(kt, &app_main.join("java"))?;
+    }
+
+    // 11. Native `.so` libraries (`jniLibs/<abi>/*.so`) and APK `assets/`
+    copy_dir_recursive(cfg.lib_stage, &app_main.join("jniLibs"))?;
+    copy_dir_recursive(cfg.assets_stage, &app_main.join("assets"))?;
+    for proj_assets in &cfg.plugins.project_asset_dirs {
+        copy_dir_recursive(proj_assets, &app_main.join("assets"))?;
+    }
+
+    // 12. Standalone `.jar` and raw `.aar` files -> `app/libs/` (full AGP AAR resolution!)
+    if !cfg.plugins.direct_jars.is_empty() || !cfg.plugins.aars.is_empty() {
+        let libs_out = app_dir.join("libs");
+        fs::create_dir_all(&libs_out)?;
+        for jar in &cfg.plugins.direct_jars {
+            if let Some(name) = jar.file_name() {
+                fs::copy(jar, libs_out.join(name))?;
+            }
+        }
+        for aar in &cfg.plugins.aars {
+            if let Some(name) = aar.file_name() {
+                fs::copy(aar, libs_out.join(name))?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn emit_androidlib_subproject(
+    gradle_root: &Path,
+    lib: &AndroidLibModule,
+    cfg: &GradleProjectConfig<'_>,
+) -> Result<()> {
+    let mod_dir = gradle_root.join(&lib.module_name);
+    let main_dir = mod_dir.join("src/main");
+    fs::create_dir_all(&main_dir)?;
+
+    // Copy manifest (stripping `package="..."` for AGP 8).
+    if let Some(manifest) = &lib.manifest {
+        let xml = fs::read_to_string(manifest)?;
+        let cleaned = strip_manifest_package_attr(&xml);
+        fs::write(main_dir.join("AndroidManifest.xml"), cleaned)?;
+    } else {
+        fs::write(
+            main_dir.join("AndroidManifest.xml"),
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n",
+        )?;
+    }
+
+    if let Some(res) = &lib.res_dir {
+        copy_dir_recursive(res, &main_dir.join("res"))?;
+    }
+    if let Some(assets) = &lib.assets_dir {
+        copy_dir_recursive(assets, &main_dir.join("assets"))?;
+    }
+    for java_src in &lib.java_sources {
+        copy_jvm_source_with_package_layout(java_src, &main_dir.join("java"))?;
+    }
+    for kt_src in &lib.kotlin_sources {
+        copy_jvm_source_with_package_layout(kt_src, &main_dir.join("java"))?;
+    }
+    if !lib.jars.is_empty() || !lib.aars.is_empty() {
+        let libs_out = mod_dir.join("libs");
+        fs::create_dir_all(&libs_out)?;
+        for jar in &lib.jars {
+            if let Some(name) = jar.file_name() {
+                fs::copy(jar, libs_out.join(name))?;
+            }
+        }
+        for aar in &lib.aars {
+            if let Some(name) = aar.file_name() {
+                fs::copy(aar, libs_out.join(name))?;
+            }
+        }
+    }
+    for (abi, sos) in &lib.native_libs {
+        let jni_abi = main_dir.join("jniLibs").join(abi);
+        fs::create_dir_all(&jni_abi)?;
+        for so in sos {
+            if let Some(name) = so.file_name() {
+                fs::copy(so, jni_abi.join(name))?;
+            }
+        }
+    }
+
+    let kotlin_plugin = if !lib.kotlin_sources.is_empty() {
+        "    id 'org.jetbrains.kotlin.android'\n"
+    } else {
+        ""
+    };
+    let build_gradle = format!(
+        r#"plugins {{
+    id 'com.android.library'
+{kotlin_plugin}}}
+
+android {{
+    namespace "{namespace}"
+    compileSdk {target_sdk}
+
+    defaultConfig {{
+        minSdk {min_sdk}
+    }}
+
+    compileOptions {{
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }}
+}}
+
+dependencies {{
+    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])
+}}
+"#,
+        namespace = lib.namespace,
+        target_sdk = cfg.target_sdk,
+        min_sdk = cfg.min_sdk,
+    );
+    fs::write(mod_dir.join("build.gradle"), build_gradle)?;
+    Ok(())
+}
+
+fn generate_settings_gradle(
+    cfg: &GradleProjectConfig<'_>,
+    subprojects: &[String],
+) -> Result<String> {
+    if let Some(tpl) = &cfg.plugins.settings_template_gradle {
+        let content = fs::read_to_string(tpl)?;
+        return Ok(substitute_unity_template_tokens(&content, cfg));
+    }
+
+    let mut extra_repos = String::new();
+    for repo in &cfg.plugins.edm.repositories {
+        extra_repos.push_str(&format!(
+            "        maven {{ url \"{}\" }}\n",
+            groovy_escape(repo)
+        ));
+    }
+    let mut includes = String::from("include ':app'\n");
+    for sub in subprojects {
+        includes.push_str(&format!("include ':{sub}'\n"));
+    }
+
+    Ok(format!(
+        r#"pluginManagement {{
+    repositories {{
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }}
+}}
+
+dependencyResolutionManagement {{
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {{
+        google()
+        mavenCentral()
+        flatDir {{
+            dirs "${{rootDir}}/app/libs"
+        }}
+{extra_repos}    }}
+}}
+
+rootProject.name = "{product_name}"
+{includes}"#,
+        product_name = groovy_escape(cfg.product_name),
+    ))
+}
+
+fn generate_root_build_gradle(
+    cfg: &GradleProjectConfig<'_>,
+    agp_version: &str,
+    kotlin_version: &str,
+) -> Result<String> {
+    if let Some(tpl) = &cfg.plugins.base_project_template_gradle {
+        let content = fs::read_to_string(tpl)?;
+        return Ok(substitute_unity_template_tokens(&content, cfg));
+    }
+    let mut plugins_block =
+        format!("    id 'com.android.application' version '{agp_version}' apply false\n");
+    if !cfg.plugins.androidlibs.is_empty() {
+        plugins_block.push_str(&format!(
+            "    id 'com.android.library' version '{agp_version}' apply false\n"
+        ));
+    }
+    if cfg.plugins.has_kotlin() {
+        plugins_block.push_str(&format!(
+            "    id 'org.jetbrains.kotlin.android' version '{kotlin_version}' apply false\n"
+        ));
+    }
+    Ok(format!("plugins {{\n{plugins_block}}}\n"))
+}
+
+fn generate_app_build_gradle(
+    cfg: &GradleProjectConfig<'_>,
+    subprojects: &[String],
+) -> Result<String> {
+    if let Some(tpl) = &cfg.plugins.main_template_gradle {
+        let content = fs::read_to_string(tpl)?;
+        return Ok(substitute_unity_template_tokens(&content, cfg));
+    }
+
+    let kotlin_plugin = if cfg.plugins.has_kotlin() {
+        "    id 'org.jetbrains.kotlin.android'\n"
+    } else {
+        ""
+    };
+    let abi_filters = cfg
+        .abis
+        .iter()
+        .map(|a| format!("\"{}\"", a.android_name()))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let signing_block = if let Some(s) = &cfg.signing {
+        format!(
+            r#"
+    signingConfigs {{
+        unbound {{
+            storeFile file("{ks}")
+            storePassword "{ks_pass}"
+            keyAlias "{alias}"
+            keyPassword "{key_pass}"
+        }}
+    }}"#,
+            ks = groovy_escape(&s.keystore.to_string_lossy()),
+            ks_pass = groovy_escape(s.keystore_pass),
+            alias = groovy_escape(s.key_alias),
+            key_pass = groovy_escape(s.key_pass),
+        )
+    } else {
+        String::new()
+    };
+
+    let signing_ref = if cfg.signing.is_some() {
+        "signingConfig signingConfigs.unbound"
+    } else {
+        ""
+    };
+
+    let proguard_line = if cfg.plugins.proguard_user.is_some() {
+        "proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-user.txt'"
+    } else {
+        ""
+    };
+
+    let mut deps =
+        String::from("    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])\n");
+    for sub in subprojects {
+        deps.push_str(&format!("    implementation project(':{sub}')\n"));
+    }
+    for pkg in cfg.plugins.edm.packages.values() {
+        if pkg.exclusions.is_empty() {
+            deps.push_str(&format!(
+                "    implementation(\"{}\")\n",
+                groovy_escape(&pkg.coordinate())
+            ));
+        } else {
+            deps.push_str(&format!(
+                "    implementation(\"{}\") {{\n",
+                groovy_escape(&pkg.coordinate())
+            ));
+            for ex in &pkg.exclusions {
+                match (&ex.group, &ex.module) {
+                    (Some(g), Some(m)) => {
+                        deps.push_str(&format!(
+                            "        exclude group: '{}', module: '{}'\n",
+                            groovy_escape(g),
+                            groovy_escape(m)
+                        ));
+                    }
+                    (Some(g), None) => {
+                        deps.push_str(&format!("        exclude group: '{}'\n", groovy_escape(g)));
+                    }
+                    (None, Some(m)) => {
+                        deps.push_str(&format!("        exclude module: '{}'\n", groovy_escape(m)));
+                    }
+                    (None, None) => {}
+                }
+            }
+            deps.push_str("    }\n");
+        }
+    }
+
+    Ok(format!(
+        r#"plugins {{
+    id 'com.android.application'
+{kotlin_plugin}}}
+
+android {{
+    namespace "{package_name}"
+    compileSdk {target_sdk}
+
+    defaultConfig {{
+        applicationId "{package_name}"
+        minSdk {min_sdk}
+        targetSdk {target_sdk}
+        versionCode {version_code}
+        versionName "{version_name}"
+        ndk {{
+            abiFilters {abi_filters}
+        }}
+    }}
+
+    compileOptions {{
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }}
+
+    packaging {{
+        jniLibs {{
+            useLegacyPackaging = true
+        }}
+    }}
+{signing_block}
+    buildTypes {{
+        debug {{
+            {signing_ref}
+        }}
+        release {{
+            minifyEnabled false
+            {signing_ref}
+            {proguard_line}
+        }}
+    }}
+
+    lint {{
+        abortOnError false
+        checkReleaseBuilds false
+    }}
+}}
+
+dependencies {{
+{deps}}}
+"#,
+        package_name = groovy_escape(cfg.package_name),
+        target_sdk = cfg.target_sdk,
+        min_sdk = cfg.min_sdk,
+        version_code = cfg.version_code,
+        version_name = groovy_escape(cfg.version_name),
+    ))
+}
+
+fn substitute_unity_template_tokens(template: &str, cfg: &GradleProjectConfig<'_>) -> String {
+    let mut deps_block = String::new();
+    for pkg in cfg.plugins.edm.packages.values() {
+        deps_block.push_str(&format!(
+            "    implementation(\"{}\")\n",
+            groovy_escape(&pkg.coordinate())
+        ));
+    }
+    let mut repos_block = String::new();
+    for repo in &cfg.plugins.edm.repositories {
+        repos_block.push_str(&format!(
+            "        maven {{ url \"{}\" }}\n",
+            groovy_escape(repo)
+        ));
+    }
+    template
+        .replace("**APPLICATIONID**", cfg.package_name)
+        .replace("**MINSDKVERSION**", &cfg.min_sdk.to_string())
+        .replace("**TARGETSDKVERSION**", &cfg.target_sdk.to_string())
+        .replace("**COMPILESDKVERSION**", &cfg.target_sdk.to_string())
+        .replace("**VERSIONCODE**", &cfg.version_code.to_string())
+        .replace("**VERSIONNAME**", cfg.version_name)
+        .replace("**DEPS**", &deps_block)
+        .replace("**REPOSITORIES**", &repos_block)
+        .replace("**INCLUDES**", "")
+        .replace("**ADDITIONAL_PROPERTIES**", "")
+}
+
+/// Runs Gradle (`assembleRelease`/`assembleDebug` or `bundleRelease`/`bundleDebug`) on the
+/// generated Gradle project and copies the resulting `.apk` or `.aab` to `out_path`.
+pub fn invoke_gradle_build(
+    gradle_dir: &Path,
+    toolchain: &AndroidToolchain,
+    release: bool,
+    build_aab: bool,
+    out_path: &Path,
+) -> Result<()> {
+    let gradle_bin = toolchain
+        .gradle
+        .clone()
+        .or_else(find_gradle_executable)
+        .ok_or_else(|| {
+            anyhow!(
+                "Gradle executable not found. Install Gradle, set GRADLE_HOME/UNBOUND_GRADLE, \
+                 or use a machine with a cached Gradle distribution in ~/.gradle/wrapper/dists."
+            )
+        })?;
+
+    let variant = if release { "Release" } else { "Debug" };
+    let task = if build_aab {
+        format!(":app:bundle{variant}")
+    } else {
+        format!(":app:assemble{variant}")
+    };
+
+    println!("Running Gradle ({}) task {task}...", gradle_bin.display());
+
+    let mut cmd = Command::new(&gradle_bin);
+    cmd.current_dir(gradle_dir)
+        .args([&task, "--no-daemon", "--console=plain"])
+        .env("ANDROID_HOME", &toolchain.sdk_root)
+        .env("ANDROID_SDK_ROOT", &toolchain.sdk_root);
+    if let Some(java_home) = resolve_java_home_for_gradle(toolchain.java_home.as_deref()) {
+        cmd.env("JAVA_HOME", java_home);
+    }
+
+    let output = cmd
+        .output()
+        .with_context(|| format!("invoking Gradle at {}", gradle_bin.display()))?;
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "Gradle {task} failed (exit {:?}):\n{stdout}{stderr}",
+            output.status.code()
+        );
+    }
+
+    let variant_dir = if release { "release" } else { "debug" };
+    let search_dir = if build_aab {
+        gradle_dir
+            .join("app/build/outputs/bundle")
+            .join(variant_dir)
+    } else {
+        gradle_dir.join("app/build/outputs/apk").join(variant_dir)
+    };
+    let wanted_ext = if build_aab { "aab" } else { "apk" };
+
+    let built = find_built_artifact(&search_dir, wanted_ext).ok_or_else(|| {
+        anyhow!(
+            "Gradle {task} succeeded but no .{wanted_ext} artifact was found under {}",
+            search_dir.display()
+        )
+    })?;
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(&built, out_path)
+        .with_context(|| format!("copying {} -> {}", built.display(), out_path.display()))?;
+
+    // Verify signed APK with `apksigner verify`.
+    if !build_aab {
+        let mut verify = Command::new(&toolchain.apksigner);
+        verify.arg("verify").arg(out_path);
+        if let Some(java_home) = resolve_java_home_for_gradle(toolchain.java_home.as_deref()) {
+            verify.env("JAVA_HOME", java_home);
+        }
+        let vout = verify.output().context("invoking apksigner verify")?;
+        if !vout.status.success() {
+            let stdout = String::from_utf8_lossy(&vout.stdout);
+            let stderr = String::from_utf8_lossy(&vout.stderr);
+            bail!(
+                "apksigner verify failed for Gradle APK {}:\n{stdout}{stderr}",
+                out_path.display()
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn find_built_artifact(dir: &Path, ext: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.path().to_path_buf())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        })
+        .collect();
+    candidates.sort();
+    // Prefer signed (`!unsigned`) over unsigned if both exist.
+    candidates
+        .iter()
+        .find(|p| {
+            !p.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .contains("unsigned")
+        })
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
+// =============================================================================
+// Minimal XML & String Utilities (Zero Extra Crate Dependencies)
+// =============================================================================
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn groovy_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn indent_xml(xml: &str, prefix: &str) -> String {
+    xml.lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{prefix}{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn strip_xml_comments(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        match rest[start + 4..].find("-->") {
+            Some(end) => rest = &rest[start + 4 + end + 3..],
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn opening_tag_slice(element_xml: &str) -> &str {
+    match element_xml.find('>') {
+        Some(idx) => &element_xml[..=idx],
+        None => element_xml,
+    }
+}
+
+fn strip_outer_tag(element_xml: &str) -> String {
+    let trimmed = element_xml.trim();
+    let Some(open_end) = trimmed.find('>') else {
+        return String::new();
+    };
+    if trimmed[..open_end].ends_with('/') {
+        return String::new();
+    }
+    let Some(close_start) = trimmed.rfind("</") else {
+        return String::new();
+    };
+    if close_start <= open_end {
+        return String::new();
+    }
+    trimmed[open_end + 1..close_start].to_string()
+}
+
+fn inner_xml_text(element_xml: &str) -> String {
+    strip_outer_tag(element_xml)
+}
+
+fn extract_first_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let els = extract_xml_elements(xml, tag);
+    els.first()
+        .map(|e| inner_xml_text(e).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_xml_attr(tag_header: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag_header.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if (i == 0 || bytes[i - 1].is_ascii_whitespace()) && tag_header[i..].starts_with(attr_name)
+        {
+            let mut j = i + attr_name.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let quote = bytes[j];
+                    j += 1;
+                    let val_start = j;
+                    while j < bytes.len() && bytes[j] != quote {
+                        j += 1;
+                    }
+                    return Some(tag_header[val_start..j].to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts all top-level occurrences of `<tag .../>` or `<tag ...>...</tag>` from `xml`.
+fn extract_xml_elements(xml: &str, tag: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let mut pos = 0;
+    while let Some(rel) = xml[pos..].find(&open_pat) {
+        let start = pos + rel;
+        let after_name = start + open_pat.len();
+        let next_ch = xml[after_name..].chars().next();
+        if !matches!(next_ch, Some(' ' | '\t' | '\r' | '\n' | '/' | '>')) {
+            pos = after_name;
+            continue;
+        }
+        let Some(tag_close_rel) = find_tag_end(&xml[start..]) else {
+            break;
+        };
+        let open_end = start + tag_close_rel;
+        if xml[start..open_end].trim_end().ends_with('/') {
+            results.push(xml[start..=open_end].to_string());
+            pos = open_end + 1;
+            continue;
+        }
+        // Match nested tags of the same name.
+        let mut depth = 1usize;
+        let mut scan = open_end + 1;
+        while depth > 0 && scan < xml.len() {
+            let next_open = xml[scan..].find(&open_pat).and_then(|o| {
+                let abs = scan + o;
+                let ch = xml[abs + open_pat.len()..].chars().next();
+                matches!(ch, Some(' ' | '\t' | '\r' | '\n' | '/' | '>')).then_some(abs)
+            });
+            let next_close = xml[scan..].find(&close_pat).map(|c| scan + c);
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    if let Some(e) = find_tag_end(&xml[o..]) {
+                        if !xml[o..o + e].trim_end().ends_with('/') {
+                            depth += 1;
+                        }
+                        scan = o + e + 1;
+                    } else {
+                        break;
+                    }
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    scan = c + close_pat.len();
+                }
+                _ => break,
+            }
+        }
+        if depth == 0 {
+            results.push(xml[start..scan].to_string());
+            pos = scan;
+        } else {
+            pos = open_end + 1;
+        }
+    }
+    results
+}
+
+struct XmlChild {
+    tag: String,
+    raw: String,
+}
+
+/// Extracts direct child XML elements inside an element body (used for `<application>`).
+fn extract_direct_child_elements(inner: &str) -> Vec<XmlChild> {
+    let mut children = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = inner[i..].find('<') else {
+            break;
+        };
+        let start = i + rel;
+        if inner[start..].starts_with("</")
+            || inner[start..].starts_with("<?")
+            || inner[start..].starts_with("<!")
+        {
+            match find_tag_end(&inner[start..]) {
+                Some(e) => {
+                    i = start + e + 1;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        // Parse tag name
+        let name_start = start + 1;
+        let mut name_end = name_start;
+        while name_end < bytes.len()
+            && !bytes[name_end].is_ascii_whitespace()
+            && bytes[name_end] != b'/'
+            && bytes[name_end] != b'>'
+        {
+            name_end += 1;
+        }
+        let tag = inner[name_start..name_end].to_string();
+        let Some(open_end_rel) = find_tag_end(&inner[start..]) else {
+            break;
+        };
+        let open_end = start + open_end_rel;
+        if inner[start..open_end].trim_end().ends_with('/') {
+            children.push(XmlChild {
+                tag,
+                raw: inner[start..=open_end].to_string(),
+            });
+            i = open_end + 1;
+            continue;
+        }
+        // Scan until matching closing `</tag>`
+        let close_pat = format!("</{tag}>");
+        let open_pat = format!("<{tag}");
+        let mut depth = 1usize;
+        let mut scan = open_end + 1;
+        while depth > 0 && scan < inner.len() {
+            let next_open = inner[scan..].find(&open_pat).and_then(|o| {
+                let abs = scan + o;
+                let ch = inner[abs + open_pat.len()..].chars().next();
+                matches!(ch, Some(' ' | '\t' | '\r' | '\n' | '/' | '>')).then_some(abs)
+            });
+            let next_close = inner[scan..].find(&close_pat).map(|c| scan + c);
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    if let Some(e) = find_tag_end(&inner[o..]) {
+                        if !inner[o..o + e].trim_end().ends_with('/') {
+                            depth += 1;
+                        }
+                        scan = o + e + 1;
+                    } else {
+                        break;
+                    }
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    scan = c + close_pat.len();
+                }
+                _ => break,
+            }
+        }
+        if depth == 0 {
+            children.push(XmlChild {
+                tag,
+                raw: inner[start..scan].to_string(),
+            });
+            i = scan;
+        } else {
+            i = open_end + 1;
+        }
+    }
+    children
+}
+
+fn find_tag_end(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match in_quote {
+            Some(q) if b == q => in_quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => in_quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+        let rel = entry.path().strip_prefix(src)?;
+        let target = dst.join(rel);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&target)?;
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+// =============================================================================
+// Unit Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edm4u_xml_parses_repos_packages_exclusions_and_dedupes() {
+        let xml = r#"
+        <dependencies>
+          <androidPackages>
+            <repositories>
+              <repository>https://maven.google.com</repository>
+              <repository>Assets/GeneratedLocalRepo/Firebase/m2repository</repository>
+            </repositories>
+            <androidPackage spec="com.google.firebase:firebase-analytics:22.0.0">
+              <repositories>
+                <repository>https://artifacts.applovin.com/android</repository>
+              </repositories>
+              <exclude>
+                <group>com.android.support</group>
+                <module>support-v4</module>
+              </exclude>
+            </androidPackage>
+            <androidPackage spec="com.google.firebase:firebase-analytics:[22.1.2]" />
+            <androidPackage spec="com.appsflyer:af-android-sdk:6.15.0" />
+          </androidPackages>
+        </dependencies>
+        "#;
+        let project_root = Path::new("/tmp/test-unity-proj");
+        let mut res = EdmResolution::default();
+        parse_edm4u_xml_into(xml, project_root, &mut res).unwrap();
+
+        assert!(res.repositories.contains("https://maven.google.com"));
+        assert!(
+            res.repositories
+                .contains("https://artifacts.applovin.com/android")
+        );
+        assert!(res.repositories.iter().any(|r| {
+            r.starts_with("file://")
+                && r.ends_with("Assets/GeneratedLocalRepo/Firebase/m2repository")
+        }));
+
+        let fb = res
+            .packages
+            .get("com.google.firebase:firebase-analytics")
+            .expect("firebase package");
+        assert_eq!(fb.version, "22.1.2");
+        assert!(fb.exclusions.contains(&EdmExclusion {
+            group: Some("com.android.support".into()),
+            module: Some("support-v4".into()),
+        }));
+        let af = res
+            .packages
+            .get("com.appsflyer:af-android-sdk")
+            .expect("appsflyer package");
+        assert_eq!(af.version, "6.15.0");
+    }
+
+    #[test]
+    fn google_services_json_generates_firebase_values_xml() {
+        let sample = r#"{
+            "project_info": {
+                "project_number": "1234567890",
+                "firebase_url": "https://demo-app.firebaseio.com",
+                "project_id": "demo-app-id",
+                "storage_bucket": "demo-app.appspot.com"
+            },
+            "client": [
+                {
+                    "client_info": {
+                        "mobilesdk_app_id": "1:1234567890:android:abcdef123456",
+                        "android_client_info": {
+                            "package_name": "com.example.other"
+                        }
+                    },
+                    "api_key": [{ "current_key": "OTHER_KEY" }]
+                },
+                {
+                    "client_info": {
+                        "mobilesdk_app_id": "1:1234567890:android:999999888888",
+                        "android_client_info": {
+                            "package_name": "com.example.sdkcompat"
+                        }
+                    },
+                    "oauth_client": [
+                        { "client_id": "web-client-123.apps.googleusercontent.com", "client_type": 3 }
+                    ],
+                    "api_key": [{ "current_key": "AIzaSyTestApiKey&1" }]
+                }
+            ]
+        }"#;
+        let xml = generate_google_services_xml_from_str(sample, "com.example.sdkcompat").unwrap();
+        assert!(xml.contains(
+            "<string name=\"google_app_id\" translatable=\"false\">1:1234567890:android:999999888888</string>"
+        ));
+        assert!(xml.contains(
+            "<string name=\"gcm_defaultSenderId\" translatable=\"false\">1234567890</string>"
+        ));
+        assert!(
+            xml.contains("<string name=\"project_id\" translatable=\"false\">demo-app-id</string>")
+        );
+        assert!(xml.contains(
+            "<string name=\"google_api_key\" translatable=\"false\">AIzaSyTestApiKey&amp;1</string>"
+        ));
+        assert!(xml.contains(
+            "<string name=\"default_web_client_id\" translatable=\"false\">web-client-123.apps.googleusercontent.com</string>"
+        ));
+    }
+
+    #[test]
+    fn manifest_merger_handles_multiline_providers_deeplinks_and_placeholders() {
+        let sdk_manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.sdk">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+        </intent>
+    </queries>
+    <application>
+        <meta-data android:name="applovin.sdk.key" android:value="TEST_KEY" />
+        <provider
+            android:name="com.example.MockInitProvider"
+            android:authorities="${applicationId}.mockinitprovider"
+            android:exported="false">
+            <meta-data android:name="init.mode" android:value="auto" />
+        </provider>
+        <activity android:name="com.example.DeepLinkActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="myapp" android:host="open" />
+            </intent-filter>
+        </activity>
+        <receiver android:name="com.example.InstallReceiver" android:exported="true" />
+        <service android:name="com.example.PushService" android:exported="false" />
+    </application>
+</manifest>
+"#;
+        let direct_opts = ManifestMergeOptions {
+            package_name: "com.studio.demo",
+            version_name: "1.2.3",
+            version_code: 42,
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            for_gradle_agp8: false,
+            plugin_manifests: &[],
+        };
+        let direct = merge_manifest_strings(&direct_opts, &[sdk_manifest.to_string()]).unwrap();
+        assert!(direct.contains("android:authorities=\"com.studio.demo.mockinitprovider\""));
+        assert!(direct.contains("<queries>"));
+        assert!(direct.contains("com.example.DeepLinkActivity"));
+        assert!(direct.contains("android:scheme=\"myapp\""));
+        assert!(direct.contains("com.example.InstallReceiver"));
+        assert!(direct.contains("com.example.PushService"));
+        assert!(direct.contains("applovin.sdk.key"));
+        assert!(direct.contains("package=\"com.studio.demo\""));
+
+        let gradle_opts = ManifestMergeOptions {
+            for_gradle_agp8: true,
+            ..direct_opts
+        };
+        let gradle = merge_manifest_strings(&gradle_opts, &[sdk_manifest.to_string()]).unwrap();
+        assert!(gradle.contains("android:authorities=\"${applicationId}.mockinitprovider\""));
+        assert!(!gradle.contains("package=\"com.studio.demo\""));
+        assert!(!gradle.contains("<uses-sdk"));
+    }
+
+    #[test]
+    fn strip_manifest_package_attr_removes_only_package() {
+        let xml = "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n    package=\"com.example.lib\">\n    <application />\n</manifest>";
+        assert_eq!(
+            extract_manifest_package(xml).as_deref(),
+            Some("com.example.lib")
+        );
+        let stripped = strip_manifest_package_attr(xml);
+        assert!(!stripped.contains("package="));
+        assert!(stripped.contains("xmlns:android="));
+    }
+
+    #[test]
+    fn plugin_importer_meta_filters_android_abi_and_preload() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-android-meta-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let plugins_dir = dir.join("Assets/Plugins/Android");
+        fs::create_dir_all(&plugins_dir).unwrap();
+
+        let arm64_so = plugins_dir.join("libcustom_arm64.so");
+        fs::write(&arm64_so, b"\x7fELF").unwrap();
+        fs::write(
+            plugins_dir.join("libcustom_arm64.so.meta"),
+            r#"fileFormatVersion: 2
+guid: 11111111111111111111111111111111
+PluginImporter:
+  isPreloaded: 1
+  platformData:
+    Any:
+      enabled: 0
+    Android:
+      enabled: 1
+      settings:
+        CPU: ARM64
+"#,
+        )
+        .unwrap();
+
+        let disabled_so = plugins_dir.join("libdisabled.so");
+        fs::write(&disabled_so, b"\x7fELF").unwrap();
+        fs::write(
+            plugins_dir.join("libdisabled.so.meta"),
+            r#"fileFormatVersion: 2
+guid: 22222222222222222222222222222222
+PluginImporter:
+  isPreloaded: 0
+  platformData:
+    Any:
+      enabled: 0
+    Android:
+      enabled: 0
+      settings:
+        CPU: ARM64
+"#,
+        )
+        .unwrap();
+
+        let armv7_so = plugins_dir.join("libarmv7.so");
+        fs::write(&armv7_so, b"\x7fELF").unwrap();
+        fs::write(
+            plugins_dir.join("libarmv7.so.meta"),
+            r#"fileFormatVersion: 2
+guid: 33333333333333333333333333333333
+PluginImporter:
+  isPreloaded: 0
+  platformData:
+    Any:
+      enabled: 0
+    Android:
+      enabled: 1
+      settings:
+        CPU: ARMv7
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            inspect_native_so_for_android(&dir, &arm64_so),
+            Some(("arm64-v8a", true))
+        );
+        assert_eq!(inspect_native_so_for_android(&dir, &disabled_so), None);
+        assert_eq!(
+            inspect_native_so_for_android(&dir, &armv7_so),
+            Some(("armeabi-v7a", false))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn androidlib_collection_discovers_namespace_manifest_and_sources() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-androidlib-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let lib_dir = dir.join("Assets/Plugins/Android/MockFirebase.androidlib");
+        fs::create_dir_all(lib_dir.join("res/values")).unwrap();
+        fs::create_dir_all(lib_dir.join("libs/arm64-v8a")).unwrap();
+        fs::write(
+            lib_dir.join("AndroidManifest.xml"),
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.mock.firebase">
+    <application>
+        <provider android:name="com.mock.firebase.InitProvider"
+            android:authorities="${applicationId}.mockfirebaseinitprovider"
+            android:exported="false" />
+    </application>
+</manifest>"#,
+        )
+        .unwrap();
+        fs::write(
+            lib_dir.join("res/values/mock.xml"),
+            "<resources><string name=\"mock_key\">ok</string></resources>",
+        )
+        .unwrap();
+        fs::write(lib_dir.join("libs/arm64-v8a/libfbmock.so"), b"\x7fELF").unwrap();
+
+        let wanted: BTreeSet<&str> = ["arm64-v8a"].into_iter().collect();
+        let lib = collect_androidlib_module(&dir, &lib_dir, &wanted, &dir.join("tmp"), 0).unwrap();
+        assert_eq!(lib.namespace, "com.mock.firebase");
+        assert!(lib.manifest.is_some());
+        assert!(lib.res_dir.is_some());
+        assert_eq!(lib.native_libs.get("arm64-v8a").map(Vec::len), Some(1));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

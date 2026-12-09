@@ -1,5 +1,6 @@
 //! `unbound`: run a Unity project from its sources.
 mod build_android;
+mod build_android_gradle;
 mod commands;
 mod declarations;
 mod doctor;
@@ -343,6 +344,12 @@ enum BuildCommand {
         /// Also export a standard Android Gradle project into this directory.
         #[arg(long)]
         export_gradle: Option<PathBuf>,
+        /// Force Gradle build mode (also auto-enabled for .aar, .androidlib, EDM4U, google-services.json, or Gradle templates).
+        #[arg(long)]
+        gradle: bool,
+        /// Build a signed Android App Bundle (.aab) via Gradle (also auto-detected from `--out *.aab`).
+        #[arg(long)]
+        aab: bool,
         /// Keystore file for signing (auto-generates a debug keystore if omitted).
         #[arg(long)]
         keystore: Option<PathBuf>,
@@ -549,6 +556,8 @@ fn main() -> anyhow::Result<()> {
                 package_name,
                 skip_scripts,
                 export_gradle,
+                gradle,
+                aab,
                 keystore,
                 keystore_pass,
                 key_alias,
@@ -563,6 +572,8 @@ fn main() -> anyhow::Result<()> {
                 package_name,
                 skip_scripts,
                 export_gradle,
+                gradle,
+                aab,
                 keystore,
                 keystore_pass,
                 key_alias,

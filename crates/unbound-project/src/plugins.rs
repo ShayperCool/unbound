@@ -190,6 +190,17 @@ impl Plugin {
     fn editor_setting(&self, key: &str) -> Option<String> {
         self.platform_setting("Editor", key)
     }
+
+    /// A setting of the Android platform (`CPU`, etc.).
+    pub fn android_setting(&self, key: &str) -> Option<String> {
+        self.platform_setting("Android", key)
+    }
+
+    /// The target Android CPU architecture declared in `PluginImporter` (`ARM64`, `ARMv7`,
+    /// `x86_64`, `x86`, etc.), if set.
+    pub fn android_cpu(&self) -> Option<String> {
+        self.android_setting("CPU")
+    }
 }
 
 /// Reads a DLL's `.meta`; `None` when it is not a managed assembly. A DLL without a `.meta` yet

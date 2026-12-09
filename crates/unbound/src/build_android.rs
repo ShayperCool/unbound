@@ -7,6 +7,9 @@
 //! templates), cross-compiles `crates/unbound-android` into `lib/<abi>/libunbound.so`, compiles
 //! the `com.unity3d.player.{UnityPlayer,UnityPlayerActivity}` compatibility shim into
 //! `classes.dex`, and packages, aligns, signs, and verifies the resulting `.apk`.
+use crate::build_android_gradle::{
+    self, GradleProjectConfig, GradleSigningConfig, ManifestMergeOptions,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +37,8 @@ pub struct AndroidBuildArgs {
     pub package_name: Option<String>,
     pub skip_scripts: bool,
     pub export_gradle: Option<PathBuf>,
+    pub gradle: bool,
+    pub aab: bool,
     pub keystore: Option<PathBuf>,
     pub keystore_pass: Option<String>,
     pub key_alias: Option<String>,
@@ -119,6 +124,7 @@ pub struct AndroidToolchain {
     pub java: PathBuf,
     pub keytool: PathBuf,
     pub java_home: Option<PathBuf>,
+    #[allow(dead_code)]
     pub bundletool_jar: Option<PathBuf>,
     #[allow(dead_code)]
     pub gradle: Option<PathBuf>,
@@ -423,22 +429,7 @@ fn find_bundletool() -> Option<PathBuf> {
 }
 
 fn find_gradle() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("GRADLE_HOME") {
-        let g = PathBuf::from(h).join("bin").join(bat_or_plain("gradle"));
-        if g.is_file() {
-            return Some(g);
-        }
-    }
-    if let Some(g) = which_in_path(&bat_or_plain("gradle")) {
-        return Some(g);
-    }
-    for player in unity_android_player_roots() {
-        let g = player.join("Tools/gradle/bin").join(bat_or_plain("gradle"));
-        if g.is_file() {
-            return Some(g);
-        }
-    }
-    None
+    build_android_gradle::find_gradle_executable()
 }
 
 fn which_in_path(name: &str) -> Option<PathBuf> {
@@ -475,6 +466,7 @@ struct PackManifest {
     scenes: Vec<PackedScene>,
     managed_assemblies: Vec<String>,
     native_plugins: Vec<String>,
+    preloaded_plugins: Vec<String>,
     assets: Vec<String>,
 }
 
@@ -483,27 +475,6 @@ struct PackedScene {
     build_index: usize,
     unity_path: String,
     pack_path: String,
-}
-
-/// Collected Android plugin artifacts from `Assets/Plugins/Android/` and compatible `.meta` files.
-#[derive(Debug, Default)]
-struct AndroidPlugins {
-    /// ABI name -> list of native `.so` files.
-    native_libs: BTreeMap<String, Vec<PathBuf>>,
-    /// `.jar` files (direct and extracted from `.aar`).
-    jars: Vec<PathBuf>,
-    /// `.java` sources to compile alongside the `UnityPlayer` shim.
-    java_sources: Vec<PathBuf>,
-    /// Extracted `.aar` resource directories to compile with `aapt2`.
-    res_dirs: Vec<PathBuf>,
-    /// Extracted `.aar` asset directories to merge into APK `assets/`.
-    asset_dirs: Vec<PathBuf>,
-    /// Custom `AndroidManifest.xml` files (project override + `.aar` manifests).
-    manifests: Vec<PathBuf>,
-    /// Optional Gradle templates (`mainTemplate.gradle`, `gradleTemplate.properties`, `proguard-user.txt`).
-    main_template_gradle: Option<PathBuf>,
-    gradle_template_properties: Option<PathBuf>,
-    proguard_user: Option<PathBuf>,
 }
 
 /// Entry point for `unbound build android`.
@@ -520,11 +491,12 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         set.into_iter().collect()
     };
 
-    let is_aab = args
-        .out
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("aab"));
+    let is_aab = args.aab
+        || args
+            .out
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("aab"));
 
     let project = Project::open(&args.project)
         .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
@@ -571,12 +543,17 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
 
     let toolchain = AndroidToolchain::discover(requested_target, min_sdk)?;
     println!(
-        "Android toolchain:\n  SDK:         {}\n  NDK:         {}\n  Build-Tools: {}\n  Platform:    android-{}\n  JDK:         {}",
+        "Android toolchain:\n  SDK:         {}\n  NDK:         {}\n  Build-Tools: {}\n  Platform:    android-{}\n  JDK:         {}\n  Gradle:      {}",
         toolchain.sdk_root.display(),
         toolchain.ndk_root.display(),
         toolchain.build_tools.display(),
         toolchain.target_sdk,
         toolchain.javac.display(),
+        toolchain
+            .gradle
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".to_string()),
     );
 
     // Stage all build intermediates under LibraryUnbound/android-build/ (never touching Assets/).
@@ -613,22 +590,29 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         compile_android_scripts(&project, &unbound_assets.join("managed"))?
     };
 
-    // 3. Collect Assets/Plugins/Android/ (.so, .jar, .aar, .java, AndroidManifest.xml, templates).
+    // 3. Collect Android SDK plugins (.so, .jar, .aar, .androidlib, .java, .kt, manifests,
+    //    EDM4U *Dependencies.xml, google-services.json, Gradle templates).
     let aar_extract_root = stage.join("aar-extracted");
-    let plugins = collect_android_plugins(&project, &abis, &aar_extract_root)?;
+    let plugins =
+        build_android_gradle::collect_android_sdk_plugins(&project, &abis, &aar_extract_root)?;
+
+    // Stage direct `.so` libraries into `lib_stage` (Gradle merges `.aar`/`.androidlib` `.so`s itself).
     let mut plugin_so_names = BTreeSet::new();
-    for (abi_name, libs) in &plugins.native_libs {
+    for libs in plugins.native_libs.values() {
+        for lib in libs {
+            if let Some(fname) = lib.file_name() {
+                plugin_so_names.insert(fname.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for (abi_name, libs) in &plugins.direct_native_libs {
         let abi_dir = lib_stage.join(abi_name);
         fs::create_dir_all(&abi_dir)?;
         for lib in libs {
             if let Some(fname) = lib.file_name() {
                 fs::copy(lib, abi_dir.join(fname))?;
-                plugin_so_names.insert(fname.to_string_lossy().into_owned());
             }
         }
-    }
-    for asset_dir in &plugins.asset_dirs {
-        copy_dir_recursive(asset_dir, &assets_stage)?;
     }
 
     // 4. Pack reachable build scenes + assets (never copying .meta or Editor/).
@@ -649,6 +633,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         scenes: packed_scenes,
         managed_assemblies: managed_assemblies.clone(),
         native_plugins: plugin_so_names.into_iter().collect(),
+        preloaded_plugins: plugins.preloaded_native_libs.iter().cloned().collect(),
         assets: packed_assets,
     };
     fs::write(
@@ -656,21 +641,9 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         serde_json::to_vec_pretty(&manifest)?,
     )?;
 
-    // 5. Generate & merge AndroidManifest.xml + resources.
+    // 5. Stage base resources (`strings.xml`) and Java compatibility layer (`com.unity3d.player.*`
+    //    + `com.unbound.android.UnboundProxyHandler` + project `.java` sources).
     let screen_orientation = android_screen_orientation(settings.default_orientation);
-    let merged_manifest = generate_merged_manifest(
-        &package_name,
-        &version_name,
-        version_code,
-        min_sdk,
-        toolchain.target_sdk,
-        screen_orientation,
-        settings.android_is_game,
-        &plugins.manifests,
-    )?;
-    let manifest_path = stage.join("AndroidManifest.xml");
-    fs::write(&manifest_path, &merged_manifest)?;
-
     let res_stage = stage.join("res");
     fs::create_dir_all(res_stage.join("values"))?;
     fs::write(
@@ -681,43 +654,157 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         ),
     )?;
 
-    // 6. Compile UnityPlayer / UnityPlayerActivity Java shim + plugin .java/.jar/.aar -> classes.dex.
     let java_stage = stage.join("java");
-    write_unity_player_java_shim(&java_stage)?;
-    for src in &plugins.java_sources {
-        let rel = src
-            .file_name()
-            .ok_or_else(|| anyhow!("invalid java plugin path {}", src.display()))?;
-        fs::copy(src, java_stage.join(rel))?;
+    build_android_gradle::write_full_java_compat_layer(&java_stage)?;
+    for src in &plugins.direct_java_sources {
+        build_android_gradle::copy_jvm_source_with_package_layout(src, &java_stage)?;
     }
-    let dex_dir = stage.join("dex");
-    compile_java_and_dex(&toolchain, &java_stage, &plugins.jars, min_sdk, &dex_dir)?;
+
+    let (keystore, ks_pass, key_alias, key_pass) = resolve_signing_config(&toolchain, args)?;
 
     // Optional Gradle project export (`--export-gradle`).
     if let Some(gradle_out) = &args.export_gradle {
-        export_gradle_project(
-            gradle_out,
-            &package_name,
-            &product_name,
-            &version_name,
+        build_android_gradle::generate_gradle_project(&GradleProjectConfig {
+            out_dir: gradle_out,
+            package_name: &package_name,
+            product_name: &product_name,
+            version_name: &version_name,
             version_code,
             min_sdk,
-            toolchain.target_sdk,
-            &manifest_path,
-            &res_stage,
-            &java_stage,
-            &lib_stage,
-            &assets_stage,
-            &plugins,
-        )?;
+            target_sdk: toolchain.target_sdk,
+            screen_orientation,
+            is_game: settings.android_is_game,
+            abis: &abis,
+            toolchain: &toolchain,
+            res_stage: &res_stage,
+            java_stage: &java_stage,
+            lib_stage: &lib_stage,
+            assets_stage: &assets_stage,
+            plugins: &plugins,
+            signing: Some(GradleSigningConfig {
+                keystore: &keystore,
+                keystore_pass: &ks_pass,
+                key_alias: &key_alias,
+                key_pass: &key_pass,
+            }),
+        })?;
         println!("Exported Gradle project to {}", gradle_out.display());
     }
 
-    if is_aab {
-        build_aab_guidance(&toolchain, &args.out)?;
+    // Decide between Gradle mode (auto-enabled for SDK projects & AAB) and direct aapt2/d8 mode.
+    let use_gradle = args.gradle || is_aab || plugins.requires_gradle_mode();
+    if use_gradle {
+        if toolchain.gradle.is_none() {
+            if args.gradle
+                || is_aab
+                || !plugins.edm.packages.is_empty()
+                || plugins.has_kotlin()
+                || plugins.has_any_gradle_template()
+            {
+                bail!(
+                    "Gradle build mode is required for this project (aab={is_aab}, edm_packages={}, kotlin={}, templates={}) \
+                     but no Gradle executable was found. Install Gradle or set GRADLE_HOME/UNBOUND_GRADLE.",
+                    plugins.edm.packages.len(),
+                    plugins.has_kotlin(),
+                    plugins.has_any_gradle_template(),
+                );
+            }
+            println!(
+                "Note: Android SDK plugins detected (.aar/.androidlib/google-services.json) but Gradle was not found; falling back to direct aapt2/d8 build."
+            );
+        } else {
+            println!(
+                "Using Gradle Android build mode (aars={}, androidlibs={}, edm_packages={}, google_services={}, aab={})",
+                plugins.aars.len(),
+                plugins.androidlibs.len(),
+                plugins.edm.packages.len(),
+                plugins.google_services_json.is_some(),
+                is_aab,
+            );
+            let gradle_work_dir = args
+                .export_gradle
+                .clone()
+                .unwrap_or_else(|| stage.join("gradle-project"));
+            if args.export_gradle.is_none() {
+                build_android_gradle::generate_gradle_project(&GradleProjectConfig {
+                    out_dir: &gradle_work_dir,
+                    package_name: &package_name,
+                    product_name: &product_name,
+                    version_name: &version_name,
+                    version_code,
+                    min_sdk,
+                    target_sdk: toolchain.target_sdk,
+                    screen_orientation,
+                    is_game: settings.android_is_game,
+                    abis: &abis,
+                    toolchain: &toolchain,
+                    res_stage: &res_stage,
+                    java_stage: &java_stage,
+                    lib_stage: &lib_stage,
+                    assets_stage: &assets_stage,
+                    plugins: &plugins,
+                    signing: Some(GradleSigningConfig {
+                        keystore: &keystore,
+                        keystore_pass: &ks_pass,
+                        key_alias: &key_alias,
+                        key_pass: &key_pass,
+                    }),
+                })?;
+            }
+            build_android_gradle::invoke_gradle_build(
+                &gradle_work_dir,
+                &toolchain,
+                args.release,
+                is_aab,
+                &args.out,
+            )?;
+            print_size_report(&args.out, &native_sizes, started.elapsed(), is_aab)?;
+            return Ok(());
+        }
     }
 
-    // 7. Compile resources with aapt2, assemble APK, zipalign, sign, and verify.
+    // 6. Direct offline APK pipeline (aapt2 + javac + d8 + zipalign + apksigner).
+    for (abi_name, libs) in &plugins.native_libs {
+        let abi_dir = lib_stage.join(abi_name);
+        fs::create_dir_all(&abi_dir)?;
+        for lib in libs {
+            if let Some(fname) = lib.file_name() {
+                let dest = abi_dir.join(fname);
+                if !dest.exists() {
+                    fs::copy(lib, dest)?;
+                }
+            }
+        }
+    }
+    for asset_dir in &plugins.asset_dirs {
+        copy_dir_recursive(asset_dir, &assets_stage)?;
+    }
+    if let Some(gs_json) = &plugins.google_services_json {
+        let gs_xml = build_android_gradle::generate_google_services_xml(gs_json, &package_name)?;
+        fs::write(res_stage.join("values/googleservices.xml"), gs_xml)?;
+    }
+    for src in &plugins.java_sources {
+        build_android_gradle::copy_jvm_source_with_package_layout(src, &java_stage)?;
+    }
+
+    let merged_manifest =
+        build_android_gradle::generate_merged_manifest_xml(&ManifestMergeOptions {
+            package_name: &package_name,
+            version_name: &version_name,
+            version_code,
+            min_sdk,
+            target_sdk: toolchain.target_sdk,
+            screen_orientation,
+            is_game: settings.android_is_game,
+            for_gradle_agp8: false,
+            plugin_manifests: &plugins.manifests,
+        })?;
+    let manifest_path = stage.join("AndroidManifest.xml");
+    fs::write(&manifest_path, &merged_manifest)?;
+
+    let dex_dir = stage.join("dex");
+    compile_java_and_dex(&toolchain, &java_stage, &plugins.jars, min_sdk, &dex_dir)?;
+
     let base_apk = stage.join("base.apk");
     compile_and_link_resources(
         &toolchain,
@@ -749,7 +836,6 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         "zipalign",
     )?;
 
-    let (keystore, ks_pass, key_alias, key_pass) = resolve_signing_config(&toolchain, args)?;
     if let Some(parent) = args.out.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -765,21 +851,8 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         &key_pass,
     )?;
 
-    print_size_report(&args.out, &native_sizes, started.elapsed())?;
+    print_size_report(&args.out, &native_sizes, started.elapsed(), false)?;
     Ok(())
-}
-
-fn build_aab_guidance(toolchain: &AndroidToolchain, out: &Path) -> Result<()> {
-    let bt = toolchain
-        .bundletool_jar
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "not found".into());
-    bail!(
-        "direct .aab output ({}) requires Gradle or bundletool proto packaging (bundletool: {bt}). \
-         Pass `--export-gradle <dir>` and run `gradle bundleRelease`, or output an `.apk` directly.",
-        out.display()
-    );
 }
 
 fn find_workspace_root() -> Result<PathBuf> {
@@ -945,158 +1018,6 @@ fn compile_android_scripts(project: &Project, out_dir: &Path) -> Result<Vec<Stri
     packed.sort();
     packed.dedup();
     Ok(packed)
-}
-
-fn collect_android_plugins(
-    project: &Project,
-    abis: &[AndroidAbi],
-    aar_extract_root: &Path,
-) -> Result<AndroidPlugins> {
-    let mut out = AndroidPlugins::default();
-    let wanted_abis: BTreeSet<&str> = abis.iter().map(|a| a.android_name()).collect();
-    let android_dir = project.root.join("Assets/Plugins/Android");
-    if !android_dir.is_dir() {
-        return Ok(out);
-    }
-
-    let mut aar_index = 0usize;
-    for entry in WalkDir::new(&android_dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if file_name.ends_with(".meta") || file_name.starts_with('.') {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(&project.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if let Some(plugin) = unbound_project::plugins::native_plugin(path, &rel)
-            && !plugin.compatible_with("Android")
-        {
-            continue;
-        }
-
-        match file_name {
-            "AndroidManifest.xml" => out.manifests.push(path.to_path_buf()),
-            "mainTemplate.gradle" => out.main_template_gradle = Some(path.to_path_buf()),
-            "gradleTemplate.properties" => {
-                out.gradle_template_properties = Some(path.to_path_buf());
-            }
-            "proguard-user.txt" => out.proguard_user = Some(path.to_path_buf()),
-            _ => match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                "so" => {
-                    let abi = detect_so_abi(path).unwrap_or("arm64-v8a");
-                    if wanted_abis.contains(abi) {
-                        out.native_libs
-                            .entry(abi.to_string())
-                            .or_default()
-                            .push(path.to_path_buf());
-                    }
-                }
-                "jar" => out.jars.push(path.to_path_buf()),
-                "java" => out.java_sources.push(path.to_path_buf()),
-                "aar" => {
-                    let dir = aar_extract_root.join(format!("aar_{aar_index}"));
-                    aar_index += 1;
-                    extract_aar(path, &dir, &wanted_abis, &mut out)?;
-                }
-                _ => {}
-            },
-        }
-    }
-    Ok(out)
-}
-
-fn detect_so_abi(path: &Path) -> Option<&'static str> {
-    for component in path.components() {
-        let s = component.as_os_str().to_str()?;
-        match s {
-            "arm64-v8a" | "ARM64" => return Some("arm64-v8a"),
-            "armeabi-v7a" | "ARMv7" => return Some("armeabi-v7a"),
-            "x86_64" => return Some("x86_64"),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn extract_aar(
-    aar_path: &Path,
-    dest: &Path,
-    wanted_abis: &BTreeSet<&str>,
-    out: &mut AndroidPlugins,
-) -> Result<()> {
-    fs::create_dir_all(dest)?;
-    let file = File::open(aar_path).with_context(|| format!("opening {}", aar_path.display()))?;
-    let mut archive = ZipArchive::new(file)?;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let Some(rel) = entry.enclosed_name() else {
-            continue;
-        };
-        let target = dest.join(&rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&target)?;
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut out_file = File::create(&target)?;
-        std::io::copy(&mut entry, &mut out_file)?;
-    }
-
-    let classes_jar = dest.join("classes.jar");
-    if classes_jar.is_file() {
-        out.jars.push(classes_jar);
-    }
-    let libs_dir = dest.join("libs");
-    if libs_dir.is_dir() {
-        for entry in WalkDir::new(&libs_dir).into_iter().filter_map(|e| e.ok()) {
-            if entry.file_type().is_file()
-                && entry.path().extension().and_then(|e| e.to_str()) == Some("jar")
-            {
-                out.jars.push(entry.path().to_path_buf());
-            }
-        }
-    }
-    let jni_dir = dest.join("jni");
-    if jni_dir.is_dir() {
-        for &abi in wanted_abis {
-            let abi_dir = jni_dir.join(abi);
-            if abi_dir.is_dir() {
-                for entry in WalkDir::new(&abi_dir).into_iter().filter_map(|e| e.ok()) {
-                    if entry.file_type().is_file()
-                        && entry.path().extension().and_then(|e| e.to_str()) == Some("so")
-                    {
-                        out.native_libs
-                            .entry(abi.to_string())
-                            .or_default()
-                            .push(entry.path().to_path_buf());
-                    }
-                }
-            }
-        }
-    }
-    if dest.join("res").is_dir() {
-        out.res_dirs.push(dest.join("res"));
-    }
-    if dest.join("assets").is_dir() {
-        out.asset_dirs.push(dest.join("assets"));
-    }
-    if dest.join("AndroidManifest.xml").is_file() {
-        out.manifests.push(dest.join("AndroidManifest.xml"));
-    }
-    Ok(())
 }
 
 fn pack_reachable_scenes_and_assets(
@@ -1376,168 +1297,6 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn generate_merged_manifest(
-    package_name: &str,
-    version_name: &str,
-    version_code: i32,
-    min_sdk: u32,
-    target_sdk: u32,
-    screen_orientation: &str,
-    is_game: bool,
-    plugin_manifests: &[PathBuf],
-) -> Result<String> {
-    let mut permissions: BTreeSet<String> = BTreeSet::new();
-    let mut extra_app_entries: Vec<String> = Vec::new();
-
-    for manifest in plugin_manifests {
-        let Ok(text) = fs::read_to_string(manifest) else {
-            continue;
-        };
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("<uses-permission") && trimmed.ends_with("/>") {
-                permissions.insert(trimmed.to_string());
-            } else if (trimmed.starts_with("<meta-data")
-                || trimmed.starts_with("<service")
-                || trimmed.starts_with("<receiver")
-                || trimmed.starts_with("<provider"))
-                && trimmed.ends_with("/>")
-            {
-                extra_app_entries.push(trimmed.to_string());
-            }
-        }
-    }
-
-    let perms_xml: String = permissions
-        .into_iter()
-        .map(|p| format!("    {p}\n"))
-        .collect();
-    let extra_xml: String = extra_app_entries
-        .into_iter()
-        .map(|e| format!("        {e}\n"))
-        .collect();
-    let app_category = if is_game {
-        " android:appCategory=\"game\""
-    } else {
-        ""
-    };
-
-    Ok(format!(
-        r#"<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="{pkg}"
-    android:versionCode="{version_code}"
-    android:versionName="{ver_name}">
-
-    <uses-sdk
-        android:minSdkVersion="{min_sdk}"
-        android:targetSdkVersion="{target_sdk}" />
-    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
-{perms_xml}
-    <application
-        android:label="@string/app_name"
-        android:hasCode="true"
-        android:extractNativeLibs="true"{app_category}>
-        <activity
-            android:name="com.unity3d.player.UnityPlayerActivity"
-            android:exported="true"
-            android:launchMode="singleTask"
-            android:screenOrientation="{screen_orientation}"
-            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|fontScale|layoutDirection|density">
-            <meta-data android:name="android.app.lib_name" android:value="unbound" />
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
-{extra_xml}    </application>
-</manifest>
-"#,
-        pkg = xml_escape(package_name),
-        ver_name = xml_escape(version_name),
-    ))
-}
-
-fn write_unity_player_java_shim(java_root: &Path) -> Result<()> {
-    let pkg_dir = java_root.join("com/unity3d/player");
-    fs::create_dir_all(&pkg_dir)?;
-
-    fs::write(
-        pkg_dir.join("UnityPlayer.java"),
-        r#"package com.unity3d.player;
-
-import android.app.Activity;
-
-/**
- * Compatibility shim matching Unity's Android Java bridge so third-party Android plugins and SDKs
- * accessing com.unity3d.player.UnityPlayer.currentActivity and UnitySendMessage work unmodified.
- */
-public class UnityPlayer {
-    public static volatile Activity currentActivity = null;
-
-    public static void UnitySendMessage(String gameObject, String methodName, String message) {
-        nativeSendMessage(
-            gameObject != null ? gameObject : "",
-            methodName != null ? methodName : "",
-            message != null ? message : ""
-        );
-    }
-
-    private static native void nativeSendMessage(
-        String gameObject,
-        String methodName,
-        String message
-    );
-}
-"#,
-    )?;
-
-    fs::write(
-        pkg_dir.join("UnityPlayerActivity.java"),
-        r#"package com.unity3d.player;
-
-import android.app.Activity;
-import android.app.NativeActivity;
-import android.os.Bundle;
-
-/**
- * Main Android launcher Activity hosting Unbound's native runtime (libunbound.so) while exposing
- * com.unity3d.player.UnityPlayer.currentActivity and registering the Activity ClassLoader via JNI.
- */
-public class UnityPlayerActivity extends NativeActivity {
-    static {
-        System.loadLibrary("unbound");
-    }
-
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        UnityPlayer.currentActivity = this;
-        nativeSetActivity(this, getClassLoader());
-        super.onCreate(savedInstanceState);
-    }
-
-    @Override
-    protected void onResume() {
-        UnityPlayer.currentActivity = this;
-        super.onResume();
-    }
-
-    @Override
-    protected void onDestroy() {
-        if (UnityPlayer.currentActivity == this) {
-            UnityPlayer.currentActivity = null;
-        }
-        super.onDestroy();
-    }
-
-    private static native void nativeSetActivity(Activity activity, ClassLoader classLoader);
-}
-"#,
-    )?;
-    Ok(())
-}
-
 fn compile_java_and_dex(
     toolchain: &AndroidToolchain,
     java_root: &Path,
@@ -1814,90 +1573,6 @@ fn sign_and_verify_apk(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn export_gradle_project(
-    out_dir: &Path,
-    package_name: &str,
-    product_name: &str,
-    version_name: &str,
-    version_code: i32,
-    min_sdk: u32,
-    target_sdk: u32,
-    manifest_path: &Path,
-    res_dir: &Path,
-    java_dir: &Path,
-    lib_dir: &Path,
-    assets_dir: &Path,
-    plugins: &AndroidPlugins,
-) -> Result<()> {
-    let app_main = out_dir.join("app/src/main");
-    fs::create_dir_all(&app_main)?;
-    fs::write(
-        out_dir.join("settings.gradle"),
-        format!("rootProject.name = \"{product_name}\"\ninclude ':app'\n"),
-    )?;
-    if let Some(props) = &plugins.gradle_template_properties {
-        fs::copy(props, out_dir.join("gradle.properties"))?;
-    } else {
-        fs::write(
-            out_dir.join("gradle.properties"),
-            "android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2048m\n",
-        )?;
-    }
-    fs::write(
-        out_dir.join("build.gradle"),
-        "plugins {\n    id 'com.android.application' version '8.7.2' apply false\n}\n",
-    )?;
-    if let Some(tpl) = &plugins.main_template_gradle {
-        fs::copy(tpl, out_dir.join("app/build.gradle"))?;
-    } else {
-        fs::write(
-            out_dir.join("app/build.gradle"),
-            format!(
-                r#"plugins {{
-    id 'com.android.application'
-}}
-
-android {{
-    namespace "{package_name}"
-    compileSdk {target_sdk}
-
-    defaultConfig {{
-        applicationId "{package_name}"
-        minSdk {min_sdk}
-        targetSdk {target_sdk}
-        versionCode {version_code}
-        versionName "{version_name}"
-    }}
-}}
-
-dependencies {{
-    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])
-}}
-"#
-            ),
-        )?;
-    }
-    if let Some(pg) = &plugins.proguard_user {
-        fs::copy(pg, out_dir.join("app/proguard-user.txt"))?;
-    }
-    fs::copy(manifest_path, app_main.join("AndroidManifest.xml"))?;
-    copy_dir_recursive(res_dir, &app_main.join("res"))?;
-    copy_dir_recursive(java_dir, &app_main.join("java"))?;
-    copy_dir_recursive(lib_dir, &app_main.join("jniLibs"))?;
-    copy_dir_recursive(assets_dir, &app_main.join("assets"))?;
-    if !plugins.jars.is_empty() {
-        let libs_out = out_dir.join("app/libs");
-        fs::create_dir_all(&libs_out)?;
-        for jar in &plugins.jars {
-            if let Some(name) = jar.file_name() {
-                fs::copy(jar, libs_out.join(name))?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     if !src.is_dir() {
         return Ok(());
@@ -1939,12 +1614,14 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<()> {
 }
 
 fn print_size_report(
-    apk_path: &Path,
+    artifact_path: &Path,
     native_raw_sizes: &BTreeMap<String, u64>,
     elapsed: std::time::Duration,
+    is_aab: bool,
 ) -> Result<()> {
-    let total_apk = fs::metadata(apk_path)?.len();
-    let file = File::open(apk_path)?;
+    let kind = if is_aab { "AAB" } else { "APK" };
+    let total_bytes = fs::metadata(artifact_path)?.len();
+    let file = File::open(artifact_path)?;
     let mut zip = ZipArchive::new(file)?;
     let mut dex_compressed = 0u64;
     let mut dex_raw = 0u64;
@@ -1957,29 +1634,30 @@ fn print_size_report(
     for i in 0..zip.len() {
         let entry = zip.by_index(i)?;
         let name = entry.name()?;
-        if name.ends_with(".dex") {
+        let norm = name.strip_prefix("base/").unwrap_or(&name);
+        if norm.ends_with(".dex") {
             dex_compressed += entry.compressed_size();
             dex_raw += entry.size();
-        } else if name.starts_with("lib/") {
+        } else if norm.starts_with("lib/") {
             lib_compressed += entry.compressed_size();
-        } else if name.starts_with("assets/unbound/managed/") {
+        } else if norm.starts_with("assets/unbound/managed/") {
             managed_compressed += entry.compressed_size();
             managed_raw += entry.size();
-        } else if name.starts_with("assets/") {
+        } else if norm.starts_with("assets/") {
             assets_compressed += entry.compressed_size();
             assets_raw += entry.size();
         }
     }
 
     println!(
-        "\nBuilt Android APK in {:.2?}: {}",
+        "\nBuilt Android {kind} in {:.2?}: {}",
         elapsed,
-        apk_path.display()
+        artifact_path.display()
     );
     println!(
-        "  Total APK size:     {:>10} bytes ({:.2} MB)",
-        total_apk,
-        total_apk as f64 / 1_048_576.0
+        "  Total {kind} size:     {:>10} bytes ({:.2} MB)",
+        total_bytes,
+        total_bytes as f64 / 1_048_576.0
     );
     for (abi, raw) in native_raw_sizes {
         println!(
@@ -1989,7 +1667,7 @@ fn print_size_report(
         );
     }
     println!(
-        "  Native libs (APK):  {:>10} bytes ({:.2} MB compressed)",
+        "  Native libs ({kind}):  {:>10} bytes ({:.2} MB compressed)",
         lib_compressed,
         lib_compressed as f64 / 1_048_576.0
     );
