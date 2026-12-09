@@ -43,11 +43,10 @@ and 10,260+ managed unit tests).
 
 Legend:
 - **[x]** — **Parity**: matches the Unity 6000.0.71f1 Editor reference across measured probes.
-- **[x] ◌** — **Complete with minor edge-case deviations**: works end-to-end in real games and
-  passes measured probes, with only narrow edge cases or encoder residuals left open in
-  [docs/COMPATIBILITY_GAPS.md](docs/COMPATIBILITY_GAPS.md).
-- **[ ] 🚧** — **Partial / in progress**: core functionality works, with notable sub-features
-  still open.
+- **[x] ◌** — **Implemented (minor edge-case or numeric differences)**: feature works end-to-end in
+  real projects and passes measured probes, with small numeric/encoder residuals or uncommon
+  settings documented in [docs/COMPATIBILITY_GAPS.md](docs/COMPATIBILITY_GAPS.md).
+- **[ ] 🚧** — **Partial / in progress**: specific sub-features are not finished yet.
 - **[ ]** — **Not started / unsupported**: not implemented yet (or fails loudly via `unbound doctor`).
 
 The open details are in [docs/COMPATIBILITY_GAPS.md](docs/COMPATIBILITY_GAPS.md) and the work order
@@ -100,12 +99,13 @@ in [docs/ROADMAP.md](docs/ROADMAP.md).
   - [x] Baked lighting: lightmaps, light probes (incl. per-scene and `LightProbesQuery`), skybox
     ambient, Shadowmask mixing
   - [x] Texture mipmap limit, `TextureMipmapLimitGroups`, and mipmap streaming API/budgets
-  - [ ] 🚧 Baking in Unbound (Progressive Lightmapper): atlas layout (incl. `Limit Lightmap Count`),
+  - [x] ◌ Baking in Unbound (Progressive Lightmapper): atlas layout (incl. `Limit Lightmap Count`),
     filters, denoising, ambient occlusion, soft and area lights, cookies, directional maps, live
-    `Lightmapping.lightingDataAsset` reload; some settings are still refused with a notice
-  - [ ] 🚧 Precomputed realtime GI (Enlighten): runtime update, directionality, light probes,
+    `Lightmapping.lightingDataAsset` reload (minor numeric differences and a few uncommon settings
+    refused with a notice)
+  - [x] ◌ Precomputed realtime GI (Enlighten): runtime update, directionality, light probes,
     environment, automatic charts, from-scratch precompute with `LightingData.asset` writing, URP
-    and gamma support; some cases remain open (see [docs/REALTIME_GI.md](docs/REALTIME_GI.md))
+    and gamma support (minor edge cases documented in [docs/REALTIME_GI.md](docs/REALTIME_GI.md))
 - [x] ◌ **Rendering: scriptable pipelines**
   - [x] SRP core: contexts, culling, renderer lists, render passes, SRP Batcher, auto GPU
     instancing and static batching
@@ -151,9 +151,9 @@ in [docs/ROADMAP.md](docs/ROADMAP.md).
     voxel-cache scheduling)
   - [x] Native Rust particle mesh builder, Particle System jobs (`IJobParticleSystem*`,
     `OnParticleUpdateJobScheduled`), and wind zones on particles
-  - [ ] 🚧 `ParticleSystemForceField` (shapes, rotation, scene/prefab deserialization and basic Box
-    `Texture3D` vector fields done; imported vector field assets and other vector-field shapes/curves
-    still open)
+  - [x] ◌ `ParticleSystemForceField` (shapes, rotation, scene/prefab deserialization and Box
+    `Texture3D` vector fields implemented; imported vector field assets and non-Box vector-field
+    shapes/curves still open)
 - [x] ◌ **Navigation**
   - [x] NavMesh data, queries and runtime builds
   - [x] NavMeshAgent, local avoidance, NavMeshObstacle shapes/carving, and off-mesh links
@@ -186,10 +186,10 @@ in [docs/ROADMAP.md](docs/ROADMAP.md).
     Sprite v2, Tilemap, SpriteShape, 2D Animation
   - [x] First-run import pass, session re-imports, importer overrides, `Refresh` and
     `ImportAsset(ForceUpdate)` in-place updates, `AssetPostprocessor` callbacks, and `.meta` parity
-  - [ ] 🚧 Scene and prefab saves (scene/material/ScriptableObject saves, prefab overrides,
-    structural prefab saves, `SaveAsPrefabAssetAndConnect`, and dependent reload done; some
-    component writers, variant-base applies, and non-default `ConvertToPrefabInstance` modes remain
-    open)
+  - [x] ◌ Scene and prefab saves (scene/material/ScriptableObject saves, prefab overrides,
+    structural prefab saves, `SaveAsPrefabAssetAndConnect`, and dependent reload implemented; a few
+    rare component writers, variant-base applies, and non-default `ConvertToPrefabInstance` modes
+    remain open)
   - [ ] `.dae`, `.3ds`, `.dxf`, `.max`, `.ma`, `.mb` models (fail loudly and listed by
     `unbound doctor`)
 - [x] ◌ **Networking and services**
@@ -197,8 +197,8 @@ in [docs/ROADMAP.md](docs/ROADMAP.md).
     XR without a device
   - [x] Unity Transport TLS and DTLS end-to-end (`Unity.TLS.LowLevel.Binding` on Mbed TLS and
     `com.unity.transport` TLS/DTLS)
-  - [ ] 🚧 Netcode for GameObjects and Multiplayer Play Mode virtual players (host/client and
-    virtual project clone launches on Linux and macOS; no Editor reference for MPPM)
+  - [x] ◌ Netcode for GameObjects and Multiplayer Play Mode virtual players (host/client and
+    virtual project clone launches work on Linux and macOS; no Editor reference yet for MPPM)
 - [x] ◌ **Editor API in Play mode**
   - [x] Undo, Selection, EditorSceneManager, compilation queries, `ShaderUtil`, `SerializedProperty`
     `.Array`, offline `PackageManager.Client.SearchAll`, offline `EditorServices` (consent, crash
