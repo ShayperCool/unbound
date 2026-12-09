@@ -861,9 +861,83 @@ namespace UnityEngine.Tests
                 RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
                 Assert.True(RenderWorldNative.TryGetRendererWorldBounds(sr, out var srWb2));
                 Assert.Equal(6f, srWb2.extents.x, 3);
+
+                // 11. Same-frame TerrainData.size mutation must invalidate memoization.
+                var terrainGo = Track(new GameObject("DynTerrain") { layer = layerA });
+                var terrain = terrainGo.AddComponent<Terrain>();
+                var td = Track(new TerrainData { heightmapResolution = 33, size = new Vector3(10f, 5f, 10f) });
+                terrain.terrainData = td;
+                var tr = terrain.Renderer;
+                Assert.NotNull(tr);
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(tr, out var tWb1));
+                Assert.Equal(5f, tWb1.center.x, 3);
+                td.size = new Vector3(40f, 5f, 40f);
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(tr, out var tWb2));
+                Assert.Equal(20f, tWb2.center.x, 3);
+
+                // 12. Same-frame ParticleSystem.TriggerSubEmitter must invalidate memoization on the child system.
+                var subChildGo = Track(new GameObject("DynSubChild") { layer = layerA });
+                subChildGo.transform.position = new Vector3(0f, 0f, 60f);
+                var subChild = subChildGo.AddComponent<ParticleSystem>();
+                var subChildR = subChildGo.GetComponent<ParticleSystemRenderer>();
+                subChildR.sharedMaterial = mat;
+                var subChildMain = subChild.main;
+                subChildMain.playOnAwake = false;
+                subChildMain.simulationSpace = ParticleSystemSimulationSpace.World;
+                subChildMain.startSpeed = 0f;
+                subChildMain.startSize = 2f;
+                var subChildEmission = subChild.emission;
+                subChildEmission.enabled = true;
+                subChildEmission.SetBursts(new[] { new ParticleSystem.Burst(0f, 1) });
+                subChild.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+
+                var subParentGo = Track(new GameObject("DynSubParent") { layer = layerA });
+                subParentGo.transform.position = new Vector3(0f, 0f, 60f);
+                var subParent = subParentGo.AddComponent<ParticleSystem>();
+                var subParentMain = subParent.main;
+                subParentMain.playOnAwake = false;
+                subParentMain.simulationSpace = ParticleSystemSimulationSpace.World;
+                var subMod = subParent.subEmitters;
+                subMod.enabled = true;
+                subMod.AddSubEmitter(subChild, ParticleSystemSubEmitterType.Manual, ParticleSystemSubEmitterProperties.InheritNothing);
+                subParent.SetParticles(new[]
+                {
+                    new ParticleSystem.Particle
+                    {
+                        position = new Vector3(0f, 0f, 60f),
+                        startSize = 1f,
+                        remainingLifetime = 5f,
+                        startLifetime = 5f,
+                    },
+                }, 1);
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(subChildR, out var subWbBefore));
+                Assert.Equal(Vector3.zero, subWbBefore.size);
+                subParent.TriggerSubEmitter(0);
+                Assert.True(subChild.particleCount > 0);
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(subChildR, out var subWbAfter));
+                Assert.True(subWbAfter.size.x > 0f);
+                Assert.InRange(subWbAfter.center.z, 58f, 62f);
+
+                // 13. Same-frame SpriteMask.sprite mutation must invalidate memoization.
+                var maskGo = Track(new GameObject("DynSpriteMask") { layer = layerA });
+                var sm = maskGo.AddComponent<SpriteMask>();
+                var bigTex = Track(new Texture2D(16, 16));
+                var bigSprite = Track(Sprite.Create(bigTex, new Rect(0, 0, 16, 16), new Vector2(0.5f, 0.5f), 1f));
+                sm.sprite = smallSprite;
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(sm, out var smWb1));
+                Assert.Equal(1f, smWb1.extents.x, 3);
+                sm.sprite = bigSprite;
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(sm, out var smWb2));
+                Assert.Equal(8f, smWb2.extents.x, 3);
             }
 
-            // 11. Control under unmeasured release: Mesh.bounds mutation on a SkinnedMeshRenderer
+            // 14. Control under unmeasured release: Mesh.bounds mutation on a SkinnedMeshRenderer
             //     whose mesh is NOT attached to any MeshFilter (m_UsedByMeshFilter == false).
             using (TestRelease.Pin(TestRelease.Unmeasured))
             {

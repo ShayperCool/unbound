@@ -86,7 +86,7 @@ namespace UnityEngine
         {
             ParticleSystemManager.Sync();
             FinishStartedJobs();
-            m_ParticleStateVersion++;
+            BumpParticleStateVersion();
         }
 
         /// <summary>A started job finishes and its writes are taken in before a change to the
@@ -121,7 +121,7 @@ namespace UnityEngine
             if (copied && !m_Destroyed)
             {
                 m_JobBuffers.Flush(this);
-                m_ParticleStateVersion++;
+                BumpParticleStateVersion();
             }
         }
 

@@ -338,7 +338,7 @@ namespace UnityEngine
         internal void Step(float dt, float distance)
         {
             s_StepSerial++;
-            m_ParticleStateVersion++;
+            BumpParticleStateVersion();
             if (m_Trails.enabled || HasAliveTrails)
                 m_TrailTime = Compat.ParticleTrailsAndBakeMeasured ? m_TrailTime + dt : (float)((float)m_TrailTime + dt);
             m_LastStepDt = dt;
@@ -992,8 +992,7 @@ namespace UnityEngine
             int capacity = ringMode == ParticleSystemRingBufferMode.Disabled ? m_Main.maxParticles : RingCapacity;
             int count = Math.Min(requested, Math.Max(0, capacity - start));
             if (count <= 0) return;
-            m_ParticleStateVersion++;
-            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+            BumpParticleStateVersion();
             BeginCustomStartRun();
             int aligned = checked((start + 3) & ~3);
             int lanes = checked((count + 3) & ~3);
@@ -1426,11 +1425,7 @@ namespace UnityEngine
                     speedNt = m_SpeedNt, spreadIndex = spreadIndex, spreadCount = spreadCount });
                 return;
             }
-            if (count > 0)
-            {
-                m_ParticleStateVersion++;
-                Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
-            }
+            if (count > 0) BumpParticleStateVersion();
             var emitter = EmitterMatrixAt(EmitterPositionAt(preAge));
             float nt = Mathf.Clamp01(birthTime / Mathf.Max(m_Main.duration, 0.0001f));
             if (!m_HasContext) m_Context = MakeContext();
@@ -2822,7 +2817,7 @@ namespace UnityEngine
                 if (index < 0) break;
                 if (k == 0)
                 {
-                    m_ParticleStateVersion++;
+                    BumpParticleStateVersion();
                     BeginCustomStartRun();
                 }
                 ref var p = ref m_Particles[index];

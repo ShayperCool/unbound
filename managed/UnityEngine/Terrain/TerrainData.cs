@@ -334,6 +334,7 @@ namespace UnityEngine
         {
             m_HeightsVersion++;
             if (lod) m_LodVersion++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
             foreach (var user in m_Users.ToArray())
                 if (user is TerrainCollider collider) collider.ShapeChanged();
         }
@@ -588,6 +589,7 @@ namespace UnityEngine
             }
             m_ExtentsOverride = (PatchExtents[])minMaxHeights.Clone();
             m_LodOverrideVersion++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         void ClearLodOverrides()
@@ -596,6 +598,7 @@ namespace UnityEngine
             m_ErrorOverride = null;
             m_ExtentsOverride = null;
             m_LodOverrideVersion++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         // ------------------------------------------------------------ holes

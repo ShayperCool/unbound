@@ -38,7 +38,7 @@ namespace UnityEngine
             if (material != null) m_Materials = new[] { material };
         }
 
-        public Sprite sprite { get => m_Sprite; set => m_Sprite = value; }
+        public Sprite sprite { get => m_Sprite; set { m_Sprite = value; RenderWorldNative.InvalidateDynamicSync(); } }
         public float alphaCutoff { get => m_MaskAlphaCutoff; set => m_MaskAlphaCutoff = value; }
         public bool isCustomRangeActive { get => m_IsCustomRangeActive; set => m_IsCustomRangeActive = value; }
         public MaskSource maskSource { get => m_MaskSource; set => m_MaskSource = value; }

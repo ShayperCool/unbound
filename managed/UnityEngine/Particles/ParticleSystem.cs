@@ -144,11 +144,17 @@ namespace UnityEngine
         /// mode until the next playback (see <see cref="proceduralSimulationSupported"/>).</summary>
         internal int m_ParticleStateVersion;
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal void BumpParticleStateVersion()
+        {
+            m_ParticleStateVersion++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+        }
+
         internal ParticleSystem ModifiedByScript()
         {
             if (m_IsPlaying) m_ProceduralLost = true;
-            m_ParticleStateVersion++;
-            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+            BumpParticleStateVersion();
             return this;
         }
 
@@ -856,10 +862,9 @@ namespace UnityEngine
         {
             m_Count = 0;
             m_RingIndex = 0;
-            m_ParticleStateVersion++;
+            BumpParticleStateVersion();
             ClearTrails();
             DisableModuleLights();
-            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         SlotMark[] SlotMarks(int count)
@@ -1029,8 +1034,7 @@ namespace UnityEngine
         internal void WriteParticlesAt(int[] slots, Particle[] particles, int count)
         {
             if (count <= 0) return;
-            m_ParticleStateVersion++;
-            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+            BumpParticleStateVersion();
             MaterializeAxisOfRotation();
             for (int k = 0; k < count; k++)
             {
