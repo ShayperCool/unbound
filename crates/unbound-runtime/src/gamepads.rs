@@ -1042,9 +1042,11 @@ mod tests {
             "expected 6000.0 overlay last, got {last_xbox:?}"
         );
         // Unmeasured families keep upstream's Xbox 360 name with no overlay.
-        let unmeasured_xbox = mapping_lines("6000.3").rfind(|l| {
-            l.starts_with("030000005e0400008e02000010010000,") && l.contains("platform:Linux")
-        });
+        let unmeasured_xbox = mapping_lines("6000.3")
+            .filter(|l| {
+                l.starts_with("030000005e0400008e02000010010000,") && l.contains("platform:Linux")
+            })
+            .last();
         assert!(
             unmeasured_xbox.is_some_and(|l| l.contains(",Xbox 360 Controller,")),
             "expected upstream Xbox 360 Controller, got {unmeasured_xbox:?}"
