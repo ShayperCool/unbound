@@ -10,7 +10,7 @@
 //! through `IUnityProfilerCallbacks` ([`callbacks`]); `IUnityEventQueue` is [`events`].
 //!
 //! The rendering callbacks themselves (`GL.IssuePluginEvent` and the command buffer's plugin
-//! commands) run in the renderer, in stream order ([`crate::render_commands::PluginCall`]).
+//! commands) run in the renderer, in stream order.
 mod callbacks;
 mod events;
 
@@ -46,8 +46,23 @@ pub mod device_event {
     pub const AFTER_RESET: i32 = 3;
 }
 
+/// `kUnityGfxRendererOpenGLES30`.
+pub const RENDERER_OPENGLES30: i32 = 11;
+/// `kUnityGfxRendererMetal`.
+pub const RENDERER_METAL: i32 = 16;
 /// `kUnityGfxRendererOpenGLCore`.
 pub const RENDERER_OPENGL_CORE: i32 = 17;
+/// `kUnityGfxRendererVulkan`.
+pub const RENDERER_VULKAN: i32 = 21;
+
+/// Unset sentinel for [`RENDERER_OVERRIDE`].
+const RENDERER_UNSET: i32 = -1;
+static RENDERER_OVERRIDE: AtomicI32 = AtomicI32::new(RENDERER_UNSET);
+
+/// Sets the renderer ID reported by `IUnityGraphics::GetRenderer`.
+pub fn set_renderer(renderer: i32) {
+    RENDERER_OVERRIDE.store(renderer, Ordering::Release);
+}
 
 /// The first ID `ReserveEventIDRange` returns: the Unity 6000.0.71f1 Editor's first range for a
 /// plugin starts at 12 (tests/projects/nativegfx `event.base`).
@@ -445,7 +460,11 @@ extern "C" fn register_interface_split(high: u64, low: u64, interface: *mut c_vo
 
 /// The run's graphics device (`SystemInfo.graphicsDeviceType`).
 extern "C" fn get_renderer() -> i32 {
-    crate::graphics_device::get().plugin_renderer()
+    let override_id = RENDERER_OVERRIDE.load(Ordering::Acquire);
+    if override_id != RENDERER_UNSET {
+        return override_id;
+    }
+    unbound_graphics::HostOs::current().default_devices()[0].plugin_renderer()
 }
 
 extern "C" fn register_device_event_callback(callback: Option<DeviceEventCallback>) {
@@ -735,9 +754,9 @@ mod tests {
         let graphics = unsafe { &*(by_reference as *const IUnityGraphics) };
         // No run chose a device: the OS's Editor's default (OpenGL Core on Linux, Metal 16 on
         // macOS).
-        let expected = match unbound_compat::HostOs::current() {
-            unbound_compat::HostOs::Linux => RENDERER_OPENGL_CORE,
-            unbound_compat::HostOs::MacOs => 16,
+        let expected = match unbound_graphics::HostOs::current() {
+            unbound_graphics::HostOs::Linux => RENDERER_OPENGL_CORE,
+            unbound_graphics::HostOs::MacOs => RENDERER_METAL,
         };
         assert_eq!((graphics.get_renderer)(), expected);
         // A device's own interface the renderer has not offered, and unknown ones, are null.

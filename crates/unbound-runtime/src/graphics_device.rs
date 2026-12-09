@@ -11,6 +11,7 @@ static FORCED_THREADING: OnceLock<RenderingThreadingMode> = OnceLock::new();
 pub fn set(device: GraphicsDevice) {
     let current = *DEVICE.get_or_init(|| device);
     assert_eq!(current, device, "the graphics device was already chosen");
+    unbound_plugin_api::set_renderer(device.plugin_renderer());
 }
 
 /// The run's device; where nothing chose one (tools and tests that start no run) the OS's
