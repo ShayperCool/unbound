@@ -475,12 +475,14 @@ presentation from blocking the main thread in `CAMetalLayer.nextDrawable` when t
 recycles drawables at the display refresh rate, without altering synchronized (`Fifo`) presentation.
 
 - **Compositor presentation completion tracking (`wgpu-hal/src/metal/{mod.rs,surface.rs}`):**
-  - Adds an atomic `unpresented_drawables` counter per surface configuration on `metal::Surface`,
-    exposed via `Surface::unpresented_drawables(&self) -> u32` and reset on `configure` /
-    `unconfigure` so stale callbacks from a previous configuration never affect the new one.
+  - Adds a per-configuration monotonic sequence pair (`presented`, `completed` `AtomicU64`) on
+    `metal::Surface`, exposed via `Surface::unpresented_drawables(&self) -> u32` and reset on
+    `configure` / `unconfigure` so stale callbacks from a previous configuration never affect the
+    new one.
   - Registers `MTLDrawable::addPresentedHandler` (macOS 10.15.4+) in `Queue::present` before
-    presenting each drawable, incrementing on submit and decrementing once CoreAnimation presents
-    or drops the drawable.
+    presenting each drawable, allocating sequence `seq` on submit and advancing
+    `completed.fetch_max(seq)` once CoreAnimation presents or drops the drawable so any lost
+    callback self-heals on the next completed present and late arrivals are harmless no-ops.
 - **`allowsNextDrawableTimeout` for `PresentMode::Immediate` (`wgpu-hal/src/metal/surface.rs`):**
   - Sets `render_layer.setAllowsNextDrawableTimeout(!display_sync)` so `Fifo` preserves upstream
     `false` while `Immediate` cannot hang indefinitely if WindowServer stops recycling drawables.

@@ -1,4 +1,4 @@
-use std::sync::{atomic, Arc, LazyLock};
+use std::sync::{Arc, LazyLock};
 
 use alloc::borrow::ToOwned as _;
 
@@ -40,7 +40,7 @@ impl super::Surface {
             render_layer: Mutex::new(layer),
             swapchain_format: RwLock::new(None),
             extent: RwLock::new(wgt::Extent3d::default()),
-            unpresented_drawables: RwLock::new(Arc::new(atomic::AtomicU32::new(0))),
+            present_progress: RwLock::new(Arc::new(super::PresentProgress::default())),
         }
     }
 
@@ -56,9 +56,7 @@ impl super::Surface {
     /// Number of presented Metal drawables for the current surface configuration whose
     /// `MTLDrawable::addPresentedHandler` callback has not yet fired.
     pub fn unpresented_drawables(&self) -> u32 {
-        self.unpresented_drawables
-            .read()
-            .load(atomic::Ordering::Acquire)
+        self.present_progress.read().unpresented()
     }
 
     /// Returns the EDR headroom of the screen hosting this surface, as a
@@ -264,7 +262,7 @@ impl crate::Surface for super::Surface {
         let caps = &device.shared.private_texture_format_caps;
         *self.swapchain_format.write() = Some(config.format);
         *self.extent.write() = config.extent;
-        *self.unpresented_drawables.write() = Arc::new(atomic::AtomicU32::new(0));
+        *self.present_progress.write() = Arc::new(super::PresentProgress::default());
 
         let render_layer = self.render_layer.lock();
         let framebuffer_only = config.usage == wgt::TextureUses::COLOR_TARGET;
@@ -354,7 +352,7 @@ impl crate::Surface for super::Surface {
 
     unsafe fn unconfigure(&self, _device: &super::Device) {
         *self.swapchain_format.write() = None;
-        *self.unpresented_drawables.write() = Arc::new(atomic::AtomicU32::new(0));
+        *self.present_progress.write() = Arc::new(super::PresentProgress::default());
     }
 
     unsafe fn acquire_texture(

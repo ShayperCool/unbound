@@ -189,7 +189,6 @@ const MAX_POOLED_CAPTURES: usize = 2;
 
 /// Fallback interval before retrying an unsynchronized surface present when a previously presented
 /// Metal drawable's completion callback has not fired yet (e.g. display sleep/wake transition).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const UNPRESENTED_WATCHDOG: Duration = Duration::from_millis(100);
 
 /// Shows the latest complete frame on the window's `wgpu::Surface` and fulfills offscreen window
@@ -387,10 +386,12 @@ impl Presenter {
     }
 
     /// Notifies the presenter of host window occlusion transitions so an un-occluded window
-    /// repaints immediately even if the game is paused on an unchanged frame.
+    /// repaints immediately even if the game is paused on an unchanged frame or a prior
+    /// pre-occlusion present attempt refreshed the watchdog timer.
     pub fn on_occluded(&mut self, occluded: bool) {
         if !occluded {
             self.last_presented_frame = None;
+            self.last_present_attempt = None;
         }
     }
 
@@ -478,8 +479,11 @@ impl Presenter {
     }
 
     fn present_surface(&mut self, window: &winit::window::Window, frame: Option<&Presented>) {
+        let surface_texture = self.acquire_surface_texture();
+        // Stamp completion time after acquire returns so a blocking `SurfaceError::Timeout`
+        // still gets the full `UNPRESENTED_WATCHDOG` backoff before retrying.
         self.last_present_attempt = Some(Instant::now());
-        let Some(surface_texture) = self.acquire_surface_texture() else {
+        let Some(surface_texture) = surface_texture else {
             return;
         };
         let view_format = surface_texture.texture.format().add_srgb_suffix();
@@ -653,7 +657,7 @@ fn should_present_surface(
         return false;
     }
     if unpresented_drawables > 0
-        && since_last_present.is_none_or(|elapsed| elapsed < UNPRESENTED_WATCHDOG)
+        && since_last_present.is_some_and(|elapsed| elapsed < UNPRESENTED_WATCHDOG)
     {
         return false;
     }
@@ -1073,7 +1077,8 @@ mod tests {
             Some(Duration::from_millis(4)),
         ));
 
-        // Watchdog allows a retry if the compositor callback was delayed beyond the threshold.
+        // Watchdog allows a retry if the compositor callback was delayed beyond the threshold,
+        // or when no recent attempt has been recorded (e.g. right after un-occlusion).
         assert!(should_present_surface(
             PresentMode::AutoNoVsync,
             false,
@@ -1082,6 +1087,15 @@ mod tests {
             Some(5),
             1,
             Some(UNPRESENTED_WATCHDOG),
+        ));
+        assert!(should_present_surface(
+            PresentMode::AutoNoVsync,
+            false,
+            false,
+            Some(6),
+            Some(5),
+            1,
+            None,
         ));
 
         // Reconfigure (resize or present-mode switch) always presents immediately.
@@ -1213,8 +1227,7 @@ mod tests {
             queue.submit([encoder.finish()]);
             queue.present(frame);
 
-            // Wait briefly for the offscreen layer's presentedHandler to fire (or verify resize
-            // cleanly resets the counter to 0 even if unpresented).
+            // Wait briefly for the standalone layer's `addPresentedHandler` callback to fire.
             let deadline = Instant::now() + Duration::from_millis(500);
             while unpresented() > 0 && Instant::now() < deadline {
                 let _ = device.poll(wgpu::PollType::Poll);

@@ -650,12 +650,34 @@ pub struct Device {
     pipeline_cache: pipeline_cache::MetalPipelineCache,
 }
 
+#[derive(Debug, Default)]
+struct PresentProgress {
+    presented: atomic::AtomicU64,
+    completed: atomic::AtomicU64,
+}
+
+impl PresentProgress {
+    fn begin_present(&self) -> u64 {
+        self.presented.fetch_add(1, atomic::Ordering::AcqRel) + 1
+    }
+
+    fn complete_present(&self, seq: u64) {
+        self.completed.fetch_max(seq, atomic::Ordering::AcqRel);
+    }
+
+    fn unpresented(&self) -> u32 {
+        let presented = self.presented.load(atomic::Ordering::Acquire);
+        let completed = self.completed.load(atomic::Ordering::Acquire);
+        presented.saturating_sub(completed).min(u32::MAX as u64) as u32
+    }
+}
+
 #[derive(Debug)]
 pub struct Surface {
     render_layer: Mutex<Retained<CAMetalLayer>>,
     swapchain_format: RwLock<Option<wgt::TextureFormat>>,
     extent: RwLock<wgt::Extent3d>,
-    unpresented_drawables: RwLock<Arc<atomic::AtomicU32>>,
+    present_progress: RwLock<Arc<PresentProgress>>,
 }
 
 unsafe impl Send for Surface {}
@@ -826,18 +848,15 @@ impl crate::Queue for Queue {
     ) -> Result<(), crate::SurfaceError> {
         autoreleasepool(|_| {
             // Track compositor presentation completion via `MTLDrawable::addPresentedHandler`
-            // so callers running with `PresentMode::Immediate` can avoid calling `nextDrawable`
-            // while a prior drawable is still awaiting display scanout.
+            // using a monotonic sequence pair so callers running with `PresentMode::Immediate`
+            // can avoid calling `nextDrawable` while a prior drawable is still awaiting display
+            // scanout, and any dropped callback self-heals on the next completed present.
             if objc2::available!(macos = 10.15.4, ios = 10.3, tvos = 10.2, visionos = 1.0) {
-                let counter = Arc::clone(&*surface.unpresented_drawables.read());
-                counter.fetch_add(1, atomic::Ordering::AcqRel);
+                let progress = Arc::clone(&*surface.present_progress.read());
+                let seq = progress.begin_present();
                 let presented_block = block2::RcBlock::new(
                     move |_drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
-                        let _ = counter.try_update(
-                            atomic::Ordering::AcqRel,
-                            atomic::Ordering::Acquire,
-                            |n| Some(n.saturating_sub(1)),
-                        );
+                        progress.complete_present(seq);
                     },
                 );
                 // SAFETY: `presented_block` is a heap-retained Obj-C block matching
@@ -1457,4 +1476,32 @@ pub enum OsType {
     Ios,
     Tvos,
     VisionOs,
+}
+
+#[cfg(test)]
+mod present_progress_tests {
+    use super::PresentProgress;
+
+    #[test]
+    fn dropped_callback_self_heals_on_next_present_and_late_arrival_is_noop() {
+        let progress = PresentProgress::default();
+        assert_eq!(progress.unpresented(), 0);
+
+        // Present seq 1; suppose its handler is dropped across display sleep/wake.
+        let seq1 = progress.begin_present();
+        assert_eq!(seq1, 1);
+        assert_eq!(progress.unpresented(), 1);
+
+        // Watchdog retries with seq 2; completing seq 2 self-heals seq 1 in one step.
+        let seq2 = progress.begin_present();
+        assert_eq!(seq2, 2);
+        assert_eq!(progress.unpresented(), 2);
+
+        progress.complete_present(seq2);
+        assert_eq!(progress.unpresented(), 0);
+
+        // Late arrival of seq 1 must be a harmless no-op.
+        progress.complete_present(seq1);
+        assert_eq!(progress.unpresented(), 0);
+    }
 }
