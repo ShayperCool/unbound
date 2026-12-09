@@ -530,17 +530,27 @@ namespace UnityEngine
         Mesh m_DeformMesh;
         bool m_DeformMeshStale;
         Sprite m_DeformSprite;
+        bool m_DeformHasNormals;
+        bool m_DeformHasTangents;
+        bool m_DeformNormalsAreDefault;
+        bool m_DeformTangentsAreDefault;
         Vector2[] m_DeformSpriteUV;
         ushort[] m_DeformSpriteTriangles;
         Color32[] m_DeformSpriteColors;
         Vector2[][] m_DeformSpriteTexCoords;
         Vector3[] m_DeformPositions;
+        Vector3[] m_DeformNormals;
+        Vector4[] m_DeformTangents;
 
         internal unsafe void SetDeformed(byte* data, int bytes)
         {
             m_DeformSource = (IntPtr)data;
+            bool hasNormals = m_Sprite != null && m_Sprite.m_Normals != null && m_Sprite.m_Normals.Length == m_Sprite.m_Vertices.Length;
+            bool hasTangents = m_Sprite != null && m_Sprite.m_Tangents != null && m_Sprite.m_Tangents.Length == m_Sprite.m_Vertices.Length;
             if (m_Deformed != null && m_DeformedBytes == bytes && m_DeformMesh != null && !m_DeformMeshStale
                 && ReferenceEquals(m_DeformSprite, m_Sprite)
+                && m_DeformHasNormals == hasNormals
+                && m_DeformHasTangents == hasTangents
                 && new ReadOnlySpan<byte>(data, bytes).SequenceEqual(m_Deformed.AsSpan(0, bytes)))
             {
                 return;
@@ -566,16 +576,22 @@ namespace UnityEngine
             SyncSpriteLocalBounds();
         }
 
-        /// <summary>The sprite's mesh with the deformed positions, when a deformable buffer is active
-        /// and matches the sprite's vertices; null otherwise.</summary>
+        /// <summary>The sprite's mesh with the deformed stream-0 attributes (positions, plus normals
+        /// and tangents when the sprite has those channels, otherwise sprite defaults), when a
+        /// deformable buffer is active and matches the sprite's vertices; null otherwise.</summary>
         internal unsafe Mesh DeformedMesh()
         {
             if (m_DeformSource == IntPtr.Zero || m_DeformedBytes == 0 || m_Sprite == null) return null;
             int count = m_Sprite.m_Vertices.Length;
-            int stride = SpriteDataAccessExtensions.GetPrimaryVertexStreamSize(m_Sprite);
-            if (count == 0 || m_DeformedBytes < count * stride) return null;
+            if (count == 0) return null;
+            bool hasNormals = m_Sprite.m_Normals != null && m_Sprite.m_Normals.Length == count;
+            bool hasTangents = m_Sprite.m_Tangents != null && m_Sprite.m_Tangents.Length == count;
+            int stride = 12 + (hasNormals ? 12 : 0) + (hasTangents ? 16 : 0);
+            if (m_DeformedBytes < count * stride) return null;
             bool sameSpriteStatic = m_DeformMesh != null
                 && ReferenceEquals(m_DeformSprite, m_Sprite)
+                && m_DeformHasNormals == hasNormals
+                && m_DeformHasTangents == hasTangents
                 && ReferenceEquals(m_DeformSpriteUV, m_Sprite.m_UV)
                 && ReferenceEquals(m_DeformSpriteTriangles, m_Sprite.m_Triangles)
                 && ReferenceEquals(m_DeformSpriteColors, m_Sprite.m_Colors)
@@ -585,37 +601,69 @@ namespace UnityEngine
 
             if (m_DeformPositions == null || m_DeformPositions.Length != count)
                 m_DeformPositions = new Vector3[count];
+            if (m_DeformNormals == null || m_DeformNormals.Length != count)
+            {
+                m_DeformNormals = new Vector3[count];
+                m_DeformNormalsAreDefault = false;
+            }
+            if (m_DeformTangents == null || m_DeformTangents.Length != count)
+            {
+                m_DeformTangents = new Vector4[count];
+                m_DeformTangentsAreDefault = false;
+            }
             var positions = m_DeformPositions;
+            var normals = m_DeformNormals;
+            var tangents = m_DeformTangents;
+            int tangentOffset = hasNormals ? 24 : 12;
+
+            if (!hasNormals && !m_DeformNormalsAreDefault)
+            {
+                Array.Fill(normals, Sprite.DefaultVertexNormal);
+                m_DeformNormalsAreDefault = true;
+            }
+            if (!hasTangents && !m_DeformTangentsAreDefault)
+            {
+                Array.Fill(tangents, Sprite.DefaultVertexTangent);
+                m_DeformTangentsAreDefault = true;
+            }
+
             Vector3 min, max;
             fixed (byte* d = m_Deformed)
-            fixed (Vector3* dst = positions)
+            fixed (Vector3* dstPos = positions)
+            fixed (Vector3* dstNorm = normals)
+            fixed (Vector4* dstTan = tangents)
             {
                 var p0 = *(Vector3*)d;
-                dst[0] = p0;
+                dstPos[0] = p0;
                 min = p0;
                 max = p0;
+                if (hasNormals) dstNorm[0] = *(Vector3*)(d + 12);
+                if (hasTangents) dstTan[0] = *(Vector4*)(d + tangentOffset);
                 byte* src = d + stride;
                 for (int i = 1; i < count; i++, src += stride)
                 {
                     var p = *(Vector3*)src;
-                    dst[i] = p;
+                    dstPos[i] = p;
                     min = Vector3.Min(min, p);
                     max = Vector3.Max(max, p);
+                    if (hasNormals) dstNorm[i] = *(Vector3*)(src + 12);
+                    if (hasTangents) dstTan[i] = *(Vector4*)(src + tangentOffset);
                 }
             }
+            if (hasNormals) m_DeformNormalsAreDefault = false;
+            if (hasTangents) m_DeformTangentsAreDefault = false;
             var bounds = Mesh.BoundsOf(min, max);
 
             if (sameSpriteStatic)
             {
-                m_DeformMesh.AdoptDeformedGeometry(positions, m_DeformMesh.m_Normals, m_DeformMesh.m_Tangents, bounds);
+                m_DeformMesh.AdoptDeformedGeometry(positions, normals, tangents, bounds);
                 m_DeformMeshStale = false;
                 return m_DeformMesh;
             }
 
             m_DeformMesh ??= new Mesh { name = "Deformed " + m_Sprite.name, hideFlags = HideFlags.HideAndDontSave };
             m_DeformMesh.Clear();
-            m_DeformMesh.AdoptVertices(positions);
-            m_DeformMesh.bounds = bounds;
+            m_DeformMesh.AdoptDeformedGeometry(positions, normals, tangents, bounds);
             m_DeformMesh.uv = m_Sprite.m_UV;
             // The sprite's colours, as its undeformed mesh draws them (unmeasured for deformed sprites).
             if (m_Sprite.m_Colors != null && m_Sprite.m_Colors.Length == count) m_DeformMesh.colors32 = m_Sprite.m_Colors;
@@ -626,6 +674,8 @@ namespace UnityEngine
             m_DeformMesh.subMeshCount = 1;
             m_DeformMesh.SetTriangles(m_Sprite.m_Triangles, 0);
             m_DeformSprite = m_Sprite;
+            m_DeformHasNormals = hasNormals;
+            m_DeformHasTangents = hasTangents;
             m_DeformSpriteUV = m_Sprite.m_UV;
             m_DeformSpriteTriangles = m_Sprite.m_Triangles;
             m_DeformSpriteColors = m_Sprite.m_Colors;

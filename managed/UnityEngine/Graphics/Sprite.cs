@@ -853,20 +853,30 @@ namespace UnityEngine
             m_ShapeMesh = null;
         }
 
-        /// <summary>The normal and tangent a sprite renderer gives every vertex: towards the camera,
-        /// along +x with a negative handedness (measured: tests/projects/resources
-        /// sprite.attributes).</summary>
-        internal static void SpriteVertexFrames(Mesh mesh, int count)
+        internal static readonly Vector3 DefaultVertexNormal = new Vector3(0f, 0f, -1f);
+        internal static readonly Vector4 DefaultVertexTangent = new Vector4(1f, 0f, 0f, -1f);
+
+        /// <summary>The normal and tangent a sprite renderer gives every vertex: the sprite's own
+        /// channel when it has one, else the sprite default — normal towards the camera and tangent
+        /// along +x with negative handedness (measured: tests/projects/resources sprite.attributes).</summary>
+        internal static void SpriteVertexFrames(Mesh mesh, int count, Vector3[] normals = null, Vector4[] tangents = null)
         {
-            var normals = new Vector3[count];
-            var tangents = new Vector4[count];
-            for (int i = 0; i < count; i++)
+            if (normals != null && normals.Length == count)
+                mesh.normals = normals;
+            else
             {
-                normals[i] = new Vector3(0f, 0f, -1f);
-                tangents[i] = new Vector4(1f, 0f, 0f, -1f);
+                var defaultNormals = new Vector3[count];
+                Array.Fill(defaultNormals, DefaultVertexNormal);
+                mesh.AdoptNormals(defaultNormals);
             }
-            mesh.normals = normals;
-            mesh.tangents = tangents;
+            if (tangents != null && tangents.Length == count)
+                mesh.tangents = tangents;
+            else
+            {
+                var defaultTangents = new Vector4[count];
+                Array.Fill(defaultTangents, DefaultVertexTangent);
+                mesh.AdoptTangents(defaultTangents);
+            }
         }
 
         /// <summary>A mesh of the sprite's geometry for the renderer (shared by every renderer of it).</summary>
@@ -874,7 +884,7 @@ namespace UnityEngine
         {
             if (m_Mesh != null) return m_Mesh;
             var mesh = GeometryMesh("Sprite " + m_Name, colors: true);
-            SpriteVertexFrames(mesh, mesh.m_Vertices.Length);
+            SpriteVertexFrames(mesh, mesh.m_Vertices.Length, m_Normals, m_Tangents);
             m_Mesh = mesh;
             return mesh;
         }
