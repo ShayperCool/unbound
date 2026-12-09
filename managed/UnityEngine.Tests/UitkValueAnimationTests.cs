@@ -204,6 +204,65 @@ namespace UnityEngine.Tests
             }
             anim.Recycle();
         }
+
+        [Fact]
+        public void ReentrantUpdateAnimationsDoesNotDoubleTickOrRecycleCrash()
+        {
+            using var c = new ClockedPanel { now = 1000 };
+            var a = new VisualElement();
+            var b = new VisualElement();
+            c.panel.visualTree.Add(a);
+            c.panel.visualTree.Add(b);
+
+            int aTicks = 0, bTicks = 0, aCompleted = 0, bCompleted = 0;
+            a.experimental.animation.Start(0f, 1f, 100, (e, v) =>
+            {
+                aTicks++;
+                c.panel.UpdateAnimations(); // re-entrant during valueUpdated (including final tick with autoRecycle)
+            }).OnCompleted(() =>
+            {
+                aCompleted++;
+                c.panel.UpdateAnimations(); // re-entrant during onAnimationCompleted
+            });
+            b.experimental.animation.Start(0f, 1f, 100, (e, v) => bTicks++)
+                .OnCompleted(() => bCompleted++);
+
+            c.now = 1050;
+            c.panel.UpdateAnimations();
+            Assert.Equal(1, aTicks);
+            Assert.Equal(1, bTicks);
+            Assert.Equal(0, aCompleted);
+            Assert.Equal(0, bCompleted);
+
+            c.now = 1100;
+            c.panel.UpdateAnimations();
+            Assert.Equal(2, aTicks);
+            Assert.Equal(2, bTicks);
+            Assert.Equal(1, aCompleted);
+            Assert.Equal(1, bCompleted);
+        }
+
+        [Fact]
+        public void AnimationStartedFromCallbackTicksOnSameMillisecondUpdate()
+        {
+            using var c = new ClockedPanel { now = 1000 };
+            var a = new VisualElement();
+            var b = new VisualElement();
+            c.panel.visualTree.Add(a);
+            c.panel.visualTree.Add(b);
+
+            var bValues = new List<float>();
+            a.experimental.animation.Start(0f, 1f, 100, (e, v) => { })
+                .OnCompleted(() => b.experimental.animation.Start(10f, 20f, 100, (e, v) => bValues.Add(v)));
+
+            c.now = 1100;
+            c.panel.UpdateAnimations(); // completes A and starts B at now=1100
+            Assert.Empty(bValues);
+
+            // Follow-up UpdateAnimations at the same millisecond must still tick newly started B.
+            c.panel.UpdateAnimations();
+            Assert.Equal(new[] { 10f }, bValues);
+        }
     }
 
     [Collection("Frames")]
@@ -288,8 +347,8 @@ namespace UnityEngine.Tests
                     $"expected wall-clock scale to stay below 0.5, got {elem.resolvedStyle.scale.value.x}");
                 anim.Recycle();
 
-                // Control with timeScale=0.5 and 55 ms sleeps: wall time exceeds 200 ms while game time
-                // stays below 160 ms, so the 200 ms Scale animation completes.
+                // Control with timeScale=0.5 and 50 ms sleeps: wall time exceeds 200 ms while game time
+                // stays below 170 ms, so the 200 ms Scale animation completes.
                 Time.captureFramerate = 0;
                 Time.timeScale = 0.5f;
                 double tsGameStart = Time.timeAsDouble;

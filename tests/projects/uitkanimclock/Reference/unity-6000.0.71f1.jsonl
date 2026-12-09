@@ -11,5 +11,5 @@
 {"case":"update.t1233","t":1233,"scale":1,"running":false,"opacity":0}
 {"case":"clock.captureFramerateFast","gameAtLeast195":true,"panelTracksWall":true,"scaleMatchesPanel":true,"scaleNotComplete":true}
 {"case":"clock.captureFramerateSlow","gameBelowDuration":true,"panelAtLeastDuration":true,"panelTracksWall":true,"scaleDone":true,"cssDone":true}
-{"case":"clock.timeScaleHalf","gameBelowDuration":true,"panelAtLeastDuration":true,"panelTracksWall":true,"scaleDone":true,"cssDone":true}
+{"case":"clock.timeScaleScaled","gameBelowDuration":true,"panelAtLeastDuration":true,"panelTracksWall":true,"scaleDone":true,"cssDone":true}
 {"case":"complete","value":1}

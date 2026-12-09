@@ -15,10 +15,10 @@ python3 tests/projects/uitkanimclock/run.py check
   `EditorApplication.timeSinceStartup * 1000.0`.
 - `clock.nullFallback`: setting `Panel.TimeSinceStartup = null` falls back to
   `Panel.DefaultTimeSinceStartupMs()` (`(long)(Time.realtimeSinceStartup * 1000f)`).
-- `clock.captureFramerateFast`, `clock.captureFramerateSlow`, `clock.timeScaleHalf`: controls
+- `clock.captureFramerateFast`, `clock.captureFramerateSlow`, `clock.timeScaleScaled`: controls
   verifying that `Panel.TimeSinceStartupMs()`, `ValueAnimation<T>.Scale`, and CSS transitions all
   advance on wall time, unaffected by `Time.captureFramerate = 30` (both faster and slower than the
-  capture delta) and `Time.timeScale = 0.5f`.
+  capture delta) and `Time.timeScale = 0.2f`.
 - `update.*`: deterministic millisecond clock stepped solely via `Panel.UpdateAnimations()`,
   confirming it advances both `ValueAnimation<T>.Scale(1f, 200)` (after `display: None -> Flex`
   and `transform.scale = 0.1`) and CSS `opacity` transitions together.

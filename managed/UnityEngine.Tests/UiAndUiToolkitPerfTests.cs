@@ -387,11 +387,13 @@ namespace UnityEngine.Tests
             long clock = 0;
             var clockProp = typeof(Panel).GetProperty("TimeSinceStartup", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
             var savedClock = clockProp.GetValue(null);
-            Panel.TimeSinceStartup = () => clock;
-            var settings = ScriptableObject.CreateInstance<PanelSettings>();
-            var sheet = ScriptableObject.CreateInstance<StyleSheet>();
+            PanelSettings settings = null;
+            StyleSheet sheet = null;
             try
             {
+                Panel.TimeSinceStartup = () => clock;
+                settings = ScriptableObject.CreateInstance<PanelSettings>();
+                sheet = ScriptableObject.CreateInstance<StyleSheet>();
                 var panel = settings.panel;
                 var root = panel.visualTree;
                 root.style.width = 400;
@@ -502,9 +504,9 @@ namespace UnityEngine.Tests
             finally
             {
                 clockProp.SetValue(null, savedClock);
-                settings.DisposePanel();
-                Object.DestroyImmediate(settings);
-                Object.DestroyImmediate(sheet);
+                settings?.DisposePanel();
+                if (settings != null) Object.DestroyImmediate(settings);
+                if (sheet != null) Object.DestroyImmediate(sheet);
             }
         }
 

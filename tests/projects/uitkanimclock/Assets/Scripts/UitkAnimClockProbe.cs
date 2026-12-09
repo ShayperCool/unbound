@@ -51,7 +51,7 @@ public class UitkAnimClockProbe : MonoBehaviour
     {
         new LivePhase { Name = "clock.captureFramerateFast", CaptureFps = 30, TimeScale = 1f, SleepMs = 0, Frames = 6, DurationMs = 400, ExpectComplete = false },
         new LivePhase { Name = "clock.captureFramerateSlow", CaptureFps = 30, TimeScale = 1f, SleepMs = 55, Frames = 5, DurationMs = 200, ExpectComplete = true },
-        new LivePhase { Name = "clock.timeScaleHalf", CaptureFps = 0, TimeScale = 0.5f, SleepMs = 45, Frames = 6, DurationMs = 200, ExpectComplete = true },
+        new LivePhase { Name = "clock.timeScaleScaled", CaptureFps = 0, TimeScale = 0.2f, SleepMs = 45, Frames = 6, DurationMs = 200, ExpectComplete = true },
     };
 
     static long PanelMs() => (long)s_TimeSinceStartupMs.Invoke(null, null);
@@ -89,19 +89,22 @@ public class UitkAnimClockProbe : MonoBehaviour
     {
         var saved = s_TimeSinceStartupProp.GetGetMethod(true)?.Invoke(null, null);
         bool hasDelegate = saved != null;
+        long ed0 = (long)(EditorTime() * 1000.0);
         long pms = PanelMs();
-        long edMs = (long)(EditorTime() * 1000.0);
-        bool matchesEditor = Math.Abs(pms - edMs) <= 5;
+        long ed1 = (long)(EditorTime() * 1000.0);
+        bool matchesEditor = pms >= ed0 - 2 && pms <= ed1 + 2;
         AddRow($"{{\"case\":\"clock.editorDelegate\",\"hasDelegate\":{(hasDelegate ? "true" : "false")},\"matchesEditor\":{(matchesEditor ? "true" : "false")}}}");
 
         try
         {
             s_TimeSinceStartupProp.SetValue(null, null);
+            long def0 = DefaultPanelMs();
+            long rt0 = (long)(Time.realtimeSinceStartup * 1000f);
             long nullPms = PanelMs();
-            long defMs = DefaultPanelMs();
-            long rtMs = (long)(Time.realtimeSinceStartup * 1000f);
-            bool matchesDefault = Math.Abs(nullPms - defMs) <= 2;
-            bool matchesRealtime = Math.Abs(nullPms - rtMs) <= 5;
+            long def1 = DefaultPanelMs();
+            long rt1 = (long)(Time.realtimeSinceStartup * 1000f);
+            bool matchesDefault = nullPms >= def0 - 2 && nullPms <= def1 + 2;
+            bool matchesRealtime = nullPms >= rt0 - 2 && nullPms <= rt1 + 2;
             AddRow($"{{\"case\":\"clock.nullFallback\",\"matchesDefault\":{(matchesDefault ? "true" : "false")},\"matchesRealtime\":{(matchesRealtime ? "true" : "false")}}}");
         }
         finally

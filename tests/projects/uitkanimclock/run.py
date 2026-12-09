@@ -27,6 +27,13 @@ WORK = run_root(ROOT, 'runs')
 HEAVY = Path.home()/'.cache/compat/with-heavy-job'
 OUT = 'values.jsonl'
 FLOAT_TOL = 1e-5
+FLOAT_FIELDS = {'scale', 'opacity'}
+
+
+def check_label(label):
+    if not label or Path(label).name != label or label in ('.', '..'):
+        raise SystemExit(f'invalid label {label!r}')
+    return label
 
 
 def project_at(out):
@@ -55,7 +62,7 @@ def create():
 
 
 def native(label):
-    out = WORK/label
+    out = WORK/check_label(label)
     project = project_at(out)
     values = out/OUT
     job = editor_runner.EditorJob(project, out/'editor.log', out, ['-executeMethod', 'ProbeRunner.Record'],
@@ -68,7 +75,7 @@ def native(label):
 
 
 def engine(label):
-    out = WORK/label
+    out = WORK/check_label(label)
     project = project_at(out)
     values = out/OUT
     cli = os.environ.get('UNBOUND_CLI') or os.environ.get('UNBOUND') or str(REPO/'target/release/unbound')
@@ -82,16 +89,24 @@ def engine(label):
 
 
 def load_rows(path):
-    records = []
+    records = {}
     for line in Path(path).read_text().splitlines():
-        if line.strip():
-            records.append(json.loads(line))
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        key = row['case']
+        if key in records:
+            raise ValueError(f'duplicate case {key!r} in {path}')
+        records[key] = row
+    if records.get('complete', {}).get('value') != 1:
+        raise ValueError(f'incomplete capture {path}')
     return records
 
 
 def publish(labels):
     if len(labels) < 2:
         sys.exit('publishing needs two independent repeats')
+    labels = [check_label(label) for label in labels]
 
     def write(target, first):
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -102,11 +117,19 @@ def publish(labels):
                                  complete=[editor_runner.jsonl_complete(OUT, {'case': 'complete', 'value': 1})])
 
 
+def values_match(field, rval, cval):
+    if type(rval) is bool or type(cval) is bool:
+        return type(rval) is type(cval) and rval == cval
+    if field in FLOAT_FIELDS:
+        if isinstance(rval, (int, float)) and isinstance(cval, (int, float)):
+            return abs(float(rval) - float(cval)) <= FLOAT_TOL
+        return False
+    return type(rval) is type(cval) and rval == cval
+
+
 def compare(ref_path, cand_path):
-    ref = load_rows(ref_path)
-    cand = load_rows(cand_path)
-    ref_map = {r['case']: r for r in ref}
-    cand_map = {r['case']: r for r in cand}
+    ref_map = load_rows(ref_path)
+    cand_map = load_rows(cand_path)
     total = 0
     matched = 0
     failed = 0
@@ -126,12 +149,17 @@ def compare(ref_path, cand_path):
                 failed += 1
                 continue
             cval = crow[field]
-            ok = abs(rval - cval) <= FLOAT_TOL if isinstance(rval, float) and isinstance(cval, (int, float)) else rval == cval
-            if ok:
+            if values_match(field, rval, cval):
                 matched += 1
             else:
                 print(f'DIFF {key}.{field}: ref={rval!r} cand={cval!r}')
                 failed += 1
+        for field in crow:
+            if field == 'case' or field in rrow:
+                continue
+            print(f'EXTRA {key}.{field}: cand={crow[field]!r}')
+            failed += 1
+            total += 1
     for key in cand_map:
         if key not in ref_map:
             print(f'EXTRA {key}')
