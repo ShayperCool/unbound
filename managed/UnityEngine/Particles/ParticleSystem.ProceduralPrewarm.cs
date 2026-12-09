@@ -59,6 +59,7 @@ namespace UnityEngine
                 m_Prewarming = false;
             }
             var context = MakeContext();
+            if (m_Count > 0) m_ParticleStateVersion++;
             for (int i = 0; i < m_Count; i++)
             {
                 BeginModuleSample(i, m_Particles[i].m_RandomSeed);

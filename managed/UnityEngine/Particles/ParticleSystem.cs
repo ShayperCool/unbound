@@ -1023,6 +1023,7 @@ namespace UnityEngine
         internal void WriteParticlesAt(int[] slots, Particle[] particles, int count)
         {
             if (count <= 0) return;
+            m_ParticleStateVersion++;
             MaterializeAxisOfRotation();
             for (int k = 0; k < count; k++)
             {

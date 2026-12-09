@@ -456,5 +456,254 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(other);
             }
         }
+
+        [Fact]
+        public void DrawShadowCastersRespectsLightCullingMaskAndReleaseFamily()
+        {
+            var created = new List<GameObject>();
+            var mesh = UnitCube();
+            try
+            {
+                var camGo = new GameObject("DSC_Cam");
+                created.Add(camGo);
+                camGo.transform.position = Vector3.zero;
+                camGo.transform.rotation = Quaternion.identity;
+                var cam = camGo.AddComponent<Camera>();
+                cam.fieldOfView = 60f;
+                cam.aspect = 16f / 9f;
+                cam.nearClipPlane = 0.3f;
+                cam.farClipPlane = 50f;
+                cam.cullingMask = ~0;
+
+                var lightGo = new GameObject("DSC_Spot");
+                created.Add(lightGo);
+                lightGo.transform.position = new Vector3(0f, 0f, 1f);
+                lightGo.transform.rotation = Quaternion.identity;
+                var light = lightGo.AddComponent<Light>();
+                light.type = LightType.Spot;
+                light.range = 25f;
+                light.spotAngle = 90f;
+                light.shadows = LightShadows.Hard;
+                light.cullingMask = 1 << 0; // Layer 0 only
+
+                var caster0 = new GameObject("DSC_Layer0") { layer = 0 };
+                created.Add(caster0);
+                caster0.transform.position = new Vector3(0f, 0f, 8f);
+                caster0.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var r0 = caster0.AddComponent<MeshRenderer>();
+
+                var caster2 = new GameObject("DSC_Layer2") { layer = 2 };
+                created.Add(caster2);
+                caster2.transform.position = new Vector3(1f, 0f, 8f);
+                caster2.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var r2 = caster2.AddComponent<MeshRenderer>();
+
+                Assert.True(cam.TryGetCullingParameters(out var cp));
+                cp.shadowDistance = 30f;
+
+                int frame = Time.frameCount;
+
+                // Measured 6000.0: DrawShadowCasters applies light.cullingMask -> only r0 is drawn.
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    var id = Culling.Cull(ref cp);
+                    var data = Culling.Get(id);
+                    var cr = new CullingResults { ptr = id };
+                    int lightIdx = -1;
+                    for (int i = 0; i < data.Lights.Length; i++)
+                        if (data.Lights[i].light == light) { lightIdx = i; break; }
+                    Assert.True(lightIdx >= 0);
+                    Assert.True(cr.ComputeSpotShadowMatricesAndCullingPrimitives(lightIdx, out _, out _, out var split));
+
+                    r0.m_RenderedFrame = -1;
+                    r2.m_RenderedFrame = -1;
+                    var settings = new ShadowDrawingSettings(cr, lightIdx) { splitData = split };
+                    RendererLists.Draw(RendererLists.Shadows(settings));
+                    Assert.Equal(frame, r0.m_RenderedFrame);
+                    Assert.Equal(-1, r2.m_RenderedFrame);
+                    Culling.EndFrame();
+                }
+
+                // Control: unmeasured release (6000.3.0f1) leaves lightLayerMask as -1 -> both drawn.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var id = Culling.Cull(ref cp);
+                    var data = Culling.Get(id);
+                    var cr = new CullingResults { ptr = id };
+                    int lightIdx = -1;
+                    for (int i = 0; i < data.Lights.Length; i++)
+                        if (data.Lights[i].light == light) { lightIdx = i; break; }
+                    Assert.True(lightIdx >= 0);
+                    Assert.True(cr.ComputeSpotShadowMatricesAndCullingPrimitives(lightIdx, out _, out _, out var split));
+
+                    r0.m_RenderedFrame = -1;
+                    r2.m_RenderedFrame = -1;
+                    var settings = new ShadowDrawingSettings(cr, lightIdx) { splitData = split };
+                    RendererLists.Draw(RendererLists.Shadows(settings));
+                    Assert.Equal(frame, r0.m_RenderedFrame);
+                    Assert.Equal(frame, r2.m_RenderedFrame);
+                    Culling.EndFrame();
+                }
+            }
+            finally
+            {
+                foreach (var go in created) Object.DestroyImmediate(go);
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Fact]
+        public void ParticleSystemRendererWorldBoundsCacheInvalidatesOnWriteParticlesAtEmitFromParentAndRectTransform()
+        {
+            var created = new List<GameObject>();
+            try
+            {
+                // 1. WriteParticlesAt (trigger write-back) moving a particle without changing m_Count.
+                var go = new GameObject("PS_WriteAtTest");
+                created.Add(go);
+                var ps = go.AddComponent<ParticleSystem>();
+                var psr = go.GetComponent<ParticleSystemRenderer>();
+                var main = ps.main;
+                main.playOnAwake = false;
+                main.simulationSpace = ParticleSystemSimulationSpace.World;
+                main.startSize = 2f;
+                main.startSpeed = 0f;
+
+                ps.Emit(new ParticleSystem.EmitParams { position = new Vector3(4f, 0f, 0f), startSize = 2f, startLifetime = 5f }, 1);
+                var bInitial = psr.localBounds;
+                Assert.InRange(bInitial.center.x, 3.99f, 4.01f);
+
+                var buf = new ParticleSystem.Particle[1];
+                Assert.Equal(1, ps.GetParticles(buf));
+                buf[0].position = new Vector3(42f, 0f, 0f);
+                ps.WriteParticlesAt(new[] { 0 }, buf, 1);
+                var bAfterWrite = psr.localBounds;
+                Assert.InRange(bAfterWrite.center.x, 41.99f, 42.01f);
+
+                // 2. Sub-1e-5 scale / custom-space transform shift invalidates bitwise cache.
+                var customGo = new GameObject("PS_CustomSpace");
+                created.Add(customGo);
+                main.simulationSpace = ParticleSystemSimulationSpace.Custom;
+                main.customSimulationSpace = customGo.transform;
+                var bCustom0 = psr.localBounds;
+                customGo.transform.position = new Vector3(5e-6f, 0f, 0f);
+                var bCustom1 = psr.localBounds;
+                Assert.NotEqual(BitConverter.SingleToInt32Bits(bCustom0.center.x), BitConverter.SingleToInt32Bits(bCustom1.center.x));
+
+                // 3. Transform -> RectTransform replacement invalidates cached local bounds.
+                main.simulationSpace = ParticleSystemSimulationSpace.World;
+                var bPreRect = psr.localBounds;
+                var rt = go.AddComponent<RectTransform>();
+                rt.position = new Vector3(12f, 0f, 0f);
+                var bPostRect = psr.localBounds;
+                Assert.InRange(bPostRect.center.x, 29.99f, 30.01f);
+                Assert.NotEqual(bPreRect.center.x, bPostRect.center.x);
+
+                // 4. EmitFromParent into a ring-buffer child at maxParticles=1 (count stays 1).
+                var parentGo = new GameObject("PS_SubParent");
+                var childGo = new GameObject("PS_SubChild");
+                created.Add(parentGo);
+                created.Add(childGo);
+                childGo.transform.SetParent(parentGo.transform, false);
+                var parentPs = parentGo.AddComponent<ParticleSystem>();
+                var childPs = childGo.AddComponent<ParticleSystem>();
+                var childPsr = childGo.GetComponent<ParticleSystemRenderer>();
+
+                var pMain = parentPs.main;
+                pMain.playOnAwake = false;
+                pMain.simulationSpace = ParticleSystemSimulationSpace.World;
+                pMain.startSpeed = 0f;
+                var sub = parentPs.subEmitters;
+                sub.enabled = true;
+                sub.AddSubEmitter(childPs, ParticleSystemSubEmitterType.Manual, ParticleSystemSubEmitterProperties.InheritNothing);
+
+                var cMain = childPs.main;
+                cMain.playOnAwake = false;
+                cMain.simulationSpace = ParticleSystemSimulationSpace.World;
+                cMain.maxParticles = 1;
+                cMain.ringBufferMode = ParticleSystemRingBufferMode.PauseUntilReplaced;
+                cMain.startSpeed = 0f;
+                cMain.startSize = 1f;
+                cMain.startLifetime = 10f;
+                var cShape = childPs.shape;
+                cShape.enabled = false;
+                var cEmit = childPs.emission;
+                cEmit.enabled = true;
+                cEmit.rateOverTime = 0f;
+                cEmit.SetBursts(new[] { new ParticleSystem.Burst(0f, 1) });
+
+                parentPs.Emit(new ParticleSystem.EmitParams { position = new Vector3(10f, 0f, 0f), startLifetime = 5f }, 1);
+                parentPs.TriggerSubEmitter(0);
+                Assert.Equal(1, childPs.particleCount);
+                var cb1 = childPsr.localBounds;
+                Assert.InRange(cb1.center.x, 9.99f, 10.01f);
+
+                // Move parent particle to (50, 0, 0) and trigger sub-emitter again:
+                // child count stays 1 (ring buffer overwrites slot 0), bounds must move to x=50.
+                var pBuf = new ParticleSystem.Particle[1];
+                Assert.Equal(1, parentPs.GetParticles(pBuf));
+                pBuf[0].position = new Vector3(50f, 0f, 0f);
+                parentPs.SetParticles(pBuf, 1);
+                parentPs.TriggerSubEmitter(0);
+                Assert.Equal(1, childPs.particleCount);
+                var cb2 = childPsr.localBounds;
+                Assert.InRange(cb2.center.x, 49.99f, 50.01f);
+            }
+            finally
+            {
+                foreach (var go in created) Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void SortingGroupIndexHandlesAttachBeforeEnableRectTransformAndMultipleGroups()
+        {
+            var mesh = UnitCube();
+            var created = new List<GameObject>();
+            int baselineIndexed = SortingGroup.IndexedGameObjectCount;
+            try
+            {
+                // 1. Inactive GameObject with MeshRenderer BEFORE SortingGroup -> SetActive(true)
+                // must register renderer with the SortingGroup's sorting layer in RenderWorld!
+                var go = new GameObject("SG_AttachOrder");
+                created.Add(go);
+                go.SetActive(false);
+                go.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var mr = go.AddComponent<MeshRenderer>();
+                var sg = go.AddComponent<SortingGroup>();
+                sg.sortingLayerID = 42;
+                go.SetActive(true);
+                Assert.Same(sg, SortingGroup.Enclosing(mr));
+                Assert.Equal(42, FrameBuilder.FilteredLayerId(mr));
+                // Verify RenderWorld received the SortingGroup's sorting layer value during MeshRenderer.OnEngineEnable.
+                int slot = RenderRegistry.Renderers.IndexOf(mr);
+                Assert.True(slot >= 0);
+
+                // 2. Transform -> RectTransform replacement keeps finding the SortingGroup and leaves zero leak on destroy.
+                var child = new GameObject("SG_Child");
+                created.Add(child);
+                child.transform.SetParent(go.transform, false);
+                var rt = go.AddComponent<RectTransform>();
+                Assert.Same(rt, go.transform);
+                Assert.Same(sg, SortingGroup.NearestFrom(go.transform));
+                Assert.Same(sg, SortingGroup.NearestFrom(child.transform));
+
+                // 3. Multiple SortingGroups on one GameObject match GetComponent<SortingGroup>() first-component order.
+                var sg2 = go.AddComponent<SortingGroup>();
+                Assert.Same(sg, SortingGroup.NearestFrom(go.transform));
+                sg.enabled = false;
+                Assert.Null(SortingGroup.NearestFrom(go.transform));
+                sg.enabled = true;
+                Assert.Same(sg, SortingGroup.NearestFrom(go.transform));
+                Object.DestroyImmediate(sg);
+                Assert.Same(sg2, SortingGroup.NearestFrom(go.transform));
+            }
+            finally
+            {
+                foreach (var g in created) Object.DestroyImmediate(g);
+                Object.DestroyImmediate(mesh);
+            }
+            Assert.Equal(baselineIndexed, SortingGroup.IndexedGameObjectCount);
+        }
     }
 }

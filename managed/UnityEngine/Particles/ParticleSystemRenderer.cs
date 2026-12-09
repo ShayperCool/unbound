@@ -407,12 +407,19 @@ namespace UnityEngine
         }
 
         ParticleSystem m_CachedLocalBoundsSystem;
+        Transform m_CachedLocalBoundsTransform;
         int m_CachedLocalBoundsVersion = -1;
         int m_CachedLocalBoundsCount = -1;
         int m_CachedLocalBoundsTransformVersion = -1;
         Matrix4x4 m_CachedLocalBoundsToWorld;
         Vector3 m_CachedLocalBoundsScale;
         Bounds m_CachedLocalBounds;
+
+        static bool SameMatrixBits(in Matrix4x4 a, in Matrix4x4 b) =>
+            FloatBits.Same(a.m00, b.m00) && FloatBits.Same(a.m10, b.m10) && FloatBits.Same(a.m20, b.m20) && FloatBits.Same(a.m30, b.m30)
+            && FloatBits.Same(a.m01, b.m01) && FloatBits.Same(a.m11, b.m11) && FloatBits.Same(a.m21, b.m21) && FloatBits.Same(a.m31, b.m31)
+            && FloatBits.Same(a.m02, b.m02) && FloatBits.Same(a.m12, b.m12) && FloatBits.Same(a.m22, b.m22) && FloatBits.Same(a.m32, b.m32)
+            && FloatBits.Same(a.m03, b.m03) && FloatBits.Same(a.m13, b.m13) && FloatBits.Same(a.m23, b.m23) && FloatBits.Same(a.m33, b.m33);
 
         internal override Bounds GetLocalBounds()
         {
@@ -425,11 +432,12 @@ namespace UnityEngine
             int psVer = ps.m_ParticleStateVersion;
             int count = ps.m_Count;
             if (ReferenceEquals(ps, m_CachedLocalBoundsSystem)
+                && ReferenceEquals(t, m_CachedLocalBoundsTransform)
                 && psVer == m_CachedLocalBoundsVersion
                 && count == m_CachedLocalBoundsCount
                 && tVer == m_CachedLocalBoundsTransformVersion
-                && scale == m_CachedLocalBoundsScale
-                && toWorld == m_CachedLocalBoundsToWorld)
+                && FloatBits.Same(scale, m_CachedLocalBoundsScale)
+                && SameMatrixBits(in toWorld, in m_CachedLocalBoundsToWorld))
             {
                 return m_CachedLocalBounds;
             }
@@ -447,6 +455,7 @@ namespace UnityEngine
                 Mathf.Abs(x.z) + Mathf.Abs(y.z) + Mathf.Abs(z.z));
             var local = new Bounds(c, extents * 2f);
             m_CachedLocalBoundsSystem = ps;
+            m_CachedLocalBoundsTransform = t;
             m_CachedLocalBoundsVersion = psVer;
             m_CachedLocalBoundsCount = count;
             m_CachedLocalBoundsTransformVersion = tVer;

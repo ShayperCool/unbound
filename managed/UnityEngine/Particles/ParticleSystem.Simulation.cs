@@ -2815,7 +2815,11 @@ namespace UnityEngine
             {
                 int index = batched ? aligned + k : Allocate();
                 if (index < 0) break;
-                if (k == 0) BeginCustomStartRun();
+                if (k == 0)
+                {
+                    m_ParticleStateVersion++;
+                    BeginCustomStartRun();
+                }
                 ref var p = ref m_Particles[index];
                 // A padding lane takes the last particle's age and place.
                 bool padding = k >= used;
