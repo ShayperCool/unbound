@@ -7,10 +7,10 @@ use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder, MTLBarrierScope,
     MTLBlitCommandEncoder, MTLBlitPassDescriptor, MTLBuffer, MTLCommandBuffer,
     MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePassDescriptor, MTLCounterDontSample, MTLDevice, MTLLoadAction, MTLPrimitiveType,
-    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLResidencySet, MTLResidencySetDescriptor,
-    MTLSamplerState, MTLScissorRect, MTLSize, MTLStoreAction, MTLTexture,
-    MTLVertexAmplificationViewMapping, MTLViewport, MTLVisibilityResultMode,
+    MTLComputePassDescriptor, MTLCounterDontSample, MTLDevice, MTLDispatchType, MTLLoadAction,
+    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLResidencySet,
+    MTLResidencySetDescriptor, MTLSamplerState, MTLScissorRect, MTLSize, MTLStoreAction,
+    MTLTexture, MTLVertexAmplificationViewMapping, MTLViewport, MTLVisibilityResultMode,
 };
 
 use super::{
@@ -40,6 +40,17 @@ impl Default for super::CommandState {
             compute_has_timestamps: false,
             compute_needs_end_on_pass_exit: false,
             compute_reused: false,
+            compute_concurrent: false,
+            compute_pipeline_ptr: 0,
+            compute_slot_access: [None; super::CACHE_BUFFERS],
+            compute_group_slot_masks: [0; crate::MAX_BIND_GROUPS],
+            compute_written_buffers: Vec::new(),
+            compute_read_buffers: Vec::new(),
+            compute_barrier_scratch: Vec::new(),
+            render_pipeline_cache: Default::default(),
+            vs_cache: Default::default(),
+            fs_cache: Default::default(),
+            cs_cache: Default::default(),
             raw_primitive_type: MTLPrimitiveType::Point,
             index: None,
             stage_infos: Default::default(),
@@ -87,6 +98,17 @@ impl Encoder<'_> {
                 Self::Task(enc) => enc.setObjectBuffer_offset_atIndex(buffer, offset, index),
                 Self::Mesh(enc) => enc.setMeshBuffer_offset_atIndex(buffer, offset, index),
                 Self::Compute(enc) => enc.setBuffer_offset_atIndex(buffer, offset, index),
+            }
+        }
+    }
+
+    fn set_buffer_offset(&self, offset: NSUInteger, index: NSUInteger) {
+        unsafe {
+            match *self {
+                Self::Vertex(enc) => enc.setVertexBufferOffset_atIndex(offset, index),
+                Self::Fragment(enc) => enc.setFragmentBufferOffset_atIndex(offset, index),
+                Self::Compute(enc) => enc.setBufferOffset_atIndex(offset, index),
+                Self::Task(_) | Self::Mesh(_) => unreachable!(),
             }
         }
     }
@@ -297,6 +319,13 @@ impl super::CommandEncoder {
         self.state.compute_has_timestamps = false;
         self.state.compute_needs_end_on_pass_exit = false;
         self.state.compute_reused = false;
+        self.state.compute_concurrent = false;
+        self.state.compute_pipeline_ptr = 0;
+        self.state.cs_cache.reset();
+        self.state.compute_slot_access.fill(None);
+        self.state.compute_group_slot_masks.fill(0);
+        self.state.compute_written_buffers.clear();
+        self.state.compute_read_buffers.clear();
         if let Some(encoder) = self.state.compute.take() {
             encoder.endEncoding();
         }
@@ -336,6 +365,11 @@ impl super::CommandEncoder {
         vertex_buffer_size_map: &super::FastHashMap<u32, wgt::BufferSize>,
         stage_infos: &super::MultiStageData<super::PipelineStageInfo>,
         binding_sizes: &mut Vec<u32>,
+        mut stage_cache: Option<&mut super::StageBindingCache>,
+        mut compute_slots: Option<(
+            &mut [Option<(NonNull<ProtocolObject<dyn MTLBuffer>>, bool)>; super::CACHE_BUFFERS],
+            &mut u32,
+        )>,
         encoder: Encoder<'_>,
         index_base: super::ResourceData<u32>,
         bg_info: &super::BindGroupLayoutInfo,
@@ -344,6 +378,15 @@ impl super::CommandEncoder {
         group: &super::BindGroup,
     ) {
         use naga::ShaderStage as S;
+        if let Some((slot_access, group_mask)) = compute_slots.as_mut() {
+            let mut old = **group_mask;
+            while old != 0 {
+                let s = old.trailing_zeros() as usize;
+                old &= old - 1;
+                slot_access[s] = None;
+            }
+            **group_mask = 0;
+        }
         let stage = encoder.stage();
         let stage_counters = match stage {
             S::Vertex => &group.counters.vs,
@@ -378,20 +421,49 @@ impl super::CommandEncoder {
                     dynamic_index,
                     binding_size,
                     binding_location,
+                    writable,
                 } => {
-                    let buffer = Some(unsafe { ptr.as_ref() });
                     if let Some(dyn_index) = dynamic_index {
                         offset += dynamic_offsets[*dyn_index as usize] as wgt::BufferAddress;
                     }
-                    let index = (resource_indices.buffers + index) as usize;
-                    encoder.set_buffer(buffer, offset as usize, index);
-                    let br = naga::ResourceBinding {
-                        group: group_index,
-                        binding: *binding_location,
-                    };
+                    let slot_idx = (resource_indices.buffers + index) as usize;
+                    let off = offset as usize;
+                    let raw_addr = ptr.as_ptr() as usize;
+                    if let Some(cache) = stage_cache.as_deref_mut() {
+                        if slot_idx < super::CACHE_BUFFERS {
+                            let cached = cache.buffers[slot_idx];
+                            if cached != (raw_addr, off) {
+                                if cached.0 == raw_addr {
+                                    encoder.set_buffer_offset(off, slot_idx);
+                                    cache.buffers[slot_idx].1 = off;
+                                } else {
+                                    let buffer = Some(unsafe { ptr.as_ref() });
+                                    encoder.set_buffer(buffer, off, slot_idx);
+                                    cache.buffers[slot_idx] = (raw_addr, off);
+                                }
+                            }
+                        } else {
+                            let buffer = Some(unsafe { ptr.as_ref() });
+                            encoder.set_buffer(buffer, off, slot_idx);
+                        }
+                    } else {
+                        let buffer = Some(unsafe { ptr.as_ref() });
+                        encoder.set_buffer(buffer, off, slot_idx);
+                    }
+                    if let Some((slot_access, group_mask)) = compute_slots.as_mut() {
+                        if slot_idx < super::CACHE_BUFFERS {
+                            slot_access[slot_idx] = Some((*ptr, *writable));
+                            **group_mask |= 1u32 << slot_idx;
+                        }
+                    }
                     if let Some(size) = binding_size {
-                        storage_buffer_length_map.insert((br, 0), *size);
-                        changes_sizes_buffer = true;
+                        let br = naga::ResourceBinding {
+                            group: group_index,
+                            binding: *binding_location,
+                        };
+                        if storage_buffer_length_map.insert((br, 0), *size) != Some(*size) {
+                            changes_sizes_buffer = true;
+                        }
                     }
                 }
                 super::BufferLikeResource::StorageBindingArray {
@@ -400,52 +472,188 @@ impl super::CommandEncoder {
                     binding_location,
                 } => {
                     let buffer = Some(unsafe { ptr.as_ref() });
-                    let index = (resource_indices.buffers + index) as usize;
-                    encoder.set_buffer(buffer, 0, index);
+                    let slot_idx = (resource_indices.buffers + index) as usize;
+                    if let Some(cache) = stage_cache.as_deref_mut() {
+                        if slot_idx < super::CACHE_BUFFERS {
+                            cache.buffers[slot_idx] = (0, usize::MAX);
+                        }
+                    }
+                    encoder.set_buffer(buffer, 0, slot_idx);
                     let br = naga::ResourceBinding {
                         group: group_index,
                         binding: *binding_location,
                     };
                     for &(array_idx, size) in array_element_sizes {
-                        storage_buffer_length_map.insert((br, array_idx), size);
-                        changes_sizes_buffer = true;
+                        if storage_buffer_length_map.insert((br, array_idx), size) != Some(size) {
+                            changes_sizes_buffer = true;
+                        }
                     }
                 }
                 super::BufferLikeResource::AccelerationStructure(ptr) => {
                     let buffer = Some(unsafe { ptr.as_ref() });
-                    let index = (resource_indices.buffers + index) as usize;
-                    encoder.set_acceleration_structure(buffer, index);
+                    let slot_idx = (resource_indices.buffers + index) as usize;
+                    if let Some(cache) = stage_cache.as_deref_mut() {
+                        if slot_idx < super::CACHE_BUFFERS {
+                            cache.buffers[slot_idx] = (0, usize::MAX);
+                        }
+                    }
+                    encoder.set_acceleration_structure(buffer, slot_idx);
                 }
             }
         }
-        if changes_sizes_buffer {
-            if let Some((index, sizes)) = super::CommandState::make_sizes_buffer_update_split(
+        if changes_sizes_buffer && stage_infos[stage].sizes_slot.is_some() {
+            if let Some((slot, sizes)) = super::CommandState::make_sizes_buffer_update_split(
                 storage_buffer_length_map,
                 vertex_buffer_size_map,
                 stage_infos,
                 stage,
                 binding_sizes,
             ) {
-                let bytes_ptr = NonNull::new(sizes.as_ptr().cast_mut().cast()).unwrap();
-                let length = sizes.len() * WORD_SIZE;
-                let index = index as _;
-                encoder.set_bytes(bytes_ptr, length, index);
+                let mut need_upload = true;
+                if let Some(cache) = stage_cache.as_deref_mut() {
+                    if cache.sizes_slot == Some(slot) && cache.sizes_words.as_slice() == sizes {
+                        need_upload = false;
+                    } else {
+                        cache.sizes_slot = Some(slot);
+                        cache.sizes_words.clear();
+                        cache.sizes_words.extend_from_slice(sizes);
+                        if (slot as usize) < super::CACHE_BUFFERS {
+                            cache.buffers[slot as usize] = (0, usize::MAX);
+                        }
+                    }
+                }
+                if need_upload {
+                    let bytes_ptr = NonNull::new(sizes.as_ptr().cast_mut().cast()).unwrap();
+                    let length = sizes.len() * WORD_SIZE;
+                    encoder.set_bytes(bytes_ptr, length, slot as _);
+                }
             }
         }
         let samplers = stage_counters.samplers;
         for index in 0..samplers {
             let res = group.samplers[(index_base.samplers + index) as usize];
-            let index = (resource_indices.samplers + index) as usize;
+            let slot_idx = (resource_indices.samplers + index) as usize;
+            let raw_addr = res.as_ptr() as usize;
+            if let Some(cache) = stage_cache.as_deref_mut() {
+                if slot_idx < super::CACHE_SAMPLERS {
+                    if cache.samplers[slot_idx] == raw_addr {
+                        continue;
+                    }
+                    cache.samplers[slot_idx] = raw_addr;
+                }
+            }
             let state = Some(unsafe { res.as_ref() });
-            encoder.set_sampler_state(state, index);
+            encoder.set_sampler_state(state, slot_idx);
         }
 
         let textures = stage_counters.textures;
         for index in 0..textures {
             let res = group.textures[(index_base.textures + index) as usize];
-            let index = (resource_indices.textures + index) as usize;
+            let slot_idx = (resource_indices.textures + index) as usize;
+            let raw_addr = res.as_ptr() as usize;
+            if let Some(cache) = stage_cache.as_deref_mut() {
+                if slot_idx < super::CACHE_TEXTURES {
+                    if cache.textures[slot_idx] == raw_addr {
+                        continue;
+                    }
+                    cache.textures[slot_idx] = raw_addr;
+                }
+            }
             let texture = Some(unsafe { res.as_ref() });
-            encoder.set_texture(texture, index);
+            encoder.set_texture(texture, slot_idx);
+        }
+    }
+
+    /// Synchronizes hazards between dispatches inside an open `MTLDispatchType::Concurrent`
+    /// compute encoder using per-buffer `memoryBarrierWithResources_count`.
+    fn sync_concurrent_compute(
+        &mut self,
+        indirect_buf: Option<NonNull<ProtocolObject<dyn MTLBuffer>>>,
+    ) {
+        if !self.state.compute_concurrent {
+            return;
+        }
+        let Some(encoder) = self.state.compute.as_ref() else {
+            return;
+        };
+        let active_mask = self
+            .state
+            .compute_group_slot_masks
+            .iter()
+            .fold(0u32, |acc, &m| acc | m);
+
+        let indirect_hazard =
+            indirect_buf.is_some_and(|ind| self.state.compute_written_buffers.contains(&ind));
+        if indirect_hazard {
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            self.state.compute_written_buffers.clear();
+            self.state.compute_read_buffers.clear();
+        } else {
+            self.state.compute_barrier_scratch.clear();
+            let mut m = active_mask;
+            while m != 0 {
+                let s = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if let Some((ptr, writable)) = self.state.compute_slot_access[s] {
+                    let conflict = self.state.compute_written_buffers.contains(&ptr)
+                        || (writable && self.state.compute_read_buffers.contains(&ptr));
+                    if conflict {
+                        let res = NonNull::from(ProtocolObject::from_ref(unsafe { ptr.as_ref() }));
+                        if !self.state.compute_barrier_scratch.contains(&res) {
+                            self.state.compute_barrier_scratch.push(res);
+                        }
+                    }
+                }
+            }
+            if !self.state.compute_barrier_scratch.is_empty() {
+                let count = self.state.compute_barrier_scratch.len();
+                let ptr = NonNull::new(self.state.compute_barrier_scratch.as_mut_ptr()).unwrap();
+                unsafe {
+                    encoder.memoryBarrierWithResources_count(ptr, count);
+                }
+                let scratch = &self.state.compute_barrier_scratch;
+                self.state.compute_written_buffers.retain(|b| {
+                    let res = NonNull::from(ProtocolObject::from_ref(unsafe { b.as_ref() }));
+                    !scratch.contains(&res)
+                });
+                self.state.compute_read_buffers.retain(|b| {
+                    let res = NonNull::from(ProtocolObject::from_ref(unsafe { b.as_ref() }));
+                    !scratch.contains(&res)
+                });
+            }
+        }
+
+        // Record resources accessed by this dispatch for future hazard checks.
+        let mut m = active_mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if let Some((ptr, writable)) = self.state.compute_slot_access[s] {
+                if writable {
+                    if !self.state.compute_written_buffers.contains(&ptr) {
+                        self.state.compute_written_buffers.push(ptr);
+                    }
+                    if let Some(pos) = self
+                        .state
+                        .compute_read_buffers
+                        .iter()
+                        .position(|&p| p == ptr)
+                    {
+                        self.state.compute_read_buffers.swap_remove(pos);
+                    }
+                } else if !self.state.compute_written_buffers.contains(&ptr)
+                    && !self.state.compute_read_buffers.contains(&ptr)
+                {
+                    self.state.compute_read_buffers.push(ptr);
+                }
+            }
+        }
+        if let Some(ind) = indirect_buf {
+            if !self.state.compute_written_buffers.contains(&ind)
+                && !self.state.compute_read_buffers.contains(&ind)
+            {
+                self.state.compute_read_buffers.push(ind);
+            }
         }
     }
 }
@@ -460,12 +668,23 @@ impl super::CommandState {
         self.stage_infos.ts.clear();
         self.stage_infos.ms.clear();
         self.immediates.clear();
+        self.render_pipeline_cache.reset();
+        self.vs_cache.reset();
+        self.fs_cache.reset();
+        self.cs_cache.reset();
+        self.compute_pipeline_ptr = 0;
+        self.compute_slot_access.fill(None);
+        self.compute_group_slot_masks.fill(0);
+        self.compute_written_buffers.clear();
+        self.compute_read_buffers.clear();
     }
 
     fn reset_compute_pass(&mut self) {
         self.storage_buffer_length_map.clear();
         self.stage_infos.cs.clear();
         self.immediates.clear();
+        self.compute_slot_access.fill(None);
+        self.compute_group_slot_masks.fill(0);
     }
 
     fn make_sizes_buffer_update<'a>(
@@ -1152,6 +1371,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 &self.state.vertex_buffer_size_map,
                 &self.state.stage_infos,
                 &mut self.temp.binding_sizes,
+                Some(&mut self.state.vs_cache),
+                None,
                 Encoder::Vertex(encoder),
                 // All zeros, as vs comes first
                 super::ResourceData::default(),
@@ -1160,36 +1381,52 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 group_index,
                 group,
             );
+            if group.counters.ts.buffers != 0
+                || group.counters.ts.samplers != 0
+                || group.counters.ts.textures != 0
+            {
+                Self::update_bind_group_state_split(
+                    &mut self.state.storage_buffer_length_map,
+                    &self.state.vertex_buffer_size_map,
+                    &self.state.stage_infos,
+                    &mut self.temp.binding_sizes,
+                    None,
+                    None,
+                    Encoder::Task(encoder),
+                    // All zeros, as ts comes first
+                    super::ResourceData::default(),
+                    bg_info,
+                    dynamic_offsets,
+                    group_index,
+                    group,
+                );
+            }
+            if group.counters.ms.buffers != 0
+                || group.counters.ms.samplers != 0
+                || group.counters.ms.textures != 0
+            {
+                Self::update_bind_group_state_split(
+                    &mut self.state.storage_buffer_length_map,
+                    &self.state.vertex_buffer_size_map,
+                    &self.state.stage_infos,
+                    &mut self.temp.binding_sizes,
+                    None,
+                    None,
+                    Encoder::Mesh(encoder),
+                    group.counters.ts.clone(),
+                    bg_info,
+                    dynamic_offsets,
+                    group_index,
+                    group,
+                );
+            }
             Self::update_bind_group_state_split(
                 &mut self.state.storage_buffer_length_map,
                 &self.state.vertex_buffer_size_map,
                 &self.state.stage_infos,
                 &mut self.temp.binding_sizes,
-                Encoder::Task(encoder),
-                // All zeros, as ts comes first
-                super::ResourceData::default(),
-                bg_info,
-                dynamic_offsets,
-                group_index,
-                group,
-            );
-            Self::update_bind_group_state_split(
-                &mut self.state.storage_buffer_length_map,
-                &self.state.vertex_buffer_size_map,
-                &self.state.stage_infos,
-                &mut self.temp.binding_sizes,
-                Encoder::Mesh(encoder),
-                group.counters.ts.clone(),
-                bg_info,
-                dynamic_offsets,
-                group_index,
-                group,
-            );
-            Self::update_bind_group_state_split(
-                &mut self.state.storage_buffer_length_map,
-                &self.state.vertex_buffer_size_map,
-                &self.state.stage_infos,
-                &mut self.temp.binding_sizes,
+                Some(&mut self.state.fs_cache),
+                None,
                 Encoder::Fragment(encoder),
                 super::ResourceData {
                     buffers: group.counters.vs.buffers
@@ -1220,19 +1457,37 @@ impl crate::CommandEncoder for super::CommandEncoder {
             if let Some(ref encoder) = self.state.compute {
                 if group.counters.cs.textures > 0 || !group.resources_to_use.is_empty() {
                     self.state.compute_needs_end_on_pass_exit = true;
-                    if self.state.compute_reused && !group.resources_to_use.is_empty() {
-                        // Metal's serial compute encoder tracks hazards on directly-bound buffers,
-                        // not indirect argument-buffer `useResource` accesses from an earlier
-                        // coalesced pass; emit a buffer memory barrier before indirect reads.
-                        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    if self.state.compute_reused
+                        || (self.state.compute_concurrent
+                            && (!self.state.compute_written_buffers.is_empty()
+                                || !self.state.compute_read_buffers.is_empty()))
+                    {
+                        // Synchronize any earlier coalesced/concurrent buffer dispatches before
+                        // texture or indirect argument-buffer compute accesses.
+                        encoder.memoryBarrierWithScope(
+                            MTLBarrierScope::Buffers | MTLBarrierScope::Textures,
+                        );
+                        self.state.compute_written_buffers.clear();
+                        self.state.compute_read_buffers.clear();
                         self.state.compute_reused = false;
                     }
                 }
+                let gidx = group_index as usize;
+                let compute_slots = if gidx < crate::MAX_BIND_GROUPS {
+                    Some((
+                        &mut self.state.compute_slot_access,
+                        &mut self.state.compute_group_slot_masks[gidx],
+                    ))
+                } else {
+                    None
+                };
                 Self::update_bind_group_state_split(
                     &mut self.state.storage_buffer_length_map,
                     &self.state.vertex_buffer_size_map,
                     &self.state.stage_infos,
                     &mut self.temp.binding_sizes,
+                    Some(&mut self.state.cs_cache),
+                    compute_slots,
                     Encoder::Compute(encoder),
                     super::ResourceData {
                         buffers: group.counters.vs.buffers
@@ -1282,31 +1537,44 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let bytes = NonNull::new(state_pc.as_ptr().cast_mut().cast()).unwrap();
         if self.state.in_compute_pass {
             if let Some(ref compute) = self.state.compute {
+                let idx = layout.immediates_infos.cs.unwrap().buffer_index as usize;
+                if idx < super::CACHE_BUFFERS {
+                    self.state.cs_cache.buffers[idx] = (0, usize::MAX);
+                    self.state.compute_slot_access[idx] = None;
+                }
                 unsafe {
                     compute.setBytes_length_atIndex(
                         bytes,
                         layout.total_immediates as usize * WORD_SIZE,
-                        layout.immediates_infos.cs.unwrap().buffer_index as usize,
+                        idx,
                     )
                 };
             }
         }
         if let Some(ref render) = self.state.render {
             if let Some(vs) = layout.immediates_infos.vs {
+                let idx = vs.buffer_index as usize;
+                if idx < super::CACHE_BUFFERS {
+                    self.state.vs_cache.buffers[idx] = (0, usize::MAX);
+                }
                 unsafe {
                     render.setVertexBytes_length_atIndex(
                         bytes,
                         layout.total_immediates as usize * WORD_SIZE,
-                        vs.buffer_index as _,
+                        idx,
                     )
                 }
             }
             if let Some(fs) = layout.immediates_infos.fs {
+                let idx = fs.buffer_index as usize;
+                if idx < super::CACHE_BUFFERS {
+                    self.state.fs_cache.buffers[idx] = (0, usize::MAX);
+                }
                 unsafe {
                     render.setFragmentBytes_length_atIndex(
                         bytes,
                         layout.total_immediates as usize * WORD_SIZE,
-                        fs.buffer_index as _,
+                        idx,
                     )
                 }
             }
@@ -1384,48 +1652,94 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         let encoder = self.state.render.as_ref().unwrap();
-        encoder.setRenderPipelineState(&pipeline.raw);
-        encoder.setFrontFacingWinding(pipeline.raw_front_winding);
-        encoder.setCullMode(pipeline.raw_cull_mode);
-        encoder.setTriangleFillMode(pipeline.raw_triangle_fill_mode);
+        let raw_ptr = Retained::as_ptr(&pipeline.raw) as usize;
+        if self.state.render_pipeline_cache.pipeline_ptr != raw_ptr {
+            encoder.setRenderPipelineState(&pipeline.raw);
+            self.state.render_pipeline_cache.pipeline_ptr = raw_ptr;
+        }
+        if self.state.render_pipeline_cache.winding != Some(pipeline.raw_front_winding) {
+            encoder.setFrontFacingWinding(pipeline.raw_front_winding);
+            self.state.render_pipeline_cache.winding = Some(pipeline.raw_front_winding);
+        }
+        if self.state.render_pipeline_cache.cull_mode != Some(pipeline.raw_cull_mode) {
+            encoder.setCullMode(pipeline.raw_cull_mode);
+            self.state.render_pipeline_cache.cull_mode = Some(pipeline.raw_cull_mode);
+        }
+        if self.state.render_pipeline_cache.fill_mode != Some(pipeline.raw_triangle_fill_mode) {
+            encoder.setTriangleFillMode(pipeline.raw_triangle_fill_mode);
+            self.state.render_pipeline_cache.fill_mode = Some(pipeline.raw_triangle_fill_mode);
+        }
         if let Some(depth_clip) = pipeline.raw_depth_clip_mode {
-            encoder.setDepthClipMode(depth_clip);
+            if self.state.render_pipeline_cache.depth_clip != Some(depth_clip) {
+                encoder.setDepthClipMode(depth_clip);
+                self.state.render_pipeline_cache.depth_clip = Some(depth_clip);
+            }
         }
         if let Some((ref state, bias)) = pipeline.depth_stencil {
-            encoder.setDepthStencilState(Some(state));
-            encoder.setDepthBias_slopeScale_clamp(
-                bias.constant as f32,
-                bias.slope_scale,
-                bias.clamp,
+            let ds_ptr = Retained::as_ptr(state) as usize;
+            if self.state.render_pipeline_cache.depth_stencil_ptr != ds_ptr {
+                encoder.setDepthStencilState(Some(state));
+                self.state.render_pipeline_cache.depth_stencil_ptr = ds_ptr;
+            }
+            let bias_key = (
+                (bias.constant as f32).to_bits(),
+                bias.slope_scale.to_bits(),
+                bias.clamp.to_bits(),
             );
+            if self.state.render_pipeline_cache.depth_bias != Some(bias_key) {
+                encoder.setDepthBias_slopeScale_clamp(
+                    bias.constant as f32,
+                    bias.slope_scale,
+                    bias.clamp,
+                );
+                self.state.render_pipeline_cache.depth_bias = Some(bias_key);
+            }
         }
 
-        if pipeline.vs_info.is_some() {
+        if pipeline.vs_info.is_some() && self.state.stage_infos.vs.sizes_slot.is_some() {
             if let Some((index, sizes)) = self
                 .state
                 .make_sizes_buffer_update(naga::ShaderStage::Vertex, &mut self.temp.binding_sizes)
             {
-                unsafe {
-                    encoder.setVertexBytes_length_atIndex(
-                        NonNull::new(sizes.as_ptr().cast_mut().cast()).unwrap(),
-                        sizes.len() * WORD_SIZE,
-                        index as _,
-                    )
-                };
+                let cache = &mut self.state.vs_cache;
+                if cache.sizes_slot != Some(index) || cache.sizes_words.as_slice() != sizes {
+                    cache.sizes_slot = Some(index);
+                    cache.sizes_words.clear();
+                    cache.sizes_words.extend_from_slice(sizes);
+                    if (index as usize) < super::CACHE_BUFFERS {
+                        cache.buffers[index as usize] = (0, usize::MAX);
+                    }
+                    unsafe {
+                        encoder.setVertexBytes_length_atIndex(
+                            NonNull::new(sizes.as_ptr().cast_mut().cast()).unwrap(),
+                            sizes.len() * WORD_SIZE,
+                            index as _,
+                        )
+                    };
+                }
             }
         }
-        if pipeline.fs_info.is_some() {
+        if pipeline.fs_info.is_some() && self.state.stage_infos.fs.sizes_slot.is_some() {
             if let Some((index, sizes)) = self
                 .state
                 .make_sizes_buffer_update(naga::ShaderStage::Fragment, &mut self.temp.binding_sizes)
             {
-                unsafe {
-                    encoder.setFragmentBytes_length_atIndex(
-                        NonNull::new(sizes.as_ptr().cast_mut().cast()).unwrap(),
-                        sizes.len() * WORD_SIZE,
-                        index as _,
-                    )
-                };
+                let cache = &mut self.state.fs_cache;
+                if cache.sizes_slot != Some(index) || cache.sizes_words.as_slice() != sizes {
+                    cache.sizes_slot = Some(index);
+                    cache.sizes_words.clear();
+                    cache.sizes_words.extend_from_slice(sizes);
+                    if (index as usize) < super::CACHE_BUFFERS {
+                        cache.buffers[index as usize] = (0, usize::MAX);
+                    }
+                    unsafe {
+                        encoder.setFragmentBytes_length_atIndex(
+                            NonNull::new(sizes.as_ptr().cast_mut().cast()).unwrap(),
+                            sizes.len() * WORD_SIZE,
+                            index as _,
+                        )
+                    };
+                }
             }
         }
         if let Some(ts_info) = &pipeline.ts_info {
@@ -1504,36 +1818,78 @@ impl crate::CommandEncoder for super::CommandEncoder {
         binding: crate::BufferBinding<'a, super::Buffer>,
     ) {
         let buffer_index = MAX_BUFFERS - 1 - index;
+        let slot_idx = buffer_index as usize;
         let encoder = self.state.render.as_ref().unwrap();
-        unsafe {
-            encoder.setVertexBuffer_offset_atIndex(
-                Some(&binding.buffer.raw),
-                binding.offset as usize,
-                buffer_index as usize,
-            )
-        };
-
-        let buffer_size = binding.resolve_size();
-        if buffer_size > 0 {
-            self.state.vertex_buffer_size_map.insert(
-                buffer_index,
-                core::num::NonZeroU64::new(buffer_size).unwrap(),
-            );
+        let raw_addr = Retained::as_ptr(&binding.buffer.raw) as usize;
+        let off = binding.offset as usize;
+        if slot_idx < super::CACHE_BUFFERS {
+            let cached = self.state.vs_cache.buffers[slot_idx];
+            if cached != (raw_addr, off) {
+                if cached.0 == raw_addr {
+                    unsafe { encoder.setVertexBufferOffset_atIndex(off, slot_idx) };
+                    self.state.vs_cache.buffers[slot_idx].1 = off;
+                } else {
+                    unsafe {
+                        encoder.setVertexBuffer_offset_atIndex(
+                            Some(&binding.buffer.raw),
+                            off,
+                            slot_idx,
+                        )
+                    };
+                    self.state.vs_cache.buffers[slot_idx] = (raw_addr, off);
+                }
+            }
         } else {
-            self.state.vertex_buffer_size_map.remove(&buffer_index);
+            unsafe {
+                encoder.setVertexBuffer_offset_atIndex(Some(&binding.buffer.raw), off, slot_idx)
+            };
         }
 
-        if let Some((index, sizes)) = self
-            .state
-            .make_sizes_buffer_update(naga::ShaderStage::Vertex, &mut self.temp.binding_sizes)
-        {
-            unsafe {
-                encoder.setVertexBytes_length_atIndex(
-                    NonNull::new(sizes.as_ptr().cast_mut().cast()).unwrap(),
-                    sizes.len() * WORD_SIZE,
-                    index as _,
-                )
-            };
+        let buffer_size = binding.resolve_size();
+        let size_changed = if slot_idx < super::CACHE_BUFFERS {
+            let prev = self.state.render_pipeline_cache.vertex_buffer_sizes[slot_idx];
+            if prev != buffer_size {
+                self.state.render_pipeline_cache.vertex_buffer_sizes[slot_idx] = buffer_size;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if size_changed {
+            if buffer_size > 0 {
+                self.state.vertex_buffer_size_map.insert(
+                    buffer_index,
+                    core::num::NonZeroU64::new(buffer_size).unwrap(),
+                );
+            } else {
+                self.state.vertex_buffer_size_map.remove(&buffer_index);
+            }
+
+            if self.state.stage_infos.vs.sizes_slot.is_some() {
+                if let Some((index, sizes)) = self.state.make_sizes_buffer_update(
+                    naga::ShaderStage::Vertex,
+                    &mut self.temp.binding_sizes,
+                ) {
+                    let cache = &mut self.state.vs_cache;
+                    if cache.sizes_slot != Some(index) || cache.sizes_words.as_slice() != sizes {
+                        cache.sizes_slot = Some(index);
+                        cache.sizes_words.clear();
+                        cache.sizes_words.extend_from_slice(sizes);
+                        if (index as usize) < super::CACHE_BUFFERS {
+                            cache.buffers[index as usize] = (0, usize::MAX);
+                        }
+                        unsafe {
+                            encoder.setVertexBytes_length_atIndex(
+                                NonNull::new(sizes.as_ptr().cast_mut().cast()).unwrap(),
+                                sizes.len() * WORD_SIZE,
+                                index as _,
+                            )
+                        };
+                    }
+                }
+            }
         }
     }
 
@@ -1804,62 +2160,72 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         autoreleasepool(|_| {
             // Only allocate an `MTLComputePassDescriptor` when timestamp counter
-            // sampling is actually requested for this pass.
-            let encoder = if !has_timestamps
-                || self.shared.private_caps.timestamp_query_support.is_empty()
-            {
-                raw.computeCommandEncoder().unwrap()
-            } else {
-                let descriptor = MTLComputePassDescriptor::new();
+            // sampling is actually requested for this pass. For timestamp-free passes,
+            // open a concurrent compute encoder (`MTLDispatchType::Concurrent`) and emit
+            // per-resource memory barriers only on actual buffer hazards so independent
+            // small dispatches execute in parallel across GPU cores.
+            let mut concurrent = false;
+            let encoder =
+                if !has_timestamps || self.shared.private_caps.timestamp_query_support.is_empty() {
+                    if let Some(enc) =
+                        raw.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                    {
+                        concurrent = true;
+                        enc
+                    } else {
+                        raw.computeCommandEncoder().unwrap()
+                    }
+                } else {
+                    let descriptor = MTLComputePassDescriptor::new();
 
-                let mut sba_index = 0;
-                let mut next_sba_descriptor = || {
-                    let sba_descriptor = unsafe {
-                        descriptor
-                            .sampleBufferAttachments()
-                            .objectAtIndexedSubscript(sba_index)
+                    let mut sba_index = 0;
+                    let mut next_sba_descriptor = || {
+                        let sba_descriptor = unsafe {
+                            descriptor
+                                .sampleBufferAttachments()
+                                .objectAtIndexedSubscript(sba_index)
+                        };
+                        sba_index += 1;
+                        sba_descriptor
                     };
-                    sba_index += 1;
-                    sba_descriptor
+
+                    for (set, index) in self.state.pending_timer_queries.drain(..) {
+                        let sba_descriptor = next_sba_descriptor();
+                        sba_descriptor
+                            .setSampleBuffer(Some(set.counter_sample_buffer.as_ref().unwrap()));
+                        unsafe { sba_descriptor.setStartOfEncoderSampleIndex(index as _) };
+                        unsafe { sba_descriptor.setEndOfEncoderSampleIndex(MTLCounterDontSample) };
+                    }
+
+                    if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
+                        let sba_descriptor = next_sba_descriptor();
+                        sba_descriptor.setSampleBuffer(Some(
+                            timestamp_writes
+                                .query_set
+                                .counter_sample_buffer
+                                .as_ref()
+                                .unwrap(),
+                        ));
+
+                        unsafe {
+                            sba_descriptor.setStartOfEncoderSampleIndex(
+                                timestamp_writes
+                                    .beginning_of_pass_write_index
+                                    .map_or(MTLCounterDontSample, |i| i as _),
+                            )
+                        };
+                        unsafe {
+                            sba_descriptor.setEndOfEncoderSampleIndex(
+                                timestamp_writes
+                                    .end_of_pass_write_index
+                                    .map_or(MTLCounterDontSample, |i| i as _),
+                            )
+                        };
+                    }
+
+                    raw.computeCommandEncoderWithDescriptor(&descriptor)
+                        .unwrap()
                 };
-
-                for (set, index) in self.state.pending_timer_queries.drain(..) {
-                    let sba_descriptor = next_sba_descriptor();
-                    sba_descriptor
-                        .setSampleBuffer(Some(set.counter_sample_buffer.as_ref().unwrap()));
-                    unsafe { sba_descriptor.setStartOfEncoderSampleIndex(index as _) };
-                    unsafe { sba_descriptor.setEndOfEncoderSampleIndex(MTLCounterDontSample) };
-                }
-
-                if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
-                    let sba_descriptor = next_sba_descriptor();
-                    sba_descriptor.setSampleBuffer(Some(
-                        timestamp_writes
-                            .query_set
-                            .counter_sample_buffer
-                            .as_ref()
-                            .unwrap(),
-                    ));
-
-                    unsafe {
-                        sba_descriptor.setStartOfEncoderSampleIndex(
-                            timestamp_writes
-                                .beginning_of_pass_write_index
-                                .map_or(MTLCounterDontSample, |i| i as _),
-                        )
-                    };
-                    unsafe {
-                        sba_descriptor.setEndOfEncoderSampleIndex(
-                            timestamp_writes
-                                .end_of_pass_write_index
-                                .map_or(MTLCounterDontSample, |i| i as _),
-                        )
-                    };
-                }
-
-                raw.computeCommandEncoderWithDescriptor(&descriptor)
-                    .unwrap()
-            };
 
             if let Some(label) = desc.label {
                 encoder.setLabel(Some(&NSString::from_str(label)));
@@ -1870,6 +2236,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.state.compute_has_timestamps = has_timestamps;
             self.state.compute_needs_end_on_pass_exit = false;
             self.state.compute_reused = false;
+            self.state.compute_concurrent = concurrent;
         });
     }
     unsafe fn end_compute_pass(&mut self) {
@@ -1886,19 +2253,35 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.state.stage_infos.cs.assign_from(&pipeline.cs_info);
 
         let encoder = self.state.compute.as_ref().unwrap();
-        encoder.setComputePipelineState(&pipeline.raw);
+        let raw_ptr = Retained::as_ptr(&pipeline.raw) as usize;
+        if self.state.compute_pipeline_ptr != raw_ptr {
+            encoder.setComputePipelineState(&pipeline.raw);
+            self.state.compute_pipeline_ptr = raw_ptr;
+        }
 
-        if let Some((index, sizes)) = self
-            .state
-            .make_sizes_buffer_update(naga::ShaderStage::Compute, &mut self.temp.binding_sizes)
-        {
-            unsafe {
-                encoder.setBytes_length_atIndex(
-                    NonNull::new(sizes.as_ptr().cast_mut().cast()).unwrap(),
-                    sizes.len() * WORD_SIZE,
-                    index as _,
-                )
-            };
+        if self.state.stage_infos.cs.sizes_slot.is_some() {
+            if let Some((index, sizes)) = self
+                .state
+                .make_sizes_buffer_update(naga::ShaderStage::Compute, &mut self.temp.binding_sizes)
+            {
+                let cache = &mut self.state.cs_cache;
+                if cache.sizes_slot != Some(index) || cache.sizes_words.as_slice() != sizes {
+                    cache.sizes_slot = Some(index);
+                    cache.sizes_words.clear();
+                    cache.sizes_words.extend_from_slice(sizes);
+                    if (index as usize) < super::CACHE_BUFFERS {
+                        cache.buffers[index as usize] = (0, usize::MAX);
+                        self.state.compute_slot_access[index as usize] = None;
+                    }
+                    unsafe {
+                        encoder.setBytes_length_atIndex(
+                            NonNull::new(sizes.as_ptr().cast_mut().cast()).unwrap(),
+                            sizes.len() * WORD_SIZE,
+                            index as _,
+                        )
+                    };
+                }
+            }
         }
 
         // update the threadgroup memory sizes
@@ -1925,6 +2308,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn dispatch_workgroups(&mut self, count: [u32; 3]) {
         if count[0] > 0 && count[1] > 0 && count[2] > 0 {
+            self.sync_concurrent_compute(None);
             let encoder = self.state.compute.as_ref().unwrap();
             let raw_count = MTLSize {
                 width: count[0] as usize,
@@ -1943,6 +2327,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         buffer: &super::Buffer,
         offset: wgt::BufferAddress,
     ) {
+        self.sync_concurrent_compute(Some(buffer.as_raw()));
         let encoder = self.state.compute.as_ref().unwrap();
         unsafe {
             encoder

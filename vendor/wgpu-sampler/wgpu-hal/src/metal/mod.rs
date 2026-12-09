@@ -603,8 +603,13 @@ impl Queue {
 }
 
 type PendingEvents = Mutex<Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>>;
-type PendingThreadEvents =
-    Mutex<Vec<(std::thread::ThreadId, Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>>;
+type PendingThreadEvents = Mutex<
+    Vec<(
+        std::thread::ThreadId,
+        Retained<ProtocolObject<dyn MTLSharedEvent>>,
+        u64,
+    )>,
+>;
 
 /// Internal relay used by [`Queue::enable_strict_event_sync`] to chain
 /// staged waits across all CBs in a submit.
@@ -1116,6 +1121,7 @@ enum BufferLikeResource {
         binding_size: Option<wgt::BufferSize>,
 
         binding_location: u32,
+        writable: bool,
     },
 
     /// Bindless storage `binding_array`: one argument [`MTLBuffer`] (pointer table) plus element
@@ -1372,6 +1378,84 @@ struct Temp {
     binding_sizes: Vec<u32>,
 }
 
+/// Cached per-slot Metal binding state for an active render or compute command encoder.
+pub(crate) const CACHE_BUFFERS: usize = adapter::MAX_BUFFERS as usize;
+pub(crate) const CACHE_SAMPLERS: usize = 16;
+pub(crate) const CACHE_TEXTURES: usize = 128;
+
+struct StageBindingCache {
+    /// `(raw MTLBuffer ptr as usize, offset)`; `(0, usize::MAX)` means unbound / invalidated.
+    buffers: [(usize, usize); CACHE_BUFFERS],
+    /// `raw MTLSamplerState ptr as usize`; `0` means unbound.
+    samplers: [usize; CACHE_SAMPLERS],
+    /// `raw MTLTexture ptr as usize`; `0` means unbound.
+    textures: [usize; CACHE_TEXTURES],
+    /// Last uploaded `_buffer_sizes` `(slot, words)` for this stage.
+    sizes_slot: Option<u32>,
+    sizes_words: Vec<u32>,
+}
+
+impl Default for StageBindingCache {
+    fn default() -> Self {
+        Self {
+            buffers: [(0, usize::MAX); CACHE_BUFFERS],
+            samplers: [0; CACHE_SAMPLERS],
+            textures: [0; CACHE_TEXTURES],
+            sizes_slot: None,
+            sizes_words: Vec::new(),
+        }
+    }
+}
+
+impl StageBindingCache {
+    fn reset(&mut self) {
+        self.buffers.fill((0, usize::MAX));
+        self.samplers.fill(0);
+        self.textures.fill(0);
+        self.sizes_slot = None;
+        self.sizes_words.clear();
+    }
+}
+
+struct RenderPipelineCache {
+    pipeline_ptr: usize,
+    winding: Option<MTLWinding>,
+    cull_mode: Option<MTLCullMode>,
+    fill_mode: Option<MTLTriangleFillMode>,
+    depth_clip: Option<MTLDepthClipMode>,
+    depth_stencil_ptr: usize,
+    depth_bias: Option<(u32, u32, u32)>,
+    vertex_buffer_sizes: [u64; CACHE_BUFFERS],
+}
+
+impl Default for RenderPipelineCache {
+    fn default() -> Self {
+        Self {
+            pipeline_ptr: 0,
+            winding: None,
+            cull_mode: None,
+            fill_mode: None,
+            depth_clip: None,
+            depth_stencil_ptr: 0,
+            depth_bias: None,
+            vertex_buffer_sizes: [0; CACHE_BUFFERS],
+        }
+    }
+}
+
+impl RenderPipelineCache {
+    fn reset(&mut self) {
+        self.pipeline_ptr = 0;
+        self.winding = None;
+        self.cull_mode = None;
+        self.fill_mode = None;
+        self.depth_clip = None;
+        self.depth_stencil_ptr = 0;
+        self.depth_bias = None;
+        self.vertex_buffer_sizes.fill(0);
+    }
+}
+
 // Any state in this struct that may be dirty after an abandoned encoding must
 // be reset in `discard_encoding` for possible encoder reuse.
 struct CommandState {
@@ -1384,6 +1468,22 @@ struct CommandState {
     compute_has_timestamps: bool,
     compute_needs_end_on_pass_exit: bool,
     compute_reused: bool,
+    compute_concurrent: bool,
+    compute_pipeline_ptr: usize,
+    /// Per-slot `(raw MTLBuffer ptr, writable)` bound in the active compute pass.
+    compute_slot_access: [Option<(NonNull<ProtocolObject<dyn MTLBuffer>>, bool)>; CACHE_BUFFERS],
+    /// Bitmask of compute buffer slots currently populated by each bind group index.
+    compute_group_slot_masks: [u32; crate::MAX_BIND_GROUPS],
+    /// Buffers written by a previous dispatch in the open concurrent compute encoder since their last barrier.
+    compute_written_buffers: Vec<NonNull<ProtocolObject<dyn MTLBuffer>>>,
+    /// Buffers read by a previous dispatch in the open concurrent compute encoder since their last barrier.
+    compute_read_buffers: Vec<NonNull<ProtocolObject<dyn MTLBuffer>>>,
+    /// Scratch buffer for `memoryBarrierWithResources_count`.
+    compute_barrier_scratch: Vec<NonNull<ProtocolObject<dyn MTLResource>>>,
+    render_pipeline_cache: RenderPipelineCache,
+    vs_cache: StageBindingCache,
+    fs_cache: StageBindingCache,
+    cs_cache: StageBindingCache,
     raw_primitive_type: MTLPrimitiveType,
     index: Option<IndexState>,
     stage_infos: MultiStageData<PipelineStageInfo>,

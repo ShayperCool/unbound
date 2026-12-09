@@ -20,8 +20,7 @@ use objc2_metal::{
     MTLResourceID, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
     MTLSamplerMipFilter, MTLSamplerState, MTLSize, MTLStencilDescriptor, MTLStorageMode,
     MTLTexture, MTLTextureDescriptor, MTLTextureSwizzle, MTLTextureSwizzleChannels, MTLTextureType,
-    MTLTriangleFillMode, MTLVertexDescriptor,
-    MTLVertexStepFunction,
+    MTLTriangleFillMode, MTLVertexDescriptor, MTLVertexStepFunction,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
 
@@ -1135,7 +1134,6 @@ impl super::Device {
             })
         })
     }
-
 }
 
 impl crate::Device for super::Device {
@@ -1766,6 +1764,7 @@ impl crate::Device for super::Device {
                                 dynamic_index: None,
                                 binding_size: None,
                                 binding_location: layout.binding,
+                                writable: false,
                             });
                         }
                         counter.buffers += 1;
@@ -1815,6 +1814,12 @@ impl crate::Device for super::Device {
                                             },
                                             binding_size,
                                             binding_location: layout.binding,
+                                            writable: matches!(
+                                                ty,
+                                                wgt::BufferBindingType::Storage {
+                                                    read_only: false
+                                                }
+                                            ),
                                         }
                                     }));
                                 counter.buffers += 1;
@@ -1870,6 +1875,7 @@ impl crate::Device for super::Device {
                                     dynamic_index: None,
                                     binding_size: None,
                                     binding_location: layout.binding,
+                                    writable: false,
                                 });
                                 counter.textures += 3;
                                 counter.buffers += 1;

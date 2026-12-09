@@ -65,5 +65,7 @@ PATCHES.append('native-metal-pso-binary-archive.patch')
 PATCHES.append('native-metal-prepass-cb-coalesce.patch')
 # Metal unpresented-drawable pacing (`MTLDrawable::addPresentedHandler`), Immediate timeout safety, and per-thread signal event isolation.
 PATCHES.append('native-metal-present-pacing.patch')
+# Metal HAL binding/pipeline state caches, `set*BufferOffset_atIndex`, concurrent compute encoders with per-resource memory barriers, and wgpu-core same-group dynamic-offset fast path.
+PATCHES.append('native-metal-perf.patch')
 
 if __name__ == '__main__': main()

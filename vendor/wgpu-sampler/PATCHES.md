@@ -493,3 +493,36 @@ recycles drawables at the display refresh rate, without altering synchronized (`
 
 Verified by `crates/unbound-app/src/render/mod.rs` unit and Metal `CAMetalLayer` GPU tests and
 macOS Metal parity probes.
+
+## Metal HAL state caching, concurrent compute encoders, and dynamic-offset fast path (`native-metal-perf.patch`)
+
+Reduces Metal render-thread encoding overhead and enables concurrent execution of independent small
+compute dispatches on Apple Silicon GPUs without changing observable WebGPU or Unity semantics.
+
+- **Metal HAL render & compute encoder state caching (`wgpu-hal/src/metal/{mod.rs,command.rs}`):**
+  - Caches active per-stage Metal buffer `(ptr, offset)`, texture, sampler, and `_buffer_sizes`
+    bindings as well as render/compute pipeline state (`MTLRenderPipelineState`, winding, cull,
+    fill, depth-clip, depth-stencil, depth-bias, vertex buffer sizes) on `CommandState` (reset on
+    encoder begin/discard/leave).
+  - Uses `setVertexBufferOffset_atIndex`, `setFragmentBufferOffset_atIndex`, and
+    `setBufferOffset_atIndex` when only the offset of an already-bound `MTLBuffer` changes, skips
+    identical state/resource binds, skips empty Task/Mesh stage loops in `set_bind_group`, and
+    avoids mutating `storage_buffer_length_map` or re-uploading `_buffer_sizes` when sizes are
+    unchanged.
+- **Concurrent Metal compute encoders with per-resource buffer barriers (`wgpu-hal/src/metal/{mod.rs,device.rs,command.rs}`):**
+  - Tracks per-binding `writable` storage flags in `BufferLikeResource::Buffer` and opens
+    timestamp-free Metal compute encoders with `MTLDispatchType::Concurrent`.
+  - Tracks buffers read and written by dispatches since their last barrier in the open concurrent
+    encoder and emits `memoryBarrierWithResources_count` only for buffers with RAW, WAW, or WAR
+    hazards (and `memoryBarrierWithScope(MTLBarrierScope::Buffers)` before an indirect dispatch
+    reading a written indirect buffer, or `Buffers | Textures` before texture/indirect-resource
+    compute passes).
+- **Same-group dynamic-offset fast path (`wgpu-core/src/command/{bind.rs,pass.rs}`):**
+  - When `PassState::set_bind_group` rebinds the identical `BindGroup` already assigned to a slot
+    with updated dynamic offsets, skips redundant tracker insertion, device check, `UsageScope`
+    merging, and per-resource memory-init action re-scanning (`Binder::init_checked_mask`), while
+    still validating and updating dynamic offsets.
+
+Verified by `crates/unbound-app/src/render/metal_cb_tests.rs` (including concurrent RAW/WAW/WAR,
+indirect dispatch, and dynamic-offset render tests), `wgpu-core` tests, and macOS Metal parity
+probes.

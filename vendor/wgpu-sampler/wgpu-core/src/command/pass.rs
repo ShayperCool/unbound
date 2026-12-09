@@ -98,6 +98,13 @@ where
     state.dynamic_offset_count += num_dynamic_offsets;
 
     if let Some(bind_group) = bind_group {
+        if state.binder.is_same_group(index as usize, &bind_group) {
+            bind_group.validate_dynamic_bindings(index, &state.temp_offsets)?;
+            state
+                .binder
+                .update_dynamic_offsets(index as usize, &state.temp_offsets);
+            return Ok(());
+        }
         // Add the bind group to the tracker. This is done for both compute and
         // render passes, and is used to fail submission of the command buffer if
         // any resource in any of the bind groups has been destroyed, whether or
@@ -146,6 +153,8 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
     if dirty_mask == 0 {
         return Ok(());
     }
+    let init_checked = state.binder.init_checked_mask();
+    let mut newly_checked = 0u32;
     let entries = state.binder.list_valid_with_mask(dirty_mask);
     let pipeline_layout = state.binder.pipeline_layout.as_ref().unwrap();
     let raw_layout = pipeline_layout
@@ -153,37 +162,43 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
         .expect("Pipeline layout should be valid at this point");
 
     for (i, bind_group, dynamic_offsets) in entries {
-        for action in bind_group.buffer_init_actions.iter() {
-            if let Some(pending) = action.buffer.check_init_action(action) {
-                state.base.buffer_memory_init_actions.push(pending);
+        let bit = 1u32 << i;
+        if (init_checked & bit) == 0 {
+            for action in bind_group.buffer_init_actions.iter() {
+                if let Some(pending) = action.buffer.check_init_action(action) {
+                    state.base.buffer_memory_init_actions.push(pending);
+                }
             }
-        }
-        for action in bind_group.texture_init_actions.iter() {
-            state.base.texture_memory_actions.register_init_action_into(
-                action,
-                &mut state.pending_discard_init_fixups,
-            );
-        }
+            for action in bind_group.texture_init_actions.iter() {
+                state
+                    .base
+                    .texture_memory_actions
+                    .register_init_action_into(action, &mut state.pending_discard_init_fixups);
+            }
 
-        if !bind_group.used.acceleration_structures.is_empty() {
-            let used_resource = bind_group
-                .used
-                .acceleration_structures
-                .into_iter()
-                .map(|tlas| crate::ray_tracing::AsAction::UseTlas(tlas.clone()));
+            if !bind_group.used.acceleration_structures.is_empty() {
+                let used_resource = bind_group
+                    .used
+                    .acceleration_structures
+                    .into_iter()
+                    .map(|tlas| crate::ray_tracing::AsAction::UseTlas(tlas.clone()));
 
-            state.base.as_actions.extend(used_resource);
+                state.base.as_actions.extend(used_resource);
+            }
+            newly_checked |= bit;
         }
 
         let raw_bg = bind_group.try_raw(state.base.snatch_guard)?;
         unsafe {
-            state.base.raw_encoder.set_bind_group(
-                raw_layout,
-                i as u32,
-                raw_bg,
-                dynamic_offsets,
-            );
+            state
+                .base
+                .raw_encoder
+                .set_bind_group(raw_layout, i as u32, raw_bg, dynamic_offsets);
         }
+    }
+
+    if newly_checked != 0 {
+        state.binder.mark_init_checked_mask(newly_checked);
     }
 
     Ok(())

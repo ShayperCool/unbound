@@ -357,6 +357,9 @@ pub(super) struct Binder {
     pub(super) pipeline_layout: Option<Arc<PipelineLayout>>,
     manager: compat::BoundBindGroupLayouts,
     payloads: [EntryPayload; hal::MAX_BIND_GROUPS],
+    /// Bitmask of bind-group slots whose currently bound group has already had its
+    /// buffer/texture memory-init actions and TLAS uses registered in this pass.
+    init_checked_mask: u32,
 }
 
 impl Binder {
@@ -365,6 +368,7 @@ impl Binder {
             pipeline_layout: None,
             manager: compat::BoundBindGroupLayouts::new(),
             payloads: Default::default(),
+            init_checked_mask: 0,
         }
     }
     pub(super) fn reset(&mut self) {
@@ -373,6 +377,32 @@ impl Binder {
         for payload in self.payloads.iter_mut() {
             payload.reset();
         }
+        self.init_checked_mask = 0;
+    }
+
+    pub(super) fn is_same_group(&self, index: usize, bind_group: &Arc<BindGroup>) -> bool {
+        self.payloads[index]
+            .group
+            .as_ref()
+            .is_some_and(|existing| existing.is_equal(bind_group))
+    }
+
+    pub(super) fn update_dynamic_offsets(&mut self, index: usize, offsets: &[wgt::DynamicOffset]) {
+        let payload = &mut self.payloads[index];
+        if payload.dynamic_offsets.as_slice() == offsets {
+            return;
+        }
+        payload.dynamic_offsets.clear();
+        payload.dynamic_offsets.extend_from_slice(offsets);
+        self.manager.mark_dirty(index);
+    }
+
+    pub(super) fn init_checked_mask(&self) -> u32 {
+        self.init_checked_mask
+    }
+
+    pub(super) fn mark_init_checked_mask(&mut self, mask: u32) {
+        self.init_checked_mask |= mask;
     }
 
     /// Returns `true` if the pipeline layout has been changed, i.e. if the
@@ -450,11 +480,13 @@ impl Binder {
             }
         }
 
+        self.init_checked_mask &= !(1u32 << index);
         self.manager.assign(index, bind_group.layout.clone());
     }
 
     pub(super) fn clear_group(&mut self, index: usize) {
         self.payloads[index].reset();
+        self.init_checked_mask &= !(1u32 << index);
         self.manager.clear(index);
     }
 
