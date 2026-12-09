@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Text;
 using UnityEngine;
 
@@ -529,20 +530,44 @@ namespace Unbound.Runtime
 
         static void F32(float v) => U32(*(uint*)&v);
 
-        static void Vec4(Vector4 v) { F32(v.x); F32(v.y); F32(v.z); F32(v.w); }
+        static void Vec4(Vector4 v)
+        {
+            Reserve(16);
+            fixed (byte* p = &s_Buffer[s_Length])
+            {
+                float* f = (float*)p;
+                f[0] = v.x; f[1] = v.y; f[2] = v.z; f[3] = v.w;
+            }
+            s_Length += 16;
+        }
 
-        static void Color(Color c) { F32(c.r); F32(c.g); F32(c.b); F32(c.a); }
+        static void Color(Color c)
+        {
+            Reserve(16);
+            fixed (byte* p = &s_Buffer[s_Length])
+            {
+                float* f = (float*)p;
+                f[0] = c.r; f[1] = c.g; f[2] = c.b; f[3] = c.a;
+            }
+            s_Length += 16;
+        }
 
-        static void Rect(Rect r) { F32(r.x); F32(r.y); F32(r.width); F32(r.height); }
+        static void Rect(Rect r)
+        {
+            Reserve(16);
+            fixed (byte* p = &s_Buffer[s_Length])
+            {
+                float* f = (float*)p;
+                f[0] = r.x; f[1] = r.y; f[2] = r.width; f[3] = r.height;
+            }
+            s_Length += 16;
+        }
 
         static void Matrix(in Matrix4x4 m)
         {
             Reserve(64);
             fixed (byte* p = &s_Buffer[s_Length])
-            {
-                var f = (float*)p;
-                for (int i = 0; i < 16; i++) f[i] = m[i];
-            }
+                Unsafe.WriteUnaligned(p, m);
             s_Length += 64;
         }
 
@@ -831,10 +856,16 @@ namespace Unbound.Runtime
         /// contiguous static-batched submeshes.</summary>
         internal static void DrawIndexRange(uint firstIndex, uint indexCount, int baseVertex = 0)
         {
-            U8(DrawIndexRangeOp);
-            U32(firstIndex);
-            U32(indexCount);
-            I32(baseVertex);
+            Reserve(13);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = DrawIndexRangeOp;
+                Unsafe.WriteUnaligned(p + 1, firstIndex);
+                Unsafe.WriteUnaligned(p + 5, indexCount);
+                Unsafe.WriteUnaligned(p + 9, baseVertex);
+            }
+            s_Length = pos + 13;
         }
 
         /// <summary>Updates the renderer's SRP batching flag.</summary>
@@ -1417,21 +1448,31 @@ namespace Unbound.Runtime
                 s_LastPendingMaterial = material;
             }
             s_PendingDrawOrDispatch = true;
-            U8(DrawOp);
-            U64(mesh);
-            I32(submesh);
-            U64(material);
-            I32(pass);
-            Matrix(model);
-            Color(color);
-            U64(mainTexture);
-            // Winding flags also retain a reflection baked into world-space renderer geometry.
-            U8((byte)((clip.HasValue ? 1 : 0) | (rawWinding ? 2 : 0) | (flipWinding ? 4 : 0)
+            byte flags = (byte)((clip.HasValue ? 1 : 0) | (rawWinding ? 2 : 0) | (flipWinding ? 4 : 0)
                 | (tint == DrawTint.Vertices ? 8 : 0) | (tint == DrawTint.Constant ? 16 : 0)
-                | (reuseProps ? DrawFlagReuseProperties : 0)));
-            Rect(clip ?? default);
-            if (reuseProps) return;
-            U32((uint)props.Length);
+                | (reuseProps ? DrawFlagReuseProperties : 0));
+            var clipRect = clip ?? default;
+            int headerBytes = reuseProps ? 130 : 134;
+            Reserve(headerBytes);
+            int pos = s_Length;
+            fixed (byte* dst = &s_Buffer[pos])
+            {
+                dst[0] = DrawOp;
+                Unsafe.WriteUnaligned(dst + 1, mesh);
+                Unsafe.WriteUnaligned(dst + 9, submesh);
+                Unsafe.WriteUnaligned(dst + 13, material);
+                Unsafe.WriteUnaligned(dst + 21, pass);
+                Unsafe.WriteUnaligned(dst + 25, model);
+                float* cf = (float*)(dst + 89);
+                cf[0] = color.r; cf[1] = color.g; cf[2] = color.b; cf[3] = color.a;
+                Unsafe.WriteUnaligned(dst + 105, mainTexture);
+                dst[113] = flags;
+                float* rf = (float*)(dst + 114);
+                rf[0] = clipRect.x; rf[1] = clipRect.y; rf[2] = clipRect.width; rf[3] = clipRect.height;
+                if (!reuseProps) Unsafe.WriteUnaligned(dst + 130, (uint)props.Length);
+            }
+            s_Length = pos + headerBytes;
+            if (reuseProps || props.Length == 0) return;
             for (int i = 0; i < props.Length; i++)
             {
                 ref readonly var p = ref props[i];
@@ -1488,6 +1529,63 @@ namespace Unbound.Runtime
                 }
             }
             s_Length += bytes;
+        }
+
+        /// <summary>Fast single-reserve draw encoder for the common case of a white, unclipped,
+        /// zero-property draw (with optional coalesced static-batch index range).</summary>
+        internal static void DrawFastNoProps(ulong mesh, int submesh, ulong material, int pass, in Matrix4x4 model,
+            bool flipWinding = false, uint indexStart = 0, uint indexCount = 0)
+        {
+            if (s_State.Scissor.HasValue || s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None)
+            {
+                if (indexCount > 0) DrawIndexRange(indexStart, indexCount, 0);
+                Draw(mesh, submesh, material, pass, in model, UnityEngine.Color.white, flipWinding: flipWinding);
+                return;
+            }
+            s_LastDrawProps = null;
+            if (OnScreen) ScreenWrites++;
+            Unbound.Runtime.Profiling.RenderStats.Draw(material, pass);
+            if (mesh != s_LastPendingMesh)
+            {
+                s_PendingMeshes.Add(mesh);
+                s_LastPendingMesh = mesh;
+            }
+            if (material != s_LastPendingMaterial)
+            {
+                s_PendingMaterials.Add(material);
+                s_LastPendingMaterial = material;
+            }
+            s_PendingDrawOrDispatch = true;
+            bool hasRange = indexCount > 0;
+            int totalBytes = hasRange ? 147 : 134;
+            Reserve(totalBytes);
+            int pos = s_Length;
+            fixed (byte* basePtr = &s_Buffer[pos])
+            {
+                byte* dst = basePtr;
+                if (hasRange)
+                {
+                    dst[0] = DrawIndexRangeOp;
+                    Unsafe.WriteUnaligned(dst + 1, indexStart);
+                    Unsafe.WriteUnaligned(dst + 5, indexCount);
+                    Unsafe.WriteUnaligned(dst + 9, 0);
+                    dst += 13;
+                }
+                dst[0] = DrawOp;
+                Unsafe.WriteUnaligned(dst + 1, mesh);
+                Unsafe.WriteUnaligned(dst + 9, submesh);
+                Unsafe.WriteUnaligned(dst + 13, material);
+                Unsafe.WriteUnaligned(dst + 21, pass);
+                Unsafe.WriteUnaligned(dst + 25, model);
+                float* cf = (float*)(dst + 89);
+                cf[0] = 1f; cf[1] = 1f; cf[2] = 1f; cf[3] = 1f;
+                Unsafe.WriteUnaligned(dst + 105, 0UL);
+                dst[113] = flipWinding ? (byte)4 : (byte)0;
+                Unsafe.WriteUnaligned(dst + 114, 0UL);
+                Unsafe.WriteUnaligned(dst + 122, 0UL);
+                Unsafe.WriteUnaligned(dst + 130, 0u);
+            }
+            s_Length = pos + totalBytes;
         }
 
         /// <summary>An array's components per element, its length and its floats.</summary>

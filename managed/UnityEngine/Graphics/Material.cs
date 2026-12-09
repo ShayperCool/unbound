@@ -259,6 +259,18 @@ namespace UnityEngine
             internal int m_PassKeyStamp = -1;
             internal int m_PassKey0 = -1, m_PassKey1 = -1, m_PassKey2 = -1;
             internal ulong m_PassVal0, m_PassVal1, m_PassVal2;
+            internal string m_FastTag;
+            internal ShaderPassInfo m_FastTagPassInfo;
+            internal int m_FastTagVersion = -1;
+            internal int m_FastTagLodEpoch = -1;
+            internal int m_FastTagPassStamp = -1;
+            internal int m_FastTagQueue;
+            internal int m_FastTagShaderId;
+            internal int m_FastTagFirstPass;
+            internal int m_FastTagPassCount;
+            internal ulong m_FastTagVariantKey;
+            internal bool m_FastTagHasPass;
+            internal bool m_FastTagHasDisabled;
         }
 
         static readonly int[] s_RenderStatePropIds =
@@ -288,6 +300,118 @@ namespace UnityEngine
         /// SRP Batcher SetPass grouping: identical for materials sharing the same shader, local
         /// keywords (ignoring <c>INSTANCING_ON</c>), and ShaderLab render-state properties.
         /// O(1) zero-allocation lookup when <see cref="m_Version"/> has not changed.</summary>
+        /// <summary>Cached single-LightMode pass match, queue, and SRP variant key for hot
+        /// renderer-list loops (for example shadow-caster lists across many lights). Invalidates
+        /// automatically on material edits, LOD changes, shader reloads, or pass-keyword updates.</summary>
+        internal void GetSingleTagDrawInfo(string tag, out int queue, out int firstPass, out int passCount,
+            out ulong variantKey, out int shaderId, out bool hasDisabled, out bool hasPass)
+        {
+            var s = m_State;
+            if (s.m_Parent != null) Inherit();
+            if (PendingEditorValidation != PendingValidation.None) ValidateDeferredEditorForDraw();
+            var sh = s.m_Shader;
+            if (sh != null && !sh.m_Destroyed)
+            {
+                if (sh.IsLodHidden)
+                {
+                    queue = renderQueue;
+                    firstPass = -1;
+                    passCount = 0;
+                    variantKey = 0UL;
+                    shaderId = sh.GetInstanceID();
+                    hasDisabled = false;
+                    hasPass = false;
+                    return;
+                }
+                var passInfo = sh.PassInfo;
+                int lodEpoch = Shader.s_LodEpoch;
+                int passStamp = sh.CurrentPassKeywordsStamp;
+                if (s.m_FastTagVersion == s.m_Version
+                    && s.m_FastTagLodEpoch == lodEpoch
+                    && s.m_FastTagPassStamp == passStamp
+                    && ReferenceEquals(s.m_FastTagPassInfo, passInfo)
+                    && (ReferenceEquals(s.m_FastTag, tag) || string.Equals(s.m_FastTag, tag, StringComparison.Ordinal)))
+                {
+                    queue = s.m_FastTagQueue;
+                    firstPass = s.m_FastTagFirstPass;
+                    passCount = s.m_FastTagPassCount;
+                    variantKey = s.m_FastTagVariantKey;
+                    shaderId = s.m_FastTagShaderId;
+                    hasDisabled = s.m_FastTagHasDisabled;
+                    hasPass = s.m_FastTagHasPass;
+                    return;
+                }
+                queue = renderQueue;
+                bool matchedAny;
+                if (passInfo != null)
+                {
+                    firstPass = -1;
+                    passCount = 0;
+                    for (int p = 0; p < passInfo.Passes.Count; p++)
+                    {
+                        if (!passInfo.CanDraw(p) || passInfo.LightMode(p) != tag) continue;
+                        firstPass = p;
+                        passCount = 1;
+                        break;
+                    }
+                    matchedAny = passCount > 0;
+                }
+                else
+                {
+                    firstPass = -1;
+                    passCount = 1;
+                    matchedAny = true;
+                }
+                hasPass = matchedAny;
+                hasDisabled = HasDisabledPasses && PassDisabled(tag);
+                int srpPass = passInfo is { Found: true } && matchedAny ? firstPass : -1;
+                if (matchedAny)
+                {
+                    variantKey = SrpVariantKeyForPass(srpPass, out shaderId);
+                }
+                else
+                {
+                    variantKey = 0UL;
+                    shaderId = sh.GetInstanceID();
+                }
+                s.m_FastTag = tag;
+                s.m_FastTagPassInfo = passInfo;
+                s.m_FastTagVersion = s.m_Version;
+                s.m_FastTagLodEpoch = lodEpoch;
+                s.m_FastTagPassStamp = sh.CurrentPassKeywordsStamp;
+                s.m_FastTagQueue = queue;
+                s.m_FastTagShaderId = shaderId;
+                s.m_FastTagFirstPass = srpPass;
+                s.m_FastTagPassCount = passInfo is { Found: true } ? passCount : 1;
+                s.m_FastTagVariantKey = variantKey;
+                s.m_FastTagHasPass = hasPass;
+                s.m_FastTagHasDisabled = hasDisabled;
+                firstPass = s.m_FastTagFirstPass;
+                passCount = s.m_FastTagPassCount;
+                return;
+            }
+            queue = renderQueue;
+            firstPass = -1;
+            passCount = 1;
+            variantKey = 0UL;
+            shaderId = 0;
+            hasDisabled = HasDisabledPasses && PassDisabled(tag);
+            hasPass = true;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal ulong SyncFast()
+        {
+            var s = m_State;
+            if (!s.m_Dirty && s.m_Handle != 0 && s.m_Parent == null && PendingEditorValidation == PendingValidation.None
+                && s.m_LodEpoch == Shader.s_LodEpoch
+                && s.m_DestroyedTextureEpoch == Texture.s_DestroyedEpoch
+                && (s.m_Textures.Count == 0 || s.m_TextureSyncEpoch == Texture.s_SyncEpoch)
+                && (!s.m_HasDynamicScaleTexture || (s.m_DynamicScaleW == ScalableBufferManager.widthScaleFactor && s.m_DynamicScaleH == ScalableBufferManager.heightScaleFactor)))
+                return s.m_Handle;
+            return Sync(profileDraw: false);
+        }
+
         internal ulong SrpVariantKey(out int shaderId) => SrpVariantKeyForPass(-1, out shaderId);
 
         /// <summary>Computes a zero-allocation cached SRP Batcher pipeline-variant hash for pass

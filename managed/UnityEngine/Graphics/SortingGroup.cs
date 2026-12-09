@@ -196,6 +196,13 @@ namespace UnityEngine.Rendering
         /// <summary>Sort with the renderers at the root, ignoring enclosing groups.</summary>
         public bool sortAtRoot { get => m_SortAtRoot; set => m_SortAtRoot = value; }
 
+        /// <summary>True when at least one active or unattached SortingGroup exists.</summary>
+        internal static bool HasAnyActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (s_ByGameObject.Count | s_UnattachedCount) != 0;
+        }
+
         /// <summary>The nearest active and enabled sorting group on a renderer's GameObject or above
         /// it.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

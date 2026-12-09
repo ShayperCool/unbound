@@ -1655,6 +1655,12 @@ pub fn cull_shadow_split(
     } else {
         0
     };
+    let split_planes_mask = if split_plane_count > 0 {
+        (1u32 << split_plane_count) - 1
+    } else {
+        0
+    };
+    let hull_planes_mask = all_planes_mask & !split_planes_mask;
     let r = &mut rw.renderers;
     let lods = &mut rw.lod_groups;
     r.bvh_stack.clear();
@@ -1693,16 +1699,46 @@ pub fn cull_shadow_split(
         } else {
             let start = node.first as usize;
             let end = start + node.count as usize;
-            let mut hit_mask = planes.test_leaf_simd(
-                &r.bvh.leaf_cx[start..end],
-                &r.bvh.leaf_cy[start..end],
-                &r.bvh.leaf_cz[start..end],
-                &r.bvh.leaf_ex[start..end],
-                &r.bvh.leaf_ey[start..end],
-                &r.bvh.leaf_ez[start..end],
-                next_planes,
-                true,
-            );
+            let split_active = next_planes & split_planes_mask;
+            let hull_active = next_planes & hull_planes_mask;
+            let mut hit_mask = if split_active != 0 && hull_active != 0 {
+                let first = planes.test_leaf_simd(
+                    &r.bvh.leaf_cx[start..end],
+                    &r.bvh.leaf_cy[start..end],
+                    &r.bvh.leaf_cz[start..end],
+                    &r.bvh.leaf_ex[start..end],
+                    &r.bvh.leaf_ey[start..end],
+                    &r.bvh.leaf_ez[start..end],
+                    split_active,
+                    true,
+                );
+                if first == 0 {
+                    0
+                } else {
+                    first
+                        & planes.test_leaf_simd(
+                            &r.bvh.leaf_cx[start..end],
+                            &r.bvh.leaf_cy[start..end],
+                            &r.bvh.leaf_cz[start..end],
+                            &r.bvh.leaf_ex[start..end],
+                            &r.bvh.leaf_ey[start..end],
+                            &r.bvh.leaf_ez[start..end],
+                            hull_active,
+                            true,
+                        )
+                }
+            } else {
+                planes.test_leaf_simd(
+                    &r.bvh.leaf_cx[start..end],
+                    &r.bvh.leaf_cy[start..end],
+                    &r.bvh.leaf_cz[start..end],
+                    &r.bvh.leaf_ex[start..end],
+                    &r.bvh.leaf_ey[start..end],
+                    &r.bvh.leaf_ez[start..end],
+                    next_planes,
+                    true,
+                )
+            };
             while hit_mask != 0 {
                 let lane = hit_mask.trailing_zeros() as usize;
                 hit_mask &= hit_mask - 1;
@@ -2088,12 +2124,6 @@ pub fn compute_shadow_caster_bounds(
             encapsulate(cx, cy, cz, ex, ey, ez);
         }
     } else {
-        let r = &mut rw.renderers;
-        let lods = &mut rw.lod_groups;
-        r.bvh_stack.clear();
-        if !r.bvh.nodes.is_empty() {
-            r.bvh_stack.push((0, 0));
-        }
         let all_hull = if hull.count >= 32 {
             u32::MAX
         } else if hull.count > 0 {
@@ -2106,8 +2136,14 @@ pub fn compute_shadow_caster_bounds(
         } else {
             0
         };
+        let r = &mut rw.renderers;
+        let lods = &mut rw.lod_groups;
+        r.bvh_stack.clear();
+        if !r.bvh.nodes.is_empty() {
+            r.bvh_stack.push((0, (all_vol << 24) | all_hull));
+        }
 
-        while let Some((node_idx, _)) = r.bvh_stack.pop() {
+        while let Some((node_idx, packed_planes)) = r.bvh_stack.pop() {
             let node = r.bvh.nodes[node_idx as usize];
             if (node.layer_mask & mask) == 0 || (node.shadow_mode_mask & caster_shadow_mask) == 0 {
                 continue;
@@ -2125,42 +2161,55 @@ pub fn compute_shadow_caster_bounds(
             {
                 continue;
             }
-            if all_vol != 0 && volume.test_bvh_node(&node, all_vol).is_none() {
-                continue;
-            }
-            if all_hull != 0 && hull.test_bvh_node(&node, all_hull).is_none() {
-                continue;
-            }
+            let active_vol = packed_planes >> 24;
+            let active_hull = packed_planes & 0x00FF_FFFF;
+            let next_vol = if active_vol != 0 {
+                let Some(nv) = volume.test_bvh_node(&node, active_vol) else {
+                    continue;
+                };
+                nv
+            } else {
+                0
+            };
+            let next_hull = if active_hull != 0 {
+                let Some(nh) = hull.test_bvh_node(&node, active_hull) else {
+                    continue;
+                };
+                nh
+            } else {
+                0
+            };
             if node.count == 0 {
+                let next_packed = (next_vol << 24) | next_hull;
                 let left = node.first;
-                r.bvh_stack.push((left + 1, 0));
-                r.bvh_stack.push((left, 0));
+                r.bvh_stack.push((left + 1, next_packed));
+                r.bvh_stack.push((left, next_packed));
             } else {
                 let start = node.first as usize;
                 let end = start + node.count as usize;
-                let mut hit_mask = if all_hull != 0 {
-                    hull.test_leaf_simd(
+                let mut hit_mask = if next_vol != 0 {
+                    volume.test_leaf_simd(
                         &r.bvh.leaf_cx[start..end],
                         &r.bvh.leaf_cy[start..end],
                         &r.bvh.leaf_cz[start..end],
                         &r.bvh.leaf_ex[start..end],
                         &r.bvh.leaf_ey[start..end],
                         &r.bvh.leaf_ez[start..end],
-                        all_hull,
+                        next_vol,
                         false,
                     )
                 } else {
                     (1u32 << (end - start)) - 1
                 };
-                if hit_mask != 0 && all_vol != 0 {
-                    hit_mask &= volume.test_leaf_simd(
+                if hit_mask != 0 && next_hull != 0 {
+                    hit_mask &= hull.test_leaf_simd(
                         &r.bvh.leaf_cx[start..end],
                         &r.bvh.leaf_cy[start..end],
                         &r.bvh.leaf_cz[start..end],
                         &r.bvh.leaf_ex[start..end],
                         &r.bvh.leaf_ey[start..end],
                         &r.bvh.leaf_ez[start..end],
-                        all_vol,
+                        next_hull,
                         false,
                     );
                 }

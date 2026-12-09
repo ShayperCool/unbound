@@ -2052,6 +2052,11 @@ namespace UnityEngine
         [ThreadStatic] internal static uint[] s_UploadIndices;
         [ThreadStatic] static SubMeshPacket[] s_UploadSubmeshes;
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal ulong SyncFast() =>
+            !m_Dirty && m_Handle != 0 && m_GraphicsVertexBuffers == null && m_GraphicsSources == null && !m_GraphicsBindingDirty
+                ? m_Handle : Sync();
+
         /// <summary>Sends the mesh to the renderer when it changed; returns its handle.</summary>
         internal unsafe ulong Sync()
         {

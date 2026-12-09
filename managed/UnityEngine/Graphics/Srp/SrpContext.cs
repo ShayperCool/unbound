@@ -272,7 +272,7 @@ namespace UnityEngine.Rendering
             outBounds = default;
             var data = Data;
             if (data == null || lightIndex < 0 || lightIndex >= data.Lights.Length) return false;
-            return ShadowCasterCulling.CasterBounds(data, data.Lights[lightIndex], out outBounds);
+            return ShadowCasterCulling.CasterBounds(data, data.Lights[lightIndex], out outBounds, lightIndex);
         }
 
         /// <summary>
@@ -1476,6 +1476,16 @@ namespace Unbound.Runtime
         internal Vector3[] ShadowFrustumCorners;
         internal Vector3 ShadowFrustumCenter;
         internal bool ShadowFrustumKnown;
+        internal struct CachedSweptHull
+        {
+            internal bool Valid;
+            internal bool Positional;
+            internal Vector3 OriginOrDir;
+            internal int PlaneCount;
+        }
+        internal CachedSweptHull[] SweptHulls;
+        internal Plane[] SweptHullPlanes;
+        internal int SweptHullCount;
         /// <summary>Snapshot of <see cref="Camera.layerCullDistances"/> and
         /// <see cref="Camera.layerCullSpherical"/> captured at <see cref="Culling.Cull"/> time
         /// (measured on Unity 6000.0.71f1, tests/projects/lightlayershadowcull postCullMutate).
@@ -1508,6 +1518,11 @@ namespace Unbound.Runtime
             ShadowFrustum = null;
             ShadowFrustumCenter = default;
             ShadowFrustumKnown = false;
+            if (SweptHulls != null && SweptHullCount > 0)
+            {
+                Array.Clear(SweptHulls, 0, SweptHullCount);
+                SweptHullCount = 0;
+            }
             HasCameraLayerCullDistances = false;
             CameraLayerCullSpherical = false;
             LodParams = default;

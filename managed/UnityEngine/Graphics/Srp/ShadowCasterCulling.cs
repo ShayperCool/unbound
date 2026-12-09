@@ -248,7 +248,7 @@ namespace Unbound.Runtime
                                 return ctx;
                             }
                             Span<Plane> hullBuf = stackalloc Plane[18];
-                            int hullCount = SweepTowardLight(faces, data.ShadowFrustumCorners, s_Edges, data.ShadowFrustumCenter, lightPos, positional: true, hullBuf);
+                            int hullCount = GetOrComputeSweptHull(data, light, faces, lightPos, positional: true, hullBuf);
                             ctx.m_HullPlaneCount = hullCount;
                             for (int i = 0; i < hullCount; i++)
                             {
@@ -325,12 +325,16 @@ namespace Unbound.Runtime
                     }
                 }
                 bool anyDist = false;
-                var camDists = m_CameraDistances != null ? m_CameraDistances.AsSpan() : ReadOnlySpan<float>.Empty;
-                for (int layer = 0; layer < 32; layer++)
+                bool hasLightLayerDists = m_ShadowLight != null && m_ShadowLight.type == LightType.Directional && m_ShadowLight.m_LayerShadowCullDistances != null;
+                if (m_CameraDistances != null || hasLightLayerDists)
                 {
-                    float d = EffectiveLayerDistance(camDists, m_ShadowLight, layer);
-                    p.EffectiveLayerDistances[layer] = d;
-                    if (d != 0f) anyDist = true;
+                    var camDists = m_CameraDistances != null ? m_CameraDistances.AsSpan() : ReadOnlySpan<float>.Empty;
+                    for (int layer = 0; layer < 32; layer++)
+                    {
+                        float d = EffectiveLayerDistance(camDists, m_ShadowLight, layer);
+                        p.EffectiveLayerDistances[layer] = d;
+                        if (d != 0f) anyDist = true;
+                    }
                 }
                 p.HasLayerDistances = anyDist ? 1 : 0;
                 p.LayerCullSpherical = m_Spherical ? 1 : 0;
@@ -512,8 +516,44 @@ namespace Unbound.Runtime
             }
         }
 
+        static int GetOrComputeSweptHull(CullingData data, int lightIndex, Plane[] faces, Vector3 originOrDir, bool positional, Span<Plane> into)
+        {
+            const int MaxHullPlanes = 18;
+            if (lightIndex >= 0 && data != null)
+            {
+                if (data.SweptHulls == null || data.SweptHulls.Length <= lightIndex)
+                {
+                    int newLen = Math.Max(lightIndex + 1, data.Lights.IsCreated ? data.Lights.Length : 16);
+                    int oldLen = data.SweptHulls?.Length ?? 0;
+                    Array.Resize(ref data.SweptHulls, newLen);
+                    Array.Resize(ref data.SweptHullPlanes, newLen * MaxHullPlanes);
+                    if (newLen > oldLen && data.SweptHullCount > oldLen) data.SweptHullCount = oldLen;
+                }
+                ref var slot = ref data.SweptHulls[lightIndex];
+                int baseIdx = lightIndex * MaxHullPlanes;
+                if (slot.Valid && slot.Positional == positional
+                    && BitConverter.SingleToInt32Bits(slot.OriginOrDir.x) == BitConverter.SingleToInt32Bits(originOrDir.x)
+                    && BitConverter.SingleToInt32Bits(slot.OriginOrDir.y) == BitConverter.SingleToInt32Bits(originOrDir.y)
+                    && BitConverter.SingleToInt32Bits(slot.OriginOrDir.z) == BitConverter.SingleToInt32Bits(originOrDir.z))
+                {
+                    int c = slot.PlaneCount;
+                    data.SweptHullPlanes.AsSpan(baseIdx, c).CopyTo(into);
+                    return c;
+                }
+                int count = SweepTowardLight(faces, data.ShadowFrustumCorners, s_Edges, data.ShadowFrustumCenter, originOrDir, positional, into);
+                into.Slice(0, count).CopyTo(data.SweptHullPlanes.AsSpan(baseIdx, count));
+                slot.Valid = true;
+                slot.Positional = positional;
+                slot.OriginOrDir = originOrDir;
+                slot.PlaneCount = count;
+                if (lightIndex + 1 > data.SweptHullCount) data.SweptHullCount = lightIndex + 1;
+                return count;
+            }
+            return SweepTowardLight(faces, data.ShadowFrustumCorners, s_Edges, data.ShadowFrustumCenter, originOrDir, positional, into);
+        }
+
         /// <summary>CullingResults.GetShadowCasterBounds for one visible light.</summary>
-        internal static bool CasterBounds(CullingData data, VisibleLight visible, out Bounds bounds)
+        internal static bool CasterBounds(CullingData data, VisibleLight visible, out Bounds bounds, int lightIndex = -1)
         {
             bounds = default;
             var light = visible.light;
@@ -553,8 +593,8 @@ namespace Unbound.Runtime
             if (useViewFrustum)
             {
                 hullCount = light.type == LightType.Directional
-                    ? SweepTowardLight(faces, data.ShadowFrustumCorners, s_Edges, data.ShadowFrustumCenter, light.transform.forward, false, hullBuf)
-                    : SweepTowardLight(faces, data.ShadowFrustumCorners, s_Edges, data.ShadowFrustumCenter, position, true, hullBuf);
+                    ? GetOrComputeSweptHull(data, lightIndex, faces, light.transform.forward, positional: false, hullBuf)
+                    : GetOrComputeSweptHull(data, lightIndex, faces, position, positional: true, hullBuf);
             }
             ReadOnlySpan<Plane> hull = hullBuf.Slice(0, hullCount);
 
@@ -593,15 +633,23 @@ namespace Unbound.Runtime
                 for (int i = 0; i < hullCount; i++) np.HullPlanes[i] = NativePlane.From(in hull[i]);
                 if (checkLayer)
                 {
-                    var camSpan = camDistances != null ? camDistances.AsSpan() : ReadOnlySpan<float>.Empty;
-                    bool anyDist = false;
-                    for (int layer = 0; layer < 32; layer++)
+                    bool hasLightLayerDists = light.type == LightType.Directional && light.m_LayerShadowCullDistances != null;
+                    if (camDistances != null || hasLightLayerDists)
                     {
-                        float d = EffectiveLayerDistance(camSpan, light, layer);
-                        np.EffectiveLayerDistances[layer] = d;
-                        if (d != 0f) anyDist = true;
+                        var camSpan = camDistances != null ? camDistances.AsSpan() : ReadOnlySpan<float>.Empty;
+                        bool anyDist = false;
+                        for (int layer = 0; layer < 32; layer++)
+                        {
+                            float d = EffectiveLayerDistance(camSpan, light, layer);
+                            np.EffectiveLayerDistances[layer] = d;
+                            if (d != 0f) anyDist = true;
+                        }
+                        if (!anyDist) np.CheckLayerDistance = 0;
                     }
-                    if (!anyDist) np.CheckLayerDistance = 0;
+                    else
+                    {
+                        np.CheckLayerDistance = 0;
+                    }
                 }
                 return RenderWorldNative.ComputeShadowCasterBounds(in np, out bounds);
             }

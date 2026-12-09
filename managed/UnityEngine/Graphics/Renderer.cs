@@ -1173,6 +1173,8 @@ namespace UnityEngine
         /// <summary>The UV channel realtime lightmap UVs are drawn from (TEXCOORD2).</summary>
         const int RealtimeUVChannel = 2;
 
+        internal bool HasNoVertexStreams => m_AdditionalVertexStreams == null && m_EnlightenVertexStream == null && m_StreamedMesh == null;
+
         /// <summary>The mesh with the additional vertex streams' channels over its own, and the
         /// realtime lightmap UVs of <see cref="enlightenVertexStream"/> over those.</summary>
         Mesh Streamed(Mesh mesh)

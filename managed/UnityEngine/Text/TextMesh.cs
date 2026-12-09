@@ -123,6 +123,9 @@ namespace UnityEngine
         public bool richText { get => m_RichText; set { m_RichText = value; MarkDirty(); } }
         public Color color { get => m_Color; set { m_Color = value; MarkDirty(); } }
 
+        /// <summary>True when at least one live TextMesh component exists in the session.</summary>
+        internal static bool HasAnyLive => s_Live > 0;
+
         /// <summary>The TextMesh of a renderer's GameObject, or null (no lookup while none exists).</summary>
         internal static TextMesh Of(GameObject go)
         {

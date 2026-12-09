@@ -174,6 +174,22 @@ namespace Unbound.Runtime
             /// call so nested/recursive renders never alias and steady-state draws allocate 0 bytes.</summary>
             internal sealed class RendererListScratch
             {
+                internal struct FastShadowPayload
+                {
+                    internal ulong Mesh;
+                    internal ulong MaterialHandle;
+                    internal Material Material;
+                    internal Transform StaticBatchRoot;
+                    internal int Submesh;
+                    internal int PassCount;
+                    internal uint SbIndexStart;
+                    internal uint SbIndexCount;
+                    internal long Triangles;
+                    internal long Vertices;
+                    internal bool HasModel;
+                    internal Matrix4x4 Model;
+                }
+
                 internal readonly List<DrawItem> Items = new List<DrawItem>();
                 internal readonly List<string> PassTags = new List<string>();
                 internal readonly Dictionary<ShaderPassInfo, (bool HasAny, int FirstPass, int Count)> PassMatch =
@@ -187,6 +203,8 @@ namespace Unbound.Runtime
                 internal QueueDistKey[] QueueDistKeys = new QueueDistKey[64];
                 internal GeneralSortKey[] GeneralSortKeys = new GeneralSortKey[64];
                 internal OpaqueStateKey[] OpaqueStateKeys = new OpaqueStateKey[64];
+                internal FastShadowPayload[] FastShadowPayloads = new FastShadowPayload[64];
+                internal int FastShadowPayloadCount;
                 internal ulong[] MaterialHandles = new ulong[256];
                 internal readonly Matrix4x4[] InstancedModels = new Matrix4x4[GfxStream.MaxGpuInstancesPerBatch];
                 internal readonly Vector4[] InstancedLightmapSts = new Vector4[GfxStream.MaxGpuInstancesPerBatch];
@@ -209,6 +227,11 @@ namespace Unbound.Runtime
                 internal void Reset()
                 {
                     Items.Clear();
+                    if (FastShadowPayloadCount > 0)
+                    {
+                        Array.Clear(FastShadowPayloads, 0, FastShadowPayloadCount);
+                        FastShadowPayloadCount = 0;
+                    }
                     PassTags.Clear();
                     PassMatch.Clear();
                     LastMatchMaterial = null;
@@ -1614,6 +1637,20 @@ namespace Unbound.Runtime
                 // material then draws them instead).
                 for (int i = 0; i < passNames.Count; i++) passTags.Add(passNames[i].name);
 
+                bool isShadowsFastCandidate = shadows.HasValue && data.UsedNativeCull
+                    && drawing.overrideMaterial == null && drawing.overrideShader == null && tagged == null
+                    && allLayers && !splitCull.Excluded && includeDefaultBatchLayer
+                    && (drawing.perObjectData & (PerObjectData.LightData | PerObjectData.LightIndices | PerObjectData.Lightmaps | PerObjectData.LightProbe | PerObjectData.LightProbeProxyVolume | PerObjectData.ReflectionProbes | PerObjectData.ReflectionProbeData | PerObjectData.MotionVectors)) == 0
+                    && !SpeedTreeWindSystem.HasWindTrees && !SortingGroup.HasAnyActive && !Trace.RenderDetailOn
+                    && passTags.Count == 1
+                    && !(Compat.RenderingMeasured && filtering.excludeMotionVectorObjects)
+                    && (sorting.criteria & (SortingCriteria.BackToFront | SortingCriteria.RendererPriority)) == 0
+                    && ((sorting.criteria & SortingCriteria.OptimizeStateChanges) != 0 || sorting.criteria == SortingCriteria.None)
+                    && s_ShadowmaskLight == null;
+                if (isShadowsFastCandidate
+                    && TryDrawShadowListFast(data, in drawing, in filtering, in splitCull, passTags, shadows.Value, shadowLight, shadowSplit, context, scratch))
+                    return;
+
                 s_CollectingList = range;
                 s_CollectingShadows = shadows.HasValue;
                 try
@@ -2177,6 +2214,563 @@ namespace Unbound.Runtime
                 s_CollectingShadows = prevShadows;
                 ReturnListScratch(scratch);
             }
+        }
+
+        static readonly Matrix4x4 s_IdentityMatrix = Matrix4x4.identity;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        static ulong MixSrpSetPassKey(ulong variantKey, bool windingFlip, uint drawMode)
+        {
+            if (variantKey == 0UL) return 0UL;
+            ulong h = (variantKey ^ ((drawMode << 1) | (windingFlip ? 1u : 0u))) * 1099511628211UL;
+            return h == 0UL ? 1UL : h;
+        }
+
+        /// <summary>Zero-DrawItem fast path for native-culled SRP shadow caster lists (for example
+        /// URP additional-light shadow maps). Plain MeshRenderers bypass CollectDraws and 350-byte
+        /// DrawItem assembly, sorting alongside any fallback renderers (SkinnedMeshRenderer,
+        /// ParticleSystem, MaterialPropertyBlock, BRG, queued draws) in one unified OpaqueStateKey
+        /// pass with identical sort order, static-batch coalescing, SetPass grouping, and stats.</summary>
+        static bool TryDrawShadowListFast(CullingData data, in DrawingSettings drawing, in FilteringSettings filtering,
+            in ShadowCasterCulling.SplitCullContext splitCull, List<string> passTags, ShadowObjectsFilter shadowFilter,
+            int shadowLight, int shadowSplit, CameraContext context, CameraContext.RendererListScratch scratch)
+        {
+            if (!RenderRegistry.Renderers.EnsureNativeSynced()) return false;
+            uint combinedMask = data.Parameters.cullingMask & (uint)filtering.layerMask;
+            uint renderingLayerMask = filtering.renderingLayerMask;
+            if (combinedMask == 0 || renderingLayerMask == 0) return true;
+
+            var listItems = scratch.Items;
+            var range = filtering.renderQueueRange;
+            var sorting = drawing.sortingSettings;
+            bool useSortLayer = (sorting.criteria & SortingCriteria.SortingLayer) != 0;
+            bool useQueue = (sorting.criteria & SortingCriteria.RenderQueue) != 0;
+            bool optimizeState = (sorting.criteria & SortingCriteria.OptimizeStateChanges) != 0;
+            string singleTag = passTags[0];
+            bool anyTextMesh = TextMesh.HasAnyLive;
+
+            int fastCount = 0;
+            int keyCount = 0;
+            var payloads = scratch.FastShadowPayloads;
+            var keys = scratch.OpaqueStateKeys;
+
+            var prevCollecting = s_CollectingList;
+            var prevShadows = s_CollectingShadows;
+            s_CollectingList = range;
+            s_CollectingShadows = true;
+            try
+            {
+                RenderWorldNative.SyncDynamicRenderers(combinedMask, useCullingBounds: true, prepare: true);
+                int frameCount = Time.frameCount;
+                bool excludeMotionUnmeasured = !Compat.RenderingMeasured && filtering.excludeMotionVectorObjects;
+                var np = new NativeShadowSplitCullParams
+                {
+                    CameraCullingMask = data.Parameters.cullingMask,
+                    FilterLayerMask = (uint)filtering.layerMask,
+                    FilterRenderingLayerMask = renderingLayerMask,
+                    SortingLayerMin = short.MinValue,
+                    SortingLayerMax = short.MaxValue,
+                    AllSortingLayers = 1,
+                    ExcludeMotionObject = excludeMotionUnmeasured ? 1 : 0,
+                    Lod = NativeLodParams.From(data.HasCamera, in data.LodParams),
+                    FrameCount = frameCount,
+                    MarkVisible = 1,
+                    TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
+                    BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
+                    ForceBruteForce = 0,
+                };
+                splitCull.FillNativeParams(ref np);
+                var counts = RenderWorldNative.CullShadowSplit(in np, out var visBuf, out var newVisBuf);
+                int visCount = (int)counts.VisibleCount;
+                int newCount = (int)counts.NewlyVisibleCount;
+
+                if (newCount > 0)
+                {
+                    var snapVis = RenderWorldNative.RentRendererList();
+                    var snapNew = RenderWorldNative.RentRendererList();
+                    try
+                    {
+                        for (int i = 0; i < visCount; i++)
+                        {
+                            var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
+                            if (r) snapVis.Add(r);
+                        }
+                        for (int i = 0; i < newCount; i++)
+                        {
+                            var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                            if (r) snapNew.Add(r);
+                        }
+                        using (SuspendListFilter())
+                        {
+                            RenderWorldNative.InvalidateDynamicSync();
+                            for (int i = 0; i < snapNew.Count; i++)
+                            {
+                                var r = snapNew[i];
+                                if (r) r.DeliverVisibleFromNative(frameCount);
+                            }
+                        }
+                        for (int i = 0; i < snapVis.Count; i++)
+                        {
+                            var r = snapVis[i];
+                            if (r is null || r.m_Destroyed) continue;
+                            r.m_RenderedFrame = frameCount;
+                            try { r.CollectDraws(context, listItems); }
+                            catch (Exception e) { Debug.LogException(e, r); }
+                        }
+                    }
+                    finally
+                    {
+                        RenderWorldNative.ReturnRendererList(snapNew);
+                        RenderWorldNative.ReturnRendererList(snapVis);
+                    }
+                }
+                else if (visCount > 0)
+                {
+                    if (payloads.Length < visCount)
+                        payloads = scratch.FastShadowPayloads = new CameraContext.RendererListScratch.FastShadowPayload[Math.Max(visCount, payloads.Length * 2)];
+                    if (keys.Length < visCount)
+                        keys = scratch.OpaqueStateKeys = new CameraContext.OpaqueStateKey[Math.Max(visCount, keys.Length * 2)];
+
+                    Material lastSyncedMat = null;
+                    ulong lastSyncedHandle = 0UL;
+                    for (int i = 0; i < visCount; i++)
+                    {
+                        var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
+                        if (r is null || r.m_Destroyed) continue;
+                        r.m_RenderedFrame = frameCount;
+                        if (r is MeshRenderer mr
+                            && mr.HasNoPropertyBlocks
+                            && mr.renderingLayerMask == DefaultRenderingLayerMask
+                            && mr.HasNoVertexStreams
+                            && mr.MaskInteraction == SpriteMaskInteraction.None
+                            && (!anyTextMesh || TextMesh.Of(mr.m_GameObject) == null))
+                        {
+                            var materials = mr.m_Materials;
+                            int matCount = materials.Length;
+                            if (matCount == 0) continue;
+                            bool allFast = true;
+                            if (matCount == 1)
+                            {
+                                var m0 = materials[0];
+                                if (m0 is null || m0.m_Destroyed || m0.HasDisabledPasses) allFast = false;
+                            }
+                            else
+                            {
+                                for (int mi = 0; mi < matCount; mi++)
+                                {
+                                    var miMat = materials[mi];
+                                    if (miMat is null || miMat.m_Destroyed || miMat.HasDisabledPasses) { allFast = false; break; }
+                                }
+                            }
+                            if (allFast)
+                            {
+                                bool isStaticBatched = false;
+                                Mesh mesh;
+                                int submeshOffset = 0;
+                                int submeshLimit = -1;
+                                int[] staticBatchSubmeshes = null;
+                                if (mr.UsesCombinedStaticMesh(out var combined))
+                                {
+                                    mesh = combined;
+                                    if (mr.m_StaticBatchSubMeshCount > 0)
+                                    {
+                                        isStaticBatched = true;
+                                        submeshOffset = mr.m_StaticBatchFirstSubMesh;
+                                        submeshLimit = mr.m_StaticBatchSubMeshCount;
+                                        staticBatchSubmeshes = mr.m_StaticBatchSubMeshes;
+                                    }
+                                }
+                                else
+                                {
+                                    mesh = mr.CachedFilterMesh();
+                                }
+                                if (mesh == null) continue;
+                                int submeshes = Math.Max(1, mesh.subMeshCount);
+                                ulong meshHandle = 0UL;
+                                bool meshPrepared = false;
+                                bool rootlessStatic = false;
+                                bool hasModel = false;
+                                bool mirrored = false;
+                                Matrix4x4 model = default;
+                                int sortLayerVal = 0;
+                                int sortOrderVal = 0;
+
+                                for (int mi = 0; mi < matCount; mi++)
+                                {
+                                    var mat = materials[mi];
+                                    mat.GetSingleTagDrawInfo(singleTag, out int queue, out _, out int passCount, out ulong variantKey, out int shaderId, out bool hasDisabled, out bool hasPass);
+                                    if (!hasPass || hasDisabled || queue < range.lowerBound || queue > range.upperBound)
+                                        continue;
+                                    if (!meshPrepared)
+                                    {
+                                        meshPrepared = true;
+                                        meshHandle = mesh.SyncFast();
+                                        if (isStaticBatched)
+                                        {
+                                            var sbRoot = mr.m_StaticBatchRoot;
+                                            if (sbRoot == null)
+                                            {
+                                                rootlessStatic = true;
+                                                hasModel = false;
+                                                mirrored = false;
+                                            }
+                                            else
+                                            {
+                                                hasModel = true;
+                                                model = sbRoot.localToWorldMatrix;
+                                                mirrored = IsMirrored(in model);
+                                            }
+                                        }
+                                        else
+                                        {
+                                            hasModel = true;
+                                            model = mr.RenderMatrix;
+                                            mirrored = IsMirrored(in model);
+                                        }
+                                        if (useSortLayer)
+                                        {
+                                            sortLayerVal = mr.m_SortingLayerID == 0 ? 0 : SortingLayer.GetLayerValueFromID(mr.m_SortingLayerID);
+                                            sortOrderVal = mr.m_SortingOrder;
+                                        }
+                                    }
+                                    int localSubCount = submeshLimit > 0 ? submeshLimit : submeshes;
+                                    int localSub = Math.Min(mi, localSubCount - 1);
+                                    int submesh = staticBatchSubmeshes != null && localSub < staticBatchSubmeshes.Length
+                                        ? Math.Min(staticBatchSubmeshes[localSub], submeshes - 1)
+                                        : Math.Min(submeshOffset + localSub, submeshes - 1);
+                                    uint sbIndexStart = 0;
+                                    uint sbIndexCount = 0;
+                                    if (isStaticBatched)
+                                    {
+                                        var (idxStart, idxCount, baseV) = mesh.UploadedIndexRange(submesh);
+                                        if (baseV == 0 && idxCount > 0)
+                                        {
+                                            sbIndexStart = idxStart;
+                                            sbIndexCount = idxCount;
+                                        }
+                                    }
+                                    Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, submesh, 1, out long tris, out long verts);
+                                    ulong matHandle;
+                                    if (ReferenceEquals(mat, lastSyncedMat))
+                                    {
+                                        matHandle = lastSyncedHandle;
+                                    }
+                                    else
+                                    {
+                                        lastSyncedMat = mat;
+                                        matHandle = lastSyncedHandle = mat.SyncFast();
+                                    }
+
+                                    if (fastCount == payloads.Length)
+                                    {
+                                        Array.Resize(ref scratch.FastShadowPayloads, payloads.Length * 2);
+                                        payloads = scratch.FastShadowPayloads;
+                                    }
+                                    if (keyCount == keys.Length)
+                                    {
+                                        Array.Resize(ref scratch.OpaqueStateKeys, keys.Length * 2);
+                                        keys = scratch.OpaqueStateKeys;
+                                    }
+
+                                    int pIdx = fastCount++;
+                                    ref var pl = ref payloads[pIdx];
+                                    pl.Mesh = meshHandle;
+                                    pl.MaterialHandle = matHandle;
+                                    pl.Material = mat;
+                                    pl.StaticBatchRoot = isStaticBatched ? mr.m_StaticBatchRoot : null;
+                                    pl.Submesh = submesh;
+                                    pl.PassCount = passCount;
+                                    pl.SbIndexStart = sbIndexStart;
+                                    pl.SbIndexCount = sbIndexCount;
+                                    pl.Triangles = tris;
+                                    pl.Vertices = verts;
+                                    pl.HasModel = hasModel;
+                                    if (hasModel) pl.Model = model;
+
+                                    bool keyMirrored = sbIndexCount > 0 && rootlessStatic ? false : mirrored;
+                                    keys[keyCount++] = new CameraContext.OpaqueStateKey
+                                    {
+                                        SortingLayer = sortLayerVal,
+                                        SortingOrder = sortOrderVal,
+                                        Queue = useQueue ? queue : 0,
+                                        DistBucket = 0,
+                                        ShaderId = shaderId,
+                                        VariantKey = variantKey,
+                                        StateBits = keyMirrored ? 1u : 0u,
+                                        MaterialId = mat.GetInstanceID(),
+                                        Mesh = meshHandle,
+                                        SubmeshOrIndexStart = sbIndexCount > 0 ? sbIndexStart : (uint)submesh,
+                                        Sequence = s_Sequence++,
+                                        Index = pIdx,
+                                    };
+                                }
+                                continue;
+                            }
+                        }
+                        try { r.CollectDraws(context, listItems); }
+                        catch (Exception e) { Debug.LogException(e, r); }
+                    }
+                }
+            }
+            finally
+            {
+                s_CollectingList = prevCollecting;
+                s_CollectingShadows = prevShadows;
+            }
+            scratch.FastShadowPayloadCount = fastCount;
+
+            // Collect queued draws, BatchRendererGroup shadow commands, and non-Canvas sources.
+            var queuedList = data.Queued;
+            for (int qIdx = 0; qIdx < queuedList.Count; qIdx++)
+            {
+                var q = queuedList[qIdx];
+                if (q.Lighting.Cast == ShadowCastingMode.Off) continue;
+                if ((filtering.layerMask & (1 << q.Layer)) == 0) continue;
+                var qBounds = q.WorldBounds ?? WorldBounds(q.Mesh.bounds, q.Matrix);
+                if (!splitCull.Sees(in qBounds, q.Layer, true)) continue;
+                if ((filtering.renderingLayerMask & q.RenderingLayerMask) == 0) continue;
+                if (ProceduralMeshes.IsIndirectQuads(q))
+                {
+                    if (q.Material != null && !OutsideList(q.Material, q.Material.QueueForDraw(), range, passTags)) ProceduralMeshes.RefusesIndirect(MeshTopology.Quads);
+                    continue;
+                }
+                listItems.Add(QueuedItem(context, q));
+            }
+            BatchCulling.CollectShadows(data, filtering, shadowLight, shadowSplit, passTags, listItems, ref s_Sequence, shadowFilter);
+            for (int sIdx = 0; sIdx < Sources.Count; sIdx++)
+            {
+                var source = Sources[sIdx];
+                if (source is CanvasSystem) continue;
+                try { source.CollectCameraDraws(context, listItems); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+
+            // Filter any fallback items and append their sort keys into the same OpaqueStateKey array.
+            bool anyFallback = false;
+            var fallbackSpan = CollectionsMarshal.AsSpan(listItems);
+            if (fallbackSpan.Length > 0)
+            {
+                if (keys.Length < keyCount + fallbackSpan.Length)
+                {
+                    Array.Resize(ref scratch.OpaqueStateKeys, Math.Max(keyCount + fallbackSpan.Length, keys.Length * 2));
+                    keys = scratch.OpaqueStateKeys;
+                }
+                Material lastMat = null;
+                int lastShaderId = 0;
+                ulong lastVariantKey = 0UL;
+                for (int i = 0; i < fallbackSpan.Length; i++)
+                {
+                    ref readonly var it = ref fallbackSpan[i];
+                    if (!it.PreFiltered && LeftOutCore(in it, range, in drawing, motion: false, excludeMotion: false, passTags, scratch))
+                        continue;
+                    anyFallback = true;
+                    uint modeBit = it.Dots.HasValue ? 2u : 0u;
+                    bool mirrored = it.StaticBatchIndexCount > 0 && it.Renderer is MeshRenderer sbMr && sbMr.m_StaticBatchRoot == null
+                        ? false : IsMirrored(in it.Model);
+                    uint stateBits = (mirrored ? 1u : 0u) | modeBit;
+                    var mat = it.Material;
+                    int shaderId = 0;
+                    ulong variantKey;
+                    if (ReferenceEquals(mat, lastMat))
+                    {
+                        shaderId = lastShaderId;
+                        variantKey = lastVariantKey;
+                    }
+                    else
+                    {
+                        lastMat = mat;
+                        int passIdx = ResolveSrpPassIndex(mat, explicitPass: -1, isShadows: true, scratch);
+                        variantKey = lastVariantKey = mat != null ? mat.SrpVariantKeyForPass(passIdx, out shaderId) : 0UL;
+                        lastShaderId = shaderId;
+                    }
+                    keys[keyCount++] = new CameraContext.OpaqueStateKey
+                    {
+                        SortingLayer = useSortLayer ? it.SortingLayer : 0,
+                        SortingOrder = useSortLayer ? it.SortingOrder : 0,
+                        Queue = useQueue ? it.Queue : 0,
+                        DistBucket = 0,
+                        ShaderId = shaderId,
+                        VariantKey = variantKey,
+                        StateBits = stateBits,
+                        MaterialId = mat != null ? mat.GetInstanceID() : 0,
+                        Mesh = it.Mesh,
+                        SubmeshOrIndexStart = it.StaticBatchIndexCount > 0 ? it.StaticBatchIndexStart : (uint)it.Submesh,
+                        Sequence = it.Sequence,
+                        Index = ~i,
+                    };
+                }
+            }
+
+            if (keyCount == 0) return true;
+            var okeys = keys.AsSpan(0, keyCount);
+            if (optimizeState && keyCount > 1)
+                IntroSort(okeys);
+
+            GfxStream.PassTags(PassTagArrayFor(passTags));
+
+            bool srpBatcherSetPass = GraphicsSettings.useScriptableRenderPipelineBatching
+                && GraphicsSettings.currentRenderPipeline != null;
+            bool allowAutoInstancing = drawing.enableInstancing;
+            bool measureDotsCrossFade = Compat.RenderingMeasured;
+            bool checkWindTrees = SpeedTreeWindSystem.HasWindTrees;
+            DrawKeywordTracker keywords = anyFallback ? DrawKeywordTracker.Capture() : default;
+            Material lastPassCountMat = null;
+            int lastPassCount = 1;
+            int lastSrpPassIndex = -1;
+            var emitItems = CollectionsMarshal.AsSpan(listItems);
+
+            try
+            {
+                for (int i = 0; i < keyCount; i++)
+                {
+                    int idx = okeys[i].Index;
+                    if (idx >= 0)
+                    {
+                        ref readonly var head = ref payloads[idx];
+                        ulong headMatHandle = head.MaterialHandle;
+                        // Path 1: Coalesce consecutive contiguous static-batched draws.
+                        if (head.SbIndexCount > 0 && i + 1 < keyCount)
+                        {
+                            ulong headMesh = head.Mesh;
+                            var headRoot = head.StaticBatchRoot;
+                            uint batchStart = head.SbIndexStart;
+                            uint batchCount = head.SbIndexCount;
+                            long totalTris = head.Triangles;
+                            long totalVerts = head.Vertices;
+                            int batchLen = 1;
+                            for (int j = i + 1; j < keyCount; j++)
+                            {
+                                int nextIdx = okeys[j].Index;
+                                if (nextIdx < 0) break;
+                                ref readonly var next = ref payloads[nextIdx];
+                                if (next.MaterialHandle != headMatHandle || next.Mesh != headMesh || next.SbIndexCount == 0) break;
+                                if (next.SbIndexStart != batchStart + batchCount) break;
+                                if (!ReferenceEquals(next.StaticBatchRoot, headRoot)) break;
+                                batchCount += next.SbIndexCount;
+                                totalTris += next.Triangles;
+                                totalVerts += next.Vertices;
+                                batchLen++;
+                            }
+                            if (batchLen >= 2)
+                            {
+                                s_DrawCount++;
+                                if (anyFallback) keywords.Apply(keywords.GlobalBits);
+                                Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(head.PassCount);
+                                Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(totalTris, totalVerts);
+                                if (srpBatcherSetPass)
+                                    Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(MixSrpSetPassKey(okeys[i].VariantKey, (okeys[i].StateBits & 1u) != 0, drawMode: 0u));
+                                ref readonly var batchModel = ref (head.HasModel ? ref head.Model : ref s_IdentityMatrix);
+                                GfxStream.DrawFastNoProps(headMesh, head.Submesh, headMatHandle, GfxStream.TaggedPasses,
+                                    in batchModel, flipWinding: false,
+                                    indexStart: batchStart, indexCount: batchCount);
+                                if (head.PassCount > 0 && head.Material.m_Handle == headMatHandle)
+                                    head.Material.MarkProfilerDrawEmitted();
+                                i += batchLen - 1;
+                                continue;
+                            }
+                        }
+                        // Path 2: Auto-instance consecutive compatible non-static-batched MeshRenderers when enabled.
+                        if (allowAutoInstancing && head.SbIndexCount == 0 && i + 1 < keyCount
+                            && head.Material.enableInstancing && head.Material.shader != null && head.Material.shader.SupportsInstancingFast())
+                        {
+                            ulong headMesh = head.Mesh;
+                            int headSubmesh = head.Submesh;
+                            uint headMirrored = okeys[i].StateBits & 1u;
+                            int maxEnd = Math.Min(keyCount, i + GfxStream.MaxGpuInstancesPerBatch);
+                            int batchLen = 1;
+                            for (int j = i + 1; j < maxEnd; j++)
+                            {
+                                int nextIdx = okeys[j].Index;
+                                if (nextIdx < 0) break;
+                                ref readonly var next = ref payloads[nextIdx];
+                                if (next.MaterialHandle != headMatHandle || next.Mesh != headMesh || next.Submesh != headSubmesh || next.SbIndexCount != 0) break;
+                                if ((okeys[j].StateBits & 1u) != headMirrored) break;
+                                batchLen++;
+                            }
+                            if (batchLen >= 2)
+                            {
+                                var models = scratch.InstancedModels;
+                                long totalTris = 0;
+                                long totalVerts = 0;
+                                for (int k = 0; k < batchLen; k++)
+                                {
+                                    ref readonly var member = ref payloads[okeys[i + k].Index];
+                                    models[k] = member.HasModel ? member.Model : s_IdentityMatrix;
+                                    totalTris += member.Triangles;
+                                    totalVerts += member.Vertices;
+                                }
+                                s_DrawCount++;
+                                if (anyFallback) keywords.Apply(keywords.GlobalBits);
+                                Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(head.PassCount);
+                                Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(totalTris, totalVerts);
+                                if (srpBatcherSetPass)
+                                    Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(MixSrpSetPassKey(okeys[i].VariantKey, headMirrored != 0u, drawMode: 1u));
+                                GfxStream.InstancedBatch(models.AsSpan(0, batchLen), ReadOnlySpan<Vector4>.Empty, ReadOnlySpan<Vector2>.Empty, ReadOnlySpan<Vector4>.Empty);
+                                GfxStream.DrawFastNoProps(headMesh, headSubmesh, headMatHandle, GfxStream.TaggedPasses, in models[0]);
+                                if (head.PassCount > 0 && head.Material.m_Handle == headMatHandle)
+                                    head.Material.MarkProfilerDrawEmitted();
+                                i += batchLen - 1;
+                                continue;
+                            }
+                        }
+                        // Path 3: Single fast MeshRenderer shadow draw.
+                        s_DrawCount++;
+                        if (anyFallback) keywords.Apply(keywords.GlobalBits);
+                        Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(head.PassCount);
+                        Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(head.Triangles, head.Vertices);
+                        if (srpBatcherSetPass)
+                            Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(MixSrpSetPassKey(okeys[i].VariantKey, (okeys[i].StateBits & 1u) != 0, drawMode: 0u));
+                        ref readonly var singleModel = ref (head.HasModel ? ref head.Model : ref s_IdentityMatrix);
+                        GfxStream.DrawFastNoProps(head.Mesh, head.Submesh, headMatHandle, GfxStream.TaggedPasses,
+                            in singleModel);
+                        if (head.PassCount > 0 && head.Material.m_Handle == headMatHandle)
+                            head.Material.MarkProfilerDrawEmitted();
+                    }
+                    else
+                    {
+                        ref readonly var item = ref emitItems[~idx];
+                        ulong matHandle = item.Material.Sync(profileDraw: false);
+                        if (HasDisabledTagPass(item.Material, passTags) && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo info)
+                        {
+                            foreach (var p in TaggedPasses(item.Material, info, passTags, includeDisabled: false))
+                                EmitRendererListDraw(in item, item.Material, matHandle, p, lightmaps: false, probes: false, proxyVolumes: false,
+                                    checkReflectionProbes: false, checkWindTrees: checkWindTrees, measureDotsCrossFade: measureDotsCrossFade,
+                                    passes: 1, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: p, ref keywords);
+                            continue;
+                        }
+                        int drawnPasses;
+                        int srpPassIndex;
+                        if (ReferenceEquals(item.Material, lastPassCountMat))
+                        {
+                            drawnPasses = lastPassCount;
+                            srpPassIndex = lastSrpPassIndex;
+                        }
+                        else
+                        {
+                            lastPassCountMat = item.Material;
+                            if (item.Material.shader?.PassInfo is { Found: true } listed)
+                            {
+                                var pm = MatchListPasses(listed, scratch);
+                                drawnPasses = lastPassCount = pm.Count;
+                                srpPassIndex = lastSrpPassIndex = pm.HasAny ? pm.FirstPass : -1;
+                            }
+                            else
+                            {
+                                drawnPasses = lastPassCount = 1;
+                                srpPassIndex = lastSrpPassIndex = -1;
+                            }
+                        }
+                        EmitRendererListDraw(in item, item.Material, matHandle, GfxStream.TaggedPasses, lightmaps: false, probes: false, proxyVolumes: false,
+                            checkReflectionProbes: false, checkWindTrees: checkWindTrees, measureDotsCrossFade: measureDotsCrossFade,
+                            passes: drawnPasses, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: srpPassIndex, ref keywords);
+                    }
+                }
+            }
+            finally
+            {
+                if (anyFallback) keywords.RestoreGlobals();
+            }
+            return true;
         }
 
         static readonly List<int> s_TaggedScratch = new List<int>();
