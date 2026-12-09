@@ -363,7 +363,7 @@ namespace UnityEngine
                     matchedAny = true;
                 }
                 hasPass = matchedAny;
-                hasDisabled = HasDisabledPasses && PassDisabled(tag);
+                hasDisabled = passInfo != null && HasDisabledPasses && PassDisabled(tag);
                 int srpPass = passInfo is { Found: true } && matchedAny ? firstPass : -1;
                 if (matchedAny)
                 {
@@ -395,7 +395,7 @@ namespace UnityEngine
             passCount = 1;
             variantKey = 0UL;
             shaderId = 0;
-            hasDisabled = HasDisabledPasses && PassDisabled(tag);
+            hasDisabled = false;
             hasPass = true;
         }
 
