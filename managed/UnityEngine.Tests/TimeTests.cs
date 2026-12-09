@@ -159,5 +159,219 @@ namespace UnityEngine.Tests
                 Assert.InRange(Time.unscaledTimeAsDouble, 2 * Step - 1e-9, 2 * Step + 1e-9);
             });
         }
+
+        static void WithSavedClocks(System.Action body)
+        {
+            var saved = new System.Collections.Generic.Dictionary<System.Reflection.FieldInfo, object>();
+            foreach (var field in typeof(Time).GetFields(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic))
+                if (!field.IsInitOnly && !field.IsLiteral && field.FieldType.IsPrimitive) saved[field] = field.GetValue(null);
+            try { body(); }
+            finally { foreach (var pair in saved) pair.Key.SetValue(null, pair.Value); }
+        }
+
+        /// <summary>Matches the Unity 6000.0.71f1 Editor: Play-mode realtimeSinceStartup starts at
+        /// PlayStarting() and advances monotonically through Awake into frame 0+ without resetting,
+        /// while EditorApplication.timeSinceStartup stays monotonic across Play mode entries.</summary>
+        [Fact]
+        public void PlayStartRealtimeAndEditorClockStayMonotonicAcrossFrame0()
+        {
+            WithSavedClocks(() =>
+            {
+                double edBeforePlay = UnityEditor.EditorApplication.timeSinceStartup;
+                Time.s_FrameCount = 0;
+                Time.s_Time = Time.s_UnscaledTime = 0;
+                Time.PlayStarting();
+
+                System.Threading.Thread.Sleep(40);
+                double awakeReal = Time.realtimeSinceStartupAsDouble;
+                double awakeEd = UnityEditor.EditorApplication.timeSinceStartup;
+                long awakePanelMs = UnityEngine.UIElements.Panel.TimeSinceStartupMs();
+                Assert.True(awakeReal >= 0.03, $"expected awake realtime >= 30ms, got {awakeReal}");
+                Assert.True(awakeEd >= edBeforePlay + 0.03, $"expected editor clock monotonic across PlayStarting: {edBeforePlay} -> {awakeEd}");
+
+                // Frame 0 followed by a captureFramerate=30 step (1/30 s).
+                Time.BeginFrame(0, 0);
+                double f0Real = Time.realtimeSinceStartupAsDouble;
+                double f0Ed = UnityEditor.EditorApplication.timeSinceStartup;
+                long f0PanelMs = UnityEngine.UIElements.Panel.TimeSinceStartupMs();
+                Assert.True(f0Real >= awakeReal, $"realtime jumped backwards at frame 0: {awakeReal} -> {f0Real}");
+                Assert.True(f0Ed >= awakeEd, $"editor time jumped backwards at frame 0: {awakeEd} -> {f0Ed}");
+                Assert.True(f0PanelMs >= awakePanelMs, $"panel clock jumped backwards at frame 0: {awakePanelMs} -> {f0PanelMs}");
+
+                Time.BeginFrame(1.0 / 30.0, 0);
+                // BeginFrame advances from frame 0's start (s_FrameRealtime), which was at least awakeReal.
+                Assert.True(Time.realtimeSinceStartupAsDouble >= awakeReal + 1.0 / 30.0 - 1e-6);
+                Assert.True(UnityEditor.EditorApplication.timeSinceStartup >= awakeEd + 1.0 / 30.0 - 1e-6);
+                Assert.True(UnityEngine.UIElements.Panel.TimeSinceStartupMs() >= awakePanelMs + 32);
+
+                // Entering Play mode a second time resets Play-mode realtimeSinceStartup,
+                // while EditorApplication.timeSinceStartup continues monotonically.
+                double edBeforeSecondPlay = UnityEditor.EditorApplication.timeSinceStartup;
+                Time.s_FrameCount = 0;
+                Time.PlayStarting();
+                Assert.True(Time.realtimeSinceStartupAsDouble < f0Real);
+                Assert.True(UnityEditor.EditorApplication.timeSinceStartup >= edBeforeSecondPlay - 1e-9);
+            });
+        }
+
+        /// <summary>Under --fixed-fps, a pre-frame-0 read during Awake is carried into frame 0 so
+        /// neither realtimeSinceStartup nor EditorApplication.timeSinceStartup moves backwards.</summary>
+        [Fact]
+        public void PlayStartFixedStepRealtimeDoesNotJumpBackwardsAtFrame0()
+        {
+            WithSavedClocks(() =>
+            {
+                Time.s_FrameCount = 0;
+                Time.s_Time = Time.s_UnscaledTime = 0;
+                Time.PlayStarting();
+                System.Threading.Thread.Sleep(30);
+
+                double preReal = Time.realtimeSinceStartupAsDouble;
+                double preEd = UnityEditor.EditorApplication.timeSinceStartup;
+                Assert.True(preReal >= 0.02);
+
+                Time.BeginFrame(0, Step);
+                double f0Real = Time.realtimeSinceStartupAsDouble;
+                double f0Ed = UnityEditor.EditorApplication.timeSinceStartup;
+                Assert.True(f0Real >= preReal, $"fixed-step realtime jumped backwards: {preReal} -> {f0Real}");
+                Assert.True(f0Ed >= preEd, $"fixed-step editor time jumped backwards: {preEd} -> {f0Ed}");
+
+                Time.BeginFrame(Step, Step);
+                Assert.True(Time.realtimeSinceStartupAsDouble >= preReal + Step - 1e-6);
+                Assert.True(Time.realtimeSinceStartupAsDouble >= f0Real);
+            });
+        }
+
+        /// <summary>An ExecuteLater callback and CSS opacity transition scheduled during pre-frame-0
+        /// Awake run promptly once frames begin under a fixed capture delta (e.g. captureFramerate=30),
+        /// rather than stalling until the panel clock catches back up to boot duration.</summary>
+        [Fact]
+        public void PreFrameZeroScheduledExecuteLaterAndOpacityTransitionAdvanceWithoutStall()
+        {
+            WithSavedClocks(() =>
+            {
+                var panelType = typeof(UnityEngine.UIElements.VisualElement).Assembly.GetType("UnityEngine.UIElements.Panel");
+                var clockProp = panelType.GetProperty("TimeSinceStartup", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                var savedClock = clockProp.GetValue(null);
+                clockProp.SetValue(null, null); // exercise the real default clock
+                UnityEngine.UIElements.Panel panel = null;
+                try
+                {
+                    Time.s_FrameCount = 0;
+                    Time.s_Time = Time.s_UnscaledTime = 0;
+                    Time.PlayStarting();
+                    // Simulate slow scene boot before Awake registers the UIElements schedule.
+                    System.Threading.Thread.Sleep(60);
+
+                    var dispatcher = (UnityEngine.UIElements.EventDispatcher)typeof(UnityEngine.UIElements.EventDispatcher)
+                        .GetMethod("CreateDefault", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                        .Invoke(null, null);
+                    panel = (UnityEngine.UIElements.Panel)System.Activator.CreateInstance(
+                        panelType,
+                        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                        null,
+                        new object[] { null, UnityEngine.UIElements.ContextType.Player, dispatcher, null },
+                        null);
+
+                    var blocker = new UnityEngine.UIElements.VisualElement { name = "Blocker" };
+                    blocker.style.width = 100;
+                    blocker.style.height = 100;
+                    blocker.style.opacity = 1f;
+                    blocker.style.transitionProperty = new System.Collections.Generic.List<UnityEngine.UIElements.StylePropertyName> { new UnityEngine.UIElements.StylePropertyName("opacity") };
+                    blocker.style.transitionDuration = new System.Collections.Generic.List<UnityEngine.UIElements.TimeValue> { new UnityEngine.UIElements.TimeValue(100, UnityEngine.UIElements.TimeUnit.Millisecond) };
+                    blocker.style.transitionTimingFunction = new System.Collections.Generic.List<UnityEngine.UIElements.EasingFunction> { UnityEngine.UIElements.EasingMode.Linear };
+                    panel.visualTree.Add(blocker);
+
+                    int callbackFrame = -1;
+                    bool transitionStarted = false;
+                    blocker.RegisterCallback<UnityEngine.UIElements.TransitionStartEvent>(_ => transitionStarted = true);
+                    int currentFrame = -1;
+                    blocker.schedule.Execute(() =>
+                    {
+                        callbackFrame = currentFrame;
+                        blocker.style.opacity = 0f;
+                    }).ExecuteLater(30);
+
+                    // Frame 0 + 6 frames at 1/30 s (~200 ms simulated captureFramerate=30).
+                    void TickPanel()
+                    {
+                        panel.uaScheduler.UpdateScheduledEvents();
+                        panel.ApplyStyles();
+                        panel.ValidateLayout();
+                        panel.UpdateAnimations();
+                    }
+                    Time.BeginFrame(0, 0);
+                    currentFrame = 0;
+                    TickPanel();
+
+                    for (int f = 1; f <= 6; f++)
+                    {
+                        Time.BeginFrame(1.0 / 30.0, 0);
+                        currentFrame = f;
+                        TickPanel();
+                    }
+
+                    Assert.InRange(callbackFrame, 0, 2);
+                    Assert.True(transitionStarted, "expected CSS opacity transition to start after ExecuteLater fired");
+                    Assert.True(blocker.resolvedStyle.opacity < 0.05f, $"expected opacity to finish fading, got {blocker.resolvedStyle.opacity}");
+                }
+                finally
+                {
+                    panel?.Dispose();
+                    clockProp.SetValue(null, savedClock);
+                }
+            });
+        }
+
+        /// <summary>Calling ExecuteLater on a repeating scheduled item resets its last-run timestamp
+        /// so it waits the new delay instead of firing immediately against a stale timestamp.</summary>
+        [Fact]
+        public void ScheduledItemExecuteLaterResetsLastMsForRepeatingItem()
+        {
+            var panelType = typeof(UnityEngine.UIElements.VisualElement).Assembly.GetType("UnityEngine.UIElements.Panel");
+            var clockProp = panelType.GetProperty("TimeSinceStartup", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var savedClock = clockProp.GetValue(null);
+            long now = 1000;
+            UnityEngine.UIElements.Panel panel = null;
+            try
+            {
+                clockProp.SetValue(null, new UnityEngine.UIElements.TimeMsFunction(() => now));
+                var dispatcher = (UnityEngine.UIElements.EventDispatcher)typeof(UnityEngine.UIElements.EventDispatcher)
+                    .GetMethod("CreateDefault", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+                    .Invoke(null, null);
+                panel = (UnityEngine.UIElements.Panel)System.Activator.CreateInstance(
+                    panelType,
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+                    null,
+                    new object[] { null, UnityEngine.UIElements.ContextType.Player, dispatcher, null },
+                    null);
+
+                var el = new UnityEngine.UIElements.VisualElement();
+                panel.visualTree.Add(el);
+                int runs = 0;
+                var item = el.schedule.Execute(() => runs++).Every(50);
+
+                panel.uaScheduler.UpdateScheduledEvents();
+                now = 1060;
+                panel.uaScheduler.UpdateScheduledEvents();
+                int runsBeforeReschedule = runs;
+
+                // Advance clock far past interval, then reschedule with ExecuteLater(200).
+                now = 2000;
+                item.ExecuteLater(200);
+                now = 2100;
+                panel.uaScheduler.UpdateScheduledEvents();
+                Assert.Equal(runsBeforeReschedule, runs);
+
+                now = 2200;
+                panel.uaScheduler.UpdateScheduledEvents();
+                Assert.Equal(runsBeforeReschedule + 1, runs);
+            }
+            finally
+            {
+                panel?.Dispose();
+                clockProp.SetValue(null, savedClock);
+            }
+        }
     }
 }
