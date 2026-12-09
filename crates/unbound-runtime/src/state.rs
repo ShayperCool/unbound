@@ -4,7 +4,7 @@ use crate::render_protocol::{
     ImportedTextureInfo, NullBackend, RenderBackend, handle, owned, texture_format,
 };
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -86,6 +86,10 @@ pub struct RuntimeState {
     /// Content-addressed audio metadata cache (keyed by `AssetCache::entry_key`) so warm starts
     /// resolve `AudioClipInfo` without decompressing or decoding PCM blobs.
     audio_meta: Mutex<AudioMetaCache>,
+    /// Audio asset GUIDs already imported into the active session (skipped by scene prefetch).
+    loaded_audio_guids: Mutex<HashSet<Guid>>,
+    /// Bounded, generation-tagged warm-handoff cache populated by background scene prefetching.
+    scene_prefetch: Mutex<crate::scene_prefetch::ScenePrefetchCache>,
     models: Mutex<ModelCache>,
     models_non_empty: AtomicBool,
     pub audio: crate::audio::Engine,
@@ -1078,6 +1082,8 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
         audio_meta: Mutex::new(AudioMetaCache::load(
             &unbound_project::unbound_dir(&project.root).join("Imports"),
         )),
+        loaded_audio_guids: Mutex::new(HashSet::new()),
+        scene_prefetch: Mutex::new(crate::scene_prefetch::ScenePrefetchCache::default()),
         models: Mutex::new(ModelCache::new(MODEL_CACHE_MAX_BYTES)),
         models_non_empty: AtomicBool::new(false),
         audio,
@@ -1206,6 +1212,25 @@ struct ResourcesRequest {
 pub fn dispatch(method: &str, request: &str) -> Result<String> {
     let s = state();
     match method {
+        "scene-prefetch" => {
+            #[derive(Deserialize)]
+            struct Request {
+                key: String,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let generation = prefetch_scene_assets(s, &r.key)?;
+            Ok(json!({ "generation": generation }).to_string())
+        }
+        "scene-prefetch-clear" => {
+            #[derive(Deserialize)]
+            struct Request {
+                #[serde(default)]
+                generation: u64,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            s.scene_prefetch.lock().unwrap().clear(r.generation);
+            Ok("true".to_owned())
+        }
         "texture-sampling-properties" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -2340,6 +2365,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 }
             }
             s.loader.invalidate(Some(guid));
+            s.scene_prefetch.lock().unwrap().clear(0);
             Ok("{}".to_string())
         }
         "clear-import-settings" => {
@@ -2362,6 +2388,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 }
             }
             s.loader.invalidate(Some(guid));
+            s.scene_prefetch.lock().unwrap().clear(0);
             Ok("{}".to_string())
         }
         "prefab-written" => {
@@ -2373,6 +2400,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let r: Request = serde_json::from_str(request)?;
             s.loader
                 .invalidate(Some(Guid::parse(&r.guid).context("bad guid")?));
+            s.scene_prefetch.lock().unwrap().clear(0);
             Ok("{}".to_string())
         }
         "postprocessors" => {
@@ -2386,6 +2414,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let r: Request = serde_json::from_str(request)?;
             if crate::imported_prefabs::set_postprocessing(r.models, r.prefabs) {
                 s.loader.invalidate(None);
+                s.scene_prefetch.lock().unwrap().clear(0);
             }
             Ok("{}".to_string())
         }
@@ -3294,12 +3323,429 @@ fn build_cacheable_yaml_deps(s: &RuntimeState, deps: &[Guid]) -> Option<Vec<Cach
     Some(out)
 }
 
+fn build_prefetched_doc_deps(
+    s: &RuntimeState,
+    deps: &[Guid],
+) -> Option<Vec<crate::scene_prefetch::PrefetchedDocDep>> {
+    use crate::scene_prefetch::PrefetchedDocDep;
+    if !deps.is_empty() && crate::imported_prefabs::postprocessing_active() {
+        return None;
+    }
+    let db = s.db();
+    let mut out = Vec::with_capacity(deps.len());
+    for &guid in deps {
+        if s.loader.is_prefab_missing(guid) {
+            return None;
+        }
+        match db.by_guid(guid) {
+            None => out.push(PrefetchedDocDep::Missing { guid }),
+            Some(asset) => {
+                let hash = s.imports.content_hash_of(&asset.file).ok()?;
+                out.push(PrefetchedDocDep::File {
+                    guid,
+                    path: asset.file.clone(),
+                    hash,
+                });
+            }
+        }
+    }
+    Some(out)
+}
+
+fn prefetched_doc_deps_valid(
+    s: &RuntimeState,
+    deps: &[crate::scene_prefetch::PrefetchedDocDep],
+) -> bool {
+    use crate::scene_prefetch::PrefetchedDocDep;
+    if !deps.is_empty() && crate::imported_prefabs::postprocessing_active() {
+        return false;
+    }
+    let db = s.db();
+    for dep in deps {
+        match dep {
+            PrefetchedDocDep::File { guid, path, hash } => {
+                let Some(asset) = db.by_guid(*guid) else {
+                    return false;
+                };
+                if asset.file != *path {
+                    return false;
+                }
+                if s.imports.content_hash_of(path).ok().as_ref() != Some(hash) {
+                    return false;
+                }
+            }
+            PrefetchedDocDep::Missing { guid } => {
+                if db.by_guid(*guid).is_some() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn can_expand_prefab_off_main(s: &RuntimeState, guid: Guid, file: &Path) -> bool {
+    if crate::imported_prefabs::postprocessing_active() {
+        return false;
+    }
+    if file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("st") || e.eq_ignore_ascii_case("spm"))
+    {
+        return false;
+    }
+    let asset_path = s.db().by_guid(guid).map(|a| a.path.clone());
+    if effective_scripted_importer(s, asset_path.as_deref(), file).is_some() {
+        return false;
+    }
+    true
+}
+
+fn prefetch_yaml_document(s: &RuntimeState, generation: u64, file: &Path) {
+    use crate::scene_prefetch::{PrefetchedDocDep, PrefetchedDocs};
+    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+        return;
+    }
+    if file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+        && is_binary_asset_file(file).unwrap_or(false)
+    {
+        let _ = load_binary_asset_documents(&s.imports, file);
+        return;
+    }
+    let Ok(root_hash) = s.imports.content_hash_of(file) else {
+        return;
+    };
+    let cache_key = should_cache_yaml_file(file).then(|| yaml_docs_cache_key(file, &root_hash));
+    if let Some(key) = &cache_key
+        && let Ok(cached) = s
+            .imports
+            .get_blob::<CachedYamlDocs>(YAML_DOCS_CACHE_KIND, key)
+        && cached.encoded.0.starts_with(unbound_scene::BINARY_MAGIC)
+        && cached_yaml_deps_valid(s, &cached.deps)
+    {
+        let deps = cached
+            .deps
+            .into_iter()
+            .map(|dep| match dep {
+                CachedYamlDep::Prefab { guid, path, hash } => PrefetchedDocDep::File {
+                    guid: Guid(guid),
+                    path,
+                    hash,
+                },
+                CachedYamlDep::Missing { guid } => PrefetchedDocDep::Missing { guid: Guid(guid) },
+            })
+            .collect();
+        s.scene_prefetch.lock().unwrap().insert_documents(
+            generation,
+            file.to_path_buf(),
+            root_hash,
+            PrefetchedDocs {
+                bytes: cached.encoded.0,
+                deps,
+            },
+        );
+        return;
+    }
+    let Ok(Some((docs, deps))) = s
+        .loader
+        .try_load_with_deps_off_main(file, &|dep_guid, dep_file| {
+            can_expand_prefab_off_main(s, dep_guid, dep_file)
+        })
+    else {
+        return;
+    };
+    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+        return;
+    }
+    let encoded = unbound_scene::encode_documents(&docs);
+    if let Some(key) = &cache_key
+        && !docs.is_empty()
+        && let Some(cached_deps) = build_cacheable_yaml_deps(s, &deps)
+    {
+        let entry = CachedYamlDocs {
+            deps: cached_deps,
+            encoded: RawBytes(encoded.clone()),
+        };
+        if let Err(e) = s.imports.put_keyed_blob(YAML_DOCS_CACHE_KIND, key, &entry) {
+            tracing::warn!("cannot cache yaml documents for {}: {e:#}", file.display());
+        }
+    }
+    if let Some(prefetched_deps) = build_prefetched_doc_deps(s, &deps) {
+        s.scene_prefetch.lock().unwrap().insert_documents(
+            generation,
+            file.to_path_buf(),
+            root_hash,
+            PrefetchedDocs {
+                bytes: encoded,
+                deps: prefetched_deps,
+            },
+        );
+    }
+}
+
+fn prefetch_audio_clip(
+    s: &RuntimeState,
+    generation: u64,
+    importer: &AudioImporter,
+    file: &Path,
+    meta: &Path,
+) {
+    use unbound_assets::audio::LoadType;
+    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+        return;
+    }
+    let Ok(entry_key) = s.imports.entry_key(importer, file, meta) else {
+        return;
+    };
+    if s.scene_prefetch
+        .lock()
+        .unwrap()
+        .contains_audio_pcm(&entry_key)
+    {
+        return;
+    }
+    let Ok(imported) = s.imports.get_or_import(importer, file, meta) else {
+        return;
+    };
+    if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+        return;
+    }
+    let settings = &imported.settings;
+    let info = crate::audio::protocol::AudioClipInfo {
+        frames: imported.frames() as i32,
+        channels: imported.channels as i32,
+        frequency: imported.sample_rate as i32,
+        load_type: match settings.sample.load_type {
+            LoadType::DecompressOnLoad => 0,
+            LoadType::CompressedInMemory => 1,
+            LoadType::Streaming => 2,
+        },
+        preload: settings.sample.preload_audio_data as i32,
+        load_in_background: settings.load_in_background as i32,
+        ambisonic: settings.ambisonic as i32,
+        compression_format: settings.sample.compression_format,
+        is_tracker: imported.is_tracker as i32,
+    };
+    s.audio_meta.lock().unwrap().insert(entry_key.clone(), info);
+    let samples = match Arc::try_unwrap(imported) {
+        Ok(owned) => owned.samples,
+        Err(shared) => shared.samples.clone(),
+    };
+    let pcm = crate::audio::mixer::prepare_clip_pcm(samples);
+    s.scene_prefetch
+        .lock()
+        .unwrap()
+        .insert_audio_pcm(generation, entry_key, pcm);
+}
+
+/// Pure-native background prefetching of a scene's flattened YAML documents and transitively
+/// referenced textures, sprite atlas pages, large YAML assets, and audio clips.
+fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<u64> {
+    use rayon::prelude::*;
+    if key.starts_with("meta:") || key.starts_with("bundle:") || key.starts_with("raw:") {
+        return Ok(0);
+    }
+    let db = s.db();
+    let Some(scene_file) = (if let Some(guid) = Guid::parse(key) {
+        db.by_guid(guid).map(|a| a.file.clone())
+    } else if key.starts_with('/') {
+        Some(PathBuf::from(key))
+    } else {
+        db.by_path(key).map(|a| a.file.clone())
+    }) else {
+        return Ok(0);
+    };
+    if !scene_file.exists() {
+        return Ok(0);
+    }
+    let generation = s.scene_prefetch.lock().unwrap().begin_generation();
+    let discovered = crate::scene_prefetch::discover_referenced_guids(&scene_file, |g| {
+        db.by_guid(g).map(|a| a.file.clone())
+    });
+
+    let loaded_textures: HashSet<Guid> = s.textures.read().unwrap().keys().copied().collect();
+    let loaded_audio: HashSet<Guid> = s.loaded_audio_guids.lock().unwrap().clone();
+    let mut texture_assets = Vec::new();
+    let mut audio_assets = Vec::new();
+    let mut large_yaml_files = Vec::new();
+    let mut seen_yaml = HashSet::new();
+    seen_yaml.insert(scene_file.clone());
+
+    for &guid in &discovered {
+        let Some(asset) = db.by_guid(guid) else {
+            continue;
+        };
+        let kind = asset_kind(&asset.path);
+        match kind {
+            "texture" => {
+                if !loaded_textures.contains(&guid)
+                    && effective_scripted_importer(s, Some(&asset.path), &asset.file).is_none()
+                {
+                    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+                    texture_assets.push((asset.file.clone(), meta));
+                }
+            }
+            "audio" => {
+                if !loaded_audio.contains(&guid) {
+                    let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
+                    audio_assets.push((asset.file.clone(), meta));
+                }
+            }
+            "yaml" | "prefab" => {
+                if large_yaml_files.len() < 64
+                    && seen_yaml.insert(asset.file.clone())
+                    && should_cache_yaml_file(&asset.file)
+                {
+                    large_yaml_files.push(asset.file.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut atlas_page_blobs = Vec::new();
+    {
+        let atlas_guard = s.atlases.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = atlas_guard.as_ref() {
+            let discovered_u128: HashSet<u128> = discovered.iter().map(|g| g.0).collect();
+            let mut seen_blobs = HashSet::new();
+            for (atlas_guid, atlas) in &set.atlases {
+                let whole_atlas = discovered_u128.contains(&atlas_guid.0);
+                if whole_atlas {
+                    for page in &atlas.pages {
+                        if seen_blobs.insert(page.blob.clone()) {
+                            atlas_page_blobs.push(page.blob.clone());
+                        }
+                        for sec in &page.secondary {
+                            if seen_blobs.insert(sec.blob.clone()) {
+                                atlas_page_blobs.push(sec.blob.clone());
+                            }
+                        }
+                    }
+                } else {
+                    for sprite in &atlas.sprites {
+                        if !discovered_u128.contains(&sprite.texture) {
+                            continue;
+                        }
+                        if let Some(page) = atlas.pages.get(sprite.page as usize) {
+                            if seen_blobs.insert(page.blob.clone()) {
+                                atlas_page_blobs.push(page.blob.clone());
+                            }
+                            for prop in &sprite.secondary {
+                                if let Some(sec) =
+                                    page.secondary.iter().find(|sec| &sec.property == prop)
+                                    && seen_blobs.insert(sec.blob.clone())
+                                {
+                                    atlas_page_blobs.push(sec.blob.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let tex_importer = texture_importer(s);
+    let aud_importer = s.audio_importer.read().unwrap().clone();
+
+    crate::scene_prefetch::prefetch_pool().install(|| {
+        rayon::scope(|scope| {
+            scope.spawn(|_| {
+                prefetch_yaml_document(s, generation, &scene_file);
+            });
+            if !audio_assets.is_empty() {
+                scope.spawn(|_| {
+                    audio_assets.par_iter().for_each(|(file, meta)| {
+                        prefetch_audio_clip(s, generation, &aud_importer, file, meta);
+                    });
+                });
+            }
+            if !large_yaml_files.is_empty() {
+                scope.spawn(|_| {
+                    large_yaml_files.par_iter().for_each(|file| {
+                        prefetch_yaml_document(s, generation, file);
+                    });
+                });
+            }
+            if !atlas_page_blobs.is_empty() {
+                scope.spawn(|_| {
+                    atlas_page_blobs.par_iter().for_each(|blob| {
+                        if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+                            return;
+                        }
+                        if s.scene_prefetch.lock().unwrap().contains_atlas_page(blob) {
+                            return;
+                        }
+                        if let Ok(tex) = crate::sprite_atlases::load_page(&s.imports, blob) {
+                            s.scene_prefetch.lock().unwrap().insert_atlas_page(
+                                generation,
+                                blob.clone(),
+                                tex,
+                            );
+                        }
+                    });
+                });
+            }
+            if !texture_assets.is_empty() {
+                scope.spawn(|_| {
+                    texture_assets.par_iter().for_each(|(file, meta)| {
+                        if s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+                            return;
+                        }
+                        let Ok(entry_key) = s.imports.entry_key(&tex_importer, file, meta) else {
+                            return;
+                        };
+                        if s.scene_prefetch
+                            .lock()
+                            .unwrap()
+                            .contains_texture(&entry_key)
+                        {
+                            return;
+                        }
+                        if let Ok(texture) =
+                            s.imports.get_or_import_shallow(&tex_importer, file, meta)
+                        {
+                            let owned =
+                                Arc::try_unwrap(texture).unwrap_or_else(|shared| (*shared).clone());
+                            s.scene_prefetch
+                                .lock()
+                                .unwrap()
+                                .insert_texture(generation, entry_key, owned);
+                        }
+                    });
+                });
+            }
+        });
+    });
+
+    if !s.scene_prefetch.lock().unwrap().is_cancelled(generation) {
+        if let Err(e) = s.imports.save() {
+            tracing::warn!("cannot save the import cache index after prefetch: {e:#}");
+        }
+        if let Err(e) = s.audio_meta.lock().unwrap().save() {
+            tracing::warn!("cannot save the audio metadata cache after prefetch: {e:#}");
+        }
+    }
+    Ok(generation)
+}
+
 fn load_yaml_documents_cached(s: &RuntimeState, file: &Path) -> Result<Vec<u8>> {
+    let root_hash = s.imports.content_hash_of(file).ok();
+    if let Some(root_hash) = root_hash
+        && let Some(prefetched) = s
+            .scene_prefetch
+            .lock()
+            .unwrap()
+            .take_documents(file, &root_hash)
+        && prefetched_doc_deps_valid(s, &prefetched.deps)
+    {
+        return Ok(prefetched.bytes);
+    }
     let cache_key = if should_cache_yaml_file(file) {
-        s.imports
-            .content_hash_of(file)
-            .ok()
-            .map(|root_hash| yaml_docs_cache_key(file, &root_hash))
+        root_hash.map(|hash| yaml_docs_cache_key(file, &hash))
     } else {
         None
     };
@@ -4856,6 +5302,7 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
     s.audio
         .mixer()
         .add_backed_clip(handle, clip, guid.to_string());
+    s.loaded_audio_guids.lock().unwrap().insert(parsed_guid);
     Ok(info)
 }
 
@@ -4873,12 +5320,18 @@ pub fn load_audio_clip_data(handle: u64) -> Result<bool> {
     let asset = db.by_guid(parsed_guid).context("no such asset")?;
     let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
     let importer = s.audio_importer.read().unwrap().clone();
-    let imported = s.imports.get_or_import(&importer, &asset.file, &meta)?;
-    let samples = match Arc::try_unwrap(imported) {
-        Ok(owned) => owned.samples,
-        Err(shared) => shared.samples.clone(),
+    let pcm = if let Ok(entry_key) = s.imports.entry_key(&importer, &asset.file, &meta)
+        && let Some(prefetched) = s.scene_prefetch.lock().unwrap().take_audio_pcm(&entry_key)
+    {
+        prefetched
+    } else {
+        let imported = s.imports.get_or_import(&importer, &asset.file, &meta)?;
+        let samples = match Arc::try_unwrap(imported) {
+            Ok(owned) => owned.samples,
+            Err(shared) => shared.samples.clone(),
+        };
+        crate::audio::mixer::prepare_clip_pcm(samples)
     };
-    let pcm = crate::audio::mixer::prepare_clip_pcm(samples);
     let (installed, displaced) = s.audio.mixer().set_clip_pcm(handle, pcm);
     drop(displaced);
     Ok(installed)
@@ -5032,7 +5485,10 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
     let s = state();
     if let Some(page) = guid.strip_prefix(crate::sprite_atlases::PAGE_KEY_PREFIX) {
         let blob = with_page_set(s, |set| crate::sprite_atlases::page_blob(set, page))?;
-        let texture = crate::sprite_atlases::load_page(&s.imports, &blob)?;
+        let texture = match s.scene_prefetch.lock().unwrap().take_atlas_page(&blob) {
+            Some(prefetched) => prefetched,
+            None => crate::sprite_atlases::load_page(&s.imports, &blob)?,
+        };
         return upload_imported(s, handle, texture, None, 0);
     }
     if guid.starts_with(GENERATED_KEY_PREFIX) {
@@ -5062,11 +5518,17 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
     let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
     note_guid_only_texture(s, asset, &meta);
     let importer = texture_importer(s);
-    let texture = s
-        .imports
-        .get_or_import_shallow(&importer, &asset.file, &meta)?;
-    // The import is ours alone (the cache is on disk): take its data instead of copying it.
-    let mut texture = Arc::try_unwrap(texture).unwrap_or_else(|shared| (*shared).clone());
+    let mut texture = if let Ok(entry_key) = s.imports.entry_key(&importer, &asset.file, &meta)
+        && let Some(prefetched) = s.scene_prefetch.lock().unwrap().take_texture(&entry_key)
+    {
+        prefetched
+    } else {
+        let texture = s
+            .imports
+            .get_or_import_shallow(&importer, &asset.file, &meta)?;
+        // The import is ours alone (the cache is on disk): take its data instead of copying it.
+        Arc::try_unwrap(texture).unwrap_or_else(|shared| (*shared).clone())
+    };
     s.textures.write().unwrap().insert(
         guid,
         TextureSprites {
@@ -6724,6 +7186,8 @@ mod tests {
             audio_meta: Mutex::new(AudioMetaCache::load(
                 &unbound_project::unbound_dir(root).join("Imports"),
             )),
+            loaded_audio_guids: Mutex::new(HashSet::new()),
+            scene_prefetch: Mutex::new(crate::scene_prefetch::ScenePrefetchCache::default()),
             models: Mutex::new(ModelCache::new(MODEL_CACHE_MAX_BYTES)),
             models_non_empty: AtomicBool::new(false),
             audio: crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), true),

@@ -596,11 +596,37 @@ namespace UnityEngine.SceneManagement
         {
             var op = new AsyncOperation();
             List<YDocument> documents = null;
+            ulong prefetchGen = 0;
+            int prefetchStarted = 0;
+            string prefetchKey = data.LoadKey ?? data.Path;
+            bool canPrefetch = Unbound.Runtime.Native.IsReady
+                && SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments
+                && !string.IsNullOrEmpty(prefetchKey)
+                && !prefetchKey.StartsWith("bundle:", StringComparison.Ordinal)
+                && !prefetchKey.StartsWith("meta:", StringComparison.Ordinal)
+                && !prefetchKey.StartsWith("raw:", StringComparison.Ordinal);
+            void RunPrefetchOnce()
+            {
+                if (!canPrefetch || System.Threading.Interlocked.Exchange(ref prefetchStarted, 1) != 0) return;
+                System.Threading.Volatile.Write(ref prefetchGen, Unbound.Runtime.Native.PrefetchSceneAssets(prefetchKey));
+            }
+            Func<System.Threading.Tasks.Task> startBackground = (async && canPrefetch)
+                ? () => System.Threading.Tasks.Task.Run(RunPrefetchOnce)
+                : null;
             s_Operations.Enqueue(op, data, () => {
                 try { Perform(data, parameters, sceneManagerLoad: sceneManagerLoad, documents: documents, prepared: true); }
-                finally { s_Requested.Remove(data); }
+                finally
+                {
+                    s_Requested.Remove(data);
+                    ulong gen = System.Threading.Volatile.Read(ref prefetchGen);
+                    if (gen != 0 && Unbound.Runtime.Native.IsReady)
+                        Unbound.Runtime.Native.ClearScenePrefetch(gen);
+                }
                 Unbound.Runtime.Trace.Scenes($"loaded scene '{data.Name}'");
-            }, SceneOperationQueue.Kind.Load, async: async, frame: Time.frameCount, prepare: () => documents = SceneLoader.ReadDocuments(data));
+            }, SceneOperationQueue.Kind.Load, async: async, frame: Time.frameCount, prepare: () => {
+                RunPrefetchOnce();
+                documents = SceneLoader.ReadDocuments(data);
+            }, startBackgroundPrepare: startBackground);
             // The Editor unloads unused assets and collects the managed heap after a Single load
             // when EditorSettings.forceAssetUnloadAndGCOnSceneLoad is on (Scripting API 6000.0), as
             // a queued operation behind the load (measured: tests/projects/editorcallbacks
@@ -652,6 +678,8 @@ namespace UnityEngine.SceneManagement
             s_Operations.Clear();
             s_Requested.Clear();
             s_UnloadingListed.Clear();
+            if (Unbound.Runtime.Native.IsReady)
+                Unbound.Runtime.Native.ClearScenePrefetch(0);
         }
 
         internal static void PreparePending() => s_Operations.Prepare(Time.frameCount);

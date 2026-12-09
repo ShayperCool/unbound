@@ -26,6 +26,7 @@ pub mod presentation;
 pub mod realtime_gi;
 pub mod render_commands;
 pub mod render_protocol;
+pub mod scene_prefetch;
 pub mod scripted;
 pub mod shader_declarations;
 pub mod sprite_atlases;

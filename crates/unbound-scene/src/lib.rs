@@ -96,6 +96,19 @@ fn documents_size(docs: &[Document]) -> usize {
         .sum()
 }
 
+/// Returned internally when a background load encounters an uncached prefab whose expansion
+/// requires a main-thread callback (e.g. a ScriptedImporter or AssetPostprocessor).
+#[derive(Debug)]
+struct NeedsMainThread;
+
+impl std::fmt::Display for NeedsMainThread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("prefab expansion requires main thread")
+    }
+}
+
+impl std::error::Error for NeedsMainThread {}
+
 impl<F> DocumentLoader<F>
 where
     F: Fn(Guid) -> Option<PathBuf> + Send + Sync,
@@ -119,24 +132,31 @@ where
     /// nests have theirs): what the postprocessors are given. Not kept.
     pub fn prefab_unprocessed(&self, guid: Guid) -> Result<Vec<Document>> {
         let mut stack = Vec::new();
-        self.expand(guid, &mut stack).map(|(_, docs, _, _)| docs)
+        self.expand(guid, &mut stack, None)
+            .map(|(_, docs, _, _)| docs)
     }
 
     fn expand(
         &self,
         guid: Guid,
         stack: &mut Vec<Guid>,
+        allow_callbacks: Option<&(dyn Fn(Guid, &std::path::Path) -> bool + Send + Sync)>,
     ) -> Result<(PathBuf, Vec<Document>, Vec<Guid>, bool)> {
         let Some(file) = (self.locate)(guid) else {
             return Err(MissingPrefab(format!("no asset has guid {guid}")).into());
         };
+        if let Some(check) = allow_callbacks
+            && !check(guid, &file)
+        {
+            return Err(NeedsMainThread.into());
+        }
         let synthesized = self.synthesize.as_ref().and_then(|s| s(guid, &file));
         let is_prefab = synthesized.is_none() && is_prefab_file(&file);
         let docs = match synthesized {
             Some(docs) => docs.with_context(|| format!("importing {}", file.display()))?,
             None => read_documents(&file)?,
         };
-        let tracker = DepTracker::new(self);
+        let tracker = DepTracker::new(self, allow_callbacks);
         stack.push(guid);
         let expanded = flatten_owned(docs, &tracker, stack);
         stack.pop();
@@ -161,9 +181,31 @@ where
     /// The expanded documents of a scene, prefab or asset file, along with the deduplicated list
     /// of every transitive prefab GUID requested while expanding it (including missing prefabs).
     pub fn load_with_deps(&self, file: &std::path::Path) -> Result<(Vec<Document>, Vec<Guid>)> {
+        self.load_with_deps_inner(file, None)
+    }
+
+    /// Like [`Self::load_with_deps`], but returns `Ok(None)` without invoking callbacks if any
+    /// uncached transitive prefab fails the `can_expand_off_main_thread` predicate.
+    pub fn try_load_with_deps_off_main(
+        &self,
+        file: &std::path::Path,
+        can_expand_off_main_thread: &(dyn Fn(Guid, &std::path::Path) -> bool + Send + Sync),
+    ) -> Result<Option<(Vec<Document>, Vec<Guid>)>> {
+        match self.load_with_deps_inner(file, Some(can_expand_off_main_thread)) {
+            Ok(pair) => Ok(Some(pair)),
+            Err(err) if err.chain().any(|e| e.is::<NeedsMainThread>()) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn load_with_deps_inner(
+        &self,
+        file: &std::path::Path,
+        allow_callbacks: Option<&(dyn Fn(Guid, &std::path::Path) -> bool + Send + Sync)>,
+    ) -> Result<(Vec<Document>, Vec<Guid>)> {
         let docs = read_documents(file)?;
         let mut stack = Vec::new();
-        let tracker = DepTracker::new(self);
+        let tracker = DepTracker::new(self, allow_callbacks);
         let mut expanded = flatten_owned(docs, &tracker, &mut stack)
             .with_context(|| format!("expanding {}", file.display()))?;
         let deps = tracker.into_deps();
@@ -196,6 +238,7 @@ where
         &self,
         guid: Guid,
         stack: &mut Vec<Guid>,
+        allow_callbacks: Option<&(dyn Fn(Guid, &std::path::Path) -> bool + Send + Sync)>,
     ) -> Result<(Arc<Vec<Document>>, Arc<Vec<Guid>>)> {
         {
             let mut prefabs = self.prefabs.lock().unwrap();
@@ -206,7 +249,7 @@ where
                 return Err(MissingPrefab(format!("prefab {guid} is missing")).into());
             }
         }
-        let (file, mut expanded, deps, is_prefab) = self.expand(guid, stack)?;
+        let (file, mut expanded, deps, is_prefab) = self.expand(guid, stack, allow_callbacks)?;
         if root_is_missing_prefab(&expanded) {
             self.prefabs.lock().unwrap().missing.insert(guid);
             return Err(MissingPrefab(format!(
@@ -258,13 +301,18 @@ where
 
 struct DepTracker<'a, F> {
     loader: &'a DocumentLoader<F>,
+    allow_callbacks: Option<&'a (dyn Fn(Guid, &std::path::Path) -> bool + Send + Sync)>,
     deps: Mutex<Vec<Guid>>,
 }
 
 impl<'a, F> DepTracker<'a, F> {
-    fn new(loader: &'a DocumentLoader<F>) -> Self {
+    fn new(
+        loader: &'a DocumentLoader<F>,
+        allow_callbacks: Option<&'a (dyn Fn(Guid, &std::path::Path) -> bool + Send + Sync)>,
+    ) -> Self {
         Self {
             loader,
+            allow_callbacks,
             deps: Mutex::new(Vec::new()),
         }
     }
@@ -287,7 +335,9 @@ where
 {
     fn prefab(&self, guid: Guid, stack: &mut Vec<Guid>) -> Result<Arc<Vec<Document>>> {
         self.record(guid);
-        let (docs, child_deps) = self.loader.prefab_with_deps(guid, stack)?;
+        let (docs, child_deps) = self
+            .loader
+            .prefab_with_deps(guid, stack, self.allow_callbacks)?;
         if !child_deps.is_empty() {
             let mut deps = self.deps.lock().unwrap();
             for &g in child_deps.iter() {
@@ -305,7 +355,8 @@ where
     F: Fn(Guid) -> Option<PathBuf> + Send + Sync,
 {
     fn prefab(&self, guid: Guid, stack: &mut Vec<Guid>) -> Result<Arc<Vec<Document>>> {
-        self.prefab_with_deps(guid, stack).map(|(docs, _)| docs)
+        self.prefab_with_deps(guid, stack, None)
+            .map(|(docs, _)| docs)
     }
 }
 

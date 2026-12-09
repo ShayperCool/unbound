@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading.Tasks;
 using Unbound.Runtime;
 
 namespace UnityEngine.SceneManagement
@@ -31,6 +32,10 @@ namespace UnityEngine.SceneManagement
     {
         // AsyncOperation.allowSceneActivation documents this pending progress plateau.
         const float ReadyProgress = .9f;
+        // Brief synchronous wait so tiny scenes still reach ReadyProgress on the first loader pass
+        // without blocking heavy game scenes on the main thread.
+        const int BackgroundQuickWaitMs = 4;
+        const float BackgroundProgressCap = .85f;
 
         /// <summary>Asset: a Resources or AssetBundle asynchronous load, which integrates at once
         /// when it reaches the head.</summary>
@@ -41,6 +46,8 @@ namespace UnityEngine.SceneManagement
             internal AsyncOperation Operation;
             internal SceneData Scene;
             internal Action Work, PrepareWork;
+            internal Func<Task> StartBackgroundPrepare;
+            internal Task BackgroundTask;
             internal int Frame, ForcedFrame, ArmedFrame;
             internal Kind Kind;
             internal bool Started, Prepared, Armed, Forced;
@@ -78,7 +85,8 @@ namespace UnityEngine.SceneManagement
             }
         }
 
-        internal void Enqueue(AsyncOperation operation, SceneData scene, Action work, Kind kind, bool async, int frame, Action prepare = null)
+        internal void Enqueue(AsyncOperation operation, SceneData scene, Action work, Kind kind, bool async, int frame,
+            Action prepare = null, Func<Task> startBackgroundPrepare = null)
         {
             bool load = kind == Kind.Load;
             // An asset load's request comes bound with its own completion progress.
@@ -96,7 +104,8 @@ namespace UnityEngine.SceneManagement
                     pending.ForcedFrame = frame + 1;
                 }
             m_Requests.Add(new Request { Operation = operation, Scene = scene, Work = work, Kind = kind,
-                Frame = frame, Forced = forced, ForcedFrame = frame + 1, PrepareWork = prepare, Started = LoaderIdle() });
+                Frame = frame, Forced = forced, ForcedFrame = frame + 1, PrepareWork = prepare,
+                StartBackgroundPrepare = load ? startBackgroundPrepare : null, Started = LoaderIdle() });
         }
 
         /// <summary>A request behind a LoadScene request is forced with it.</summary>
@@ -136,7 +145,7 @@ namespace UnityEngine.SceneManagement
                     if (request.Started && !request.Prepared)
                     {
                         if (frame <= request.Frame || WaitsForEarlier(request)) return;
-                        Prepare(request);
+                        if (!TryPrepare(request)) return;
                         if (request.BlocksLoader) return;
                     }
                 }
@@ -144,7 +153,7 @@ namespace UnityEngine.SceneManagement
                 {
                     var next = Take(frame);
                     if (next == null || WaitsForEarlier(next)) return;
-                    Prepare(next);
+                    if (!TryPrepare(next)) return;
                     if (next.BlocksLoader) return;
                 }
             }
@@ -184,6 +193,73 @@ namespace UnityEngine.SceneManagement
                 m_Requests.Insert(first, taken);
             }
             return taken;
+        }
+
+        static bool TryPrepare(Request request)
+        {
+            if (!request.Load || request.StartBackgroundPrepare == null)
+            {
+                Prepare(request);
+                return true;
+            }
+            if (request.Forced)
+            {
+                WaitBackgroundTask(request);
+                Prepare(request);
+                return true;
+            }
+            if (request.BackgroundTask == null)
+            {
+                request.Started = true;
+                try { request.BackgroundTask = request.StartBackgroundPrepare(); }
+                catch (Exception e)
+                {
+                    Debug.LogException(e);
+                    request.StartBackgroundPrepare = null;
+                    Prepare(request);
+                    return true;
+                }
+                if (request.BackgroundTask != null && !request.BackgroundTask.IsCompleted)
+                    WaitIgnoringFault(request.BackgroundTask, BackgroundQuickWaitMs);
+            }
+            if (request.BackgroundTask != null && !request.BackgroundTask.IsCompleted)
+            {
+                float current = request.Operation.ProgressInternal;
+                request.Operation.ProgressInternal = current < .1f
+                    ? .1f
+                    : Math.Min(BackgroundProgressCap, current + .05f);
+                return false;
+            }
+            WaitBackgroundTask(request);
+            Prepare(request);
+            return true;
+        }
+
+        static void WaitIgnoringFault(Task task, int milliseconds)
+        {
+            try { task.Wait(milliseconds); }
+            catch (AggregateException) { }
+        }
+
+        static void WaitBackgroundTask(Request request)
+        {
+            var task = request.BackgroundTask;
+            if (task == null) return;
+            request.BackgroundTask = null;
+            try
+            {
+                if (!task.IsCompleted) task.Wait();
+                else if (task.IsFaulted && task.Exception != null)
+                    Debug.LogException(task.Exception.GetBaseException());
+            }
+            catch (AggregateException e)
+            {
+                Debug.LogException(e.GetBaseException());
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e);
+            }
         }
 
         static void Prepare(Request request)
@@ -266,7 +342,11 @@ namespace UnityEngine.SceneManagement
             m_Current = request;
             try
             {
-                if (request.Load && !request.Prepared) Prepare(request);
+                if (request.Load && !request.Prepared)
+                {
+                    WaitBackgroundTask(request);
+                    Prepare(request);
+                }
                 request.Work();
             }
             catch (Exception e) { Debug.LogException(e); }

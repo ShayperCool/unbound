@@ -1151,8 +1151,25 @@ namespace Unbound.Runtime
             return file;
         }
 
-        internal static void LoadInto(SceneData scene, Action beforeAwake = null) =>
-            LoadPrepared(scene, ReadDocuments(scene), beforeAwake);
+        internal static void LoadInto(SceneData scene, Action beforeAwake = null)
+        {
+            ulong prefetchGen = 0;
+            string key = scene.LoadKey ?? scene.Path;
+            if (Native.IsReady
+                && DocumentReader == Native.LoadDocuments
+                && !string.IsNullOrEmpty(key)
+                && !key.StartsWith("bundle:", StringComparison.Ordinal)
+                && !key.StartsWith("meta:", StringComparison.Ordinal)
+                && !key.StartsWith("raw:", StringComparison.Ordinal))
+            {
+                prefetchGen = Native.PrefetchSceneAssets(key);
+            }
+            try { LoadPrepared(scene, ReadDocuments(scene), beforeAwake); }
+            finally
+            {
+                if (prefetchGen != 0 && Native.IsReady) Native.ClearScenePrefetch(prefetchGen);
+            }
+        }
 
         internal static void LoadPrepared(SceneData scene, List<YDocument> documents, Action beforeAwake = null)
         {

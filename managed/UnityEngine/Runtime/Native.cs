@@ -151,6 +151,39 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Pre-warms a scene's flattened YAML documents and transitively referenced
+        /// textures, sprite atlas pages, large YAML assets, and audio clips on the native worker
+        /// pool. Safe to invoke from a background thread; returns a generation id to pass to
+        /// <see cref="ClearScenePrefetch"/> once the scene load finishes, or 0 when skipped.</summary>
+        internal static ulong PrefetchSceneAssets(string pathOrGuid)
+        {
+            if (!s_Ready || s_Api.Call == null || string.IsNullOrEmpty(pathOrGuid)) return 0;
+            try
+            {
+                var payload = System.Text.Json.JsonSerializer.Serialize(new { key = pathOrGuid });
+                var json = Call("scene-prefetch", payload);
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                return doc.RootElement.TryGetProperty("generation", out var gen) ? gen.GetUInt64() : 0;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        /// <summary>Drops any unconsumed transient buffers from <see cref="PrefetchSceneAssets"/>
+        /// up through <paramref name="generation"/> (0 cancels all active batches and clears the
+        /// entire handoff cache).</summary>
+        internal static void ClearScenePrefetch(ulong generation = 0)
+        {
+            if (!s_Ready || s_Api.Call == null) return;
+            try
+            {
+                Call("scene-prefetch-clear", generation == 0 ? "{}" : $"{{\"generation\":{generation}}}");
+            }
+            catch { }
+        }
+
         internal static void SubmitCommands(byte* commands, long length)
         {
             var fn = s_Api.SubmitCommands;
