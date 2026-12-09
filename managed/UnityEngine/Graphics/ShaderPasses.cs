@@ -261,6 +261,70 @@ namespace UnityEngine
             return false;
         }
 
+        /// <summary>Zero-allocation cached check of whether the shader may have an instancing
+        /// variant under the active pipeline (never emits Stubs.Ignored; unknown shaders return true
+        /// and let the render executor verify per pass with clean fallback).</summary>
+        internal bool SupportsInstancingFast()
+        {
+            var pipeline = s_GlobalRenderPipeline;
+            int lod = EffectiveLOD;
+            if (m_State.m_InstancingSupport >= 0
+                && m_State.m_InstancingSupportGen == Unbound.Runtime.ShaderPassInfo.s_Generation
+                && m_State.m_InstancingSupportLod == lod
+                && ReferenceEquals(m_State.m_InstancingSupportPipeline, pipeline))
+                return m_State.m_InstancingSupport != 0;
+            bool result;
+            var decl = Unbound.Runtime.ShaderDeclarations.Of(this);
+            if (decl.SubShadersKnown)
+            {
+                var active = ActiveSubShader(null, null);
+                if (active == null && decl.SubShaders.Count > 0)
+                {
+                    var first = decl.SubShaders[0];
+                    if (first.Lod == null
+                        && Unbound.Runtime.ShaderDeclarations.RunsUnder(
+                            Unbound.Runtime.ShaderDeclarations.Tag(first.Tags, "RenderPipeline"), pipeline))
+                        active = first;
+                }
+                if (active == null) result = false;
+                else
+                {
+                    bool anyTrue = false;
+                    bool anyUnknown = false;
+                    foreach (var inst in active.Instancing)
+                    {
+                        if (inst == true) { anyTrue = true; break; }
+                        if (inst == null) anyUnknown = true;
+                    }
+                    if (!anyTrue)
+                    {
+                        foreach (var sets in active.KeywordSets)
+                        {
+                            if (Unbound.Runtime.ShaderDeclarations.Offers(sets, Unbound.Runtime.ShaderDeclarations.InstancingKeyword))
+                            {
+                                anyTrue = true;
+                                break;
+                            }
+                        }
+                    }
+                    result = anyTrue || anyUnknown;
+                }
+            }
+            else if (m_SourceInstancing.HasValue)
+            {
+                result = m_SourceInstancing.Value;
+            }
+            else
+            {
+                result = true;
+            }
+            m_State.m_InstancingSupport = result ? (sbyte)1 : (sbyte)0;
+            m_State.m_InstancingSupportGen = Unbound.Runtime.ShaderPassInfo.s_Generation;
+            m_State.m_InstancingSupportLod = lod;
+            m_State.m_InstancingSupportPipeline = pipeline;
+            return result;
+        }
+
         /// <summary>Whether a pass of the active SubShader declares GPU instancing
         /// (<c>#pragma multi_compile_instancing</c>, or a surface shader without <c>noinstancing</c>),
         /// for <paramref name="api"/> (matches the Unity 6000.0.71f1 Editor,

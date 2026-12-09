@@ -453,6 +453,70 @@ namespace UnityEngine
             return target;
         }
 
+        /// <summary>Returns true when two renderers resolve to identical reflection probe slot
+        /// values (both no-probe, or identical probe handles, HDR decode, box bounds, and blend
+        /// weights) without allocating.</summary>
+        internal static bool SameProbeBlend(Renderer a, Renderer b, bool srp)
+        {
+            if (s_Enabled.Count == 0) return true;
+            var ua = a.reflectionProbeUsage;
+            var ub = b.reflectionProbeUsage;
+            if (ua == ReflectionProbeUsage.Off && ub == ReflectionProbeUsage.Off) return true;
+            var ca = EnsureRendererCache(a, srp);
+            var cb = EnsureRendererCache(b, srp);
+            bool ha = ca != null && ca.HasBlend;
+            bool hb = cb != null && cb.HasBlend;
+            if (!ha && !hb) return true;
+            if (ha != hb) return false;
+            for (int i = 0; i < 10; i++)
+            {
+                var va = ca.Values[i];
+                var vb = cb.Values[i];
+                if (ReferenceEquals(va, vb)) continue;
+                if (va is Vector4 v4a && vb is Vector4 v4b)
+                {
+                    if (!FloatBits.Same(v4a, v4b)) return false;
+                }
+                else if (!Equals(va, vb))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        static RendererProbeCache EnsureRendererCache(Renderer renderer, bool srp)
+        {
+            if (renderer == null || s_Enabled.Count == 0) return null;
+            var usage = renderer.reflectionProbeUsage;
+            if (usage == ReflectionProbeUsage.Off) return null;
+            if (!s_SnapshotPinned) RefreshSnapshot();
+            var bounds = renderer.BoundsFast;
+            var cache = renderer.m_ReflectionCache;
+            if (cache != null && cache.SnapshotVersion == s_SnapshotVersion && cache.Usage == usage && cache.Srp == srp
+                && FloatBits.Same(cache.Bounds.center, bounds.center) && FloatBits.Same(cache.Bounds.extents, bounds.extents))
+                return cache;
+            cache ??= renderer.m_ReflectionCache = new RendererProbeCache();
+            cache.SnapshotVersion = s_SnapshotVersion;
+            cache.Bounds = bounds;
+            cache.Usage = usage;
+            cache.Srp = srp;
+            cache.Standalone = null;
+            Closest(bounds, srp && usage == ReflectionProbeUsage.Simple ? ReflectionProbeUsage.BlendProbes : usage, s_Blend, drawn: true);
+            if (s_Blend.Count == 0)
+            {
+                cache.HasBlend = false;
+                return cache;
+            }
+            cache.HasBlend = true;
+            var boxes = renderer.m_ReflectionBoxes ??= new BoxedVectors(2 * SlotVectors);
+            var target = cache.Standalone = new Dictionary<int, object>(10);
+            if (srp) ApplySrp(target, boxes);
+            else ApplyBuiltIn(target, boxes, bounds, usage);
+            for (int i = 0; i < 10; i++) cache.Values[i] = target[s_SlotKeys[i]];
+            return cache;
+        }
+
         /// <summary>The vectors of a slot: decode values, box min and max, position.</summary>
         const int SlotVectors = 4;
 

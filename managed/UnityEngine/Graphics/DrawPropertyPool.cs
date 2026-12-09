@@ -37,10 +37,14 @@ namespace Unbound.Runtime
             public void Dispose()
             {
                 s_Depth--;
+                bool recycled = s_Used > m_Start || s_VectorBoxUsed > m_VectorBoxStart || s_VectorPairUsed > m_VectorPairStart;
                 for (int i = m_Start; i < s_Used; i++) s_Pool[i].Clear();
                 s_Used = m_Start;
                 s_VectorBoxUsed = m_VectorBoxStart;
                 s_VectorPairUsed = m_VectorPairStart;
+                // Recycled dictionaries, boxes, or Vector4[] pairs may be overwritten with new
+                // values on the next scope, so GfxStream must not reuse their reference.
+                if (recycled) GfxStream.InvalidateDrawPropertyReuse();
             }
         }
 

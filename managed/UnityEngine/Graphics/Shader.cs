@@ -31,6 +31,10 @@ namespace UnityEngine
             internal Unbound.Runtime.ShaderPassInfo m_PassInfo;
             internal int m_PassInfoLod = int.MinValue;
             internal int m_PassInfoGeneration = -1;
+            internal sbyte m_InstancingSupport = -1;
+            internal int m_InstancingSupportGen = -1;
+            internal int m_InstancingSupportLod = int.MinValue;
+            internal string m_InstancingSupportPipeline;
             internal string m_PassInfoPipeline;
             internal string m_PassInfoName;
             internal bool m_QueueFromSource;

@@ -50,7 +50,19 @@ namespace Unbound.Runtime
             // NativeApi 112.
             CopyTextureAlphaOp = 43,
             // Per-stream interned string definition: [u32 localId][u32 utf8Len][utf8Bytes].
-            DefineStringOp = 44;
+            DefineStringOp = 44,
+            // Hardware GPU instanced batch payload preceding DrawOp.
+            InstancedBatchOp = 45,
+            // Explicit index range (firstIndex, indexCount, baseVertex) for static-batch coalescing.
+            DrawIndexRangeOp = 46,
+            // Mirrors GraphicsSettings.useScriptableRenderPipelineBatching.
+            SrpBatchingOp = 47;
+
+        internal const byte InstancedBatchHasLightmapST = 1;
+        internal const byte InstancedBatchHasLodFade = 2;
+        internal const byte InstancedBatchHasTerrainPatchData = 4;
+        const byte DrawFlagReuseProperties = 32;
+        internal const int MaxGpuInstancesPerBatch = 64;
 
         /// <summary><see cref="DrawShape"/>'s topology byte for the drawn submesh's own.</summary>
         const byte DrawShapeMeshTopology = 0xFF;
@@ -167,6 +179,7 @@ namespace Unbound.Runtime
             s_NextLocalStringId = 1;
             s_InternWatermark = s_Length;
             if (s_OverflowStrings.Count > 0) s_OverflowStrings.Clear();
+            s_LastDrawProps = null;
             s_StreamEpoch++;
             if (s_StreamEpoch == 0)
             {
@@ -428,7 +441,11 @@ namespace Unbound.Runtime
             s_PendingTextures.Clear();
             s_PendingDrawOrDispatch = false;
             s_PendingPipelineChange = false;
+            s_LastDrawProps = null;
         }
+
+        static Dictionary<int, object> s_LastDrawProps;
+        static int s_LastDrawPropsCount;
 
         static void Reserve(int bytes)
         {
@@ -486,6 +503,7 @@ namespace Unbound.Runtime
             I32(screenHeight);
             I32(colorSpace == ColorSpace.Linear ? 1 : 0);
             I32(Screen.FixedGameView ? 1 : 0);
+            SrpBatching(UnityEngine.Rendering.GraphicsSettings.useScriptableRenderPipelineBatching);
         }
 
         /// <summary>A frame that does not draw on the screen (OnDemandRendering): the frame's sprite
@@ -683,6 +701,93 @@ namespace Unbound.Runtime
             U8(topology is MeshTopology t ? (byte)t : DrawShapeMeshTopology);
             I32(baseVertex);
             U32(count);
+        }
+
+        /// <summary>Precedes a <see cref="Draw"/> to turn it into a hardware GPU instanced draw of
+        /// <paramref name="models"/>.<c>Length</c> instances (at most <see cref="MaxGpuInstancesPerBatch"/>).</summary>
+        internal static void InstancedBatch(ReadOnlySpan<Matrix4x4> models, ReadOnlySpan<Vector4> lightmapSts = default,
+            ReadOnlySpan<Vector2> lodFades = default, ReadOnlySpan<Vector4> terrainPatchData = default)
+        {
+            int count = models.Length;
+            byte flags = 0;
+            int totalFloats = count * 16;
+            if (!lightmapSts.IsEmpty)
+            {
+                flags |= InstancedBatchHasLightmapST;
+                totalFloats += count * 4;
+            }
+            if (!lodFades.IsEmpty)
+            {
+                flags |= InstancedBatchHasLodFade;
+                totalFloats += count * 2;
+            }
+            if (!terrainPatchData.IsEmpty)
+            {
+                flags |= InstancedBatchHasTerrainPatchData;
+                totalFloats += count * 4;
+            }
+            Reserve(1 + 4 + 1 + totalFloats * 4);
+            s_Buffer[s_Length++] = InstancedBatchOp;
+            fixed (byte* dstBase = &s_Buffer[s_Length])
+            {
+                *(uint*)dstBase = (uint)count;
+                dstBase[4] = flags;
+                float* f = (float*)(dstBase + 5);
+                for (int i = 0; i < count; i++)
+                {
+                    ref readonly var m = ref models[i];
+                    f[0] = m.m00; f[1] = m.m10; f[2] = m.m20; f[3] = m.m30;
+                    f[4] = m.m01; f[5] = m.m11; f[6] = m.m21; f[7] = m.m31;
+                    f[8] = m.m02; f[9] = m.m12; f[10] = m.m22; f[11] = m.m32;
+                    f[12] = m.m03; f[13] = m.m13; f[14] = m.m23; f[15] = m.m33;
+                    f += 16;
+                }
+                if (!lightmapSts.IsEmpty)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        ref readonly var st = ref lightmapSts[i];
+                        f[0] = st.x; f[1] = st.y; f[2] = st.z; f[3] = st.w;
+                        f += 4;
+                    }
+                }
+                if (!lodFades.IsEmpty)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        ref readonly var lf = ref lodFades[i];
+                        f[0] = lf.x; f[1] = lf.y;
+                        f += 2;
+                    }
+                }
+                if (!terrainPatchData.IsEmpty)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        ref readonly var tp = ref terrainPatchData[i];
+                        f[0] = tp.x; f[1] = tp.y; f[2] = tp.z; f[3] = tp.w;
+                        f += 4;
+                    }
+                }
+            }
+            s_Length += 5 + totalFloats * 4;
+        }
+
+        /// <summary>Precedes a <see cref="Draw"/> to override its index range directly for coalesced
+        /// contiguous static-batched submeshes.</summary>
+        internal static void DrawIndexRange(uint firstIndex, uint indexCount, int baseVertex = 0)
+        {
+            U8(DrawIndexRangeOp);
+            U32(firstIndex);
+            U32(indexCount);
+            I32(baseVertex);
+        }
+
+        /// <summary>Updates the renderer's SRP batching flag.</summary>
+        internal static void SrpBatching(bool enabled)
+        {
+            U8(SrpBatchingOp);
+            U8(enabled ? (byte)1 : (byte)0);
         }
 
         /// <summary>The next draw's <c>unity_BaseCommandID</c> (<see cref="Unbound.Runtime.DrawSetup.Command"/>).</summary>
@@ -988,6 +1093,7 @@ namespace Unbound.Runtime
         /// (an untagged pass is <c>SRPDefaultUnlit</c>).</summary>
         internal static void PassTags(string[] tags)
         {
+            s_LastDrawProps = null;
             if (SameTags(tags, s_PassTags)) return;
             s_PassTags = (string[])tags.Clone();
             if (s_PassTagIds.Length < tags.Length)
@@ -1191,20 +1297,38 @@ namespace Unbound.Runtime
         /// draws the passes the built-in forward renderer draws, <see cref="AllPasses"/> every pass,
         /// else that pass of the shader. <paramref name="properties"/> override the material's for
         /// this draw (a MaterialPropertyBlock's values).</summary>
+        internal static void InvalidateDrawPropertyReuse() => s_LastDrawProps = null;
+
         internal static void Draw(ulong mesh, int submesh, ulong material, int pass, in Matrix4x4 model, Color color,
             ulong mainTexture = 0, Rect? clip = null, Dictionary<int, object> properties = null, bool rawWinding = false, bool flipWinding = false,
-            DrawTint tint = DrawTint.None)
+            DrawTint tint = DrawTint.None, bool immutableProperties = false)
         {
             if (s_State.Scissor is Rect scissor) clip = clip.HasValue ? Intersect(clip.Value, scissor) : scissor;
-            Resolve(properties);
-            var props = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(s_Properties);
-            // Emit any DefineStringOp records after Resolve (which may trigger a stream flush)
-            // and before DrawOp so all string ids referenced by DrawOp are already defined.
-            if (props.Length > 0)
+            bool hasInternalPending = s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None;
+            bool reuseProps = immutableProperties && !hasInternalPending && properties != null && properties.Count > 0
+                && ReferenceEquals(properties, s_LastDrawProps) && properties.Count == s_LastDrawPropsCount;
+            Span<PropertyValue> props = default;
+            if (!reuseProps)
             {
-                EnsureStreamSync();
-                for (int i = 0; i < props.Length; i++)
-                    props[i].StreamStringId = InternPropertyIdFast(props[i].PropertyId);
+                Resolve(properties);
+                props = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(s_Properties);
+                // Emit any DefineStringOp records after Resolve (which may trigger a stream flush)
+                // and before DrawOp so all string ids referenced by DrawOp are already defined.
+                if (props.Length > 0)
+                {
+                    EnsureStreamSync();
+                    for (int i = 0; i < props.Length; i++)
+                        props[i].StreamStringId = InternPropertyIdFast(props[i].PropertyId);
+                }
+                if (immutableProperties && !hasInternalPending && properties != null && properties.Count > 0)
+                {
+                    s_LastDrawProps = properties;
+                    s_LastDrawPropsCount = properties.Count;
+                }
+                else
+                {
+                    s_LastDrawProps = null;
+                }
             }
             if (OnScreen) ScreenWrites++;
             Unbound.Runtime.Profiling.RenderStats.Draw(material, pass);
@@ -1221,8 +1345,10 @@ namespace Unbound.Runtime
             U64(mainTexture);
             // Winding flags also retain a reflection baked into world-space renderer geometry.
             U8((byte)((clip.HasValue ? 1 : 0) | (rawWinding ? 2 : 0) | (flipWinding ? 4 : 0)
-                | (tint == DrawTint.Vertices ? 8 : 0) | (tint == DrawTint.Constant ? 16 : 0)));
+                | (tint == DrawTint.Vertices ? 8 : 0) | (tint == DrawTint.Constant ? 16 : 0)
+                | (reuseProps ? DrawFlagReuseProperties : 0)));
             Rect(clip ?? default);
+            if (reuseProps) return;
             U32((uint)props.Length);
             for (int i = 0; i < props.Length; i++)
             {

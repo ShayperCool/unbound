@@ -244,10 +244,18 @@ namespace UnityEngine
         { get { MainThreadCheck.Check("get_isPartOfStaticBatch"); return m_StaticBatched; } }
 
         /// <summary>Static batching: the renderer's matrix at the time it was combined, relative to
-        /// the batch root (which may still move it; null: the world).</summary>
+        /// the batch root (which may still move it; null: the world), along with the combined mesh
+        /// submesh slice and original local bounds for per-renderer culling.</summary>
         internal bool m_StaticBatched;
+        internal bool m_StaticBatchChecked;
         internal Transform m_StaticBatchRoot;
         internal Matrix4x4 m_StaticBatchLocal;
+        internal Mesh m_StaticBatchCombinedMesh;
+        internal int m_StaticBatchFirstSubMesh;
+        internal int m_StaticBatchSubMeshCount;
+        internal int[] m_StaticBatchSubMeshes;
+        internal Bounds m_StaticBatchLocalBounds;
+        internal bool m_StaticBatchBakedLightmapST;
 
         /// <summary>The matrix the local bounds go into the world with.</summary>
         internal virtual Matrix4x4 BoundsMatrix => RenderMatrix;
@@ -1115,10 +1123,9 @@ namespace UnityEngine
                 Dirty();
             }
         }
-        /// <summary>A statically batched renderer keeps drawing its own mesh (Unbound combines no
-        /// meshes): its submeshes start at 0.</summary>
-        [Unbound.EditorFaithful("static batches draw the renderers' own meshes in Unbound; their first submesh is 0")]
-        public int subMeshStartIndex => 0;
+        /// <summary>Index of the first submesh in the static-batch combined mesh for this renderer,
+        /// or 0 when not part of a static batch.</summary>
+        public int subMeshStartIndex => m_StaticBatched ? m_StaticBatchFirstSubMesh : 0;
         Mesh m_StreamedMesh;
         (Mesh, int, Mesh, int, Mesh, int) m_StreamedKey;
         /// <summary>The UV channel realtime lightmap UVs are drawn from (TEXCOORD2).</summary>
@@ -1219,11 +1226,19 @@ namespace UnityEngine
             return mesh;
         }
 
+        internal bool UsesCombinedStaticMesh(out Mesh combined)
+        {
+            combined = m_StaticBatchCombinedMesh;
+            return m_StaticBatched && combined != null && ReferenceEquals(CachedFilterMesh(), combined);
+        }
+
         internal override Bounds GetLocalBounds()
         {
             // A TextMesh's generated text replaces a MeshFilter's mesh (see TextMesh).
             if (TextMesh.Of(m_GameObject) is TextMesh text)
                 return text.RenderMesh() is Mesh generated ? generated.bounds : default;
+            if (UsesCombinedStaticMesh(out _))
+                return m_StaticBatchLocalBounds;
             var mesh = CachedFilterMesh();
             return mesh != null ? mesh.bounds : default;
         }
@@ -1232,14 +1247,31 @@ namespace UnityEngine
         {
             var mesh = DrawGeometry(out var model);
             if (mesh == null) return;
+            if (UsesCombinedStaticMesh(out var combined) && ReferenceEquals(mesh, combined) && m_StaticBatchSubMeshCount > 0)
+            {
+                FrameBuilder.AddMeshDraws(this, mesh, model, Color.white, camera, into,
+                    submeshOffset: m_StaticBatchFirstSubMesh, submeshLimit: m_StaticBatchSubMeshCount,
+                    staticBatched: true, staticBatchSubmeshes: m_StaticBatchSubMeshes);
+                return;
+            }
             FrameBuilder.AddMeshDraws(this, mesh, model, Color.white, camera, into);
         }
 
         internal override Mesh DrawGeometry(out Matrix4x4 model)
         {
+            if (TextMesh.Of(m_GameObject) is TextMesh text)
+            {
+                model = RenderMatrix;
+                var textMesh = text.RenderMesh();
+                return textMesh != null ? Streamed(textMesh) : null;
+            }
+            if (UsesCombinedStaticMesh(out var combined))
+            {
+                model = m_StaticBatchRoot != null ? m_StaticBatchRoot.localToWorldMatrix : Matrix4x4.identity;
+                return Streamed(combined);
+            }
             model = RenderMatrix;
-            // A TextMesh's generated text, drawn with this renderer's materials; none without a font.
-            var mesh = TextMesh.Of(m_GameObject) is TextMesh text ? text.RenderMesh() : CachedFilterMesh();
+            var mesh = CachedFilterMesh();
             return mesh != null ? Streamed(mesh) : null;
         }
 
@@ -2164,10 +2196,12 @@ namespace Unbound.Runtime
         readonly List<UnityEngine.Renderer> m_Items = new List<UnityEngine.Renderer>();
         readonly Dictionary<UnityEngine.Renderer, int> m_Index = new Dictionary<UnityEngine.Renderer, int>();
         int m_Holes;
+        int m_Generation;
         int m_NativeSlotCount;
         bool m_NativeDesynced;
 
         internal int Count => m_Index.Count;
+        internal int Generation => m_Generation;
         internal int SlotCapacity => m_Items.Count;
 
         internal UnityEngine.Renderer SlotAt(int slot) =>
@@ -2224,6 +2258,7 @@ namespace Unbound.Runtime
         internal bool Add(UnityEngine.Renderer renderer)
         {
             if (m_Index.ContainsKey(renderer)) return false;
+            m_Generation++;
             int slot = m_Items.Count;
             m_Index[renderer] = slot;
             m_Items.Add(renderer);
@@ -2244,6 +2279,7 @@ namespace Unbound.Runtime
         internal bool Remove(UnityEngine.Renderer renderer)
         {
             if (!m_Index.Remove(renderer, out int at)) return false;
+            m_Generation++;
             m_Items[at] = null;
             if (RenderWorldNative.HasNative && !m_NativeDesynced && m_NativeSlotCount == m_Items.Count && renderer.m_NativeRenderSlot == at)
             {

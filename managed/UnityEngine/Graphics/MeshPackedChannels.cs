@@ -18,6 +18,14 @@ namespace UnityEngine
         PackedChannel m_CachedFloatColorChannel;
         byte[] m_CachedFloatColorBytes;
 
+        internal bool HasPackedRenderChannels()
+        {
+            if (m_PackedChannels == null) return false;
+            for (int i = 0; i <= (int)VertexAttribute.TexCoord7 && i < m_PackedChannels.Length; i++)
+                if (m_PackedChannels[i]?.Bytes != null) return true;
+            return false;
+        }
+
         void StashFloatColorBytes(PackedChannel color)
         {
             if (color != null && color.Descriptor.format == VertexAttributeFormat.Float32 && color.Descriptor.dimension == 4 && color.Bytes != null && color.Bytes.Length > 0)

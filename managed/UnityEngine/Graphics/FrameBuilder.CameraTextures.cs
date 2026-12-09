@@ -542,6 +542,7 @@ namespace Unbound.Runtime
             SpriteMasking.ClearDomainState();
             ReflectionProbe.ClearDomainState();
             Halos.ClearDomainState();
+            StaticBatchingUtility.ResetDomainState();
             Immediate.Queued.Clear();
             GraphicsTexture.ClearActiveStandalone();
             Culling.ClearDomainState();

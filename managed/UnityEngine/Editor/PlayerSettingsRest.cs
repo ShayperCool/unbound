@@ -660,6 +660,17 @@ namespace UnityEditor
             return staticBatching > 0;
         }
 
+        /// <summary>Internal silent read of <c>m_StaticBatching</c> for <paramref name="platform"/>
+        /// without emitting <c>Stubs.Ignored</c> on unmeasured platforms.</summary>
+        internal static bool IsStaticBatchingEnabledSilent(BuildTarget platform)
+        {
+            var key = BatchingKey(platform);
+            var entry = FindTargetEntry(SettingsAssets.ReadBody("ProjectSettings")?.Get("m_BuildTargetBatching"), key);
+            if (entry != null)
+                return int.TryParse(entry.Get("m_StaticBatching")?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var s) && s != 0;
+            return platform != BuildTarget.WebGL;
+        }
+
         public static void SetStaticBatchingForPlatform(BuildTarget platform, bool enable)
         {
             GetBatchingForPlatform(platform, out _, out var dynamicBatching);

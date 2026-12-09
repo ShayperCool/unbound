@@ -898,7 +898,17 @@ namespace UnityEngine.Rendering
 
         public static bool lightsUseLinearIntensity { get; set; }
         public static bool lightsUseColorTemperature { get; set; }
-        public static bool useScriptableRenderPipelineBatching { get; set; }
+        static bool s_UseScriptableRenderPipelineBatching;
+        public static bool useScriptableRenderPipelineBatching
+        {
+            get => s_UseScriptableRenderPipelineBatching;
+            set
+            {
+                if (s_UseScriptableRenderPipelineBatching == value) return;
+                s_UseScriptableRenderPipelineBatching = value;
+                GfxStream.SrpBatching(value);
+            }
+        }
         public static TransparencySortMode transparencySortMode { get; set; }
         public static Vector3 transparencySortAxis { get; set; } = new Vector3(0f, 0f, 1f);
         public static LightProbeOutsideHullStrategy lightProbeOutsideHullStrategy { get; set; } = LightProbeOutsideHullStrategy.kLightProbeUseAmbientProbe;

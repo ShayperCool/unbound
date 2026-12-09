@@ -587,7 +587,8 @@ namespace UnityEngine
             if ((map != null && map.m_Light != null) || terrainLightmapped)
             {
                 properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
-                properties[s_LightmapST] = DrawPropertyPool.Vector4Box(renderer.lightmapScaleOffset);
+                properties[s_LightmapST] = DrawPropertyPool.Vector4Box(
+                    renderer.m_StaticBatchBakedLightmapST ? new Vector4(1f, 1f, 0f, 0f) : renderer.lightmapScaleOffset);
                 BindLightmap(map, terrainLightmapped, directional, realtimeDirectional, properties, ref keywordBits);
                 // Its light is in the lightmap: a render pipeline's draw gets no probe (zero SH;
                 // measured: tests/projects/urp per-object-constants.jsonl, the lightmapped
