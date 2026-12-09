@@ -294,6 +294,9 @@ namespace Unbound.Runtime
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void InvalidateDynamicSync() => s_DynamicSyncEpoch++;
+        internal static int DynamicSyncEpoch => s_DynamicSyncEpoch;
+        internal static bool HasTransformEpoch => s_TransformEpochPtr != null;
+        internal static ulong CurrentTransformEpoch => s_TransformEpochPtr != null ? *s_TransformEpochPtr : 0UL;
 
         // Reusable scratch buffers for zero-allocation steady-state culling.
         static uint[] s_VisibleScratch = new uint[1024];

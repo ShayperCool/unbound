@@ -264,7 +264,7 @@ namespace UnityEngine.Rendering
             {
                 for (int i = 0; i < m_Commands.Count; i++)
                 {
-                    var cmd = m_Commands[i];
+                    ref readonly var cmd = ref System.Runtime.InteropServices.CollectionsMarshal.AsSpan(m_Commands)[i];
                     try { ExecuteCommand(in cmd, context); }
                     catch (InvalidOperationException) when (GraphicsFences.IsDeadlockException) { throw; }
                     catch (Exception e) { Debug.LogException(e); }

@@ -399,6 +399,27 @@ namespace UnityEngine
             hasPass = true;
         }
 
+        internal int VersionFast
+        {
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+            get => m_State.m_Version;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal bool IsFastShadowCacheValid(int expectedVersion, int lodEpoch, int texSyncEpoch, int texDestroyedEpoch)
+        {
+            var s = m_State;
+            return s.m_Version == expectedVersion
+                && !s.m_Dirty
+                && s.m_Handle != 0
+                && s.m_Parent == null
+                && PendingEditorValidation == PendingValidation.None
+                && s.m_LodEpoch == lodEpoch
+                && s.m_DestroyedTextureEpoch == texDestroyedEpoch
+                && (s.m_Textures.Count == 0 || s.m_TextureSyncEpoch == texSyncEpoch)
+                && (!s.m_HasDynamicScaleTexture || (s.m_DynamicScaleW == ScalableBufferManager.widthScaleFactor && s.m_DynamicScaleH == ScalableBufferManager.heightScaleFactor));
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal ulong SyncFast()
         {

@@ -2104,6 +2104,16 @@ namespace Unbound.Runtime
                 var p = probes[i];
                 data.Probes[i] = new VisibleReflectionProbe(p);
             }
+            if (SkinningNative.HasBatch && data.Visible.Count > 1)
+            {
+                s_SkinBatchScratch.Clear();
+                for (int i = 0; i < data.Visible.Count; i++)
+                    if (data.Visible[i] is SkinnedMeshRenderer smr && smr.NeedsSkinForCurrentPass)
+                        s_SkinBatchScratch.Add(smr);
+                if (s_SkinBatchScratch.Count >= 2)
+                    SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(s_SkinBatchScratch));
+                s_SkinBatchScratch.Clear();
+            }
             var id = (IntPtr)(++s_Next);
             s_Results[id] = data;
             return id;
@@ -2111,6 +2121,7 @@ namespace Unbound.Runtime
 
         /// <summary>The cameras with emitted UI geometry in the pipeline's current render.</summary>
         static readonly List<Camera> s_Emitting = new List<Camera>();
+        static readonly List<SkinnedMeshRenderer> s_SkinBatchScratch = new List<SkinnedMeshRenderer>();
 
         /// <summary>One more copy of the camera's canvases in its cullings that follow in this
         /// render (ScriptableRenderContext.EmitGeometryForCamera, EmitWorldGeometryForSceneView).</summary>

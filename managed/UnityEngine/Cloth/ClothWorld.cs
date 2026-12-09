@@ -16,6 +16,7 @@ namespace Unbound.Runtime
         // tests/projects/clothrandomaccel). Initial seed 49415 (0xc107).
         internal const int ClothRandInitialSeed = 49415;
         static readonly List<Cloth> s_Cloths = new List<Cloth>();
+        internal static bool HasAny => s_Cloths.Count > 0;
         static readonly List<Cloth> s_StepCloths = new List<Cloth>();
         static Random.State s_ClothRand = Random.State.FromSeed(ClothRandInitialSeed);
         static bool s_Registered;

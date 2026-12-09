@@ -149,6 +149,7 @@ namespace UnityEngine
             if (m_BlockMaterials != null)
                 foreach (var b in m_BlockMaterials) if (b.Drawn) Destroy(b.Drawn);
             m_BlockMaterials = null;
+            if (this is MeshRenderer mr) mr.m_FastShadowCache = default;
         }
 
         public bool isVisible { get { MainThreadCheck.Check("get_isVisible"); return m_IsVisible; } }
@@ -268,6 +269,17 @@ namespace UnityEngine
             {
                 if (!m_StaticBatched) return transform.localToWorldMatrix;
                 return m_StaticBatchRoot != null ? m_StaticBatchRoot.localToWorldMatrix * m_StaticBatchLocal : m_StaticBatchLocal;
+            }
+        }
+
+        /// <summary>Main-thread render matrix after transform jobs have already been synced for the pass.</summary>
+        internal Matrix4x4 RenderMatrixFast
+        {
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+            get
+            {
+                if (!m_StaticBatched) return transform.LocalToWorldFast;
+                return m_StaticBatchRoot != null ? m_StaticBatchRoot.LocalToWorldFast * m_StaticBatchLocal : m_StaticBatchLocal;
             }
         }
         int m_LightmapIndex = -1;
@@ -1175,6 +1187,53 @@ namespace UnityEngine
 
         internal bool HasNoVertexStreams => m_AdditionalVertexStreams == null && m_EnlightenVertexStream == null && m_StreamedMesh == null;
 
+        /// <summary>Per-frame cache for single-material plain MeshRenderer shadow caster draws shared
+        /// across multiple shadow splits in the same frame (for example 50+ local-light shadow maps).
+        /// Every entry is validated against frame, dynamic/transform/LOD/pass/texture epochs and
+        /// material/mesh versions before reuse.</summary>
+        internal struct FastShadowCacheEntry
+        {
+            internal int Frame;
+            internal int DynamicSyncEpoch;
+            internal ulong TransformEpoch;
+            internal int LodEpoch;
+            internal int PassInfoGen;
+            internal int TexSyncEpoch;
+            internal int TexDestroyedEpoch;
+            internal string Pipeline;
+            internal string Tag;
+            internal Material Material;
+            internal int MaterialVersion;
+            internal Mesh Mesh;
+            internal int MeshSyncVersion;
+            internal ulong MeshHandle;
+            internal ulong MaterialHandle;
+            internal Transform StaticBatchRoot;
+            internal int Submesh;
+            internal int PassCount;
+            internal int Queue;
+            internal int ShaderId;
+            internal int MaterialId;
+            internal ulong VariantKey;
+            internal uint SbIndexStart;
+            internal uint SbIndexCount;
+            internal uint RenderingLayerMask;
+            internal int SortingLayerID;
+            internal int SortingLayerVal;
+            internal int SortingOrder;
+            internal long Triangles;
+            internal long Vertices;
+            internal bool HasPass;
+            internal bool HasDisabled;
+            internal bool HasModel;
+            internal bool KeyMirrored;
+            internal bool IsStaticBatched;
+            internal bool HasSortLayerVal;
+            internal Matrix4x4 Model;
+        }
+
+        internal FastShadowCacheEntry m_FastShadowCache;
+
         /// <summary>The mesh with the additional vertex streams' channels over its own, and the
         /// realtime lightmap UVs of <see cref="enlightenVertexStream"/> over those.</summary>
         Mesh Streamed(Mesh mesh)
@@ -1240,7 +1299,7 @@ namespace UnityEngine
             }
         }
 
-        MeshFilter m_CachedMeshFilter;
+        internal MeshFilter m_CachedMeshFilter;
         bool m_MeshFilterCached;
         internal int m_NativeMeshBoundsVersion = -1;
         internal Mesh m_NativeMeshRef;
@@ -1251,6 +1310,7 @@ namespace UnityEngine
             m_MeshFilterCached = false;
             m_NativeMeshRef = null;
             m_NativeMeshBoundsVersion = -1;
+            m_FastShadowCache = default;
         }
 
         internal Mesh CachedFilterMesh()

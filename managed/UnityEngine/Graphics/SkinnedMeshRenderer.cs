@@ -375,10 +375,20 @@ namespace UnityEngine
         {
             get
             {
+                if (!ClothWorld.HasAny) return false;
                 var cloth = GetComponent<Cloth>();
                 return cloth != null && cloth.enabled && cloth.m_Active && cloth.RenderMesh() != null;
             }
         }
+
+        /// <summary>Whether this renderer still needs its pass skin computed for <see cref="SkinPass"/>
+        /// and can participate in a parallel <see cref="SkinBatch"/> dispatch.</summary>
+        internal bool NeedsSkinForCurrentPass =>
+            m_Mesh != null
+            && !forceMatrixRecalculationPerRender
+            && !(m_Skinned != null && m_SkinnedEpoch == SkinPass && m_SkinnedSource == m_Mesh)
+            && (IsSkinned || HasShapes || m_GraphicsOutputRequested)
+            && !ClothSimulating;
         struct SkinCacheState
         {
             internal bool Valid;
@@ -1766,14 +1776,17 @@ namespace UnityEngine
             model = transform.localToWorldMatrix;
             if (m_Mesh == null) return null;
             // A simulating cloth draws its particles instead.
-            var cloth = GetComponent<Cloth>();
-            if (cloth != null && cloth.m_Active && cloth.enabled)
+            if (ClothWorld.HasAny)
             {
-                var clothMesh = cloth.RenderMesh();
-                if (clothMesh != null)
+                var cloth = GetComponent<Cloth>();
+                if (cloth != null && cloth.m_Active && cloth.enabled)
                 {
-                    model = cloth.RenderMatrix;
-                    return clothMesh;
+                    var clothMesh = cloth.RenderMesh();
+                    if (clothMesh != null)
+                    {
+                        model = cloth.RenderMatrix;
+                        return clothMesh;
+                    }
                 }
             }
             if (!IsSkinned)

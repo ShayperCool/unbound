@@ -2053,6 +2053,11 @@ namespace UnityEngine
         [ThreadStatic] static SubMeshPacket[] s_UploadSubmeshes;
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal bool IsFastSynced(int expectedSyncVersion) =>
+            !m_Dirty && m_Handle != 0 && m_SyncVersion == expectedSyncVersion
+            && m_GraphicsVertexBuffers == null && m_GraphicsSources == null && !m_GraphicsBindingDirty;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal ulong SyncFast() =>
             !m_Dirty && m_Handle != 0 && m_GraphicsVertexBuffers == null && m_GraphicsSources == null && !m_GraphicsBindingDirty
                 ? m_Handle : Sync();

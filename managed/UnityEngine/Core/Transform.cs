@@ -442,6 +442,17 @@ namespace UnityEngine
             {
                 MainThreadCheck.Check("get_localToWorldMatrix");
                 SyncJobs();
+                return LocalToWorldFast;
+            }
+        }
+
+        /// <summary>Main-thread world matrix read after the caller has already synced pending
+        /// transform jobs once for the current render pass.</summary>
+        internal Matrix4x4 LocalToWorldFast
+        {
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+            get
+            {
                 var h = m_Header;
                 if (h != null)
                 {

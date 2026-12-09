@@ -557,7 +557,7 @@ namespace UnityEngine
             }
         }
 
-        static string s_GlobalRenderPipeline = "";
+        internal static string s_GlobalRenderPipeline = "";
 
         /// <summary>The active pipeline's tag: SubShaders whose <c>RenderPipeline</c> tag names
         /// another pipeline are skipped (<see cref="Unbound.Runtime.ShaderDeclarations.RunsUnder"/>;
