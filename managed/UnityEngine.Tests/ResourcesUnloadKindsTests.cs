@@ -24,11 +24,16 @@ namespace Unbound.Tests
         public UnloadCycleA[] as_;
     }
 
+    public sealed class UnloadCycleHolder : MonoBehaviour
+    {
+        public UnloadCycleA seed;
+        public UnloadCycleB cycleRoot;
+    }
+
     public sealed class UnloadKindsHolder : MonoBehaviour
     {
         public TextAsset text;
         public UnloadNestedStruct nested;
-        public UnloadCycleB cycleRoot;
     }
 
     /// <summary>Statics of a class without class initialization: read by the walk.</summary>
@@ -945,9 +950,10 @@ Font:
             var kept = ImportedText(keptPath);
             Loaded(keptGuid, "Assets/Resources/CycleKept.txt", AssetImporters.TextAssetFileId, kept);
             var go = new GameObject("CycleHolder");
-            var holder = go.AddComponent<UnloadKindsHolder>();
-            // Evaluate UnloadCycleA first (which recurses A -> B[] -> B -> A[] -> A) while holding
-            // the live TextAsset solely behind the UnloadCycleB field on the component.
+            var holder = go.AddComponent<UnloadCycleHolder>();
+            // Dedicated component declares UnloadCycleA before UnloadCycleB so MayHoldReferences
+            // evaluates A -> B[] -> B -> A[] -> A first while the live TextAsset sits solely
+            // behind cycleRoot (UnloadCycleB).
             holder.cycleRoot = new UnloadCycleB
             {
                 as_ = new[] { new UnloadCycleA { text = kept } },
