@@ -91,9 +91,9 @@ namespace Unity.Collections.LowLevel.Unsafe
         public static EnforceJobResult EnforceAllBufferJobsHaveCompleted(AtomicSafetyHandle handle)
         {
             if (!Safety.IsAlive(handle)) return EnforceJobResult.HandleWasAlreadyDeallocated;
-            var jobs = Safety.JobsUsing(handle);
+            var jobs = Safety.JobHandlesUsing(handle);
             if (jobs.Count == 0) return EnforceJobResult.AllJobsAlreadySynced;
-            for (int i = 0; i < jobs.Count; i++) Unbound.Runtime.Jobs.JobSystem.Sync(jobs[i]);
+            for (int i = 0; i < jobs.Count; i++) Unbound.Runtime.Jobs.JobSystem.Complete(jobs[i]);
             return EnforceJobResult.DidSyncRunningJobs;
         }
 
@@ -113,12 +113,9 @@ namespace Unity.Collections.LowLevel.Unsafe
 
         internal static bool CheckAllBufferJobsAreDependencyOrHaveCompleted(AtomicSafetyHandle handle, JobHandle job)
         {
-            var users = Safety.JobsUsing(handle);
+            var users = Safety.JobHandlesUsing(handle);
             for (int i = 0; i < users.Count; i++)
-            {
-                var user = users[i];
-                if (!Unbound.Runtime.Jobs.JobSystem.IsDependency(job, user) && !user.Synced) return false;
-            }
+                if (!Unbound.Runtime.Jobs.JobSystem.IsDependencyOrSynced(job, users[i])) return false;
             return true;
         }
 

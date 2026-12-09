@@ -176,12 +176,19 @@ namespace UnityEngine
 
         public static int GetAllCameras(Camera[] cameras)
         {
+            if (cameras == null) throw new NullReferenceException();
             s_ActiveScratch.Clear();
-            CollectActiveInto(s_ActiveScratch);
-            int n = Math.Min(cameras.Length, s_ActiveScratch.Count);
-            for (int i = 0; i < n; i++) cameras[i] = s_ActiveScratch[i];
-            s_ActiveScratch.Clear();
-            return n;
+            try
+            {
+                CollectActiveInto(s_ActiveScratch);
+                int n = Math.Min(cameras.Length, s_ActiveScratch.Count);
+                for (int i = 0; i < n; i++) cameras[i] = s_ActiveScratch[i];
+                return n;
+            }
+            finally
+            {
+                s_ActiveScratch.Clear();
+            }
         }
 
         /// <summary>The enabled cameras by depth, as Unity lists them (measured:

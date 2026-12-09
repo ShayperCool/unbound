@@ -324,7 +324,8 @@ namespace UnityEngine.Tests
         }
 
         /// <summary>Calling ExecuteLater on a repeating scheduled item resets its last-run timestamp
-        /// so it waits the new delay instead of firing immediately against a stale timestamp.</summary>
+        /// so it fires at the new delay (even when shorter than intervalMs) with TimerState.start
+        /// equal to the reschedule time instead of being blocked by a stale lastMs.</summary>
         [Fact]
         public void ScheduledItemExecuteLaterResetsLastMsForRepeatingItem()
         {
@@ -349,23 +350,30 @@ namespace UnityEngine.Tests
                 var el = new UnityEngine.UIElements.VisualElement();
                 panel.visualTree.Add(el);
                 int runs = 0;
-                var item = el.schedule.Execute(() => runs++).Every(50);
+                UnityEngine.UIElements.TimerState lastState = default;
+                var item = el.schedule.Execute(s => { lastState = s; runs++; }).Every(500);
 
+                // First run at 1000, second run at 1500 (sets lastMs = 1500).
                 panel.uaScheduler.UpdateScheduledEvents();
-                now = 1060;
+                now = 1500;
                 panel.uaScheduler.UpdateScheduledEvents();
-                int runsBeforeReschedule = runs;
+                Assert.Equal(2, runs);
 
-                // Advance clock far past interval, then reschedule with ExecuteLater(200).
-                now = 2000;
+                // Reschedule at 1550 with delay 200 (< intervalMs 500):
+                // - must NOT fire at 1700 (150ms < 200ms)
+                // - MUST fire at 1750 (200ms elapsed; without resetting lastMs = startMs,
+                //   1750 - 1500 = 250ms < 500ms would block it and TimerState.start would stay 1500).
+                now = 1550;
                 item.ExecuteLater(200);
-                now = 2100;
+                now = 1700;
                 panel.uaScheduler.UpdateScheduledEvents();
-                Assert.Equal(runsBeforeReschedule, runs);
+                Assert.Equal(2, runs);
 
-                now = 2200;
+                now = 1750;
                 panel.uaScheduler.UpdateScheduledEvents();
-                Assert.Equal(runsBeforeReschedule + 1, runs);
+                Assert.Equal(3, runs);
+                Assert.Equal(1550, lastState.start);
+                Assert.Equal(1750, lastState.now);
             }
             finally
             {

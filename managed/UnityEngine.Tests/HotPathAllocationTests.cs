@@ -193,8 +193,11 @@ namespace UnityEngine.Tests
                 var small = new Camera[1];
                 Assert.Equal(1, Camera.GetAllCameras(small));
 
-                // Null buffer throws NullReferenceException (matching Unity).
+                // Null buffer throws NullReferenceException (matching Unity) and leaves scratch empty.
                 Assert.Throws<NullReferenceException>(() => Camera.GetAllCameras(null));
+                var scratchField = typeof(Camera).GetField("s_ActiveScratch", BindingFlags.NonPublic | BindingFlags.Static);
+                var scratch = (List<Camera>)scratchField.GetValue(null);
+                Assert.Empty(scratch);
 
                 int sink = 0;
                 long bytes = MeasureZeroAlloc(() =>
@@ -317,6 +320,55 @@ namespace UnityEngine.Tests
                 finally
                 {
                     handles.Dispose();
+                }
+
+                // EnforceAllBufferJobsHaveCompleted + SetBeforeStart completed before Flush + concurrent Complete.
+                var setBeforeStart = typeof(JobHandle).Assembly
+                    .GetType("Unbound.Runtime.Jobs.JobSystem")
+                    .GetMethod("SetBeforeStart", BindingFlags.NonPublic | BindingFlags.Static);
+                int beforeStartRuns = 0;
+                for (int r = 0; r < 32; r++)
+                {
+                    var jBefore = new WriteSingleJob { Out = a, Value = 100 + r }.Schedule();
+                    setBeforeStart.Invoke(null, new object[] { jBefore, (Action)(() => beforeStartRuns++) });
+                    // Complete before Flush: s_BeforeStart must drop its entry cleanly so a later
+                    // recycled JobRecord does not inherit stale BeforeStart state on Flush.
+                    jBefore.Complete();
+                    var jReuse = new WriteSingleJob { Out = b, Value = 200 + r }.Schedule();
+                    JobHandle.ScheduleBatchedJobs();
+                    jReuse.Complete();
+                    Assert.Equal(100 + r, a[0]);
+                    Assert.Equal(200 + r, b[0]);
+                }
+                Assert.Equal(32, beforeStartRuns);
+
+                // EnforceAllBufferJobsHaveCompleted must sync unfinished jobs without re-entrant Sync issues.
+                var jEnforce = new WriteSingleJob { Out = a, Value = 777 }.Schedule();
+                var safety = NativeArrayUnsafeUtility.GetAtomicSafetyHandle(a);
+                Assert.Equal(EnforceJobResult.DidSyncRunningJobs, AtomicSafetyHandle.EnforceAllBufferJobsHaveCompleted(safety));
+                Assert.Equal(777, a[0]);
+                jEnforce.Complete();
+
+                // Concurrent Complete on the same JobHandle from two threads must not double-free or double-pool.
+                for (int r = 0; r < 64; r++)
+                {
+                    var j1 = new WriteSingleJob { Out = a, Value = r }.Schedule();
+                    var j2 = new WriteSingleJob { Out = b, Value = r + 1 }.Schedule(j1);
+                    JobHandle.ScheduleBatchedJobs();
+                    using var barrier = new System.Threading.Barrier(2);
+                    Exception workerError = null;
+                    var t = new System.Threading.Thread(() =>
+                    {
+                        try { barrier.SignalAndWait(); j2.Complete(); }
+                        catch (Exception ex) { workerError = ex; }
+                    }) { IsBackground = true };
+                    t.Start();
+                    barrier.SignalAndWait();
+                    j2.Complete();
+                    t.Join();
+                    Assert.Null(workerError);
+                    Assert.Equal(r, a[0]);
+                    Assert.Equal(r + 1, b[0]);
                 }
 
                 // Steady-state zero allocation for schedule + dependency + 2/3-way combine + complete.
@@ -509,6 +561,13 @@ namespace UnityEngine.Tests
             {
                 constraintUpdate();
                 Assert.Equal(new Vector3(3f, 4f, 5f), dstGo.transform.position);
+
+                // Per-frame dictionaries must be cleared at end of Update so no Transform/ConstraintData stays rooted.
+                var sysType = typeof(PositionConstraint).Assembly.GetType("Unbound.Runtime.ConstraintSystem");
+                var byTransform = (System.Collections.IDictionary)sysType.GetField("s_ByTransform", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+                var visited = (System.Collections.IDictionary)sysType.GetField("s_Visited", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+                Assert.Empty(byTransform);
+                Assert.Empty(visited);
 
                 long bytes = MeasureZeroAlloc(constraintUpdate);
                 Assert.Equal(0, bytes);

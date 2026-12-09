@@ -618,17 +618,18 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>The unsynced jobs that use a container.</summary>
-        internal static IReadOnlyList<Jobs.JobRecord> JobsUsing(in AtomicSafetyHandle handle)
+        /// <summary>Handles of the unsynced jobs that use a container (value-type snapshot safe against
+        /// pooled JobRecord reuse during completion).</summary>
+        internal static IReadOnlyList<Unity.Jobs.JobHandle> JobHandlesUsing(in AtomicSafetyHandle handle)
         {
             lock (s_Lock)
             {
                 var node = RealNode(handle);
                 if (node == null || (node.Writer == null && node.Readers.Count == 0))
-                    return Array.Empty<Jobs.JobRecord>();
-                var jobs = new List<Jobs.JobRecord>(node.Readers.Count + (node.Writer == null ? 0 : 1));
-                if (node.Writer != null) jobs.Add(node.Writer);
-                foreach (var (reader, _) in node.Readers) jobs.Add(reader);
+                    return Array.Empty<Unity.Jobs.JobHandle>();
+                var jobs = new List<Unity.Jobs.JobHandle>(node.Readers.Count + (node.Writer == null ? 0 : 1));
+                if (node.Writer != null) jobs.Add(node.Writer.Handle);
+                foreach (var (reader, _) in node.Readers) jobs.Add(reader.Handle);
                 return jobs;
             }
         }

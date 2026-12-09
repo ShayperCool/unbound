@@ -60,7 +60,9 @@ namespace Unbound.Runtime.Jobs
         public bool Transform;
         public bool TransformReadOnly;
         public bool Done => JobSystem.IsDone(this);
-        public bool Synced;
+        internal int m_SyncState;
+        public bool Synced => Volatile.Read(ref m_SyncState) == 2;
+        internal bool InBeforeStart;
         /// <summary>Preparing it threw: its participants do nothing.</summary>
         public bool PrepareFailed;
         public readonly List<Safety.Node> Nodes = new List<Safety.Node>();
@@ -100,7 +102,9 @@ namespace Unbound.Runtime.Jobs
         const int MaxPooledRecords = 256;
         static int s_PendingTransformJobs;
         [ThreadStatic] static List<JobRecord> t_CombineScratch;
-        [ThreadStatic] static List<JobRecord> t_PendingTransforms;
+        [ThreadStatic] static List<JobHandle> t_PendingTransforms;
+        [ThreadStatic] static bool t_SyncingTransforms;
+        [ThreadStatic] static bool t_RunningBeforeStart;
 
         /// <summary>The logical processors (SystemInfo.processorCount), as the workers count them.</summary>
         internal static int ProcessorCount => Api->ProcessorCount();
@@ -261,26 +265,79 @@ namespace Unbound.Runtime.Jobs
 
         // ------------------------------------------------------------------ handles
 
-        static JobRecord Find(in JobHandle handle)
+        static JobRecord TryFindAndRetain(in JobHandle handle)
+        {
+            if (handle.jobGroup == 0) return null;
+            lock (s_RecordsLock)
+            {
+                if (!s_Records.TryGetValue(handle.jobGroup, out var record)) return null;
+                Interlocked.Increment(ref record.RefCount);
+                return record;
+            }
+        }
+
+        /// <summary>The unsynced job of a handle, or null. Only for engine internals that own
+        /// the newly-scheduled handle before returning it.</summary>
+        internal static JobRecord RecordOf(JobHandle handle)
         {
             if (handle.jobGroup == 0) return null;
             lock (s_RecordsLock)
                 return s_Records.TryGetValue(handle.jobGroup, out var record) ? record : null;
         }
 
-        /// <summary>The unsynced job of a handle, or null.</summary>
-        internal static JobRecord RecordOf(JobHandle handle) => Find(handle);
+        internal static bool IsSynced(JobHandle handle)
+        {
+            var record = TryFindAndRetain(handle);
+            if (record == null) return true;
+            try { return record.Synced; }
+            finally { ReleaseRecordRef(record); }
+        }
 
-        /// <summary>Whether <paramref name="job"/> is <paramref name="handle"/>'s job or one of its
-        /// (transitive) dependencies.</summary>
-        internal static bool IsDependency(JobHandle handle, JobRecord job) => IsDependency(Find(handle), job);
+        /// <summary>A caller's job is synced once completed; a combination of its jobs once the
+        /// jobs it combines are (a caller need not complete the combined handle itself).</summary>
+        internal static bool IsSyncedOrCombineOfSynced(JobHandle handle)
+        {
+            var record = TryFindAndRetain(handle);
+            if (record == null) return true;
+            try { return IsSyncedOrCombineOfSynced(record); }
+            finally { ReleaseRecordRef(record); }
+        }
+
+        static bool IsSyncedOrCombineOfSynced(JobRecord record)
+        {
+            if (record == null || record.Synced) return true;
+            if (record.Reflection != null || !record.Done) return false;
+            var deps = record.Dependencies;
+            for (int i = 0; i < deps.Count; i++)
+                if (!IsSyncedOrCombineOfSynced(deps[i])) return false;
+            return true;
+        }
+
+        /// <summary>Whether <paramref name="dependency"/> is <paramref name="of"/>'s job or one of
+        /// its (transitive) dependencies, or <paramref name="dependency"/> is already synced.</summary>
+        internal static bool IsDependencyOrSynced(JobHandle of, JobHandle dependency)
+        {
+            if (dependency.jobGroup == 0 || dependency.jobGroup == of.jobGroup) return true;
+            var depRecord = TryFindAndRetain(dependency);
+            if (depRecord == null) return true;
+            try
+            {
+                if (depRecord.Synced) return true;
+                var ofRecord = TryFindAndRetain(of);
+                if (ofRecord == null) return false;
+                try { return IsDependency(ofRecord, depRecord); }
+                finally { ReleaseRecordRef(ofRecord); }
+            }
+            finally { ReleaseRecordRef(depRecord); }
+        }
 
         internal static bool IsDependency(JobRecord of, JobRecord job)
         {
             if (of == null) return false;
             if (of == job) return true;
-            foreach (var dependency in of.Dependencies)
-                if (IsDependency(dependency, job)) return true;
+            var deps = of.Dependencies;
+            for (int i = 0; i < deps.Count; i++)
+                if (IsDependency(deps[i], job)) return true;
             return false;
         }
 
@@ -288,36 +345,51 @@ namespace Unbound.Runtime.Jobs
         {
             var dependencies = t_CombineScratch ??= new List<JobRecord>();
             dependencies.Clear();
-            for (int i = 0; i < count; i++)
+            try
             {
-                var record = Find(handles[i]);
-                if (record != null && !record.Synced && !dependencies.Contains(record)) dependencies.Add(record);
-            }
-            int depCount = dependencies.Count;
-            if (depCount == 0) return default;
-            if (depCount == 1)
-            {
-                var single = dependencies[0].Handle;
+                for (int i = 0; i < count; i++)
+                {
+                    var record = TryFindAndRetain(handles[i]);
+                    if (record == null) continue;
+                    if (!record.Synced && !dependencies.Contains(record))
+                        dependencies.Add(record);
+                    else
+                        ReleaseRecordRef(record);
+                }
+                int depCount = dependencies.Count;
+                if (depCount == 0) return default;
+                if (depCount == 1) return dependencies[0].Handle;
+                var combined = RentRecord("CombineDependencies", null);
+                for (int i = 0; i < depCount; i++) combined.Dependencies.Add(dependencies[i]);
                 dependencies.Clear();
-                return single;
+                try
+                {
+                    if (depCount <= 64)
+                    {
+                        ulong* ids = stackalloc ulong[depCount];
+                        for (int i = 0; i < depCount; i++) ids[i] = combined.Dependencies[i].Id;
+                        combined.Id = Api->Combine(GCHandle.ToIntPtr(combined.Self), ids, depCount);
+                    }
+                    else
+                    {
+                        var ids = new ulong[depCount];
+                        for (int i = 0; i < depCount; i++) ids[i] = combined.Dependencies[i].Id;
+                        fixed (ulong* p = ids) combined.Id = Api->Combine(GCHandle.ToIntPtr(combined.Self), p, depCount);
+                    }
+                    lock (s_RecordsLock) s_Records[combined.Id] = combined;
+                    return combined.Handle;
+                }
+                catch
+                {
+                    CleanupUnregisteredRecord(combined);
+                    throw;
+                }
             }
-            var combined = RentRecord("CombineDependencies", null);
-            for (int i = 0; i < depCount; i++) AddDependency(combined, dependencies[i]);
-            dependencies.Clear();
-            if (depCount <= 64)
+            finally
             {
-                ulong* ids = stackalloc ulong[depCount];
-                for (int i = 0; i < depCount; i++) ids[i] = combined.Dependencies[i].Id;
-                combined.Id = Api->Combine(GCHandle.ToIntPtr(combined.Self), ids, depCount);
+                for (int i = 0; i < dependencies.Count; i++) ReleaseRecordRef(dependencies[i]);
+                dependencies.Clear();
             }
-            else
-            {
-                var ids = new ulong[depCount];
-                for (int i = 0; i < depCount; i++) ids[i] = combined.Dependencies[i].Id;
-                fixed (ulong* p = ids) combined.Id = Api->Combine(GCHandle.ToIntPtr(combined.Self), p, depCount);
-            }
-            lock (s_RecordsLock) s_Records[combined.Id] = combined;
-            return combined.Handle;
         }
 
         static JobRecord RentRecord(string name, JobReflection reflection)
@@ -342,7 +414,8 @@ namespace Unbound.Runtime.Jobs
             record.Parallel = false;
             record.Transform = false;
             record.TransformReadOnly = false;
-            record.Synced = false;
+            record.m_SyncState = 0;
+            record.InBeforeStart = false;
             record.PrepareFailed = false;
             record.OnFinished = null;
             record.BeforeStart = null;
@@ -363,14 +436,33 @@ namespace Unbound.Runtime.Jobs
             parent.Dependencies.Add(dependency);
         }
 
+        static void CleanupUnregisteredRecord(JobRecord record)
+        {
+            Safety.JobSynced(record);
+            if (record.Data != null) NativeMemory.AlignedFree(record.Data);
+            record.Data = null;
+            if (record.Ranges != null) NativeMemory.Free(record.Ranges);
+            record.Ranges = null;
+            if (record.BufferRangePatchData != IntPtr.Zero) NativeMemory.Free((void*)record.BufferRangePatchData);
+            record.BufferRangePatchData = IntPtr.Zero;
+            if (record.AdditionalData != IntPtr.Zero && record.Transform)
+                TransformAccessArrayData.ReleaseJobData(record.AdditionalData);
+            record.AdditionalData = IntPtr.Zero;
+            ReleaseRecordRef(record);
+        }
+
         static void ReleaseRecordRef(JobRecord record)
         {
             if (Interlocked.Decrement(ref record.RefCount) != 0) return;
+            ulong id = record.Id;
+            record.Id = 0;
+            if (id != 0) Api->Release(id);
+            for (int i = 0; i < record.Dependencies.Count; i++) ReleaseRecordRef(record.Dependencies[i]);
+            record.Dependencies.Clear();
             record.Name = null;
             record.Reflection = null;
             record.OnFinished = null;
             record.BeforeStart = null;
-            record.Dependencies.Clear();
             record.Nodes.Clear();
             record.Shadows.Clear();
             record.Deallocations.Clear();
@@ -426,119 +518,133 @@ namespace Unbound.Runtime.Jobs
             var mode = (ScheduleMode)parameters.ScheduleMode;
             var layout = reflection.Layout;
             if (layout.Error != null) throw new InvalidOperationException(layout.Error);
-            var dependency = Find(parameters.Dependency);
-            var activeDependency = dependency != null && !dependency.Synced ? dependency : null;
-            bool parallel = mode != ScheduleMode.Single && kind != Kind.Single && mode != ScheduleMode.Run;
-            var source = (byte*)parameters.JobDataPtr;
-
-            // The containers: valid, not temp memory, not aliased, not used by a job this one does not depend on.
-            // Schedule runs no user code: the thread's list is free.
-            var handles = t_ScheduleHandles ??= new List<(JobLayout.Container Container, int Offset, AtomicSafetyHandle Handle)>();
-            handles.Clear();
-            foreach (var container in layout.Containers)
+            var dependency = TryFindAndRetain(parameters.Dependency);
+            try
             {
-                foreach (int offset in container.Handles)
+                var activeDependency = dependency != null && !dependency.Synced ? dependency : null;
+                bool parallel = mode != ScheduleMode.Single && kind != Kind.Single && mode != ScheduleMode.Run;
+                var source = (byte*)parameters.JobDataPtr;
+
+                // The containers: valid, not temp memory, not aliased, not used by a job this one does not depend on.
+                // Schedule runs no user code: the thread's list is free.
+                var handles = t_ScheduleHandles ??= new List<(JobLayout.Container Container, int Offset, AtomicSafetyHandle Handle)>();
+                handles.Clear();
+                foreach (var container in layout.Containers)
                 {
-                    var handle = *(AtomicSafetyHandle*)(source + offset);
-                    var type = Safety.TypeName(handle.staticSafetyId);
-                    if (handle.versionNode == IntPtr.Zero)
-                        throw new InvalidOperationException($"The {type} {container.Path} has not been assigned or constructed. All containers must be valid when scheduling a job.");
-                    if (!Safety.IsAlive(handle))
-                        throw new InvalidOperationException($"The {type} {container.Path} has been deallocated. All containers must be valid when scheduling a job.");
-                    if (Safety.IsTemp(handle))
-                        throw new InvalidOperationException($"The {type} {container.Path} is allocated with Temp memory. Temp memory containers cannot be used when scheduling a job, use TempJob instead.");
-                    if (Safety.IsNested(handle))
-                        throw new InvalidOperationException($"The {type} {container.Path} contains nested native containers. Nested native containers are illegal in jobs.");
-                    // Matches the Unity 6000.0.71f1 Editor (tests/projects/meshdatajobs acquired.job).
-                    if ((container.Access & ContainerAccess.Write) != 0 && Safety.IsReadOnlyView(handle))
-                        throw new InvalidOperationException($"The {type} {container.Path} must be marked [ReadOnly] in the job {reflection.Name}, because the container itself is marked read only.");
-                    if (parallel && (container.Access & ContainerAccess.Write) != 0 && !container.DisableParallelForRestriction &&
-                        !container.AtomicWriteOnly && (!container.SupportsMinMax || container.MinOffset < 0))
-                        throw new InvalidOperationException($"{container.Path} is not declared [ReadOnly] in a IJobParallelFor job. The container does not support parallel writing. Please use a more suitable container type.");
-                    foreach (var other in handles)
+                    foreach (int offset in container.Handles)
                     {
-                        if (other.Handle.versionNode != handle.versionNode) continue;
-                        if ((other.Container.Access & ContainerAccess.Write) == 0 && (container.Access & ContainerAccess.Write) == 0) continue;
-                        var (writer, second) = (other.Container.Access & ContainerAccess.Write) != 0 ? (other.Container, container) : (container, other.Container);
-                        throw new InvalidOperationException($"The writeable {type} {writer.Path} is the same {type} as {second.Path}, two containers may not be the same (aliasing).");
+                        var handle = *(AtomicSafetyHandle*)(source + offset);
+                        var type = Safety.TypeName(handle.staticSafetyId);
+                        if (handle.versionNode == IntPtr.Zero)
+                            throw new InvalidOperationException($"The {type} {container.Path} has not been assigned or constructed. All containers must be valid when scheduling a job.");
+                        if (!Safety.IsAlive(handle))
+                            throw new InvalidOperationException($"The {type} {container.Path} has been deallocated. All containers must be valid when scheduling a job.");
+                        if (Safety.IsTemp(handle))
+                            throw new InvalidOperationException($"The {type} {container.Path} is allocated with Temp memory. Temp memory containers cannot be used when scheduling a job, use TempJob instead.");
+                        if (Safety.IsNested(handle))
+                            throw new InvalidOperationException($"The {type} {container.Path} contains nested native containers. Nested native containers are illegal in jobs.");
+                        // Matches the Unity 6000.0.71f1 Editor (tests/projects/meshdatajobs acquired.job).
+                        if ((container.Access & ContainerAccess.Write) != 0 && Safety.IsReadOnlyView(handle))
+                            throw new InvalidOperationException($"The {type} {container.Path} must be marked [ReadOnly] in the job {reflection.Name}, because the container itself is marked read only.");
+                        if (parallel && (container.Access & ContainerAccess.Write) != 0 && !container.DisableParallelForRestriction &&
+                            !container.AtomicWriteOnly && (!container.SupportsMinMax || container.MinOffset < 0))
+                            throw new InvalidOperationException($"{container.Path} is not declared [ReadOnly] in a IJobParallelFor job. The container does not support parallel writing. Please use a more suitable container type.");
+                        foreach (var other in handles)
+                        {
+                            if (other.Handle.versionNode != handle.versionNode) continue;
+                            if ((other.Container.Access & ContainerAccess.Write) == 0 && (container.Access & ContainerAccess.Write) == 0) continue;
+                            var (writer, second) = (other.Container.Access & ContainerAccess.Write) != 0 ? (other.Container, container) : (container, other.Container);
+                            throw new InvalidOperationException($"The writeable {type} {writer.Path} is the same {type} as {second.Path}, two containers may not be the same (aliasing).");
+                        }
+                        handles.Add((container, offset, handle));
                     }
-                    handles.Add((container, offset, handle));
                 }
-            }
-            if (deferredListSafety.versionNode != IntPtr.Zero)
-            {
-                if (!Safety.IsAlive(deferredListSafety))
-                    throw new InvalidOperationException($"The {Safety.TypeName(deferredListSafety.staticSafetyId)} the job's length is deferred to has been deallocated. All containers must be valid when scheduling a job.");
-                handles.Add((new JobLayout.Container { Path = reflection.User.Name + ".<deferred list>", Access = ContainerAccess.Read }, -1, deferredListSafety));
-            }
-            var record = RentRecord(reflection.Name, reflection);
-            foreach (var (container, _, handle) in handles)
-            {
-                var error = Safety.CheckSchedule(handle, record, (container.Access & ContainerAccess.Write) != 0, reflection.Name,
-                    Safety.TypeName(handle.staticSafetyId), container.Path, dependency);
-                if (error != null)
+                if (deferredListSafety.versionNode != IntPtr.Zero)
                 {
-                    ReleaseRecordRef(record);
-                    throw new InvalidOperationException(error);
+                    if (!Safety.IsAlive(deferredListSafety))
+                        throw new InvalidOperationException($"The {Safety.TypeName(deferredListSafety.staticSafetyId)} the job's length is deferred to has been deallocated. All containers must be valid when scheduling a job.");
+                    handles.Add((new JobLayout.Container { Path = reflection.User.Name + ".<deferred list>", Access = ContainerAccess.Read }, -1, deferredListSafety));
                 }
-            }
-            if (activeDependency != null) AddDependency(record, activeDependency);
+                var record = RentRecord(reflection.Name, reflection);
+                bool registered = false;
+                try
+                {
+                    foreach (var (container, _, handle) in handles)
+                    {
+                        var error = Safety.CheckSchedule(handle, record, (container.Access & ContainerAccess.Write) != 0, reflection.Name,
+                            Safety.TypeName(handle.staticSafetyId), container.Path, dependency);
+                        if (error != null)
+                            throw new InvalidOperationException(error);
+                    }
+                    if (activeDependency != null) AddDependency(record, activeDependency);
 
-            // The job's own copy of its data, its containers patched for it.
-            int size = Math.Max(reflection.Size, 1);
-            record.Data = (byte*)NativeMemory.AlignedAlloc((nuint)size, 16);
-            Buffer.MemoryCopy(source, record.Data, size, reflection.Size);
-            foreach (int offset in layout.NullOnSchedule) *(IntPtr*)(record.Data + offset) = IntPtr.Zero;
-            foreach (var container in layout.Unchecked)
-            {
-                foreach (int offset in container.Handles)
-                {
-                    ref var handle = ref *(AtomicSafetyHandle*)(record.Data + offset);
-                    if (handle.versionNode != IntPtr.Zero && Safety.IsAlive(handle)) Safety.PatchForJob(ref handle, record, ContainerAccess.ReadWrite, 0);
-                }
-            }
-            foreach (var (container, offset, handle) in handles)
-            {
-                bool writes = (container.Access & ContainerAccess.Write) != 0;
-                if (offset < 0)
-                {
-                    Safety.AddJobUse(handle, record, writes, container.Path);
-                    continue;
-                }
-                int deny = AtomicSafetyHandle.Dispose | (writes ? 0 : AtomicSafetyHandle.Write) | ((container.Access & ContainerAccess.Read) != 0 ? 0 : AtomicSafetyHandle.Read);
-                // The job's copy first: registering a writer may bump the secondary version (a
-                // list's views taken before the job are invalid on the main thread), which a view
-                // the job itself holds (NativeList.AsArray scheduled with the job) keeps.
-                Safety.PatchForJob(ref *(AtomicSafetyHandle*)(record.Data + offset), record, container.Access, deny);
-                Safety.AddJobUse(handle, record, writes, container.Path);
-                if (container.DeallocateOnCompletion && container.BufferOffset >= 0 && container.AllocatorOffset >= 0)
-                    record.Deallocations.Add((*(IntPtr*)(source + container.BufferOffset), *(Allocator*)(source + container.AllocatorOffset), handle));
-            }
-            record.BufferRangePatchData = RangePatchData(layout, parallel || kind == Kind.Transform || kind == Kind.TransformReadOnly);
-            if (deferredList != null)
-            {
-                // The length is the list's when the job starts (PrepareToRun).
-                record.DeferredList = deferredList;
-                record.DeferredBatchSize = innerloopBatchCount;
-                record.Parallel = true;
-                record.AdditionalData = (IntPtr)deferredList;
-            }
-            else
-            {
-                PrepareRanges(record, kind, mode, arrayLength, innerloopBatchCount, transforms);
-            }
-            if (additionalData != null) record.AdditionalData = (IntPtr)additionalData;
+                    // The job's own copy of its data, its containers patched for it.
+                    int size = Math.Max(reflection.Size, 1);
+                    record.Data = (byte*)NativeMemory.AlignedAlloc((nuint)size, 16);
+                    Buffer.MemoryCopy(source, record.Data, size, reflection.Size);
+                    foreach (int offset in layout.NullOnSchedule) *(IntPtr*)(record.Data + offset) = IntPtr.Zero;
+                    foreach (var container in layout.Unchecked)
+                    {
+                        foreach (int offset in container.Handles)
+                        {
+                            ref var handle = ref *(AtomicSafetyHandle*)(record.Data + offset);
+                            if (handle.versionNode != IntPtr.Zero && Safety.IsAlive(handle)) Safety.PatchForJob(ref handle, record, ContainerAccess.ReadWrite, 0);
+                        }
+                    }
+                    foreach (var (container, offset, handle) in handles)
+                    {
+                        bool writes = (container.Access & ContainerAccess.Write) != 0;
+                        if (offset < 0)
+                        {
+                            Safety.AddJobUse(handle, record, writes, container.Path);
+                            continue;
+                        }
+                        int deny = AtomicSafetyHandle.Dispose | (writes ? 0 : AtomicSafetyHandle.Write) | ((container.Access & ContainerAccess.Read) != 0 ? 0 : AtomicSafetyHandle.Read);
+                        // The job's copy first: registering a writer may bump the secondary version (a
+                        // list's views taken before the job are invalid on the main thread), which a view
+                        // the job itself holds (NativeList.AsArray scheduled with the job) keeps.
+                        Safety.PatchForJob(ref *(AtomicSafetyHandle*)(record.Data + offset), record, container.Access, deny);
+                        Safety.AddJobUse(handle, record, writes, container.Path);
+                        if (container.DeallocateOnCompletion && container.BufferOffset >= 0 && container.AllocatorOffset >= 0)
+                            record.Deallocations.Add((*(IntPtr*)(source + container.BufferOffset), *(Allocator*)(source + container.AllocatorOffset), handle));
+                    }
+                    record.BufferRangePatchData = RangePatchData(layout, parallel || kind == Kind.Transform || kind == Kind.TransformReadOnly);
+                    if (deferredList != null)
+                    {
+                        // The length is the list's when the job starts (PrepareToRun).
+                        record.DeferredList = deferredList;
+                        record.DeferredBatchSize = innerloopBatchCount;
+                        record.Parallel = true;
+                        record.AdditionalData = (IntPtr)deferredList;
+                    }
+                    else
+                    {
+                        PrepareRanges(record, kind, mode, arrayLength, innerloopBatchCount, transforms);
+                    }
+                    if (additionalData != null) record.AdditionalData = (IntPtr)additionalData;
 
-            Register(record);
-            if (mode == ScheduleMode.Run)
-            {
-                // Run executes now on this thread (after its dependencies) and is synced at once.
-                Api->Wait(record.Id);
-                Sync(record);
-                return default;
+                    Register(record);
+                    registered = true;
+                }
+                catch
+                {
+                    if (!registered) CleanupUnregisteredRecord(record);
+                    throw;
+                }
+                var jobHandle = record.Handle;
+                if (mode == ScheduleMode.Run)
+                {
+                    // Run executes now on this thread (after its dependencies) and is synced at once.
+                    Complete(jobHandle);
+                    return default;
+                }
+                if (Trace.JobsOn) Trace.Jobs($"scheduled {record.Name} #{jobHandle.jobGroup:x} ({record.Participants} participants)");
+                return jobHandle;
             }
-            if (Trace.JobsOn) Trace.Jobs($"scheduled {record.Name} #{record.Id:x} ({record.Participants} participants)");
-            return record.Handle;
+            finally
+            {
+                if (dependency != null) ReleaseRecordRef(dependency);
+            }
         }
 
         /// <summary>What PatchBufferMinMaxRanges reads: the count of containers to restrict, then per
@@ -696,26 +802,47 @@ namespace Unbound.Runtime.Jobs
         static void RunBatchBeforeStart()
         {
             if (!PlayerLoopDriver.IsMainThread) return;
-            var due = t_BeforeStart ??= new List<JobRecord>();
-            lock (s_BeforeStartLock)
-            {
-                if (s_BeforeStart.Count == 0) return;
-                for (int i = s_BeforeStart.Count - 1; i >= 0; i--)
-                {
-                    var record = s_BeforeStart[i];
-                    if (record.BeforeStart == null) s_BeforeStart.RemoveAt(i);
-                    else if (!record.Held)
-                    {
-                        due.Add(record);
-                        s_BeforeStart.RemoveAt(i);
-                    }
-                }
-            }
+            bool useScratch = !t_RunningBeforeStart;
+            var due = useScratch ? (t_BeforeStart ??= new List<JobRecord>()) : new List<JobRecord>();
+            List<JobRecord> stale = null;
+            if (useScratch) t_RunningBeforeStart = true;
             try
             {
-                for (int i = due.Count - 1; i >= 0; i--) RunBeforeStart(due[i]);
+                due.Clear();
+                lock (s_BeforeStartLock)
+                {
+                    if (s_BeforeStart.Count == 0) return;
+                    for (int i = s_BeforeStart.Count - 1; i >= 0; i--)
+                    {
+                        var record = s_BeforeStart[i];
+                        if (Volatile.Read(ref record.BeforeStart) == null)
+                        {
+                            s_BeforeStart.RemoveAt(i);
+                            record.InBeforeStart = false;
+                            (stale ??= new List<JobRecord>()).Add(record);
+                        }
+                        else if (!record.Held)
+                        {
+                            s_BeforeStart.RemoveAt(i);
+                            record.InBeforeStart = false;
+                            due.Add(record);
+                        }
+                    }
+                }
+                if (stale != null)
+                    for (int i = 0; i < stale.Count; i++) ReleaseRecordRef(stale[i]);
+                for (int i = due.Count - 1; i >= 0; i--)
+                {
+                    var record = due[i];
+                    try { RunBeforeStart(record); }
+                    finally { ReleaseRecordRef(record); }
+                }
             }
-            finally { due.Clear(); }
+            finally
+            {
+                due.Clear();
+                if (useScratch) t_RunningBeforeStart = false;
+            }
         }
 
         static void RunBeforeStart(JobRecord record)
@@ -737,20 +864,35 @@ namespace Unbound.Runtime.Jobs
         /// anything can flush it; a job already handed out runs the work at once.</summary>
         internal static void SetBeforeStart(JobHandle handle, Action action)
         {
-            var record = Find(handle);
+            var record = TryFindAndRetain(handle);
             if (record != null)
             {
-                lock (s_BeforeStartLock)
+                try
                 {
-                    record.BeforeStart = action;
-                    if (Api->SetHeld(record.Id, 1) != 0)
+                    lock (s_BeforeStartLock)
                     {
-                        s_BeforeStart.Add(record);
-                        return;
+                        if (!record.Synced)
+                        {
+                            record.BeforeStart = action;
+                            if (Api->SetHeld(record.Id, 1) != 0)
+                            {
+                                if (!record.InBeforeStart)
+                                {
+                                    record.InBeforeStart = true;
+                                    s_BeforeStart.Add(record);
+                                    record = null; // transfer retained ref to s_BeforeStart
+                                }
+                                return;
+                            }
+                            record.BeforeStart = null;
+                        }
                     }
-                    record.BeforeStart = null;
+                    UpdateHold(record);
                 }
-                UpdateHold(record);
+                finally
+                {
+                    if (record != null) ReleaseRecordRef(record);
+                }
             }
             action();
         }
@@ -760,10 +902,14 @@ namespace Unbound.Runtime.Jobs
         /// A job whose dependencies are pending starts when they finish.</summary>
         internal static void Start(JobHandle handle)
         {
-            var record = Find(handle);
+            var record = TryFindAndRetain(handle);
             if (record == null) return;
-            RunBeforeStart(record);
-            Api->Start(record.Id);
+            try
+            {
+                RunBeforeStart(record);
+                Api->Start(record.Id);
+            }
+            finally { ReleaseRecordRef(record); }
         }
 
         /// <summary>Before the job's first participant runs (its dependencies done): deferred arrays
@@ -874,16 +1020,22 @@ namespace Unbound.Runtime.Jobs
         // NativeArray ownership. Only JobHandle.Complete synchronizes those safety records.
         internal static void WaitForExecution(JobHandle handle)
         {
-            var record = Find(handle);
-            if (record != null) Api->Wait(record.Id);
+            var record = TryFindAndRetain(handle);
+            if (record == null) return;
+            try { Api->Wait(record.Id); }
+            finally { ReleaseRecordRef(record); }
         }
 
         internal static void Complete(JobHandle handle)
         {
-            var record = Find(handle);
+            var record = TryFindAndRetain(handle);
             if (record == null) return;
-            if (Api->Wait(record.Id) != 0) Flush();
-            Sync(record);
+            try
+            {
+                if (Api->Wait(record.Id) != 0) Flush();
+                Sync(record);
+            }
+            finally { ReleaseRecordRef(record); }
         }
 
         internal static bool IsDone(JobRecord record) => Api->IsDone(record.Id) != 0;
@@ -892,42 +1044,77 @@ namespace Unbound.Runtime.Jobs
         /// it): a job still in the batch has not.</summary>
         internal static bool HasRun(JobHandle handle)
         {
-            var record = Find(handle);
-            return record == null || record.Done;
+            var record = TryFindAndRetain(handle);
+            if (record == null) return true;
+            try { return record.Done; }
+            finally { ReleaseRecordRef(record); }
         }
 
         internal static bool IsCompleted(JobHandle handle)
         {
             Flush();
-            var record = Find(handle);
-            return record == null || record.Done;
+            var record = TryFindAndRetain(handle);
+            if (record == null) return true;
+            try { return record.Done; }
+            finally { ReleaseRecordRef(record); }
         }
 
-        /// <summary>The job (finished) is synced: it and its dependencies release their containers.</summary>
-        internal static void Sync(JobRecord record)
+        /// <summary>The job (finished) is synced: it and its dependencies release their containers.
+        /// Callers must hold a live reference to <paramref name="record"/>.</summary>
+        static void Sync(JobRecord record)
         {
-            if (!record.Done) Complete(record.Handle);
-            if (record.Synced) return;
-            record.Synced = true;
-            if (Trace.JobsOn) Trace.Jobs($"synced {record.Name} #{record.Id}");
-            for (int i = 0; i < record.Dependencies.Count; i++) Sync(record.Dependencies[i]);
-            Safety.JobSynced(record);
-            if (record.Transform) Interlocked.Decrement(ref s_PendingTransformJobs);
-            lock (s_RecordsLock) s_Records.Remove(record.Id);
-            Api->Release(record.Id);
-            if (record.Data != null) NativeMemory.AlignedFree(record.Data);
-            record.Data = null;
-            if (record.Ranges != null) NativeMemory.Free(record.Ranges);
-            record.Ranges = null;
-            if (record.BufferRangePatchData != IntPtr.Zero) NativeMemory.Free((void*)record.BufferRangePatchData);
-            record.BufferRangePatchData = IntPtr.Zero;
-            // Only a transform job's additional data is refcounted; other jobs borrow theirs.
-            if (record.AdditionalData != IntPtr.Zero && record.Transform)
-                TransformAccessArrayData.ReleaseJobData(record.AdditionalData);
-            record.AdditionalData = IntPtr.Zero;
-            for (int i = 0; i < record.Dependencies.Count; i++) ReleaseRecordRef(record.Dependencies[i]);
-            record.Dependencies.Clear();
-            ReleaseRecordRef(record);
+            if (!record.Done)
+            {
+                if (Api->Wait(record.Id) != 0) Flush();
+            }
+            int prev = Interlocked.CompareExchange(ref record.m_SyncState, 1, 0);
+            if (prev != 0)
+            {
+                if (prev == 1)
+                {
+                    var spin = default(SpinWait);
+                    while (Volatile.Read(ref record.m_SyncState) == 1) spin.SpinOnce();
+                }
+                return;
+            }
+            bool removedFromBeforeStart = false;
+            try
+            {
+                if (Trace.JobsOn) Trace.Jobs($"synced {record.Name} #{record.Id}");
+                var deps = record.Dependencies;
+                for (int i = 0; i < deps.Count; i++) Sync(deps[i]);
+                Safety.JobSynced(record);
+                if (Volatile.Read(ref record.InBeforeStart))
+                {
+                    lock (s_BeforeStartLock)
+                    {
+                        if (record.InBeforeStart)
+                        {
+                            s_BeforeStart.Remove(record);
+                            record.InBeforeStart = false;
+                            removedFromBeforeStart = true;
+                        }
+                    }
+                }
+                if (record.Transform) Interlocked.Decrement(ref s_PendingTransformJobs);
+                lock (s_RecordsLock) s_Records.Remove(record.Id);
+                if (record.Data != null) NativeMemory.AlignedFree(record.Data);
+                record.Data = null;
+                if (record.Ranges != null) NativeMemory.Free(record.Ranges);
+                record.Ranges = null;
+                if (record.BufferRangePatchData != IntPtr.Zero) NativeMemory.Free((void*)record.BufferRangePatchData);
+                record.BufferRangePatchData = IntPtr.Zero;
+                // Only a transform job's additional data is refcounted; other jobs borrow theirs.
+                if (record.AdditionalData != IntPtr.Zero && record.Transform)
+                    TransformAccessArrayData.ReleaseJobData(record.AdditionalData);
+                record.AdditionalData = IntPtr.Zero;
+            }
+            finally
+            {
+                Volatile.Write(ref record.m_SyncState, 2);
+                if (removedFromBeforeStart) ReleaseRecordRef(record);
+                ReleaseRecordRef(record);
+            }
         }
 
         internal static void CompleteAll(JobHandle* jobs, int count)
@@ -939,15 +1126,24 @@ namespace Unbound.Runtime.Jobs
         internal static void SyncTransformJobs()
         {
             if (Volatile.Read(ref s_PendingTransformJobs) == 0 || t_Executing != null || !PlayerLoopDriver.IsMainThread) return;
-            var pending = t_PendingTransforms ??= new List<JobRecord>();
-            pending.Clear();
-            lock (s_RecordsLock)
+            bool useScratch = !t_SyncingTransforms;
+            var pending = useScratch ? (t_PendingTransforms ??= new List<JobHandle>()) : new List<JobHandle>();
+            if (useScratch) t_SyncingTransforms = true;
+            try
             {
-                foreach (var pair in s_Records)
-                    if (pair.Value.Transform && !pair.Value.Synced) pending.Add(pair.Value);
+                pending.Clear();
+                lock (s_RecordsLock)
+                {
+                    foreach (var pair in s_Records)
+                        if (pair.Value.Transform && !pair.Value.Synced) pending.Add(pair.Value.Handle);
+                }
+                for (int i = 0; i < pending.Count; i++) Complete(pending[i]);
             }
-            for (int i = 0; i < pending.Count; i++) Complete(pending[i].Handle);
-            pending.Clear();
+            finally
+            {
+                pending.Clear();
+                if (useScratch) t_SyncingTransforms = false;
+            }
         }
 
         internal static bool TransformJobsPending => Volatile.Read(ref s_PendingTransformJobs) != 0;

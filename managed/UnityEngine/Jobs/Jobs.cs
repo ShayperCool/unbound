@@ -77,14 +77,10 @@ namespace Unity.Jobs
 
         /// <summary>Whether <paramref name="dependsOn"/> is <paramref name="jobHandle"/> or one of its
         /// dependencies, or already synced.</summary>
-        public static bool CheckFenceIsDependencyOrDidSyncFence(JobHandle jobHandle, JobHandle dependsOn)
-        {
-            if (dependsOn.jobGroup == 0 || dependsOn.jobGroup == jobHandle.jobGroup) return true;
-            if (dependsOn.IsCompletedAndSynced()) return true;
-            return JobSystem.IsDependency(jobHandle, JobSystem.RecordOf(dependsOn));
-        }
+        public static bool CheckFenceIsDependencyOrDidSyncFence(JobHandle jobHandle, JobHandle dependsOn) =>
+            JobSystem.IsDependencyOrSynced(jobHandle, dependsOn);
 
-        bool IsCompletedAndSynced() => JobSystem.RecordOf(this) == null;
+        bool IsCompletedAndSynced() => JobSystem.IsSynced(this);
 
         public bool Equals(JobHandle other) => jobGroup == other.jobGroup;
 

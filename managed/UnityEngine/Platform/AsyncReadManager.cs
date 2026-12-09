@@ -524,18 +524,7 @@ namespace Unbound.Runtime
         {
             if (callers == null) return true;
             foreach (var caller in callers)
-                if (!Synced(JobSystem.RecordOf(caller))) return false;
-            return true;
-        }
-
-        /// <summary>A caller's job is synced once completed; a combination of its jobs once the
-        /// jobs it combines are (a caller need not complete the combined handle itself).</summary>
-        static bool Synced(Jobs.JobRecord record)
-        {
-            if (record == null || record.Synced) return true;
-            if (record.Reflection != null || !record.Done) return false;
-            foreach (var dependency in record.Dependencies)
-                if (!Synced(dependency)) return false;
+                if (!JobSystem.IsSyncedOrCombineOfSynced(caller)) return false;
             return true;
         }
 
@@ -543,19 +532,19 @@ namespace Unbound.Runtime
         static void Sweep()
         {
             if (!PlayerLoopDriver.IsMainThread) return;
-            List<Jobs.JobRecord> done = null;
+            List<JobHandle> done = null;
             lock (s_Lock)
             {
                 for (int i = s_Owned.Count - 1; i >= 0; i--)
                 {
-                    var record = JobSystem.RecordOf(s_Owned[i].Job);
-                    if (record != null && (!record.Done || !CallersSynced(s_Owned[i].Callers))) continue;
-                    if (record != null) (done ??= new List<Jobs.JobRecord>()).Add(record);
+                    var job = s_Owned[i].Job;
+                    if (!JobSystem.HasRun(job) || !CallersSynced(s_Owned[i].Callers)) continue;
+                    if (!JobSystem.IsSynced(job)) (done ??= new List<JobHandle>()).Add(job);
                     s_Owned.RemoveAt(i);
                 }
             }
             if (done != null)
-                foreach (var record in done) JobSystem.Sync(record);
+                foreach (var job in done) JobSystem.Complete(job);
         }
 
         static JobHandle Schedule(object target, Work work, JobHandle dependency)
@@ -646,7 +635,7 @@ namespace Unbound.Runtime
             Own(request.Job, callerDependency ? new[] { dependency } : null);
             lock (file.Reads)
             {
-                file.Reads.RemoveAll(read => JobSystem.RecordOf(read.Job) is not { Done: false });
+                file.Reads.RemoveAll(read => JobSystem.HasRun(read.Job));
                 file.Reads.Add((request.Job, dependency));
             }
             return handle;

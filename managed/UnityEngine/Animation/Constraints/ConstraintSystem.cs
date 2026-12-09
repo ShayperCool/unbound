@@ -10,6 +10,7 @@ namespace Unbound.Runtime
         static readonly List<ConstraintData> s_Constraints = new List<ConstraintData>();
         static readonly Dictionary<Transform, List<ConstraintData>> s_ByTransform = new Dictionary<Transform, List<ConstraintData>>();
         static readonly Stack<List<ConstraintData>> s_ListPool = new Stack<List<ConstraintData>>();
+        const int MaxPooledLists = 256;
         static readonly Dictionary<ConstraintData, byte> s_Visited = new Dictionary<ConstraintData, byte>();
         static bool s_Registered;
 
@@ -26,26 +27,32 @@ namespace Unbound.Runtime
         static void Update()
         {
             if (s_Constraints.Count == 0) return;
-            s_Visited.Clear();
-            foreach (var list in s_ByTransform.Values)
+            try
             {
-                list.Clear();
-                s_ListPool.Push(list);
-            }
-            s_ByTransform.Clear();
-            for (int i = 0; i < s_Constraints.Count; i++)
-            {
-                var c = s_Constraints[i];
-                if (!c.Owner.isActiveAndEnabled || !c.Active) continue;
-                var tr = c.Owner.transform;
-                if (!s_ByTransform.TryGetValue(tr, out var list))
+                for (int i = 0; i < s_Constraints.Count; i++)
                 {
-                    list = s_ListPool.Count > 0 ? s_ListPool.Pop() : new List<ConstraintData>(2);
-                    s_ByTransform[tr] = list;
+                    var c = s_Constraints[i];
+                    if (!c.Owner.isActiveAndEnabled || !c.Active) continue;
+                    var tr = c.Owner.transform;
+                    if (!s_ByTransform.TryGetValue(tr, out var list))
+                    {
+                        list = s_ListPool.Count > 0 ? s_ListPool.Pop() : new List<ConstraintData>(2);
+                        s_ByTransform[tr] = list;
+                    }
+                    list.Add(c);
                 }
-                list.Add(c);
+                for (int i = 0; i < s_Constraints.Count; i++) Visit(s_Constraints[i]);
             }
-            for (int i = 0; i < s_Constraints.Count; i++) Visit(s_Constraints[i]);
+            finally
+            {
+                s_Visited.Clear();
+                foreach (var list in s_ByTransform.Values)
+                {
+                    list.Clear();
+                    if (s_ListPool.Count < MaxPooledLists) s_ListPool.Push(list);
+                }
+                s_ByTransform.Clear();
+            }
         }
         static void Visit(ConstraintData c)
         {
