@@ -211,7 +211,7 @@ namespace Unbound.Runtime
             // The cascades, each leaving its bias set (the last one's stays, as in the Editor).
             var shadowMap = Temporary(new RenderTextureDescriptor(atlas, atlasHeight, GraphicsFormat.None, BuiltinShadowDepthFormat) { shadowSamplingMode = ShadowSamplingMode.CompareDepths });
             ulong shadowTarget = TextureHandles.Of(shadowMap);
-            var lightToWorld = light.transform.localToWorldMatrix;
+            var lightToWorld = light.LocalToWorldNoScale;
             var forward = light.transform.forward;
             var worldToShadow = new float[64];
             var spheres = new float[16];

@@ -94,7 +94,7 @@ namespace Unbound.Runtime
             var t = l.transform;
             var position = t.position;
             if (!LightImportance.Reaches(l.type, position, l.range, bounds)) return;
-            if (l.type == LightType.Spot && !LightImportance.SpotReaches(t.localToWorldMatrix, l.range, l.spotAngle, bounds)) return;
+            if (l.type == LightType.Spot && !LightImportance.SpotReaches(l.LocalToWorldNoScale, l.range, l.spotAngle, bounds)) return;
             s_Candidates.Add(new LightImportance.Candidate(index, LightImportance.Of(l, l.type, position, l.range, bounds.center), s_Candidates.Count));
         }
 
@@ -380,11 +380,11 @@ namespace Unbound.Runtime
                     if (cookie != null)
                     {
                         float size = Mathf.Max(l.cookieSize, 1e-4f);
-                        into[s_WorldToLight] = Matrix4x4.TRS(new Vector3(0.5f, 0.5f, 0f), Quaternion.identity, new Vector3(1f / size, 1f / size, 1f)) * t.worldToLocalMatrix;
+                        into[s_WorldToLight] = Matrix4x4.TRS(new Vector3(0.5f, 0.5f, 0f), Quaternion.identity, new Vector3(1f / size, 1f / size, 1f)) * l.WorldToLocalNoScale;
                         into[s_LightTexture0] = cookie;
                         return "DIRECTIONAL_COOKIE";
                     }
-                    into[s_WorldToLight] = t.worldToLocalMatrix;
+                    into[s_WorldToLight] = l.WorldToLocalNoScale;
                     return "DIRECTIONAL";
                 }
                 case LightType.Spot:
@@ -398,7 +398,7 @@ namespace Unbound.Runtime
                         new Vector4(0f, 1f / range, 0f, 0f),
                         new Vector4(0f, 0f, 1f / range, spread),
                         new Vector4(0f, 0f, 0f, 0f));
-                    into[s_WorldToLight] = projection * Matrix4x4.TRS(p, t.rotation, Vector3.one).inverseDoublePrecision;
+                    into[s_WorldToLight] = projection * l.WorldToLocalNoScale;
                     into[s_LightTexture0] = cookie != null ? cookie : SpotCookie;
                     into[s_LightTextureB0] = Attenuation;
                     return "SPOT";

@@ -635,7 +635,7 @@ namespace UnityEngine.Rendering
             m_LightType = light.type;
             m_FinalColor = light.SrpFinalColor(linear);
             m_ScreenRect = screenRect;
-            m_LocalToWorldMatrix = light.transform.localToWorldMatrix;
+            m_LocalToWorldMatrix = light.LocalToWorldNoScale;
             m_Range = light.range;
             m_SpotAngle = light.spotAngle;
             m_InstanceId = light.GetInstanceID();

@@ -124,6 +124,20 @@ namespace UnityEngine
         /// <summary>Baked into lightmaps and probes alone: such a light does not light at run time.</summary>
         internal bool IsFullyBaked => m_BakingOutput.isBaked && m_BakingOutput.lightmapBakeType == LightmapBakeType.Baked;
 
+        /// <summary>The light's rigid local-to-world matrix (position and rotation with unit scale;
+        /// matches the Unity 6000.0.71f1 Editor, tests/projects/scaledlightmatrix).</summary>
+        internal Matrix4x4 LocalToWorldNoScale
+        {
+            get
+            {
+                var t = transform;
+                return Matrix4x4.TRS(t.position, t.rotation, Vector3.one);
+            }
+        }
+
+        /// <summary>Inverse of <see cref="LocalToWorldNoScale"/>.</summary>
+        internal Matrix4x4 WorldToLocalNoScale => LocalToWorldNoScale.inverseDoublePrecision;
+
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var o = (Light)source;

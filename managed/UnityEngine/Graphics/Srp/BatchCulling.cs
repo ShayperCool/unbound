@@ -272,7 +272,7 @@ namespace Unbound.Runtime
                 ulong sceneMask = Compat.RenderingMeasured && data.Camera != null && data.Camera.overrideSceneCullingMask != 0UL
                     ? data.Camera.overrideSceneCullingMask : GameViewSceneCullingMask;
                 var context = new BatchCullingContext(s_Planes.GetSubArray(0, planes), s_Splits.GetSubArray(0, splits), parameters.lodParameters,
-                    light.transform.localToWorldMatrix, BatchCullingViewType.Light, info.projectionType,
+                    light.LocalToWorldNoScale, BatchCullingViewType.Light, info.projectionType,
                     ExcludesLightmappedCasters(light) ? BatchCullingFlags.CullLightmappedShadowCasters : BatchCullingFlags.None,
                     new BatchPackedCullingViewID(light.GetInstanceID(), light.type == LightType.Directional ? 0 : LocalLightViewSlice).handle, parameters.cullingMask & (uint)light.cullingMask,
                     sceneMask, (byte)info.splitExclusionMask, receiverOffset, receivers, IntPtr.Zero);
