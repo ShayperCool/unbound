@@ -1948,11 +1948,14 @@ impl CompiledPrograms {
         values: &DrawValues,
         block: Option<&MaterialBlock>,
     ) -> DrawOffsets {
-        self.push_with_hints(id, values, block, 0, true)
+        self.push_with_hints(id, values, block, 0, true, false)
     }
 
     /// Like [`Self::push`], using a non-zero `camera_revision` to skip redundant `CameraInput`
-    /// comparisons and `has_constant_buffers` to skip cbuffer lookup callbacks when none are bound.
+    /// comparisons, `has_constant_buffers` to skip cbuffer lookup callbacks when none are bound,
+    /// and `allow_identity_cache` to enable identity-model per-draw uniform deduplication when no
+    /// post-push in-place writer (`write_dots`, `write_instanced_batch`) will mutate the returned
+    /// dynamic offsets.
     pub fn push_with_hints(
         &mut self,
         id: u32,
@@ -1960,6 +1963,7 @@ impl CompiledPrograms {
         block: Option<&MaterialBlock>,
         camera_revision: u64,
         has_constant_buffers: bool,
+        allow_identity_cache: bool,
     ) -> DrawOffsets {
         let idx = id as usize;
         if !self.used_mask[idx] {
@@ -1973,6 +1977,13 @@ impl CompiledPrograms {
             camera_revision,
         );
         let gpu = &self.programs[idx];
+        let allow_identity = allow_identity_cache
+            && !gpu.dots.instanced()
+            && !gpu
+                .program
+                .keywords
+                .iter()
+                .any(|k| k == "DOTS_INSTANCING_ON" || k == "INSTANCING_ON");
         push_program_uniforms_with_hints(
             id,
             &gpu.program,
@@ -1982,6 +1993,7 @@ impl CompiledPrograms {
             values,
             cam,
             has_constant_buffers,
+            allow_identity,
             &mut self.caches,
         )
     }
@@ -3740,8 +3752,21 @@ fn push_program_uniforms(
     cam: &CachedCamera,
     caches: &mut UniformCaches,
 ) -> DrawOffsets {
+    let allow_identity = !program
+        .keywords
+        .iter()
+        .any(|k| k == "DOTS_INSTANCING_ON" || k == "INSTANCING_ON");
     push_program_uniforms_with_hints(
-        program_id, program, plan, layout, block, values, cam, true, caches,
+        program_id,
+        program,
+        plan,
+        layout,
+        block,
+        values,
+        cam,
+        true,
+        allow_identity,
+        caches,
     )
 }
 
@@ -3791,6 +3816,7 @@ fn push_program_uniforms_with_hints(
     values: &DrawValues,
     cam: &CachedCamera,
     has_constant_buffers: bool,
+    allow_identity_cache: bool,
     caches: &mut UniformCaches,
 ) -> DrawOffsets {
     use std::hash::{Hash, Hasher};
@@ -3846,7 +3872,8 @@ fn push_program_uniforms_with_hints(
     }
 
     let can_cache_draw = block.is_some() && values.element.is_none();
-    let is_identity_plain = can_cache_draw
+    let is_identity_plain = allow_identity_cache
+        && can_cache_draw
         && values.instance.is_none()
         && !values.instance_empty
         && !values.gizmo_draw
@@ -8252,6 +8279,35 @@ mod tests {
             &mut caches,
         );
         assert_ne!(o_tinted.offsets[0], o1.offsets[0]);
+
+        // Control 4: allow_identity_cache=false (used by DOTS/GPU-instanced draws that mutate
+        // uniform slots in place after push) must allocate distinct slots even for identical inputs.
+        let o_no_id_1 = push_program_uniforms_with_hints(
+            0,
+            &program,
+            &plan,
+            &layout,
+            Some(&block),
+            &v1,
+            &cam1,
+            true,
+            false,
+            &mut caches,
+        );
+        let o_no_id_2 = push_program_uniforms_with_hints(
+            0,
+            &program,
+            &plan,
+            &layout,
+            Some(&block),
+            &v1,
+            &cam1,
+            true,
+            false,
+            &mut caches,
+        );
+        assert_ne!(o_no_id_1.offsets[0], o1.offsets[0]);
+        assert_ne!(o_no_id_2.offsets[0], o_no_id_1.offsets[0]);
     }
 }
 

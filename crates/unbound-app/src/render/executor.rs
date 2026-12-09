@@ -7631,6 +7631,7 @@ impl UnityRenderer {
                     Some(&*block),
                     self.camera_revision,
                     has_any_cb,
+                    true,
                 );
                 let range = if patch_control_points == 4 && sub.quad_count > 0 {
                     let count = if shape.count > 0 {
@@ -8365,9 +8366,14 @@ impl UnityRenderer {
                 .get(&draw.material)
                 .and_then(|m| m.blocks.get(&id))
                 .map(|b| &**b);
-            let program_offsets =
-                self.compiled
-                    .push_with_hints(id, &values, block, self.camera_revision, has_any_cb);
+            let program_offsets = self.compiled.push_with_hints(
+                id,
+                &values,
+                block,
+                self.camera_revision,
+                has_any_cb,
+                dots.is_none() && instanced_batch.is_none(),
+            );
             if let Some((inst, inst_floats)) = instanced_batch {
                 self.compiled.write_instanced_batch(
                     id,
@@ -13320,9 +13326,10 @@ mod tests {
                     .acquire(&renderer.device, bytes, 1)
                     .map(|c| c.into_parts())
             });
-            let offs = renderer
-                .compiled
-                .push_with_hints(pid, &values, Some(&block), 1, false);
+            let offs =
+                renderer
+                    .compiled
+                    .push_with_hints(pid, &values, Some(&block), 1, false, false);
             if i == 0 || i == 1023 || i == 1024 || i == 1199 {
                 expected_samples.push((
                     offs.offsets[0] as u64,
@@ -13435,7 +13442,7 @@ mod tests {
             };
             renderer
                 .compiled
-                .push_with_hints(pid, &values, Some(&block), 1, false);
+                .push_with_hints(pid, &values, Some(&block), 1, false, false);
         }
         let peak_size = renderer
             .compiled
@@ -13481,7 +13488,7 @@ mod tests {
             };
             renderer
                 .compiled
-                .push_with_hints(pid, &values, Some(&block), 1, false);
+                .push_with_hints(pid, &values, Some(&block), 1, false, false);
             shrunk_size = renderer
                 .compiled
                 .prepare_buffers_and_groups(&renderer.device, &draws_buf, 1, 256)
