@@ -108,10 +108,10 @@ namespace UnityEditor.Build.Reporting
             m_Size = size;
         }
 
-        public uint id => m_Id;
-        public string path => m_Path;
-        public string role => m_Role;
-        public ulong size => m_Size;
+        public readonly uint id => m_Id;
+        public readonly string path => m_Path;
+        public readonly string role => m_Role;
+        public readonly ulong size => m_Size;
 
         public override string ToString() => $"{m_Path} ({m_Role}, {m_Size} bytes)";
     }
@@ -166,21 +166,21 @@ namespace UnityEditor.Build.Reporting
 
         public T GetSubtarget<T>() where T : Enum => (T)Enum.ToObject(typeof(T), m_Subtarget);
         public DateTime buildStartedAt => new DateTime(buildStartTimeTicks);
-        public GUID guid => m_Guid;
-        public BuildTarget platform => m_Platform;
-        public BuildTargetGroup platformGroup => m_PlatformGroup;
-        internal int subtarget => m_Subtarget;
-        public BuildOptions options => m_Options;
-        public string outputPath => m_OutputPath;
-        internal uint crc => m_Crc;
-        public ulong totalSize => m_TotalSize;
+        public readonly GUID guid => m_Guid;
+        public readonly BuildTarget platform => m_Platform;
+        public readonly BuildTargetGroup platformGroup => m_PlatformGroup;
+        internal readonly int subtarget => m_Subtarget;
+        public readonly BuildOptions options => m_Options;
+        public readonly string outputPath => m_OutputPath;
+        internal readonly uint crc => m_Crc;
+        public readonly ulong totalSize => m_TotalSize;
         public TimeSpan totalTime => TimeSpan.FromTicks((long)totalTimeTicks);
         public DateTime buildEndedAt => new DateTime(buildStartTimeTicks + (long)totalTimeTicks);
-        public int totalErrors => m_TotalErrors;
-        public int totalWarnings => m_TotalWarnings;
-        public BuildResult result => m_Result;
-        public BuildType buildType => m_BuildType;
-        public bool multiProcessEnabled => m_MultiProcessEnabled;
+        public readonly int totalErrors => m_TotalErrors;
+        public readonly int totalWarnings => m_TotalWarnings;
+        public readonly BuildResult result => m_Result;
+        public readonly BuildType buildType => m_BuildType;
+        public readonly bool multiProcessEnabled => m_MultiProcessEnabled;
     }
 
     /// <summary>A player build's report; Play mode builds none.</summary>
@@ -190,15 +190,17 @@ namespace UnityEditor.Build.Reporting
 
         BuildSummary m_Summary;
         BuildFile[] m_Files = Array.Empty<BuildFile>();
+        string m_ErrorSummary = string.Empty;
 
         BuildReport() { }
 
-        internal static BuildReport Create(BuildSummary summary, BuildFile[] files = null)
+        internal static BuildReport Create(BuildSummary summary, BuildFile[] files = null, string errorSummary = null)
         {
             var report = new BuildReport
             {
                 m_Summary = summary,
                 m_Files = files ?? Array.Empty<BuildFile>(),
+                m_ErrorSummary = errorSummary ?? string.Empty,
             };
             s_LatestReport = report;
             return report;
@@ -208,10 +210,10 @@ namespace UnityEditor.Build.Reporting
 
         public BuildFile[] GetFiles() => m_Files ?? Array.Empty<BuildFile>();
 
-        [Obsolete("Use GetFiles() method instead (UnityUpgradable) -> GetFiles()")]
+        [Obsolete("Use GetFiles() method instead (UnityUpgradable) -> GetFiles()", true)]
         public BuildFile[] files => GetFiles();
 
-        public string SummarizeErrors() => string.Empty;
+        public string SummarizeErrors() => m_ErrorSummary ?? string.Empty;
 
         public static BuildReport GetLatestReport() => s_LatestReport;
     }
@@ -408,7 +410,7 @@ namespace UnityEditor.Build
                 if (ps.Length != 2 || ps[0].ParameterType != typeof(BuildTarget) || ps[1].ParameterType != typeof(string))
                     continue;
                 PostProcessBuildAttribute attr;
-                try { attr = m.GetCustomAttribute<PostProcessBuildAttribute>(inherit: false); }
+                try { attr = m.GetCustomAttribute<PostProcessBuildAttribute>(inherit: true); }
                 catch { continue; }
                 if (attr != null)
                     found.Add((m, attr.callbackOrder));
