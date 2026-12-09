@@ -3929,24 +3929,14 @@ fn push_program_uniforms_with_hints(
     let mut shared_mask = 0u8;
     let mut templated_mask = 0u8;
     let mut cb_present_mask = 0u8;
-    let dummy_key = SharedBindingKey {
-        program_id: 0,
-        binding: 0,
-        camera_id: 0,
-        globals_revision: 0,
-        textures_generation: 0,
-        main_texture_handle: 0,
-        material_key: 0,
-        cbuffers_hash: 0,
-    };
-    let mut pending_cache: [(SharedBindingKey, u32); MAX_UNIFORM_BINDINGS] =
-        [(dummy_key, 0); MAX_UNIFORM_BINDINGS];
+    let mut pending_cache: [std::mem::MaybeUninit<(SharedBindingKey, u32)>; MAX_UNIFORM_BINDINGS] =
+        [const { std::mem::MaybeUninit::uninit() }; MAX_UNIFORM_BINDINGS];
     let mut pending_count = 0usize;
-    let mut pending_identity_cache: [(SharedBindingKey, u32); MAX_UNIFORM_BINDINGS] =
-        [(dummy_key, 0); MAX_UNIFORM_BINDINGS];
+    let mut pending_identity_cache: [std::mem::MaybeUninit<(SharedBindingKey, u32)>;
+        MAX_UNIFORM_BINDINGS] = [const { std::mem::MaybeUninit::uninit() }; MAX_UNIFORM_BINDINGS];
     let mut pending_identity_count = 0usize;
-    let mut pending_override_cache: [(u64, SharedBindingKey, u32, u32, u32); MAX_UNIFORM_BINDINGS] =
-        [(0, dummy_key, 0, 0, 0); MAX_UNIFORM_BINDINGS];
+    let mut pending_override_cache: [std::mem::MaybeUninit<(u64, SharedBindingKey, u32, u32, u32)>;
+        MAX_UNIFORM_BINDINGS] = [const { std::mem::MaybeUninit::uninit() }; MAX_UNIFORM_BINDINGS];
     let mut pending_override_count = 0usize;
 
     for (k, bp) in layout.bindings.iter().enumerate() {
@@ -4020,7 +4010,7 @@ fn push_program_uniforms_with_hints(
                 };
                 offsets[k] = at;
                 if pending_count < MAX_UNIFORM_BINDINGS {
-                    pending_cache[pending_count] = (key, at);
+                    pending_cache[pending_count].write((key, at));
                     pending_count += 1;
                 }
                 continue;
@@ -4203,14 +4193,19 @@ fn push_program_uniforms_with_hints(
                 if let Some(id_key) = identity_cache_key
                     && pending_identity_count < MAX_UNIFORM_BINDINGS
                 {
-                    pending_identity_cache[pending_identity_count] = (id_key, at);
+                    pending_identity_cache[pending_identity_count].write((id_key, at));
                     pending_identity_count += 1;
                 }
                 if let Some((sig_hash, arena_start, arena_len)) = override_cache_entry
                     && pending_override_count < MAX_UNIFORM_BINDINGS
                 {
-                    pending_override_cache[pending_override_count] =
-                        (sig_hash, key, arena_start, arena_len, at);
+                    pending_override_cache[pending_override_count].write((
+                        sig_hash,
+                        key,
+                        arena_start,
+                        arena_len,
+                        at,
+                    ));
                     pending_override_count += 1;
                 }
                 continue;
@@ -4505,23 +4500,27 @@ fn push_program_uniforms_with_hints(
         }
     }
 
-    for &(key, at) in &pending_cache[..pending_count] {
+    for item in &pending_cache[..pending_count] {
+        // SAFETY: slots `0..pending_count` were initialized above.
+        let (key, at) = unsafe { item.assume_init() };
         caches.shared_bindings.insert(key, at);
         let bk = key.binding as usize;
         if bk < MAX_UNIFORM_BINDINGS {
             caches.last_shared_binding[bk] = Some((key, at));
         }
     }
-    for &(key, at) in &pending_identity_cache[..pending_identity_count] {
+    for item in &pending_identity_cache[..pending_identity_count] {
+        // SAFETY: slots `0..pending_identity_count` were initialized above.
+        let (key, at) = unsafe { item.assume_init() };
         caches.shared_identity_bindings.insert(key, at);
         let bk = key.binding as usize;
         if bk < MAX_UNIFORM_BINDINGS {
             caches.last_identity_binding[bk] = Some((key, at));
         }
     }
-    for &(sig_hash, key, arena_start, arena_len, at) in
-        &pending_override_cache[..pending_override_count]
-    {
+    for item in &pending_override_cache[..pending_override_count] {
+        // SAFETY: slots `0..pending_override_count` were initialized above.
+        let (sig_hash, key, arena_start, arena_len, at) = unsafe { item.assume_init() };
         let arena = &caches.override_key_arena;
         caches.shared_override_bindings.insert_unique(
             sig_hash,

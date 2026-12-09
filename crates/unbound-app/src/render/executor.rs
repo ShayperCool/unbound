@@ -1000,6 +1000,8 @@ struct PlannedDraw {
     /// A BatchRendererGroup draw's instance data window, copied into its uniform block before
     /// the draw (uniform buffer mode, [`super::dots::window`]).
     window: Option<WindowCopy>,
+    /// Whether this draw's program binds a writable storage buffer (false on SRP cache hits).
+    writes_buffers: bool,
 }
 
 /// What a draw plans, in its passes' order.
@@ -1714,6 +1716,10 @@ struct Pass {
     /// A draw in the pass binds a buffer it can write: later indirect arguments may depend on
     /// it, so they are copied after the pass instead.
     writes_buffers: bool,
+    /// Whether MSAA write tracking has already been marked for this pass's target.
+    msaa_marked: bool,
+    /// Whether the current target's depth attachment has already been marked dirty for this pass.
+    depth_marked: bool,
 }
 
 /// The state commands set for those after them.
@@ -4366,7 +4372,8 @@ impl UnityRenderer {
     /// A direct draw where `SV_VertexID` counts from the draw's first vertex
     /// ([`first_vertex_binding`]).
     fn draw_from_first_vertex(&self, d: &mut PlannedDraw) {
-        if !self.conventions.vertex_id_from_draw_start || d.indirect.is_some() {
+        if d.base_vertex == 0 || !self.conventions.vertex_id_from_draw_start || d.indirect.is_some()
+        {
             return;
         }
         let vertices = [
@@ -5810,6 +5817,8 @@ impl UnityRenderer {
             args: Vec::new(),
             windows: Vec::new(),
             writes_buffers: false,
+            msaa_marked: false,
+            depth_marked: false,
         };
         if pass.target.screen {
             if !self.screen_touched {
@@ -6762,9 +6771,15 @@ impl UnityRenderer {
                             passes.push(Op::Pass(pass));
                             open = true;
                         }
-                        self.depth_reads.clear();
-                        self.pre_draw.clear();
-                        self.pre_copies.clear();
+                        if !self.depth_reads.is_empty() {
+                            self.depth_reads.clear();
+                        }
+                        if !self.pre_draw.is_empty() {
+                            self.pre_draw.clear();
+                        }
+                        if !self.pre_copies.is_empty() {
+                            self.pre_copies.clear();
+                        }
                         let mut planned = std::mem::take(&mut self.planned_scratch);
                         planned.clear();
                         let overrides = batch.properties(draw.properties);
@@ -7136,20 +7151,24 @@ impl UnityRenderer {
                                             }
                                         }
                                     }
-                                    self.mark_msaa_written_if_needed(&target);
-                                    if target.depth.is_some() {
+                                    draws += 1;
+                                    let pass = last_pass(&mut passes);
+                                    let need_msaa = !pass.msaa_marked;
+                                    let need_depth = target.depth.is_some() && !pass.depth_marked;
+                                    if need_msaa {
+                                        pass.msaa_marked = true;
+                                    }
+                                    if need_depth {
+                                        pass.depth_marked = true;
+                                    }
+                                    pass.writes_buffers |= d.writes_buffers;
+                                    pass.items.push(PassItem::Draw(d));
+                                    if need_msaa {
+                                        self.mark_msaa_written_if_needed(&target);
+                                    }
+                                    if need_depth {
                                         self.mark_current_depth_dirty();
                                     }
-                                    draws += 1;
-                                    let writes = self
-                                        .compiled
-                                        .program(d.program.0)
-                                        .buffers
-                                        .iter()
-                                        .any(|b| !b.read_only);
-                                    let pass = last_pass(&mut passes);
-                                    pass.writes_buffers |= writes;
-                                    pass.items.push(PassItem::Draw(d));
                                 }
                                 // A grab ends the pass: the copy reads what is drawn so far, the
                                 // passes after it draw in a pass of their own.
@@ -7990,6 +8009,7 @@ impl UnityRenderer {
                         first_bound_vertex: 0,
                         indirect: None,
                         window,
+                        writes_buffers: false,
                     }));
                     return None;
                 }
@@ -8745,8 +8765,8 @@ impl UnityRenderer {
             };
             let instances = instanced_batch.map_or(1, |(inst, _)| inst.count);
             let program_ref = self.compiled.program(id);
-            let srp_cacheable_program = program_ref.storage_textures.is_empty()
-                && program_ref.buffers.iter().all(|b| b.read_only);
+            let writes_buffers = program_ref.buffers.iter().any(|b| !b.read_only);
+            let srp_cacheable_program = program_ref.storage_textures.is_empty() && !writes_buffers;
             if srp_eligible
                 && srp_cacheable_program
                 && pass_indices.len() == 1
@@ -8964,6 +8984,7 @@ impl UnityRenderer {
                 first_bound_vertex: 0,
                 indirect: None,
                 window,
+                writes_buffers,
             }));
         }
         self.pass_indices_scratch = pass_indices;
