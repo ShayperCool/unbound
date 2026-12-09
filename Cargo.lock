@@ -4977,6 +4977,7 @@ dependencies = [
 name = "unbound-plugin-api"
 version = "0.3.0"
 dependencies = [
+ "ash",
  "tracing",
  "unbound-graphics",
 ]

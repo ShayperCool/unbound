@@ -336,9 +336,22 @@ namespace Unbound.Runtime
             }
         }
 
+        static int s_NativePhysXState; // 0 = unchecked, 1 = available, -1 = absent (Android opt-out)
+
+        internal static bool IsNativeAvailable()
+        {
+            if (!ProjectInfo.IsAndroidPlayer) return true;
+            int state = s_NativePhysXState;
+            if (state != 0) return state > 0;
+            bool ok = System.Runtime.InteropServices.NativeLibrary.TryLoad("unbound_physx", out _)
+                || System.Runtime.InteropServices.NativeLibrary.TryLoad("libunbound_physx.so", out _);
+            s_NativePhysXState = ok ? 1 : -1;
+            return ok;
+        }
+
         static void EnsureWorld()
         {
-            if (s_World != 0) return;
+            if (s_World != 0 || !IsNativeAvailable()) return;
             int version = B3.ua3_version();
             if (version != B3.Version)
                 throw new InvalidOperationException($"Unbound: the unbound_physx library is version {version}, the engine expects {B3.Version}; rebuild with cargo build");
@@ -520,6 +533,7 @@ namespace Unbound.Runtime
 
         internal static void Add(Rigidbody rb)
         {
+            if (!IsNativeAvailable()) return;
             CompleteQueryJobs();
             using (Enter(rb.m_Registered ? rb.m_Space : SpaceOf(rb.m_GameObject))) AddCurrent(rb);
         }
@@ -580,6 +594,7 @@ namespace Unbound.Runtime
 
         internal static void Add(Collider c)
         {
+            if (!IsNativeAvailable()) return;
             CompleteQueryJobs();
             using (Enter(c.m_Registered ? c.m_Space : SpaceOf(c.m_GameObject))) AddCurrent(c);
         }

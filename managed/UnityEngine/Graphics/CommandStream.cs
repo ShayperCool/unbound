@@ -2035,6 +2035,11 @@ namespace Unbound.Runtime
         /// <remarks>Without the native side (tests) the commands stay recorded.</remarks>
         internal static void PluginEvent(IntPtr callback, int eventId)
         {
+            if (ProjectInfo.IsAndroidPlayer)
+            {
+                AndroidBridge.IssuePluginEvent(callback, eventId);
+                return;
+            }
             s_PendingPlugin = true;
             U8(PluginOp);
             U8(PluginEventKind);
@@ -2046,6 +2051,11 @@ namespace Unbound.Runtime
         /// <inheritdoc cref="PluginEvent"/>
         internal static void PluginEventAndData(IntPtr callback, int eventId, IntPtr data)
         {
+            if (ProjectInfo.IsAndroidPlayer)
+            {
+                AndroidBridge.IssuePluginEventAndData(callback, eventId, data);
+                return;
+            }
             s_PendingPlugin = true;
             U8(PluginOp);
             U8(PluginEventAndDataKind);

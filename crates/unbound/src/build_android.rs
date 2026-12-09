@@ -7,8 +7,12 @@
 //! templates), cross-compiles `crates/unbound-android` into `lib/<abi>/libunbound.so`, compiles
 //! the `com.unity3d.player.{UnityPlayer,UnityPlayerActivity}` compatibility shim into
 //! `classes.dex`, and packages, aligns, signs, and verifies the resulting `.apk`.
+use crate::build_android_gradle::{
+    self, GradleProjectConfig, GradleSigningConfig, ManifestMergeOptions,
+};
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -34,6 +38,10 @@ pub struct AndroidBuildArgs {
     pub package_name: Option<String>,
     pub skip_scripts: bool,
     pub export_gradle: Option<PathBuf>,
+    pub gradle: bool,
+    pub aab: bool,
+    pub run_build_callbacks: bool,
+    pub no_build_callbacks: bool,
     pub keystore: Option<PathBuf>,
     pub keystore_pass: Option<String>,
     pub key_alias: Option<String>,
@@ -99,6 +107,22 @@ impl AndroidAbi {
             Self::ArmeabiV7a => "armv7a-linux-androideabi",
         }
     }
+
+    pub fn dotnet_rid(self) -> &'static str {
+        match self {
+            Self::Arm64V8a => "linux-bionic-arm64",
+            Self::X86_64 => "linux-bionic-x64",
+            Self::ArmeabiV7a => "linux-bionic-arm",
+        }
+    }
+
+    pub fn ndk_sysroot_triple(self) -> &'static str {
+        match self {
+            Self::Arm64V8a => "aarch64-linux-android",
+            Self::X86_64 => "x86_64-linux-android",
+            Self::ArmeabiV7a => "arm-linux-androideabi",
+        }
+    }
 }
 
 /// Discovered Android SDK, NDK, Build-Tools, Platform, and JDK paths.
@@ -119,6 +143,7 @@ pub struct AndroidToolchain {
     pub java: PathBuf,
     pub keytool: PathBuf,
     pub java_home: Option<PathBuf>,
+    #[allow(dead_code)]
     pub bundletool_jar: Option<PathBuf>,
     #[allow(dead_code)]
     pub gradle: Option<PathBuf>,
@@ -423,22 +448,7 @@ fn find_bundletool() -> Option<PathBuf> {
 }
 
 fn find_gradle() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("GRADLE_HOME") {
-        let g = PathBuf::from(h).join("bin").join(bat_or_plain("gradle"));
-        if g.is_file() {
-            return Some(g);
-        }
-    }
-    if let Some(g) = which_in_path(&bat_or_plain("gradle")) {
-        return Some(g);
-    }
-    for player in unity_android_player_roots() {
-        let g = player.join("Tools/gradle/bin").join(bat_or_plain("gradle"));
-        if g.is_file() {
-            return Some(g);
-        }
-    }
-    None
+    build_android_gradle::find_gradle_executable()
 }
 
 fn which_in_path(name: &str) -> Option<PathBuf> {
@@ -464,6 +474,7 @@ fn compare_version_dir_names(a: &Path, b: &Path) -> std::cmp::Ordering {
 #[derive(Debug, Serialize)]
 struct PackManifest {
     format_version: u32,
+    build_id: String,
     product_name: String,
     company_name: String,
     package_name: String,
@@ -474,7 +485,10 @@ struct PackManifest {
     clear_color: [f32; 4],
     scenes: Vec<PackedScene>,
     managed_assemblies: Vec<String>,
+    managed_facades: Vec<String>,
+    game_assemblies: Vec<PackedAssembly>,
     native_plugins: Vec<String>,
+    preloaded_plugins: Vec<String>,
     assets: Vec<String>,
 }
 
@@ -485,25 +499,19 @@ struct PackedScene {
     pack_path: String,
 }
 
-/// Collected Android plugin artifacts from `Assets/Plugins/Android/` and compatible `.meta` files.
-#[derive(Debug, Default)]
-struct AndroidPlugins {
-    /// ABI name -> list of native `.so` files.
-    native_libs: BTreeMap<String, Vec<PathBuf>>,
-    /// `.jar` files (direct and extracted from `.aar`).
-    jars: Vec<PathBuf>,
-    /// `.java` sources to compile alongside the `UnityPlayer` shim.
-    java_sources: Vec<PathBuf>,
-    /// Extracted `.aar` resource directories to compile with `aapt2`.
-    res_dirs: Vec<PathBuf>,
-    /// Extracted `.aar` asset directories to merge into APK `assets/`.
-    asset_dirs: Vec<PathBuf>,
-    /// Custom `AndroidManifest.xml` files (project override + `.aar` manifests).
-    manifests: Vec<PathBuf>,
-    /// Optional Gradle templates (`mainTemplate.gradle`, `gradleTemplate.properties`, `proguard-user.txt`).
-    main_template_gradle: Option<PathBuf>,
-    gradle_template_properties: Option<PathBuf>,
-    proguard_user: Option<PathBuf>,
+#[derive(Debug, Serialize)]
+struct PackedAssembly {
+    name: String,
+    pack_path: String,
+    scripts: Vec<PackedScript>,
+}
+
+#[derive(Debug, Serialize)]
+struct PackedScript {
+    file_name: String,
+    class_name: Option<String>,
+    guid: String,
+    namespace: Option<String>,
 }
 
 /// Entry point for `unbound build android`.
@@ -520,11 +528,12 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         set.into_iter().collect()
     };
 
-    let is_aab = args
-        .out
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("aab"));
+    let is_aab = args.aab
+        || args
+            .out
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("aab"));
 
     let project = Project::open(&args.project)
         .with_context(|| format!("opening Unity project at {}", args.project.display()))?;
@@ -571,13 +580,39 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
 
     let toolchain = AndroidToolchain::discover(requested_target, min_sdk)?;
     println!(
-        "Android toolchain:\n  SDK:         {}\n  NDK:         {}\n  Build-Tools: {}\n  Platform:    android-{}\n  JDK:         {}",
+        "Android toolchain:\n  SDK:         {}\n  NDK:         {}\n  Build-Tools: {}\n  Platform:    android-{}\n  JDK:         {}\n  Gradle:      {}",
         toolchain.sdk_root.display(),
         toolchain.ndk_root.display(),
         toolchain.build_tools.display(),
         toolchain.target_sdk,
         toolchain.javac.display(),
+        toolchain
+            .gradle
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "not found".to_string()),
     );
+
+    // Shared CoreCLR host (started lazily at most once per process for callbacks + script compile).
+    let mut managed_runtime: Option<unbound_host::ManagedRuntime> = None;
+    let callbacks_state = prepare_editor_build_callbacks(&project, args, &mut managed_runtime)?;
+    if callbacks_state.has_preprocess() {
+        let rt = ensure_managed_runtime(&mut managed_runtime)?;
+        let invoked = invoke_build_callbacks(
+            rt,
+            "preprocess",
+            &args.out,
+            None,
+            args.release,
+            is_aab,
+            0,
+            started.elapsed().as_secs_f64() * 1000.0,
+            true,
+        )?;
+        if !invoked.is_empty() {
+            println!("Preprocess build callbacks: {}", invoked.join(", "));
+        }
+    }
 
     // Stage all build intermediates under LibraryUnbound/android-build/ (never touching Assets/).
     let stage = project.unbound_dir().join("android-build");
@@ -591,10 +626,11 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
     fs::create_dir_all(&unbound_assets)?;
     fs::create_dir_all(&lib_stage)?;
 
-    // 1. Cross-compile libunbound.so for each requested ABI.
+    // 1. Cross-compile libunbound.so and publish trimmed .NET 10 Android runtime for each ABI.
     let workspace_root = find_workspace_root()?;
     let mut native_sizes: BTreeMap<String, u64> = BTreeMap::new();
-    for &abi in &abis {
+    let mut managed_runtime_dlls: Vec<String> = Vec::new();
+    for (idx, &abi) in abis.iter().enumerate() {
         let so_path =
             build_unbound_android_so(&workspace_root, &toolchain, abi, min_sdk, args.release)?;
         let abi_dir = lib_stage.join(abi.android_name());
@@ -604,40 +640,73 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
             .with_context(|| format!("copying {} -> {}", so_path.display(), dest.display()))?;
         let raw_bytes = fs::metadata(&dest)?.len();
         native_sizes.insert(abi.android_name().to_string(), raw_bytes);
+
+        let dlls = publish_android_managed_runtime(
+            &workspace_root,
+            abi,
+            &abi_dir,
+            &unbound_assets.join("managed"),
+            idx == 0,
+        )?;
+        if idx == 0 {
+            managed_runtime_dlls = dlls;
+        }
     }
 
-    // 2. Compile managed game scripts for Android (Player mode, UNITY_ANDROID, !UNITY_EDITOR).
-    let managed_assemblies = if args.skip_scripts {
-        Vec::new()
+    // 2. Compile managed game scripts for Android (Player mode, UNITY_ANDROID, !UNITY_EDITOR)
+    //    and pack UnityEngine module facades.
+    let (game_assemblies, managed_facades) = if args.skip_scripts {
+        (Vec::new(), Vec::new())
     } else {
-        compile_android_scripts(&project, &unbound_assets.join("managed"))?
+        compile_android_scripts_and_facades(
+            &project,
+            &unbound_assets.join("game"),
+            &unbound_assets.join("facades"),
+            &mut managed_runtime,
+        )?
     };
 
-    // 3. Collect Assets/Plugins/Android/ (.so, .jar, .aar, .java, AndroidManifest.xml, templates).
+    // 3. Collect Android SDK plugins (.so, .jar, .aar, .androidlib, .java, .kt, manifests,
+    //    EDM4U *Dependencies.xml, google-services.json, Gradle templates).
     let aar_extract_root = stage.join("aar-extracted");
-    let plugins = collect_android_plugins(&project, &abis, &aar_extract_root)?;
+    let plugins =
+        build_android_gradle::collect_android_sdk_plugins(&project, &abis, &aar_extract_root)?;
+
+    // Stage direct `.so` libraries into `lib_stage` (Gradle merges `.aar`/`.androidlib` `.so`s itself).
     let mut plugin_so_names = BTreeSet::new();
-    for (abi_name, libs) in &plugins.native_libs {
+    for libs in plugins.native_libs.values() {
+        for lib in libs {
+            if let Some(fname) = lib.file_name() {
+                plugin_so_names.insert(fname.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for (abi_name, libs) in &plugins.direct_native_libs {
         let abi_dir = lib_stage.join(abi_name);
         fs::create_dir_all(&abi_dir)?;
         for lib in libs {
             if let Some(fname) = lib.file_name() {
                 fs::copy(lib, abi_dir.join(fname))?;
-                plugin_so_names.insert(fname.to_string_lossy().into_owned());
             }
         }
     }
-    for asset_dir in &plugins.asset_dirs {
-        copy_dir_recursive(asset_dir, &assets_stage)?;
-    }
+    stage_ndk_cpp_shared_if_needed(&toolchain, &abis, &lib_stage, &plugins)?;
 
     // 4. Pack reachable build scenes + assets (never copying .meta or Editor/).
     let (packed_scenes, packed_assets, clear_color) =
         pack_reachable_scenes_and_assets(&project, &unbound_assets)?;
 
     let graphics_apis = resolve_android_graphics_apis(settings);
+    let build_id = format!(
+        "{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
     let manifest = PackManifest {
-        format_version: 1,
+        format_version: 2,
+        build_id,
         product_name: product_name.clone(),
         company_name: company_name.clone(),
         package_name: package_name.clone(),
@@ -647,8 +716,11 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         graphics_apis,
         clear_color,
         scenes: packed_scenes,
-        managed_assemblies: managed_assemblies.clone(),
+        managed_assemblies: managed_runtime_dlls,
+        managed_facades,
+        game_assemblies,
         native_plugins: plugin_so_names.into_iter().collect(),
+        preloaded_plugins: plugins.preloaded_native_libs.iter().cloned().collect(),
         assets: packed_assets,
     };
     fs::write(
@@ -656,21 +728,9 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         serde_json::to_vec_pretty(&manifest)?,
     )?;
 
-    // 5. Generate & merge AndroidManifest.xml + resources.
+    // 5. Stage base resources (`strings.xml`) and Java compatibility layer (`com.unity3d.player.*`
+    //    + `com.unbound.android.UnboundProxyHandler` + project `.java` sources).
     let screen_orientation = android_screen_orientation(settings.default_orientation);
-    let merged_manifest = generate_merged_manifest(
-        &package_name,
-        &version_name,
-        version_code,
-        min_sdk,
-        toolchain.target_sdk,
-        screen_orientation,
-        settings.android_is_game,
-        &plugins.manifests,
-    )?;
-    let manifest_path = stage.join("AndroidManifest.xml");
-    fs::write(&manifest_path, &merged_manifest)?;
-
     let res_stage = stage.join("res");
     fs::create_dir_all(res_stage.join("values"))?;
     fs::write(
@@ -681,43 +741,230 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         ),
     )?;
 
-    // 6. Compile UnityPlayer / UnityPlayerActivity Java shim + plugin .java/.jar/.aar -> classes.dex.
     let java_stage = stage.join("java");
-    write_unity_player_java_shim(&java_stage)?;
-    for src in &plugins.java_sources {
-        let rel = src
-            .file_name()
-            .ok_or_else(|| anyhow!("invalid java plugin path {}", src.display()))?;
-        fs::copy(src, java_stage.join(rel))?;
+    build_android_gradle::write_full_java_compat_layer(&java_stage)?;
+    for src in &plugins.direct_java_sources {
+        build_android_gradle::copy_jvm_source_with_package_layout(src, &java_stage)?;
     }
-    let dex_dir = stage.join("dex");
-    compile_java_and_dex(&toolchain, &java_stage, &plugins.jars, min_sdk, &dex_dir)?;
+
+    let (keystore, ks_pass, key_alias, key_pass) = resolve_signing_config(&toolchain, args)?;
 
     // Optional Gradle project export (`--export-gradle`).
+    let mut post_generate_gradle_ran_on: Option<PathBuf> = None;
     if let Some(gradle_out) = &args.export_gradle {
-        export_gradle_project(
-            gradle_out,
-            &package_name,
-            &product_name,
-            &version_name,
+        build_android_gradle::generate_gradle_project(&GradleProjectConfig {
+            out_dir: gradle_out,
+            package_name: &package_name,
+            product_name: &product_name,
+            version_name: &version_name,
             version_code,
             min_sdk,
-            toolchain.target_sdk,
-            &manifest_path,
-            &res_stage,
-            &java_stage,
-            &lib_stage,
-            &assets_stage,
-            &plugins,
-        )?;
+            target_sdk: toolchain.target_sdk,
+            screen_orientation,
+            is_game: settings.android_is_game,
+            abis: &abis,
+            toolchain: &toolchain,
+            res_stage: &res_stage,
+            java_stage: &java_stage,
+            lib_stage: &lib_stage,
+            assets_stage: &assets_stage,
+            plugins: &plugins,
+            signing: Some(GradleSigningConfig {
+                keystore: &keystore,
+                keystore_pass: &ks_pass,
+                key_alias: &key_alias,
+                key_pass: &key_pass,
+            }),
+        })?;
+        if callbacks_state.has_post_generate_gradle() {
+            let rt = ensure_managed_runtime(&mut managed_runtime)?;
+            let module_dir = gradle_out.join("app");
+            let invoked = invoke_build_callbacks(
+                rt,
+                "post_generate_gradle",
+                &args.out,
+                Some(&module_dir),
+                args.release,
+                is_aab,
+                0,
+                started.elapsed().as_secs_f64() * 1000.0,
+                true,
+            )?;
+            if !invoked.is_empty() {
+                println!(
+                    "Post-generate Gradle callbacks ({}): {}",
+                    module_dir.display(),
+                    invoked.join(", ")
+                );
+            }
+            post_generate_gradle_ran_on = Some(gradle_out.clone());
+        }
         println!("Exported Gradle project to {}", gradle_out.display());
     }
 
-    if is_aab {
-        build_aab_guidance(&toolchain, &args.out)?;
+    // Decide between Gradle mode (auto-enabled for SDK projects, AAB, or IPostGenerateGradleAndroidProject)
+    // and direct aapt2/d8 mode.
+    let use_gradle = args.gradle
+        || is_aab
+        || plugins.requires_gradle_mode()
+        || callbacks_state.has_post_generate_gradle();
+    if use_gradle {
+        if toolchain.gradle.is_none() {
+            if args.gradle
+                || is_aab
+                || !plugins.edm.packages.is_empty()
+                || plugins.has_kotlin()
+                || plugins.has_any_gradle_template()
+                || callbacks_state.has_post_generate_gradle()
+            {
+                bail!(
+                    "Gradle build mode is required for this project (aab={is_aab}, edm_packages={}, kotlin={}, templates={}, post_generate_gradle_callbacks={}) \
+                     but no Gradle executable was found. Install Gradle or set GRADLE_HOME/UNBOUND_GRADLE.",
+                    plugins.edm.packages.len(),
+                    plugins.has_kotlin(),
+                    plugins.has_any_gradle_template(),
+                    callbacks_state.post_generate_gradle_count,
+                );
+            }
+            println!(
+                "Note: Android SDK plugins detected (.aar/.androidlib/google-services.json) but Gradle was not found; falling back to direct aapt2/d8 build."
+            );
+        } else {
+            println!(
+                "Using Gradle Android build mode (aars={}, androidlibs={}, edm_packages={}, google_services={}, aab={}, gradle_callbacks={})",
+                plugins.aars.len(),
+                plugins.androidlibs.len(),
+                plugins.edm.packages.len(),
+                plugins.google_services_json.is_some(),
+                is_aab,
+                callbacks_state.post_generate_gradle_count,
+            );
+            let gradle_work_dir = args
+                .export_gradle
+                .clone()
+                .unwrap_or_else(|| stage.join("gradle-project"));
+            if args.export_gradle.is_none() {
+                build_android_gradle::generate_gradle_project(&GradleProjectConfig {
+                    out_dir: &gradle_work_dir,
+                    package_name: &package_name,
+                    product_name: &product_name,
+                    version_name: &version_name,
+                    version_code,
+                    min_sdk,
+                    target_sdk: toolchain.target_sdk,
+                    screen_orientation,
+                    is_game: settings.android_is_game,
+                    abis: &abis,
+                    toolchain: &toolchain,
+                    res_stage: &res_stage,
+                    java_stage: &java_stage,
+                    lib_stage: &lib_stage,
+                    assets_stage: &assets_stage,
+                    plugins: &plugins,
+                    signing: Some(GradleSigningConfig {
+                        keystore: &keystore,
+                        keystore_pass: &ks_pass,
+                        key_alias: &key_alias,
+                        key_pass: &key_pass,
+                    }),
+                })?;
+            }
+            if callbacks_state.has_post_generate_gradle()
+                && post_generate_gradle_ran_on.as_deref() != Some(gradle_work_dir.as_path())
+            {
+                let rt = ensure_managed_runtime(&mut managed_runtime)?;
+                let module_dir = gradle_work_dir.join("app");
+                let invoked = invoke_build_callbacks(
+                    rt,
+                    "post_generate_gradle",
+                    &args.out,
+                    Some(&module_dir),
+                    args.release,
+                    is_aab,
+                    0,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    true,
+                )?;
+                if !invoked.is_empty() {
+                    println!(
+                        "Post-generate Gradle callbacks ({}): {}",
+                        module_dir.display(),
+                        invoked.join(", ")
+                    );
+                }
+            }
+            build_android_gradle::invoke_gradle_build(
+                &gradle_work_dir,
+                &toolchain,
+                args.release,
+                is_aab,
+                &args.out,
+            )?;
+            if callbacks_state.has_postprocess() {
+                let rt = ensure_managed_runtime(&mut managed_runtime)?;
+                let out_size = fs::metadata(&args.out).map(|m| m.len()).unwrap_or(0);
+                let invoked = invoke_build_callbacks(
+                    rt,
+                    "postprocess",
+                    &args.out,
+                    None,
+                    args.release,
+                    is_aab,
+                    out_size,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    true,
+                )?;
+                if !invoked.is_empty() {
+                    println!("Postprocess build callbacks: {}", invoked.join(", "));
+                }
+            }
+            print_size_report(&args.out, &native_sizes, started.elapsed(), is_aab)?;
+            return Ok(());
+        }
     }
 
-    // 7. Compile resources with aapt2, assemble APK, zipalign, sign, and verify.
+    // 6. Direct offline APK pipeline (aapt2 + javac + d8 + zipalign + apksigner).
+    for (abi_name, libs) in &plugins.native_libs {
+        let abi_dir = lib_stage.join(abi_name);
+        fs::create_dir_all(&abi_dir)?;
+        for lib in libs {
+            if let Some(fname) = lib.file_name() {
+                let dest = abi_dir.join(fname);
+                if !dest.exists() {
+                    fs::copy(lib, dest)?;
+                }
+            }
+        }
+    }
+    for asset_dir in &plugins.asset_dirs {
+        copy_dir_recursive(asset_dir, &assets_stage)?;
+    }
+    if let Some(gs_json) = &plugins.google_services_json {
+        let gs_xml = build_android_gradle::generate_google_services_xml(gs_json, &package_name)?;
+        fs::write(res_stage.join("values/googleservices.xml"), gs_xml)?;
+    }
+    for src in &plugins.java_sources {
+        build_android_gradle::copy_jvm_source_with_package_layout(src, &java_stage)?;
+    }
+
+    let merged_manifest =
+        build_android_gradle::generate_merged_manifest_xml(&ManifestMergeOptions {
+            package_name: &package_name,
+            version_name: &version_name,
+            version_code,
+            min_sdk,
+            target_sdk: toolchain.target_sdk,
+            screen_orientation,
+            is_game: settings.android_is_game,
+            for_gradle_agp8: false,
+            plugin_manifests: &plugins.manifests,
+        })?;
+    let manifest_path = stage.join("AndroidManifest.xml");
+    fs::write(&manifest_path, &merged_manifest)?;
+
+    let dex_dir = stage.join("dex");
+    compile_java_and_dex(&toolchain, &java_stage, &plugins.jars, min_sdk, &dex_dir)?;
+
     let base_apk = stage.join("base.apk");
     compile_and_link_resources(
         &toolchain,
@@ -749,7 +996,6 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         "zipalign",
     )?;
 
-    let (keystore, ks_pass, key_alias, key_pass) = resolve_signing_config(&toolchain, args)?;
     if let Some(parent) = args.out.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -765,21 +1011,27 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         &key_pass,
     )?;
 
-    print_size_report(&args.out, &native_sizes, started.elapsed())?;
-    Ok(())
-}
+    if callbacks_state.has_postprocess() {
+        let rt = ensure_managed_runtime(&mut managed_runtime)?;
+        let out_size = fs::metadata(&args.out).map(|m| m.len()).unwrap_or(0);
+        let invoked = invoke_build_callbacks(
+            rt,
+            "postprocess",
+            &args.out,
+            None,
+            args.release,
+            false,
+            out_size,
+            started.elapsed().as_secs_f64() * 1000.0,
+            true,
+        )?;
+        if !invoked.is_empty() {
+            println!("Postprocess build callbacks: {}", invoked.join(", "));
+        }
+    }
 
-fn build_aab_guidance(toolchain: &AndroidToolchain, out: &Path) -> Result<()> {
-    let bt = toolchain
-        .bundletool_jar
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "not found".into());
-    bail!(
-        "direct .aab output ({}) requires Gradle or bundletool proto packaging (bundletool: {bt}). \
-         Pass `--export-gradle <dir>` and run `gradle bundleRelease`, or output an `.apk` directly.",
-        out.display()
-    );
+    print_size_report(&args.out, &native_sizes, started.elapsed(), false)?;
+    Ok(())
 }
 
 fn find_workspace_root() -> Result<PathBuf> {
@@ -877,57 +1129,437 @@ fn build_unbound_android_so(
     Ok(so)
 }
 
-fn compile_android_scripts(project: &Project, out_dir: &Path) -> Result<Vec<String>> {
-    let plugins = unbound_runtime::prepare_plugins(project);
-    let graph = project.script_graph_with_plugins(CompileMode::Player, "Android", &plugins)?;
-    if graph.assemblies.is_empty() {
-        return Ok(Vec::new());
+#[derive(Debug, Default)]
+struct BuildCallbacksState {
+    preprocess_count: usize,
+    post_generate_gradle_count: usize,
+    postprocess_count: usize,
+}
+
+impl BuildCallbacksState {
+    fn has_preprocess(&self) -> bool {
+        self.preprocess_count > 0
     }
+    fn has_post_generate_gradle(&self) -> bool {
+        self.post_generate_gradle_count > 0
+    }
+    fn has_postprocess(&self) -> bool {
+        self.postprocess_count > 0
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildCallbacksPrepareResponse {
+    failed: usize,
+    #[serde(default)]
+    errors: Vec<String>,
+    #[serde(default)]
+    preprocess_count: usize,
+    #[serde(default)]
+    post_generate_gradle_count: usize,
+    #[serde(default)]
+    postprocess_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunBuildCallbacksResponse {
+    #[serde(default)]
+    invoked: Vec<String>,
+}
+
+fn ensure_managed_runtime(
+    slot: &mut Option<unbound_host::ManagedRuntime>,
+) -> Result<&unbound_host::ManagedRuntime> {
+    if slot.is_none() {
+        *slot = Some(unbound_host::ManagedRuntime::start()?);
+    }
+    Ok(slot.as_ref().expect("managed runtime initialized"))
+}
+
+const BUILD_CALLBACK_MARKERS: &[&str] = &[
+    "IPreprocessBuildWithReport",
+    "IPreprocessBuild",
+    "IPostGenerateGradleAndroidProject",
+    "IPostprocessBuildWithReport",
+    "IPostprocessBuild",
+    "PostProcessBuild",
+];
+
+fn graph_mentions_build_callbacks(graph: &unbound_project::assemblies::Graph) -> bool {
+    for asm in &graph.assemblies {
+        for src in &asm.sources {
+            if let Ok(content) = fs::read_to_string(&src.file)
+                && BUILD_CALLBACK_MARKERS.iter().any(|m| content.contains(m))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn prepare_editor_build_callbacks(
+    project: &Project,
+    args: &AndroidBuildArgs,
+    runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
+) -> Result<BuildCallbacksState> {
+    if args.no_build_callbacks || (args.skip_scripts && !args.run_build_callbacks) {
+        return Ok(BuildCallbacksState::default());
+    }
+
+    let plugins = unbound_runtime::prepare_plugins(project);
+    let graph =
+        project.script_graph_with_plugins(CompileMode::EditorPlayMode, "Android", &plugins)?;
+    if graph.assemblies.is_empty() {
+        return Ok(BuildCallbacksState::default());
+    }
+
+    if !args.run_build_callbacks && !graph_mentions_build_callbacks(&graph) {
+        return Ok(BuildCallbacksState::default());
+    }
+
     let request = project.compile_request(
         &graph,
-        CompileMode::Player,
-        false,
-        unbound_project::CodeOptimization::Release,
+        CompileMode::EditorPlayMode,
+        true,
+        unbound_project::CodeOptimization::Debug,
     );
     if request.assemblies.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BuildCallbacksState::default());
     }
 
     println!(
-        "Compiling {} managed script assemblies for Android...",
+        "Discovering Editor build callbacks across {} assemblies...",
         request.assemblies.len()
     );
-    let runtime = unbound_host::ManagedRuntime::start()?;
-    let response: unbound_project::compile::CompileResponse = runtime.call("compile", &request)?;
-    if response.failed > 0 {
-        for asm in &response.assemblies {
-            if asm.status == "failed" {
-                for err in &asm.errors {
-                    eprintln!("  [{}] {err}", asm.name);
-                }
-            }
+    let runtime = ensure_managed_runtime(runtime_slot)?;
+    let facade_dir = unbound_project::cache_root()
+        .join("facades")
+        .join(project.version.to_string());
+    let facades: serde_json::Value = runtime.call(
+        "facades",
+        &json!({
+            "unityManagedEngineDir": project.install.managed_engine_dir(),
+            "platformModules": project.install.platform_modules(),
+            "outputDir": facade_dir,
+        }),
+    )?;
+    let prep: BuildCallbacksPrepareResponse = runtime.call(
+        "prepare-build-callbacks",
+        &json!({
+            "compilation": request,
+            "release": project.version.to_string(),
+            "facadeDir": facades["outputDir"],
+        }),
+    )?;
+    if prep.failed > 0 {
+        for err in &prep.errors {
+            eprintln!("  {err}");
         }
         bail!(
-            "{} Android script assembly(s) failed to compile",
-            response.failed
+            "{} Editor assembly(s) failed to compile while preparing build callbacks",
+            prep.failed
         );
     }
 
-    fs::create_dir_all(out_dir)?;
-    let mut packed = Vec::new();
-    for asm in &response.assemblies {
-        if let Some(dll) = &asm.dll
-            && dll.is_file()
-        {
-            let file_name = if asm.name.ends_with(".dll") {
-                asm.name.clone()
-            } else {
-                format!("{}.dll", asm.name)
-            };
-            fs::copy(dll, out_dir.join(&file_name))?;
-            packed.push(format!("managed/{file_name}"));
+    if prep.preprocess_count > 0
+        || prep.post_generate_gradle_count > 0
+        || prep.postprocess_count > 0
+    {
+        println!(
+            "Discovered Editor build callbacks: preprocess={}, post_generate_gradle={}, postprocess={}",
+            prep.preprocess_count, prep.post_generate_gradle_count, prep.postprocess_count
+        );
+    }
+    Ok(BuildCallbacksState {
+        preprocess_count: prep.preprocess_count,
+        post_generate_gradle_count: prep.post_generate_gradle_count,
+        postprocess_count: prep.postprocess_count,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_build_callbacks(
+    runtime: &unbound_host::ManagedRuntime,
+    phase: &str,
+    output_path: &Path,
+    gradle_path: Option<&Path>,
+    release: bool,
+    aab: bool,
+    total_size: u64,
+    elapsed_ms: f64,
+    succeeded: bool,
+) -> Result<Vec<String>> {
+    let resp: RunBuildCallbacksResponse = runtime
+        .call(
+            "run-build-callbacks",
+            &json!({
+                "phase": phase,
+                "outputPath": output_path,
+                "gradlePath": gradle_path,
+                "release": release,
+                "aab": aab,
+                "totalSize": total_size,
+                "elapsedMs": elapsed_ms,
+                "succeeded": succeeded,
+            }),
+        )
+        .with_context(|| format!("invoking Android build callbacks ({phase})"))?;
+    Ok(resp.invoked)
+}
+
+/// Copies NDK's `libc++_shared.so` into `lib_stage/<abi>/` when any native plugin `.so` for that
+/// ABI dynamically depends on `libc++_shared.so` and the project did not already supply it.
+fn stage_ndk_cpp_shared_if_needed(
+    toolchain: &AndroidToolchain,
+    abis: &[AndroidAbi],
+    lib_stage: &Path,
+    plugins: &build_android_gradle::AndroidSdkPlugins,
+) -> Result<()> {
+    let Some(prebuilt_dir) = toolchain.ndk_llvm_bin.parent() else {
+        return Ok(());
+    };
+    let sysroot_lib = prebuilt_dir.join("sysroot/usr/lib");
+    for &abi in abis {
+        let abi_name = abi.android_name();
+        let abi_dir = lib_stage.join(abi_name);
+        if abi_dir.join("libc++_shared.so").is_file() {
+            continue;
+        }
+        let Some(libs) = plugins.native_libs.get(abi_name) else {
+            continue;
+        };
+        let needs_cpp_shared = libs.iter().any(|p| {
+            fs::read(p)
+                .map(|bytes| {
+                    bytes
+                        .windows(b"libc++_shared.so\0".len())
+                        .any(|w| w == b"libc++_shared.so\0")
+                })
+                .unwrap_or(false)
+        });
+        if !needs_cpp_shared {
+            continue;
+        }
+        let candidate = sysroot_lib
+            .join(abi.ndk_sysroot_triple())
+            .join("libc++_shared.so");
+        if candidate.is_file() {
+            fs::create_dir_all(&abi_dir)?;
+            fs::copy(&candidate, abi_dir.join("libc++_shared.so"))?;
         }
     }
+    Ok(())
+}
+
+/// Native libraries from the .NET 10 `linux-bionic-*` runtime pack that are NOT needed when
+/// `libunbound.so` hosts `libcoreclr.so` directly via `coreclr_initialize` (omitting them saves
+/// ~615 KB compressed in every APK).
+const SKIPPED_DOTNET_NATIVE_LIBS: &[&str] = &["libhostfxr.so", "libhostpolicy.so"];
+
+/// Publishes `managed/Unbound.AndroidHost` for `abi`'s .NET `linux-bionic-*` RID with ILLink
+/// trimming, copies the native runtime `.so`s into `abi_lib_dir`, and (when `copy_managed_dlls`
+/// is true) copies the trimmed BCL + `UnityEngine.CoreModule.dll` + `Unbound.AndroidHost.dll`
+/// into `managed_out_dir`.
+fn publish_android_managed_runtime(
+    workspace_root: &Path,
+    abi: AndroidAbi,
+    abi_lib_dir: &Path,
+    managed_out_dir: &Path,
+    copy_managed_dlls: bool,
+) -> Result<Vec<String>> {
+    let csproj = workspace_root.join("managed/Unbound.AndroidHost/Unbound.AndroidHost.csproj");
+    if !csproj.is_file() {
+        bail!(
+            "Unbound.AndroidHost project not found at {}",
+            csproj.display()
+        );
+    }
+
+    let rid = abi.dotnet_rid();
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".cache")))
+        .unwrap_or_else(|| workspace_root.join("target"));
+    let publish_dir = cache_root.join("unbound/android-runtime").join(rid);
+    if publish_dir.exists() {
+        fs::remove_dir_all(&publish_dir)?;
+    }
+    fs::create_dir_all(&publish_dir)?;
+
+    let dotnet = unbound_host::dotnet_sdk_root()
+        .map(|root| root.join(exe("dotnet")))
+        .unwrap_or_else(|_| PathBuf::from(exe("dotnet")));
+
+    println!("Publishing trimmed .NET 10 Android runtime ({rid})...");
+    let mut cmd = Command::new(&dotnet);
+    cmd.current_dir(workspace_root).args([
+        "publish",
+        &csproj.to_string_lossy(),
+        "-c",
+        "Release",
+        "-r",
+        rid,
+        "--self-contained",
+        "true",
+        "-p:UnboundNoStubs=true",
+        "-o",
+        &publish_dir.to_string_lossy(),
+        "--nologo",
+        "-v",
+        "minimal",
+    ]);
+    run_checked(&mut cmd, "dotnet publish Unbound.AndroidHost")?;
+
+    let mut packed_dlls = Vec::new();
+    if copy_managed_dlls {
+        fs::create_dir_all(managed_out_dir)?;
+    }
+
+    for entry in fs::read_dir(&publish_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".so") {
+            if SKIPPED_DOTNET_NATIVE_LIBS.contains(&name) {
+                continue;
+            }
+            fs::copy(&path, abi_lib_dir.join(name))?;
+        } else if copy_managed_dlls && name.ends_with(".dll") {
+            fs::copy(&path, managed_out_dir.join(name))?;
+            packed_dlls.push(format!("managed/{name}"));
+        }
+    }
+
+    if !abi_lib_dir.join("libcoreclr.so").is_file() {
+        bail!(
+            "dotnet publish for {rid} did not produce libcoreclr.so in {}",
+            publish_dir.display()
+        );
+    }
+
+    packed_dlls.sort();
+    Ok(packed_dlls)
+}
+
+fn compile_android_scripts_and_facades(
+    project: &Project,
+    game_out_dir: &Path,
+    facades_out_dir: &Path,
+    runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
+) -> Result<(Vec<PackedAssembly>, Vec<String>)> {
+    let plugins = unbound_runtime::prepare_plugins(project);
+    let graph = project.script_graph_with_plugins(CompileMode::Player, "Android", &plugins)?;
+    let runtime = ensure_managed_runtime(runtime_slot)?;
+
+    // Ensure UnityEngine module facades exist and pack all non-Editor UnityEngine*.dll facades.
+    let mut packed_facades = Vec::new();
+    if let Ok(facades) = unbound_runtime::config::ensure_facades(project, runtime) {
+        fs::create_dir_all(facades_out_dir)?;
+        for entry in fs::read_dir(&facades.output_dir)?.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".dll")
+                && (name.starts_with("UnityEngine") || name == "netstandard.dll")
+                && name != "UnityEngine.CoreModule.dll"
+            {
+                fs::copy(&p, facades_out_dir.join(name))?;
+                packed_facades.push(format!("facades/{name}"));
+            }
+        }
+        packed_facades.sort();
+    }
+
+    let mut packed_assemblies = Vec::new();
+    if !graph.assemblies.is_empty() {
+        let request = project.compile_request(
+            &graph,
+            CompileMode::Player,
+            false,
+            unbound_project::CodeOptimization::Release,
+        );
+        if !request.assemblies.is_empty() {
+            println!(
+                "Compiling {} managed script assemblies for Android...",
+                request.assemblies.len()
+            );
+            let response: unbound_project::compile::CompileResponse =
+                runtime.call("compile", &request)?;
+            if response.failed > 0 {
+                for asm in &response.assemblies {
+                    if asm.status == "failed" {
+                        for err in &asm.errors {
+                            eprintln!("  [{}] {err}", asm.name);
+                        }
+                    }
+                }
+                bail!(
+                    "{} Android script assembly(s) failed to compile",
+                    response.failed
+                );
+            }
+
+            fs::create_dir_all(game_out_dir)?;
+            for asm in &response.assemblies {
+                if let Some(dll) = &asm.dll
+                    && dll.is_file()
+                {
+                    let file_name = if asm.name.ends_with(".dll") {
+                        asm.name.clone()
+                    } else {
+                        format!("{}.dll", asm.name)
+                    };
+                    fs::copy(dll, game_out_dir.join(&file_name))?;
+                    let mut scripts = Vec::new();
+                    if let Some(graph_asm) = graph.assemblies.iter().find(|a| a.name == asm.name) {
+                        for src in &graph_asm.sources {
+                            let Some(stem) = src.file.file_stem().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
+                            let Some(guid) = fs::read_to_string(&meta_path)
+                                .ok()
+                                .and_then(|t| parse_meta_guid(&t))
+                            else {
+                                continue;
+                            };
+                            let class = fs::read_to_string(&src.file).ok().and_then(|text| {
+                                unbound_project::script_class::script_class(&text, stem)
+                            });
+                            let (namespace, class_name) = match class {
+                                Some((ns, name)) => (Some(ns), name),
+                                None => (None, stem.to_string()),
+                            };
+                            scripts.push(PackedScript {
+                                file_name: stem.to_string(),
+                                class_name: Some(class_name),
+                                guid: guid.to_string(),
+                                namespace,
+                            });
+                        }
+                    }
+                    packed_assemblies.push(PackedAssembly {
+                        name: asm.name.clone(),
+                        pack_path: format!("game/{file_name}"),
+                        scripts,
+                    });
+                }
+            }
+        }
+    }
+
     // Also copy Android-compatible precompiled managed plugin DLLs.
     for plugin in &plugins {
         if plugin.compatible_with("Android")
@@ -938,165 +1570,21 @@ fn compile_android_scripts(project: &Project, out_dir: &Path) -> Result<Vec<Stri
                 .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
             && let Some(name) = plugin.file.file_name()
         {
-            fs::copy(&plugin.file, out_dir.join(name))?;
-            packed.push(format!("managed/{}", name.to_string_lossy()));
-        }
-    }
-    packed.sort();
-    packed.dedup();
-    Ok(packed)
-}
-
-fn collect_android_plugins(
-    project: &Project,
-    abis: &[AndroidAbi],
-    aar_extract_root: &Path,
-) -> Result<AndroidPlugins> {
-    let mut out = AndroidPlugins::default();
-    let wanted_abis: BTreeSet<&str> = abis.iter().map(|a| a.android_name()).collect();
-    let android_dir = project.root.join("Assets/Plugins/Android");
-    if !android_dir.is_dir() {
-        return Ok(out);
-    }
-
-    let mut aar_index = 0usize;
-    for entry in WalkDir::new(&android_dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if file_name.ends_with(".meta") || file_name.starts_with('.') {
-            continue;
-        }
-        let rel = path
-            .strip_prefix(&project.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if let Some(plugin) = unbound_project::plugins::native_plugin(path, &rel)
-            && !plugin.compatible_with("Android")
-        {
-            continue;
-        }
-
-        match file_name {
-            "AndroidManifest.xml" => out.manifests.push(path.to_path_buf()),
-            "mainTemplate.gradle" => out.main_template_gradle = Some(path.to_path_buf()),
-            "gradleTemplate.properties" => {
-                out.gradle_template_properties = Some(path.to_path_buf());
-            }
-            "proguard-user.txt" => out.proguard_user = Some(path.to_path_buf()),
-            _ => match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-                "so" => {
-                    let abi = detect_so_abi(path).unwrap_or("arm64-v8a");
-                    if wanted_abis.contains(abi) {
-                        out.native_libs
-                            .entry(abi.to_string())
-                            .or_default()
-                            .push(path.to_path_buf());
-                    }
-                }
-                "jar" => out.jars.push(path.to_path_buf()),
-                "java" => out.java_sources.push(path.to_path_buf()),
-                "aar" => {
-                    let dir = aar_extract_root.join(format!("aar_{aar_index}"));
-                    aar_index += 1;
-                    extract_aar(path, &dir, &wanted_abis, &mut out)?;
-                }
-                _ => {}
-            },
-        }
-    }
-    Ok(out)
-}
-
-fn detect_so_abi(path: &Path) -> Option<&'static str> {
-    for component in path.components() {
-        let s = component.as_os_str().to_str()?;
-        match s {
-            "arm64-v8a" | "ARM64" => return Some("arm64-v8a"),
-            "armeabi-v7a" | "ARMv7" => return Some("armeabi-v7a"),
-            "x86_64" => return Some("x86_64"),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn extract_aar(
-    aar_path: &Path,
-    dest: &Path,
-    wanted_abis: &BTreeSet<&str>,
-    out: &mut AndroidPlugins,
-) -> Result<()> {
-    fs::create_dir_all(dest)?;
-    let file = File::open(aar_path).with_context(|| format!("opening {}", aar_path.display()))?;
-    let mut archive = ZipArchive::new(file)?;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let Some(rel) = entry.enclosed_name() else {
-            continue;
-        };
-        let target = dest.join(&rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&target)?;
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut out_file = File::create(&target)?;
-        std::io::copy(&mut entry, &mut out_file)?;
-    }
-
-    let classes_jar = dest.join("classes.jar");
-    if classes_jar.is_file() {
-        out.jars.push(classes_jar);
-    }
-    let libs_dir = dest.join("libs");
-    if libs_dir.is_dir() {
-        for entry in WalkDir::new(&libs_dir).into_iter().filter_map(|e| e.ok()) {
-            if entry.file_type().is_file()
-                && entry.path().extension().and_then(|e| e.to_str()) == Some("jar")
-            {
-                out.jars.push(entry.path().to_path_buf());
+            fs::create_dir_all(game_out_dir)?;
+            let name_str = name.to_string_lossy().into_owned();
+            fs::copy(&plugin.file, game_out_dir.join(&name_str))?;
+            let asm_name = name_str.trim_end_matches(".dll").to_string();
+            if !packed_assemblies.iter().any(|a| a.name == asm_name) {
+                packed_assemblies.push(PackedAssembly {
+                    name: asm_name,
+                    pack_path: format!("game/{name_str}"),
+                    scripts: Vec::new(),
+                });
             }
         }
     }
-    let jni_dir = dest.join("jni");
-    if jni_dir.is_dir() {
-        for &abi in wanted_abis {
-            let abi_dir = jni_dir.join(abi);
-            if abi_dir.is_dir() {
-                for entry in WalkDir::new(&abi_dir).into_iter().filter_map(|e| e.ok()) {
-                    if entry.file_type().is_file()
-                        && entry.path().extension().and_then(|e| e.to_str()) == Some("so")
-                    {
-                        out.native_libs
-                            .entry(abi.to_string())
-                            .or_default()
-                            .push(entry.path().to_path_buf());
-                    }
-                }
-            }
-        }
-    }
-    if dest.join("res").is_dir() {
-        out.res_dirs.push(dest.join("res"));
-    }
-    if dest.join("assets").is_dir() {
-        out.asset_dirs.push(dest.join("assets"));
-    }
-    if dest.join("AndroidManifest.xml").is_file() {
-        out.manifests.push(dest.join("AndroidManifest.xml"));
-    }
-    Ok(())
+
+    Ok((packed_assemblies, packed_facades))
 }
 
 fn pack_reachable_scenes_and_assets(
@@ -1376,168 +1864,6 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn generate_merged_manifest(
-    package_name: &str,
-    version_name: &str,
-    version_code: i32,
-    min_sdk: u32,
-    target_sdk: u32,
-    screen_orientation: &str,
-    is_game: bool,
-    plugin_manifests: &[PathBuf],
-) -> Result<String> {
-    let mut permissions: BTreeSet<String> = BTreeSet::new();
-    let mut extra_app_entries: Vec<String> = Vec::new();
-
-    for manifest in plugin_manifests {
-        let Ok(text) = fs::read_to_string(manifest) else {
-            continue;
-        };
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("<uses-permission") && trimmed.ends_with("/>") {
-                permissions.insert(trimmed.to_string());
-            } else if (trimmed.starts_with("<meta-data")
-                || trimmed.starts_with("<service")
-                || trimmed.starts_with("<receiver")
-                || trimmed.starts_with("<provider"))
-                && trimmed.ends_with("/>")
-            {
-                extra_app_entries.push(trimmed.to_string());
-            }
-        }
-    }
-
-    let perms_xml: String = permissions
-        .into_iter()
-        .map(|p| format!("    {p}\n"))
-        .collect();
-    let extra_xml: String = extra_app_entries
-        .into_iter()
-        .map(|e| format!("        {e}\n"))
-        .collect();
-    let app_category = if is_game {
-        " android:appCategory=\"game\""
-    } else {
-        ""
-    };
-
-    Ok(format!(
-        r#"<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="{pkg}"
-    android:versionCode="{version_code}"
-    android:versionName="{ver_name}">
-
-    <uses-sdk
-        android:minSdkVersion="{min_sdk}"
-        android:targetSdkVersion="{target_sdk}" />
-    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
-{perms_xml}
-    <application
-        android:label="@string/app_name"
-        android:hasCode="true"
-        android:extractNativeLibs="true"{app_category}>
-        <activity
-            android:name="com.unity3d.player.UnityPlayerActivity"
-            android:exported="true"
-            android:launchMode="singleTask"
-            android:screenOrientation="{screen_orientation}"
-            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|fontScale|layoutDirection|density">
-            <meta-data android:name="android.app.lib_name" android:value="unbound" />
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
-{extra_xml}    </application>
-</manifest>
-"#,
-        pkg = xml_escape(package_name),
-        ver_name = xml_escape(version_name),
-    ))
-}
-
-fn write_unity_player_java_shim(java_root: &Path) -> Result<()> {
-    let pkg_dir = java_root.join("com/unity3d/player");
-    fs::create_dir_all(&pkg_dir)?;
-
-    fs::write(
-        pkg_dir.join("UnityPlayer.java"),
-        r#"package com.unity3d.player;
-
-import android.app.Activity;
-
-/**
- * Compatibility shim matching Unity's Android Java bridge so third-party Android plugins and SDKs
- * accessing com.unity3d.player.UnityPlayer.currentActivity and UnitySendMessage work unmodified.
- */
-public class UnityPlayer {
-    public static volatile Activity currentActivity = null;
-
-    public static void UnitySendMessage(String gameObject, String methodName, String message) {
-        nativeSendMessage(
-            gameObject != null ? gameObject : "",
-            methodName != null ? methodName : "",
-            message != null ? message : ""
-        );
-    }
-
-    private static native void nativeSendMessage(
-        String gameObject,
-        String methodName,
-        String message
-    );
-}
-"#,
-    )?;
-
-    fs::write(
-        pkg_dir.join("UnityPlayerActivity.java"),
-        r#"package com.unity3d.player;
-
-import android.app.Activity;
-import android.app.NativeActivity;
-import android.os.Bundle;
-
-/**
- * Main Android launcher Activity hosting Unbound's native runtime (libunbound.so) while exposing
- * com.unity3d.player.UnityPlayer.currentActivity and registering the Activity ClassLoader via JNI.
- */
-public class UnityPlayerActivity extends NativeActivity {
-    static {
-        System.loadLibrary("unbound");
-    }
-
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        UnityPlayer.currentActivity = this;
-        nativeSetActivity(this, getClassLoader());
-        super.onCreate(savedInstanceState);
-    }
-
-    @Override
-    protected void onResume() {
-        UnityPlayer.currentActivity = this;
-        super.onResume();
-    }
-
-    @Override
-    protected void onDestroy() {
-        if (UnityPlayer.currentActivity == this) {
-            UnityPlayer.currentActivity = null;
-        }
-        super.onDestroy();
-    }
-
-    private static native void nativeSetActivity(Activity activity, ClassLoader classLoader);
-}
-"#,
-    )?;
-    Ok(())
-}
-
 fn compile_java_and_dex(
     toolchain: &AndroidToolchain,
     java_root: &Path,
@@ -1814,90 +2140,6 @@ fn sign_and_verify_apk(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn export_gradle_project(
-    out_dir: &Path,
-    package_name: &str,
-    product_name: &str,
-    version_name: &str,
-    version_code: i32,
-    min_sdk: u32,
-    target_sdk: u32,
-    manifest_path: &Path,
-    res_dir: &Path,
-    java_dir: &Path,
-    lib_dir: &Path,
-    assets_dir: &Path,
-    plugins: &AndroidPlugins,
-) -> Result<()> {
-    let app_main = out_dir.join("app/src/main");
-    fs::create_dir_all(&app_main)?;
-    fs::write(
-        out_dir.join("settings.gradle"),
-        format!("rootProject.name = \"{product_name}\"\ninclude ':app'\n"),
-    )?;
-    if let Some(props) = &plugins.gradle_template_properties {
-        fs::copy(props, out_dir.join("gradle.properties"))?;
-    } else {
-        fs::write(
-            out_dir.join("gradle.properties"),
-            "android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2048m\n",
-        )?;
-    }
-    fs::write(
-        out_dir.join("build.gradle"),
-        "plugins {\n    id 'com.android.application' version '8.7.2' apply false\n}\n",
-    )?;
-    if let Some(tpl) = &plugins.main_template_gradle {
-        fs::copy(tpl, out_dir.join("app/build.gradle"))?;
-    } else {
-        fs::write(
-            out_dir.join("app/build.gradle"),
-            format!(
-                r#"plugins {{
-    id 'com.android.application'
-}}
-
-android {{
-    namespace "{package_name}"
-    compileSdk {target_sdk}
-
-    defaultConfig {{
-        applicationId "{package_name}"
-        minSdk {min_sdk}
-        targetSdk {target_sdk}
-        versionCode {version_code}
-        versionName "{version_name}"
-    }}
-}}
-
-dependencies {{
-    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])
-}}
-"#
-            ),
-        )?;
-    }
-    if let Some(pg) = &plugins.proguard_user {
-        fs::copy(pg, out_dir.join("app/proguard-user.txt"))?;
-    }
-    fs::copy(manifest_path, app_main.join("AndroidManifest.xml"))?;
-    copy_dir_recursive(res_dir, &app_main.join("res"))?;
-    copy_dir_recursive(java_dir, &app_main.join("java"))?;
-    copy_dir_recursive(lib_dir, &app_main.join("jniLibs"))?;
-    copy_dir_recursive(assets_dir, &app_main.join("assets"))?;
-    if !plugins.jars.is_empty() {
-        let libs_out = out_dir.join("app/libs");
-        fs::create_dir_all(&libs_out)?;
-        for jar in &plugins.jars {
-            if let Some(name) = jar.file_name() {
-                fs::copy(jar, libs_out.join(name))?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     if !src.is_dir() {
         return Ok(());
@@ -1939,70 +2181,130 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<()> {
 }
 
 fn print_size_report(
-    apk_path: &Path,
+    artifact_path: &Path,
     native_raw_sizes: &BTreeMap<String, u64>,
     elapsed: std::time::Duration,
+    is_aab: bool,
 ) -> Result<()> {
-    let total_apk = fs::metadata(apk_path)?.len();
-    let file = File::open(apk_path)?;
+    let kind = if is_aab { "AAB" } else { "APK" };
+    let total_bytes = fs::metadata(artifact_path)?.len();
+    let file = File::open(artifact_path)?;
     let mut zip = ZipArchive::new(file)?;
     let mut dex_compressed = 0u64;
     let mut dex_raw = 0u64;
-    let mut lib_compressed = 0u64;
-    let mut managed_compressed = 0u64;
-    let mut managed_raw = 0u64;
+    let mut unbound_so_compressed = 0u64;
+    let mut coreclr_so_compressed = 0u64;
+    let mut coreclr_so_raw = 0u64;
+    let mut plugin_so_compressed = 0u64;
+    let mut plugin_so_raw = 0u64;
+    let mut bcl_compressed = 0u64;
+    let mut bcl_raw = 0u64;
+    let mut ue_compressed = 0u64;
+    let mut ue_raw = 0u64;
+    let mut facades_compressed = 0u64;
+    let mut facades_raw = 0u64;
+    let mut game_compressed = 0u64;
+    let mut game_raw = 0u64;
     let mut assets_compressed = 0u64;
     let mut assets_raw = 0u64;
 
     for i in 0..zip.len() {
         let entry = zip.by_index(i)?;
         let name = entry.name()?;
-        if name.ends_with(".dex") {
+        let norm = name.strip_prefix("base/").unwrap_or(&name);
+        if norm.ends_with(".dex") {
             dex_compressed += entry.compressed_size();
             dex_raw += entry.size();
-        } else if name.starts_with("lib/") {
-            lib_compressed += entry.compressed_size();
-        } else if name.starts_with("assets/unbound/managed/") {
-            managed_compressed += entry.compressed_size();
-            managed_raw += entry.size();
-        } else if name.starts_with("assets/") {
+        } else if norm.starts_with("lib/") {
+            let fname = Path::new(norm)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if fname == "libunbound.so" {
+                unbound_so_compressed += entry.compressed_size();
+            } else if fname == "libcoreclr.so" || fname.starts_with("libSystem.") {
+                coreclr_so_compressed += entry.compressed_size();
+                coreclr_so_raw += entry.size();
+            } else {
+                plugin_so_compressed += entry.compressed_size();
+                plugin_so_raw += entry.size();
+            }
+        } else if norm.starts_with("assets/unbound/managed/") {
+            let fname = Path::new(norm)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if fname == "UnityEngine.CoreModule.dll" || fname == "Unbound.AndroidHost.dll" {
+                ue_compressed += entry.compressed_size();
+                ue_raw += entry.size();
+            } else {
+                bcl_compressed += entry.compressed_size();
+                bcl_raw += entry.size();
+            }
+        } else if norm.starts_with("assets/unbound/facades/") {
+            facades_compressed += entry.compressed_size();
+            facades_raw += entry.size();
+        } else if norm.starts_with("assets/unbound/game/") {
+            game_compressed += entry.compressed_size();
+            game_raw += entry.size();
+        } else if norm.starts_with("assets/") {
             assets_compressed += entry.compressed_size();
             assets_raw += entry.size();
         }
     }
 
     println!(
-        "\nBuilt Android APK in {:.2?}: {}",
+        "\nBuilt Android {kind} in {:.2?}: {}",
         elapsed,
-        apk_path.display()
+        artifact_path.display()
     );
     println!(
-        "  Total APK size:     {:>10} bytes ({:.2} MB)",
-        total_apk,
-        total_apk as f64 / 1_048_576.0
+        "  Total {kind} size:         {:>10} bytes ({:.2} MB)",
+        total_bytes,
+        total_bytes as f64 / 1_048_576.0
     );
     for (abi, raw) in native_raw_sizes {
         println!(
-            "  lib/{abi}/libunbound.so (raw): {:>10} bytes ({:.2} MB)",
-            raw,
+            "  lib/{abi}/libunbound.so:   {:>10} bytes compressed ({:.2} MB raw)",
+            unbound_so_compressed,
             *raw as f64 / 1_048_576.0
         );
     }
     println!(
-        "  Native libs (APK):  {:>10} bytes ({:.2} MB compressed)",
-        lib_compressed,
-        lib_compressed as f64 / 1_048_576.0
+        "  CoreCLR runtime .so:       {:>10} bytes compressed ({:.2} MB raw)",
+        coreclr_so_compressed,
+        coreclr_so_raw as f64 / 1_048_576.0
+    );
+    if plugin_so_raw > 0 {
+        println!(
+            "  Native plugin .so:         {:>10} bytes compressed ({} bytes raw)",
+            plugin_so_compressed, plugin_so_raw
+        );
+    }
+    println!(
+        "  Trimmed .NET 10 BCL:       {:>10} bytes compressed ({:.2} MB raw)",
+        bcl_compressed,
+        bcl_raw as f64 / 1_048_576.0
     );
     println!(
-        "  Managed payload:    {:>10} bytes ({} bytes raw)",
-        managed_compressed, managed_raw
+        "  UnityEngine + AndroidHost: {:>10} bytes compressed ({:.2} MB raw)",
+        ue_compressed,
+        ue_raw as f64 / 1_048_576.0
     );
     println!(
-        "  Packed assets:      {:>10} bytes ({} bytes raw)",
+        "  UnityEngine facades:       {:>10} bytes compressed ({} bytes raw)",
+        facades_compressed, facades_raw
+    );
+    println!(
+        "  Game assemblies:           {:>10} bytes compressed ({} bytes raw)",
+        game_compressed, game_raw
+    );
+    println!(
+        "  Packed scenes & assets:    {:>10} bytes compressed ({} bytes raw)",
         assets_compressed, assets_raw
     );
     println!(
-        "  classes.dex:        {:>10} bytes ({} bytes raw)",
+        "  classes.dex:               {:>10} bytes compressed ({} bytes raw)",
         dex_compressed, dex_raw
     );
     Ok(())

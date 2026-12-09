@@ -6,5 +6,6 @@ license.workspace = true
 description = "Unity low-level native plugin ABI (IUnityInterfaces, IUnityGraphics, IUnityLog, IUnityProfiler)"
 
 [dependencies]
+ash = "0.38"
 tracing.workspace = true
 unbound-graphics.workspace = true

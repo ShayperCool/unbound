@@ -126,14 +126,29 @@ APK (~16–22 MB compressed baseline).
 
 ### Size Budget Table (`arm64-v8a` Minimal Scene APK)
 
-| Component | Unity 6000.0 IL2CPP Baseline (compressed) | Unbound Target Budget (compressed) | Milestone 1 Measured (`arm64-v8a`) |
+| Component | Unity 6000.0 IL2CPP Baseline (compressed) | Unbound Target Budget (compressed) | Milestone 2 Measured (`arm64-v8a`, live CoreCLR) |
 |---|---|---|---|
-| Native engine (`libunity.so` / `libunbound.so`) | ~9–12 MB | 1.5–4.0 MB | **1.64 MB** compressed (3.40 MB stripped raw) |
-| Managed runtime + game (`libil2cpp.so` / trimmed .NET) | ~5–8 MB | 6.0–9.0 MB (with AOT/CoreCLR); <0.2 MB (M1 IL assemblies only) | **1.8 KB** compressed (4.1 KB raw `Assembly-CSharp.dll`, host-compiled IL; AOT/runtime host in M2) |
+| Native engine (`libunity.so` / `libunbound.so`) | ~9–12 MB | 1.5–4.0 MB | **2.03 MB** compressed (4.17 MB stripped raw) |
+| Managed runtime `.so` (`libcoreclr.so` + `libSystem.*.so`, `linux-bionic-arm64`, direct `coreclr_initialize` without `hostfxr`/`hostpolicy`) | Included in `libil2cpp.so` | 2.0–3.0 MB | **2.01 MB** compressed (4.47 MB raw) |
+| Trimmed .NET 10 BCL + `UnityEngine.CoreModule` + `Unbound.AndroidHost` + facades | ~5–8 MB | 6.0–9.0 MB | **7.13 MB** compressed (2.35 MB trimmed BCL + 4.67 MB `UnityEngine`+`AndroidHost` + 0.11 MB facades) |
+| Game assemblies (`Assembly-CSharp.dll`) + native test plugin | Included above | <0.2 MB | **5.6 KB** compressed (8.2 KB IL + 5.0 KB `libtestplugin.so`) |
 | Optional PhysX / NvCloth | Included unless stripped | 0 MB (unused) / ~2.5 MB (opt-in) | **0 MB** (gated out when unused) |
-| Java / DEX (`classes.dex`) | ~0.2–0.5 MB | <0.05 MB | **1.1 KB** compressed (2.0 KB raw, `UnityPlayer` + `UnityPlayerActivity` + plugin) |
-| Packed scenes, shaders & assets | ~0.5–1.5 MB | ~0.2–1.0 MB | **2.8 KB** compressed (7.8 KB raw, 2 scenes + `manifest.json`) |
-| **Total Minimal APK** | **~16–22 MB** | **~10–16 MB (<= Unity)** | **1.66 MB** (1,737,492 bytes signed & zipaligned; leaves 14–20 MB headroom for M2 managed AOT runtime) |
+| Java / DEX (`classes.dex`: `UnityPlayer`, `UnityPlayerActivity`, `ReflectionHelper`) | ~0.2–0.5 MB | <0.05 MB | **4.5 KB** compressed (8.3 KB raw) |
+| Packed scenes & manifest | ~0.5–1.5 MB | ~0.2–1.0 MB | **2.1 KB** compressed (9.9 KB raw) |
+| **Total Minimal APK** | **~16–22 MB** | **~10–16 MB (<= Unity)** | **11.23 MB** (11,779,438 bytes signed & zipaligned; **~5–11 MB smaller than Unity**) |
+
+### Milestone 2 Wired vs Milestone 3 Remaining
+
+- **Wired in M002**:
+  - Embedded .NET 10 `linux-bionic-arm64` CoreCLR (`libcoreclr.so` + trimmed BCL via ILLink) hosted directly in `libunbound.so` via `coreclr_initialize` / `coreclr_execute_assembly` + `[UnmanagedCallersOnly]` lifecycle callbacks.
+  - Full `UnityEngine.CoreModule` + `Assembly-CSharp.dll` `MonoBehaviour` lifecycle (`Awake`, `Start`, `Update`, `LateUpdate`, `OnDestroy`) with `Debug.Log*` routed to Android `logcat`.
+  - End-to-end `AndroidJNI` / `AndroidJavaClass` / `AndroidJavaObject` / `AndroidJavaProxy` / `AndroidApplication` P/Invoke bridge backed by `libunbound.so`'s live `JavaVM*` + `com.unity3d.player.{UnityPlayer,UnityPlayerActivity,ReflectionHelper}`.
+  - Native `.so` plugin loading (`Assets/Plugins/Android/libs/arm64-v8a/*.so`), `UnityPluginLoad(IUnityInterfaces*)`, `IUnityGraphics` (`RENDERER_VULKAN` / `RENDERER_OPENGLES30`), `IUnityGraphicsVulkan`, device event callbacks, and `GL.IssuePluginEvent`.
+  - Real `.unity` scene loading (`unbound-yaml` + `unbound-scene`), `Transform` / `Camera` / `MeshFilter` / `MeshRenderer` 3D lit rendering over `wgpu` Vulkan/GLES with depth buffering and GPU mesh caching.
+- **Remaining for M003**:
+  - Host-side precompiled mobile SPIR-V/WGSL shader packs (`unbound-shaders`) + ASTC/ETC2 texture transcoding + custom material/texture/sprite/UI/Canvas/TextMeshPro rendering via full `FrameBuilder` command stream on `wgpu`.
+  - Android touch/input forwarding into `UnityEngine.Input` / Input System, Android audio backend (Oboe/AAudio), and opt-in PhysX/NvCloth NDK cross-build when scenes reference physics/cloth.
+  - Multi-scene loading, `Resources` / `AssetBundle` APK streaming, and `UnityEngine.CoreModule` trimming (`TrimMode=full`) to push minimal APK size even lower.
 
 ## 4. Asset, Shader, and Texture Packing
 

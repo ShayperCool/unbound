@@ -123,6 +123,14 @@ public static unsafe class Entry
                     ?? throw new ArgumentException("empty prepare-field-coverage request");
                 FieldCoverageHost.Prepare(setup);
                 return "{}";
+            case "prepare-build-callbacks":
+                var cbSetup = JsonSerializer.Deserialize<BuildCallbacksSetup>(body, Json)
+                    ?? throw new ArgumentException("empty prepare-build-callbacks request");
+                return JsonSerializer.Serialize(BuildCallbacksHost.Prepare(cbSetup), Json);
+            case "run-build-callbacks":
+                var cbRun = JsonSerializer.Deserialize<RunBuildCallbacksRequest>(body, Json)
+                    ?? throw new ArgumentException("empty run-build-callbacks request");
+                return JsonSerializer.Serialize(BuildCallbacksHost.Run(cbRun), Json);
             case "realtime-gi-contributors":
                 using (var lighting = JsonDocument.Parse(body.ToArray()))
                     return JsonSerializer.Serialize(UnityEngine.BakedLighting.RealtimeContributors(lighting.RootElement), Json);

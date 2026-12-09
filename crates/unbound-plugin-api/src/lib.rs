@@ -13,6 +13,7 @@
 //! commands) run in the renderer, in stream order.
 mod callbacks;
 mod events;
+pub mod vulkan;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};

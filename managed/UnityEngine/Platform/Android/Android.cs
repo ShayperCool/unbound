@@ -53,11 +53,27 @@ namespace UnityEngine.Android
     [Unbound.EditorFaithful("measured: tests/projects/platform")]
     public static partial class AndroidApplication
     {
-        public static void InvokeOnUIThread(Action action) { }
-        public static void InvokeOnUnityMainThread(Action action) { }
-        internal static IntPtr UnityPlayerRaw => IntPtr.Zero;
-        public static AndroidJavaObject currentContext => null;
-        public static AndroidJavaObject currentActivity => null;
+        public static void InvokeOnUIThread(Action action)
+        {
+            if (!AndroidBridge.IsActive || action == null) return;
+            using var activity = currentActivity;
+            activity?.Call("runOnUiThread", new AndroidJavaRunnable(action));
+        }
+        public static void InvokeOnUnityMainThread(Action action)
+        {
+            if (AndroidBridge.IsActive) AndroidBridge.EnqueueMainThread(action);
+        }
+        internal static IntPtr UnityPlayerRaw => AndroidBridge.IsActive ? AndroidBridge.GetCurrentActivity() : IntPtr.Zero;
+        public static AndroidJavaObject currentContext => currentActivity;
+        public static AndroidJavaObject currentActivity
+        {
+            get
+            {
+                if (!AndroidBridge.IsActive) return null;
+                IntPtr raw = AndroidBridge.GetCurrentActivity();
+                return raw == IntPtr.Zero ? null : new AndroidJavaObject(raw);
+            }
+        }
         public static AndroidJavaObject unityPlayer => null;
         public static AndroidConfiguration currentConfiguration => null;
 #pragma warning disable CS0067 // The configuration never changes in the Editor.
