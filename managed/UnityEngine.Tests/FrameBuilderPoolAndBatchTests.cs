@@ -488,6 +488,7 @@ namespace UnityEngine.Tests
                 }
 
                 // Pool reuses instances and allocates 0 bytes on steady-state rent/return.
+                AllocationMeasurement.EmptyAllocationContext();
                 long allocBefore = GC.GetAllocatedBytesForCurrentThread();
                 for (int i = 0; i < 10; i++)
                 {

@@ -384,7 +384,13 @@ namespace UnityEngine
                 w[r * 8 + 4 + r] = 1F;
             }
             // Row offsets into w; swapping two rows swaps their offsets.
-            Span<int> row = stackalloc int[4] { 0, 8, 16, 24 };
+            // Assign elements directly instead of a constant stackalloc initializer so Debug builds
+            // stay allocation-free (avoiding unoptimized RuntimeHelpers.CreateSpan fallback).
+            Span<int> row = stackalloc int[4];
+            row[0] = 0;
+            row[1] = 8;
+            row[2] = 16;
+            row[3] = 24;
             Span<float> factor = stackalloc float[4];
             for (int column = 0; column < 3; column++)
             {

@@ -60,6 +60,23 @@ namespace Unbound.Tests
         }
 
         [Fact]
+        public void InverseAllocatesZeroBytes()
+        {
+            Matrix4x4 m = Matrix4x4.TRS(Pos, Rot, Scl);
+            Matrix4x4 inv = Matrix4x4.Inverse(m);
+            Near.Equal(Matrix4x4.identity, m * inv, 1e-5f);
+
+            UnityEngine.Tests.AllocationMeasurement.EmptyAllocationContext();
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 16; i++)
+                inv = Matrix4x4.Inverse(m);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+            Assert.Equal(0L, allocated);
+            Near.Equal(Matrix4x4.identity, m * inv, 1e-5f);
+        }
+
+        [Fact]
         public void Inverse3DAffine()
         {
             Matrix4x4 m = Matrix4x4.TRS(Pos, Rot, Scl);
