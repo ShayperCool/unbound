@@ -1,4 +1,5 @@
 //! `unbound`: run a Unity project from its sources.
+mod build_android;
 mod commands;
 mod declarations;
 mod doctor;
@@ -300,6 +301,61 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Build a standalone player package (`android`, ...).
+    Build {
+        #[command(subcommand)]
+        target: BuildCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum BuildCommand {
+    /// Build a standalone Android `.apk` (or export a Gradle project for `.aab`) directly from the
+    /// Unity project.
+    Android {
+        /// The Unity project directory.
+        #[arg(long, short, default_value = ".")]
+        project: PathBuf,
+        /// Output `.apk` (or `.aab`) path.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Target Android ABI(s), repeatable (`arm64-v8a`, `x86_64`, `armeabi-v7a`).
+        #[arg(long = "abi", default_value = "arm64-v8a")]
+        abis: Vec<String>,
+        /// Size-optimized release build (default when `--debug` is not given).
+        #[arg(long, conflicts_with = "debug")]
+        release: bool,
+        /// Unstripped debug build.
+        #[arg(long)]
+        debug: bool,
+        /// Override Android minSdkVersion (default: PlayerSettings or 24).
+        #[arg(long)]
+        min_sdk: Option<u32>,
+        /// Override Android targetSdkVersion (default: PlayerSettings or highest installed).
+        #[arg(long)]
+        target_sdk: Option<u32>,
+        /// Override Android package name (`applicationId`).
+        #[arg(long)]
+        package_name: Option<String>,
+        /// Skip managed C# script compilation (packs scenes, assets, and plugins only).
+        #[arg(long)]
+        skip_scripts: bool,
+        /// Also export a standard Android Gradle project into this directory.
+        #[arg(long)]
+        export_gradle: Option<PathBuf>,
+        /// Keystore file for signing (auto-generates a debug keystore if omitted).
+        #[arg(long)]
+        keystore: Option<PathBuf>,
+        /// Keystore password.
+        #[arg(long)]
+        keystore_pass: Option<String>,
+        /// Key alias inside the keystore.
+        #[arg(long)]
+        key_alias: Option<String>,
+        /// Key password.
+        #[arg(long)]
+        key_pass: Option<String>,
+    },
 }
 
 /// Ends the process after a game ran, without the C library's exit handlers: NVIDIA's driver
@@ -481,5 +537,37 @@ fn main() -> anyhow::Result<()> {
                 unity_args,
             },
         ),
+        Command::Build { target } => match target {
+            BuildCommand::Android {
+                project,
+                out,
+                abis,
+                release,
+                debug,
+                min_sdk,
+                target_sdk,
+                package_name,
+                skip_scripts,
+                export_gradle,
+                keystore,
+                keystore_pass,
+                key_alias,
+                key_pass,
+            } => build_android::build_android(&build_android::AndroidBuildArgs {
+                project,
+                out,
+                abis,
+                release: if debug { false } else { release || !debug },
+                min_sdk,
+                target_sdk,
+                package_name,
+                skip_scripts,
+                export_gradle,
+                keystore,
+                keystore_pass,
+                key_alias,
+                key_pass,
+            }),
+        },
     }
 }
