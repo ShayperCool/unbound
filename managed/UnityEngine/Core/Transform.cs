@@ -461,6 +461,28 @@ namespace UnityEngine
             return false;
         }
 
+        /// <summary>Returns true with the transform's native hierarchy pointer, slot, and current
+        /// world version when backed by a non-fallback native hierarchy.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool TryGetNativeTransformHandle(out TransformHierarchyHeader* header, out uint slot, out int version)
+        {
+            var h = m_Header;
+            if (h != null && m_Slot >= 0
+                && (h->Flags & (TransformHierarchyHeader.HierarchyFlagManagedFallback | TransformHierarchyHeader.HierarchyFlagReleased | TransformHierarchyHeader.HierarchyFlagHasRect)) == 0)
+            {
+                header = h;
+                slot = (uint)m_Slot;
+                version = (h->NodeFlags[m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) == 0
+                    ? h->Versions[m_Slot]
+                    : int.MinValue;
+                return true;
+            }
+            header = null;
+            slot = 0;
+            version = 0;
+            return false;
+        }
+
         /// <summary>Main-thread world matrix read without MainThreadCheck overhead; still drains
         /// pending transform jobs when any are in flight.</summary>
         internal Matrix4x4 LocalToWorldFast

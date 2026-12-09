@@ -230,6 +230,27 @@ namespace Unbound.Runtime
             s_InternWatermark = s_Length;
         }
 
+        internal static uint CurrentStreamEpoch => s_StreamEpoch;
+
+        internal static bool HasActiveScissorOrPendingDrawState =>
+            s_State.Scissor.HasValue || s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal static uint TryGetInternedPropertyId(int propertyId)
+        {
+            EnsureStreamSync();
+            uint[] epochs = s_PropEpoch;
+            if ((uint)propertyId < (uint)epochs.Length && epochs[propertyId] == s_StreamEpoch)
+                return s_PropLocalId[propertyId];
+            return 0u;
+        }
+
+        internal static uint InternPropertyIdForNative(int propertyId)
+        {
+            EnsureStreamSync();
+            return InternPropertyIdFast(propertyId);
+        }
+
         static uint InternPropertyId(int propertyId)
         {
             EnsureStreamSync();
@@ -1735,6 +1756,45 @@ namespace Unbound.Runtime
                 Unsafe.WriteUnaligned(dst + 130, 0u);
             }
             s_Length = pos + totalBytes;
+        }
+
+        /// <summary>Appends pre-encoded native draw commands (DrawOp / DrawIndexRangeOp /
+        /// InstancedBatchOp) directly into the command buffer and updates pending handle tracking.</summary>
+        internal static void AppendNativeDrawBytes(byte* bytes, int length, int drawCommands,
+            ulong* usedMaterials, int usedMatCount, ulong* usedMeshes, int usedMeshCount)
+        {
+            if (length <= 0 || bytes == null) return;
+            s_LastDrawProps = null;
+            if (OnScreen && drawCommands > 0) ScreenWrites += drawCommands;
+            for (int i = 0; i < usedMeshesCountSafe(usedMeshes, usedMeshCount); i++)
+            {
+                ulong mesh = usedMeshes[i];
+                if (mesh != s_LastPendingMesh)
+                {
+                    s_PendingMeshes.Add(mesh);
+                    s_LastPendingMesh = mesh;
+                }
+            }
+            for (int i = 0; i < usedMaterialsCountSafe(usedMaterials, usedMatCount); i++)
+            {
+                ulong mat = usedMaterials[i];
+                if (mat != s_LastPendingMaterial)
+                {
+                    s_PendingMaterials.Add(mat);
+                    s_LastPendingMaterial = mat;
+                }
+            }
+            s_PendingDrawOrDispatch = true;
+            Reserve(length);
+            int pos = s_Length;
+            fixed (byte* dst = &s_Buffer[pos])
+                Buffer.MemoryCopy(bytes, dst, length, length);
+            s_Length = pos + length;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            static int usedMeshesCountSafe(ulong* ptr, int count) => ptr != null ? count : 0;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            static int usedMaterialsCountSafe(ulong* ptr, int count) => ptr != null ? count : 0;
         }
 
         /// <summary>An array's components per element, its length and its floats.</summary>

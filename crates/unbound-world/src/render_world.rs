@@ -153,11 +153,12 @@ pub struct LodGroupTable {
 
 unsafe impl Send for LodGroupTable {}
 
-/// Global native `RenderWorld` holding renderer and LOD tables.
+/// Global native `RenderWorld` holding renderer, LOD, and draw tables.
 #[derive(Default)]
 pub struct RenderWorld {
     pub renderers: RendererTable,
     pub lod_groups: LodGroupTable,
+    pub draw_table: crate::draw_table::DrawTable,
 }
 
 static RENDER_WORLD: Mutex<Option<RenderWorld>> = Mutex::new(None);

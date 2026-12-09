@@ -103,6 +103,40 @@ namespace Unbound.Runtime.Profiling
             s_LastSrpKey = srpKey;
         }
 
+        /// <summary>Applies the pre-aggregated counters and boundary SetPass state of a contiguous
+        /// native-emitted tagged-pass draw segment.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal static void ApplyNativeSegment(long draws, long internalSetPasses, long triangles, long vertices,
+            ulong firstMaterial, int firstPassCount, ulong firstSrpKey,
+            ulong lastMaterial, int lastPassCount, ulong lastSrpKey)
+        {
+            s_NextPasses = 1;
+            s_NextSrpKey = 0;
+            s_NextTriangles = 0;
+            s_NextVertices = 0;
+            s_NextIsInstance = false;
+            s_NextLight = 0;
+            if (firstPassCount <= 0) return;
+            s_Draws += draws;
+            s_Triangles += triangles;
+            s_Vertices += vertices;
+            if (firstPassCount > 1)
+            {
+                s_SetPasses += firstPassCount;
+            }
+            else
+            {
+                bool sameMat = firstMaterial == s_LastMaterial && GfxStream.TaggedPasses == s_LastPass
+                    && (firstSrpKey == 0UL || firstSrpKey == s_LastSrpKey);
+                bool sameSrp = firstSrpKey != 0UL && firstSrpKey == s_LastSrpKey && GfxStream.TaggedPasses == s_LastPass;
+                if (!sameMat && !sameSrp) s_SetPasses++;
+            }
+            s_SetPasses += internalSetPasses;
+            s_LastMaterial = lastMaterial;
+            s_LastPass = lastPassCount > 1 ? SeveralPasses : GfxStream.TaggedPasses;
+            s_LastSrpKey = lastSrpKey;
+        }
+
         /// <summary>A draw command of <paramref name="material"/>'s <paramref name="pass"/>.</summary>
         internal static void Draw(ulong material, int pass)
         {

@@ -5,6 +5,9 @@ use crate::culling::{
     NativeCullingGroupEvent, NativePlane, ShadowCasterBoundsParams, ShadowSplitCullParams,
     SrpCullParams,
 };
+use crate::draw_table::{
+    self, NativeDrawEntry, NativeShadowEmitParams, NativeShadowEmitResult, NativeSortKey,
+};
 use crate::hierarchy::{self, TransformHierarchyHeader};
 use crate::math;
 use crate::particles::{self, ParticleApi};
@@ -16,7 +19,7 @@ use crate::world;
 pub const WORLD_API_VERSION: u32 = 4;
 
 /// Version of [`RenderWorldApi`]; both Rust and managed sides verify this before installing.
-pub const RENDER_WORLD_API_VERSION: u32 = 2;
+pub const RENDER_WORLD_API_VERSION: u32 = 3;
 
 #[repr(C)]
 pub struct WorldApi {
@@ -179,6 +182,36 @@ pub struct RenderWorldApi {
     pub transform_bounds_to_world:
         extern "C" fn(*const f32, *const f32, *const f32, i32, *mut f32, *mut f32),
     pub reset_all: extern "C" fn(),
+
+    // Version 3: Native SoA 3D draw table and direct binary shadow split emitter.
+    pub draw_table_reset: extern "C" fn(u32),
+    pub draw_table_update_material_handle: extern "C" fn(u32, u64),
+    pub draw_table_set_slot: extern "C" fn(
+        u32,
+        u32,
+        u8,
+        *mut TransformHierarchyHeader,
+        u32,
+        i32,
+        *const NativeDrawEntry,
+        u32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut i64,
+    ),
+    pub draw_table_cull_and_emit_shadow_split: extern "C" fn(
+        *const ShadowSplitCullParams,
+        *const NativeShadowEmitParams,
+        *mut NativeShadowEmitResult,
+    ),
+    pub draw_table_sort_and_emit_mixed: extern "C" fn(
+        *const NativeShadowEmitParams,
+        *const NativeSortKey,
+        u32,
+        *mut NativeShadowEmitResult,
+    ),
 }
 
 static RENDER_API: RenderWorldApi = RenderWorldApi {
@@ -207,6 +240,11 @@ static RENDER_API: RenderWorldApi = RenderWorldApi {
     gather_transform_dispatch: rw_gather_transform_dispatch,
     transform_bounds_to_world: rw_transform_bounds_to_world,
     reset_all: rw_reset_all,
+    draw_table_reset: rw_draw_table_reset,
+    draw_table_update_material_handle: rw_draw_table_update_material_handle,
+    draw_table_set_slot: rw_draw_table_set_slot,
+    draw_table_cull_and_emit_shadow_split: rw_draw_table_cull_and_emit_shadow_split,
+    draw_table_sort_and_emit_mixed: rw_draw_table_sort_and_emit_mixed,
 };
 
 static API: WorldApi = WorldApi {
@@ -531,11 +569,17 @@ extern "C" fn rw_renderer_add(
 }
 
 extern "C" fn rw_renderer_remove(slot: u32) {
-    render_world::with_render_world(|rw| rw.renderers.remove(slot));
+    render_world::with_render_world(|rw| {
+        rw.renderers.remove(slot);
+        rw.draw_table.invalidate_slot(slot as usize);
+    });
 }
 
 extern "C" fn rw_renderer_compact() -> u32 {
-    render_world::with_render_world(|rw| rw.renderers.compact())
+    render_world::with_render_world(|rw| {
+        rw.draw_table.clear_all();
+        rw.renderers.compact()
+    })
 }
 
 extern "C" fn rw_renderer_set_transform(
@@ -915,5 +959,104 @@ extern "C" fn rw_reset_all() {
     render_world::with_render_world(|rw| {
         rw.renderers.clear();
         rw.lod_groups.clear();
+        rw.draw_table.clear_all();
     });
+}
+
+extern "C" fn rw_draw_table_reset(stamp: u32) {
+    render_world::with_render_world(|rw| rw.draw_table.reset(stamp));
+}
+
+extern "C" fn rw_draw_table_update_material_handle(material_slot: u32, new_handle: u64) {
+    render_world::with_render_world(|rw| {
+        rw.draw_table
+            .update_material_handle(material_slot, new_handle);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn rw_draw_table_set_slot(
+    slot: u32,
+    stamp: u32,
+    kind: u8,
+    model_header: *mut TransformHierarchyHeader,
+    model_slot: u32,
+    model_version: i32,
+    entries: *const NativeDrawEntry,
+    entry_count: u32,
+    append_keys: i32,
+    range_low: i32,
+    range_high: i32,
+    use_queue: i32,
+    sequence: *mut i64,
+) {
+    let slice = if entries.is_null() || entry_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(entries, entry_count as usize) }
+    };
+    let mut seq = if sequence.is_null() {
+        0
+    } else {
+        unsafe { *sequence }
+    };
+    render_world::with_render_world(|rw| {
+        rw.draw_table.set_slot(
+            slot,
+            stamp,
+            kind,
+            model_header,
+            model_slot,
+            model_version,
+            slice,
+            append_keys != 0,
+            range_low,
+            range_high,
+            use_queue != 0,
+            &mut seq,
+        );
+    });
+    if !sequence.is_null() {
+        unsafe {
+            *sequence = seq;
+        }
+    }
+}
+
+extern "C" fn rw_draw_table_cull_and_emit_shadow_split(
+    cull_params: *const ShadowSplitCullParams,
+    emit_params: *const NativeShadowEmitParams,
+    out_result: *mut NativeShadowEmitResult,
+) {
+    if cull_params.is_null() || emit_params.is_null() || out_result.is_null() {
+        return;
+    }
+    let res = render_world::with_render_world(|rw| unsafe {
+        draw_table::cull_and_emit_shadow_split(rw, &*cull_params, &*emit_params)
+    });
+    unsafe {
+        *out_result = res;
+    }
+}
+
+extern "C" fn rw_draw_table_sort_and_emit_mixed(
+    emit_params: *const NativeShadowEmitParams,
+    fallback_keys: *const NativeSortKey,
+    fallback_key_count: u32,
+    out_result: *mut NativeShadowEmitResult,
+) {
+    if emit_params.is_null() || out_result.is_null() {
+        return;
+    }
+    let fb = if fallback_keys.is_null() || fallback_key_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(fallback_keys, fallback_key_count as usize) }
+    };
+    let res = render_world::with_render_world(|rw| unsafe {
+        draw_table::sort_and_emit_mixed(rw, &*emit_params, fb)
+    });
+    unsafe {
+        *out_result = res;
+    }
 }

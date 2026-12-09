@@ -651,12 +651,16 @@ namespace UnityEngine
 
         internal static void TreeEnabled(Tree tree)
         {
-            s_Trees.TryAdd(tree.m_GameObject, tree);
+            if (s_Trees.TryAdd(tree.m_GameObject, tree)) s_TreeRegistryEpoch++;
         }
 
         internal static void TreeDisabled(Tree tree)
         {
-            if (s_Trees.TryGetValue(tree.m_GameObject, out var known) && ReferenceEquals(known, tree)) s_Trees.Remove(tree.m_GameObject);
+            if (s_Trees.TryGetValue(tree.m_GameObject, out var known) && ReferenceEquals(known, tree))
+            {
+                s_Trees.Remove(tree.m_GameObject);
+                s_TreeRegistryEpoch++;
+            }
             Detach(tree);
         }
 
@@ -1088,7 +1092,10 @@ namespace UnityEngine
         }
 
         internal static bool HasWindTrees => s_Trees.Count > 0;
+        internal static int TreeRegistryEpoch => s_TreeRegistryEpoch;
+        internal static bool IsWindTree(GameObject go) => s_Trees.Count > 0 && go != null && s_Trees.ContainsKey(go);
         internal static bool AnyWind => s_AnyWind;
+        static int s_TreeRegistryEpoch = 1;
         static int s_WindEpoch = 1;
         static Dictionary<int, object> s_ZeroProps;
         static Dictionary<int, object> s_Zero8Props;

@@ -6,6 +6,7 @@
 
 pub mod bvh;
 pub mod culling;
+pub mod draw_table;
 pub mod ffi;
 pub mod hierarchy;
 pub mod math;

@@ -1755,7 +1755,7 @@ namespace Unbound.Runtime
                     && drawing.overrideMaterial == null && drawing.overrideShader == null && tagged == null
                     && allLayers && !splitCull.Excluded && includeDefaultBatchLayer
                     && (drawing.perObjectData & (PerObjectData.LightData | PerObjectData.LightIndices | PerObjectData.Lightmaps | PerObjectData.LightProbe | PerObjectData.LightProbeProxyVolume | PerObjectData.ReflectionProbes | PerObjectData.ReflectionProbeData | PerObjectData.MotionVectors)) == 0
-                    && !SpeedTreeWindSystem.HasWindTrees && !SortingGroup.HasAnyActive && !Trace.RenderDetailOn
+                    && !SortingGroup.HasAnyActive && !Trace.RenderDetailOn
                     && passTags.Count == 1
                     && !(Compat.RenderingMeasured && filtering.excludeMotionVectorObjects)
                     && (sorting.criteria & (SortingCriteria.BackToFront | SortingCriteria.RendererPriority)) == 0
@@ -2402,6 +2402,47 @@ namespace Unbound.Runtime
         static bool s_ShadowCacheAnyTextMesh;
         static float s_ShadowCacheScaleW = -1f;
         static float s_ShadowCacheScaleH = -1f;
+        static int s_ShadowCacheWindEpoch = -1;
+
+        struct CachedDrawTableMaterial
+        {
+            internal Material Material;
+            internal int Version;
+            internal int Queue;
+            internal int PassCount;
+            internal int ShaderId;
+            internal ulong VariantKey;
+            internal ulong Handle;
+            internal bool HasPass;
+            internal bool HasDisabled;
+            internal bool EnableInstancing;
+            internal bool SupportsInstancing;
+        }
+
+        static uint s_NativeDrawTableStamp = 1;
+        static bool s_NativeDrawTablePopulated;
+        static int s_NativeDrawTableEntryCount;
+        static CachedDrawTableMaterial[] s_DrawTableMaterials = new CachedDrawTableMaterial[64];
+        static int s_DrawTableMaterialCount;
+        static readonly Dictionary<Material, uint> s_DrawTableMaterialMap = new Dictionary<Material, uint>(ReferenceEqualityComparer.Instance);
+        static NativeDrawEntry[] s_PopulateEntriesScratch = new NativeDrawEntry[16];
+        static NativeSortKey[] s_FallbackKeysScratch = new NativeSortKey[64];
+        static uint[] s_UncachedSlotsScratch = new uint[64];
+        static uint[] s_FallbackSlotsScratch = new uint[64];
+        static int s_NativeDrawTableLodEpoch = -1;
+        static int s_NativeDrawTablePassGen = -1;
+        static int s_NativeDrawTableMeshVersion = -1;
+        static int s_NativeDrawTableRendererVersion = -1;
+        static int s_NativeDrawTableTexDestroyed = -1;
+        static int s_NativeDrawTableWindEpoch = -1;
+        static int s_NativeDrawTableLastAnyMatVersion = -1;
+        static int s_NativeDrawTableLastTexSync = -1;
+        static string s_NativeDrawTablePipeline;
+        static string s_NativeDrawTableTag;
+        static bool s_NativeDrawTableUseSortLayer;
+        static bool s_NativeDrawTableAnyTextMesh;
+        static float s_NativeDrawTableScaleW = -1f;
+        static float s_NativeDrawTableScaleH = -1f;
 
         /// <summary>Releases all cached shadow slot references immediately (called on domain reload,
         /// asset unload, or when a cached renderer/material/mesh was mutated or destroyed).</summary>
@@ -2420,6 +2461,30 @@ namespace Unbound.Runtime
             s_ShadowCacheMatVersion = -1;
             s_ShadowCacheMeshVersion = -1;
             s_ShadowCacheRendererVersion = -1;
+            s_ShadowCacheWindEpoch = -1;
+            ClearNativeDrawTableCache();
+        }
+
+        static void ClearNativeDrawTableCache()
+        {
+            if (s_DrawTableMaterialCount > 0)
+            {
+                Array.Clear(s_DrawTableMaterials, 0, s_DrawTableMaterialCount);
+                s_DrawTableMaterialCount = 0;
+            }
+            s_DrawTableMaterialMap.Clear();
+            s_NativeDrawTableEntryCount = 0;
+            s_NativeDrawTablePopulated = false;
+            s_NativeDrawTableStamp++;
+            if (s_NativeDrawTableStamp == 0) s_NativeDrawTableStamp = 1;
+            s_NativeDrawTableLodEpoch = -1;
+            s_NativeDrawTableMeshVersion = -1;
+            s_NativeDrawTableRendererVersion = -1;
+            s_NativeDrawTableTexDestroyed = -1;
+            s_NativeDrawTableWindEpoch = -1;
+            s_NativeDrawTableLastAnyMatVersion = -1;
+            s_NativeDrawTableLastTexSync = -1;
+            RenderWorldNative.DrawTableReset(0);
         }
 
         /// <summary>End-of-frame hook: keeps valid static shadow draw entries across frames, while
@@ -2427,13 +2492,46 @@ namespace Unbound.Runtime
         /// edited or destroyed so unloaded assets are never retained past the frame.</summary>
         internal static void EndFrameShadowSlotCache()
         {
-            if (s_ShadowSlotCacheDepth != 0 || !s_ShadowSlotCachePopulated) return;
-            if (s_ShadowCacheRendererVersion != Renderer.s_AnyStateVersion
-                || s_ShadowCacheMatVersion != Material.s_AnyVersion
-                || s_ShadowCacheMeshVersion != Mesh.s_AnyVersion
-                || s_ShadowCacheTexDestroyed != Texture.s_DestroyedEpoch
-                || s_ShadowSlotDrawCount > MaxRetainedShadowSlotDraws)
-                ClearShadowSlotCache();
+            if (s_ShadowSlotCacheDepth != 0) return;
+            if (s_ShadowSlotCachePopulated
+                && (s_ShadowCacheRendererVersion != Renderer.s_AnyStateVersion
+                    || s_ShadowCacheMatVersion != Material.s_AnyVersion
+                    || s_ShadowCacheMeshVersion != Mesh.s_AnyVersion
+                    || s_ShadowCacheTexDestroyed != Texture.s_DestroyedEpoch
+                    || s_ShadowCacheWindEpoch != SpeedTreeWindSystem.TreeRegistryEpoch
+                    || s_ShadowSlotDrawCount > MaxRetainedShadowSlotDraws))
+            {
+                ClearShadowSlotDraws();
+                ClearShadowSlotEntryRefs();
+                s_ShadowSlotCachePopulated = false;
+                s_ShadowCacheStamp++;
+                if (s_ShadowCacheStamp <= 0)
+                {
+                    Array.Clear(s_ShadowSlotCache);
+                    s_ShadowCacheStamp = 1;
+                }
+                s_ShadowCacheMatVersion = -1;
+                s_ShadowCacheMeshVersion = -1;
+                s_ShadowCacheRendererVersion = -1;
+                s_ShadowCacheWindEpoch = -1;
+            }
+            if (s_NativeDrawTablePopulated)
+            {
+                bool drop = s_NativeDrawTableRendererVersion != Renderer.s_AnyStateVersion
+                    || s_NativeDrawTableMeshVersion != Mesh.s_AnyVersion
+                    || s_NativeDrawTableTexDestroyed != Texture.s_DestroyedEpoch
+                    || s_NativeDrawTableWindEpoch != SpeedTreeWindSystem.TreeRegistryEpoch
+                    || s_NativeDrawTableEntryCount > MaxRetainedShadowSlotDraws;
+                if (!drop)
+                {
+                    for (int i = 0; i < s_DrawTableMaterialCount; i++)
+                    {
+                        var m = s_DrawTableMaterials[i].Material;
+                        if (m == null || m.m_Destroyed) { drop = true; break; }
+                    }
+                }
+                if (drop) ClearNativeDrawTableCache();
+            }
         }
 
         static void ClearShadowSlotEntryRefs()
@@ -2464,6 +2562,7 @@ namespace Unbound.Runtime
             int matVersion = Material.s_AnyVersion;
             int meshVersion = Mesh.s_AnyVersion;
             int rendererVersion = Renderer.s_AnyStateVersion;
+            int windEpoch = SpeedTreeWindSystem.TreeRegistryEpoch;
             string pipeline = Shader.s_GlobalRenderPipeline;
             float scaleW = ScalableBufferManager.widthScaleFactor;
             float scaleH = ScalableBufferManager.heightScaleFactor;
@@ -2475,6 +2574,7 @@ namespace Unbound.Runtime
                 && matVersion == s_ShadowCacheMatVersion
                 && meshVersion == s_ShadowCacheMeshVersion
                 && rendererVersion == s_ShadowCacheRendererVersion
+                && windEpoch == s_ShadowCacheWindEpoch
                 && ReferenceEquals(pipeline, s_ShadowCachePipeline)
                 && ReferenceEquals(singleTag, s_ShadowCacheTag)
                 && useSortLayer == s_ShadowCacheUseSortLayer
@@ -2503,6 +2603,7 @@ namespace Unbound.Runtime
                 s_ShadowCacheMatVersion = matVersion;
                 s_ShadowCacheMeshVersion = meshVersion;
                 s_ShadowCacheRendererVersion = rendererVersion;
+                s_ShadowCacheWindEpoch = windEpoch;
                 s_ShadowCachePipeline = pipeline;
                 s_ShadowCacheTag = singleTag;
                 s_ShadowCacheUseSortLayer = useSortLayer;
@@ -2511,6 +2612,891 @@ namespace Unbound.Runtime
                 s_ShadowCacheScaleH = scaleH;
             }
             return s_ShadowCacheStamp;
+        }
+
+        static uint BeginNativeDrawTablePass(bool useSortLayer, bool anyTextMesh, string singleTag)
+        {
+            int lodEpoch = Shader.s_LodEpoch;
+            int passGen = ShaderPassInfo.s_Generation;
+            int meshVersion = Mesh.s_AnyVersion;
+            int rendererVersion = Renderer.s_AnyStateVersion;
+            int texDestroyed = Texture.s_DestroyedEpoch;
+            int windEpoch = SpeedTreeWindSystem.TreeRegistryEpoch;
+            string pipeline = Shader.s_GlobalRenderPipeline;
+            float scaleW = ScalableBufferManager.widthScaleFactor;
+            float scaleH = ScalableBufferManager.heightScaleFactor;
+
+            bool reusable = lodEpoch == s_NativeDrawTableLodEpoch
+                && passGen == s_NativeDrawTablePassGen
+                && meshVersion == s_NativeDrawTableMeshVersion
+                && rendererVersion == s_NativeDrawTableRendererVersion
+                && texDestroyed == s_NativeDrawTableTexDestroyed
+                && windEpoch == s_NativeDrawTableWindEpoch
+                && ReferenceEquals(pipeline, s_NativeDrawTablePipeline)
+                && ReferenceEquals(singleTag, s_NativeDrawTableTag)
+                && useSortLayer == s_NativeDrawTableUseSortLayer
+                && anyTextMesh == s_NativeDrawTableAnyTextMesh
+                && scaleW == s_NativeDrawTableScaleW
+                && scaleH == s_NativeDrawTableScaleH
+                && s_NativeDrawTableEntryCount <= MaxRetainedShadowSlotDraws;
+
+            int anyMatVersion = Material.s_AnyVersion;
+            int texSync = Texture.s_SyncEpoch;
+            if (reusable && (anyMatVersion != s_NativeDrawTableLastAnyMatVersion || texSync != s_NativeDrawTableLastTexSync))
+            {
+                bool texSyncChanged = texSync != s_NativeDrawTableLastTexSync;
+                for (int i = 0; i < s_DrawTableMaterialCount; i++)
+                {
+                    ref var cm = ref s_DrawTableMaterials[i];
+                    var mat = cm.Material;
+                    if (mat == null || mat.m_Destroyed) { reusable = false; break; }
+                    mat.Inherit();
+                    if (mat.m_Version != cm.Version || texSyncChanged)
+                    {
+                        mat.GetSingleTagDrawInfo(singleTag, out int q, out _, out int pc, out ulong vk, out int sid, out bool hd, out bool hp);
+                        bool enInst = mat.enableInstancing;
+                        if (hp != cm.HasPass || hd != cm.HasDisabled || q != cm.Queue || pc != cm.PassCount
+                            || vk != cm.VariantKey || sid != cm.ShaderId || enInst != cm.EnableInstancing)
+                        {
+                            reusable = false;
+                            break;
+                        }
+                        if (hp && !hd)
+                        {
+                            ulong newHandle = mat.SyncFast();
+                            if (newHandle != cm.Handle)
+                            {
+                                cm.Handle = newHandle;
+                                RenderWorldNative.DrawTableUpdateMaterialHandle((uint)i, newHandle);
+                            }
+                        }
+                        cm.Version = mat.m_Version;
+                    }
+                }
+                if (reusable)
+                {
+                    s_NativeDrawTableLastAnyMatVersion = anyMatVersion;
+                    s_NativeDrawTableLastTexSync = texSync;
+                }
+            }
+
+            if (!reusable)
+            {
+                if (s_DrawTableMaterialCount > 0)
+                {
+                    Array.Clear(s_DrawTableMaterials, 0, s_DrawTableMaterialCount);
+                    s_DrawTableMaterialCount = 0;
+                }
+                s_DrawTableMaterialMap.Clear();
+                s_NativeDrawTableEntryCount = 0;
+                s_NativeDrawTableStamp++;
+                if (s_NativeDrawTableStamp == 0)
+                {
+                    RenderWorldNative.DrawTableReset(0);
+                    s_NativeDrawTableStamp = 1;
+                }
+                RenderWorldNative.DrawTableReset(s_NativeDrawTableStamp);
+                s_NativeDrawTableLodEpoch = lodEpoch;
+                s_NativeDrawTablePassGen = passGen;
+                s_NativeDrawTableMeshVersion = meshVersion;
+                s_NativeDrawTableRendererVersion = rendererVersion;
+                s_NativeDrawTableTexDestroyed = texDestroyed;
+                s_NativeDrawTableWindEpoch = windEpoch;
+                s_NativeDrawTablePipeline = pipeline;
+                s_NativeDrawTableTag = singleTag;
+                s_NativeDrawTableUseSortLayer = useSortLayer;
+                s_NativeDrawTableAnyTextMesh = anyTextMesh;
+                s_NativeDrawTableScaleW = scaleW;
+                s_NativeDrawTableScaleH = scaleH;
+                s_NativeDrawTableLastAnyMatVersion = anyMatVersion;
+                s_NativeDrawTableLastTexSync = texSync;
+            }
+            return s_NativeDrawTableStamp;
+        }
+
+        static uint GetOrRegisterDrawTableMaterial(Material mat, string singleTag)
+        {
+            if (s_DrawTableMaterialMap.TryGetValue(mat, out uint matSlot))
+                return matSlot;
+            mat.Inherit();
+            mat.GetSingleTagDrawInfo(singleTag, out int queue, out _, out int passCount, out ulong variantKey, out int shaderId, out bool hasDisabled, out bool hasPass);
+            bool enableInst = mat.enableInstancing;
+            bool supportsInst = enableInst && mat.shader != null && mat.shader.SupportsInstancingFast();
+            ulong handle = hasPass && !hasDisabled ? mat.SyncFast() : 0UL;
+            int idx = s_DrawTableMaterialCount++;
+            if (idx == s_DrawTableMaterials.Length)
+                Array.Resize(ref s_DrawTableMaterials, s_DrawTableMaterials.Length * 2);
+            s_DrawTableMaterials[idx] = new CachedDrawTableMaterial
+            {
+                Material = mat,
+                Version = mat.m_Version,
+                Queue = queue,
+                PassCount = passCount,
+                ShaderId = shaderId,
+                VariantKey = variantKey,
+                Handle = handle,
+                HasPass = hasPass,
+                HasDisabled = hasDisabled,
+                EnableInstancing = enableInst,
+                SupportsInstancing = supportsInst,
+            };
+            matSlot = (uint)idx;
+            s_DrawTableMaterialMap[mat] = matSlot;
+            return matSlot;
+        }
+
+        static unsafe bool TryDrawShadowListNative(CullingData data, in DrawingSettings drawing, in FilteringSettings filtering,
+            in ShadowCasterCulling.SplitCullContext splitCull, List<string> passTags, ShadowObjectsFilter shadowFilter,
+            int shadowLight, int shadowSplit, CameraContext context, CameraContext.RendererListScratch scratch)
+        {
+            uint combinedMask = data.Parameters.cullingMask & (uint)filtering.layerMask;
+            uint renderingLayerMask = filtering.renderingLayerMask;
+            if (combinedMask == 0 || renderingLayerMask == 0) return true;
+
+            var listItems = scratch.Items;
+            var range = filtering.renderQueueRange;
+            int rangeLow = range.lowerBound;
+            int rangeHigh = range.upperBound;
+            var sorting = drawing.sortingSettings;
+            bool useSortLayer = (sorting.criteria & SortingCriteria.SortingLayer) != 0;
+            bool useQueue = (sorting.criteria & SortingCriteria.RenderQueue) != 0;
+            bool optimizeState = (sorting.criteria & SortingCriteria.OptimizeStateChanges) != 0;
+            string singleTag = passTags[0];
+            bool anyTextMesh = TextMesh.HasAnyLive;
+            bool srpBatcherSetPass = GraphicsSettings.useScriptableRenderPipelineBatching
+                && GraphicsSettings.currentRenderPipeline != null;
+            bool allowAutoInstancing = drawing.enableInstancing;
+
+            bool hasNonCanvasSources = false;
+            for (int si = 0; si < Sources.Count; si++)
+            {
+                if (Sources[si] is not CanvasSystem) { hasNonCanvasSources = true; break; }
+            }
+            bool canDirectEmit = data.Queued.Count == 0 && data.Batches.Count == 0 && !hasNonCanvasSources;
+
+            var prevCollecting = s_CollectingList;
+            var prevShadows = s_CollectingShadows;
+            s_CollectingList = range;
+            s_CollectingShadows = true;
+            s_ShadowSlotCacheDepth++;
+            try
+            {
+                Unbound.Runtime.Jobs.JobSystem.SyncTransformJobs();
+                RenderWorldNative.SyncDynamicRenderers(combinedMask, useCullingBounds: true, prepare: true);
+                uint stamp = BeginNativeDrawTablePass(useSortLayer, anyTextMesh, singleTag);
+                int frameCount = Time.frameCount;
+                bool excludeMotionUnmeasured = !Compat.RenderingMeasured && filtering.excludeMotionVectorObjects;
+                var np = new NativeShadowSplitCullParams
+                {
+                    CameraCullingMask = data.Parameters.cullingMask,
+                    FilterLayerMask = (uint)filtering.layerMask,
+                    FilterRenderingLayerMask = renderingLayerMask,
+                    SortingLayerMin = short.MinValue,
+                    SortingLayerMax = short.MaxValue,
+                    AllSortingLayers = 1,
+                    ExcludeMotionObject = excludeMotionUnmeasured ? 1 : 0,
+                    Lod = NativeLodParams.From(data.HasCamera, in data.LodParams),
+                    FrameCount = frameCount,
+                    MarkVisible = 1,
+                    TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
+                    BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
+                    ForceBruteForce = 0,
+                };
+                splitCull.FillNativeParams(ref np);
+
+                uint rlmStrId = GfxStream.TryGetInternedPropertyId(s_RenderingLayerId);
+                var ep = new NativeShadowEmitParams
+                {
+                    Stamp = stamp,
+                    RangeLow = rangeLow,
+                    RangeHigh = rangeHigh,
+                    UseQueue = useQueue ? (byte)1 : (byte)0,
+                    OptimizeState = optimizeState ? (byte)1 : (byte)0,
+                    AllowAutoInstancing = allowAutoInstancing ? (byte)1 : (byte)0,
+                    SrpBatcherSetPass = srpBatcherSetPass ? (byte)1 : (byte)0,
+                    CanDirectEmit = canDirectEmit ? (byte)1 : (byte)0,
+                    DefaultRenderingLayerMask = DefaultRenderingLayerMask,
+                    RenderingLayerStrId = rlmStrId,
+                    SequenceStart = s_Sequence,
+                };
+
+                RenderWorldNative.DrawTableCullAndEmitShadowSplit(in np, in ep, out var res);
+                s_Sequence = res.NextSequence;
+
+                // Pure-native fast exit: 1 FFI call did cull + transform refresh + sort + batch + encode.
+                if (res.EmittedDirect != 0)
+                {
+                    if (res.StreamBytesLen > 0 && res.SegmentCount > 0)
+                    {
+                        GfxStream.PassTags(PassTagArrayFor(passTags));
+                        ref readonly var seg = ref res.SegmentsPtr[0];
+                        GfxStream.AppendNativeDrawBytes(
+                            res.StreamBytesPtr + seg.ByteOffset, (int)seg.ByteLen, (int)seg.DrawCommands,
+                            res.UsedMaterialsPtr, (int)res.UsedMaterialsCount,
+                            res.UsedMeshesPtr, (int)res.UsedMeshesCount);
+                        Unbound.Runtime.Profiling.RenderStats.ApplyNativeSegment(
+                            seg.Draws, seg.InternalSetPasses, seg.Triangles, seg.Vertices,
+                            seg.FirstMaterial, seg.FirstPassCount, seg.FirstSrpKey,
+                            seg.LastMaterial, seg.LastPassCount, seg.LastSrpKey);
+                        s_DrawCount += (int)seg.DrawCommands;
+                        int usedSlots = (int)res.UsedMatSlotsCount;
+                        for (int u = 0; u < usedSlots; u++)
+                        {
+                            ref readonly var cm = ref s_DrawTableMaterials[res.UsedMatSlotsPtr[u]];
+                            if (cm.Material != null && cm.Material.m_Handle == cm.Handle)
+                                cm.Material.MarkProfilerDrawEmitted();
+                        }
+                    }
+                    return true;
+                }
+
+                // Pure-native split that only needs `"unity_RenderingLayer"` interned into GfxStream first.
+                if (res.NeedsRlmStringId != 0)
+                {
+                    GfxStream.PassTags(PassTagArrayFor(passTags));
+                    ep.RenderingLayerStrId = GfxStream.InternPropertyIdForNative(s_RenderingLayerId);
+                    ep.SequenceStart = s_Sequence;
+                    RenderWorldNative.DrawTableSortAndEmitMixed(in ep, ReadOnlySpan<NativeSortKey>.Empty, out res);
+                    if (res.StreamBytesLen > 0 && res.SegmentCount > 0)
+                    {
+                        ref readonly var seg = ref res.SegmentsPtr[0];
+                        GfxStream.AppendNativeDrawBytes(
+                            res.StreamBytesPtr + seg.ByteOffset, (int)seg.ByteLen, (int)seg.DrawCommands,
+                            res.UsedMaterialsPtr, (int)res.UsedMaterialsCount,
+                            res.UsedMeshesPtr, (int)res.UsedMeshesCount);
+                        Unbound.Runtime.Profiling.RenderStats.ApplyNativeSegment(
+                            seg.Draws, seg.InternalSetPasses, seg.Triangles, seg.Vertices,
+                            seg.FirstMaterial, seg.FirstPassCount, seg.FirstSrpKey,
+                            seg.LastMaterial, seg.LastPassCount, seg.LastSrpKey);
+                        s_DrawCount += (int)seg.DrawCommands;
+                        int usedSlots = (int)res.UsedMatSlotsCount;
+                        for (int u = 0; u < usedSlots; u++)
+                        {
+                            ref readonly var cm = ref s_DrawTableMaterials[res.UsedMatSlotsPtr[u]];
+                            if (cm.Material != null && cm.Material.m_Handle == cm.Handle)
+                                cm.Material.MarkProfilerDrawEmitted();
+                        }
+                    }
+                    return true;
+                }
+
+                if (res.VisCount == 0 && canDirectEmit)
+                    return true;
+
+                // Newly visible renderers: snapshot before OnBecameVisible (may re-enter rendering),
+                // deliver callbacks, then fall back to managed collection/emission for this split.
+                if (res.NewlyVisibleCount > 0)
+                {
+                    int visCount = (int)res.VisCount;
+                    int newCount = (int)res.NewlyVisibleCount;
+                    var snapVis = RenderWorldNative.RentRendererList();
+                    var snapNew = RenderWorldNative.RentRendererList();
+                    try
+                    {
+                        for (int i = 0; i < visCount; i++)
+                        {
+                            var r = RenderRegistry.Renderers.SlotAt((int)res.VisPtr[i]);
+                            if (r) snapVis.Add(r);
+                        }
+                        for (int i = 0; i < newCount; i++)
+                        {
+                            var r = RenderRegistry.Renderers.SlotAt((int)res.NewlyVisiblePtr[i]);
+                            if (r) snapNew.Add(r);
+                        }
+                        using (SuspendListFilter())
+                        {
+                            RenderWorldNative.InvalidateDynamicSync();
+                            for (int i = 0; i < snapNew.Count; i++)
+                            {
+                                var r = snapNew[i];
+                                if (r) r.DeliverVisibleFromNative(frameCount);
+                            }
+                        }
+                        Unbound.Runtime.Jobs.JobSystem.SyncTransformJobs();
+                        for (int i = 0; i < snapVis.Count; i++)
+                        {
+                            var r = snapVis[i];
+                            if (r is null || r.m_Destroyed) continue;
+                            r.m_RenderedFrame = frameCount;
+                            try { r.CollectDraws(context, listItems); }
+                            catch (Exception e) { Debug.LogException(e, r); }
+                        }
+                    }
+                    finally
+                    {
+                        RenderWorldNative.ReturnRendererList(snapNew);
+                        RenderWorldNative.ReturnRendererList(snapVis);
+                    }
+                }
+                else
+                {
+                    // Copy uncached and fallback slot lists out of native scratch before populating.
+                    int uncachedCount = (int)res.UncachedCount;
+                    int fallbackCount = (int)res.FallbackCount;
+                    if (uncachedCount > s_UncachedSlotsScratch.Length)
+                        s_UncachedSlotsScratch = new uint[Math.Max(uncachedCount, s_UncachedSlotsScratch.Length * 2)];
+                    if (fallbackCount > s_FallbackSlotsScratch.Length)
+                        s_FallbackSlotsScratch = new uint[Math.Max(fallbackCount, s_FallbackSlotsScratch.Length * 2)];
+                    if (uncachedCount > 0)
+                    {
+                        fixed (uint* dst = s_UncachedSlotsScratch)
+                            Buffer.MemoryCopy(res.UncachedPtr, dst, (long)uncachedCount * sizeof(uint), (long)uncachedCount * sizeof(uint));
+                    }
+                    if (fallbackCount > 0)
+                    {
+                        fixed (uint* dst = s_FallbackSlotsScratch)
+                            Buffer.MemoryCopy(res.FallbackPtr, dst, (long)fallbackCount * sizeof(uint), (long)fallbackCount * sizeof(uint));
+                    }
+
+                    var skinBatch = scratch.PendingShadowSkinBatch;
+                    bool canSkinBatch = SkinningNative.HasBatch;
+                    bool hasWindTrees = SpeedTreeWindSystem.HasWindTrees;
+
+                    for (int i = 0; i < uncachedCount; i++)
+                    {
+                        int slot = (int)s_UncachedSlotsScratch[i];
+                        var r = RenderRegistry.Renderers.SlotAt(slot);
+                        if (r is null || r.m_Destroyed)
+                        {
+                            RenderWorldNative.DrawTableSetSlot((uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
+                                ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ref s_Sequence);
+                            continue;
+                        }
+                        if (canSkinBatch && r is SkinnedMeshRenderer smr && smr.NeedsSkinForCurrentPass)
+                        {
+                            r.m_RenderedFrame = frameCount;
+                            RenderWorldNative.DrawTableSetSlot((uint)slot, stamp, RenderWorldNative.DrawSlotFallback, null, 0, 0,
+                                ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ref s_Sequence);
+                            s_NativeDrawTablePopulated = true;
+                            skinBatch.Add(smr);
+                            continue;
+                        }
+                        PopulateNativeDrawTableSlot(slot, r, stamp, frameCount, singleTag, rangeLow, rangeHigh,
+                            useSortLayer, useQueue, anyTextMesh, hasWindTrees, context, listItems);
+                    }
+
+                    for (int i = 0; i < fallbackCount; i++)
+                    {
+                        var fb = RenderRegistry.Renderers.SlotAt((int)s_FallbackSlotsScratch[i]);
+                        if (fb is null || fb.m_Destroyed) continue;
+                        fb.m_RenderedFrame = frameCount;
+                        if (canSkinBatch && fb is SkinnedMeshRenderer fbSmr && fbSmr.NeedsSkinForCurrentPass)
+                        {
+                            skinBatch.Add(fbSmr);
+                            continue;
+                        }
+                        try { fb.CollectDraws(context, listItems); }
+                        catch (Exception e) { Debug.LogException(e, fb); }
+                    }
+
+                    if (skinBatch.Count > 0)
+                    {
+                        if (skinBatch.Count >= 2)
+                            SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(skinBatch));
+                        for (int i = 0; i < skinBatch.Count; i++)
+                        {
+                            var smr = skinBatch[i];
+                            try { smr.CollectDraws(context, listItems); }
+                            catch (Exception e) { Debug.LogException(e, smr); }
+                        }
+                        skinBatch.Clear();
+                    }
+                }
+            }
+            finally
+            {
+                s_CollectingList = prevCollecting;
+                s_CollectingShadows = prevShadows;
+                s_ShadowSlotCacheDepth--;
+            }
+
+            // Collect queued draws, BatchRendererGroup shadow commands, and non-Canvas sources.
+            var queuedList = data.Queued;
+            for (int qIdx = 0; qIdx < queuedList.Count; qIdx++)
+            {
+                var q = queuedList[qIdx];
+                if (q.Lighting.Cast == ShadowCastingMode.Off) continue;
+                if ((filtering.layerMask & (1 << q.Layer)) == 0) continue;
+                var qBounds = q.WorldBounds ?? WorldBounds(q.Mesh.bounds, q.Matrix);
+                if (!splitCull.Sees(in qBounds, q.Layer, true)) continue;
+                if ((filtering.renderingLayerMask & q.RenderingLayerMask) == 0) continue;
+                if (ProceduralMeshes.IsIndirectQuads(q))
+                {
+                    if (q.Material != null && !OutsideList(q.Material, q.Material.QueueForDraw(), range, passTags)) ProceduralMeshes.RefusesIndirect(MeshTopology.Quads);
+                    continue;
+                }
+                listItems.Add(QueuedItem(context, q));
+            }
+            BatchCulling.CollectShadows(data, filtering, shadowLight, shadowSplit, passTags, listItems, ref s_Sequence, shadowFilter);
+            for (int sIdx = 0; sIdx < Sources.Count; sIdx++)
+            {
+                var source = Sources[sIdx];
+                if (source is CanvasSystem) continue;
+                try { source.CollectCameraDraws(context, listItems); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+
+            // Filter fallback items, pre-sync their materials (so stream flushes happen before RLM interning),
+            // and build their NativeSortKeys for unified native sorting.
+            int fbKeyCount = 0;
+            var fallbackSpan = CollectionsMarshal.AsSpan(listItems);
+            if (fallbackSpan.Length > 0)
+            {
+                if (s_FallbackKeysScratch.Length < fallbackSpan.Length)
+                    s_FallbackKeysScratch = new NativeSortKey[Math.Max(fallbackSpan.Length, s_FallbackKeysScratch.Length * 2)];
+                if (scratch.MaterialHandles.Length < fallbackSpan.Length)
+                    Array.Resize(ref scratch.MaterialHandles, Math.Max(fallbackSpan.Length, scratch.MaterialHandles.Length * 2));
+                Material lastMat = null;
+                int lastShaderId = 0;
+                ulong lastVariantKey = 0UL;
+                ulong lastMatHandle = 0UL;
+                for (int i = 0; i < fallbackSpan.Length; i++)
+                {
+                    ref readonly var it = ref fallbackSpan[i];
+                    if (!it.PreFiltered && LeftOutCore(in it, range, in drawing, motion: false, excludeMotion: false, passTags, scratch))
+                        continue;
+                    uint modeBit = it.Dots.HasValue ? 2u : 0u;
+                    bool mirrored = it.StaticBatchIndexCount > 0 && it.Renderer is MeshRenderer sbMr && sbMr.m_StaticBatchRoot == null
+                        ? false : IsMirrored(in it.Model);
+                    uint stateBits = (mirrored ? 1u : 0u) | modeBit;
+                    var mat = it.Material;
+                    int shaderId = 0;
+                    ulong variantKey;
+                    if (ReferenceEquals(mat, lastMat))
+                    {
+                        shaderId = lastShaderId;
+                        variantKey = lastVariantKey;
+                        scratch.MaterialHandles[i] = lastMatHandle;
+                    }
+                    else
+                    {
+                        lastMat = mat;
+                        int passIdx = ResolveSrpPassIndex(mat, explicitPass: -1, isShadows: true, scratch);
+                        variantKey = lastVariantKey = mat != null ? mat.SrpVariantKeyForPass(passIdx, out shaderId) : 0UL;
+                        lastShaderId = shaderId;
+                        scratch.MaterialHandles[i] = lastMatHandle = mat != null ? mat.Sync(profileDraw: false) : 0UL;
+                    }
+                    ulong highKey = useSortLayer
+                        ? (((ulong)((uint)it.SortingLayer ^ 0x80000000u) << 32) | ((uint)it.SortingOrder ^ 0x80000000u))
+                        : 0UL;
+                    ulong queueShader = ((ulong)((uint)(useQueue ? it.Queue : 0) ^ 0x80000000u) << 32)
+                        | ((uint)shaderId ^ 0x80000000u);
+                    ulong stateMat = ((ulong)stateBits << 32) | ((uint)(mat != null ? mat.GetInstanceID() : 0) ^ 0x80000000u);
+                    s_FallbackKeysScratch[fbKeyCount++] = new NativeSortKey
+                    {
+                        HighKey = highKey,
+                        QueueShader = queueShader,
+                        VariantKey = variantKey,
+                        StateMat = stateMat,
+                        Mesh = it.Mesh,
+                        SubmeshOrIndexStart = it.StaticBatchIndexCount > 0 ? it.StaticBatchIndexStart : (uint)it.Submesh,
+                        Index = ~i,
+                        Sequence = it.Sequence,
+                    };
+                }
+            }
+
+            bool anyFallback = fbKeyCount > 0;
+            uint mixRlmStrId = GfxStream.TryGetInternedPropertyId(s_RenderingLayerId);
+            uint mixStreamEpoch = GfxStream.CurrentStreamEpoch;
+            var mixEp = new NativeShadowEmitParams
+            {
+                Stamp = s_NativeDrawTableStamp,
+                RangeLow = rangeLow,
+                RangeHigh = rangeHigh,
+                UseQueue = useQueue ? (byte)1 : (byte)0,
+                OptimizeState = optimizeState ? (byte)1 : (byte)0,
+                AllowAutoInstancing = allowAutoInstancing ? (byte)1 : (byte)0,
+                SrpBatcherSetPass = srpBatcherSetPass ? (byte)1 : (byte)0,
+                CanDirectEmit = 1,
+                DefaultRenderingLayerMask = DefaultRenderingLayerMask,
+                RenderingLayerStrId = mixRlmStrId,
+                SequenceStart = s_Sequence,
+            };
+
+            RenderWorldNative.DrawTableSortAndEmitMixed(in mixEp, s_FallbackKeysScratch.AsSpan(0, fbKeyCount), out var mixRes);
+            if (mixRes.NeedsRlmStringId != 0)
+            {
+                GfxStream.PassTags(PassTagArrayFor(passTags));
+                mixRlmStrId = GfxStream.InternPropertyIdForNative(s_RenderingLayerId);
+                mixStreamEpoch = GfxStream.CurrentStreamEpoch;
+                mixEp.RenderingLayerStrId = mixRlmStrId;
+                RenderWorldNative.DrawTableSortAndEmitMixed(in mixEp, ReadOnlySpan<NativeSortKey>.Empty, out mixRes);
+            }
+            if (mixRes.SegmentCount == 0) return true;
+
+            GfxStream.PassTags(PassTagArrayFor(passTags));
+            bool checkWindTrees = SpeedTreeWindSystem.HasWindTrees;
+            bool measureDotsCrossFade = Compat.RenderingMeasured;
+            DrawKeywordTracker keywords = anyFallback ? DrawKeywordTracker.Capture() : default;
+            Material lastPassCountMat = null;
+            int lastPassCount = 1;
+            int lastSrpPassIndex = -1;
+            var emitItems = CollectionsMarshal.AsSpan(listItems);
+            bool attachedPendingHandles = false;
+
+            try
+            {
+                int segCount = (int)mixRes.SegmentCount;
+                for (int si = 0; si < segCount; si++)
+                {
+                    ref readonly var seg = ref mixRes.SegmentsPtr[si];
+                    if (seg.FallbackIndex < 0)
+                    {
+                        if (mixRlmStrId != 0 && GfxStream.CurrentStreamEpoch != mixStreamEpoch)
+                        {
+                            mixRlmStrId = GfxStream.InternPropertyIdForNative(s_RenderingLayerId);
+                            mixStreamEpoch = GfxStream.CurrentStreamEpoch;
+                            mixEp.RenderingLayerStrId = mixRlmStrId;
+                            RenderWorldNative.DrawTableSortAndEmitMixed(in mixEp, ReadOnlySpan<NativeSortKey>.Empty, out mixRes);
+                            seg = ref mixRes.SegmentsPtr[si];
+                            attachedPendingHandles = false;
+                        }
+                        if (anyFallback) keywords.Apply(keywords.GlobalBits);
+                        GfxStream.AppendNativeDrawBytes(
+                            mixRes.StreamBytesPtr + seg.ByteOffset, (int)seg.ByteLen, (int)seg.DrawCommands,
+                            attachedPendingHandles ? null : mixRes.UsedMaterialsPtr, attachedPendingHandles ? 0 : (int)mixRes.UsedMaterialsCount,
+                            attachedPendingHandles ? null : mixRes.UsedMeshesPtr, attachedPendingHandles ? 0 : (int)mixRes.UsedMeshesCount);
+                        attachedPendingHandles = true;
+                        Unbound.Runtime.Profiling.RenderStats.ApplyNativeSegment(
+                            seg.Draws, seg.InternalSetPasses, seg.Triangles, seg.Vertices,
+                            seg.FirstMaterial, seg.FirstPassCount, seg.FirstSrpKey,
+                            seg.LastMaterial, seg.LastPassCount, seg.LastSrpKey);
+                        s_DrawCount += (int)seg.DrawCommands;
+                    }
+                    else
+                    {
+                        int fi = seg.FallbackIndex;
+                        ref readonly var item = ref emitItems[fi];
+                        ulong matHandle = scratch.MaterialHandles[fi];
+                        if (HasDisabledTagPass(item.Material, passTags) && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo info)
+                        {
+                            foreach (var p in TaggedPasses(item.Material, info, passTags, includeDisabled: false))
+                                EmitRendererListDraw(in item, item.Material, matHandle, p, lightmaps: false, probes: false, proxyVolumes: false,
+                                    checkReflectionProbes: false, checkWindTrees: checkWindTrees, measureDotsCrossFade: measureDotsCrossFade,
+                                    passes: 1, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: p, ref keywords);
+                            continue;
+                        }
+                        int drawnPasses;
+                        int srpPassIndex;
+                        if (ReferenceEquals(item.Material, lastPassCountMat))
+                        {
+                            drawnPasses = lastPassCount;
+                            srpPassIndex = lastSrpPassIndex;
+                        }
+                        else
+                        {
+                            lastPassCountMat = item.Material;
+                            if (item.Material.shader?.PassInfo is { Found: true } listed)
+                            {
+                                var pm = MatchListPasses(listed, scratch);
+                                drawnPasses = lastPassCount = pm.Count;
+                                srpPassIndex = lastSrpPassIndex = pm.HasAny ? pm.FirstPass : -1;
+                            }
+                            else
+                            {
+                                drawnPasses = lastPassCount = 1;
+                                srpPassIndex = lastSrpPassIndex = -1;
+                            }
+                        }
+                        // Coalesce consecutive fallback instanced Terrain patches (matches DrawRendererList Path 2).
+                        if (item.Setup.HasValue && si + 1 < segCount
+                            && IsInstancedTerrainPatch(in item, item.Material, hasOverride: false, passTags, out var headTr, out var headTp))
+                        {
+                            int maxEnd = Math.Min(segCount, si + GfxStream.MaxGpuInstancesPerBatch);
+                            var models = scratch.InstancedModels;
+                            var tpData = scratch.InstancedTerrainPatchData;
+                            models[0] = item.Model;
+                            tpData[0] = headTp;
+                            long totalTris = item.Triangles;
+                            long totalVerts = item.Vertices;
+                            int batchLen = 1;
+                            for (int sj = si + 1; sj < maxEnd; sj++)
+                            {
+                                int nextFi = mixRes.SegmentsPtr[sj].FallbackIndex;
+                                if (nextFi < 0 || scratch.MaterialHandles[nextFi] != matHandle) break;
+                                ref readonly var next = ref emitItems[nextFi];
+                                if (next.Mesh != item.Mesh || next.Submesh != item.Submesh) break;
+                                if (!ReferenceEquals(next.Renderer, headTr)) break;
+                                if (!IsInstancedTerrainPatch(in next, next.Material, hasOverride: false, passTags, out _, out var nextTp))
+                                    break;
+                                if (next.Model != item.Model) break;
+                                models[batchLen] = next.Model;
+                                tpData[batchLen] = nextTp;
+                                totalTris += next.Triangles;
+                                totalVerts += next.Vertices;
+                                batchLen++;
+                            }
+                            if (batchLen >= 2)
+                            {
+                                EmitRendererListInstancedBatch(in item, item.Material, matHandle, GfxStream.TaggedPasses,
+                                    models.AsSpan(0, batchLen), ReadOnlySpan<Vector4>.Empty, tpData.AsSpan(0, batchLen),
+                                    totalTris, totalVerts, lightmaps: false, probes: false, proxyVolumes: false,
+                                    checkReflectionProbes: false, checkWindTrees: checkWindTrees,
+                                    passes: drawnPasses, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: srpPassIndex, ref keywords);
+                                si += batchLen - 1;
+                                continue;
+                            }
+                        }
+                        // Coalesce consecutive compatible fallback MeshRenderers (e.g. SpeedTree wind trees).
+                        if (allowAutoInstancing && si + 1 < segCount
+                            && CanAutoInstance(in item, item.Material, lightmaps: false, probes: false, hasBakedProbes: false,
+                                checkWindTrees: checkWindTrees, hasOverride: false, passTags,
+                                out var headMr, out _, out var headWind, out bool headWindDrawn, out bool headWindMotion))
+                        {
+                            bool headMirrored = IsMirrored(in item.Model);
+                            uint headRlm = headMr.renderingLayerMask;
+                            int maxEnd = Math.Min(segCount, si + GfxStream.MaxGpuInstancesPerBatch);
+                            int batchLen = 1;
+                            for (int sj = si + 1; sj < maxEnd; sj++)
+                            {
+                                int nextFi = mixRes.SegmentsPtr[sj].FallbackIndex;
+                                if (nextFi < 0 || scratch.MaterialHandles[nextFi] != matHandle) break;
+                                ref readonly var next = ref emitItems[nextFi];
+                                if (next.Mesh != item.Mesh || next.Submesh != item.Submesh) break;
+                                if (!CanAutoInstance(in next, next.Material, lightmaps: false, probes: false, hasBakedProbes: false,
+                                    checkWindTrees: checkWindTrees, hasOverride: false, passTags,
+                                    out var nextMr, out _, out var nextWind, out bool nextWindDrawn, out bool nextWindMotion))
+                                    break;
+                                if (IsMirrored(in next.Model) != headMirrored || nextMr.renderingLayerMask != headRlm) break;
+                                if (checkWindTrees && (!ReferenceEquals(nextWind, headWind) || nextWindDrawn != headWindDrawn || nextWindMotion != headWindMotion)) break;
+                                if (!SameDrawProperties(item.Properties, next.Properties)) break;
+                                batchLen++;
+                            }
+                            if (batchLen >= 2)
+                            {
+                                var models = scratch.InstancedModels;
+                                long totalTris = 0;
+                                long totalVerts = 0;
+                                bool markWind = headWind != null && SpeedTreeWindSystem.AnyWind;
+                                for (int k = 0; k < batchLen; k++)
+                                {
+                                    ref readonly var member = ref emitItems[mixRes.SegmentsPtr[si + k].FallbackIndex];
+                                    if (markWind) SpeedTreeWindSystem.MarkDrawnWithWind(member.Renderer);
+                                    models[k] = member.Model;
+                                    totalTris += member.Triangles;
+                                    totalVerts += member.Vertices;
+                                }
+                                EmitRendererListInstancedBatch(in item, item.Material, matHandle, GfxStream.TaggedPasses,
+                                    models.AsSpan(0, batchLen), ReadOnlySpan<Vector4>.Empty, ReadOnlySpan<Vector4>.Empty,
+                                    totalTris, totalVerts, lightmaps: false, probes: false, proxyVolumes: false,
+                                    checkReflectionProbes: false, checkWindTrees: checkWindTrees,
+                                    passes: drawnPasses, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: srpPassIndex, ref keywords);
+                                si += batchLen - 1;
+                                continue;
+                            }
+                        }
+                        EmitRendererListDraw(in item, item.Material, matHandle, GfxStream.TaggedPasses, lightmaps: false, probes: false, proxyVolumes: false,
+                            checkReflectionProbes: false, checkWindTrees: checkWindTrees, measureDotsCrossFade: measureDotsCrossFade,
+                            passes: drawnPasses, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: srpPassIndex, ref keywords);
+                    }
+                }
+                int usedSlots = (int)mixRes.UsedMatSlotsCount;
+                for (int u = 0; u < usedSlots; u++)
+                {
+                    ref readonly var cm = ref s_DrawTableMaterials[mixRes.UsedMatSlotsPtr[u]];
+                    if (cm.Material != null && cm.Material.m_Handle == cm.Handle)
+                        cm.Material.MarkProfilerDrawEmitted();
+                }
+            }
+            finally
+            {
+                if (anyFallback) keywords.RestoreGlobals();
+            }
+            return true;
+        }
+
+        static unsafe void PopulateNativeDrawTableSlot(int slot, Renderer r, uint stamp, int frameCount,
+            string singleTag, int rangeLow, int rangeHigh, bool useSortLayer, bool useQueue, bool anyTextMesh,
+            bool hasWindTrees, CameraContext context, List<DrawItem> listItems)
+        {
+            r.m_RenderedFrame = frameCount;
+            if (r is MeshRenderer mr
+                && mr.HasNoPropertyBlocks
+                && mr.HasNoVertexStreams
+                && mr.MaskInteraction == SpriteMaskInteraction.None
+                && (!anyTextMesh || TextMesh.Of(mr.m_GameObject) == null)
+                && (!hasWindTrees || !SpeedTreeWindSystem.IsWindTree(mr.m_GameObject)))
+            {
+                var materials = mr.m_Materials;
+                int matCount = materials.Length;
+                if (matCount == 0)
+                {
+                    RenderWorldNative.DrawTableSetSlot((uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
+                        ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ref s_Sequence);
+                    s_NativeDrawTablePopulated = true;
+                    return;
+                }
+                bool allValid = true;
+                for (int mi = 0; mi < matCount; mi++)
+                {
+                    var m = materials[mi];
+                    if (m is null || m.m_Destroyed) { allValid = false; break; }
+                }
+                if (allValid)
+                {
+                    bool usesCombined = mr.UsesCombinedStaticMesh(out var combined);
+                    bool isStaticBatched = usesCombined && mr.m_StaticBatchSubMeshCount > 0;
+                    Mesh mesh = usesCombined ? combined : mr.CachedFilterMesh();
+                    if (mesh == null)
+                    {
+                        RenderWorldNative.DrawTableSetSlot((uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
+                            ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ref s_Sequence);
+                        s_NativeDrawTablePopulated = true;
+                        return;
+                    }
+                    if (!mesh.HasGraphicsBufferSync)
+                    {
+                        TransformHierarchyHeader* modelHeader = null;
+                        uint modelSlot = 0;
+                        int modelVersion = 0;
+                        bool rootlessStatic = false;
+                        bool hasModel = false;
+                        bool mirrored = false;
+                        Matrix4x4 model = default;
+                        bool nativeTransformOk = true;
+
+                        if (usesCombined)
+                        {
+                            var sbRoot = mr.m_StaticBatchRoot;
+                            if (sbRoot == null)
+                            {
+                                rootlessStatic = true;
+                                hasModel = false;
+                                mirrored = false;
+                            }
+                            else
+                            {
+                                hasModel = true;
+                                nativeTransformOk = sbRoot.TryGetNativeTransformHandle(out modelHeader, out modelSlot, out modelVersion);
+                                if (nativeTransformOk)
+                                {
+                                    model = sbRoot.LocalToWorldFast;
+                                    mirrored = IsMirrored(in model);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            hasModel = true;
+                            var modelTransform = mr.m_StaticBatched ? mr.m_StaticBatchRoot : mr.transform;
+                            if (modelTransform != null)
+                            {
+                                nativeTransformOk = modelTransform.TryGetNativeTransformHandle(out modelHeader, out modelSlot, out modelVersion);
+                                if (nativeTransformOk)
+                                {
+                                    model = mr.RenderMatrixFast;
+                                    mirrored = IsMirrored(in model);
+                                }
+                            }
+                            else
+                            {
+                                model = mr.RenderMatrixFast;
+                                mirrored = IsMirrored(in model);
+                            }
+                        }
+
+                        if (nativeTransformOk)
+                        {
+                            if (s_PopulateEntriesScratch.Length < matCount)
+                                s_PopulateEntriesScratch = new NativeDrawEntry[Math.Max(matCount, s_PopulateEntriesScratch.Length * 2)];
+                            int submeshOffset = isStaticBatched ? mr.m_StaticBatchFirstSubMesh : 0;
+                            int submeshLimit = isStaticBatched ? mr.m_StaticBatchSubMeshCount : -1;
+                            int[] staticBatchSubmeshes = isStaticBatched ? mr.m_StaticBatchSubMeshes : null;
+                            int submeshes = Math.Max(1, mesh.subMeshCount);
+                            ulong meshHandle = 0UL;
+                            bool meshPrepared = false;
+                            ulong highKey = 0UL;
+                            int sbRootId = usesCombined && mr.m_StaticBatchRoot != null ? mr.m_StaticBatchRoot.GetInstanceID() : 0;
+                            uint rlm = mr.renderingLayerMask;
+                            uint baseFlags = (hasModel ? RenderWorldNative.DrawEntryFlagHasModel : 0u)
+                                | (mr.m_StaticBatched ? RenderWorldNative.DrawEntryFlagIsStaticBatched : 0u)
+                                | (rootlessStatic ? RenderWorldNative.DrawEntryFlagRootlessStatic : 0u);
+                            int addedCount = 0;
+
+                            for (int mi = 0; mi < matCount; mi++)
+                            {
+                                var mat = materials[mi];
+                                uint matSlot = GetOrRegisterDrawTableMaterial(mat, singleTag);
+                                ref readonly var cm = ref s_DrawTableMaterials[matSlot];
+                                if (!cm.HasPass || cm.HasDisabled) continue;
+                                if (!meshPrepared)
+                                {
+                                    meshPrepared = true;
+                                    meshHandle = mesh.SyncFast();
+                                    if (useSortLayer)
+                                    {
+                                        int sortLayerVal = mr.m_SortingLayerID == 0 ? 0 : SortingLayer.GetLayerValueFromID(mr.m_SortingLayerID);
+                                        highKey = ((ulong)((uint)sortLayerVal ^ 0x80000000u) << 32) | ((uint)mr.m_SortingOrder ^ 0x80000000u);
+                                    }
+                                }
+                                int localSubCount = submeshLimit > 0 ? submeshLimit : submeshes;
+                                int localSub = Math.Min(mi, localSubCount - 1);
+                                int submesh = staticBatchSubmeshes != null && localSub < staticBatchSubmeshes.Length
+                                    ? Math.Min(staticBatchSubmeshes[localSub], submeshes - 1)
+                                    : Math.Min(submeshOffset + localSub, submeshes - 1);
+                                uint sbIndexStart = 0;
+                                uint sbIndexCount = 0;
+                                if (isStaticBatched)
+                                {
+                                    var (idxStart, idxCount, baseV) = mesh.UploadedIndexRange(submesh);
+                                    if (baseV == 0 && idxCount > 0)
+                                    {
+                                        sbIndexStart = idxStart;
+                                        sbIndexCount = idxCount;
+                                    }
+                                }
+                                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, submesh, 1, out long tris, out long verts);
+                                bool keyMirrored = sbIndexCount > 0 && rootlessStatic ? false : mirrored;
+                                uint shaderBits = (uint)cm.ShaderId ^ 0x80000000u;
+                                ulong queueShader = ((ulong)((uint)cm.Queue ^ 0x80000000u) << 32) | shaderBits;
+                                ulong zeroQueueShader = ((ulong)0x80000000u << 32) | shaderBits;
+                                ulong stateMat = ((ulong)(keyMirrored ? 1u : 0u) << 32) | ((uint)mat.GetInstanceID() ^ 0x80000000u);
+                                uint submeshOrIndexStart = sbIndexCount > 0 ? sbIndexStart : (uint)submesh;
+                                uint entryFlags = baseFlags | (cm.SupportsInstancing ? RenderWorldNative.DrawEntryFlagAutoInstancing : 0u);
+
+                                s_PopulateEntriesScratch[addedCount++] = new NativeDrawEntry
+                                {
+                                    MeshHandle = meshHandle,
+                                    MaterialHandle = cm.Handle,
+                                    VariantKey = cm.VariantKey,
+                                    HighKey = highKey,
+                                    QueueShader = queueShader,
+                                    ZeroQueueShader = zeroQueueShader,
+                                    StateMat = stateMat,
+                                    SubmeshOrIndexStart = submeshOrIndexStart,
+                                    Submesh = submesh,
+                                    SbIndexStart = sbIndexStart,
+                                    SbIndexCount = sbIndexCount,
+                                    StaticBatchRootId = sbRootId,
+                                    RenderingLayerMask = rlm,
+                                    Queue = cm.Queue,
+                                    PassCount = cm.PassCount,
+                                    Triangles = tris,
+                                    Vertices = verts,
+                                    Flags = entryFlags,
+                                    MaterialSlot = matSlot,
+                                    Model = hasModel ? model : default,
+                                };
+                            }
+
+                            byte kind = addedCount == 0 ? RenderWorldNative.DrawSlotSkip : RenderWorldNative.DrawSlotNative;
+                            RenderWorldNative.DrawTableSetSlot((uint)slot, stamp, kind, modelHeader, modelSlot, modelVersion,
+                                s_PopulateEntriesScratch.AsSpan(0, addedCount), appendKeys: addedCount > 0,
+                                rangeLow, rangeHigh, useQueue, ref s_Sequence);
+                            s_NativeDrawTableEntryCount += addedCount;
+                            s_NativeDrawTablePopulated = true;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            RenderWorldNative.DrawTableSetSlot((uint)slot, stamp, RenderWorldNative.DrawSlotFallback, null, 0, 0,
+                ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ref s_Sequence);
+            s_NativeDrawTablePopulated = true;
+            try { r.CollectDraws(context, listItems); }
+            catch (Exception e) { Debug.LogException(e, r); }
         }
 
         /// <summary>Zero-DrawItem fast path for native-culled SRP shadow caster lists (for example
@@ -2523,6 +3509,8 @@ namespace Unbound.Runtime
             int shadowLight, int shadowSplit, CameraContext context, CameraContext.RendererListScratch scratch)
         {
             if (!RenderRegistry.Renderers.EnsureNativeSynced()) return false;
+            if (RenderWorldNative.HasDrawTable && s_ShadowSlotCacheDepth == 0 && !GfxStream.HasActiveScissorOrPendingDrawState)
+                return TryDrawShadowListNative(data, in drawing, in filtering, in splitCull, passTags, shadowFilter, shadowLight, shadowSplit, context, scratch);
             uint combinedMask = data.Parameters.cullingMask & (uint)filtering.layerMask;
             uint renderingLayerMask = filtering.renderingLayerMask;
             if (combinedMask == 0 || renderingLayerMask == 0) return true;
@@ -2972,6 +3960,45 @@ namespace Unbound.Runtime
                                     srpPassIndex = lastSrpPassIndex = -1;
                                 }
                             }
+                            if (item.Setup.HasValue && i + 1 < keyCount
+                                && IsInstancedTerrainPatch(in item, item.Material, hasOverride: false, passTags, out var headTr, out var headTp))
+                            {
+                                int maxEnd = Math.Min(keyCount, i + GfxStream.MaxGpuInstancesPerBatch);
+                                var models = scratch.InstancedModels;
+                                var tpData = scratch.InstancedTerrainPatchData;
+                                models[0] = item.Model;
+                                tpData[0] = headTp;
+                                long totalTris = item.Triangles;
+                                long totalVerts = item.Vertices;
+                                int batchLen = 1;
+                                for (int j = i + 1; j < maxEnd; j++)
+                                {
+                                    int nextIdx = okeys[j].Index;
+                                    if (nextIdx >= 0) break;
+                                    ref readonly var next = ref emitItems[~nextIdx];
+                                    if (!ReferenceEquals(next.Material, item.Material) && next.Material.Sync(profileDraw: false) != matHandle) break;
+                                    if (next.Mesh != item.Mesh || next.Submesh != item.Submesh) break;
+                                    if (!ReferenceEquals(next.Renderer, headTr)) break;
+                                    if (!IsInstancedTerrainPatch(in next, next.Material, hasOverride: false, passTags, out _, out var nextTp))
+                                        break;
+                                    if (next.Model != item.Model) break;
+                                    models[batchLen] = next.Model;
+                                    tpData[batchLen] = nextTp;
+                                    totalTris += next.Triangles;
+                                    totalVerts += next.Vertices;
+                                    batchLen++;
+                                }
+                                if (batchLen >= 2)
+                                {
+                                    EmitRendererListInstancedBatch(in item, item.Material, matHandle, GfxStream.TaggedPasses,
+                                        models.AsSpan(0, batchLen), ReadOnlySpan<Vector4>.Empty, tpData.AsSpan(0, batchLen),
+                                        totalTris, totalVerts, lightmaps: false, probes: false, proxyVolumes: false,
+                                        checkReflectionProbes: false, checkWindTrees: checkWindTrees,
+                                        passes: drawnPasses, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: srpPassIndex, ref keywords);
+                                    i += batchLen - 1;
+                                    continue;
+                                }
+                            }
                             EmitRendererListDraw(in item, item.Material, matHandle, GfxStream.TaggedPasses, lightmaps: false, probes: false, proxyVolumes: false,
                                 checkReflectionProbes: false, checkWindTrees: checkWindTrees, measureDotsCrossFade: measureDotsCrossFade,
                                 passes: drawnPasses, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: srpPassIndex, ref keywords);
@@ -3094,7 +4121,8 @@ namespace Unbound.Runtime
                 && mr.HasNoPropertyBlocks
                 && mr.HasNoVertexStreams
                 && mr.MaskInteraction == SpriteMaskInteraction.None
-                && (!anyTextMesh || TextMesh.Of(mr.m_GameObject) == null))
+                && (!anyTextMesh || TextMesh.Of(mr.m_GameObject) == null)
+                && !SpeedTreeWindSystem.IsWindTree(mr.m_GameObject))
             {
                 // Fast in-place matrix refresh when a cached MeshRenderer moved without any
                 // material, mesh, or renderer-state mutation and its transform is still alive.
