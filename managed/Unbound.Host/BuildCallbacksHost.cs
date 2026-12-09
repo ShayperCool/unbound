@@ -30,6 +30,7 @@ internal sealed class BuildCallbacksPrepareResponse
 internal sealed class RunBuildCallbacksRequest
 {
     public string Phase { get; set; } = "";
+    public string Platform { get; set; } = "Android";
     public string OutputPath { get; set; } = "";
     public string? GradlePath { get; set; }
     public bool Release { get; set; } = true;
@@ -103,9 +104,19 @@ internal static class BuildCallbacksHost
         var elapsed = TimeSpan.FromMilliseconds(Math.Max(0, request.ElapsedMs));
         var startedAt = DateTime.UtcNow - elapsed;
 
+        var (platform, platformGroup, fileRole) = request.Platform.ToLowerInvariant() switch
+        {
+            "ios" or "iphone" => (BuildTarget.iOS, BuildTargetGroup.iOS, "XcodeProject"),
+            _ => (
+                BuildTarget.Android,
+                BuildTargetGroup.Android,
+                request.Aab ? "AndroidAppBundle" : "AndroidApk"
+            ),
+        };
+
         var summary = BuildSummary.Create(
-            platform: BuildTarget.Android,
-            platformGroup: BuildTargetGroup.Android,
+            platform: platform,
+            platformGroup: platformGroup,
             outputPath: request.OutputPath,
             options: options,
             result: result,
@@ -116,8 +127,7 @@ internal static class BuildCallbacksHost
         BuildFile[] files = Array.Empty<BuildFile>();
         if (request.Phase == "postprocess" && !string.IsNullOrEmpty(request.OutputPath))
         {
-            string role = request.Aab ? "AndroidAppBundle" : "AndroidApk";
-            files = new[] { new BuildFile(1, request.OutputPath, role, request.TotalSize) };
+            files = new[] { new BuildFile(1, request.OutputPath, fileRole, request.TotalSize) };
         }
 
         var report = BuildReport.Create(summary, files);

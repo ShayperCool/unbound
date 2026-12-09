@@ -9,6 +9,7 @@ name = "unbound"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
 libc = "0.2"
 anyhow.workspace = true
 clap.workspace = true
