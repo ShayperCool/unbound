@@ -13,6 +13,7 @@ using Xunit;
 
 namespace UnityEngine.Tests
 {
+    [Collection(CollectibleContexts.Name)]
     public sealed class XrServicesTests
     {
         sealed class CapturingLogHandler : ILogHandler

@@ -11,6 +11,7 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
+    [Collection(CollectibleContexts.Name)]
     public class EditorTerrainPaintContextTests
     {
         static Terrain MakeTerrain(string name, Vector3 pos, Vector3 size, List<Object> cleanup,

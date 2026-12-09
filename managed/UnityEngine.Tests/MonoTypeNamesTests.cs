@@ -9,6 +9,7 @@ namespace UnityEngine.Tests
 {
     /// <summary>Mono's type names game code reads (tests/projects/typenames); these need the
     /// release's Mono class library from the Hub installation and pass trivially without it.</summary>
+    [Collection(CollectibleContexts.Name)]
     public class MonoTypeNamesTests : IDisposable
     {
         readonly string m_FrameworkDir = Unbound.Runtime.GameDomain.FrameworkDir;

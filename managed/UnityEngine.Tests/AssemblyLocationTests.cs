@@ -12,7 +12,7 @@ namespace UnityEngine.Tests
     /// (tests/projects/compilesetup location.*): game code's calls are redirected to
     /// Unbound.AssemblyFiles, which names the file the game sees (a plugin's own, a script
     /// assembly's Library/ScriptAssemblies link) instead of the image Unbound loaded.</summary>
-    [Collection("EditorState")]
+    [Collection(CollectibleContexts.Name)]
     public sealed class AssemblyLocationTests
     {
         const string Source = @"

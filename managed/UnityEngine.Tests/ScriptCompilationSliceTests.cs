@@ -17,7 +17,7 @@ using PipelineAssemblyFlags = UnityEditor.Compilation.AssemblyFlags;
 
 namespace UnityEngine.Tests
 {
-    [Collection("Serial")]
+    [Collection(CollectibleContexts.Name)]
     public sealed class ScriptCompilationSliceTests
     {
         static int HitsOf(string key)

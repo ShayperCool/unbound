@@ -23,12 +23,12 @@ namespace UnityEngine.Tests
         [MethodImpl(MethodImplOptions.NoInlining)]
         static (double MsPerFrame, double BytesPerFrame) Measure(Action action, int warmup = 5, int iterations = 25)
         {
-            for (int i = 0; i < warmup; i++) action();
             for (int i = 0; i < 2; i++)
             {
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
             }
+            for (int i = 0; i < warmup; i++) action();
             EmptyAllocationContext();
             long allocBefore = GC.GetAllocatedBytesForCurrentThread();
             long start = Stopwatch.GetTimestamp();
@@ -43,6 +43,16 @@ namespace UnityEngine.Tests
         [MethodImpl(MethodImplOptions.NoInlining)]
         static long MeasureAllocations(Action action)
         {
+            // Finish pending collections and finalizers before warming so any unloaded
+            // collectible load context flushes CoreCLR's shared type-cast cache ahead of
+            // warmup rather than inside EmptyAllocationContext() right before measurement.
+            for (int i = 0; i < 2; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+            action();
+            action();
             EmptyAllocationContext();
             long before = GC.GetAllocatedBytesForCurrentThread();
             action();
@@ -526,6 +536,9 @@ namespace UnityEngine.Tests
                     }
                 });
                 Assert.Equal(0L, alloc);
+                byte[] control = null;
+                Assert.True(MeasureAllocations(() => control = new byte[64]) >= 64);
+                GC.KeepAlive(control);
             }
             finally
             {

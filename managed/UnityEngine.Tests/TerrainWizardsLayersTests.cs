@@ -13,7 +13,7 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
-    [Collection("Serial")]
+    [Collection(CollectibleContexts.Name)]
     public sealed class TerrainWizardsLayersTests : IDisposable
     {
         readonly List<Object> m_Created = new();

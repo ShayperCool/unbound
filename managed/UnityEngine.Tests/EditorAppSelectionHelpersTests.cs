@@ -16,7 +16,7 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
-    [Collection("Serial")]
+    [Collection(CollectibleContexts.Name)]
     public class EditorAppSelectionHelpersTests
     {
         const BindingFlags k_AnyStatic = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;

@@ -14,7 +14,7 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
-    [Collection("Serial")]
+    [Collection(CollectibleContexts.Name)]
     public sealed class EditorTerrainToolsStaticTests : IDisposable
     {
         readonly List<Object> m_Created = new List<Object>();

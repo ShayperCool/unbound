@@ -16,7 +16,7 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
-    [Collection("Serial")]
+    [Collection(CollectibleContexts.Name)]
     public class EditorToolsManagerTests
     {
         static int StubHits(string member) =>

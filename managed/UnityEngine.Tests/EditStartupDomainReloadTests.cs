@@ -15,6 +15,7 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
+    [Collection(CollectibleContexts.Name)]
     public class EditStartupDomainReloadTests
     {
         [Fact]
