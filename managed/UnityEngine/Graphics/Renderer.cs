@@ -149,8 +149,10 @@ namespace UnityEngine
             if (m_BlockMaterials != null)
                 foreach (var b in m_BlockMaterials) if (b.Drawn) Destroy(b.Drawn);
             m_BlockMaterials = null;
-            if (this is MeshRenderer mr) mr.m_FastShadowCache = default;
+            s_AnyStateVersion++;
         }
+
+        internal static int s_AnyStateVersion;
 
         public bool isVisible { get { MainThreadCheck.Check("get_isVisible"); return m_IsVisible; } }
 
@@ -158,6 +160,7 @@ namespace UnityEngine
         /// its type.</summary>
         internal void Dirty()
         {
+            s_AnyStateVersion++;
             ObjectDispatch.Changed(this);
             if (m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(this);
         }
@@ -1068,6 +1071,7 @@ namespace UnityEngine
         /// <summary>The renderer draws the filter's mesh: a change of the mesh is the renderer's.</summary>
         void RendererChanged()
         {
+            Renderer.s_AnyStateVersion++;
             if (m_Mesh != null) m_Mesh.m_UsedByMeshFilter = true;
             if (m_GameObject != null && m_GameObject.GetComponent<MeshRenderer>() is MeshRenderer renderer)
             {
@@ -1187,53 +1191,6 @@ namespace UnityEngine
 
         internal bool HasNoVertexStreams => m_AdditionalVertexStreams == null && m_EnlightenVertexStream == null && m_StreamedMesh == null;
 
-        /// <summary>Per-frame cache for single-material plain MeshRenderer shadow caster draws shared
-        /// across multiple shadow splits in the same frame (for example 50+ local-light shadow maps).
-        /// Every entry is validated against frame, dynamic/transform/LOD/pass/texture epochs and
-        /// material/mesh versions before reuse.</summary>
-        internal struct FastShadowCacheEntry
-        {
-            internal int Frame;
-            internal int DynamicSyncEpoch;
-            internal ulong TransformEpoch;
-            internal int LodEpoch;
-            internal int PassInfoGen;
-            internal int TexSyncEpoch;
-            internal int TexDestroyedEpoch;
-            internal string Pipeline;
-            internal string Tag;
-            internal Material Material;
-            internal int MaterialVersion;
-            internal Mesh Mesh;
-            internal int MeshSyncVersion;
-            internal ulong MeshHandle;
-            internal ulong MaterialHandle;
-            internal Transform StaticBatchRoot;
-            internal int Submesh;
-            internal int PassCount;
-            internal int Queue;
-            internal int ShaderId;
-            internal int MaterialId;
-            internal ulong VariantKey;
-            internal uint SbIndexStart;
-            internal uint SbIndexCount;
-            internal uint RenderingLayerMask;
-            internal int SortingLayerID;
-            internal int SortingLayerVal;
-            internal int SortingOrder;
-            internal long Triangles;
-            internal long Vertices;
-            internal bool HasPass;
-            internal bool HasDisabled;
-            internal bool HasModel;
-            internal bool KeyMirrored;
-            internal bool IsStaticBatched;
-            internal bool HasSortLayerVal;
-            internal Matrix4x4 Model;
-        }
-
-        internal FastShadowCacheEntry m_FastShadowCache;
-
         /// <summary>The mesh with the additional vertex streams' channels over its own, and the
         /// realtime lightmap UVs of <see cref="enlightenVertexStream"/> over those.</summary>
         Mesh Streamed(Mesh mesh)
@@ -1310,7 +1267,7 @@ namespace UnityEngine
             m_MeshFilterCached = false;
             m_NativeMeshRef = null;
             m_NativeMeshBoundsVersion = -1;
-            m_FastShadowCache = default;
+            s_AnyStateVersion++;
         }
 
         internal Mesh CachedFilterMesh()

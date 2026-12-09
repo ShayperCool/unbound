@@ -24,6 +24,7 @@ namespace UnityEngine
         internal int m_BoundsVersion;
         internal bool m_UsedByMeshFilter;
         internal ulong m_Handle;
+        internal static int s_AnyVersion;
         internal bool m_Dirty = true;
         /// <summary>How many times changes were sent: what a mesh made from this one checks.</summary>
         internal int m_SyncVersion;
@@ -226,7 +227,7 @@ namespace UnityEngine
                 m_HasStreamedSubMeshCounts = false;
                 for (int i = 0; i < m_SubMeshes.Count; i++) m_SubMeshes[i].StreamIndexCount = -1;
             }
-            m_Dirty = true; m_GraphicsBuffersDirty = true;
+            m_Dirty = true; m_GraphicsBuffersDirty = true; s_AnyVersion++;
             m_GraphicsVerticesDirty |= vertices; m_GraphicsDirtyIndices |= indices;
             if (vertices) m_DeformVersion++;
             if (!m_LoadingModel) ObjectDispatch.Changed(this);
@@ -1947,6 +1948,7 @@ namespace UnityEngine
             m_StreamVertexCount = streaming ? vertexCount : -1;
             m_StreamIndexCount = streaming ? indexCount : -1;
             m_Dirty = true;
+            s_AnyVersion++;
         }
 
         /// <summary>Writes UI Toolkit panel geometry (positions, colors, 8 UV4 channels, and one
@@ -2040,6 +2042,7 @@ namespace UnityEngine
             m_PositionsVersion++;
             m_IndicesVersion++;
             m_Dirty = true;
+            s_AnyVersion++;
             m_GraphicsBuffersDirty = true;
             m_GraphicsVerticesDirty = true;
             m_GraphicsDirtyIndices = true;
@@ -2051,11 +2054,6 @@ namespace UnityEngine
         const int MaxRetainedUploadSubmeshes = 64;
         [ThreadStatic] internal static uint[] s_UploadIndices;
         [ThreadStatic] static SubMeshPacket[] s_UploadSubmeshes;
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        internal bool IsFastSynced(int expectedSyncVersion) =>
-            !m_Dirty && m_Handle != 0 && m_SyncVersion == expectedSyncVersion
-            && m_GraphicsVertexBuffers == null && m_GraphicsSources == null && !m_GraphicsBindingDirty;
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal ulong SyncFast() =>

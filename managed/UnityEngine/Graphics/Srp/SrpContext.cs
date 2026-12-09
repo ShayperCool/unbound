@@ -2315,6 +2315,7 @@ namespace Unbound.Runtime
             }
             s_Results.Clear();
             RendererLists.EndFrame();
+            FrameBuilder.EndFrameShadowSlotCache();
         }
 
         /// <summary>Clears culling results and scratch light/probe lists during Edit-startup domain
