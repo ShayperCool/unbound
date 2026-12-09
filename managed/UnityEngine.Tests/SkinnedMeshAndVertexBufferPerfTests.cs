@@ -725,7 +725,7 @@ namespace UnityEngine.Tests
                 // 1. Animated skinning (50 rigs x 2,000 verts = 100,000 verts/frame).
                 EmptyAllocationContext();
                 long animAllocBefore = GC.GetAllocatedBytesForCurrentThread();
-                var swAnim = Stopwatch.StartNew();
+                long animStart = Stopwatch.GetTimestamp();
                 for (int f = 0; f < frames; f++)
                 {
                     SkinnedMeshTests.NextSkinningFrame();
@@ -736,36 +736,36 @@ namespace UnityEngine.Tests
                         renderers[r].DrawGeometry(out _);
                     }
                 }
-                swAnim.Stop();
+                double animMs = Stopwatch.GetElapsedTime(animStart).TotalMilliseconds;
                 long animAlloc = GC.GetAllocatedBytesForCurrentThread() - animAllocBefore;
 
                 // 2. Static skinning (50 rigs x 2,000 verts, unchanged pose).
                 EmptyAllocationContext();
                 long staticAllocBefore = GC.GetAllocatedBytesForCurrentThread();
-                var swStatic = Stopwatch.StartNew();
+                long staticStart = Stopwatch.GetTimestamp();
                 for (int f = 0; f < frames; f++)
                 {
                     SkinnedMeshTests.NextSkinningFrame();
                     for (int r = 0; r < rigCount; r++) renderers[r].DrawGeometry(out _);
                 }
-                swStatic.Stop();
+                double staticMs = Stopwatch.GetElapsedTime(staticStart).TotalMilliseconds;
                 long staticAlloc = GC.GetAllocatedBytesForCurrentThread() - staticAllocBefore;
 
                 // 3. Raw SetVertexBufferData from NativeArray (50 uploads x 2,000 interleaved verts/frame).
                 EmptyAllocationContext();
                 long uploadAllocBefore = GC.GetAllocatedBytesForCurrentThread();
-                var swUpload = Stopwatch.StartNew();
+                long uploadStart = Stopwatch.GetTimestamp();
                 for (int f = 0; f < frames; f++)
                     for (int r = 0; r < rigCount; r++)
                         rawMesh.SetVertexBufferData(nativeVerts, 0, 0, vertsPerRig, 0);
-                swUpload.Stop();
+                double uploadMs = Stopwatch.GetElapsedTime(uploadStart).TotalMilliseconds;
                 long uploadAlloc = GC.GetAllocatedBytesForCurrentThread() - uploadAllocBefore;
 
                 m_Output.WriteLine(
                     $"Synthetic (50x2000 verts, {frames}f): " +
-                    $"animatedSkin={swAnim.Elapsed.TotalMilliseconds / frames:F3} ms/f ({animAlloc} B), " +
-                    $"staticSkin={swStatic.Elapsed.TotalMilliseconds / frames:F3} ms/f ({staticAlloc} B), " +
-                    $"rawUpload={swUpload.Elapsed.TotalMilliseconds / frames:F3} ms/f ({uploadAlloc} B)");
+                    $"animatedSkin={animMs / frames:F3} ms/f ({animAlloc} B), " +
+                    $"staticSkin={staticMs / frames:F3} ms/f ({staticAlloc} B), " +
+                    $"rawUpload={uploadMs / frames:F3} ms/f ({uploadAlloc} B)");
 
                 Assert.Equal(0L, animAlloc);
                 Assert.Equal(0L, staticAlloc);

@@ -2079,9 +2079,6 @@ public class DomainAnimatedBehaviour : MonoBehaviour
                 (engineClip, domainGo, materialEditor, progressId) = SeedAnimationClipAndCachesInDomain1(
                     asmName, scriptClipGuid, controllerGuid, engineClipGuid, pptrClipGuid, eventClipGuid, material);
 
-                Assert.NotEqual(0u, AudioFilters.ListenerPlan);
-                Assert.NotNull(materialEditor.customShaderGUI);
-
                 bool collected = EditStartupDomainReload.Reload();
 
                 Assert.True(collected);
@@ -2208,6 +2205,11 @@ public class DomainAnimatedBehaviour : MonoBehaviour
             EditorGUI.EnumOptions(enumType, false, enumData);
             PrefabContents.ComponentCopySupport(behaviourType);
             int progressId = (int)behaviourType.GetMethod("RegisterProgress", BindingFlags.Public | BindingFlags.Static).Invoke(null, null);
+
+            // Assert pre-reload domain state inside this NoInlining helper so Debug JIT
+            // does not root materialEditor.customShaderGUI in the caller's stack frame across Reload().
+            Assert.NotEqual(0u, AudioFilters.ListenerPlan);
+            Assert.NotNull(materialEditor.customShaderGUI);
 
             return (engineClip, domainGo, materialEditor, progressId);
         }

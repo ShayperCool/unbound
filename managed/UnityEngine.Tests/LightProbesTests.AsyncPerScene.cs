@@ -563,6 +563,10 @@ namespace Unbound.Tests
             SceneManager.activeSceneChanged += onActive;
             try
             {
+                // Clear any pending scene operations left by earlier tests so ProcessPending()
+                // only integrates this test's UnloadSceneAsync without hitting the frame budget
+                // or emitting unrelated sceneUnloaded callbacks.
+                SceneManagerInternal.ResetPending();
                 LightmapSettings.Reset();
                 var mainScene = scenes.Loaded("Main", UniqueScenePath());
                 var extraScene = scenes.Loaded("Extra", UniqueScenePath());
@@ -638,6 +642,10 @@ namespace Unbound.Tests
             LightProbes.tetrahedralizationCompleted += onDone;
             try
             {
+                // Clear any pending scene operations left by earlier tests so ProcessPending()
+                // integrates op1/op2 within a single pass instead of exhausting the frame time
+                // limit on stale queued unloads.
+                SceneManagerInternal.ResetPending();
                 LightmapSettings.Reset();
                 var mainScene = scenes.Loaded("Main", UniqueScenePath());
                 var extraScene = scenes.Loaded("Extra", UniqueScenePath());
@@ -718,6 +726,7 @@ namespace Unbound.Tests
             SceneManager.activeSceneChanged += onActive;
             try
             {
+                SceneManagerInternal.ResetPending();
                 LightmapSettings.Reset();
                 var mainScene = scenes.Loaded("Main", UniqueScenePath());
                 var extraScene = scenes.Loaded("Extra", UniqueScenePath());
@@ -755,6 +764,7 @@ namespace Unbound.Tests
             using var scenes = new Scenes();
             try
             {
+                SceneManagerInternal.ResetPending();
                 LightmapSettings.Reset();
                 var mainScene = scenes.Loaded("Main", UniqueScenePath());
                 var main = Tetrahedralized(MainBox, 1f);
