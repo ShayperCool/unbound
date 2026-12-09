@@ -267,6 +267,21 @@ cargo build --release --locked -p unbound   # also builds the managed engine int
 target/release/unbound run -p <project>
 ```
 
+On Windows (x86_64, MSVC) you need Visual Studio 2022 Build Tools with the "Desktop development
+with C++" workload (MSVC and the Windows SDK), CMake, Ninja (for `shaderc-sys`), Python 3 (`python`
+on `PATH`, or set `PYTHON`) and the .NET 10 SDK (found through `DOTNET_ROOT`, `%USERPROFILE%\.dotnet`,
+`%ProgramFiles%\dotnet` or `PATH`). Then build from a normal PowerShell prompt:
+
+```powershell
+cargo build --release --locked -p unbound
+target\release\unbound.exe run -p <project> --force-vulkan
+```
+
+On Windows Unbound answers as the Linux Editor does and draws with its Vulkan device (OpenGL Core
+draws through EGL on X11, which Windows lacks), so pass `--force-vulkan` or select Vulkan in the
+project's Linux graphics APIs. Windows is a build target only for now: it is not measured against
+Editor references like Linux and macOS.
+
 Contributor tooling (shared build cache, probe runners, the landing gate) is described in
 [AGENTS.md](AGENTS.md) and [tools/validation/README.md](tools/validation/README.md). Release
 archives are built by [.github/workflows/release.yml](.github/workflows/release.yml) from a `v*`
