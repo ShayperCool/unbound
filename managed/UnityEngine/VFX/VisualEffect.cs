@@ -276,11 +276,13 @@ namespace UnityEngine.VFX
             m_Serialized = ReadSheet(body.Get("m_PropertySheet"), resolver);
             CreateSheet();
             Apply(m_Serialized);
+            SyncRendererFromAsset();
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (VisualEffect)source;
+            m_Enabled = s.m_Enabled;
             m_Asset = s.m_Asset;
             m_InitialEventName = s.m_InitialEventName;
             m_InitialEventNameOverriden = s.m_InitialEventNameOverriden;
@@ -297,9 +299,21 @@ namespace UnityEngine.VFX
                 s.WriteBack(ref s.m_Serialized);
                 s.m_SheetChanged = false;
             }
-            m_Serialized = s.m_Serialized == null ? null : new List<SerializedOverride>(s.m_Serialized);
+            if (s.m_Serialized != null)
+            {
+                m_Serialized = new List<SerializedOverride>(s.m_Serialized.Count);
+                for (int i = 0; i < s.m_Serialized.Count; i++)
+                {
+                    var entry = s.m_Serialized[i];
+                    if (entry.Kind == SheetKind.NamedObject && entry.Object is Object obj && remap != null)
+                        entry.Object = remap(obj);
+                    m_Serialized.Add(entry);
+                }
+            }
+            else m_Serialized = null;
             CreateSheet();
             Apply(m_Serialized);
+            SyncRendererFromAsset();
         }
 
         /// <summary>A new sheet for the current asset: every property at the asset's value.</summary>

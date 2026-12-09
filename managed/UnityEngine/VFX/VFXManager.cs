@@ -22,7 +22,17 @@ namespace UnityEngine.VFX
             reflectionProbeUsage = UnityEngine.Rendering.ReflectionProbeUsage.Off;
         }
 
-        internal override void ReadSerialized(YNode body, IReferenceResolver resolver) => ReadRendererData(body, resolver);
+        internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
+        {
+            ReadRendererData(body, resolver);
+            if (TryGetComponent<VisualEffect>(out var effect)) effect.SyncRendererFromAsset(this);
+        }
+
+        internal override void CopyFrom(Component source, Func<Object, Object> remap)
+        {
+            CopyRendererData((Renderer)source, remap);
+            if (TryGetComponent<VisualEffect>(out var effect)) effect.SyncRendererFromAsset(this);
+        }
 
         /// <summary>The draws of the effect's outputs, system by system.</summary>
         internal override void CollectDraws(FrameBuilder.CameraContext camera, System.Collections.Generic.List<FrameBuilder.DrawItem> into)

@@ -144,7 +144,7 @@ namespace UnityEngine
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (SpriteMask)source;
-            CopyRendererData(s);
+            CopyRendererData(s, remap);
             m_Sprite = s.m_Sprite;
             m_MaskAlphaCutoff = s.m_MaskAlphaCutoff;
             m_IsCustomRangeActive = s.m_IsCustomRangeActive;

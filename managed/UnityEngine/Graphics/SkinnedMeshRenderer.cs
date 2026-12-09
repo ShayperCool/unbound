@@ -1994,7 +1994,7 @@ namespace UnityEngine
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (SkinnedMeshRenderer)source;
-            CopyRendererData(s);
+            CopyRendererData(s, remap);
             m_Mesh = s.m_Mesh;
             m_LocalBounds = s.m_LocalBounds;
             m_HasLocalBounds = s.m_HasLocalBounds;

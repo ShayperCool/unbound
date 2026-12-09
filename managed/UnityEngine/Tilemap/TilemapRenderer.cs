@@ -254,7 +254,7 @@ namespace UnityEngine.Tilemaps
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (TilemapRenderer)source;
-            CopyRendererData(s);
+            CopyRendererData(s, remap);
             m_ChunkSize = s.m_ChunkSize;
             m_ChunkCullingBounds = s.m_ChunkCullingBounds;
             m_MaxChunkCount = s.m_MaxChunkCount;

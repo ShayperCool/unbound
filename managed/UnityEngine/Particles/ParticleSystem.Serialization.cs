@@ -651,7 +651,7 @@ namespace UnityEngine
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (ParticleSystemRenderer)source;
-            CopyRendererData(s);
+            CopyRendererData(s, remap);
             m_RenderMode = s.m_RenderMode;
             m_SortMode = s.m_SortMode;
             m_MinParticleSize = s.m_MinParticleSize;

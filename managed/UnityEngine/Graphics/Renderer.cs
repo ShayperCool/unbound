@@ -977,18 +977,30 @@ namespace UnityEngine
         internal void ReadRendererData(YNode body, IReferenceResolver resolver)
         {
             m_Enabled = body.Bool("m_Enabled", true);
-            var list = new List<Material>();
-            foreach (var item in body.Get("m_Materials")?.Seq() ?? Array.Empty<YNode>())
+            var materialSeq = body.Get("m_Materials")?.Seq();
+            if (materialSeq != null)
             {
-                var r = item.AsRef();
-                list.Add(r.IsNull ? null : resolver.Resolve(r, typeof(Material)) as Material);
+                var list = new List<Material>();
+                foreach (var item in materialSeq)
+                {
+                    var r = item.AsRef();
+                    list.Add(r.IsNull ? null : resolver.Resolve(r, typeof(Material)) as Material);
+                }
+                m_Materials = list.ToArray();
             }
-            m_Materials = list.ToArray();
+            else
+            {
+                m_Materials = Array.Empty<Material>();
+            }
             m_SortingLayerID = body.Int("m_SortingLayerID");
             m_SortingOrder = (short)body.Int("m_SortingOrder");
             m_CastShadows = (ShadowCastingMode)body.Int("m_CastShadows", (int)m_CastShadows);
             m_ReceiveShadows = body.Bool("m_ReceiveShadows", m_ReceiveShadows);
+            m_AllowOcclusionWhenDynamic = body.Bool("m_DynamicOccludee", m_AllowOcclusionWhenDynamic);
+            m_StaticShadowCaster = body.Bool("m_StaticShadowCaster", m_StaticShadowCaster);
+            m_SmallMeshCulling = body.Bool("m_SmallMeshCulling", m_SmallMeshCulling);
             m_RenderingLayerMask = (uint)body.Long("m_RenderingLayerMask", 1);
+            m_RendererPriority = body.Int("m_RendererPriority");
             lightProbeUsage = (LightProbeUsage)body.Int("m_LightProbeUsage", (int)lightProbeUsage);
             reflectionProbeUsage = (ReflectionProbeUsage)body.Int("m_ReflectionProbeUsage", (int)reflectionProbeUsage);
             motionVectorGenerationMode = (MotionVectorGenerationMode)body.Int("m_MotionVectors", (int)motionVectorGenerationMode);
@@ -998,6 +1010,8 @@ namespace UnityEngine
             rayTracingAccelerationStructureBuildFlagsOverride = body.Bool("m_RayTracingAccelStructBuildFlagsOverride");
             var anchor = body.Ref("m_ProbeAnchor");
             if (!anchor.IsNull) probeAnchor = resolver.Resolve(anchor, typeof(Transform)) as Transform;
+            var lppv = body.Ref("m_LightProbeVolumeOverride");
+            if (!lppv.IsNull) lightProbeProxyVolumeOverride = resolver.Resolve(lppv, typeof(GameObject)) as GameObject;
         }
 
         internal void WriteRendererData(UnityYamlWriter.Writer w, bool includeEnabled = true)
@@ -1018,15 +1032,22 @@ namespace UnityEngine
             w.Int("m_SortingOrder", m_SortingOrder);
         }
 
-        internal void CopyRendererData(Renderer source)
+        internal override void CopyFrom(Component source, Func<Object, Object> remap) =>
+            CopyRendererData((Renderer)source, remap);
+
+        internal void CopyRendererData(Renderer source, Func<Object, Object> remap = null)
         {
             m_Enabled = source.m_Enabled;
-            m_Materials = (Material[])source.m_Materials.Clone();
+            m_Materials = source.m_Materials.Length == 0 ? Array.Empty<Material>() : (Material[])source.m_Materials.Clone();
             m_SortingLayerID = source.m_SortingLayerID;
             m_SortingOrder = source.m_SortingOrder;
             m_CastShadows = source.m_CastShadows;
             m_ReceiveShadows = source.m_ReceiveShadows;
+            m_AllowOcclusionWhenDynamic = source.m_AllowOcclusionWhenDynamic;
+            m_StaticShadowCaster = source.m_StaticShadowCaster;
+            m_SmallMeshCulling = source.m_SmallMeshCulling;
             m_RenderingLayerMask = source.m_RenderingLayerMask;
+            m_RendererPriority = source.m_RendererPriority;
             // Runtime clones start with empty blocks. Importer callbacks fall outside that
             // measurement, so their component snapshots retain the earlier behavior.
             bool copyBlocks = !MeasuresMaterialReservations || !source.MeasuresMaterialReservations || ScriptedImports.Importing;
@@ -1042,7 +1063,8 @@ namespace UnityEngine
             rayTracingMode = source.rayTracingMode;
             rayTracingAccelerationStructureBuildFlags = source.rayTracingAccelerationStructureBuildFlags;
             rayTracingAccelerationStructureBuildFlagsOverride = source.rayTracingAccelerationStructureBuildFlagsOverride;
-            probeAnchor = source.probeAnchor;
+            probeAnchor = remap != null ? remap(source.m_ProbeAnchor) as Transform : source.m_ProbeAnchor;
+            lightProbeProxyVolumeOverride = remap != null ? remap(source.m_LightProbeProxyVolumeOverride) as GameObject : source.m_LightProbeProxyVolumeOverride;
             lightmapIndex = source.lightmapIndex;
             lightmapScaleOffset = source.lightmapScaleOffset;
             realtimeLightmapIndex = source.realtimeLightmapIndex;
@@ -1399,7 +1421,7 @@ namespace UnityEngine
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
-            CopyRendererData((Renderer)source);
+            CopyRendererData((Renderer)source, remap);
             stitchLightmapSeams = ((MeshRenderer)source).stitchLightmapSeams;
             var s = (MeshRenderer)source;
             scaleInLightmap = s.scaleInLightmap;
@@ -1853,7 +1875,7 @@ namespace UnityEngine
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (SpriteRenderer)source;
-            CopyRendererData(s);
+            CopyRendererData(s, remap);
             m_Sprite = s.m_Sprite;
             m_Color = s.m_Color;
             m_FlipX = s.m_FlipX;

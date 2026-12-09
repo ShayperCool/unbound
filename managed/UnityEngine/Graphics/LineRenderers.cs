@@ -412,7 +412,7 @@ namespace UnityEngine
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (LineRenderer)source;
-            CopyRendererData(s);
+            CopyRendererData(s, remap);
             m_Parameters = s.m_Parameters.Clone();
             m_Positions = new List<Vector3>(s.m_Positions);
             m_UseWorldSpace = s.m_UseWorldSpace;
@@ -842,7 +842,7 @@ namespace UnityEngine
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (TrailRenderer)source;
-            CopyRendererData(s);
+            CopyRendererData(s, remap);
             m_Parameters = s.m_Parameters.Clone();
             m_Time = s.m_Time;
             m_PreviewTimeScale = s.m_PreviewTimeScale;

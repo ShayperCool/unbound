@@ -485,7 +485,7 @@ namespace UnityEngine.U2D
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
             var s = (SpriteShapeRenderer)source;
-            CopyRendererData(s);
+            CopyRendererData(s, remap);
             m_Color = s.m_Color;
             m_MaskInteraction = s.m_MaskInteraction;
             m_ShapeTexture = s.m_ShapeTexture;

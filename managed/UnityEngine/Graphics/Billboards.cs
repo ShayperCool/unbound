@@ -249,7 +249,7 @@ namespace UnityEngine
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
-            CopyRendererData((Renderer)source);
+            CopyRendererData((Renderer)source, remap);
             m_Billboard = remap(((BillboardRenderer)source).m_Billboard) as BillboardAsset;
         }
 

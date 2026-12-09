@@ -124,6 +124,21 @@ namespace UnityEngine.VFX
             if (m_Renderer || TryGetComponent(out m_Renderer)) VFXRendererSetup.Apply(m_Renderer, m_Asset);
         }
 
+        /// <summary>Applies asset-derived renderer settings (materials, shadow/motion modes) and
+        /// mirrors this effect's enabled state onto its <see cref="VFXRenderer"/> without
+        /// triggering premature engine activation during load or clone (Unity 6000.0.71f1,
+        /// tests/projects/vfxclone).</summary>
+        internal void SyncRendererFromAsset(VFXRenderer renderer = null)
+        {
+            if (IsPersistentAsset || (m_GameObject != null && m_GameObject.m_IsPrefabAsset)) return;
+            renderer ??= m_Renderer;
+            if (renderer == null && !TryGetComponent(out renderer)) return;
+            m_Renderer = renderer;
+            if (m_Asset != null) m_Asset.TakeBuiltPrograms();
+            VFXRendererSetup.Apply(renderer, m_Asset);
+            renderer.m_Enabled = m_Enabled;
+        }
+
         internal override void OnEngineDestroy()
         {
             VFXManager.Remove(this);

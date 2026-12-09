@@ -278,9 +278,10 @@ namespace Unbound.Runtime
             {
                 try
                 {
+                    if (src is Behaviour b)
+                        ((Behaviour)dst).m_Enabled = b.m_Enabled;
                     if (src is MonoBehaviour)
                     {
-                        ((Behaviour)dst).m_Enabled = ((Behaviour)src).m_Enabled;
                         copier.CopyScriptObject(src, dst);
                     }
                     else
