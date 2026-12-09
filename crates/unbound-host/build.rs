@@ -131,6 +131,16 @@ fn build_physx(root: &Path, out_dir: &Path) -> bool {
     ];
     let mut physx_sources = Vec::new();
     sources(&physx.join("source"), "cpp", &mut physx_sources);
+    // Platform layers (foundation, device): `windows/` on Windows, `unix/` and `linux/` elsewhere.
+    physx_sources.retain(|path| {
+        let source = path.strip_prefix(&physx).unwrap_or(path);
+        let has = |name: &str| source.components().any(|c| c.as_os_str() == name);
+        if target_os == "windows" {
+            !has("unix") && !has("linux")
+        } else {
+            !has("windows")
+        }
+    });
     let mut physx_headers = Vec::new();
     for dir in ["source", "include", "pxshared"] {
         sources(&physx.join(dir), "h", &mut physx_headers);
@@ -155,11 +165,19 @@ fn build_physx(root: &Path, out_dir: &Path) -> bool {
         nvcloth.join("extensions/src"),
         physx.join("pxshared/include"),
     ];
-    let nvcloth_defines: &[(&str, Option<&str>)] = &[
+    let mut nvcloth_defines: Vec<(&str, Option<&str>)> = vec![
         ("NDEBUG", None),
         ("NV_CLOTH_ENABLE_CUDA", Some("0")),
         ("NV_CLOTH_ENABLE_DX11", Some("0")),
     ];
+    if target_os == "windows" {
+        // Linked statically into the shim library: no dllimport on its declarations.
+        nvcloth_defines.push(("NV_CLOTH_IMPORT", Some("")));
+        // The SSE2 constraint solver of the other platforms, not MSVC's AVX/FMA dispatch: the same
+        // results on every OS.
+        nvcloth_defines.push(("NV_AVX", Some("0")));
+    }
+    let nvcloth_defines = nvcloth_defines.as_slice();
     let mut nvcloth_sources = Vec::new();
     for dir in ["src", "extensions/src"] {
         for entry in
@@ -336,7 +354,21 @@ fn build_physx(root: &Path, out_dir: &Path) -> bool {
             .arg(&physx_archive)
             .arg(&nvcloth_archive)
             .arg(&mbedtls_archive)
-            .arg(format!("/Fe{}", library.display()));
+            // PhysX's foundation sockets, the TLS shim's system roots and entropy.
+            .args([
+                "ws2_32.lib",
+                "crypt32.lib",
+                "advapi32.lib",
+                "bcrypt.lib",
+                "user32.lib",
+            ])
+            .arg(format!("/Fe{}", library.display()))
+            // The import library and export file beside the objects, not in the output directory.
+            .arg("/link")
+            .arg(format!(
+                "/IMPLIB:{}",
+                out.join("unbound_physx.lib").display()
+            ));
     } else {
         link.arg(if target_os == "macos" {
             "-dynamiclib"
@@ -397,7 +429,7 @@ fn prepare_mbedtls(native: &Path) -> PathBuf {
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
-    let output = std::process::Command::new("python3")
+    let output = std::process::Command::new(python())
         .arg(&prepare)
         .output()
         .expect("running the Mbed TLS dependency preparation");
@@ -407,6 +439,14 @@ fn prepare_mbedtls(native: &Path) -> PathBuf {
         String::from_utf8_lossy(&output.stderr)
     );
     PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+}
+
+/// The Python 3 interpreter for the dependency preparations: `PYTHON` when set, else `python3`
+/// (`python` on Windows, where `python3` is often only the Microsoft Store launcher stub).
+fn python() -> std::ffi::OsString {
+    println!("cargo:rerun-if-env-changed=PYTHON");
+    std::env::var_os("PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into())
 }
 
 /// The C++ settings of the native code: as PhysX's CMake for Linux, plus no fused multiply-add
@@ -520,7 +560,11 @@ fn archive_language(
     }
     let archive_dir = out.join(format!("{name}-{}", fingerprint.finalize().to_hex()));
     let lib = format!("unbound_{name}_sdk");
-    let archive = archive_dir.join(format!("lib{lib}.a"));
+    let archive = archive_dir.join(if compiler.is_like_msvc() {
+        format!("{lib}.lib")
+    } else {
+        format!("lib{lib}.a")
+    });
     let reused = archive.exists();
     if !reused {
         build.files(files).out_dir(&archive_dir).compile(&lib);
@@ -543,7 +587,7 @@ fn dotnet_executable() -> PathBuf {
             if dotnet_install::found_on_path(&root) {
                 println!("cargo:rerun-if-env-changed=PATH");
             }
-            root.join("dotnet")
+            root.join(dotnet_install::DOTNET_EXE)
         }
         Err(message) => panic!("{message}"),
     }

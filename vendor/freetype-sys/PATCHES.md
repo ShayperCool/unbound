@@ -16,5 +16,10 @@ and makes that header there. The compiled file list, include directories, define
 libraries are upstream's, except for upstream's `libz-sys/src/zlib` include directory, which the
 crate does not contain (zlib's header comes from the system).
 
+For Windows (MSVC): the preparation script runs with `PYTHON`, else `python3` (`python` on
+Windows, where `python3` is often only the Microsoft Store launcher); libpng also takes zlib's
+header from `DEP_Z_INCLUDE` when `libz-sys` builds zlib from source (Windows has no system zlib);
+and `z` is not linked by name on Windows, where `libz-sys`'s own build links it.
+
 The non-`bundled` (pkg-config) path is unchanged. `UNBOUND_FREETYPE_ARCHIVE` supplies the archive
 instead of a download; `UNBOUND_OFFLINE` or `CARGO_NET_OFFLINE` forbid downloading.

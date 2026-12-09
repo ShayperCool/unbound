@@ -31,7 +31,11 @@ fn prepared_sources() -> PathBuf {
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
-    let output = std::process::Command::new("python3")
+    println!("cargo:rerun-if-env-changed=PYTHON");
+    // Windows: `python3` is often only the Microsoft Store launcher stub.
+    let python = env::var_os("PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let output = std::process::Command::new(python)
         .arg(&prepare)
         .output()
         .expect("running the FreeType dependency preparation");
@@ -121,11 +125,18 @@ fn main() {
 
     build.compile("freetype2");
 
-    println!("cargo:rustc-link-lib=z");
+    let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    if !windows {
+        println!("cargo:rustc-link-lib=z");
+    }
 
     let mut build = cc::Build::new();
     // Upstream also names libz-sys/src/zlib here, a directory the crate does not contain; zlib.h
-    // comes from the system's headers.
+    // comes from libz-sys when it builds zlib from source (DEP_Z_INCLUDE), else from the
+    // system's headers. Windows has no system zlib: libz-sys's own build links it.
+    if let Some(include) = env::var_os("DEP_Z_INCLUDE") {
+        build.include(PathBuf::from(include));
+    }
     build.include(&libpng);
     for file in [
         "png.c",

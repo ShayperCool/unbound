@@ -6,7 +6,7 @@ archive is checked against its SHA-256, only regular files the caller selects ar
 the result is published atomically under a directory keyed by the caller's and this file's
 contents, so a changed preparation can never reuse a stale tree. Nothing is written elsewhere.
 """
-import fcntl
+import contextlib
 import hashlib
 import os
 from pathlib import Path
@@ -21,6 +21,32 @@ import urllib.request
 # The system's CA bundles, for a Python whose own has none (the python.org macOS build until its
 # "Install Certificates" step runs): macOS and most Linux distributions, Debian, Fedora.
 SYSTEM_CA_BUNDLES = ('/etc/ssl/cert.pem', '/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt')
+
+
+@contextlib.contextmanager
+def exclusive_lock(path):
+    """An exclusive lock on `path` for the duration of the block (flock on Unix, a locked first
+    byte on Windows)."""
+    with path.open('a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+            import time
+            lock.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
 
 
 def cache_root(name):
@@ -77,8 +103,9 @@ def fetch_with_system_trust(url, output, limit, error):
 
 
 def download(url, sha256, archive, limit):
-    with tempfile.NamedTemporaryFile(dir=archive.parent, delete=False) as output:
-        temporary = Path(output.name)
+    output = tempfile.NamedTemporaryFile(dir=archive.parent, delete=False)
+    temporary = Path(output.name)
+    try:
         try:
             try:
                 fetch(url, output, limit)
@@ -86,12 +113,14 @@ def download(url, sha256, archive, limit):
                 if not certificate_failure(error):
                     raise
                 fetch_with_system_trust(url, output, limit, error)
-            output.flush()
-            if hashlib.sha256(temporary.read_bytes()).hexdigest() != sha256:
-                raise RuntimeError(f'archive checksum mismatch: {url}')
-            temporary.replace(archive)
         finally:
-            temporary.unlink(missing_ok=True)
+            # Windows cannot rename a file that is still open.
+            output.close()
+        if hashlib.sha256(temporary.read_bytes()).hexdigest() != sha256:
+            raise RuntimeError(f'archive checksum mismatch: {url}')
+        temporary.replace(archive)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def prepare(*, name, label, url, sha256, archive_name, archive_variable, limit, top, select, adjust, inputs):
@@ -105,8 +134,7 @@ def prepare(*, name, label, url, sha256, archive_name, archive_variable, limit, 
     """
     cache = cache_root(name)
     cache.mkdir(parents=True, exist_ok=True)
-    with (cache / 'prepare.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with exclusive_lock(cache / 'prepare.lock'):
         digest = hashlib.sha256()
         for path in [*inputs, __file__]:
             digest.update(Path(path).read_bytes())
