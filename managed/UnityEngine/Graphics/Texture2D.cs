@@ -97,7 +97,19 @@ namespace UnityEngine
         internal byte[] m_Raw { get => m_State.m_Raw; set => m_State.m_Raw = value; }
         byte[] m_SourceRaw { get => m_State.m_SourceRaw; set => m_State.m_SourceRaw = value; }
         internal long RawBytes => (m_Raw?.LongLength ?? 0) + (m_UnreadableRaw?.LongLength ?? 0) + (m_SourceRaw?.LongLength ?? 0) + (m_Store?.LongLength ?? 0);
-        internal bool m_PixelsDirty { get => m_State.m_PixelsDirty; set => m_State.m_PixelsDirty = value; }
+        internal bool m_PixelsDirty
+        {
+            get => m_State.m_PixelsDirty;
+            set
+            {
+                if (value && !m_State.m_PixelsDirty) Texture.s_SyncEpoch++;
+                m_State.m_PixelsDirty = value;
+            }
+        }
+
+        internal override bool HasPendingGpuSync =>
+            IsExternalTexture ? base.HasPendingGpuSync
+            : m_PixelsDirty || (m_NativeHandle == 0 && (HasCpuTexels || SourceBlocks));
         /// <summary>The asset GUID of an imported texture.</summary>
         internal string m_AssetGuid { get => m_State.m_AssetGuid; set => m_State.m_AssetGuid = value; }
         /// <summary>The update count when the texture was (re)imported.</summary>
@@ -604,11 +616,14 @@ namespace UnityEngine
             var rawCopy = makeNoLongerReadable && !SourceBlocks
                 ? m_Store ?? (stayCompactRaw ? RawExactOrSlice(m_Raw) : EncodeMipChain())
                 : null;
-            m_PixelsDirty = true;
             // Unreadable by a script's Apply, it is not uploaded again: it keeps the mips this upload
             // drops. The engine's own applies (an import's postprocessing) leave an asset that
             // keeps its file following the limit.
             if (makeNoLongerReadable && !m_QuietApply) m_FrozenMipmapLimit = activeMipmapLimit;
+            // Upload() runs synchronously right below; setting the backing field directly avoids
+            // invalidating unrelated materials when uploading in-place under an existing handle
+            // (a brand-new handle still bumps Texture.s_SyncEpoch via m_NativeHandle).
+            m_State.m_PixelsDirty = true;
             Upload();
             if (m_AstcMemoryPendingUpload || (m_ScriptTextureStorage && !IsPersistentAsset && m_ResizeMemoryPendingApply))
                 RecordUploadedAstcMemory(format);

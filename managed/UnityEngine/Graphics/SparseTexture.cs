@@ -189,6 +189,8 @@ namespace UnityEngine
         /// <summary>The texture holding the tiles (null when creation failed): what draws bind.</summary>
         internal Texture2D Tiles => m_Tiles;
 
+        internal override bool HasPendingGpuSync => m_Tiles != null && m_Tiles.HasPendingGpuSync;
+
         /// <summary>Sends the texture with its changed tiles, under its handle (materials and
         /// globals that hold it see them, and every later draw does, in order). The whole texture
         /// is sent: the renderer has no upload of a part of a texture yet. 8-bit RGBA texels of

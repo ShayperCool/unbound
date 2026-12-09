@@ -680,8 +680,14 @@ namespace UnityEngine
         public void ApplyDynamicScale()
         {
             if (!m_Descriptor.useDynamicScale || !m_Descriptor.useDynamicScaleExplicit) return;
-            m_ExplicitWidthScale = ScalableBufferManager.widthScaleFactor;
-            m_ExplicitHeightScale = ScalableBufferManager.heightScaleFactor;
+            float w = ScalableBufferManager.widthScaleFactor;
+            float h = ScalableBufferManager.heightScaleFactor;
+            if (m_ExplicitWidthScale != w || m_ExplicitHeightScale != h)
+            {
+                m_ExplicitWidthScale = w;
+                m_ExplicitHeightScale = h;
+                Texture.s_SyncEpoch++;
+            }
         }
 
         public void SetGlobalShaderProperty(string propertyName) => Shader.SetGlobalTexture(propertyName, this);
@@ -852,6 +858,10 @@ namespace UnityEngine
 
         /// <summary>A texture scaled by a factor other than 1.</summary>
         internal bool DynamicallyScaled => WidthScale != 1f || HeightScale != 1f;
+
+        internal override bool HasPendingGpuSync =>
+            IsExternalTexture ? base.HasPendingGpuSync
+            : !m_Created || (m_Descriptor.useDynamicScale && (Math.Max(1, ScaledWidth) != m_AllocatedWidth || Math.Max(1, ScaledHeight) != m_AllocatedHeight));
 
         internal unsafe ulong EnsureCreated()
         {

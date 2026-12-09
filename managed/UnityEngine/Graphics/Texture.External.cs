@@ -25,6 +25,7 @@ namespace UnityEngine
             };
             m_ExternalBound = false;
             EnsureExternalUploaded();
+            if (!m_ExternalBound) s_SyncEpoch++;
         }
 
         internal unsafe ulong EnsureExternalUploaded()

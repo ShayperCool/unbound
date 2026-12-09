@@ -14,6 +14,11 @@ namespace UnityEngine
         /// (Material.Sync).</summary>
         internal static int s_DestroyedEpoch;
 
+        /// <summary>Counts texture GPU-state transitions that bound materials must observe
+        /// (pending deferred uploads, native handle changes, dynamic-scale changes). Materials
+        /// check this single counter on their fast path so clean Sync() stays O(1) and 0-alloc.</summary>
+        internal static int s_SyncEpoch;
+
         /// <summary>Sets the mipmap streaming debug view's material properties: Unbound streams no
         /// mipmaps, so there is nothing to show (measured to return: tests/projects/runtimeapis
         /// texture.streaming_debug_properties).</summary>
@@ -51,7 +56,22 @@ namespace UnityEngine
         readonly TextureBaseState m_BaseState = new TextureBaseState();
 
         /// <summary>The renderer's id of the texture (0: none yet).</summary>
-        internal ulong m_NativeHandle { get => m_BaseState.m_NativeHandle; set => m_BaseState.m_NativeHandle = value; }
+        internal ulong m_NativeHandle
+        {
+            get => m_BaseState.m_NativeHandle;
+            set
+            {
+                if (m_BaseState.m_NativeHandle != value)
+                {
+                    m_BaseState.m_NativeHandle = value;
+                    s_SyncEpoch++;
+                }
+            }
+        }
+
+        /// <summary>Whether sampling this texture requires pending GPU work (deferred pixel upload,
+        /// lazy creation/resize, or external texture binding) before a draw can use it.</summary>
+        internal virtual bool HasPendingGpuSync => IsExternalTexture && !m_ExternalBound;
         internal int m_Width { get => m_BaseState.m_Width; set => m_BaseState.m_Width = value; }
         internal int m_Height { get => m_BaseState.m_Height; set => m_BaseState.m_Height = value; }
         /// <summary>CPU blocks of an uninitialized ASTC texture before the measured fallback upload.</summary>

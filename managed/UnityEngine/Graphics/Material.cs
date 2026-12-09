@@ -38,6 +38,8 @@ namespace UnityEngine
             internal bool SentDestroyed;
             /// <summary>The last GPU handle sent for this slot by <see cref="Sync"/> (0: none/unsynced).</summary>
             internal ulong SentHandle;
+            /// <summary>The last pre-boxed <see cref="HdrDecode"/> value sent for this slot.</summary>
+            internal object SentHdrDecode;
             /// <summary>The reference the material's data holds when it names no texture that loads
             /// (a GUID no asset has, an object its file lacks): kept as it was until a texture is
             /// set, as the Editor saves it (matches the Unity 6000.0.71f1 Editor,
@@ -236,6 +238,10 @@ namespace UnityEngine
             internal DisabledPassList m_DisabledPasses;
             internal int m_LodEpoch;
             internal int m_DestroyedTextureEpoch;
+            internal int m_TextureSyncEpoch;
+            internal bool m_HasDynamicScaleTexture;
+            internal float m_DynamicScaleW;
+            internal float m_DynamicScaleH;
             internal string m_SentShader;
             internal bool m_InheritQueue;
             internal bool m_InheritFlags;
@@ -1975,12 +1981,7 @@ namespace UnityEngine
                 && existing.ElementBinding == elementBinding
                 && existing.SentDestroyed == (value is not null && !value))
             {
-                if (value is null)
-                    gpuSame = existing.SentHandle == 0;
-                else if (value is RenderTexture rt)
-                    gpuSame = rt.m_NativeHandle != 0 && (existing.SentHandle & ~(3UL << 62)) == rt.m_NativeHandle;
-                else
-                    gpuSame = existing.SentHandle != 0;
+                gpuSame = MatchesSentTexture(existing, value, element);
             }
             var slot = Slot(nameID);
             slot.Texture = value;
@@ -2062,6 +2063,7 @@ namespace UnityEngine
             slot.Offset = Vector2.zero;
             slot.SentDestroyed = false;
             slot.SentHandle = 0;
+            slot.SentHdrDecode = null;
             return slot;
         }
 
@@ -2946,7 +2948,45 @@ namespace UnityEngine
         /// <summary>Sends the material to the renderer when it changed; returns its handle.</summary>
         int m_LodEpoch { get => m_State.m_LodEpoch; set => m_State.m_LodEpoch = value; }
         int m_DestroyedTextureEpoch { get => m_State.m_DestroyedTextureEpoch; set => m_State.m_DestroyedTextureEpoch = value; }
+        int m_TextureSyncEpoch { get => m_State.m_TextureSyncEpoch; set => m_State.m_TextureSyncEpoch = value; }
+        bool m_HasDynamicScaleTexture { get => m_State.m_HasDynamicScaleTexture; set => m_State.m_HasDynamicScaleTexture = value; }
+        float m_DynamicScaleW { get => m_State.m_DynamicScaleW; set => m_State.m_DynamicScaleW = value; }
+        float m_DynamicScaleH { get => m_State.m_DynamicScaleH; set => m_State.m_DynamicScaleH = value; }
         string m_SentShader { get => m_State.m_SentShader; set => m_State.m_SentShader = value; }
+
+        /// <summary>Whether <paramref name="slot"/> already holds the exact GPU handle, pending-upload
+        /// state, and HDR decode value that <see cref="Sync"/> would emit for <paramref name="value"/>
+        /// and <paramref name="element"/> without triggering any upload side effects.</summary>
+        static bool MatchesSentTexture(TextureSlot slot, Texture value, RenderTextureSubElement element)
+        {
+            if (value is null)
+                return slot.SentHandle == 0 && ReferenceEquals(slot.SentHdrDecode, HdrDecode.Of(null));
+            if (!value)
+                return slot.SentDestroyed && slot.SentHandle != 0 && ReferenceEquals(slot.SentHdrDecode, HdrDecode.Of(value));
+            if (value.HasPendingGpuSync)
+                return false;
+            if (!ReferenceEquals(slot.SentHdrDecode, HdrDecode.Of(value)))
+                return false;
+            ulong expected;
+            if (value is RenderTexture rt)
+            {
+                expected = TextureElements.Of(rt, element) switch
+                {
+                    TextureElements.Binding.Nothing => 0,
+                    TextureElements.Binding.Depth => rt.m_NativeHandle | TextureElements.DepthElement,
+                    _ => rt.m_NativeHandle,
+                };
+            }
+            else if (value is SparseTexture sparse)
+            {
+                expected = sparse.Tiles != null ? sparse.Tiles.m_NativeHandle : 0;
+            }
+            else
+            {
+                expected = value.m_NativeHandle;
+            }
+            return slot.SentHandle == expected;
+        }
 
         /// <summary>Whether <paramref name="hdr"/> is a texture's `_HDR` whose texture was set after
         /// any vector of that name.</summary>
@@ -3157,7 +3197,10 @@ namespace UnityEngine
         internal unsafe ulong Sync(bool profileDraw = true)
         {
             if (!m_Dirty && m_Handle != 0 && m_Parent == null && PendingEditorValidation == PendingValidation.None
-                && m_LodEpoch == Shader.s_LodEpoch && m_DestroyedTextureEpoch == Texture.s_DestroyedEpoch)
+                && m_LodEpoch == Shader.s_LodEpoch
+                && m_DestroyedTextureEpoch == Texture.s_DestroyedEpoch
+                && (m_Textures.Count == 0 || m_TextureSyncEpoch == Texture.s_SyncEpoch)
+                && (!m_HasDynamicScaleTexture || (m_DynamicScaleW == ScalableBufferManager.widthScaleFactor && m_DynamicScaleH == ScalableBufferManager.heightScaleFactor)))
             {
                 if (profileDraw) MarkProfilerDrawEmitted();
                 return m_Handle;
@@ -3180,6 +3223,35 @@ namespace UnityEngine
                 if (!m_Dirty)
                     foreach (var p in m_Textures)
                         if (!p.Value.SentDestroyed && p.Value.Texture is not null && !p.Value.Texture) { m_Dirty = true; break; }
+            }
+            // A bound texture may have pending deferred pixel uploads (e.g. dynamic font atlas),
+            // a changed native handle (e.g. Apply() on a previously un-uploaded texture or a
+            // released RenderTexture), or a dynamic-resolution resize. Flush pending uploads even
+            // when SetTexture was not called again, and only resend the material packet if a
+            // bound handle or HDR decode value actually changed.
+            if (m_Textures.Count > 0 && !m_Dirty
+                && (m_TextureSyncEpoch != Texture.s_SyncEpoch
+                    || (m_HasDynamicScaleTexture && (m_DynamicScaleW != ScalableBufferManager.widthScaleFactor || m_DynamicScaleH != ScalableBufferManager.heightScaleFactor))))
+            {
+                foreach (var p in m_Textures)
+                {
+                    var slot = p.Value;
+                    var tex = slot.Texture;
+                    if (tex is null || !tex) continue;
+                    if (MatchesSentTexture(slot, tex, slot.Element)) continue;
+                    ulong texHandle = SentTexture(tex, slot.Element);
+                    if (texHandle != slot.SentHandle || !ReferenceEquals(slot.SentHdrDecode, HdrDecode.Of(tex)))
+                    {
+                        m_Dirty = true;
+                        break;
+                    }
+                }
+                if (!m_Dirty)
+                {
+                    m_TextureSyncEpoch = Texture.s_SyncEpoch;
+                    m_DynamicScaleW = ScalableBufferManager.widthScaleFactor;
+                    m_DynamicScaleH = ScalableBufferManager.heightScaleFactor;
+                }
             }
             if (!m_Dirty) return m_Handle;
             m_Dirty = false;
@@ -3204,16 +3276,25 @@ namespace UnityEngine
                     if (TextureDecodeWins(p.Key)) continue;
                     scratch.AddProp(p.Key, 1, ConvertsPropertyFast(p.Key, linear, bindings) ? (Vector4)((Color)p.Value).linear : p.Value, 0, default);
                 }
+                bool hasDynamicScale = false;
                 foreach (var p in m_Textures)
                 {
-                    p.Value.SentDestroyed = p.Value.Texture is not null && !p.Value.Texture;
-                    ulong texHandle = SentTexture(p.Value.Texture, p.Value.Element);
+                    var tex = p.Value.Texture;
+                    p.Value.SentDestroyed = tex is not null && !tex;
+                    ulong texHandle = SentTexture(tex, p.Value.Element);
                     p.Value.SentHandle = texHandle;
+                    object hdrDecode = HdrDecode.Of(tex);
+                    p.Value.SentHdrDecode = hdrDecode;
+                    if (tex is RenderTexture rt && rt && rt.useDynamicScale) hasDynamicScale = true;
                     scratch.AddProp(p.Key, 2, default, texHandle, new Vector4(p.Value.Scale.x, p.Value.Scale.y, p.Value.Offset.x, p.Value.Offset.y));
                     int hdr = HdrDecode.IdOf(p.Key);
                     if (TextureDecodeWins(hdr) || !m_Vectors.ContainsKey(hdr))
-                        scratch.AddProp(hdr, 1, (Vector4)HdrDecode.Of(p.Value.Texture), 0, default);
+                        scratch.AddProp(hdr, 1, (Vector4)hdrDecode, 0, default);
                 }
+                m_HasDynamicScaleTexture = hasDynamicScale;
+                m_TextureSyncEpoch = Texture.s_SyncEpoch;
+                m_DynamicScaleW = ScalableBufferManager.widthScaleFactor;
+                m_DynamicScaleH = ScalableBufferManager.heightScaleFactor;
                 foreach (var p in m_Buffers)
                     scratch.AddProp(p.Key, 5, default, BufferHandle(p.Value), default);
                 foreach (var p in m_Matrices)
