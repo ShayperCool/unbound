@@ -455,6 +455,7 @@ namespace UnityEditor
                     InvalidateDependencyHash(change.Removed, change.Path);
                     AssetDatabaseRuntime.Invalidate(change.Removed);
                     AssetDatabaseRuntime.ForgetPersistentIds(change.Removed);
+                    SpeedTreeImporter.ForgetImported(change.Removed, change.Path);
                     SessionImports.Deleted(change.Path);
                 }
                 // A new or changed asset is imported in this session (its messages are logged at its load).
@@ -939,6 +940,7 @@ namespace UnityEditor
                 PrefabUtility.InvalidateAssetKind(guid);
                 AssetDatabaseRuntime.Invalidate(guid);
                 AssetDatabaseRuntime.ForgetPersistentIds(guid);
+                SpeedTreeImporter.ForgetImported(guid, p);
             }
             var file = FileOf(path);
             ProjectImports.Wrote(file, tree: true);

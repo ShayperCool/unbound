@@ -50,7 +50,10 @@ namespace Unbound.SpeedTree
                 SpeedTree7File tree = null;
                 var import = Pass(info, importer, ref tree, skipPreprocess: AssetPostprocessing.Preprocessed(info.Path), out var corrupt);
                 if (corrupt != null)
+                {
+                    importer.ClearImported();
                     return corrupt;
+                }
                 var replaced = new Dictionary<Texture, Texture>(ReferenceEqualityComparer.Instance);
                 if (ColourMapsWithAlphaTransparent(import.ColourMapPaths(), replaced))
                 {
@@ -58,7 +61,7 @@ namespace Unbound.SpeedTree
                     import.Discard();
                     import = Pass(info, importer, ref tree, skipPreprocess: false, out _);
                 }
-                importer.m_HasImported = true;
+                importer.MarkImported();
                 return import.File();
             }
             finally

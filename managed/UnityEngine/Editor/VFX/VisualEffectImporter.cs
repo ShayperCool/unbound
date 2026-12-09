@@ -18,11 +18,22 @@ namespace UnityEditor.VFX
         ObjectRef m_TemplateIcon, m_TemplateThumbnail;
         Texture2D m_Icon, m_Thumbnail;
         bool m_TexturesResolved;
+        bool m_TemplateEdited;
 
         public VisualEffectImporter() { }
 
+        internal override bool HasPendingInMemoryEdits =>
+            base.HasPendingInMemoryEdits || m_TemplateEdited;
+
+        internal override void ClearModifiedState()
+        {
+            base.ClearModifiedState();
+            m_TemplateEdited = false;
+        }
+
         internal override void ReadSettings(YNode body)
         {
+            m_TemplateEdited = false;
             var template = body.Get("template");
             if (template == null) return;
             m_TemplateName = template.Str("name");
@@ -55,6 +66,8 @@ namespace UnityEditor.VFX
                 m_Icon = value.icon;
                 m_Thumbnail = value.thumbnail;
                 m_TexturesResolved = true;
+                m_TemplateEdited = true;
+                PromoteCached();
             }
         }
 

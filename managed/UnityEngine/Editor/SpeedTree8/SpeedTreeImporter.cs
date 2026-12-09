@@ -16,6 +16,9 @@ namespace UnityEditor
     /// </summary>
     public partial class SpeedTreeImporter : AssetImporter
     {
+        static readonly System.Collections.Generic.HashSet<string> s_ImportedAssets =
+            new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
+
         /// <summary>Whether this session has imported the tree (false while its first import runs).</summary>
         internal bool m_HasImported;
         /// <summary>Scale assigned via <see cref="scaleFactor"/> before the next import/reimport;
@@ -23,6 +26,54 @@ namespace UnityEditor
         float? m_AssignedScaleFactor;
         /// <summary>Whether <see cref="selectedWindQuality"/> was assigned since the last import/reimport.</summary>
         bool m_SelectedWindAssigned;
+
+        static string ImportKey(string guid, string path)
+        {
+            if (!string.IsNullOrEmpty(guid)) return "g:" + guid.ToLowerInvariant();
+            return string.IsNullOrEmpty(path) ? null : "p:" + path.Replace('\\', '/');
+        }
+
+        internal static bool IsImportedAsset(string guid, string path)
+        {
+            var key = ImportKey(guid, path);
+            if (key == null) return false;
+            lock (s_ImportedAssets) return s_ImportedAssets.Contains(key);
+        }
+
+        /// <summary>Records that this tree finished importing so <see cref="hasImported"/> survives
+        /// clean-importer eviction and recreation from <c>.meta</c>.</summary>
+        internal void MarkImported()
+        {
+            m_HasImported = true;
+            var key = ImportKey(m_Guid, m_AssetPath);
+            if (key != null)
+                lock (s_ImportedAssets) s_ImportedAssets.Add(key);
+        }
+
+        /// <summary>Clears imported state for this tree (e.g. a corrupt reimport).</summary>
+        internal void ClearImported()
+        {
+            m_HasImported = false;
+            ForgetImported(m_Guid, m_AssetPath);
+        }
+
+        /// <summary>Removes recorded imported state for a deleted or test-cleaned tree.</summary>
+        internal static void ForgetImported(string guid, string path = null)
+        {
+            lock (s_ImportedAssets)
+            {
+                if (!string.IsNullOrEmpty(guid)) s_ImportedAssets.Remove("g:" + guid.ToLowerInvariant());
+                if (!string.IsNullOrEmpty(path)) s_ImportedAssets.Remove("p:" + path.Replace('\\', '/'));
+            }
+        }
+
+        internal override bool HasPendingInMemoryEdits =>
+            base.HasPendingInMemoryEdits || m_AssignedScaleFactor.HasValue || m_SelectedWindAssigned;
+
+        internal override void ReadSettings(YNode body)
+        {
+            m_HasImported = IsImportedAsset(m_Guid, m_AssetPath);
+        }
 
         float F(string path, float fallback = 0f) => MetaSettings.Float(m_Settings, path, fallback);
         bool B(string path, bool fallback = false) => MetaSettings.Bool(m_Settings, path, fallback);

@@ -63,7 +63,7 @@ namespace Unbound.SpeedTree
                     import.Discard();
                     import = Pass(info, importer, tree, skipPreprocess: false);
                 }
-                importer.m_HasImported = true;
+                importer.MarkImported();
                 var file = import.File();
                 replaced.Clear();
                 ExtraMapsLinear(import.MaterialsUsed(), replaced);

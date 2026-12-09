@@ -39,6 +39,9 @@ namespace UnityEditor
         /// tests/projects/assetdbtexturerest tex/format/*).</summary>
         TextureImporterFormat m_LastSetTextureFormat;
 
+        internal override bool HasPendingInMemoryEdits =>
+            base.HasPendingInMemoryEdits || m_LastSetTextureFormat != 0;
+
         internal override void ReadSettings(YNode body)
         {
             m_LastSetTextureFormat = 0;
@@ -626,6 +629,7 @@ namespace UnityEditor
                     return;
                 }
                 m_LastSetTextureFormat = value;
+                if (value != 0) PromoteCached();
                 int raw = (int)value;
                 switch (raw)
                 {

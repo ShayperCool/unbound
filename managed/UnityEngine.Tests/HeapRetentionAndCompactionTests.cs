@@ -360,5 +360,273 @@ namespace UnityEngine.Tests
                 GfxStream.TrimOversizedBuffer();
             }
         }
+
+        const string SpeedTreeMetaSection =
+            "SpeedTreeImporter:\n"
+            + "  externalObjects: {}\n"
+            + "  serializedVersion: 7\n"
+            + "  mainColor: {r: 1, g: 1, b: 1, a: 1}\n"
+            + "  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n"
+            + "  alphaTestRef: 0.33\n"
+            + "  bestWindQuality: 4\n"
+            + "  selectedWindQuality: 3\n"
+            + "  hasBillboard: 1\n"
+            + "  lODSettings:\n"
+            + "  - enableSettingOverride: 0\n"
+            + "    height: 0.5\n"
+            + "    castShadows: 1\n"
+            + "    receiveShadows: 1\n"
+            + "    useLightProbes: 1\n"
+            + "    reflectionProbeUsage: 1\n"
+            + "    enableBump: 1\n"
+            + "    enableHue: 0\n"
+            + "    enableSubsurface: 1\n"
+            + "    windQuality: 4\n"
+            + "  scaleFactor: 0.3048\n"
+            + "  unitConversionEnumValue: 1\n"
+            + "  materialLocation: 1\n"
+            + "  fileIDType: 2\n"
+            + "  userData: \n";
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference<AssetImporter> CacheImportedSpeedTreeImporter(string path, string guid, YNode body)
+        {
+            var imp = (SpeedTreeImporter)AssetImporter.FromMeta(path, guid, "SpeedTreeImporter", body);
+            Assert.False(imp.hasImported);
+            imp.MarkImported();
+            Assert.True(imp.hasImported);
+            AssetImporter.CacheForTests(path, imp);
+            return new WeakReference<AssetImporter>(imp);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference<AssetImporter> CacheEditedSpeedTreeImporter(string path, string guid, YNode body)
+        {
+            var imp = (SpeedTreeImporter)AssetImporter.FromMeta(path, guid, "SpeedTreeImporter", body);
+            AssetImporter.CacheForTests(path, imp);
+            imp.scaleFactor = 1.75f;
+            return new WeakReference<AssetImporter>(imp);
+        }
+
+        [Fact]
+        public void SpeedTreeImporterHasImportedSurvivesDemotionAndCollectionWhileCleanImporterIsCollected()
+        {
+            const string importedPath = "Assets/__O044b_ImportedTree.spm";
+            const string importedGuid = "a1b2c3d4e5f60718293a4b5c6d7e8f01";
+            const string unimportedPath = "Assets/__O044b_UnimportedTree.spm";
+            const string unimportedGuid = "a1b2c3d4e5f60718293a4b5c6d7e8f02";
+            const string editedPath = "Assets/__O044b_EditedTree.spm";
+            const string editedGuid = "a1b2c3d4e5f60718293a4b5c6d7e8f03";
+            var body = TestYaml.DocumentBody(SpeedTreeMetaSection);
+            try
+            {
+                var importedWeak = CacheImportedSpeedTreeImporter(importedPath, importedGuid, body);
+                WeakReference<AssetImporter> editedWeak = null;
+                if (TestRelease.RunMeasured)
+                    editedWeak = CacheEditedSpeedTreeImporter(editedPath, editedGuid, body);
+
+                // Clean imported SpeedTreeImporter must still be demoted and GC-collected to keep RAM savings.
+                AssetImporter.DemoteCleanCached();
+                Assert.False(AssetImporter.IsStronglyCachedForTests(importedPath));
+                if (editedWeak != null)
+                    Assert.True(AssetImporter.IsStronglyCachedForTests(editedPath));
+
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
+
+                Assert.False(importedWeak.TryGetTarget(out _));
+                Assert.Null(AssetImporter.TryGetCached(importedPath));
+
+                // Recreating from .meta (as AssetImporter.GetAtPath does after GC collection) must
+                // restore hasImported == true alongside all .meta settings.
+                var recreated = (SpeedTreeImporter)AssetImporter.FromMeta(importedPath, importedGuid, "SpeedTreeImporter", body);
+                Assert.True(recreated.hasImported);
+                Assert.Equal(0.3048f, recreated.scaleFactor);
+                Assert.True(recreated.hasBillboard);
+                Assert.Equal(4, recreated.bestWindQuality);
+                Assert.Equal(3, recreated.selectedWindQuality);
+                Assert.Equal(SpeedTreeImporter.MaterialLocation.InPrefab, recreated.materialLocation);
+                Assert.Equal(new[] { 0.5f }, recreated.LODHeights);
+
+                // Control: a never-imported tree recreated from .meta still reports hasImported == false.
+                var neverImported = (SpeedTreeImporter)AssetImporter.FromMeta(unimportedPath, unimportedGuid, "SpeedTreeImporter", body);
+                Assert.False(neverImported.hasImported);
+
+                // Control: clearing imported state (e.g. corrupt reimport) resets hasImported on both
+                // the live instance and subsequent recreations from .meta.
+                recreated.ClearImported();
+                Assert.False(recreated.hasImported);
+                var afterClear = (SpeedTreeImporter)AssetImporter.FromMeta(importedPath, importedGuid, "SpeedTreeImporter", body);
+                Assert.False(afterClear.hasImported);
+
+                // Control: ForgetImported (deleted asset) also clears recorded state.
+                afterClear.MarkImported();
+                Assert.True(afterClear.hasImported);
+                SpeedTreeImporter.ForgetImported(importedGuid, importedPath);
+                var afterForget = (SpeedTreeImporter)AssetImporter.FromMeta(importedPath, importedGuid, "SpeedTreeImporter", body);
+                Assert.False(afterForget.hasImported);
+
+                // Control: edited SpeedTreeImporter stayed pinned and survived GC.
+                if (editedWeak != null)
+                {
+                    Assert.True(editedWeak.TryGetTarget(out var liveEdited));
+                    Assert.Equal(1.75f, ((SpeedTreeImporter)liveEdited).scaleFactor);
+                }
+            }
+            finally
+            {
+                SpeedTreeImporter.ForgetImported(importedGuid, importedPath);
+                SpeedTreeImporter.ForgetImported(unimportedGuid, unimportedPath);
+                SpeedTreeImporter.ForgetImported(editedGuid, editedPath);
+                AssetImporter.Evict(importedPath);
+                AssetImporter.Evict(unimportedPath);
+                AssetImporter.Evict(editedPath);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference<AssetImporter> CacheDemoteThenMutateUserDataDirectly(string path, string newUserData)
+        {
+            var imp = (TextureImporter)ObjectConstruction.CreateWithBacking(typeof(TextureImporter));
+            imp.m_AssetPath = path;
+            imp.m_Settings = new YNode { Kind = YKind.Map, Keys = new[] { "isReadable" }, Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = "0" } } };
+            imp.m_LoadedUserData = "";
+            imp.m_Loaded = true;
+            AssetImporter.CacheForTests(path, imp);
+
+            AssetImporter.DemoteCleanCached();
+            Assert.False(AssetImporter.IsStronglyCachedForTests(path));
+
+            // Mutating userData on a live weak-cached reference promotes it without another GetAtPath.
+            imp.userData = newUserData;
+            Assert.True(AssetImporter.IsStronglyCachedForTests(path));
+            return new WeakReference<AssetImporter>(imp);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference<AssetImporter> CacheUncompressedTextureFormatEdit(string path)
+        {
+            var imp = (TextureImporter)ObjectConstruction.CreateWithBacking(typeof(TextureImporter));
+            imp.m_AssetPath = path;
+            imp.m_Settings = new YNode { Kind = YKind.Map, Keys = new[] { "isReadable" }, Values = new[] { new YNode { Kind = YKind.Scalar, Scalar = "0" } } };
+            imp.m_Loaded = true;
+            AssetImporter.CacheForTests(path, imp);
+
+            AssetImporter.DemoteCleanCached();
+            Assert.False(AssetImporter.IsStronglyCachedForTests(path));
+
+            // Uncompressed legacy textureFormat does not touch textureCompression/Changed(),
+            // so it must still promote and stay pinned to preserve m_LastSetTextureFormat.
+#pragma warning disable CS0618
+            imp.textureFormat = TextureImporterFormat.RGBA32;
+#pragma warning restore CS0618
+            Assert.True(AssetImporter.IsStronglyCachedForTests(path));
+            return new WeakReference<AssetImporter>(imp);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference<AssetImporter> CacheModelImporterWithReimportedAutoMapReset(string path, bool triggerReimport)
+        {
+            var body = TestYaml.DocumentBody("ModelImporter:\n  autoGenerateAvatarMappingIfUnspecified: 0\n  userData: \n");
+            var imp = (ModelImporter)AssetImporter.FromMeta(path, "b1b2c3d4e5f60718293a4b5c6d7e8f01", "ModelImporter", body);
+            AssetImporter.CacheForTests(path, imp);
+            if (triggerReimport)
+                imp.Reimported();
+            return new WeakReference<AssetImporter>(imp);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference<AssetImporter> CacheVisualEffectImporter(string path, bool editTemplate)
+        {
+            var body = TestYaml.DocumentBody("VisualEffectImporter:\n  userData: \n");
+            var imp = (UnityEditor.VFX.VisualEffectImporter)AssetImporter.FromMeta(path, "c1b2c3d4e5f60718293a4b5c6d7e8f01", "VisualEffectImporter", body);
+            AssetImporter.CacheForTests(path, imp);
+            if (editTemplate)
+            {
+                AssetImporter.DemoteCleanCached();
+                Assert.False(AssetImporter.IsStronglyCachedForTests(path));
+                imp.templateProperty = new UnityEditor.VFX.VFXTemplate
+                {
+                    name = "CustomTemplate",
+                    category = "Effects",
+                    description = "In-memory edit",
+                };
+                Assert.True(AssetImporter.IsStronglyCachedForTests(path));
+            }
+            return new WeakReference<AssetImporter>(imp);
+        }
+
+        [Fact]
+        public void BuiltInImportersPreserveInMemoryOnlyStateAcrossDemotionAndCollection()
+        {
+            const string directUserDataPath = "Assets/__O044b_DirectUserData.png";
+            const string texFormatPath = "Assets/__O044b_TexFormat.png";
+            const string cleanModelPath = "Assets/__O044b_CleanModel.fbx";
+            const string resetModelPath = "Assets/__O044b_ResetModel.fbx";
+            const string cleanVfxPath = "Assets/__O044b_Clean.vfx";
+            const string editedVfxPath = "Assets/__O044b_Edited.vfx";
+            try
+            {
+                var directUserDataWeak = CacheDemoteThenMutateUserDataDirectly(directUserDataPath, "direct-edit");
+                var cleanModelWeak = CacheModelImporterWithReimportedAutoMapReset(cleanModelPath, triggerReimport: false);
+                var cleanVfxWeak = CacheVisualEffectImporter(cleanVfxPath, editTemplate: false);
+                var editedVfxWeak = CacheVisualEffectImporter(editedVfxPath, editTemplate: true);
+                WeakReference<AssetImporter> texFormatWeak = null;
+                WeakReference<AssetImporter> resetModelWeak = null;
+                if (TestRelease.RunMeasured)
+                {
+                    texFormatWeak = CacheUncompressedTextureFormatEdit(texFormatPath);
+                    resetModelWeak = CacheModelImporterWithReimportedAutoMapReset(resetModelPath, triggerReimport: true);
+                }
+
+                AssetImporter.DemoteCleanCached();
+
+                Assert.True(AssetImporter.IsStronglyCachedForTests(directUserDataPath));
+                Assert.False(AssetImporter.IsStronglyCachedForTests(cleanModelPath));
+                Assert.False(AssetImporter.IsStronglyCachedForTests(cleanVfxPath));
+                Assert.True(AssetImporter.IsStronglyCachedForTests(editedVfxPath));
+                if (TestRelease.RunMeasured)
+                {
+                    Assert.True(AssetImporter.IsStronglyCachedForTests(texFormatPath));
+                    Assert.True(AssetImporter.IsStronglyCachedForTests(resetModelPath));
+                }
+
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, true, true);
+
+                // Clean ModelImporter and VisualEffectImporter are still collected.
+                Assert.False(cleanModelWeak.TryGetTarget(out _));
+                Assert.False(cleanVfxWeak.TryGetTarget(out _));
+
+                // In-memory-only edits survive GC with their values intact.
+                Assert.True(directUserDataWeak.TryGetTarget(out var liveUserData));
+                Assert.Equal("direct-edit", liveUserData.userData);
+
+                Assert.True(editedVfxWeak.TryGetTarget(out var liveVfx));
+                Assert.Equal("CustomTemplate", ((UnityEditor.VFX.VisualEffectImporter)liveVfx).templateProperty.name);
+
+                if (TestRelease.RunMeasured)
+                {
+                    Assert.True(texFormatWeak.TryGetTarget(out var liveTex));
+#pragma warning disable CS0618
+                    Assert.Equal(TextureImporterFormat.RGBA32, ((TextureImporter)liveTex).textureFormat);
+#pragma warning restore CS0618
+
+                    Assert.True(resetModelWeak.TryGetTarget(out var liveModel));
+                    Assert.True(((ModelImporter)liveModel).autoGenerateAvatarMappingIfUnspecified);
+                }
+            }
+            finally
+            {
+                AssetImporter.Evict(directUserDataPath);
+                AssetImporter.Evict(texFormatPath);
+                AssetImporter.Evict(cleanModelPath);
+                AssetImporter.Evict(resetModelPath);
+                AssetImporter.Evict(cleanVfxPath);
+                AssetImporter.Evict(editedVfxPath);
+            }
+        }
     }
 }

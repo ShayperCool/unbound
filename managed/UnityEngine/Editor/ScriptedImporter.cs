@@ -50,6 +50,7 @@ namespace UnityEditor
                 {
                     if (UserDataMarksDirty) EditorUtility.SetDirty(this);
                     if (Compat.AssetPostprocessorParityMeasured) m_UserDataChanged = true;
+                    PromoteCached();
                 }
                 m_UserData = normalized;
             }

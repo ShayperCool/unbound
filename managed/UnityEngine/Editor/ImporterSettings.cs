@@ -754,6 +754,9 @@ namespace UnityEditor
         string m_AutoMapDiskValue;
         bool m_AutoMapResetOnReimport;
 
+        internal override bool HasPendingInMemoryEdits =>
+            base.HasPendingInMemoryEdits || m_HasLiveSourceAvatar || m_AutoMapResetOnReimport;
+
         int I(string path, int fallback = 0) => MetaSettings.Int(m_Settings, path, fallback);
         float Flt(string path, float fallback = 0f) => MetaSettings.Float(m_Settings, path, fallback);
         bool B(string path, bool fallback = false) => MetaSettings.Bool(m_Settings, path, fallback);
@@ -820,6 +823,7 @@ namespace UnityEditor
                 {
                     m_AutoMapDiskValue = prev;
                     m_AutoMapResetOnReimport = true;
+                    PromoteCached();
                     MetaSettings.SetBool(m_Settings, "autoGenerateAvatarMappingIfUnspecified", true);
                     m_ImportedSettings = MetaSettings.ToJson(m_Settings);
                 }
