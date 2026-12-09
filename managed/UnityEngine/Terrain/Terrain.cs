@@ -102,6 +102,7 @@ namespace UnityEngine
                 m_TerrainData?.m_Users.Remove(this);
                 m_TerrainData = value;
                 if (value != null && !value.m_Users.Contains(this)) value.m_Users.Add(this);
+                Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
             }
         }
 

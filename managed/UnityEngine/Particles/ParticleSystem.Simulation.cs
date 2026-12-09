@@ -993,6 +993,7 @@ namespace UnityEngine
             int count = Math.Min(requested, Math.Max(0, capacity - start));
             if (count <= 0) return;
             m_ParticleStateVersion++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
             BeginCustomStartRun();
             int aligned = checked((start + 3) & ~3);
             int lanes = checked((count + 3) & ~3);
@@ -1425,7 +1426,11 @@ namespace UnityEngine
                     speedNt = m_SpeedNt, spreadIndex = spreadIndex, spreadCount = spreadCount });
                 return;
             }
-            if (count > 0) m_ParticleStateVersion++;
+            if (count > 0)
+            {
+                m_ParticleStateVersion++;
+                Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+            }
             var emitter = EmitterMatrixAt(EmitterPositionAt(preAge));
             float nt = Mathf.Clamp01(birthTime / Mathf.Max(m_Main.duration, 0.0001f));
             if (!m_HasContext) m_Context = MakeContext();

@@ -148,6 +148,7 @@ namespace UnityEngine
         {
             if (m_IsPlaying) m_ProceduralLost = true;
             m_ParticleStateVersion++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
             return this;
         }
 
@@ -1029,6 +1030,7 @@ namespace UnityEngine
         {
             if (count <= 0) return;
             m_ParticleStateVersion++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
             MaterializeAxisOfRotation();
             for (int k = 0; k < count; k++)
             {

@@ -822,10 +822,49 @@ namespace UnityEngine.Tests
                 RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
                 Assert.True(RenderWorldNative.TryGetRendererWorldBounds(psr, out var psWb2));
                 Assert.True(psWb2.center.y > psWb1.center.y + 20f);
+
+                // 9. Same-frame ParticleSystem.Emit(int) under measured StartsInBatches must invalidate memoization.
+                var emitGo = Track(new GameObject("DynEmit") { layer = layerA });
+                emitGo.transform.position = new Vector3(0f, 0f, 40f);
+                var emitPs = emitGo.AddComponent<ParticleSystem>();
+                var emitPsr = emitGo.GetComponent<ParticleSystemRenderer>();
+                emitPsr.sharedMaterial = mat;
+                var emitMain = emitPs.main;
+                emitMain.playOnAwake = false;
+                emitMain.simulationSpace = ParticleSystemSimulationSpace.World;
+                emitMain.startSpeed = 0f;
+                emitMain.startSize = 2f;
+                emitPs.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(emitPsr, out var emitWbBefore));
+                Assert.Equal(Vector3.zero, emitWbBefore.size);
+                emitPs.Emit(1);
+                Assert.Equal(1, emitPs.particleCount);
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(emitPsr, out var emitWbAfter));
+                Assert.True(emitWbAfter.size.x > 0f);
+                Assert.InRange(emitWbAfter.center.z, 38f, 42f);
+
+                // 10. Same-frame RectTransform-hosted SpriteRenderer size/sprite mutation must invalidate memoization.
+                var spriteGo = Track(new GameObject("DynRectSprite", typeof(RectTransform)) { layer = layerA });
+                var sr = spriteGo.AddComponent<SpriteRenderer>();
+                var tex = Track(new Texture2D(4, 4));
+                var smallSprite = Track(Sprite.Create(tex, new Rect(0, 0, 2, 2), new Vector2(0.5f, 0.5f), 1f));
+                sr.sprite = smallSprite;
+                sr.drawMode = SpriteDrawMode.Sliced;
+                sr.size = new Vector2(2f, 2f);
+                Assert.True(sr.m_NativeDynamicBounds);
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(sr, out var srWb1));
+                Assert.Equal(1f, srWb1.extents.x, 3);
+                sr.size = new Vector2(12f, 4f);
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(sr, out var srWb2));
+                Assert.Equal(6f, srWb2.extents.x, 3);
             }
 
-            // 9. Control under unmeasured release: Mesh.bounds mutation on a SkinnedMeshRenderer
-            //    whose mesh is NOT attached to any MeshFilter (m_UsedByMeshFilter == false).
+            // 11. Control under unmeasured release: Mesh.bounds mutation on a SkinnedMeshRenderer
+            //     whose mesh is NOT attached to any MeshFilter (m_UsedByMeshFilter == false).
             using (TestRelease.Pin(TestRelease.Unmeasured))
             {
                 var unmeasuredMesh = MakeQuadMesh();

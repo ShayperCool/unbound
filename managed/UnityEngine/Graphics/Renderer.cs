@@ -1434,10 +1434,15 @@ namespace UnityEngine
 
         internal void SyncSpriteLocalBounds()
         {
-            if (m_NativeRenderSlot >= 0 && !m_NativeDynamicBounds && !LocalBoundsOverride.HasValue)
+            if (m_NativeRenderSlot < 0 || LocalBoundsOverride.HasValue) return;
+            if (!m_NativeDynamicBounds)
             {
                 var lb = GetLocalBounds();
                 RenderWorldNative.UpdateRendererLocalBounds(this, in lb);
+            }
+            else
+            {
+                RenderWorldNative.InvalidateDynamicSync();
             }
         }
 
