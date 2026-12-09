@@ -856,7 +856,12 @@ impl crate::Queue for Queue {
             // using a monotonic sequence pair so callers running with `PresentMode::Immediate`
             // can avoid calling `nextDrawable` while a prior drawable is still awaiting display
             // scanout, and any dropped callback self-heals on the next completed present.
-            if objc2::available!(macos = 10.15.4, ios = 10.3, tvos = 10.2, visionos = 1.0) {
+            if objc2::available!(macos = 10.15.4, ios = 10.3, tvos = 10.2, visionos = 1.0)
+                && objc2_foundation::NSObjectProtocol::respondsToSelector(
+                    &*texture.drawable,
+                    objc2::sel!(addPresentedHandler:),
+                )
+            {
                 let progress = Arc::clone(&*surface.present_progress.read());
                 let seq = progress.begin_present();
                 let presented_block = block2::RcBlock::new(
