@@ -60,6 +60,16 @@ panic = "abort"
 strip = true
 debug = false
 
+# Size-optimized mobile release profile for iOS `libunbound_ios.a`.
+[profile.ios-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
 # Native sampler LOD bias, retaining the pinned backend ownership and cache.
 [patch.crates-io]
 wgpu = { path = "vendor/wgpu-sampler/wgpu" }

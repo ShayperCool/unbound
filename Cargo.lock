@@ -4974,6 +4974,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbound-ios"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "serde",
+ "serde_json",
+ "tracing",
+ "unbound-compat",
+ "unbound-graphics",
+ "unbound-plugin-api",
+ "wgpu",
+]
+
+[[package]]
 name = "unbound-jobs"
 version = "0.3.0"
 dependencies = [
