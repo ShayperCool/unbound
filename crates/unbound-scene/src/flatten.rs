@@ -184,6 +184,9 @@ pub fn flatten_owned(
         let source = match prefabs.prefab(source_guid, stack) {
             Ok(source) => source,
             Err(error) => {
+                if error.chain().any(|e| e.is::<crate::NeedsMainThread>()) {
+                    return Err(error);
+                }
                 let missing = error.downcast_ref::<MissingPrefab>().is_some();
                 let index = index.get_or_insert_with(|| {
                     PlaceholderIndex::new(&out[..initial_len], &stripped_docs)

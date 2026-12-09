@@ -62,9 +62,28 @@ pub fn documents(guid: Guid) -> Result<Vec<Document>> {
 static POSTPROCESS_MODELS: AtomicBool = AtomicBool::new(false);
 static POSTPROCESS_PREFABS: AtomicBool = AtomicBool::new(false);
 
-/// Whether any model or prefab import postprocessors are active in this session.
-pub fn postprocessing_active() -> bool {
-    POSTPROCESS_MODELS.load(Ordering::SeqCst) || POSTPROCESS_PREFABS.load(Ordering::SeqCst)
+/// Whether prefab import postprocessors (`OnPostprocessPrefab`) are active in this session.
+pub fn postprocesses_prefabs() -> bool {
+    POSTPROCESS_PREFABS.load(Ordering::SeqCst)
+}
+
+/// Whether active postprocessors apply to `file` (models check `OnPostprocessModel`, prefabs check
+/// `OnPostprocessPrefab`, and all other asset kinds receive neither).
+pub fn postprocesses_file(file: &Path) -> bool {
+    let Some(extension) = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return false;
+    };
+    if extension == "prefab" {
+        POSTPROCESS_PREFABS.load(Ordering::SeqCst)
+    } else if unbound_assets::model::EXTENSIONS.contains(&extension.as_str()) {
+        POSTPROCESS_MODELS.load(Ordering::SeqCst)
+    } else {
+        false
+    }
 }
 
 /// Sets which imports the postprocessors change; true when that differs from before (expanded

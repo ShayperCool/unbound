@@ -21,7 +21,7 @@ use unbound_assets::texture::ImportedTexture;
 use unbound_yaml::Guid;
 
 /// Maximum RAM retained in the transient texture handoff map.
-const MAX_PREFETCH_TEXTURE_BYTES: usize = 64 << 20;
+const MAX_PREFETCH_TEXTURE_BYTES: usize = 96 << 20;
 /// Maximum RAM retained in the transient sprite-atlas-page handoff map.
 const MAX_PREFETCH_ATLAS_PAGE_BYTES: usize = 64 << 20;
 /// Maximum RAM retained in the transient compacted audio PCM handoff map.

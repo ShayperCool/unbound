@@ -259,15 +259,19 @@ where
             .into());
         }
         if (is_prefab || !is_prefab_file(&file))
-            && let Some(postprocessed) = self
-                .postprocess
-                .as_ref()
-                .and_then(|p| p(guid, &file, &expanded))
+            && let Some(postprocess) = self.postprocess.as_ref()
         {
-            expanded =
-                postprocessed.with_context(|| format!("postprocessing {}", file.display()))?;
-            if is_prefab {
-                name_prefab_root(&mut expanded, &file);
+            if let Some(pred) = allow_callbacks
+                && !pred(guid, &file)
+            {
+                return Err(NeedsMainThread.into());
+            }
+            if let Some(postprocessed) = postprocess(guid, &file, &expanded) {
+                expanded =
+                    postprocessed.with_context(|| format!("postprocessing {}", file.display()))?;
+                if is_prefab {
+                    name_prefab_root(&mut expanded, &file);
+                }
             }
         }
         expanded.shrink_to_fit();

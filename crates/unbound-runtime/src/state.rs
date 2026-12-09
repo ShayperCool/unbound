@@ -3263,7 +3263,7 @@ fn yaml_docs_cache_key(file: &Path, root_hash: &[u8; 32]) -> String {
 }
 
 fn cached_yaml_deps_valid(s: &RuntimeState, deps: &[CachedYamlDep]) -> bool {
-    if !deps.is_empty() && crate::imported_prefabs::postprocessing_active() {
+    if !deps.is_empty() && crate::imported_prefabs::postprocesses_prefabs() {
         return false;
     }
     let db = s.db();
@@ -3291,7 +3291,7 @@ fn cached_yaml_deps_valid(s: &RuntimeState, deps: &[CachedYamlDep]) -> bool {
 }
 
 fn build_cacheable_yaml_deps(s: &RuntimeState, deps: &[Guid]) -> Option<Vec<CachedYamlDep>> {
-    if !deps.is_empty() && crate::imported_prefabs::postprocessing_active() {
+    if !deps.is_empty() && crate::imported_prefabs::postprocesses_prefabs() {
         return None;
     }
     let db = s.db();
@@ -3328,9 +3328,6 @@ fn build_prefetched_doc_deps(
     deps: &[Guid],
 ) -> Option<Vec<crate::scene_prefetch::PrefetchedDocDep>> {
     use crate::scene_prefetch::PrefetchedDocDep;
-    if !deps.is_empty() && crate::imported_prefabs::postprocessing_active() {
-        return None;
-    }
     let db = s.db();
     let mut out = Vec::with_capacity(deps.len());
     for &guid in deps {
@@ -3340,6 +3337,9 @@ fn build_prefetched_doc_deps(
         match db.by_guid(guid) {
             None => out.push(PrefetchedDocDep::Missing { guid }),
             Some(asset) => {
+                if crate::imported_prefabs::postprocesses_file(&asset.file) {
+                    return None;
+                }
                 let hash = s.imports.content_hash_of(&asset.file).ok()?;
                 out.push(PrefetchedDocDep::File {
                     guid,
@@ -3357,13 +3357,13 @@ fn prefetched_doc_deps_valid(
     deps: &[crate::scene_prefetch::PrefetchedDocDep],
 ) -> bool {
     use crate::scene_prefetch::PrefetchedDocDep;
-    if !deps.is_empty() && crate::imported_prefabs::postprocessing_active() {
-        return false;
-    }
     let db = s.db();
     for dep in deps {
         match dep {
             PrefetchedDocDep::File { guid, path, hash } => {
+                if crate::imported_prefabs::postprocesses_file(path) {
+                    return false;
+                }
                 let Some(asset) = db.by_guid(*guid) else {
                     return false;
                 };
@@ -3385,7 +3385,7 @@ fn prefetched_doc_deps_valid(
 }
 
 fn can_expand_prefab_off_main(s: &RuntimeState, guid: Guid, file: &Path) -> bool {
-    if crate::imported_prefabs::postprocessing_active() {
+    if crate::imported_prefabs::postprocesses_file(file) {
         return false;
     }
     if file
