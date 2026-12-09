@@ -570,7 +570,6 @@ impl UnityRenderer {
         value: u32,
         passes: &mut Vec<Op>,
         open: &mut bool,
-        depth_mark: &mut usize,
     ) {
         let counter = match self.buffers.get(&handle).map(|b| b.counter.clone()) {
             Some(Some(counter)) => counter,
@@ -604,13 +603,13 @@ impl UnityRenderer {
         }
         if !hazard {
             if self.pre_stage_buffer_handles.contains(&handle) {
-                self.flush_ops(passes, open, depth_mark);
+                self.flush_ops(passes, open);
             }
             self.queue.write_buffer(&counter, 0, &bytes);
             return;
         }
         if staged_bytes + bytes.len() > super::MAX_STAGING_BATCH_BYTES {
-            self.flush_ops(passes, open, depth_mark);
+            self.flush_ops(passes, open);
             let copy = super::StageCopy::append(
                 &mut self.pre_stage_uploads,
                 &counter,
@@ -850,7 +849,6 @@ fn main() {
         data: &[u8],
         passes: &mut Vec<Op>,
         open: &mut bool,
-        depth_mark: &mut usize,
     ) {
         let Some(b) = self.buffers.get_mut(&handle) else {
             self.warn_once(format!("buf{handle}"), || {
@@ -885,7 +883,7 @@ fn main() {
         let staged_bytes = self.pre_stage_uploads.len() + self.staging_uploads.len();
         if padded_len <= super::MAX_COALESCED_UPLOAD_BYTES {
             if staged_bytes + padded_len > super::MAX_STAGING_BATCH_BYTES {
-                self.flush_ops(passes, open, depth_mark);
+                self.flush_ops(passes, open);
                 let copy = super::StageCopy::append(
                     &mut self.pre_stage_uploads,
                     &dst,
@@ -923,7 +921,7 @@ fn main() {
             // Oversized upload (> MAX_COALESCED_UPLOAD_BYTES) with prior in-batch or pre-stage
             // references: flush queued work first so direct `queue.write_buffer` stays strictly
             // ordered after them.
-            self.flush_ops(passes, open, depth_mark);
+            self.flush_ops(passes, open);
         }
         if padded_len == raw_len {
             self.queue.write_buffer(&dst, offset, slice);
@@ -937,6 +935,7 @@ fn main() {
 
     pub(super) fn release_buffer(&mut self, handle: u64) {
         self.evict_buffer_groups(handle);
+        self.indirect_args.cache.retain(|k, _| k.0 != handle);
         if let Some(buffer) = self.buffers.remove(&handle) {
             self.compute_bindings.release_buffer(&buffer.buffer);
             if let Some(counter) = buffer.counter {
@@ -1000,7 +999,6 @@ fn main() {
         };
         self.pending_buffer_handles.insert(handle);
         self.deferred_open = false;
-        let depth_clean = self.deferred_depth_mark == self.encoded_ops + self.deferred_passes.len();
         self.deferred_passes
             .push(Op::AsyncReadback(Some(super::readback::PendingReadback {
                 id,
@@ -1012,9 +1010,6 @@ fn main() {
                     size: size as usize,
                 },
             })));
-        if depth_clean {
-            self.deferred_depth_mark = self.encoded_ops + self.deferred_passes.len();
-        }
         if self.exceeds_pending_budget(&self.deferred_passes) {
             self.flush_deferred();
         }

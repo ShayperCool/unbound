@@ -1781,7 +1781,6 @@ pub struct UnityRenderer {
     /// FIFO pool of cleared `Pass::items` vectors reused across frames so pass `i` keeps its capacity.
     pass_item_pool: VecDeque<Vec<PassItem>>,
     deferred_open: bool,
-    deferred_depth_mark: usize,
     /// Coalesced CPU-to-GPU buffer upload bytes uploaded once per `encode()` and copied into
     /// destination buffers via `Op::StageCopy` for in-batch buffer-write hazards.
     staging_uploads: Vec<u8>,
@@ -1845,11 +1844,8 @@ pub struct UnityRenderer {
     /// Far-plane depth textures (2D, cube) that unbound depth slots read.
     depth_default: [Option<wgpu::TextureView>; 2],
     /// The render target with a depth copy being drawn into (a depth-only one, or one whose depth
-    /// element draws sample), whose depth is copied for sampling when drawing moves on.
+    /// element draws sample), tracked so plugins can flush its depth copy when needed.
     depth_target: Option<u64>,
-    /// How many ops this executor has encoded: with the passes not encoded yet, the position
-    /// that marks where drawing into the depth target started across mid-frame submissions.
-    encoded_ops: usize,
     /// Depth copies the dispatch being planned needs updated before it.
     dispatch_fills: Vec<u64>,
     /// [`Self::repack_texture`]'s textures and views, oldest first, with last-used frame.
@@ -2086,7 +2082,6 @@ impl UnityRenderer {
             passes_scratch: Vec::new(),
             pass_item_pool: VecDeque::new(),
             deferred_open: false,
-            deferred_depth_mark: 0,
             staging_uploads: Vec::new(),
             pre_stage_uploads: Vec::new(),
             pre_stage_copies: Vec::new(),
@@ -2117,7 +2112,6 @@ impl UnityRenderer {
             error_program: None,
             depth_default: [None, None],
             depth_target: None,
-            encoded_ops: 0,
             dispatch_fills: Vec::new(),
             repack_textures: Vec::new(),
             framebuffer_resolve_layout: None,
@@ -2523,7 +2517,6 @@ impl UnityRenderer {
         self.process_packed(&mut passes);
         self.encode(passes);
         self.reset_pending_batch();
-        self.deferred_depth_mark = self.encoded_ops;
     }
 
     fn last_pass_is_native_packed(passes: &[Op]) -> bool {
@@ -4234,11 +4227,6 @@ impl UnityRenderer {
         Some(bg)
     }
 
-    /// The position after `passes` among all ops this executor has encoded and will encode.
-    fn op_position(&self, passes: &[Op]) -> usize {
-        self.encoded_ops + passes.len()
-    }
-
     /// Marks texture `handle`'s float depth copy stale after its hardware depth buffer is written
     /// or cleared so the next float reader updates `depth_copy` lazily right before sampling.
     fn mark_depth_dirty(&mut self, handle: u64) {
@@ -5801,12 +5789,6 @@ impl UnityRenderer {
         let mut end_frames_seen = 0usize;
         let mut closed_in_encode = false;
         let mut draws = 0usize;
-        // The position (`op_position`) where the ops into the depth target being drawn start.
-        let mut depth_mark = if resuming {
-            self.deferred_depth_mark
-        } else {
-            self.encoded_ops
-        };
         // The instances an instance multiplier adds to a mesh-instancing call, drawn after its
         // last instance, from its draw, before the next command (`multiplied_instances`).
         let mut added: Option<(MeshInstanceSlot, commands::Draw)> = None;
@@ -5848,11 +5830,10 @@ impl UnityRenderer {
                         // queue submission. Only flush here if an unended prior frame already
                         // touched the screen in the pending batch or the batch budget was reached.
                         if self.screen_in_pending_batch || self.exceeds_pending_budget(&passes) {
-                            self.flush_ops(&mut passes, &mut open, &mut depth_mark);
+                            self.flush_ops(&mut passes, &mut open);
                         } else if !passes.is_empty() {
                             self.sync_msaa_targets(None, &mut passes);
                             self.process_packed(&mut passes);
-                            depth_mark = self.op_position(&passes);
                         }
                         self.screen_size =
                             (screen_width.max(1) as u32, screen_height.max(1) as u32);
@@ -6073,7 +6054,6 @@ impl UnityRenderer {
                         }
                         self.encode(std::mem::take(&mut passes));
                         self.reset_pending_batch();
-                        depth_mark = self.encoded_ops;
                         // Whether the current target's pass was drawing: a plugin event that does not
                         // care where it runs runs inside it on the Vulkan device.
                         self.plugin_pass_open |= open;
@@ -6129,7 +6109,6 @@ impl UnityRenderer {
                         self.depth_target = depth_owner(color, depth).filter(|h| {
                             self.textures.get(h).is_some_and(|t| t.depth_copy.is_some())
                         });
-                        depth_mark = self.op_position(&passes);
                         let changed = !self.same_target(color, depth, mip, slice, extra);
                         let keep_open = !changed
                             && open
@@ -6400,7 +6379,7 @@ impl UnityRenderer {
                     &Command::DefaultRenderingLayer(bits) => self.default_rendering_layer = bits,
                     &Command::SignalFence(sequence) => {
                         if sequence > 0 {
-                            let flushed = self.flush_ops(&mut passes, &mut open, &mut depth_mark);
+                            let flushed = self.flush_ops(&mut passes, &mut open);
                             self.signal_graphics_fence(sequence, !flushed);
                         }
                     }
@@ -6526,7 +6505,7 @@ impl UnityRenderer {
                         };
                         let clear_depth =
                             flags & (commands::clear::DEPTH | commands::clear::STENCIL) != 0;
-                        if target.depth.is_some() && flags & commands::clear::DEPTH != 0 {
+                        if target.depth.is_some() && clear_depth {
                             self.mark_current_depth_dirty();
                         }
                         let viewport = self.state.viewport;
@@ -7131,7 +7110,6 @@ impl UnityRenderer {
                             batch.bytes(data),
                             &mut passes,
                             &mut open,
-                            &mut depth_mark,
                         );
                     }
                     &Command::ReleaseBuffer(handle) => {
@@ -7181,7 +7159,7 @@ impl UnityRenderer {
                             {
                                 // Draw constants are packed from a CPU shadow. Read the completed
                                 // destination so preceding dispatches and copies are reflected too.
-                                self.flush_ops(&mut passes, &mut open, &mut depth_mark);
+                                self.flush_ops(&mut passes, &mut open);
                                 let bytes = self
                                     .read_buffer(destination, destination_offset, size)
                                     .expect("could not synchronize a copied constant buffer");
@@ -7198,13 +7176,7 @@ impl UnityRenderer {
                         }
                     }
                     &Command::SetCounter { buffer, value } => {
-                        self.set_counter_staged(
-                            buffer,
-                            value,
-                            &mut passes,
-                            &mut open,
-                            &mut depth_mark,
-                        );
+                        self.set_counter_staged(buffer, value, &mut passes, &mut open);
                     }
                     &Command::CopyCounter {
                         source,
@@ -7318,13 +7290,11 @@ impl UnityRenderer {
                     self.deferred_passes = std::mem::take(&mut passes);
                 }
                 self.deferred_open = open;
-                self.deferred_depth_mark = depth_mark;
                 return true;
             }
             self.process_packed(&mut passes);
             closed_in_encode = self.encode_frame(std::mem::take(&mut passes), end_frames_seen > 0);
             self.reset_pending_batch();
-            self.deferred_depth_mark = self.encoded_ops;
             true
         };
         if pin_gles {
@@ -9039,7 +9009,7 @@ impl UnityRenderer {
 
     /// Encodes and queues the work planned so far (before a GPU fence, readback, or budget overflow).
     /// Returns `true` if a GPU submission was issued.
-    fn flush_ops(&mut self, ops: &mut Vec<Op>, open: &mut bool, depth_mark: &mut usize) -> bool {
+    fn flush_ops(&mut self, ops: &mut Vec<Op>, open: &mut bool) -> bool {
         if ops.is_empty() && self.pre_stage_copies.is_empty() {
             return false;
         }
@@ -9047,7 +9017,6 @@ impl UnityRenderer {
         self.encode(std::mem::take(ops));
         self.reset_pending_batch();
         *open = false;
-        *depth_mark = self.encoded_ops;
         true
     }
 
@@ -9642,6 +9611,7 @@ impl UnityRenderer {
                     && p.args.is_empty()
                     && p.windows.is_empty()
                     && p.seed.is_none()
+                    && p.native_depth.is_none()
                     && p.target.extra.is_empty()
                     && p.target.resolve.is_none()
                     && p.target.native_packed == wgpu::MetalPackedFormat::None
@@ -9800,7 +9770,6 @@ impl UnityRenderer {
             return false;
         }
         Self::coalesce_empty_clear_passes(&mut passes);
-        self.encoded_ops += passes.len();
         let device = self.device.clone();
         const _: () = assert!(size_of::<DrawUniform>() == DRAW_SLOT as usize);
         let draw_bytes_len = self.uniforms.len() * size_of::<DrawUniform>();
@@ -10936,7 +10905,6 @@ impl UnityRenderer {
             let mut passes = std::mem::take(&mut self.deferred_passes);
             self.deferred_open = false;
             self.process_packed(&mut passes);
-            self.deferred_depth_mark = self.encoded_ops + passes.len();
             self.deferred_passes = passes;
         }
         match self.resolve_texture_read_plan(texture, mip, layer, rect, options) {
@@ -10984,9 +10952,6 @@ impl UnityRenderer {
                         copy_len,
                         decode: readback::ReadbackDecode::Texture(decode),
                     })));
-                // AsyncReadback does not write to any depth attachment; advance the depth mark so
-                // multi-layer readbacks do not emit redundant DepthCopy passes.
-                self.deferred_depth_mark = self.encoded_ops + self.deferred_passes.len();
                 if self.exceeds_pending_budget(&self.deferred_passes) {
                     self.flush_deferred();
                 }
@@ -13380,11 +13345,6 @@ mod tests {
                 .is_some_and(|t| t.depth_copy_dirty),
             "depth target 401 remains dirty until a float reader actually samples its depth copy"
         );
-        assert_eq!(
-            renderer.deferred_depth_mark,
-            renderer.encoded_ops + renderer.deferred_passes.len(),
-            "deferred_depth_mark must advance past non-depth-writing Op::AsyncReadback entries"
-        );
         renderer.execute(vec![Command::EndFrame].into());
         for id in ids {
             assert!(hub.wait(id, || renderer.flush_deferred()).is_some());
@@ -15106,5 +15066,81 @@ Shader "Tests/SrpCacheBuf" {
             panic!("expected Op::Pass");
         };
         assert_eq!(final_p.color_load, wgpu::LoadOp::Load);
+    }
+
+    #[test]
+    fn stencil_only_clear_marks_depth_copy_dirty() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        renderer.apply(Upload::UploadTexture(
+            601,
+            owned::Texture {
+                width: 8,
+                height: 8,
+                layers: 1,
+                mip_count: 1,
+                format: 0,
+                render_target: true,
+                depth_bits: 24,
+                samples: 1,
+                ..Default::default()
+            },
+        ));
+        assert!(renderer.depth_element_view(601).is_some());
+        renderer.textures.get_mut(&601).unwrap().depth_copy_dirty = false;
+
+        renderer.execute(
+            vec![
+                Command::SetTarget {
+                    color: 601,
+                    depth: 0,
+                    mip: 0,
+                    slice: 0,
+                    extra: commands::ArenaRange::EMPTY,
+                },
+                Command::Clear {
+                    flags: commands::clear::STENCIL,
+                    color: [0.0; 4],
+                    depth: 0.25,
+                    stencil: 1,
+                },
+            ]
+            .into(),
+        );
+        assert!(
+            renderer
+                .textures
+                .get(&601)
+                .is_some_and(|t| t.depth_copy_dirty),
+            "stencil-only clear also clears depth in encode_frame and must mark depth_copy_dirty"
+        );
+    }
+
+    #[test]
+    fn indirect_args_cache_evicts_on_buffer_release_and_recreate() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let handle = 777u64;
+        renderer.create_buffer(handle, 64, 0);
+        let (slot_a, off_a) = renderer.indirect_args.slot(&renderer.device);
+        let key = (handle, 0, 0, true, false, true);
+        renderer.indirect_args.cache.insert(key, (slot_a, off_a));
+        assert!(renderer.indirect_args.cache.contains_key(&key));
+
+        // Releasing and recreating the same handle within a single deferred submission must evict
+        // the old cache entry so the recreated buffer (which restarts at revision 0) never reuses
+        // stale sanitized arguments.
+        renderer.release_buffer(handle);
+        assert!(
+            !renderer.indirect_args.cache.contains_key(&key),
+            "release_buffer must evict cached indirect args slots for the released handle"
+        );
+        renderer.create_buffer(handle, 64, 0);
+        assert!(
+            !renderer.indirect_args.cache.contains_key(&key),
+            "recreating a buffer at the same handle must not hit a prior indirect args slot"
+        );
     }
 }

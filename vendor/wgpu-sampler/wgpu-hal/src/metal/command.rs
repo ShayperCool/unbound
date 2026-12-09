@@ -41,6 +41,7 @@ impl Default for super::CommandState {
             compute_needs_end_on_pass_exit: false,
             compute_reused: false,
             compute_concurrent: false,
+            compute_has_untracked_dispatch: false,
             compute_pipeline_ptr: 0,
             compute_slot_access: [None; super::CACHE_BUFFERS],
             compute_group_slot_masks: [0; crate::MAX_BIND_GROUPS],
@@ -320,6 +321,7 @@ impl super::CommandEncoder {
         self.state.compute_needs_end_on_pass_exit = false;
         self.state.compute_reused = false;
         self.state.compute_concurrent = false;
+        self.state.compute_has_untracked_dispatch = false;
         self.state.compute_pipeline_ptr = 0;
         self.state.cs_cache.reset();
         self.state.compute_slot_access.fill(None);
@@ -368,7 +370,8 @@ impl super::CommandEncoder {
         mut stage_cache: Option<&mut super::StageBindingCache>,
         mut compute_slots: Option<(
             &mut [Option<(NonNull<ProtocolObject<dyn MTLBuffer>>, bool)>; super::CACHE_BUFFERS],
-            &mut u32,
+            &mut [u32; crate::MAX_BIND_GROUPS],
+            usize,
         )>,
         encoder: Encoder<'_>,
         index_base: super::ResourceData<u32>,
@@ -378,14 +381,19 @@ impl super::CommandEncoder {
         group: &super::BindGroup,
     ) {
         use naga::ShaderStage as S;
-        if let Some((slot_access, group_mask)) = compute_slots.as_mut() {
-            let mut old = **group_mask;
-            while old != 0 {
-                let s = old.trailing_zeros() as usize;
-                old &= old - 1;
+        if let Some((slot_access, group_masks, gidx)) = compute_slots.as_mut() {
+            let other_mask = group_masks
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != *gidx)
+                .fold(0u32, |acc, (_, &m)| acc | m);
+            let mut to_clear = group_masks[*gidx] & !other_mask;
+            while to_clear != 0 {
+                let s = to_clear.trailing_zeros() as usize;
+                to_clear &= to_clear - 1;
                 slot_access[s] = None;
             }
-            **group_mask = 0;
+            group_masks[*gidx] = 0;
         }
         let stage = encoder.stage();
         let stage_counters = match stage {
@@ -430,6 +438,7 @@ impl super::CommandEncoder {
                     let off = offset as usize;
                     let raw_addr = ptr.as_ptr() as usize;
                     if let Some(cache) = stage_cache.as_deref_mut() {
+                        cache.invalidate_sizes_at(slot_idx);
                         if slot_idx < super::CACHE_BUFFERS {
                             let cached = cache.buffers[slot_idx];
                             if cached != (raw_addr, off) {
@@ -450,10 +459,10 @@ impl super::CommandEncoder {
                         let buffer = Some(unsafe { ptr.as_ref() });
                         encoder.set_buffer(buffer, off, slot_idx);
                     }
-                    if let Some((slot_access, group_mask)) = compute_slots.as_mut() {
+                    if let Some((slot_access, group_masks, gidx)) = compute_slots.as_mut() {
                         if slot_idx < super::CACHE_BUFFERS {
                             slot_access[slot_idx] = Some((*ptr, *writable));
-                            **group_mask |= 1u32 << slot_idx;
+                            group_masks[*gidx] |= 1u32 << slot_idx;
                         }
                     }
                     if let Some(size) = binding_size {
@@ -474,6 +483,7 @@ impl super::CommandEncoder {
                     let buffer = Some(unsafe { ptr.as_ref() });
                     let slot_idx = (resource_indices.buffers + index) as usize;
                     if let Some(cache) = stage_cache.as_deref_mut() {
+                        cache.invalidate_sizes_at(slot_idx);
                         if slot_idx < super::CACHE_BUFFERS {
                             cache.buffers[slot_idx] = (0, usize::MAX);
                         }
@@ -493,6 +503,7 @@ impl super::CommandEncoder {
                     let buffer = Some(unsafe { ptr.as_ref() });
                     let slot_idx = (resource_indices.buffers + index) as usize;
                     if let Some(cache) = stage_cache.as_deref_mut() {
+                        cache.invalidate_sizes_at(slot_idx);
                         if slot_idx < super::CACHE_BUFFERS {
                             cache.buffers[slot_idx] = (0, usize::MAX);
                         }
@@ -582,44 +593,64 @@ impl super::CommandEncoder {
             .iter()
             .fold(0u32, |acc, &m| acc | m);
 
-        let indirect_hazard =
-            indirect_buf.is_some_and(|ind| self.state.compute_written_buffers.contains(&ind));
-        if indirect_hazard {
-            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            self.state.compute_written_buffers.clear();
-            self.state.compute_read_buffers.clear();
+        let untracked =
+            self.state.compute_needs_end_on_pass_exit || self.state.compute_has_untracked_dispatch;
+        if untracked {
+            if self.state.compute_has_untracked_dispatch
+                || !self.state.compute_written_buffers.is_empty()
+                || !self.state.compute_read_buffers.is_empty()
+            {
+                encoder
+                    .memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
+                self.state.compute_written_buffers.clear();
+                self.state.compute_read_buffers.clear();
+                self.state.compute_has_untracked_dispatch = false;
+            }
+            if self.state.compute_needs_end_on_pass_exit {
+                self.state.compute_has_untracked_dispatch = true;
+            }
         } else {
-            self.state.compute_barrier_scratch.clear();
-            let mut m = active_mask;
-            while m != 0 {
-                let s = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if let Some((ptr, writable)) = self.state.compute_slot_access[s] {
-                    let conflict = self.state.compute_written_buffers.contains(&ptr)
-                        || (writable && self.state.compute_read_buffers.contains(&ptr));
-                    if conflict {
-                        let res = NonNull::from(ProtocolObject::from_ref(unsafe { ptr.as_ref() }));
-                        if !self.state.compute_barrier_scratch.contains(&res) {
-                            self.state.compute_barrier_scratch.push(res);
+            let indirect_hazard =
+                indirect_buf.is_some_and(|ind| self.state.compute_written_buffers.contains(&ind));
+            if indirect_hazard {
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                self.state.compute_written_buffers.clear();
+                self.state.compute_read_buffers.clear();
+            } else {
+                self.state.compute_barrier_scratch.clear();
+                let mut m = active_mask;
+                while m != 0 {
+                    let s = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if let Some((ptr, writable)) = self.state.compute_slot_access[s] {
+                        let conflict = self.state.compute_written_buffers.contains(&ptr)
+                            || (writable && self.state.compute_read_buffers.contains(&ptr));
+                        if conflict {
+                            let res =
+                                NonNull::from(ProtocolObject::from_ref(unsafe { ptr.as_ref() }));
+                            if !self.state.compute_barrier_scratch.contains(&res) {
+                                self.state.compute_barrier_scratch.push(res);
+                            }
                         }
                     }
                 }
-            }
-            if !self.state.compute_barrier_scratch.is_empty() {
-                let count = self.state.compute_barrier_scratch.len();
-                let ptr = NonNull::new(self.state.compute_barrier_scratch.as_mut_ptr()).unwrap();
-                unsafe {
-                    encoder.memoryBarrierWithResources_count(ptr, count);
+                if !self.state.compute_barrier_scratch.is_empty() {
+                    let count = self.state.compute_barrier_scratch.len();
+                    let ptr =
+                        NonNull::new(self.state.compute_barrier_scratch.as_mut_ptr()).unwrap();
+                    unsafe {
+                        encoder.memoryBarrierWithResources_count(ptr, count);
+                    }
+                    let scratch = &self.state.compute_barrier_scratch;
+                    self.state.compute_written_buffers.retain(|b| {
+                        let res = NonNull::from(ProtocolObject::from_ref(unsafe { b.as_ref() }));
+                        !scratch.contains(&res)
+                    });
+                    self.state.compute_read_buffers.retain(|b| {
+                        let res = NonNull::from(ProtocolObject::from_ref(unsafe { b.as_ref() }));
+                        !scratch.contains(&res)
+                    });
                 }
-                let scratch = &self.state.compute_barrier_scratch;
-                self.state.compute_written_buffers.retain(|b| {
-                    let res = NonNull::from(ProtocolObject::from_ref(unsafe { b.as_ref() }));
-                    !scratch.contains(&res)
-                });
-                self.state.compute_read_buffers.retain(|b| {
-                    let res = NonNull::from(ProtocolObject::from_ref(unsafe { b.as_ref() }));
-                    !scratch.contains(&res)
-                });
             }
         }
 
@@ -673,6 +704,7 @@ impl super::CommandState {
         self.fs_cache.reset();
         self.cs_cache.reset();
         self.compute_pipeline_ptr = 0;
+        self.compute_has_untracked_dispatch = false;
         self.compute_slot_access.fill(None);
         self.compute_group_slot_masks.fill(0);
         self.compute_written_buffers.clear();
@@ -1457,18 +1489,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
             if let Some(ref encoder) = self.state.compute {
                 if group.counters.cs.textures > 0 || !group.resources_to_use.is_empty() {
                     self.state.compute_needs_end_on_pass_exit = true;
-                    if self.state.compute_reused
-                        || (self.state.compute_concurrent
-                            && (!self.state.compute_written_buffers.is_empty()
-                                || !self.state.compute_read_buffers.is_empty()))
-                    {
-                        // Synchronize any earlier coalesced/concurrent buffer dispatches before
+                    if !self.state.compute_concurrent && self.state.compute_reused {
+                        // Synchronize any earlier coalesced serial buffer dispatches before
                         // texture or indirect argument-buffer compute accesses.
                         encoder.memoryBarrierWithScope(
                             MTLBarrierScope::Buffers | MTLBarrierScope::Textures,
                         );
-                        self.state.compute_written_buffers.clear();
-                        self.state.compute_read_buffers.clear();
                         self.state.compute_reused = false;
                     }
                 }
@@ -1476,7 +1502,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 let compute_slots = if gidx < crate::MAX_BIND_GROUPS {
                     Some((
                         &mut self.state.compute_slot_access,
-                        &mut self.state.compute_group_slot_masks[gidx],
+                        &mut self.state.compute_group_slot_masks,
+                        gidx,
                     ))
                 } else {
                     None
@@ -1538,6 +1565,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if self.state.in_compute_pass {
             if let Some(ref compute) = self.state.compute {
                 let idx = layout.immediates_infos.cs.unwrap().buffer_index as usize;
+                self.state.cs_cache.invalidate_sizes_at(idx);
                 if idx < super::CACHE_BUFFERS {
                     self.state.cs_cache.buffers[idx] = (0, usize::MAX);
                     self.state.compute_slot_access[idx] = None;
@@ -1554,6 +1582,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if let Some(ref render) = self.state.render {
             if let Some(vs) = layout.immediates_infos.vs {
                 let idx = vs.buffer_index as usize;
+                self.state.vs_cache.invalidate_sizes_at(idx);
                 if idx < super::CACHE_BUFFERS {
                     self.state.vs_cache.buffers[idx] = (0, usize::MAX);
                 }
@@ -1567,6 +1596,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             }
             if let Some(fs) = layout.immediates_infos.fs {
                 let idx = fs.buffer_index as usize;
+                self.state.fs_cache.invalidate_sizes_at(idx);
                 if idx < super::CACHE_BUFFERS {
                     self.state.fs_cache.buffers[idx] = (0, usize::MAX);
                 }
@@ -1822,6 +1852,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let encoder = self.state.render.as_ref().unwrap();
         let raw_addr = Retained::as_ptr(&binding.buffer.raw) as usize;
         let off = binding.offset as usize;
+        self.state.vs_cache.invalidate_sizes_at(slot_idx);
         if slot_idx < super::CACHE_BUFFERS {
             let cached = self.state.vs_cache.buffers[slot_idx];
             if cached != (raw_addr, off) {
@@ -2136,10 +2167,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let has_timestamps =
             !self.state.pending_timer_queries.is_empty() || desc.timestamp_writes.is_some();
 
-        // Reuse an already-open serial MTLComputeCommandEncoder across consecutive
-        // timestamp-free buffer compute passes inside the same MTLCommandBuffer.
-        // Metal's default MTLDispatchTypeSerial automatically tracks hazards on
-        // directly-bound buffers between dispatches within one compute encoder.
+        // Reuse an already-open timestamp-free MTLComputeCommandEncoder across consecutive
+        // buffer compute passes inside the same MTLCommandBuffer. When `compute_concurrent` is
+        // active (`MTLDispatchType::Concurrent`), `sync_concurrent_compute` emits explicit
+        // per-resource or scoped memory barriers on hazards; on the serial fallback, Metal
+        // tracks directly-bound buffer hazards automatically.
         if !has_timestamps && self.state.compute.is_some() {
             debug_assert!(!self.state.in_compute_pass);
             debug_assert!(self.state.blit.is_none());

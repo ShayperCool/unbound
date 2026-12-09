@@ -164,7 +164,7 @@ index 4ffe4e25a..46f930168 100644
  }
  
 diff --git a/wgpu-hal/src/metal/command.rs b/wgpu-hal/src/metal/command.rs
-index f6564be68..cfd162a5c 100644
+index f6564be68..fe9564288 100644
 --- a/wgpu-hal/src/metal/command.rs
 +++ b/wgpu-hal/src/metal/command.rs
 @@ -7,10 +7,10 @@ use objc2_metal::{
@@ -182,11 +182,12 @@ index f6564be68..cfd162a5c 100644
  };
  
  use super::{
-@@ -40,6 +40,17 @@ impl Default for super::CommandState {
+@@ -40,6 +40,18 @@ impl Default for super::CommandState {
              compute_has_timestamps: false,
              compute_needs_end_on_pass_exit: false,
              compute_reused: false,
 +            compute_concurrent: false,
++            compute_has_untracked_dispatch: false,
 +            compute_pipeline_ptr: 0,
 +            compute_slot_access: [None; super::CACHE_BUFFERS],
 +            compute_group_slot_masks: [0; crate::MAX_BIND_GROUPS],
@@ -200,7 +201,7 @@ index f6564be68..cfd162a5c 100644
              raw_primitive_type: MTLPrimitiveType::Point,
              index: None,
              stage_infos: Default::default(),
-@@ -91,6 +102,17 @@ impl Encoder<'_> {
+@@ -91,6 +103,17 @@ impl Encoder<'_> {
          }
      }
  
@@ -218,11 +219,12 @@ index f6564be68..cfd162a5c 100644
      fn set_acceleration_structure(
          &self,
          buffer: Option<&ProtocolObject<dyn MTLAccelerationStructure>>,
-@@ -297,6 +319,13 @@ impl super::CommandEncoder {
+@@ -297,6 +320,14 @@ impl super::CommandEncoder {
          self.state.compute_has_timestamps = false;
          self.state.compute_needs_end_on_pass_exit = false;
          self.state.compute_reused = false;
 +        self.state.compute_concurrent = false;
++        self.state.compute_has_untracked_dispatch = false;
 +        self.state.compute_pipeline_ptr = 0;
 +        self.state.cs_cache.reset();
 +        self.state.compute_slot_access.fill(None);
@@ -232,35 +234,41 @@ index f6564be68..cfd162a5c 100644
          if let Some(encoder) = self.state.compute.take() {
              encoder.endEncoding();
          }
-@@ -336,6 +365,11 @@ impl super::CommandEncoder {
+@@ -336,6 +367,12 @@ impl super::CommandEncoder {
          vertex_buffer_size_map: &super::FastHashMap<u32, wgt::BufferSize>,
          stage_infos: &super::MultiStageData<super::PipelineStageInfo>,
          binding_sizes: &mut Vec<u32>,
 +        mut stage_cache: Option<&mut super::StageBindingCache>,
 +        mut compute_slots: Option<(
 +            &mut [Option<(NonNull<ProtocolObject<dyn MTLBuffer>>, bool)>; super::CACHE_BUFFERS],
-+            &mut u32,
++            &mut [u32; crate::MAX_BIND_GROUPS],
++            usize,
 +        )>,
          encoder: Encoder<'_>,
          index_base: super::ResourceData<u32>,
          bg_info: &super::BindGroupLayoutInfo,
-@@ -344,6 +378,15 @@ impl super::CommandEncoder {
+@@ -344,6 +381,20 @@ impl super::CommandEncoder {
          group: &super::BindGroup,
      ) {
          use naga::ShaderStage as S;
-+        if let Some((slot_access, group_mask)) = compute_slots.as_mut() {
-+            let mut old = **group_mask;
-+            while old != 0 {
-+                let s = old.trailing_zeros() as usize;
-+                old &= old - 1;
++        if let Some((slot_access, group_masks, gidx)) = compute_slots.as_mut() {
++            let other_mask = group_masks
++                .iter()
++                .enumerate()
++                .filter(|&(i, _)| i != *gidx)
++                .fold(0u32, |acc, (_, &m)| acc | m);
++            let mut to_clear = group_masks[*gidx] & !other_mask;
++            while to_clear != 0 {
++                let s = to_clear.trailing_zeros() as usize;
++                to_clear &= to_clear - 1;
 +                slot_access[s] = None;
 +            }
-+            **group_mask = 0;
++            group_masks[*gidx] = 0;
 +        }
          let stage = encoder.stage();
          let stage_counters = match stage {
              S::Vertex => &group.counters.vs,
-@@ -378,20 +421,49 @@ impl super::CommandEncoder {
+@@ -378,20 +429,50 @@ impl super::CommandEncoder {
                      dynamic_index,
                      binding_size,
                      binding_location,
@@ -280,6 +288,7 @@ index f6564be68..cfd162a5c 100644
 +                    let off = offset as usize;
 +                    let raw_addr = ptr.as_ptr() as usize;
 +                    if let Some(cache) = stage_cache.as_deref_mut() {
++                        cache.invalidate_sizes_at(slot_idx);
 +                        if slot_idx < super::CACHE_BUFFERS {
 +                            let cached = cache.buffers[slot_idx];
 +                            if cached != (raw_addr, off) {
@@ -300,10 +309,10 @@ index f6564be68..cfd162a5c 100644
 +                        let buffer = Some(unsafe { ptr.as_ref() });
 +                        encoder.set_buffer(buffer, off, slot_idx);
 +                    }
-+                    if let Some((slot_access, group_mask)) = compute_slots.as_mut() {
++                    if let Some((slot_access, group_masks, gidx)) = compute_slots.as_mut() {
 +                        if slot_idx < super::CACHE_BUFFERS {
 +                            slot_access[slot_idx] = Some((*ptr, *writable));
-+                            **group_mask |= 1u32 << slot_idx;
++                            group_masks[*gidx] |= 1u32 << slot_idx;
 +                        }
 +                    }
                      if let Some(size) = binding_size {
@@ -319,7 +328,7 @@ index f6564be68..cfd162a5c 100644
                      }
                  }
                  super::BufferLikeResource::StorageBindingArray {
-@@ -400,52 +472,188 @@ impl super::CommandEncoder {
+@@ -400,52 +481,210 @@ impl super::CommandEncoder {
                      binding_location,
                  } => {
                      let buffer = Some(unsafe { ptr.as_ref() });
@@ -327,6 +336,7 @@ index f6564be68..cfd162a5c 100644
 -                    encoder.set_buffer(buffer, 0, index);
 +                    let slot_idx = (resource_indices.buffers + index) as usize;
 +                    if let Some(cache) = stage_cache.as_deref_mut() {
++                        cache.invalidate_sizes_at(slot_idx);
 +                        if slot_idx < super::CACHE_BUFFERS {
 +                            cache.buffers[slot_idx] = (0, usize::MAX);
 +                        }
@@ -350,6 +360,7 @@ index f6564be68..cfd162a5c 100644
 -                    encoder.set_acceleration_structure(buffer, index);
 +                    let slot_idx = (resource_indices.buffers + index) as usize;
 +                    if let Some(cache) = stage_cache.as_deref_mut() {
++                        cache.invalidate_sizes_at(slot_idx);
 +                        if slot_idx < super::CACHE_BUFFERS {
 +                            cache.buffers[slot_idx] = (0, usize::MAX);
 +                        }
@@ -449,44 +460,64 @@ index f6564be68..cfd162a5c 100644
 +            .iter()
 +            .fold(0u32, |acc, &m| acc | m);
 +
-+        let indirect_hazard =
-+            indirect_buf.is_some_and(|ind| self.state.compute_written_buffers.contains(&ind));
-+        if indirect_hazard {
-+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-+            self.state.compute_written_buffers.clear();
-+            self.state.compute_read_buffers.clear();
++        let untracked =
++            self.state.compute_needs_end_on_pass_exit || self.state.compute_has_untracked_dispatch;
++        if untracked {
++            if self.state.compute_has_untracked_dispatch
++                || !self.state.compute_written_buffers.is_empty()
++                || !self.state.compute_read_buffers.is_empty()
++            {
++                encoder
++                    .memoryBarrierWithScope(MTLBarrierScope::Buffers | MTLBarrierScope::Textures);
++                self.state.compute_written_buffers.clear();
++                self.state.compute_read_buffers.clear();
++                self.state.compute_has_untracked_dispatch = false;
++            }
++            if self.state.compute_needs_end_on_pass_exit {
++                self.state.compute_has_untracked_dispatch = true;
++            }
 +        } else {
-+            self.state.compute_barrier_scratch.clear();
-+            let mut m = active_mask;
-+            while m != 0 {
-+                let s = m.trailing_zeros() as usize;
-+                m &= m - 1;
-+                if let Some((ptr, writable)) = self.state.compute_slot_access[s] {
-+                    let conflict = self.state.compute_written_buffers.contains(&ptr)
-+                        || (writable && self.state.compute_read_buffers.contains(&ptr));
-+                    if conflict {
-+                        let res = NonNull::from(ProtocolObject::from_ref(unsafe { ptr.as_ref() }));
-+                        if !self.state.compute_barrier_scratch.contains(&res) {
-+                            self.state.compute_barrier_scratch.push(res);
++            let indirect_hazard =
++                indirect_buf.is_some_and(|ind| self.state.compute_written_buffers.contains(&ind));
++            if indirect_hazard {
++                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
++                self.state.compute_written_buffers.clear();
++                self.state.compute_read_buffers.clear();
++            } else {
++                self.state.compute_barrier_scratch.clear();
++                let mut m = active_mask;
++                while m != 0 {
++                    let s = m.trailing_zeros() as usize;
++                    m &= m - 1;
++                    if let Some((ptr, writable)) = self.state.compute_slot_access[s] {
++                        let conflict = self.state.compute_written_buffers.contains(&ptr)
++                            || (writable && self.state.compute_read_buffers.contains(&ptr));
++                        if conflict {
++                            let res =
++                                NonNull::from(ProtocolObject::from_ref(unsafe { ptr.as_ref() }));
++                            if !self.state.compute_barrier_scratch.contains(&res) {
++                                self.state.compute_barrier_scratch.push(res);
++                            }
 +                        }
 +                    }
 +                }
-+            }
-+            if !self.state.compute_barrier_scratch.is_empty() {
-+                let count = self.state.compute_barrier_scratch.len();
-+                let ptr = NonNull::new(self.state.compute_barrier_scratch.as_mut_ptr()).unwrap();
-+                unsafe {
-+                    encoder.memoryBarrierWithResources_count(ptr, count);
++                if !self.state.compute_barrier_scratch.is_empty() {
++                    let count = self.state.compute_barrier_scratch.len();
++                    let ptr =
++                        NonNull::new(self.state.compute_barrier_scratch.as_mut_ptr()).unwrap();
++                    unsafe {
++                        encoder.memoryBarrierWithResources_count(ptr, count);
++                    }
++                    let scratch = &self.state.compute_barrier_scratch;
++                    self.state.compute_written_buffers.retain(|b| {
++                        let res = NonNull::from(ProtocolObject::from_ref(unsafe { b.as_ref() }));
++                        !scratch.contains(&res)
++                    });
++                    self.state.compute_read_buffers.retain(|b| {
++                        let res = NonNull::from(ProtocolObject::from_ref(unsafe { b.as_ref() }));
++                        !scratch.contains(&res)
++                    });
 +                }
-+                let scratch = &self.state.compute_barrier_scratch;
-+                self.state.compute_written_buffers.retain(|b| {
-+                    let res = NonNull::from(ProtocolObject::from_ref(unsafe { b.as_ref() }));
-+                    !scratch.contains(&res)
-+                });
-+                self.state.compute_read_buffers.retain(|b| {
-+                    let res = NonNull::from(ProtocolObject::from_ref(unsafe { b.as_ref() }));
-+                    !scratch.contains(&res)
-+                });
 +            }
 +        }
 +
@@ -524,7 +555,7 @@ index f6564be68..cfd162a5c 100644
          }
      }
  }
-@@ -460,12 +668,23 @@ impl super::CommandState {
+@@ -460,12 +699,24 @@ impl super::CommandState {
          self.stage_infos.ts.clear();
          self.stage_infos.ms.clear();
          self.immediates.clear();
@@ -533,6 +564,7 @@ index f6564be68..cfd162a5c 100644
 +        self.fs_cache.reset();
 +        self.cs_cache.reset();
 +        self.compute_pipeline_ptr = 0;
++        self.compute_has_untracked_dispatch = false;
 +        self.compute_slot_access.fill(None);
 +        self.compute_group_slot_masks.fill(0);
 +        self.compute_written_buffers.clear();
@@ -548,7 +580,7 @@ index f6564be68..cfd162a5c 100644
      }
  
      fn make_sizes_buffer_update<'a>(
-@@ -1152,6 +1371,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1152,6 +1403,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  &self.state.vertex_buffer_size_map,
                  &self.state.stage_infos,
                  &mut self.temp.binding_sizes,
@@ -557,7 +589,7 @@ index f6564be68..cfd162a5c 100644
                  Encoder::Vertex(encoder),
                  // All zeros, as vs comes first
                  super::ResourceData::default(),
-@@ -1160,36 +1381,52 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1160,36 +1413,52 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  group_index,
                  group,
              );
@@ -635,7 +667,7 @@ index f6564be68..cfd162a5c 100644
                  Encoder::Fragment(encoder),
                  super::ResourceData {
                      buffers: group.counters.vs.buffers
-@@ -1220,19 +1457,37 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1220,19 +1489,32 @@ impl crate::CommandEncoder for super::CommandEncoder {
              if let Some(ref encoder) = self.state.compute {
                  if group.counters.cs.textures > 0 || !group.resources_to_use.is_empty() {
                      self.state.compute_needs_end_on_pass_exit = true;
@@ -644,18 +676,12 @@ index f6564be68..cfd162a5c 100644
 -                        // not indirect argument-buffer `useResource` accesses from an earlier
 -                        // coalesced pass; emit a buffer memory barrier before indirect reads.
 -                        encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-+                    if self.state.compute_reused
-+                        || (self.state.compute_concurrent
-+                            && (!self.state.compute_written_buffers.is_empty()
-+                                || !self.state.compute_read_buffers.is_empty()))
-+                    {
-+                        // Synchronize any earlier coalesced/concurrent buffer dispatches before
++                    if !self.state.compute_concurrent && self.state.compute_reused {
++                        // Synchronize any earlier coalesced serial buffer dispatches before
 +                        // texture or indirect argument-buffer compute accesses.
 +                        encoder.memoryBarrierWithScope(
 +                            MTLBarrierScope::Buffers | MTLBarrierScope::Textures,
 +                        );
-+                        self.state.compute_written_buffers.clear();
-+                        self.state.compute_read_buffers.clear();
                          self.state.compute_reused = false;
                      }
                  }
@@ -663,7 +689,8 @@ index f6564be68..cfd162a5c 100644
 +                let compute_slots = if gidx < crate::MAX_BIND_GROUPS {
 +                    Some((
 +                        &mut self.state.compute_slot_access,
-+                        &mut self.state.compute_group_slot_masks[gidx],
++                        &mut self.state.compute_group_slot_masks,
++                        gidx,
 +                    ))
 +                } else {
 +                    None
@@ -678,11 +705,12 @@ index f6564be68..cfd162a5c 100644
                      Encoder::Compute(encoder),
                      super::ResourceData {
                          buffers: group.counters.vs.buffers
-@@ -1282,31 +1537,44 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1282,31 +1564,47 @@ impl crate::CommandEncoder for super::CommandEncoder {
          let bytes = NonNull::new(state_pc.as_ptr().cast_mut().cast()).unwrap();
          if self.state.in_compute_pass {
              if let Some(ref compute) = self.state.compute {
 +                let idx = layout.immediates_infos.cs.unwrap().buffer_index as usize;
++                self.state.cs_cache.invalidate_sizes_at(idx);
 +                if idx < super::CACHE_BUFFERS {
 +                    self.state.cs_cache.buffers[idx] = (0, usize::MAX);
 +                    self.state.compute_slot_access[idx] = None;
@@ -700,6 +728,7 @@ index f6564be68..cfd162a5c 100644
          if let Some(ref render) = self.state.render {
              if let Some(vs) = layout.immediates_infos.vs {
 +                let idx = vs.buffer_index as usize;
++                self.state.vs_cache.invalidate_sizes_at(idx);
 +                if idx < super::CACHE_BUFFERS {
 +                    self.state.vs_cache.buffers[idx] = (0, usize::MAX);
 +                }
@@ -714,6 +743,7 @@ index f6564be68..cfd162a5c 100644
              }
              if let Some(fs) = layout.immediates_infos.fs {
 +                let idx = fs.buffer_index as usize;
++                self.state.fs_cache.invalidate_sizes_at(idx);
 +                if idx < super::CACHE_BUFFERS {
 +                    self.state.fs_cache.buffers[idx] = (0, usize::MAX);
 +                }
@@ -726,7 +756,7 @@ index f6564be68..cfd162a5c 100644
                      )
                  }
              }
-@@ -1384,48 +1652,94 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1384,48 +1682,94 @@ impl crate::CommandEncoder for super::CommandEncoder {
          }
  
          let encoder = self.state.render.as_ref().unwrap();
@@ -847,7 +877,7 @@ index f6564be68..cfd162a5c 100644
              }
          }
          if let Some(ts_info) = &pipeline.ts_info {
-@@ -1504,36 +1818,80 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1504,36 +1848,81 @@ impl crate::CommandEncoder for super::CommandEncoder {
          binding: crate::BufferBinding<'a, super::Buffer>,
      ) {
          let buffer_index = MAX_BUFFERS - 1 - index;
@@ -862,6 +892,7 @@ index f6564be68..cfd162a5c 100644
 -        };
 +        let raw_addr = Retained::as_ptr(&binding.buffer.raw) as usize;
 +        let off = binding.offset as usize;
++        self.state.vs_cache.invalidate_sizes_at(slot_idx);
 +        if slot_idx < super::CACHE_BUFFERS {
 +            let cached = self.state.vs_cache.buffers[slot_idx];
 +            if cached != (raw_addr, off) {
@@ -953,7 +984,23 @@ index f6564be68..cfd162a5c 100644
          }
      }
  
-@@ -1804,62 +2162,72 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1778,10 +2167,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
+         let has_timestamps =
+             !self.state.pending_timer_queries.is_empty() || desc.timestamp_writes.is_some();
+ 
+-        // Reuse an already-open serial MTLComputeCommandEncoder across consecutive
+-        // timestamp-free buffer compute passes inside the same MTLCommandBuffer.
+-        // Metal's default MTLDispatchTypeSerial automatically tracks hazards on
+-        // directly-bound buffers between dispatches within one compute encoder.
++        // Reuse an already-open timestamp-free MTLComputeCommandEncoder across consecutive
++        // buffer compute passes inside the same MTLCommandBuffer. When `compute_concurrent` is
++        // active (`MTLDispatchType::Concurrent`), `sync_concurrent_compute` emits explicit
++        // per-resource or scoped memory barriers on hazards; on the serial fallback, Metal
++        // tracks directly-bound buffer hazards automatically.
+         if !has_timestamps && self.state.compute.is_some() {
+             debug_assert!(!self.state.in_compute_pass);
+             debug_assert!(self.state.blit.is_none());
+@@ -1804,62 +2194,72 @@ impl crate::CommandEncoder for super::CommandEncoder {
  
          autoreleasepool(|_| {
              // Only allocate an `MTLComputePassDescriptor` when timestamp counter
@@ -1077,7 +1124,7 @@ index f6564be68..cfd162a5c 100644
  
              if let Some(label) = desc.label {
                  encoder.setLabel(Some(&NSString::from_str(label)));
-@@ -1870,6 +2238,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1870,6 +2270,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              self.state.compute_has_timestamps = has_timestamps;
              self.state.compute_needs_end_on_pass_exit = false;
              self.state.compute_reused = false;
@@ -1085,7 +1132,7 @@ index f6564be68..cfd162a5c 100644
          });
      }
      unsafe fn end_compute_pass(&mut self) {
-@@ -1886,19 +2255,35 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1886,19 +2287,35 @@ impl crate::CommandEncoder for super::CommandEncoder {
          self.state.stage_infos.cs.assign_from(&pipeline.cs_info);
  
          let encoder = self.state.compute.as_ref().unwrap();
@@ -1133,7 +1180,7 @@ index f6564be68..cfd162a5c 100644
          }
  
          // update the threadgroup memory sizes
-@@ -1925,6 +2310,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1925,6 +2342,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
  
      unsafe fn dispatch_workgroups(&mut self, count: [u32; 3]) {
          if count[0] > 0 && count[1] > 0 && count[2] > 0 {
@@ -1141,7 +1188,7 @@ index f6564be68..cfd162a5c 100644
              let encoder = self.state.compute.as_ref().unwrap();
              let raw_count = MTLSize {
                  width: count[0] as usize,
-@@ -1943,6 +2329,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1943,6 +2361,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          buffer: &super::Buffer,
          offset: wgt::BufferAddress,
      ) {
@@ -1317,7 +1364,7 @@ index 100b30c96..eab245920 100644
                                  counter.textures += 3;
                                  counter.buffers += 1;
 diff --git a/wgpu-hal/src/metal/mod.rs b/wgpu-hal/src/metal/mod.rs
-index 7a036195c..c755b275f 100644
+index 7a036195c..6582192c5 100644
 --- a/wgpu-hal/src/metal/mod.rs
 +++ b/wgpu-hal/src/metal/mod.rs
 @@ -603,8 +603,13 @@ impl Queue {
@@ -1344,7 +1391,7 @@ index 7a036195c..c755b275f 100644
      },
  
      /// Bindless storage `binding_array`: one argument [`MTLBuffer`] (pointer table) plus element
-@@ -1372,6 +1378,84 @@ struct Temp {
+@@ -1372,6 +1378,91 @@ struct Temp {
      binding_sizes: Vec<u32>,
  }
  
@@ -1384,6 +1431,13 @@ index 7a036195c..c755b275f 100644
 +        self.textures.fill(0);
 +        self.sizes_slot = None;
 +        self.sizes_words.clear();
++    }
++
++    #[inline]
++    fn invalidate_sizes_at(&mut self, slot: usize) {
++        if self.sizes_slot == Some(slot as u32) {
++            self.sizes_slot = None;
++        }
 +    }
 +}
 +
@@ -1429,11 +1483,14 @@ index 7a036195c..c755b275f 100644
  // Any state in this struct that may be dirty after an abandoned encoding must
  // be reset in `discard_encoding` for possible encoder reuse.
  struct CommandState {
-@@ -1384,6 +1468,22 @@ struct CommandState {
+@@ -1384,6 +1475,25 @@ struct CommandState {
      compute_has_timestamps: bool,
      compute_needs_end_on_pass_exit: bool,
      compute_reused: bool,
 +    compute_concurrent: bool,
++    /// True once a dispatch in the open concurrent compute encoder has accessed textures or
++    /// indirect argument-buffer resources not tracked per-slot in `compute_slot_access`.
++    compute_has_untracked_dispatch: bool,
 +    compute_pipeline_ptr: usize,
 +    /// Per-slot `(raw MTLBuffer ptr, writable)` bound in the active compute pass.
 +    compute_slot_access: [Option<(NonNull<ProtocolObject<dyn MTLBuffer>>, bool)>; CACHE_BUFFERS],

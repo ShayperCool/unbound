@@ -1806,3 +1806,564 @@ fn fs() -> @location(0) vec4<f32> {
     // Bottom-right pixel (3, 3) is inside right triangle -> blue from unaligned fallback path.
     assert_eq!(&mapped[3 * 256 + 12..3 * 256 + 16], &[0, 0, 255, 255]);
 }
+
+#[test]
+fn sizes_slot_invalidated_when_other_pipeline_overwrites_buffer_slot() {
+    let _guard = crate::render::gpu_test_lock();
+    let Some((device, queue)) = new_gpu_device() else {
+        return;
+    };
+
+    // P1 uses 2 buffer bindings (slots 0 and 1), so Metal places `_buffer_sizes` at slot 2.
+    // P2 uses 3 buffer bindings (slots 0, 1, 2), overwriting Metal buffer slot 2 with a real
+    // buffer. Switching P1 -> P2 -> P1 inside the same compute pass and inside the same render
+    // pass must re-upload P1's `_buffer_sizes` at slot 2 instead of trusting the stale cache.
+    let p1_cs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("p1 cs sizes"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+@group(0) @binding(0) var<storage, read> data: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+
+@compute @workgroup_size(1)
+fn main() {
+    let len = arrayLength(&data);
+    out[0] = out[0] + len;
+    out[1] = len;
+}
+"#
+            .into(),
+        ),
+    });
+    let p2_cs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("p2 cs overwrite slot 2"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+@group(0) @binding(0) var<storage, read> b0: array<u32>;
+@group(0) @binding(1) var<storage, read> b1: array<u32>;
+@group(0) @binding(2) var<storage, read_write> b2: array<u32>;
+
+@compute @workgroup_size(1)
+fn main() {
+    b2[0] = b0[0] + b1[0];
+}
+"#
+            .into(),
+        ),
+    });
+
+    let pipe1 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("p1 cs"),
+        layout: None,
+        module: &p1_cs,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let pipe2 = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("p2 cs"),
+        layout: None,
+        module: &p2_cs,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
+    // `data` has 7 u32 elements (28 bytes) -> `arrayLength(&data)` must equal 7 both times.
+    let data_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 28,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let scratch_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    // Put a non-7 sentinel in `scratch_buf` so reading slot 2 as `_buffer_sizes` would return != 7.
+    queue.write_buffer(&data_buf, 0, bytemuck::cast_slice(&[1u32; 7]));
+    queue.write_buffer(&out_buf, 0, bytemuck::cast_slice(&[0u32; 4]));
+    queue.write_buffer(
+        &scratch_buf,
+        0,
+        bytemuck::cast_slice(&[0xDEAD_BEEFu32, 0x1234_5678, 0, 0]),
+    );
+
+    let bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipe1.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: data_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: out_buf.as_entire_binding(),
+            },
+        ],
+    });
+    let bg2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipe2.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: data_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: data_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: scratch_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    // Also test P1 -> P2 -> P1 in a single render pass (fragment stage sizes_slot = 1 overwritten
+    // by P2's 2-buffer bind group).
+    let rp1_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("p1 rp sizes"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+@group(0) @binding(0) var<storage, read> data: array<u32>;
+
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4<f32>(pos[idx], 0.0, 1.0);
+}
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    let len = arrayLength(&data);
+    return vec4<f32>(f32(len) / 255.0, 0.0, 0.0, 1.0);
+}
+"#
+            .into(),
+        ),
+    });
+    let rp2_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("p2 rp overwrite slot 1"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+@group(0) @binding(0) var<storage, read> b0: array<u32>;
+@group(0) @binding(1) var<storage, read> b1: array<u32>;
+
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4<f32>(pos[idx], 0.0, 1.0);
+}
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    let _v = b0[0] + b1[0];
+    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+}
+"#
+            .into(),
+        ),
+    });
+    let rpipe1 = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("rp1"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &rp1_shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &rp1_shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let rpipe2 = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("rp2"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &rp2_shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &rp2_shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let rbg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &rpipe1.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: data_buf.as_entire_binding(),
+        }],
+    });
+    let rbg2 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &rpipe2.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: data_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: scratch_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let cs_readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let rp_readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 256 * 2,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut cp = enc.begin_compute_pass(&Default::default());
+        cp.set_pipeline(&pipe1);
+        cp.set_bind_group(0, &bg1, &[]);
+        cp.dispatch_workgroups(1, 1, 1);
+
+        cp.set_pipeline(&pipe2);
+        cp.set_bind_group(0, &bg2, &[]);
+        cp.dispatch_workgroups(1, 1, 1);
+
+        // Switching back to P1 must re-upload `_buffer_sizes` at slot 2.
+        cp.set_pipeline(&pipe1);
+        cp.set_bind_group(0, &bg1, &[]);
+        cp.dispatch_workgroups(1, 1, 1);
+    }
+    {
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rp.set_pipeline(&rpipe1);
+        rp.set_bind_group(0, &rbg1, &[]);
+        rp.draw(0..3, 0..1);
+
+        rp.set_pipeline(&rpipe2);
+        rp.set_bind_group(0, &rbg2, &[]);
+        rp.draw(0..3, 0..1);
+
+        // Switching back to RP1 must re-upload fragment `_buffer_sizes` at slot 1.
+        rp.set_pipeline(&rpipe1);
+        rp.set_bind_group(0, &rbg1, &[]);
+        rp.draw(0..3, 0..1);
+    }
+    enc.copy_buffer_to_buffer(&out_buf, 0, &cs_readback, 0, 16);
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &rp_readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(2),
+            },
+        },
+        wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([enc.finish()]);
+
+    let read_buf = |buf: &wgpu::Buffer| -> Vec<u8> {
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        slice.get_mapped_range().unwrap().to_vec()
+    };
+    let cs_bytes = read_buf(&cs_readback);
+    let cs_words: &[u32] = bytemuck::cast_slice(&cs_bytes);
+    assert_eq!(
+        cs_words[0], 14,
+        "compute P1 must observe arrayLength == 7 on both dispatches across P2 slot-2 overwrite"
+    );
+    assert_eq!(cs_words[1], 7);
+
+    let rp_bytes = read_buf(&rp_readback);
+    assert_eq!(
+        &rp_bytes[0..4],
+        &[7, 0, 0, 255],
+        "render RP1 must observe arrayLength == 7 after RP2 overwrites fragment slot 1"
+    );
+}
+
+#[test]
+fn concurrent_compute_storage_texture_rebind_and_same_group_barriers() {
+    let _guard = crate::render::gpu_test_lock();
+    let Some((device, queue)) = new_gpu_device() else {
+        return;
+    };
+
+    // Exercises storage-texture synchronization inside a single concurrent compute pass with
+    // zero buffers bound:
+    // 1. Rebound bind groups: Dispatch 1 writes `tex_a`, Dispatch 2 reads `tex_a` via a second
+    //    bind group and writes `tex_b`.
+    // 2. Reused bind group: Dispatches 3..6 reuse the exact same `read_write` bind group on
+    //    `tex_b` without calling `set_bind_group` between dispatches.
+    let write_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("stex write"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+@group(0) @binding(0) var dst: texture_storage_2d<r32uint, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    textureStore(dst, vec2<i32>(id.xy), vec4<u32>(10u + id.x + id.y * 32u, 0u, 0u, 1u));
+}
+"#
+            .into(),
+        ),
+    });
+    let copy_add_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("stex copy add"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+@group(0) @binding(0) var src: texture_storage_2d<r32uint, read_write>;
+@group(0) @binding(1) var dst: texture_storage_2d<r32uint, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let v = textureLoad(src, vec2<i32>(id.xy)).x;
+    textureStore(dst, vec2<i32>(id.xy), vec4<u32>(v + 5u, 0u, 0u, 1u));
+}
+"#
+            .into(),
+        ),
+    });
+    let accum_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("stex in-place accum"),
+        source: wgpu::ShaderSource::Wgsl(
+            r#"
+@group(0) @binding(0) var rw: texture_storage_2d<r32uint, read_write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let v = textureLoad(rw, vec2<i32>(id.xy)).x;
+    textureStore(rw, vec2<i32>(id.xy), vec4<u32>(v * 2u + 1u, 0u, 0u, 1u));
+}
+"#
+            .into(),
+        ),
+    });
+
+    let write_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &write_shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let copy_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &copy_add_shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let accum_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &accum_shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
+    let desc = wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    };
+    let tex_a = device.create_texture(&desc);
+    let tex_b = device.create_texture(&desc);
+    let view_a = tex_a.create_view(&Default::default());
+    let view_b = tex_b.create_view(&Default::default());
+
+    let bg_write = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &write_pipe.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view_a),
+        }],
+    });
+    let bg_copy = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &copy_pipe.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view_a),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view_b),
+            },
+        ],
+    });
+    let bg_accum = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &accum_pipe.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&view_b),
+        }],
+    });
+
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 256 * 32,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut cp = enc.begin_compute_pass(&Default::default());
+        cp.set_pipeline(&write_pipe);
+        cp.set_bind_group(0, &bg_write, &[]);
+        cp.dispatch_workgroups(4, 4, 1);
+
+        cp.set_pipeline(&copy_pipe);
+        cp.set_bind_group(0, &bg_copy, &[]);
+        cp.dispatch_workgroups(4, 4, 1);
+
+        // Reuse the same bind group across 4 back-to-back read_write dispatches.
+        cp.set_pipeline(&accum_pipe);
+        cp.set_bind_group(0, &bg_accum, &[]);
+        for _ in 0..4 {
+            cp.dispatch_workgroups(4, 4, 1);
+        }
+    }
+    enc.copy_texture_to_buffer(
+        tex_b.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(32),
+            },
+        },
+        wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([enc.finish()]);
+
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().unwrap().unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    for y in 0..32u32 {
+        let row: &[u32] =
+            bytemuck::cast_slice(&mapped[(y as usize) * 256..(y as usize) * 256 + 32 * 4]);
+        for x in 0..32u32 {
+            let mut expected = 10u32 + x + y * 32 + 5;
+            for _ in 0..4 {
+                expected = expected * 2 + 1;
+            }
+            assert_eq!(
+                row[x as usize], expected,
+                "storage texture hazard mismatch at ({x}, {y})"
+            );
+        }
+    }
+}

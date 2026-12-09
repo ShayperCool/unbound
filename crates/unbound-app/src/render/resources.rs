@@ -129,25 +129,6 @@ pub struct Vertex {
     pub uv: [[f32; 4]; 4],
 }
 
-pub const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
-    0 => Float32x3,
-    1 => Float32x3,
-    2 => Float32x4,
-    3 => Float32x4,
-    4 => Float32x4,
-    5 => Float32x4,
-    6 => Float32x4,
-    7 => Float32x4,
-];
-
-pub fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    wgpu::VertexBufferLayout {
-        array_stride: size_of::<Vertex>() as u64,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &VERTEX_ATTRIBUTES,
-    }
-}
-
 /// The texture coordinate channels 4..7 (`TEXCOORD4..7`), in a second vertex buffer that only
 /// meshes with them have (UI Toolkit's vertices use all eight channels).
 #[repr(C)]
@@ -379,48 +360,6 @@ fn build_mesh_indices(mesh: &owned::Mesh) -> (Vec<u32>, Vec<SubMesh>) {
 
 /// `MeshTopology.Quads`: drawn as two triangles per quad.
 const MESH_TOPOLOGY_QUADS: i32 = 2;
-
-/// Interleaves a mesh and rewrites its submeshes' indices into one list (quads become triangles).
-pub fn build_mesh(mesh: &owned::Mesh) -> (Vec<Vertex>, Vec<u32>, Vec<SubMesh>) {
-    let n = mesh.positions.len();
-    // A channel the mesh lacks gives the nearest lower one it has, or zeros (measured on the
-    // 6000.0 Editor: uv and uv3 only, TEXCOORD1 reads uv and TEXCOORD3 uv3; uv3 only, TEXCOORD0
-    // and 1 read zeros). The built-in plane is lightmapped by its uv so (tests/projects/baked);
-    // A mesh with `uv3` drawn by a shader that reads TEXCOORD3, say.
-    let sources: [Option<usize>; 4] =
-        std::array::from_fn(|channel| (0..=channel).rev().find(|&c| !mesh.uv[c].is_empty()));
-    let mut vertices = Vec::with_capacity(n);
-    for i in 0..n {
-        let p = mesh.positions[i];
-        let normal = mesh
-            .normals
-            .get(i)
-            .map_or([0.0, 0.0, -1.0], |v| [v.x, v.y, v.z]);
-        let tangent = mesh
-            .tangents
-            .get(i)
-            .map_or([1.0, 0.0, 0.0, 1.0], |v| [v.x, v.y, v.z, v.w]);
-        let color = mesh
-            .colors
-            .get(i)
-            .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
-        let mut uv = [[0.0; 4]; 4];
-        for (channel, out) in uv.iter_mut().enumerate() {
-            if let Some(v) = sources[channel].and_then(|source| mesh.uv[source].get(i)) {
-                *out = [v.x, v.y, v.z, v.w];
-            }
-        }
-        vertices.push(Vertex {
-            position: [p.x, p.y, p.z],
-            normal,
-            tangent,
-            color,
-            uv,
-        });
-    }
-    let (indices, submeshes) = build_mesh_indices(mesh);
-    (vertices, indices, submeshes)
-}
 
 /// Grows or reuses a buffer for `data`.
 pub fn write_buffer(
@@ -2938,7 +2877,23 @@ mod tests {
         };
         mesh.uv[0] = at(0.1);
         mesh.uv[2] = at(0.5);
-        let x = |m: &owned::Mesh| build_mesh(m).0[0].uv.map(|v| v[0]);
+        let x = |m: &owned::Mesh| {
+            let mut bytes = Vec::new();
+            let (sec, _, _) = build_mesh_soa(m, &mut bytes);
+            let uv0: &[Uv0Vertex] = bytemuck::cast_slice(
+                &bytes[sec.uv0_offset as usize..sec.uv0_offset as usize + size_of::<Uv0Vertex>()],
+            );
+            let cuv: &[ColorUv123Vertex] = bytemuck::cast_slice(
+                &bytes[sec.cuv_offset as usize
+                    ..sec.cuv_offset as usize + size_of::<ColorUv123Vertex>()],
+            );
+            [
+                uv0[0].uv0[0],
+                cuv[0].uv123[0][0],
+                cuv[0].uv123[1][0],
+                cuv[0].uv123[2][0],
+            ]
+        };
         assert_eq!(x(&mesh), [0.1, 0.1, 0.5, 0.5]);
         mesh.uv[0].clear();
         assert_eq!(x(&mesh), [0.0, 0.0, 0.5, 0.5]);
@@ -2957,9 +2912,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        let (vertices, indices, submeshes) = build_mesh(&mesh);
-        assert_eq!(vertices.len(), 4);
-        assert_eq!(vertices[0].color, [1.0; 4]);
+        let mut bytes = Vec::new();
+        let (sec, indices, submeshes) = build_mesh_soa(&mesh, &mut bytes);
+        assert_eq!(sec.vertices, 4);
+        let cuv: &[ColorUv123Vertex] = bytemuck::cast_slice(
+            &bytes[sec.cuv_offset as usize
+                ..sec.cuv_offset as usize + 4 * size_of::<ColorUv123Vertex>()],
+        );
+        assert_eq!(cuv[0].color, [1.0; 4]);
         assert_eq!(indices[..6], [0, 1, 2, 0, 2, 3]);
         assert_eq!(submeshes[0].start, 0);
         assert_eq!(submeshes[0].count, 6);
@@ -2985,7 +2945,8 @@ mod tests {
             submeshes: [0, 3, 4, 5].map(sub).to_vec(),
             ..Default::default()
         };
-        let (_, indices, submeshes) = build_mesh(&mesh);
+        let mut bytes = Vec::new();
+        let (_, indices, submeshes) = build_mesh_soa(&mesh, &mut bytes);
         let topologies: Vec<_> = submeshes.iter().map(|s| s.topology).collect();
         assert_eq!(
             topologies,

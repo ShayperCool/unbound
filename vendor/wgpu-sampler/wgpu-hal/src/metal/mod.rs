@@ -1415,6 +1415,13 @@ impl StageBindingCache {
         self.sizes_slot = None;
         self.sizes_words.clear();
     }
+
+    #[inline]
+    fn invalidate_sizes_at(&mut self, slot: usize) {
+        if self.sizes_slot == Some(slot as u32) {
+            self.sizes_slot = None;
+        }
+    }
 }
 
 struct RenderPipelineCache {
@@ -1469,6 +1476,9 @@ struct CommandState {
     compute_needs_end_on_pass_exit: bool,
     compute_reused: bool,
     compute_concurrent: bool,
+    /// True once a dispatch in the open concurrent compute encoder has accessed textures or
+    /// indirect argument-buffer resources not tracked per-slot in `compute_slot_access`.
+    compute_has_untracked_dispatch: bool,
     compute_pipeline_ptr: usize,
     /// Per-slot `(raw MTLBuffer ptr, writable)` bound in the active compute pass.
     compute_slot_access: [Option<(NonNull<ProtocolObject<dyn MTLBuffer>>, bool)>; CACHE_BUFFERS],
