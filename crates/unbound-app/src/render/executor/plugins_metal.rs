@@ -43,33 +43,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use unbound_runtime::plugin_api;
 use wgpu::hal::api::Metal;
 
-type Object = *mut c_void;
+use plugin_api::metal::{
+    IUnityGraphicsMetalV1 as InterfaceV1, IUnityGraphicsMetalV2 as InterfaceV2,
+    MetalObject as Object,
+};
 type Texture = ProtocolObject<dyn MTLTexture>;
 type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
 type RenderEncoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
-
-/// `IUnityGraphicsMetalV1`; `IUnityGraphicsMetal` has the same members.
-#[repr(C)]
-struct InterfaceV1 {
-    metal_bundle: extern "C" fn() -> Object,
-    metal_device: extern "C" fn() -> Object,
-    current_command_buffer: extern "C" fn() -> Object,
-    current_command_encoder: extern "C" fn() -> Object,
-    end_current_command_encoder: extern "C" fn(),
-    current_render_pass_descriptor: extern "C" fn() -> Object,
-    render_buffer_from_handle: extern "C" fn(Object) -> Object,
-    texture_from_render_buffer: extern "C" fn(Object) -> Object,
-    aa_resolved_texture_from_render_buffer: extern "C" fn(Object) -> Object,
-    stencil_texture_from_render_buffer: extern "C" fn(Object) -> Object,
-}
-
-/// `IUnityGraphicsMetalV2`: V1's members after two of its own.
-#[repr(C)]
-struct InterfaceV2 {
-    commit_current_command_buffer: extern "C" fn() -> Object,
-    command_queue: extern "C" fn() -> Object,
-    v1: InterfaceV1,
-}
 
 const V1_MEMBERS: InterfaceV1 = InterfaceV1 {
     metal_bundle,
