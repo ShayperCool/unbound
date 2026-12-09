@@ -489,6 +489,7 @@ namespace Unbound.Runtime
 
         static Dictionary<int, object> s_LastDrawProps;
         static int s_LastDrawPropsCount;
+        internal static void InvalidateLastDrawProps() => s_LastDrawProps = null;
 
         static void Reserve(int bytes)
         {
@@ -617,6 +618,8 @@ namespace Unbound.Runtime
         /// first, as on GL when the shader picks no layer.</para></summary>
         internal static void SetTarget(ulong color, ulong depth = 0, int mip = 0, int slice = 0, int layers = 1)
         {
+            if (s_State.Color != color || s_State.Depth != depth || s_State.Mip != mip || s_State.Slice != slice || s_State.Colors != null)
+                Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
             s_State.Color = color;
             s_State.Colors = null;
             s_State.Depth = depth;
@@ -662,6 +665,7 @@ namespace Unbound.Runtime
         // The array is immutable while saved stream states can still reference it.
         internal static void BindColorTargets(ulong[] colors, ulong depth, int mip, int slice, int layers)
         {
+            Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
             s_State.Color = colors[0];
             s_State.Colors = colors;
             s_State.Depth = depth;
@@ -829,6 +833,7 @@ namespace Unbound.Runtime
         /// <summary>Updates the renderer's SRP batching flag.</summary>
         internal static void SrpBatching(bool enabled)
         {
+            if (!enabled) Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
             U8(SrpBatchingOp);
             U8(enabled ? (byte)1 : (byte)0);
         }
@@ -1111,6 +1116,7 @@ namespace Unbound.Runtime
 
         internal static void Keyword(string name, bool enabled)
         {
+            Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
             uint nameId = InternString(name);
             U8(KeywordOp);
             U32(nameId);
@@ -1124,6 +1130,7 @@ namespace Unbound.Runtime
         /// <summary>The active pipeline's tag (Shader.globalRenderPipeline): which SubShader draws.</summary>
         internal static void RenderPipeline(string tag)
         {
+            Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
             s_PendingPipelineChange = true;
             uint tagId = InternString(tag);
             U8(RenderPipelineOp);
@@ -1138,6 +1145,7 @@ namespace Unbound.Runtime
         {
             s_LastDrawProps = null;
             if (SameTags(tags, s_PassTags)) return;
+            Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
             s_PassTags = (string[])tags.Clone();
             if (s_PassTagIds.Length < tags.Length)
                 s_PassTagIds = new uint[tags.Length];
@@ -1151,6 +1159,7 @@ namespace Unbound.Runtime
         /// <summary>The global depth bias (units, slope factor) added to every draw's Offset.</summary>
         internal static void DepthBias(float bias, float slopeBias)
         {
+            Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
             U8(DepthBiasOp);
             F32(bias);
             F32(slopeBias);
@@ -1187,6 +1196,7 @@ namespace Unbound.Runtime
         /// RenderStateBlock), or none.</summary>
         internal static void StateOverride(UnityEngine.Rendering.RenderStateBlock? block)
         {
+            Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
             CurrentOverride = block;
             U8(StateOverrideOp);
             if (!block.HasValue || block.Value.mask == UnityEngine.Rendering.RenderStateMask.Nothing)

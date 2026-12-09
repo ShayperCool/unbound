@@ -252,6 +252,102 @@ namespace UnityEngine
             internal ProfilerExtraState m_ProfilerState;
             internal ProfilerStorage m_ProfilerStorage;
             internal Material m_ProfilerBlockSource;
+            internal int m_VariantKeyVersion = -1;
+            internal int m_VariantShaderId;
+            internal ulong m_VariantKey;
+        }
+
+        static readonly int[] s_RenderStatePropIds =
+        {
+            Shader.PropertyToID("_Cull"),
+            Shader.PropertyToID("_ZWrite"),
+            Shader.PropertyToID("_ZTest"),
+            Shader.PropertyToID("_SrcBlend"),
+            Shader.PropertyToID("_DstBlend"),
+            Shader.PropertyToID("_SrcBlendAlpha"),
+            Shader.PropertyToID("_DstBlendAlpha"),
+            Shader.PropertyToID("_BlendOp"),
+            Shader.PropertyToID("_ColorMask"),
+            Shader.PropertyToID("_Stencil"),
+            Shader.PropertyToID("_StencilComp"),
+            Shader.PropertyToID("_StencilOp"),
+            Shader.PropertyToID("_StencilReadMask"),
+            Shader.PropertyToID("_StencilWriteMask"),
+            Shader.PropertyToID("_Surface"),
+            Shader.PropertyToID("_Blend"),
+            Shader.PropertyToID("_AlphaClip"),
+            Shader.PropertyToID("_QueueOffset"),
+            Shader.PropertyToID("_RenderFace"),
+        };
+
+        /// <summary>Cached shader-variant and render-state key used by state-change sorting and
+        /// SRP Batcher SetPass grouping: identical for materials sharing the same shader, local
+        /// keywords (ignoring <c>INSTANCING_ON</c>), and ShaderLab render-state properties.
+        /// O(1) zero-allocation lookup when <see cref="m_Version"/> has not changed.</summary>
+        internal ulong SrpVariantKey(out int shaderId)
+        {
+            var s = m_State;
+            if (s.m_Parent != null) Inherit();
+            if (s.m_VariantKeyVersion == s.m_Version)
+            {
+                shaderId = s.m_VariantShaderId;
+                return s.m_VariantKey;
+            }
+            var sh = s.m_Shader;
+            shaderId = sh != null ? sh.GetInstanceID() : 0;
+            if (shaderId == 0)
+            {
+                s.m_VariantKeyVersion = s.m_Version;
+                s.m_VariantShaderId = 0;
+                s.m_VariantKey = 0;
+                return 0;
+            }
+            ulong h = 14695981039346656037UL;
+            h = (h ^ (uint)shaderId) * 1099511628211UL;
+            // Order-independent keyword hash (XOR + sum over per-keyword FNV-1a hashes).
+            ulong kwXor = 0;
+            ulong kwSum = 0;
+            int kwCount = 0;
+            foreach (var kw in s.m_Keywords)
+            {
+                if (kw == "INSTANCING_ON") continue;
+                ulong kh = 14695981039346656037UL;
+                for (int i = 0; i < kw.Length; i++)
+                    kh = (kh ^ kw[i]) * 1099511628211UL;
+                kwXor ^= kh;
+                kwSum += kh;
+                kwCount++;
+            }
+            h = (h ^ kwXor) * 1099511628211UL;
+            h = (h ^ kwSum) * 1099511628211UL;
+            h = (h ^ (uint)kwCount) * 1099511628211UL;
+            // Hash common ShaderLab render-state properties so materials with differing Cull,
+            // Blend, ZWrite, ZTest, Stencil, or AlphaClip states stay in distinct variant groups.
+            var floats = s.m_Floats;
+            var ints = s.m_Ints;
+            var propIds = s_RenderStatePropIds;
+            for (int i = 0; i < propIds.Length; i++)
+            {
+                int id = propIds[i];
+                uint bits = 0;
+                if (floats.TryGetValue(id, out float fv))
+                    bits = (uint)BitConverter.SingleToInt32Bits(fv == 0f ? 0f : fv);
+                else if (ints.TryGetValue(id, out int iv))
+                    bits = (uint)iv;
+                else
+                    continue;
+                h = (h ^ (uint)id) * 1099511628211UL;
+                h = (h ^ bits) * 1099511628211UL;
+            }
+            // Also distinguish materials with disabled passes or texture/buffer overrides that could
+            // change pass selection.
+            if (s.m_DisabledPasses != null && s.m_DisabledPasses.Count > 0)
+                h = (h ^ (uint)s.m_DisabledPasses.Count) * 1099511628211UL;
+            if (h == 0) h = 1;
+            s.m_VariantKeyVersion = s.m_Version;
+            s.m_VariantShaderId = shaderId;
+            s.m_VariantKey = h;
+            return h;
         }
         readonly MaterialState m_State = new MaterialState();
 

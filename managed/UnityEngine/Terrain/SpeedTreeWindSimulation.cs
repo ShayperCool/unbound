@@ -714,6 +714,11 @@ namespace UnityEngine
             s_Directional = wind;
             UpdateLocals(time);
             s_AnyWind = wind.x != 0f || wind.y != 0f || wind.z != 0f || s_AnySpherical || blowing || s_Locals.Count > 0;
+            if (s_Assets.Count > 0)
+            {
+                s_WindEpoch = unchecked(++s_WindEpoch == 0 ? 1 : s_WindEpoch);
+                GfxStream.InvalidateLastDrawProps();
+            }
         }
 
         /// <summary>Advances the local winds after their assets' winds. A local wind that has
@@ -1083,6 +1088,95 @@ namespace UnityEngine
         }
 
         internal static bool HasWindTrees => s_Trees.Count > 0;
+        internal static bool AnyWind => s_AnyWind;
+        static int s_WindEpoch = 1;
+        static Dictionary<int, object> s_ZeroProps;
+        static Dictionary<int, object> s_Zero8Props;
+
+        static Dictionary<int, object> ZeroProps()
+        {
+            if (s_ZeroProps != null) return s_ZeroProps;
+            var d = new Dictionary<int, object>(s_Ids.Length);
+            for (int i = 0; i < s_Ids.Length; i++) d[s_Ids[i]] = s_Zero[i];
+            return s_ZeroProps = d;
+        }
+
+        static Dictionary<int, object> Zero8Props()
+        {
+            if (s_Zero8Props != null) return s_Zero8Props;
+            var d = new Dictionary<int, object>(s_Ids8.Length);
+            for (int i = 0; i < s_Ids8.Length; i++) d[s_Ids8[i]] = s_Zero8[i];
+            return s_Zero8Props = d;
+        }
+
+        /// <summary>Returns true when <paramref name="renderer"/>'s SpeedTree wind uniforms are
+        /// shareable across instances in a batch (either not a wind tree, or using its asset's
+        /// shared directional/zero wind with no spherical local wind).</summary>
+        internal static bool TryGetBatchWindKey(MeshRenderer renderer, out SpeedTreeWindAsset asset, out bool drawnWithWind, out bool objectMotion)
+        {
+            asset = null;
+            drawnWithWind = false;
+            objectMotion = false;
+            if (s_Trees.Count == 0 || !s_Trees.TryGetValue(renderer.m_GameObject, out var tree))
+                return true;
+            var wa = tree.windAsset;
+            if (wa == null) return true;
+            if (tree.m_LocalWind != null || s_AnySpherical) return false;
+            asset = wa;
+            drawnWithWind = tree.m_DrawnWithWind || s_AnyWind;
+            objectMotion = renderer.m_MotionVectorGenerationMode == MotionVectorGenerationMode.Object;
+            return true;
+        }
+
+        /// <summary>Marks a coalesced batch member's <see cref="Tree"/> as drawn while wind was
+        /// active so subsequent calm frames preserve the same wind-history state as per-draw emission.</summary>
+        internal static void MarkDrawnWithWind(Renderer renderer)
+        {
+            if (!s_AnyWind || renderer == null || s_Trees.Count == 0) return;
+            if (s_Trees.TryGetValue(renderer.m_GameObject, out var tree) && tree.windAsset != null)
+                tree.m_DrawnWithWind = true;
+        }
+
+        static Dictionary<int, object> SharedAssetWindProps(SpeedTreeWindAsset asset, bool objectMotion)
+        {
+            int epoch = s_WindEpoch;
+            if (objectMotion)
+            {
+                if (asset.m_SharedWindMotionProps != null && asset.m_SharedWindMotionEpoch == epoch)
+                    return asset.m_SharedWindMotionProps;
+            }
+            else if (asset.m_SharedWindStaticProps != null && asset.m_SharedWindStaticEpoch == epoch)
+            {
+                return asset.m_SharedWindStaticProps;
+            }
+
+            if (asset.IsSpeedTree8)
+            {
+                var eight = asset.Wind8.Constants;
+                var past = objectMotion ? eight : s_Zero8;
+                var d = (objectMotion ? asset.m_SharedWindMotionProps : asset.m_SharedWindStaticProps)
+                    ?? new Dictionary<int, object>(s_Ids8.Length + 2);
+                for (int i = 0; i < SpeedTree8WindState.HistoryOffset; i++) d[s_Ids8[i]] = eight[i];
+                for (int i = SpeedTree8WindState.HistoryOffset; i < s_Ids8.Length; i++) d[s_Ids8[i]] = past[i];
+                d[s_Animation8] = s_ZeroVector;
+                d[s_AnimationHistory8] = s_ZeroVector;
+                if (objectMotion) { asset.m_SharedWindMotionProps = d; asset.m_SharedWindMotionEpoch = epoch; }
+                else { asset.m_SharedWindStaticProps = d; asset.m_SharedWindStaticEpoch = epoch; }
+                return d;
+            }
+            else
+            {
+                var values = asset.Wind.Constants;
+                var history = objectMotion ? values : s_Zero;
+                var d = (objectMotion ? asset.m_SharedWindMotionProps : asset.m_SharedWindStaticProps)
+                    ?? new Dictionary<int, object>(s_Ids.Length);
+                for (int i = 0; i < SpeedTreeWindState.HistoryOffset; i++) d[s_Ids[i]] = values[i];
+                for (int i = SpeedTreeWindState.HistoryOffset; i < s_Ids.Length; i++) d[s_Ids[i]] = history[i];
+                if (objectMotion) { asset.m_SharedWindMotionProps = d; asset.m_SharedWindMotionEpoch = epoch; }
+                else { asset.m_SharedWindStaticProps = d; asset.m_SharedWindStaticEpoch = epoch; }
+                return d;
+            }
+        }
 
         /// <summary>A draw's properties with the wind constants of its renderer's tree, if it has
         /// one. Standalone <see cref="BillboardRenderer"/> components do not bind SpeedTree wind in
@@ -1108,6 +1202,12 @@ namespace UnityEngine
             var asset = tree.windAsset;
             if (asset == null) return properties;
             if (s_AnyWind) tree.m_DrawnWithWind = true;
+            if (properties == null && tree.m_LocalWind == null && !s_AnySpherical)
+            {
+                if (!tree.m_DrawnWithWind)
+                    return asset.IsSpeedTree8 ? Zero8Props() : ZeroProps();
+                return SharedAssetWindProps(asset, renderer.m_MotionVectorGenerationMode == MotionVectorGenerationMode.Object);
+            }
             if (asset.IsSpeedTree8)
             {
                 var eight = tree.m_DrawnWithWind ? WindOf(tree, renderer, asset).Constants : s_Zero8;

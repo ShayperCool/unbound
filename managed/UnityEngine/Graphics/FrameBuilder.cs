@@ -145,10 +145,12 @@ namespace Unbound.Runtime
                 internal int SortingOrder;
                 internal int Queue;
                 internal int DistBucket;
+                internal int ShaderId;
+                internal ulong VariantKey;
+                internal uint StateBits;
                 internal int MaterialId;
                 internal ulong Mesh;
                 internal uint SubmeshOrIndexStart;
-                internal uint StateBits;
                 internal long Sequence;
                 internal int Index;
 
@@ -162,11 +164,15 @@ namespace Unbound.Runtime
                     if (c != 0) return c;
                     c = DistBucket.CompareTo(other.DistBucket);
                     if (c != 0) return c;
+                    c = ShaderId.CompareTo(other.ShaderId);
+                    if (c != 0) return c;
+                    c = VariantKey.CompareTo(other.VariantKey);
+                    if (c != 0) return c;
+                    c = StateBits.CompareTo(other.StateBits);
+                    if (c != 0) return c;
                     c = MaterialId.CompareTo(other.MaterialId);
                     if (c != 0) return c;
                     c = Mesh.CompareTo(other.Mesh);
-                    if (c != 0) return c;
-                    c = StateBits.CompareTo(other.StateBits);
                     if (c != 0) return c;
                     c = SubmeshOrIndexStart.CompareTo(other.SubmeshOrIndexStart);
                     return c != 0 ? c : Sequence.CompareTo(other.Sequence);
@@ -736,7 +742,7 @@ namespace Unbound.Runtime
                         ? sprite.transform.position : renderer.BoundsFast.center;
                     distance = Distance(camera, center);
                     groups = GroupsOf(renderer, camera);
-                    sortingLayer = SortingLayer.GetLayerValueFromID(renderer.m_SortingLayerID);
+                    sortingLayer = renderer.m_SortingLayerID == 0 ? 0 : SortingLayer.GetLayerValueFromID(renderer.m_SortingLayerID);
                     sortingOrder = renderer.m_SortingOrder;
                 }
                 int localSubCount = submeshLimit > 0 ? submeshLimit : submeshes;
@@ -1598,6 +1604,11 @@ namespace Unbound.Runtime
                 var range = filtering.renderQueueRange;
                 var layers = filtering.sortingLayerRange;
                 bool allLayers = layers == SortingLayerRange.all;
+                // All non-BRG renderers (MeshRenderer, Terrain, SkinnedMeshRenderer, queued draws,
+                // canvases) belong to default batch layer 0 (mask bit 1 << 0). Lists with bit 0
+                // cleared (for example URP GPU occlusion culling's second pass using
+                // BatchLayer.InstanceCullingIndirectMask) draw only matching BRG batches.
+                bool includeDefaultBatchLayer = !Compat.RenderingMeasured || (filtering.batchLayerMask & 1u) != 0;
                 // Only draws whose material has a pass with one of the list's LightModes (the override
                 // material then draws them instead).
                 for (int i = 0; i < passNames.Count; i++) passTags.Add(passNames[i].name);
@@ -1605,7 +1616,7 @@ namespace Unbound.Runtime
                 s_CollectingList = range;
                 try
                 {
-                    if (!shadows.HasValue || !splitCull.Excluded)
+                    if (includeDefaultBatchLayer && (!shadows.HasValue || !splitCull.Excluded))
                     {
                         bool excludeMotionUnmeasured = !Compat.RenderingMeasured && filtering.excludeMotionVectorObjects;
                         int layerMask = filtering.layerMask;
@@ -1769,7 +1780,7 @@ namespace Unbound.Runtime
                 finally { s_CollectingList = prevCollecting; }
                 // Graphics.DrawMesh draws (default sorting layer), filtered as renderers are.
                 bool defaultSortingLayer = allLayers || (layers.lowerBound <= 0 && layers.upperBound >= 0);
-                if (defaultSortingLayer && (!shadows.HasValue || !splitCull.Excluded))
+                if (includeDefaultBatchLayer && defaultSortingLayer && (!shadows.HasValue || !splitCull.Excluded))
                 {
                     var queuedList = shadows.HasValue ? data.Queued : data.QueuedVisible;
                     for (int qIdx = 0; qIdx < queuedList.Count; qIdx++)
@@ -1802,13 +1813,16 @@ namespace Unbound.Runtime
                 var commandPasses = drawing.overrideMaterial == null && drawing.overrideShader == null ? passTags : null;
                 if (shadows.HasValue) BatchCulling.CollectShadows(data, filtering, shadowLight, shadowSplit, commandPasses, listItems, ref s_Sequence, shadows.Value);
                 else if (defaultSortingLayer) BatchCulling.Collect(context, data, filtering, drawing.mainLightIndex, commandPasses, listItems, ref s_Sequence);
-                foreach (var source in Sources)
+                if (includeDefaultBatchLayer && !shadows.HasValue)
                 {
-                    try { source.CollectCameraDraws(context, listItems); }
-                    catch (Exception e) { Debug.LogException(e); }
+                    foreach (var source in Sources)
+                    {
+                        try { source.CollectCameraDraws(context, listItems); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                    if (defaultSortingLayer)
+                        SrpCameraPlanes?.Invoke(context, data.Parameters.cullingMask, filtering, listItems);
                 }
-                if (!shadows.HasValue && defaultSortingLayer)
-                    SrpCameraPlanes?.Invoke(context, data.Parameters.cullingMask, filtering, listItems);
                 // Per-object motion vectors: the objects with object motion alone. A list that forces
                 // every object's motion vectors is unmeasured: it draws what it matches, with a warning.
                 bool motion = !shadows.HasValue && (drawing.perObjectData & PerObjectData.MotionVectors) != 0;
@@ -1847,12 +1861,12 @@ namespace Unbound.Runtime
                     if (it.Sequence <= prevSeq) seqMonotonic = false;
                     prevSeq = it.Sequence;
                 }
-                var order = scratch.Order.AsSpan(0, count);
-                SortRendererListFast(listItems, order, sorting.criteria, anyGroups, anyLayerOrder, seqMonotonic, scratch, isShadows: shadows.HasValue);
-
                 var overrideMaterial = drawing.overrideMaterial;
                 if (overrideMaterial != null && drawing.overrideShader != null)
                     Debug.LogError("overrideMaterial and overrideShader can't both be used in the same DrawRenderers call.");
+                if (count == 0) return;
+                var order = scratch.Order.AsSpan(0, count);
+                SortRendererListFast(listItems, order, sorting.criteria, anyGroups, anyLayerOrder, seqMonotonic, scratch, isShadows: shadows.HasValue);
                 var overrideShader = overrideMaterial == null ? drawing.overrideShader : null;
                 int pass = GfxStream.TaggedPasses;
                 if (overrideMaterial != null) pass = drawing.overrideMaterialPassIndex;
@@ -1912,12 +1926,14 @@ namespace Unbound.Runtime
                 bool allowCoalescing = !motion && overrideShader == null;
                 bool allowAutoInstancing = allowCoalescing && drawing.enableInstancing;
                 bool hasBakedProbes = probes && LightProbes.CurrentRenderSet.Positions.Length > 0;
+                bool srpBatcherSetPass = GraphicsSettings.useScriptableRenderPipelineBatching && GraphicsSettings.currentRenderPipeline != null;
                 try
                 {
                     var emitItems = CollectionsMarshal.AsSpan(listItems);
                     for (int i = 0; i < count; i++)
                     {
                         ref readonly var item = ref emitItems[order[i]];
+                        var effectiveDrawMat = overrideMaterial ?? item.Material;
                         if (!hasOverride && HasDisabledTagPass(item.Material, passTags) && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo info)
                         {
                             bool moving = motion && MovingObject(item);
@@ -1925,8 +1941,8 @@ namespace Unbound.Runtime
                             {
                                 if (hasTagged) SelectTaggedState(tagged, item.Material, p, ref block);
                                 if (motion) NextDrawMotion(item);
-                                EmitRendererListDraw(in item, materialHandles[i], p, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                                    measureDotsCrossFade, 1, profileDraw: true, ref keywords);
+                                EmitRendererListDraw(in item, effectiveDrawMat, materialHandles[i], p, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
+                                    measureDotsCrossFade, 1, profileDraw: true, srpBatcherSetPass, ref keywords);
                             }
                             continue;
                         }
@@ -1966,7 +1982,8 @@ namespace Unbound.Runtime
                         // Path 1: Coalesce consecutive static-batched draws with contiguous index ranges
                         // in the combined mesh into a single DrawIndexRange + Draw call.
                         if (allowCoalescing && item.StaticBatchIndexCount > 0 && i + 1 < count
-                            && CanCoalesceStaticBatch(in item, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags, out var headSbMr, out bool headSbLm))
+                            && CanCoalesceStaticBatch(in item, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags,
+                                out var headSbMr, out bool headSbLm, out var headSbWind, out bool headSbWindDrawn, out bool headSbWindMotion))
                         {
                             ulong headMatHandle = materialHandles[i];
                             var headRoot = headSbMr.m_StaticBatchRoot;
@@ -1981,13 +1998,15 @@ namespace Unbound.Runtime
                                 ref readonly var next = ref emitItems[order[j]];
                                 if (next.Mesh != item.Mesh || next.StaticBatchIndexCount == 0) break;
                                 if (next.StaticBatchIndexStart != batchIndexStart + batchIndexCount) break;
-                                if (!CanCoalesceStaticBatch(in next, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags, out var nextSbMr, out bool nextSbLm))
+                                if (!CanCoalesceStaticBatch(in next, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags,
+                                    out var nextSbMr, out bool nextSbLm, out var nextSbWind, out bool nextSbWindDrawn, out bool nextSbWindMotion))
                                     break;
                                 if (!ReferenceEquals(nextSbMr.m_StaticBatchRoot, headRoot)) break;
                                 if (nextSbMr.renderingLayerMask != headRlm) break;
                                 if (headSbLm != nextSbLm) break;
                                 if (headSbLm && nextSbMr.lightmapIndex != headLmIdx) break;
                                 if (probes && !headSbLm && nextSbMr.lightProbeUsage != headSbMr.lightProbeUsage) break;
+                                if (checkWindTrees && (!ReferenceEquals(nextSbWind, headSbWind) || nextSbWindDrawn != headSbWindDrawn || nextSbWindMotion != headSbWindMotion)) break;
                                 if (checkReflectionProbes && !ReflectionProbe.SameProbeBlend(headSbMr, nextSbMr, srp: true)) break;
                                 if (!SameDrawProperties(item.Properties, next.Properties)) break;
                                 batchIndexCount += next.StaticBatchIndexCount;
@@ -1997,15 +2016,17 @@ namespace Unbound.Runtime
                             {
                                 long totalTris = 0;
                                 long totalVerts = 0;
+                                bool markWind = headSbWind != null && SpeedTreeWindSystem.AnyWind;
                                 for (int k = 0; k < batchLen; k++)
                                 {
                                     ref readonly var member = ref emitItems[order[i + k]];
+                                    if (markWind) SpeedTreeWindSystem.MarkDrawnWithWind(member.Renderer);
                                     totalTris += member.Triangles;
                                     totalVerts += member.Vertices;
                                 }
-                                EmitRendererListStaticBatch(in item, headMatHandle, pass, batchIndexStart, batchIndexCount,
+                                EmitRendererListStaticBatch(in item, effectiveDrawMat, headMatHandle, pass, batchIndexStart, batchIndexCount,
                                     totalTris, totalVerts, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                                    drawnPasses, profileDraw, ref keywords);
+                                    drawnPasses, profileDraw, srpBatcherSetPass, ref keywords);
                                 i += batchLen - 1;
                                 continue;
                             }
@@ -2013,7 +2034,7 @@ namespace Unbound.Runtime
                         // Path 2: Coalesce consecutive instanced Terrain patches sharing the same
                         // edge-fold mesh, terrain renderer, and material into one GPU instanced batch.
                         if (allowCoalescing && item.Setup.HasValue && i + 1 < count
-                            && IsInstancedTerrainPatch(in item, overrideMaterial ?? item.Material, hasOverride, passTags, out var headTr, out var headTp))
+                            && IsInstancedTerrainPatch(in item, effectiveDrawMat, hasOverride, passTags, out var headTr, out var headTp))
                         {
                             ulong headMatHandle = materialHandles[i];
                             int maxEnd = Math.Min(count, i + GfxStream.MaxGpuInstancesPerBatch);
@@ -2041,10 +2062,10 @@ namespace Unbound.Runtime
                             }
                             if (batchLen >= 2)
                             {
-                                EmitRendererListInstancedBatch(in item, headMatHandle, pass,
+                                EmitRendererListInstancedBatch(in item, effectiveDrawMat, headMatHandle, pass,
                                     models.AsSpan(0, batchLen), ReadOnlySpan<Vector4>.Empty, tpData.AsSpan(0, batchLen),
                                     totalTris, totalVerts, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                                    drawnPasses, profileDraw, ref keywords);
+                                    drawnPasses, profileDraw, srpBatcherSetPass, ref keywords);
                                 i += batchLen - 1;
                                 continue;
                             }
@@ -2052,8 +2073,9 @@ namespace Unbound.Runtime
                         // Path 3: Coalesce consecutive compatible MeshRenderer draws into one hardware GPU instanced batch.
                         if (allowAutoInstancing && i + 1 < count)
                         {
-                            var effectiveMat = overrideMaterial ?? item.Material;
-                            if (CanAutoInstance(in item, effectiveMat, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags, out var headMr, out bool headLightmapped))
+                            var effectiveMat = effectiveDrawMat;
+                            if (CanAutoInstance(in item, effectiveMat, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags,
+                                out var headMr, out bool headLightmapped, out var headWind, out bool headWindDrawn, out bool headWindMotion))
                             {
                                 bool headMirrored = IsMirrored(in item.Model);
                                 uint headRlm = headMr.renderingLayerMask;
@@ -2066,13 +2088,15 @@ namespace Unbound.Runtime
                                     if (materialHandles[j] != headMatHandle) break;
                                     ref readonly var next = ref emitItems[order[j]];
                                     if (next.Mesh != item.Mesh || next.Submesh != item.Submesh) break;
-                                    if (!CanAutoInstance(in next, overrideMaterial ?? next.Material, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags, out var nextMr, out bool nextLightmapped))
+                                    if (!CanAutoInstance(in next, overrideMaterial ?? next.Material, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags,
+                                        out var nextMr, out bool nextLightmapped, out var nextWind, out bool nextWindDrawn, out bool nextWindMotion))
                                         break;
                                     if (IsMirrored(in next.Model) != headMirrored) break;
                                     if (nextMr.renderingLayerMask != headRlm) break;
                                     if (headLightmapped != nextLightmapped) break;
                                     if (headLightmapped && nextMr.lightmapIndex != headLmIdx) break;
                                     if (probes && !headLightmapped && nextMr.lightProbeUsage != headMr.lightProbeUsage) break;
+                                    if (checkWindTrees && (!ReferenceEquals(nextWind, headWind) || nextWindDrawn != headWindDrawn || nextWindMotion != headWindMotion)) break;
                                     if (checkReflectionProbes && !ReflectionProbe.SameProbeBlend(headMr, nextMr, srp: true)) break;
                                     if (!SameDrawProperties(item.Properties, next.Properties)) break;
                                     batchLen++;
@@ -2083,28 +2107,30 @@ namespace Unbound.Runtime
                                     var lmSts = scratch.InstancedLightmapSts;
                                     long totalTris = 0;
                                     long totalVerts = 0;
+                                    bool markWind = headWind != null && SpeedTreeWindSystem.AnyWind;
                                     for (int k = 0; k < batchLen; k++)
                                     {
                                         ref readonly var member = ref emitItems[order[i + k]];
+                                        if (markWind) SpeedTreeWindSystem.MarkDrawnWithWind(member.Renderer);
                                         models[k] = member.Model;
                                         if (headLightmapped) lmSts[k] = member.Renderer.lightmapScaleOffset;
                                         totalTris += member.Triangles;
                                         totalVerts += member.Vertices;
                                     }
-                                    EmitRendererListInstancedBatch(in item, headMatHandle, pass,
+                                    EmitRendererListInstancedBatch(in item, effectiveMat, headMatHandle, pass,
                                         models.AsSpan(0, batchLen),
                                         headLightmapped ? lmSts.AsSpan(0, batchLen) : ReadOnlySpan<Vector4>.Empty,
                                         ReadOnlySpan<Vector4>.Empty,
                                         totalTris, totalVerts,
                                         lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                                        drawnPasses, profileDraw, ref keywords);
+                                        drawnPasses, profileDraw, srpBatcherSetPass, ref keywords);
                                     i += batchLen - 1;
                                     continue;
                                 }
                             }
                         }
-                        EmitRendererListDraw(in item, materialHandles[i], pass, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                            measureDotsCrossFade, drawnPasses, profileDraw, ref keywords);
+                        EmitRendererListDraw(in item, effectiveDrawMat, materialHandles[i], pass, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
+                            measureDotsCrossFade, drawnPasses, profileDraw, srpBatcherSetPass, ref keywords);
                     }
                 }
                 finally
@@ -2375,11 +2401,24 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Computes the SRP Batcher SetPass grouping key for a draw when SRP Batcher is
+        /// active: combines the material's shader/keyword/render-state variant key with effective
+        /// winding flip and instancing mode so materials sharing the exact same shader pipeline
+        /// share one SetPass call.</summary>
+        static ulong ComputeSrpSetPassKey(Material effectiveMat, bool windingFlip, uint drawMode)
+        {
+            if (effectiveMat == null) return 0;
+            ulong vk = effectiveMat.SrpVariantKey(out _);
+            if (vk == 0) return 0;
+            ulong h = (vk ^ ((drawMode << 1) | (windingFlip ? 1u : 0u))) * 1099511628211UL;
+            return h == 0 ? 1UL : h;
+        }
+
         /// <summary>Emits a single draw inside <see cref="DrawRendererList"/> with single-copy
         /// property assembly and coalesced draw-scoped keywords.</summary>
-        static void EmitRendererListDraw(in DrawItem item, ulong material, int pass, bool lightmaps, bool probes,
+        static void EmitRendererListDraw(in DrawItem item, Material effectiveMat, ulong material, int pass, bool lightmaps, bool probes,
             bool proxyVolumes, bool checkReflectionProbes, bool checkWindTrees, bool measureDotsCrossFade,
-            int passes, bool profileDraw, ref DrawKeywordTracker keywords)
+            int passes, bool profileDraw, bool srpBatcherSetPass, ref DrawKeywordTracker keywords)
         {
             using var pooled = DrawPropertyPool.Begin();
             Describe(item);
@@ -2432,12 +2471,21 @@ namespace Unbound.Runtime
             if (item.Setup.HasValue) GfxStream.DrawSetup(item.Setup.Value);
             // (The pass count for the render counters, set just before each of the item's draws.)
             if (hasDots)
-                BatchCulling.Draw(item, item.Dots.Value, material, pass, properties, passes, manageCrossFadeKeyword: false);
+            {
+                ulong dotsSrpKey = srpBatcherSetPass && !masking
+                    ? ComputeSrpSetPassKey(effectiveMat, (item.Dots.Value.Header.Flags & 1u) != 0, drawMode: 2u) : 0UL;
+                BatchCulling.Draw(item, item.Dots.Value, material, pass, properties, passes, manageCrossFadeKeyword: false, srpSetPassKey: dotsSrpKey);
+            }
             else
             {
                 Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
                 Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(item.Triangles, item.Vertices);
                 bool flipWinding = renderer is SkinnedMeshRenderer smr && smr.DrawFlipWinding(item.Model);
+                if (srpBatcherSetPass && !masking && !item.Setup.HasValue)
+                {
+                    bool effectiveFlip = IsMirrored(in item.Model) != flipWinding;
+                    Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(ComputeSrpSetPassKey(effectiveMat, effectiveFlip, drawMode: 0u));
+                }
                 GfxStream.Draw(item.Mesh, item.Submesh, material, pass, item.Model, item.Color, item.MainTexture,
                     item.ClipEnabled ? item.Clip : (Rect?)null, properties, flipWinding: flipWinding, tint: item.Tint,
                     immutableProperties: !owned);
@@ -2503,9 +2551,13 @@ namespace Unbound.Runtime
         }
 
         static bool CanAutoInstance(in DrawItem item, Material effectiveMat, bool lightmaps, bool probes,
-            bool hasBakedProbes, bool checkWindTrees, bool hasOverride, List<string> passTags, out MeshRenderer mr, out bool lightmapped)
+            bool hasBakedProbes, bool checkWindTrees, bool hasOverride, List<string> passTags,
+            out MeshRenderer mr, out bool lightmapped, out SpeedTreeWindAsset windAsset, out bool windDrawn, out bool windMotion)
         {
             lightmapped = false;
+            windAsset = null;
+            windDrawn = false;
+            windMotion = false;
             mr = item.Renderer as MeshRenderer;
             if (mr == null || mr.m_StaticBatched || !mr.HasNoPropertyBlocks || mr.MaskInteraction != SpriteMaskInteraction.None)
                 return false;
@@ -2515,7 +2567,8 @@ namespace Unbound.Runtime
             if (effectiveMat == null || !effectiveMat.enableInstancing) return false;
             if (!hasOverride && HasDisabledTagPass(effectiveMat, passTags)) return false;
             if (effectiveMat.shader == null || !effectiveMat.shader.SupportsInstancingFast()) return false;
-            if (checkWindTrees && SpeedTreeWindSystem.HasTree(mr)) return false;
+            if (checkWindTrees && !SpeedTreeWindSystem.TryGetBatchWindKey(mr, out windAsset, out windDrawn, out windMotion))
+                return false;
             if (s_ShadowmaskLight != null) return false;
             if (lightmaps && mr.realtimeLightmapIndex >= 0 && mr.realtimeLightmapIndex < 0xFFFE) return false;
             lightmapped = lightmaps && IsBakedLightmapped(mr);
@@ -2531,9 +2584,13 @@ namespace Unbound.Runtime
         static readonly int s_TerrainPatchInstanceDataId = Shader.PropertyToID("_TerrainPatchInstanceData");
 
         static bool CanCoalesceStaticBatch(in DrawItem item, bool lightmaps, bool probes,
-            bool hasBakedProbes, bool checkWindTrees, bool hasOverride, List<string> passTags, out MeshRenderer mr, out bool lightmapped)
+            bool hasBakedProbes, bool checkWindTrees, bool hasOverride, List<string> passTags,
+            out MeshRenderer mr, out bool lightmapped, out SpeedTreeWindAsset windAsset, out bool windDrawn, out bool windMotion)
         {
             lightmapped = false;
+            windAsset = null;
+            windDrawn = false;
+            windMotion = false;
             mr = item.Renderer as MeshRenderer;
             if (mr == null || !mr.m_StaticBatched || !mr.HasNoPropertyBlocks || mr.MaskInteraction != SpriteMaskInteraction.None)
                 return false;
@@ -2541,7 +2598,8 @@ namespace Unbound.Runtime
                 || item.ClipEnabled || item.MainTexture != 0 || item.Tint != DrawTint.None)
                 return false;
             if (!hasOverride && HasDisabledTagPass(item.Material, passTags)) return false;
-            if (checkWindTrees && SpeedTreeWindSystem.HasTree(mr)) return false;
+            if (checkWindTrees && !SpeedTreeWindSystem.TryGetBatchWindKey(mr, out windAsset, out windDrawn, out windMotion))
+                return false;
             if (s_ShadowmaskLight != null) return false;
             if (lightmaps && mr.realtimeLightmapIndex >= 0 && mr.realtimeLightmapIndex < 0xFFFE) return false;
             lightmapped = lightmaps && IsBakedLightmapped(mr);
@@ -2578,10 +2636,10 @@ namespace Unbound.Runtime
             return true;
         }
 
-        static void EmitRendererListStaticBatch(in DrawItem head, ulong material, int pass,
+        static void EmitRendererListStaticBatch(in DrawItem head, Material effectiveMat, ulong material, int pass,
             uint firstIndex, uint indexCount, long totalTris, long totalVerts,
             bool lightmaps, bool probes, bool proxyVolumes, bool checkReflectionProbes, bool checkWindTrees,
-            int passes, bool profileDraw, ref DrawKeywordTracker keywords)
+            int passes, bool profileDraw, bool srpBatcherSetPass, ref DrawKeywordTracker keywords)
         {
             using var pooled = DrawPropertyPool.Begin();
             Describe(head);
@@ -2599,6 +2657,8 @@ namespace Unbound.Runtime
             keywords.Apply(targetBits);
             Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
             Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(totalTris, totalVerts);
+            if (srpBatcherSetPass)
+                Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(ComputeSrpSetPassKey(effectiveMat, IsMirrored(in head.Model), drawMode: 0u));
             GfxStream.DrawIndexRange(firstIndex, indexCount, 0);
             GfxStream.Draw(head.Mesh, head.Submesh, material, pass, head.Model, head.Color, head.MainTexture,
                 null, properties, flipWinding: false, tint: DrawTint.None, immutableProperties: !owned);
@@ -2606,11 +2666,11 @@ namespace Unbound.Runtime
                 head.Material.MarkProfilerDrawEmitted();
         }
 
-        static void EmitRendererListInstancedBatch(in DrawItem head, ulong material, int pass,
+        static void EmitRendererListInstancedBatch(in DrawItem head, Material effectiveMat, ulong material, int pass,
             ReadOnlySpan<Matrix4x4> models, ReadOnlySpan<Vector4> lightmapSts, ReadOnlySpan<Vector4> terrainPatchData,
             long totalTris, long totalVerts,
             bool lightmaps, bool probes, bool proxyVolumes, bool checkReflectionProbes, bool checkWindTrees,
-            int passes, bool profileDraw, ref DrawKeywordTracker keywords)
+            int passes, bool profileDraw, bool srpBatcherSetPass, ref DrawKeywordTracker keywords)
         {
             using var pooled = DrawPropertyPool.Begin();
             Describe(head);
@@ -2628,6 +2688,8 @@ namespace Unbound.Runtime
             keywords.Apply(targetBits);
             Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
             Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(totalTris, totalVerts);
+            if (srpBatcherSetPass)
+                Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(ComputeSrpSetPassKey(effectiveMat, IsMirrored(in head.Model), drawMode: 1u));
             GfxStream.InstancedBatch(models, lightmapSts, ReadOnlySpan<Vector2>.Empty, terrainPatchData);
             GfxStream.Draw(head.Mesh, head.Submesh, material, pass, head.Model, head.Color, head.MainTexture,
                 null, properties, flipWinding: false, tint: DrawTint.None, immutableProperties: !owned);
@@ -3133,18 +3195,24 @@ namespace Unbound.Runtime
                     {
                         int idx = order[i];
                         ref readonly var it = ref span[idx];
-                        int lm = (!isShadows && it.Renderer != null) ? it.Renderer.lightmapIndex : -1;
-                        uint stateBits = (IsMirrored(in it.Model) ? 1u : 0u) | ((uint)(ushort)(lm + 1) << 1);
+                        int rawLm = (!isShadows && it.Renderer != null) ? it.Renderer.lightmapIndex : -1;
+                        int lm = (rawLm >= 0 && rawLm < 0xFFFE) ? rawLm : -1;
+                        uint modeBit = it.Dots.HasValue ? 2u : 0u;
+                        uint stateBits = (IsMirrored(in it.Model) ? 1u : 0u) | modeBit | ((uint)(ushort)(lm + 1) << 2);
+                        int shaderId = 0;
+                        ulong variantKey = it.Material != null ? it.Material.SrpVariantKey(out shaderId) : 0UL;
                         okeys[i] = new CameraContext.OpaqueStateKey
                         {
                             SortingLayer = useLayer ? it.SortingLayer : 0,
                             SortingOrder = useLayer ? it.SortingOrder : 0,
                             Queue = queue ? it.Queue : 0,
                             DistBucket = (frontToBack && !isShadows) ? QuantizeOpaqueDistance(it.Distance) : 0,
+                            ShaderId = shaderId,
+                            VariantKey = variantKey,
+                            StateBits = stateBits,
                             MaterialId = it.Material != null ? it.Material.GetInstanceID() : 0,
                             Mesh = it.Mesh,
                             SubmeshOrIndexStart = it.StaticBatchIndexCount > 0 ? it.StaticBatchIndexStart : (uint)it.Submesh,
-                            StateBits = stateBits,
                             Sequence = it.Sequence,
                             Index = idx,
                         };
@@ -3431,17 +3499,26 @@ namespace Unbound.Runtime
                     c = QuantizeOpaqueDistance(a.Distance).CompareTo(QuantizeOpaqueDistance(b.Distance));
                     if (c != 0) return c;
                 }
+                int shA = 0, shB = 0;
+                ulong vkA = a.Material != null ? a.Material.SrpVariantKey(out shA) : 0UL;
+                ulong vkB = b.Material != null ? b.Material.SrpVariantKey(out shB) : 0UL;
+                c = shA.CompareTo(shB);
+                if (c != 0) return c;
+                c = vkA.CompareTo(vkB);
+                if (c != 0) return c;
+                int rawLmA = a.Renderer != null ? a.Renderer.lightmapIndex : -1;
+                int rawLmB = b.Renderer != null ? b.Renderer.lightmapIndex : -1;
+                int lmA = (rawLmA >= 0 && rawLmA < 0xFFFE) ? rawLmA : -1;
+                int lmB = (rawLmB >= 0 && rawLmB < 0xFFFE) ? rawLmB : -1;
+                uint sbA = (IsMirrored(in a.Model) ? 1u : 0u) | (a.Dots.HasValue ? 2u : 0u) | ((uint)(ushort)(lmA + 1) << 2);
+                uint sbB = (IsMirrored(in b.Model) ? 1u : 0u) | (b.Dots.HasValue ? 2u : 0u) | ((uint)(ushort)(lmB + 1) << 2);
+                c = sbA.CompareTo(sbB);
+                if (c != 0) return c;
                 int matA = a.Material != null ? a.Material.GetInstanceID() : 0;
                 int matB = b.Material != null ? b.Material.GetInstanceID() : 0;
                 c = matA.CompareTo(matB);
                 if (c != 0) return c;
                 c = a.Mesh.CompareTo(b.Mesh);
-                if (c != 0) return c;
-                int lmA = a.Renderer != null ? a.Renderer.lightmapIndex : -1;
-                int lmB = b.Renderer != null ? b.Renderer.lightmapIndex : -1;
-                uint sbA = (IsMirrored(in a.Model) ? 1u : 0u) | ((uint)(ushort)(lmA + 1) << 1);
-                uint sbB = (IsMirrored(in b.Model) ? 1u : 0u) | ((uint)(ushort)(lmB + 1) << 1);
-                c = sbA.CompareTo(sbB);
                 if (c != 0) return c;
                 uint subA = a.StaticBatchIndexCount > 0 ? a.StaticBatchIndexStart : (uint)a.Submesh;
                 uint subB = b.StaticBatchIndexCount > 0 ? b.StaticBatchIndexStart : (uint)b.Submesh;

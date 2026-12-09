@@ -17,6 +17,10 @@ namespace UnityEngine
         internal readonly SpeedTreeWindState Wind = new SpeedTreeWindState();
         /// <summary>A SpeedTree 8 tree's wind (null for SpeedTree 9).</summary>
         internal readonly SpeedTree8WindState Wind8;
+        internal System.Collections.Generic.Dictionary<int, object> m_SharedWindStaticProps;
+        internal System.Collections.Generic.Dictionary<int, object> m_SharedWindMotionProps;
+        internal int m_SharedWindStaticEpoch;
+        internal int m_SharedWindMotionEpoch;
 
         internal SpeedTreeWindAsset(int version, SpeedTreeWindConfig9 config)
         {

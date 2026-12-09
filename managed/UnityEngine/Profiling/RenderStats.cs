@@ -44,15 +44,28 @@ namespace Unbound.Runtime.Profiling
         const int SeveralPasses = int.MinValue + 1;
         static ulong s_LastMaterial;
         static int s_LastPass = int.MinValue;
+        static ulong s_LastSrpKey;
+        static ulong s_NextSrpKey;
 
         /// <summary>The last frame's counts.</summary>
         internal static long LastDraws, LastSetPasses, LastTriangles, LastVertices;
+
+        /// <summary>Sets the SRP Batcher shader-variant key for the next draw (0 when SRP Batcher
+        /// is disabled or the draw is not SRP-batchable). Consecutive draws sharing the same
+        /// non-zero key and pass share a single SetPass call even across different materials.</summary>
+        internal static void NextDrawSrpKey(ulong srpKey) => s_NextSrpKey = srpKey;
+
+        /// <summary>Ends the active SRP Batcher SetPass run (called on render-state, target,
+        /// keyword, or pass-tag changes).</summary>
+        internal static void BreakSrpBatch() => s_LastSrpKey = 0;
 
         /// <summary>A draw command of <paramref name="material"/>'s <paramref name="pass"/>.</summary>
         internal static void Draw(ulong material, int pass)
         {
             int passes = s_NextPasses;
             s_NextPasses = 1;
+            ulong srpKey = s_NextSrpKey;
+            s_NextSrpKey = 0;
             long triangles = s_NextTriangles;
             long vertices = s_NextVertices;
             s_NextTriangles = 0;
@@ -74,13 +87,20 @@ namespace Unbound.Runtime.Profiling
                 s_SetPasses += passes;
                 s_LastMaterial = material;
                 s_LastPass = SeveralPasses;
+                s_LastSrpKey = 0;
                 return;
             }
             s_Draws++;
-            if (material == s_LastMaterial && pass == s_LastPass) return;
+            if (material == s_LastMaterial && pass == s_LastPass && (srpKey == 0 || srpKey == s_LastSrpKey)) return;
+            if (srpKey != 0 && srpKey == s_LastSrpKey && pass == s_LastPass)
+            {
+                s_LastMaterial = material;
+                return;
+            }
             s_SetPasses++;
             s_LastMaterial = material;
             s_LastPass = pass;
+            s_LastSrpKey = srpKey;
         }
 
         /// <summary>Primitive count for <paramref name="count"/> indices or vertices of
@@ -253,6 +273,8 @@ namespace Unbound.Runtime.Profiling
             s_Draws = s_SetPasses = s_Triangles = s_Vertices = 0;
             s_LastMaterial = 0;
             s_LastPass = int.MinValue;
+            s_LastSrpKey = 0;
+            s_NextSrpKey = 0;
             s_NextIsInstance = false;
             s_NextLight = 0;
             s_Runs.Clear();
