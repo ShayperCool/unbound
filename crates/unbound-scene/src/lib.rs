@@ -47,6 +47,9 @@ struct PrefabCache {
     missing: std::collections::HashSet<Guid>,
     bytes: usize,
     clock: u64,
+    /// Monotonic counter incremented on every `clear()` so in-flight background expansions cannot
+    /// insert stale results after an invalidation.
+    generation: u64,
 }
 
 /// The budget of [`PrefabCache`], in heap bytes of documents.
@@ -86,6 +89,7 @@ impl PrefabCache {
         self.entries.clear();
         self.missing.clear();
         self.bytes = 0;
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
@@ -240,7 +244,7 @@ where
         stack: &mut Vec<Guid>,
         allow_callbacks: Option<&(dyn Fn(Guid, &std::path::Path) -> bool + Send + Sync)>,
     ) -> Result<(Arc<Vec<Document>>, Arc<Vec<Guid>>)> {
-        {
+        let generation = {
             let mut prefabs = self.prefabs.lock().unwrap();
             if let Some(cached) = prefabs.get(&guid) {
                 return Ok(cached);
@@ -248,10 +252,16 @@ where
             if prefabs.missing.contains(&guid) {
                 return Err(MissingPrefab(format!("prefab {guid} is missing")).into());
             }
-        }
+            prefabs.generation
+        };
         let (file, mut expanded, deps, is_prefab) = self.expand(guid, stack, allow_callbacks)?;
         if root_is_missing_prefab(&expanded) {
-            self.prefabs.lock().unwrap().missing.insert(guid);
+            let mut prefabs = self.prefabs.lock().unwrap();
+            if prefabs.generation == generation {
+                prefabs.missing.insert(guid);
+            } else if allow_callbacks.is_some() {
+                return Err(NeedsMainThread.into());
+            }
             return Err(MissingPrefab(format!(
                 "{}: the prefab's root is an instance of a missing prefab",
                 file.display()
@@ -261,12 +271,13 @@ where
         if (is_prefab || !is_prefab_file(&file))
             && let Some(postprocess) = self.postprocess.as_ref()
         {
-            if let Some(pred) = allow_callbacks
-                && !pred(guid, &file)
-            {
-                return Err(NeedsMainThread.into());
-            }
-            if let Some(postprocessed) = postprocess(guid, &file, &expanded) {
+            if let Some(pred) = allow_callbacks {
+                // Off-main expansions never invoke postprocessor callbacks (even if a postprocessor
+                // flag toggles concurrently); bail to main thread whenever the predicate rejects.
+                if !pred(guid, &file) {
+                    return Err(NeedsMainThread.into());
+                }
+            } else if let Some(postprocessed) = postprocess(guid, &file, &expanded) {
                 expanded =
                     postprocessed.with_context(|| format!("postprocessing {}", file.display()))?;
                 if is_prefab {
@@ -280,10 +291,14 @@ where
         }
         let expanded = Arc::new(expanded);
         let deps = Arc::new(deps);
-        self.prefabs
-            .lock()
-            .unwrap()
-            .insert(guid, expanded.clone(), deps.clone());
+        {
+            let mut prefabs = self.prefabs.lock().unwrap();
+            if prefabs.generation == generation {
+                prefabs.insert(guid, expanded.clone(), deps.clone());
+            } else if allow_callbacks.is_some() {
+                return Err(NeedsMainThread.into());
+            }
+        }
         Ok((expanded, deps))
     }
 

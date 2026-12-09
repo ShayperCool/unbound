@@ -592,12 +592,15 @@ namespace UnityEngine.SceneManagement
             return QueueLoad(data, parameters, async, sceneManagerLoad: false);
         }
 
+        static int s_PrefetchEpoch;
+
         static LoadResult QueueLoad(SceneData data, LoadSceneParameters parameters, bool async, bool sceneManagerLoad)
         {
             var op = new AsyncOperation();
             List<YDocument> documents = null;
             ulong prefetchGen = 0;
             int prefetchStarted = 0;
+            int prefetchEpoch = System.Threading.Volatile.Read(ref s_PrefetchEpoch);
             string prefetchKey = data.LoadKey ?? data.Path;
             bool canPrefetch = Unbound.Runtime.Native.IsReady
                 && SceneLoader.DocumentReader == Unbound.Runtime.Native.LoadDocuments
@@ -608,7 +611,12 @@ namespace UnityEngine.SceneManagement
             void RunPrefetchOnce()
             {
                 if (!canPrefetch || System.Threading.Interlocked.Exchange(ref prefetchStarted, 1) != 0) return;
-                System.Threading.Volatile.Write(ref prefetchGen, Unbound.Runtime.Native.PrefetchSceneAssets(prefetchKey));
+                if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch) return;
+                ulong gen = Unbound.Runtime.Native.PrefetchSceneAssets(prefetchKey);
+                System.Threading.Volatile.Write(ref prefetchGen, gen);
+                if (gen != 0 && System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch
+                    && Unbound.Runtime.Native.IsReady)
+                    Unbound.Runtime.Native.ClearScenePrefetch(gen);
             }
             Func<System.Threading.Tasks.Task> startBackground = (async && canPrefetch)
                 ? () => System.Threading.Tasks.Task.Run(RunPrefetchOnce)
@@ -675,6 +683,7 @@ namespace UnityEngine.SceneManagement
         // Session teardown discards queued work without invoking a previous session's handlers.
         internal static void ResetPending()
         {
+            System.Threading.Interlocked.Increment(ref s_PrefetchEpoch);
             s_Operations.Clear();
             s_Requested.Clear();
             s_UnloadingListed.Clear();

@@ -2563,7 +2563,8 @@ namespace Unbound.Runtime
                 if (type.IsArray) return MayHoldReferences(type.GetElementType());
                 if (!type.IsValueType) return true;
                 if (s_MayHoldReferences.TryGetValue(type, out var known)) return known;
-                s_MayHoldReferences[type] = false;
+                // Mark true while recursing so cycles through struct-array fields stay conservative.
+                s_MayHoldReferences[type] = true;
                 bool result = false;
                 foreach (var field in type.GetFields(InstanceFields))
                     if (MayHoldReferences(field.FieldType)) { result = true; break; }

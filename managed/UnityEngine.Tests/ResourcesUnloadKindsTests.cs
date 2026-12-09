@@ -13,10 +13,22 @@ namespace Unbound.Tests
         public TextAsset[] items;
     }
 
+    public struct UnloadCycleA
+    {
+        public UnloadCycleB[] bs;
+        public TextAsset text;
+    }
+
+    public struct UnloadCycleB
+    {
+        public UnloadCycleA[] as_;
+    }
+
     public sealed class UnloadKindsHolder : MonoBehaviour
     {
         public TextAsset text;
         public UnloadNestedStruct nested;
+        public UnloadCycleB cycleRoot;
     }
 
     /// <summary>Statics of a class without class initialization: read by the walk.</summary>
@@ -922,6 +934,37 @@ Font:
                 Object.DestroyImmediate(unused, true);
                 try { File.Delete(keptPath); } catch { }
                 try { File.Delete(unusedPath); } catch { }
+            }
+        }
+
+        [Fact]
+        public void MutuallyRecursiveStructArrayTypesRemainConservativeInReachabilityWalk()
+        {
+            const string keptGuid = "c0de0000000000000000000000000093";
+            var keptPath = TempFile("cycle-initial");
+            var kept = ImportedText(keptPath);
+            Loaded(keptGuid, "Assets/Resources/CycleKept.txt", AssetImporters.TextAssetFileId, kept);
+            var go = new GameObject("CycleHolder");
+            var holder = go.AddComponent<UnloadKindsHolder>();
+            // Evaluate UnloadCycleA first (which recurses A -> B[] -> B -> A[] -> A) while holding
+            // the live TextAsset solely behind the UnloadCycleB field on the component.
+            holder.cycleRoot = new UnloadCycleB
+            {
+                as_ = new[] { new UnloadCycleA { text = kept } },
+            };
+            try
+            {
+                Assert.Equal("cycle-initial", kept.text);
+                File.WriteAllText(keptPath, "cycle-disk-updated");
+                UnloadUnused();
+                Assert.Equal("cycle-initial", kept.text);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                AssetDatabaseRuntime.Invalidate(keptGuid);
+                Object.DestroyImmediate(kept, true);
+                try { File.Delete(keptPath); } catch { }
             }
         }
 

@@ -1590,16 +1590,9 @@ fn uyb2_deduplicates_short_strings_and_inlines_long_scalars() {
     let yaml = format!(
         "%YAML 1.1\n\
 --- !u!1 &10\n\
-GameObject:\n\
-  m_Name: Hero\n\
-  m_TagString: Hero\n\
-  m_Payload: {long_scalar}\n\
-  m_EmptySeq: []\n\
-  m_EmptyMap: {{}}\n\
+GameObject:\n  m_Name: Hero\n  m_TagString: Hero\n  m_Payload: {long_scalar}\n  m_EmptySeq: []\n  m_EmptyMap: {{}}\n\
 --- !u!1 &11\n\
-GameObject:\n\
-  m_Name: Hero\n\
-  m_TagString: Hero\n"
+GameObject:\n  m_Name: Hero\n  m_TagString: Hero\n"
     );
     let docs = parse_documents(&yaml).unwrap();
     let encoded = crate::encode_documents(&docs);

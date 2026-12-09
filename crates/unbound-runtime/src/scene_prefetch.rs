@@ -59,6 +59,8 @@ pub(crate) enum PrefetchedDocDep {
         guid: Guid,
         path: PathBuf,
         hash: [u8; 32],
+        meta_hash: Option<[u8; 32]>,
+        was_scripted: bool,
     },
 }
 

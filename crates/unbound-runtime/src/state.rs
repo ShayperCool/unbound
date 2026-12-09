@@ -572,6 +572,9 @@ impl RuntimeState {
         if prefabs {
             self.loader.invalidate(None);
         }
+        if !entries.is_empty() {
+            self.scene_prefetch.lock().unwrap().clear(0);
+        }
         found
     }
 
@@ -3276,6 +3279,9 @@ fn cached_yaml_deps_valid(s: &RuntimeState, deps: &[CachedYamlDep]) -> bool {
                 if asset.file != *path {
                     return false;
                 }
+                if effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some() {
+                    return false;
+                }
                 if s.imports.content_hash_of(path).ok().as_ref() != Some(hash) {
                     return false;
                 }
@@ -3341,10 +3347,16 @@ fn build_prefetched_doc_deps(
                     return None;
                 }
                 let hash = s.imports.content_hash_of(&asset.file).ok()?;
+                let meta_path = PathBuf::from(format!("{}.meta", asset.file.display()));
+                let meta_hash = s.imports.content_hash_of(&meta_path).ok();
+                let was_scripted =
+                    effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some();
                 out.push(PrefetchedDocDep::File {
                     guid,
                     path: asset.file.clone(),
                     hash,
+                    meta_hash,
+                    was_scripted,
                 });
             }
         }
@@ -3360,7 +3372,13 @@ fn prefetched_doc_deps_valid(
     let db = s.db();
     for dep in deps {
         match dep {
-            PrefetchedDocDep::File { guid, path, hash } => {
+            PrefetchedDocDep::File {
+                guid,
+                path,
+                hash,
+                meta_hash,
+                was_scripted,
+            } => {
                 if crate::imported_prefabs::postprocesses_file(path) {
                     return false;
                 }
@@ -3370,7 +3388,16 @@ fn prefetched_doc_deps_valid(
                 if asset.file != *path {
                     return false;
                 }
+                if effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some()
+                    != *was_scripted
+                {
+                    return false;
+                }
                 if s.imports.content_hash_of(path).ok().as_ref() != Some(hash) {
+                    return false;
+                }
+                let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+                if s.imports.content_hash_of(&meta_path).ok() != *meta_hash {
                     return false;
                 }
             }
@@ -3429,11 +3456,17 @@ fn prefetch_yaml_document(s: &RuntimeState, generation: u64, file: &Path) {
             .deps
             .into_iter()
             .map(|dep| match dep {
-                CachedYamlDep::Prefab { guid, path, hash } => PrefetchedDocDep::File {
-                    guid: Guid(guid),
-                    path,
-                    hash,
-                },
+                CachedYamlDep::Prefab { guid, path, hash } => {
+                    let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+                    let meta_hash = s.imports.content_hash_of(&meta_path).ok();
+                    PrefetchedDocDep::File {
+                        guid: Guid(guid),
+                        path,
+                        hash,
+                        meta_hash,
+                        was_scripted: false,
+                    }
+                }
                 CachedYamlDep::Missing { guid } => PrefetchedDocDep::Missing { guid: Guid(guid) },
             })
             .collect();
@@ -4446,6 +4479,7 @@ fn set_scripted_importers(request: &str) -> Result<String> {
     }
     let first = s.scripted_extensions.read().unwrap().is_none();
     *s.scripted_extensions.write().unwrap() = Some(registry);
+    s.scene_prefetch.lock().unwrap().clear(0);
     // The files left without a .meta as the project opened, whose importer only the project's
     // scripts decide: imported now, as the Editor imports them when it opens the project.
     let found = if first { s.import_found() } else { Vec::new() };
@@ -7886,17 +7920,7 @@ mod tests {
             std::fs::write(
                 &prefab_path,
                 format!(
-                    "%YAML 1.1\n\
---- !u!1 &100\n\
-GameObject:\n\
-  m_Component:\n\
-  - component: {{fileID: 101}}\n\
-  m_Name: {label}\n\
---- !u!4 &101\n\
-Transform:\n\
-  m_GameObject: {{fileID: 100}}\n\
-  m_Children: []\n\
-  m_Father: {{fileID: 0}}\n"
+                    "%YAML 1.1\n--- !u!1 &100\nGameObject:\n  m_Component:\n  - component: {{fileID: 101}}\n  m_Name: Prop\n  m_TagString: {label}\n--- !u!4 &101\nTransform:\n  m_GameObject: {{fileID: 100}}\n  m_Children: []\n  m_Father: {{fileID: 0}}\n"
                 ),
             )
             .unwrap();
@@ -7910,13 +7934,7 @@ Transform:\n\
         std::fs::write(
             &scene_path,
             format!(
-                "%YAML 1.1\n\
---- !u!1001 &50\n\
-PrefabInstance:\n\
-  m_Modification:\n\
-    m_TransformParent: {{fileID: 0}}\n\
-    m_Modifications: []\n\
-  m_SourcePrefab: {{fileID: 100100000, guid: {prefab_guid_str}, type: 3}}\n"
+                "%YAML 1.1\n--- !u!1001 &50\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: 0}}\n    m_Modifications: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {prefab_guid_str}, type: 3}}\n"
             ),
         )
         .unwrap();
