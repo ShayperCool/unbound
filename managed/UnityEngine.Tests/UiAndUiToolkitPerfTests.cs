@@ -385,6 +385,8 @@ namespace UnityEngine.Tests
         public void UiElements_InlineStyleInheritanceBindingAndTransition_InvalidateCorrectly()
         {
             long clock = 0;
+            var clockProp = typeof(Panel).GetProperty("TimeSinceStartup", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+            var savedClock = clockProp.GetValue(null);
             Panel.TimeSinceStartup = () => clock;
             var settings = ScriptableObject.CreateInstance<PanelSettings>();
             var sheet = ScriptableObject.CreateInstance<StyleSheet>();
@@ -499,7 +501,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                Panel.TimeSinceStartup = null;
+                clockProp.SetValue(null, savedClock);
                 settings.DisposePanel();
                 Object.DestroyImmediate(settings);
                 Object.DestroyImmediate(sheet);

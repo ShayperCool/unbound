@@ -333,6 +333,7 @@ namespace UnityEngine.UIElements
 
         internal void UaUpdateAnimations()
         {
+            uaValueAnimations.Update();
             // Native controls show panel-wide value-type phases. All owners in a type are
             // sampled before its events, and callbacks can retarget a later type in this tick.
             if (uaUpdatingTransitions || (uaTransitionUpdates.Count == 0 && m_UaQueuedTransitionEventCount == 0)) return;
@@ -595,13 +596,15 @@ namespace UnityEngine.UIElements
         public override void ValidateLayout() => UaValidateLayout();
         public sealed override FocusController focusController { get => m_FocusController; set => m_FocusController = value; }
 
-        static TimeMsFunction s_TimeSinceStartup;
+        static TimeMsFunction s_TimeSinceStartup = Application.isEditor ? EditorTimeSinceStartupMs : null;
+
+        static long EditorTimeSinceStartupMs() => (long)(UnityEditor.EditorApplication.timeSinceStartup * 1000.0);
 
         internal static TimeMsFunction TimeSinceStartup { private get => s_TimeSinceStartup; set => s_TimeSinceStartup = value; }
 
-        public static long TimeSinceStartupMs() => s_TimeSinceStartup?.Invoke() ?? (Application.isEditor
-            ? (long)(UnityEditor.EditorApplication.timeSinceStartup * 1000.0)
-            : (long)(Time.realtimeSinceStartup * 1000f));
+        internal static long DefaultTimeSinceStartupMs() => (long)(Time.realtimeSinceStartup * 1000f);
+
+        public static long TimeSinceStartupMs() => s_TimeSinceStartup?.Invoke() ?? DefaultTimeSinceStartupMs();
 
         // Read by editor extensions through reflection to update the panel one phase at a time.
         VisualTreeUpdater m_VisualTreeUpdater;
@@ -731,7 +734,6 @@ namespace UnityEngine.UIElements
             uaScheduler.UpdateScheduledEvents();
             ApplyStyles();
             ValidateLayout();
-            uaValueAnimations.Update();
             UpdateAnimations();
             UaProcessPendingBindingRequests();
         }
@@ -842,7 +844,6 @@ namespace UnityEngine.UIElements
                     if (m_Panel is BaseRuntimePanel panel) panel.UaUpdateDataBindingForRepaint();
                     break;
                 case VisualTreeUpdatePhase.Animation:
-                    m_Panel.uaValueAnimations.Update();
                     m_Panel.UpdateAnimations();
                     break;
                 case VisualTreeUpdatePhase.Styles:

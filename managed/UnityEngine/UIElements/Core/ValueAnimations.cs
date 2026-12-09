@@ -587,6 +587,7 @@ namespace UnityEngine.UIElements
         readonly List<IValueAnimationUpdate> m_IterationList = new List<IValueAnimationUpdate>();
         bool m_HasNewAnimations;
         bool m_IterationListDirty;
+        bool m_Updating;
         long m_LastUpdate;
 
         public void Register(IValueAnimationUpdate animation)
@@ -606,6 +607,15 @@ namespace UnityEngine.UIElements
         {
             if (m_Animations.Count == 0 && !m_IterationListDirty) return;
             long now = Panel.TimeSinceStartupMs();
+            if (m_Updating)
+            {
+                if (!m_HasNewAnimations && m_LastUpdate == now) return;
+                var snapshot = new List<IValueAnimationUpdate>(m_Animations);
+                m_HasNewAnimations = false;
+                m_LastUpdate = now;
+                for (int i = 0; i < snapshot.Count; i++) snapshot[i].Tick(now);
+                return;
+            }
             if (m_IterationListDirty)
             {
                 m_IterationList.Clear();
@@ -613,10 +623,18 @@ namespace UnityEngine.UIElements
                 m_IterationListDirty = false;
             }
             if (!m_HasNewAnimations && m_LastUpdate == now) return;
-            // Animations stopped by an earlier one in this tick still tick, as in Unity.
-            for (int i = 0; i < m_IterationList.Count; i++) m_IterationList[i].Tick(now);
-            m_HasNewAnimations = false;
-            m_LastUpdate = now;
+            m_Updating = true;
+            try
+            {
+                // Animations stopped by an earlier one in this tick still tick, as in Unity.
+                for (int i = 0; i < m_IterationList.Count; i++) m_IterationList[i].Tick(now);
+                m_HasNewAnimations = false;
+                m_LastUpdate = now;
+            }
+            finally
+            {
+                m_Updating = false;
+            }
         }
     }
 

@@ -149,5 +149,163 @@ namespace UnityEngine.Tests
             Assert.Equal(1f, Easing.OutElastic(1f));
             Assert.Equal(-0.0876975f, Easing.InBack(0.5f), 5);
         }
+
+        /// <summary>Matches the Unity 6000.0.71f1 Editor (tests/projects/uitkanimclock):
+        /// Panel.UpdateAnimations() ticks both ValueAnimation&lt;T&gt; and CSS transitions together.</summary>
+        [Fact]
+        public void PanelUpdateAnimationsTicksBothValueAnimationsAndCssTransitions()
+        {
+            using var c = new ClockedPanel { now = 1000 };
+            var modal = new VisualElement();
+            modal.style.width = 200;
+            modal.style.height = 200;
+            modal.style.display = DisplayStyle.None;
+            c.panel.visualTree.Add(modal);
+
+            var css = new VisualElement();
+            css.style.width = 100;
+            css.style.height = 100;
+            css.style.opacity = 1f;
+            css.style.transitionProperty = new List<StylePropertyName> { new StylePropertyName("opacity") };
+            css.style.transitionDuration = new List<TimeValue> { new TimeValue(200, TimeUnit.Millisecond) };
+            css.style.transitionTimingFunction = new List<EasingFunction> { EasingMode.Linear };
+            c.panel.visualTree.Add(css);
+
+            c.panel.ApplyStyles();
+            c.panel.UpdateAnimations();
+
+            modal.style.display = DisplayStyle.Flex;
+            modal.transform.scale = new Vector3(0.1f, 0.1f, 0.1f);
+            var anim = modal.experimental.animation.Scale(1f, 200).KeepAlive();
+            css.style.opacity = 0f;
+            c.panel.ApplyStyles();
+
+            Assert.Equal(0.1f, modal.resolvedStyle.scale.value.x, 5);
+            Assert.True(anim.isRunning);
+
+            var expected = new (long t, float scale, bool running, float opacity)[]
+            {
+                (1000, 0.1f, true, 1f),
+                (1033, 0.372498f, true, 0.835f),
+                (1066, 0.595990f, true, 0.67f),
+                (1100, 0.775f, true, 0.5f),
+                (1133, 0.898998f, true, 0.335f),
+                (1166, 0.973990f, true, 0.17f),
+                (1200, 1f, false, 0f),
+                (1233, 1f, false, 0f),
+            };
+            foreach (var step in expected)
+            {
+                c.now = step.t;
+                c.panel.UpdateAnimations();
+                Assert.Equal(step.scale, modal.resolvedStyle.scale.value.x, 4);
+                Assert.Equal(step.running, anim.isRunning);
+                Assert.Equal(step.opacity, css.resolvedStyle.opacity, 4);
+            }
+            anim.Recycle();
+        }
+    }
+
+    [Collection("Frames")]
+    public class UitkAnimationClockTests
+    {
+        static readonly PropertyInfo s_Clock = typeof(Panel).GetProperty("TimeSinceStartup", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+
+        static void WithSavedClocks(Action body)
+        {
+            var saved = new Dictionary<FieldInfo, object>();
+            foreach (var field in typeof(Time).GetFields(BindingFlags.Static | BindingFlags.NonPublic))
+                if (!field.IsInitOnly && !field.IsLiteral && field.FieldType.IsPrimitive) saved[field] = field.GetValue(null);
+            var savedClock = s_Clock.GetValue(null);
+            int savedCapture = Time.captureFramerate;
+            float savedScale = Time.timeScale;
+            try { body(); }
+            finally
+            {
+                s_Clock.SetValue(null, savedClock);
+                Time.captureFramerate = savedCapture;
+                Time.timeScale = savedScale;
+                foreach (var pair in saved) pair.Key.SetValue(null, pair.Value);
+            }
+        }
+
+        /// <summary>Matches the Unity 6000.0.71f1 Editor (tests/projects/uitkanimclock):
+        /// Panel.TimeSinceStartup defaults to EditorApplication.timeSinceStartup * 1000 in Editor
+        /// mode, null falls back to DefaultTimeSinceStartupMs (realtimeSinceStartup * 1000), and
+        /// both clocks stay on wall time regardless of captureFramerate or timeScale.</summary>
+        [Fact]
+        public void PanelClockDefaultsToEditorClockFallsBackOnNullAndIgnoresCaptureAndTimeScale()
+        {
+            WithSavedClocks(() =>
+            {
+                // Advance the editor clock before entering Play mode so EditorApplication.timeSinceStartup
+                // and Time.realtimeSinceStartup clearly diverge (control for the null fallback).
+                System.Threading.Thread.Sleep(50);
+                Time.s_FrameCount = 0;
+                Time.s_Time = Time.s_UnscaledTime = 0;
+                Time.PlayStarting();
+
+                var initialDelegate = s_Clock.GetValue(null);
+                Assert.NotNull(initialDelegate);
+
+                long editorPanelMs = Panel.TimeSinceStartupMs();
+                long editorClockMs = (long)(UnityEditor.EditorApplication.timeSinceStartup * 1000.0);
+                Assert.InRange(Math.Abs(editorPanelMs - editorClockMs), 0, 10);
+
+                // Setting TimeSinceStartup to null switches to DefaultTimeSinceStartupMs (realtimeSinceStartup).
+                s_Clock.SetValue(null, null);
+                long fallbackMs = Panel.TimeSinceStartupMs();
+                long defaultMs = Panel.DefaultTimeSinceStartupMs();
+                long realtimeMs = (long)(Time.realtimeSinceStartup * 1000f);
+                Assert.InRange(Math.Abs(fallbackMs - defaultMs), 0, 5);
+                Assert.InRange(Math.Abs(fallbackMs - realtimeMs), 0, 10);
+                Assert.True(editorPanelMs - fallbackMs >= 30,
+                    $"expected null fallback to switch from editor clock ({editorPanelMs}) to realtime ({fallbackMs})");
+
+                // Restore default Editor clock and verify captureFramerate=30 + timeScale=0.5 do not
+                // drive Panel.TimeSinceStartupMs() or ValueAnimation<T>.
+                s_Clock.SetValue(null, initialDelegate);
+                using var panel = new Panel(null, ContextType.Player, EventDispatcher.CreateDefault(), null);
+                var elem = new VisualElement();
+                panel.visualTree.Add(elem);
+                panel.ApplyStyles();
+
+                Time.captureFramerate = 30;
+                Time.timeScale = 1f;
+                Time.BeginFrame(0, 0);
+                double gameStart = Time.timeAsDouble;
+                elem.transform.scale = new Vector3(0.1f, 0.1f, 0.1f);
+                var anim = elem.experimental.animation.Scale(1f, 400).KeepAlive();
+                for (int i = 0; i < 6; i++)
+                {
+                    Time.BeginFrame(0.001, 0);
+                    panel.UpdateAnimations();
+                }
+                // Game time moved 200 ms (6 / 30 s) while wall time moved < 50 ms: animation stays early.
+                Assert.True((Time.timeAsDouble - gameStart) * 1000.0 >= 195.0);
+                Assert.True(anim.isRunning);
+                Assert.True(elem.resolvedStyle.scale.value.x < 0.5f,
+                    $"expected wall-clock scale to stay below 0.5, got {elem.resolvedStyle.scale.value.x}");
+                anim.Recycle();
+
+                // Control with timeScale=0.5 and 55 ms sleeps: wall time exceeds 200 ms while game time
+                // stays below 160 ms, so the 200 ms Scale animation completes.
+                Time.captureFramerate = 0;
+                Time.timeScale = 0.5f;
+                double tsGameStart = Time.timeAsDouble;
+                elem.transform.scale = new Vector3(0.1f, 0.1f, 0.1f);
+                var anim2 = elem.experimental.animation.Scale(1f, 200).KeepAlive();
+                for (int i = 0; i < 5; i++)
+                {
+                    System.Threading.Thread.Sleep(50);
+                    Time.BeginFrame(0.05, 0);
+                    panel.UpdateAnimations();
+                }
+                Assert.True((Time.timeAsDouble - tsGameStart) * 1000.0 < 170.0);
+                Assert.False(anim2.isRunning);
+                Assert.Equal(1f, elem.resolvedStyle.scale.value.x, 4);
+                anim2.Recycle();
+            });
+        }
     }
 }

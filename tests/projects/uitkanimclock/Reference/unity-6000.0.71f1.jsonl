@@ -1,0 +1,15 @@
+{"case":"clock.editorDelegate","hasDelegate":true,"matchesEditor":true}
+{"case":"clock.nullFallback","matchesDefault":true,"matchesRealtime":true}
+{"case":"update.afterStart","t":1000,"scale":0.1,"running":true,"opacity":1}
+{"case":"update.t1000","t":1000,"scale":0.1,"running":true,"opacity":1}
+{"case":"update.t1033","t":1033,"scale":0.372498,"running":true,"opacity":0.835}
+{"case":"update.t1066","t":1066,"scale":0.59599,"running":true,"opacity":0.67}
+{"case":"update.t1100","t":1100,"scale":0.775,"running":true,"opacity":0.5}
+{"case":"update.t1133","t":1133,"scale":0.898998,"running":true,"opacity":0.335}
+{"case":"update.t1166","t":1166,"scale":0.97399,"running":true,"opacity":0.17}
+{"case":"update.t1200","t":1200,"scale":1,"running":false,"opacity":0}
+{"case":"update.t1233","t":1233,"scale":1,"running":false,"opacity":0}
+{"case":"clock.captureFramerateFast","gameAtLeast195":true,"panelTracksWall":true,"scaleMatchesPanel":true,"scaleNotComplete":true}
+{"case":"clock.captureFramerateSlow","gameBelowDuration":true,"panelAtLeastDuration":true,"panelTracksWall":true,"scaleDone":true,"cssDone":true}
+{"case":"clock.timeScaleHalf","gameBelowDuration":true,"panelAtLeastDuration":true,"panelTracksWall":true,"scaleDone":true,"cssDone":true}
+{"case":"complete","value":1}
