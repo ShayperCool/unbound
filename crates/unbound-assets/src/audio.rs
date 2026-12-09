@@ -846,6 +846,26 @@ AudioImporter:
     }
 
     #[test]
+    fn f32_bytes_handles_empty_odd_and_large_buffers() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Wrap(#[serde(with = "super::f32_bytes")] Vec<f32>);
+
+        for samples in [
+            Vec::new(),
+            vec![0.0_f32, -0.0, 1.0, -1.0, 0.12345678],
+            (0..4097).map(|i| (i as f32 / 2048.0) - 1.0).collect(),
+        ] {
+            let original = Wrap(samples);
+            let encoded = postcard::to_allocvec(&original).unwrap();
+            let decoded: Wrap = postcard::from_bytes(&encoded).unwrap();
+            assert_eq!(decoded.0.len(), original.0.len());
+            for (a, b) in original.0.iter().zip(&decoded.0) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
+    #[test]
     fn tracker_imports_ignore_force_mono_and_sample_rate_override() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/projects/audiotracker/Assets/Audio");

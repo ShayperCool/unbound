@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -425,6 +426,90 @@ namespace Unbound.Tests
             var unload = new AsyncOperation();
             m_Queue.EnqueueAfterLast(unload, () => m_Events.Add("unused"), SceneOperationQueue.Kind.UnloadUnused, 0);
             Assert.Equal(new[] { 1 }, Run(1, unload));
+        }
+
+        [Fact]
+        public void BackgroundPrepareQuickTaskReachesReadyProgressOnFirstLoaderPass()
+        {
+            var op = new AsyncOperation();
+            m_Queue.Enqueue(op, null, () => m_Events.Add("integrate"), SceneOperationQueue.Kind.Load, async: true, frame: 0,
+                prepare: () => m_Events.Add("prepare"),
+                startBackgroundPrepare: () => Task.CompletedTask);
+            m_Queue.Prepare(1);
+            Assert.Equal(.9f, op.progress);
+            m_Queue.Process(1);
+            Assert.False(op.isDone);
+            m_Queue.Process(2);
+            Assert.True(op.isDone);
+            Assert.Equal(new[] { "prepare", "integrate" }, m_Events);
+        }
+
+        [Fact]
+        public void BackgroundPrepareSlowTaskAdvancesProgressWithoutBlockingUntilDone()
+        {
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var op = new AsyncOperation();
+            m_Queue.Enqueue(op, null, () => m_Events.Add("integrate"), SceneOperationQueue.Kind.Load, async: true, frame: 0,
+                prepare: () => m_Events.Add("prepare"),
+                startBackgroundPrepare: () => tcs.Task);
+            // While the background task is incomplete, Prepare returns promptly with progress < 0.9.
+            m_Queue.Prepare(1);
+            Assert.InRange(op.progress, .05f, .89f);
+            m_Queue.Process(1);
+            Assert.False(op.isDone);
+            Assert.Empty(m_Events);
+
+            float prev = op.progress;
+            m_Queue.Prepare(2);
+            Assert.True(op.progress >= prev && op.progress < .9f);
+            m_Queue.Process(2);
+            Assert.False(op.isDone);
+
+            // Once background work finishes, Prepare runs main-thread handoff and arms at 0.9.
+            tcs.SetResult();
+            m_Queue.Prepare(3);
+            Assert.Equal(.9f, op.progress);
+            m_Queue.Process(3);
+            Assert.False(op.isDone);
+            m_Queue.Process(4);
+            Assert.True(op.isDone);
+            Assert.Equal(new[] { "prepare", "integrate" }, m_Events);
+        }
+
+        [Fact]
+        public void ForcedLoadSceneWaitsForInFlightBackgroundPrepareBeforeIntegrating()
+        {
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var asyncOp = new AsyncOperation();
+            m_Queue.Enqueue(asyncOp, null, () => m_Events.Add("async.integrate"), SceneOperationQueue.Kind.Load, async: true, frame: 0,
+                prepare: () => m_Events.Add("async.prepare"),
+                startBackgroundPrepare: () => tcs.Task);
+            m_Queue.Prepare(1);
+            Assert.False(asyncOp.isDone);
+
+            // A synchronous LoadScene forces the in-flight async load to complete on frame 2.
+            var syncOp = Load("sync", frame: 1, async: false);
+            _ = Task.Run(async () => { await Task.Delay(25); m_Events.Add("bg.done"); tcs.SetResult(); });
+            m_Queue.Process(2);
+            Assert.True(asyncOp.isDone && syncOp.isDone);
+            Assert.Equal(new[] { "bg.done", "async.prepare", "async.integrate", "sync.objects", "sync.completed" }, m_Events);
+        }
+
+        [Fact]
+        public void ClearDiscardsInFlightBackgroundPrepareWithoutIntegrating()
+        {
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var op = new AsyncOperation();
+            m_Queue.Enqueue(op, null, () => m_Events.Add("integrate"), SceneOperationQueue.Kind.Load, async: true, frame: 0,
+                prepare: () => m_Events.Add("prepare"),
+                startBackgroundPrepare: () => tcs.Task);
+            m_Queue.Prepare(1);
+            m_Queue.Clear();
+            tcs.SetResult();
+            m_Queue.Prepare(2);
+            m_Queue.Process(2);
+            Assert.False(op.isDone);
+            Assert.Empty(m_Events);
         }
     }
 }

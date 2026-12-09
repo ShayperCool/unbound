@@ -456,4 +456,125 @@ mod tests {
         assert!(cache.take_audio_pcm("k3").is_none());
         assert_eq!(cache.audio_pcm_bytes, 0);
     }
+
+    #[test]
+    fn enforces_byte_budgets_and_rejects_cancelled_inserts() {
+        let mut cache = ScenePrefetchCache::default();
+        let g = cache.begin_generation();
+        // Oversized single entry is rejected without mutating byte accounting.
+        cache.insert_documents(
+            g,
+            PathBuf::from("huge.unity"),
+            [1u8; 32],
+            PrefetchedDocs {
+                bytes: vec![0u8; MAX_PREFETCH_DOCUMENT_BYTES + 1],
+                deps: Vec::new(),
+            },
+        );
+        assert_eq!(cache.document_bytes, 0);
+        assert!(
+            cache
+                .take_documents(Path::new("huge.unity"), &[1u8; 32])
+                .is_none()
+        );
+
+        // Normal entry inserts, accounts bytes, and frees on take.
+        cache.insert_documents(
+            g,
+            PathBuf::from("ok.unity"),
+            [2u8; 32],
+            PrefetchedDocs {
+                bytes: vec![42u8; 1024],
+                deps: Vec::new(),
+            },
+        );
+        assert_eq!(cache.document_bytes, 1024);
+        assert!(
+            cache
+                .take_documents(Path::new("ok.unity"), &[2u8; 32])
+                .is_some()
+        );
+        assert_eq!(cache.document_bytes, 0);
+
+        // Cancelled generation rejects late inserts.
+        cache.clear(g);
+        cache.insert_documents(
+            g,
+            PathBuf::from("late.unity"),
+            [3u8; 32],
+            PrefetchedDocs {
+                bytes: vec![1u8; 64],
+                deps: Vec::new(),
+            },
+        );
+        assert_eq!(cache.document_bytes, 0);
+        assert!(
+            cache
+                .take_documents(Path::new("late.unity"), &[3u8; 32])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn discover_referenced_guids_walks_transitively_and_skips_binary_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-prefetch-bfs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefab_g = Guid::parse("11111111111111111111111111111111").unwrap();
+        let mat_g = Guid::parse("22222222222222222222222222222222").unwrap();
+        let tex_g = Guid::parse("33333333333333333333333333333333").unwrap();
+        let bin_g = Guid::parse("44444444444444444444444444444444").unwrap();
+        let hidden_g = Guid::parse("55555555555555555555555555555555").unwrap();
+
+        let scene = dir.join("Main.unity");
+        let prefab = dir.join("Hero.prefab");
+        let mat = dir.join("Hero.mat");
+        let tex = dir.join("Hero.png");
+        let bin_asset = dir.join("Binary.asset");
+
+        std::fs::write(
+            &scene,
+            format!(
+                "%YAML 1.1\nref: {{fileID: 1, guid: {prefab_g}, type: 3}}\nbin: {{guid: {bin_g}}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &prefab,
+            format!("%YAML 1.1\nmat: {{fileID: 2100000, guid: {mat_g}, type: 2}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &mat,
+            format!("%YAML 1.1\ntex: {{fileID: 2800000, guid: {tex_g}, type: 3}}\n"),
+        )
+        .unwrap();
+        std::fs::write(&tex, b"\x89PNG\r\n\x1a\n").unwrap();
+        // Binary .asset lacks `%YAML` prefix, so fake guid text inside it is not scanned.
+        std::fs::write(&bin_asset, format!("\x00\x00\x00\x01guid: {hidden_g}")).unwrap();
+
+        let map: HashMap<Guid, PathBuf> = [
+            (prefab_g, prefab),
+            (mat_g, mat),
+            (tex_g, tex),
+            (bin_g, bin_asset),
+        ]
+        .into_iter()
+        .collect();
+
+        let found = discover_referenced_guids(&scene, |g| map.get(&g).cloned());
+        assert!(found.contains(&prefab_g));
+        assert!(found.contains(&mat_g));
+        assert!(found.contains(&tex_g));
+        assert!(found.contains(&bin_g));
+        assert!(!found.contains(&hidden_g));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

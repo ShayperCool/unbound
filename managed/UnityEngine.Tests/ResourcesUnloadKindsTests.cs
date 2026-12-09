@@ -8,9 +8,15 @@ using Object = UnityEngine.Object;
 
 namespace Unbound.Tests
 {
+    public struct UnloadNestedStruct
+    {
+        public TextAsset[] items;
+    }
+
     public sealed class UnloadKindsHolder : MonoBehaviour
     {
         public TextAsset text;
+        public UnloadNestedStruct nested;
     }
 
     /// <summary>Statics of a class without class initialization: read by the walk.</summary>
@@ -876,6 +882,137 @@ Font:
                 Object.DestroyImmediate(texClone);
                 Object.DestroyImmediate(tex);
             }
+        }
+
+        [Fact]
+        public void PrunedReachabilityWalkKeepsStructAndArrayReferencesAndUnloadsUnreachableTextAssets()
+        {
+            const string keptGuid = "c0de0000000000000000000000000091";
+            const string unusedGuid = "c0de0000000000000000000000000092";
+            var keptPath = TempFile("kept-initial");
+            var unusedPath = TempFile("unused-initial");
+            var kept = ImportedText(keptPath);
+            var unused = ImportedText(unusedPath);
+            Loaded(keptGuid, "Assets/Resources/KeptStruct.txt", AssetImporters.TextAssetFileId, kept);
+            Loaded(unusedGuid, "Assets/Resources/UnusedStruct.txt", AssetImporters.TextAssetFileId, unused);
+            var go = new GameObject("StructHolder");
+            var holder = go.AddComponent<UnloadKindsHolder>();
+            holder.nested = new UnloadNestedStruct { items = new[] { kept } };
+            try
+            {
+                // Materialize both lazy TextAssets, then mutate files on disk.
+                Assert.Equal("kept-initial", kept.text);
+                Assert.Equal("unused-initial", unused.text);
+                File.WriteAllText(keptPath, "kept-disk-updated");
+                File.WriteAllText(unusedPath, "unused-disk-updated");
+
+                UnloadUnused();
+
+                // Reachable through struct + array field stays resident (sees cached contents);
+                // unreachable lazy TextAsset was unloaded and re-reads from disk.
+                Assert.Equal("kept-initial", kept.text);
+                Assert.Equal("unused-disk-updated", unused.text);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                AssetDatabaseRuntime.Invalidate(keptGuid);
+                AssetDatabaseRuntime.Invalidate(unusedGuid);
+                Object.DestroyImmediate(kept, true);
+                Object.DestroyImmediate(unused, true);
+                try { File.Delete(keptPath); } catch { }
+                try { File.Delete(unusedPath); } catch { }
+            }
+        }
+
+        [Fact]
+        public unsafe void YBinaryDecodesUyb2InternedStringsInlineLongScalarsAndLegacyUyb1()
+        {
+            static void WriteU32(MemoryStream ms, uint v)
+            {
+                System.Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteI32(MemoryStream ms, int v)
+            {
+                System.Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteI64(MemoryStream ms, long v)
+            {
+                System.Span<byte> b = stackalloc byte[8];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(b, v);
+                ms.Write(b);
+            }
+            static void WriteStr(MemoryStream ms, string s)
+            {
+                var utf8 = System.Text.Encoding.UTF8.GetBytes(s);
+                WriteU32(ms, (uint)utf8.Length);
+                ms.Write(utf8);
+            }
+
+            // Build a UYB2 payload with 2 documents sharing interned type/key/value strings + 1 inline long scalar.
+            string longScalar = new string('z', 100);
+            byte[] uyb2;
+            using (var ms = new MemoryStream())
+            {
+                ms.Write("UYB2"u8);
+                // String table: [0]="GameObject", [1]="m_Name", [2]="Hero", [3]="m_Long", [4]="m_EmptySeq"
+                WriteU32(ms, 5);
+                WriteStr(ms, "GameObject");
+                WriteStr(ms, "m_Name");
+                WriteStr(ms, "Hero");
+                WriteStr(ms, "m_Long");
+                WriteStr(ms, "m_EmptySeq");
+                // 2 documents
+                WriteU32(ms, 2);
+                for (int d = 0; d < 2; d++)
+                {
+                    WriteI32(ms, 1); // classId
+                    WriteI64(ms, 10 + d); // fileId
+                    ms.WriteByte(0); // stripped
+                    WriteU32(ms, 0); // typeName idx = "GameObject"
+                    ms.WriteByte(3); // Map
+                    WriteU32(ms, 3); // 3 entries
+                    WriteU32(ms, 1); ms.WriteByte(1); WriteU32(ms, 2); // m_Name: Hero (interned)
+                    WriteU32(ms, 3); ms.WriteByte(4); WriteStr(ms, longScalar); // m_Long: inline scalar
+                    WriteU32(ms, 4); ms.WriteByte(2); WriteU32(ms, 0); // m_EmptySeq: []
+                }
+                uyb2 = ms.ToArray();
+            }
+
+            List<YDocument> docs2;
+            fixed (byte* ptr = uyb2) docs2 = YBinary.DecodeDocuments(ptr, uyb2.Length);
+            Assert.Equal(2, docs2.Count);
+            Assert.True(ReferenceEquals(docs2[0].TypeName, docs2[1].TypeName));
+            Assert.True(ReferenceEquals(docs2[0].Body.Str("m_Name"), docs2[1].Body.Str("m_Name")));
+            Assert.Equal("Hero", docs2[0].Body.Str("m_Name"));
+            Assert.Equal(longScalar, docs2[0].Body.Str("m_Long"));
+            Assert.Empty(docs2[0].Body["m_EmptySeq"].Seq());
+
+            // Control: legacy UYB1 still decodes accurately.
+            byte[] uyb1;
+            using (var ms = new MemoryStream())
+            {
+                ms.Write("UYB1"u8);
+                WriteU32(ms, 1);
+                WriteI32(ms, 1);
+                WriteI64(ms, 99);
+                ms.WriteByte(0);
+                WriteStr(ms, "GameObject");
+                ms.WriteByte(3);
+                WriteU32(ms, 1);
+                WriteStr(ms, "m_Name");
+                ms.WriteByte(1);
+                WriteStr(ms, "Legacy");
+                uyb1 = ms.ToArray();
+            }
+            List<YDocument> docs1;
+            fixed (byte* ptr = uyb1) docs1 = YBinary.DecodeDocuments(ptr, uyb1.Length);
+            Assert.Single(docs1);
+            Assert.Equal("Legacy", docs1[0].Body.Str("m_Name"));
         }
     }
 }

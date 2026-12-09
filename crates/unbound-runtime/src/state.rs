@@ -7863,4 +7863,113 @@ mod tests {
         assert!(fallback.get("k1").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn yaml_docs_cache_hits_and_invalidates_on_scene_prefab_and_postprocessors() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-yaml-docs-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let prefab_guid_str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let prefab_guid = Guid::parse(prefab_guid_str).unwrap();
+        let prefab_path = assets.join("Prop.prefab");
+        let scene_path = assets.join("Main.unity");
+
+        let write_prefab = |label: &str| {
+            std::fs::write(
+                &prefab_path,
+                format!(
+                    "%YAML 1.1\n\
+--- !u!1 &100\n\
+GameObject:\n\
+  m_Component:\n\
+  - component: {{fileID: 101}}\n\
+  m_Name: {label}\n\
+--- !u!4 &101\n\
+Transform:\n\
+  m_GameObject: {{fileID: 100}}\n\
+  m_Children: []\n\
+  m_Father: {{fileID: 0}}\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_prefab("OriginalProp");
+        std::fs::write(
+            assets.join("Prop.prefab.meta"),
+            format!("fileFormatVersion: 2\nguid: {prefab_guid_str}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &scene_path,
+            format!(
+                "%YAML 1.1\n\
+--- !u!1001 &50\n\
+PrefabInstance:\n\
+  m_Modification:\n\
+    m_TransformParent: {{fileID: 0}}\n\
+    m_Modifications: []\n\
+  m_SourcePrefab: {{fileID: 100100000, guid: {prefab_guid_str}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("Main.unity.meta"),
+            "fileFormatVersion: 2\nguid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+        )
+        .unwrap();
+
+        let mut state = test_runtime_state(&dir, false);
+        let prefab_for_loc = prefab_path.clone();
+        state.loader = DocumentLoader::new(Box::new(move |g| {
+            if g == prefab_guid {
+                Some(prefab_for_loc.clone())
+            } else {
+                None
+            }
+        }));
+
+        // Model-only postprocessors must NOT block plain .prefab YAML docs caching.
+        crate::imported_prefabs::set_postprocessing(true, false);
+        let first = super::load_yaml_documents_cached(&state, &scene_path).unwrap();
+        assert!(first.starts_with(unbound_scene::BINARY_MAGIC));
+        assert!(
+            first
+                .windows(b"OriginalProp".len())
+                .any(|w| w == b"OriginalProp"),
+            "flattened scene should include prefab content"
+        );
+        // Second call serves from on-disk yaml-docs cache even after clearing in-memory PrefabCache.
+        state.loader.invalidate(None);
+        let cached = super::load_yaml_documents_cached(&state, &scene_path).unwrap();
+        assert_eq!(cached, first);
+        assert!(!state.loader.is_prefab_cached(prefab_guid));
+
+        // Modifying the transitive prefab invalidates the cached scene entry (different length -> new stamp).
+        write_prefab("UpdatedPropWithLongerName");
+        state.loader.invalidate(None);
+        let updated = super::load_yaml_documents_cached(&state, &scene_path).unwrap();
+        assert_ne!(updated, first);
+        assert!(
+            updated
+                .windows(b"UpdatedPropWithLongerName".len())
+                .any(|w| w == b"UpdatedPropWithLongerName")
+        );
+
+        // Enabling prefab postprocessors bypasses the plain-prefab cache and re-expands.
+        crate::imported_prefabs::set_postprocessing(false, true);
+        state.loader.invalidate(None);
+        let _ = super::load_yaml_documents_cached(&state, &scene_path).unwrap();
+        assert!(state.loader.is_prefab_cached(prefab_guid));
+
+        crate::imported_prefabs::set_postprocessing(false, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

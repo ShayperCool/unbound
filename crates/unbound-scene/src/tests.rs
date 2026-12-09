@@ -1583,3 +1583,104 @@ PrefabInstance:
         "large scene flattening regressed to super-linear time: {elapsed:?}"
     );
 }
+
+#[test]
+fn uyb2_deduplicates_short_strings_and_inlines_long_scalars() {
+    let long_scalar = "x".repeat(128);
+    let yaml = format!(
+        "%YAML 1.1\n\
+--- !u!1 &10\n\
+GameObject:\n\
+  m_Name: Hero\n\
+  m_TagString: Hero\n\
+  m_Payload: {long_scalar}\n\
+  m_EmptySeq: []\n\
+  m_EmptyMap: {{}}\n\
+--- !u!1 &11\n\
+GameObject:\n\
+  m_Name: Hero\n\
+  m_TagString: Hero\n"
+    );
+    let docs = parse_documents(&yaml).unwrap();
+    let encoded = crate::encode_documents(&docs);
+    assert_eq!(&encoded[..4], crate::BINARY_MAGIC);
+    // String table count comes right after magic (u32 LE).
+    let string_count = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
+    // Unique interned strings: GameObject, m_Name, Hero, m_TagString, m_Payload, m_EmptySeq, m_EmptyMap (7).
+    // The 128-byte payload is encoded inline (not added to the string table).
+    assert_eq!(string_count, 7);
+    let mut pos = 8;
+    let mut table = Vec::with_capacity(string_count);
+    for _ in 0..string_count {
+        let len = u32::from_le_bytes(encoded[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        table.push(std::str::from_utf8(&encoded[pos..pos + len]).unwrap());
+        pos += len;
+    }
+    assert!(table.contains(&"GameObject"));
+    assert!(table.contains(&"m_Name"));
+    assert!(table.contains(&"Hero"));
+    assert!(!table.contains(&long_scalar.as_str()));
+    // Document count follows the string table.
+    let doc_count = u32::from_le_bytes(encoded[pos..pos + 4].try_into().unwrap());
+    assert_eq!(doc_count, 2);
+}
+
+#[test]
+fn try_load_with_deps_off_main_bails_without_placeholders_and_succeeds_when_cached() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-offmain-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let prefab_guid = Guid::parse("0000000000000000000000000000abcd").unwrap();
+    let prefab_path = dir.join("Leaf.prefab");
+    let scene_path = dir.join("Level.unity");
+    std::fs::write(&prefab_path, PREFAB).unwrap();
+    std::fs::write(&scene_path, SCENE).unwrap();
+
+    let postprocess_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let pp_clone = postprocess_calls.clone();
+    let prefab_for_locator = prefab_path.clone();
+    let loader = crate::DocumentLoader::new(move |g| {
+        if g == prefab_guid {
+            Some(prefab_for_locator.clone())
+        } else {
+            None
+        }
+    })
+    .with_postprocessor(Box::new(move |_g, _f, _docs| {
+        pp_clone.fetch_add(1, Ordering::SeqCst);
+        None
+    }));
+
+    // Uncached prefab rejected by predicate: bails cleanly with Ok(None), never calls postprocessor.
+    let off_main = loader
+        .try_load_with_deps_off_main(&scene_path, &|_g, _f| false)
+        .unwrap();
+    assert!(off_main.is_none());
+    assert_eq!(postprocess_calls.load(Ordering::SeqCst), 0);
+    assert!(!loader.is_prefab_cached(prefab_guid));
+
+    // Main-thread load populates PrefabCache and invokes postprocessor once.
+    let (main_docs, main_deps) = loader.load_with_deps(&scene_path).unwrap();
+    assert_eq!(postprocess_calls.load(Ordering::SeqCst), 1);
+    assert!(loader.is_prefab_cached(prefab_guid));
+    assert_eq!(main_deps, vec![prefab_guid]);
+
+    // Now that the prefab is cached in RAM, off-main succeeds without invoking any callback.
+    let (cached_docs, cached_deps) = loader
+        .try_load_with_deps_off_main(&scene_path, &|_g, _f| false)
+        .unwrap()
+        .expect("cached prefab should expand off main thread");
+    assert_eq!(postprocess_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cached_deps, main_deps);
+    assert_eq!(cached_docs.len(), main_docs.len());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
