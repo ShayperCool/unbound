@@ -89,7 +89,7 @@ namespace UnityEngine
         static double s_EditorRealtimeOffset;
         /// <summary>Whether <see cref="PlayStarting"/> started the Play mode real-time clock before
         /// the first frame began, so frame 0 carries it forward instead of resetting to 0.</summary>
-        static bool s_PlayClockStarted;
+        internal static bool s_PlayClockStarted;
         static readonly Stopwatch s_FrameClock = Stopwatch.StartNew();
 
         /// <summary>Under a scripted fixed frame rate (<c>--fixed-fps</c>, Unbound's deterministic

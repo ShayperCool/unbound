@@ -17,6 +17,7 @@ namespace UnityEngine.Tests
     /// Camera.allCamerasCount/GetAllCameras, AtomicSafetyHandle flag toggles, JobSystem
     /// scheduling/pooling/CombineDependencies, Physics/Physics2D single ray queries,
     /// Tilemap animated-cell updates, and ConstraintSystem updates.</summary>
+    [Collection("Frames")]
     public sealed class HotPathAllocationTests
     {
         static long MeasureZeroAlloc(Action step, int warmup = 64, int iterations = 256)

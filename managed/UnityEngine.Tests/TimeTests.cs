@@ -47,6 +47,7 @@ namespace UnityEngine.Tests
             {
                 Time.s_FrameCount = 0;
                 Time.s_Time = Time.s_UnscaledTime = 0;
+                Time.s_PlayClockStarted = false;
                 Time.BeginFrame(0, fixedStep);
                 body();
             }
