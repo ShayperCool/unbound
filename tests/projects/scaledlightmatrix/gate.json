@@ -1,0 +1,21 @@
+{
+  "commands": [
+    "python3 tests/projects/scaledlightmatrix/run.py gate"
+  ],
+  "summary": "scaledlightmatrix.*: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/Lighting.cs",
+    "managed/UnityEngine/Graphics/ForwardLights.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.Shadows.cs",
+    "managed/UnityEngine/Graphics/Srp/SrpData.cs",
+    "managed/UnityEngine/Graphics/Srp/BatchCulling.cs",
+    "tests/projects/urp/Assets/DefaultVolumeProfile.asset",
+    "tests/projects/urp/Assets/DefaultVolumeProfile.asset.meta",
+    "tests/projects/urp/Assets/Settings/",
+    "tests/projects/urp/Assets/Settings.meta",
+    "tests/projects/urp/Assets/UniversalRenderPipelineGlobalSettings.asset",
+    "tests/projects/urp/Assets/UniversalRenderPipelineGlobalSettings.asset.meta",
+    "tests/projects/urp/Packages/",
+    "tests/projects/urp/ProjectSettings/"
+  ]
+}
