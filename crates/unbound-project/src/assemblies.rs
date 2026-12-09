@@ -265,7 +265,7 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
                     scripts.push((
                         Source {
                             file: file.to_path_buf(),
-                            path: format!("{}/{}", root.virtual_path, relative.to_string_lossy()),
+                            path: format!("{}/{}", root.virtual_path, crate::unity_path(relative)),
                         },
                         root.is_package,
                     ));

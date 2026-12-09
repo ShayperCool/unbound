@@ -286,9 +286,24 @@ fn write_output_row(
 /// 1 and at most 112. Resized bytes depend on it (measured with tests/projects/textureimport at
 /// 1, 3 and the default 15 workers), so it is part of the texture cache key.
 pub(crate) fn job_workers() -> usize {
+    (online_processors().max(2) - 1).min(112)
+}
+
+#[cfg(unix)]
+fn online_processors() -> usize {
     // SAFETY: sysconf only reads a system value.
-    let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
-    (online.max(2) - 1).min(112)
+    unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize
+}
+
+/// Windows: the active logical processors of every processor group (not the affinity mask).
+#[cfg(windows)]
+fn online_processors() -> usize {
+    const ALL_PROCESSOR_GROUPS: u16 = 0xffff;
+    unsafe extern "system" {
+        fn GetActiveProcessorCount(group: u16) -> u32;
+    }
+    // SAFETY: GetActiveProcessorCount only reads a system value.
+    (unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }).max(1) as usize
 }
 
 /// `image` (rows top-down) resized to `width` x `height`. The Editor resizes the bottom-up

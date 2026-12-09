@@ -131,7 +131,7 @@ impl AssetDb {
                     let file = entry.path().with_extension("");
                     let relative = file.strip_prefix(root.dir).unwrap_or(&file);
                     let virtual_path =
-                        format!("{}/{}", root.virtual_path, relative.to_string_lossy());
+                        format!("{}/{}", root.virtual_path, crate::unity_path(relative));
                     metas.push((entry.into_path(), file, virtual_path));
                 }
             }
@@ -310,7 +310,7 @@ pub fn changes(
                 continue;
             }
             let relative = file.strip_prefix(root.dir).unwrap_or(&file);
-            let path = format!("{}/{}", root.virtual_path, relative.to_string_lossy());
+            let path = format!("{}/{}", root.virtual_path, crate::unity_path(relative));
             metas.push((path, entry.into_path()));
         }
     }

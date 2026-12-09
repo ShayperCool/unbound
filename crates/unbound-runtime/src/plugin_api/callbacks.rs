@@ -147,17 +147,28 @@ const MAX_CALLBACKS: usize = 4;
 /// The main thread's ID (the thread the player loop runs on: [`on_main_thread`]).
 static MAIN_THREAD_ID: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
 unsafe extern "C" {
     /// The C library's: the calling thread's handle (an integer or an address, of the size of
     /// one, on the platforms Unbound runs on).
     fn pthread_self() -> usize;
 }
 
+#[cfg(windows)]
+unsafe extern "system" {
+    /// Windows' thread identifier of the calling thread (what Unity's Windows player reports).
+    fn GetCurrentThreadId() -> u32;
+}
+
 /// The calling thread's ID as plugins see it: the thread's own handle, as the header says
 /// and the Editor reports (tests/projects/nativegfx `profiler.load` `self=1`).
 fn thread_id() -> u64 {
     // SAFETY: no arguments; the calling thread's own handle.
-    unsafe { pthread_self() as u64 }
+    #[cfg(unix)]
+    return unsafe { pthread_self() as u64 };
+    // SAFETY: no arguments; the calling thread's own identifier.
+    #[cfg(windows)]
+    return unsafe { GetCurrentThreadId() as u64 };
 }
 
 /// Remembers the calling thread as the main thread (the first call's).

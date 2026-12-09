@@ -263,8 +263,11 @@ pub fn installed_data(version: &str) -> Option<PathBuf> {
         .find_map(|hub| data_dir(&hub.join(version)))
 }
 
+/// The user's home directory: `HOME`, else (Windows) `USERPROFILE`.
 pub fn home() -> PathBuf {
     std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| "/".into())
 }

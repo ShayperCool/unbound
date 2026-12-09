@@ -40,6 +40,10 @@ winit = { version = "0.30", default-features = false, features = [
     "wayland-csd-adwaita",
 ] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# Windows answers as the Linux Editor (unbound-graphics HostOs) and draws its Vulkan device.
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["metal"] }
 # The Metal device's plugin interface (render/executor/plugins_metal.rs) and GPU frame timing

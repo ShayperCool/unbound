@@ -168,13 +168,43 @@ pub fn unbound_dir(project_root: &Path) -> PathBuf {
     unbound_dir_at(project_root, asked_project_data())
 }
 
+/// `path` with its links resolved, as [`Path::canonicalize`], but without the verbatim prefix
+/// Windows gives it (`\\?\C:\...` is `C:\...`, `\\?\UNC\host\share` is `\\host\share`): a verbatim
+/// path takes no `/` separators, which Unity paths joined onto it use.
+pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    let resolved = path.canonicalize()?;
+    #[cfg(windows)]
+    {
+        let text = resolved.to_string_lossy();
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return Ok(PathBuf::from(format!(r"\\{unc}")));
+        }
+        if let Some(plain) = text.strip_prefix(r"\\?\")
+            && plain.as_bytes().get(1) == Some(&b':')
+        {
+            return Ok(PathBuf::from(plain));
+        }
+    }
+    Ok(resolved)
+}
+
+/// A relative path as Unity spells it: `/` between its parts (Windows separates them with `\`).
+pub fn unity_path(relative: &Path) -> String {
+    let text = relative.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    }
+}
+
 /// Where a path lands: the links of its longest existing part followed (which also gives that
 /// part the case the volume has for it), the rest appended as spelled.
 fn landing(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut existing = path;
     loop {
-        if let Ok(landed) = existing.canonicalize() {
+        if let Ok(landed) = canonical(existing) {
             return rest.iter().rev().fold(landed, |path, part| path.join(part));
         }
         match (existing.parent(), existing.file_name()) {
@@ -278,7 +308,15 @@ const CACHES_OF_FORMER: &[&str] = &[
 fn copy_entry(from: &Path, to: &Path) -> std::io::Result<()> {
     let kind = std::fs::symlink_metadata(from)?.file_type();
     if kind.is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+        let target = std::fs::read_link(from)?;
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, to);
+        #[cfg(windows)]
+        return if std::fs::metadata(from).is_ok_and(|m| m.is_dir()) {
+            std::os::windows::fs::symlink_dir(target, to)
+        } else {
+            std::os::windows::fs::symlink_file(target, to)
+        };
     } else if kind.is_dir() {
         std::fs::create_dir_all(to)?;
         for entry in std::fs::read_dir(from)? {
@@ -365,9 +403,7 @@ impl Project {
     }
 
     pub fn open_with_options(root: &Path, options: &OpenOptions) -> Result<Self> {
-        let root = root
-            .canonicalize()
-            .with_context(|| format!("project {}", root.display()))?;
+        let root = canonical(root).with_context(|| format!("project {}", root.display()))?;
         let library_redirect = match &options.library_redirect {
             Some(rel) => {
                 if rel.as_os_str().is_empty() || rel.is_absolute() {
@@ -385,7 +421,7 @@ impl Project {
                     );
                 }
                 Some(
-                    target.canonicalize().with_context(|| {
+                    canonical(&target).with_context(|| {
                         format!("resolving -library-redirect '{}'", rel.display())
                     })?,
                 )
@@ -402,15 +438,11 @@ impl Project {
                 .parent()
                 .filter(|p| p.join("Packages/manifest.json").exists())
                 .map(Path::to_path_buf);
-            let from_assets = root
-                .join("Assets")
-                .canonicalize()
+            let from_assets = canonical(&root.join("Assets"))
                 .ok()
                 .and_then(|a| a.parent().map(Path::to_path_buf))
                 .filter(|p| p.join("Packages/manifest.json").exists());
-            let from_settings = root
-                .join("ProjectSettings")
-                .canonicalize()
+            let from_settings = canonical(&root.join("ProjectSettings"))
                 .ok()
                 .and_then(|s| s.parent().map(Path::to_path_buf))
                 .filter(|p| p.join("Packages/manifest.json").exists());
@@ -668,7 +700,7 @@ impl Project {
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
                 {
-                    let project_path = format!("{virtual_path}/{}", relative.to_string_lossy());
+                    let project_path = format!("{virtual_path}/{}", unity_path(relative));
                     // A file the Editor imports with the DefaultImporter (StreamingAssets, ...)
                     // is no plug-in.
                     if !assetdb::is_special_default_imported_folder(&project_path) {
@@ -742,7 +774,7 @@ impl Project {
                     walker.skip_current_dir();
                 }
                 let relative = path.strip_prefix(root.dir).unwrap_or(path);
-                let project_path = format!("{}/{}", root.virtual_path, relative.to_string_lossy());
+                let project_path = format!("{}/{}", root.virtual_path, unity_path(relative));
                 // A file the Editor imports with the DefaultImporter (StreamingAssets, ...) is no
                 // plug-in.
                 if assetdb::is_special_default_imported_folder(&project_path) {
