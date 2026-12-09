@@ -15,6 +15,13 @@ pub enum DotnetNeed {
     Runtime,
 }
 
+/// The file name of the `dotnet` driver in an installation.
+pub const DOTNET_EXE: &str = if cfg!(windows) {
+    "dotnet.exe"
+} else {
+    "dotnet"
+};
+
 /// The candidates that do not come from `PATH`: `DOTNET_ROOT`, `~/.dotnet` and the system
 /// locations.
 fn fixed_candidates() -> Vec<std::path::PathBuf> {
@@ -23,17 +30,30 @@ fn fixed_candidates() -> Vec<std::path::PathBuf> {
     if let Some(root) = std::env::var_os("DOTNET_ROOT").filter(|r| !r.is_empty()) {
         candidates.push(PathBuf::from(root));
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()));
+    if let Some(home) = home {
         candidates.push(PathBuf::from(home).join(".dotnet"));
     }
-    candidates.extend(
-        [
-            "/usr/local/share/dotnet",
-            "/usr/share/dotnet",
-            "/usr/lib/dotnet",
-        ]
-        .map(PathBuf::from),
-    );
+    if cfg!(windows) {
+        for variable in ["ProgramFiles", "ProgramW6432"] {
+            if let Some(dir) = std::env::var_os(variable).filter(|d| !d.is_empty()) {
+                candidates.push(PathBuf::from(dir).join("dotnet"));
+            }
+        }
+    } else {
+        candidates.extend(
+            [
+                "/usr/local/share/dotnet",
+                "/usr/share/dotnet",
+                "/usr/lib/dotnet",
+            ]
+            .map(PathBuf::from),
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|c| seen.insert(c.clone()));
     candidates
 }
 
@@ -49,7 +69,7 @@ pub fn dotnet_candidates() -> Vec<std::path::PathBuf> {
     let mut candidates = fixed_candidates();
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            let exe = dir.join("dotnet");
+            let exe = dir.join(DOTNET_EXE);
             if !exe.is_file() {
                 continue;
             }
@@ -91,7 +111,7 @@ fn dotnet_versions(dir: &std::path::Path, major: u32) -> Vec<String> {
 pub fn dotnet_has(root: &std::path::Path, need: DotnetNeed) -> bool {
     match need {
         DotnetNeed::Sdk => {
-            root.join("dotnet").is_file()
+            root.join(DOTNET_EXE).is_file()
                 && !dotnet_versions(&root.join("sdk"), DOTNET_MAJOR).is_empty()
         }
         DotnetNeed::Runtime => {
@@ -160,7 +180,7 @@ mod tests {
         std::fs::create_dir_all(root.join("sdk/9.0.100")).unwrap();
         std::fs::create_dir_all(root.join("host/fxr/9.0.0")).unwrap();
         std::fs::create_dir_all(root.join("shared/Microsoft.NETCore.App/9.0.0")).unwrap();
-        std::fs::write(root.join("dotnet"), b"").unwrap();
+        std::fs::write(root.join(DOTNET_EXE), b"").unwrap();
         assert!(!dotnet_has(&root, DotnetNeed::Sdk));
         assert!(!dotnet_has(&root, DotnetNeed::Runtime));
         std::fs::create_dir_all(
@@ -174,7 +194,7 @@ mod tests {
         // A version that merely starts with the digits is another major.
         let other = root.join("other");
         std::fs::create_dir_all(other.join(format!("sdk/{DOTNET_MAJOR}0.0.1"))).unwrap();
-        std::fs::write(other.join("dotnet"), b"").unwrap();
+        std::fs::write(other.join(DOTNET_EXE), b"").unwrap();
         assert!(!dotnet_has(&other, DotnetNeed::Sdk));
         let _ = std::fs::remove_dir_all(&root);
     }
