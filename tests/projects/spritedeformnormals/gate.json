@@ -7,6 +7,7 @@
     "managed/UnityEngine/U2D/SpriteDataAccess.cs",
     "managed/UnityEngine/Graphics/Sprite.cs",
     "managed/UnityEngine/Graphics/Renderer.cs",
+    "managed/UnityEngine/Editor/TextureGenerator.cs",
     "tests/projects/urp2d/Assets/DefaultVolumeProfile.asset",
     "tests/projects/urp2d/Assets/DefaultVolumeProfile.asset.meta",
     "tests/projects/urp2d/Assets/Settings/",
