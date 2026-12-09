@@ -4,8 +4,8 @@
   ],
   "summary": "inputdefaults: .*",
   "engine_paths": [
+    "crates/unbound-compat/src/input_manager.rs",
     "crates/unbound-project/src/settings.rs",
-    "crates/unbound-runtime/src/config.rs",
-    "data/profiles/inputmanager-6000.0.asset"
+    "crates/unbound-runtime/src/config.rs"
   ]
 }

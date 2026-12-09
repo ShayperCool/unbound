@@ -2,6 +2,7 @@
 mod audio;
 mod family;
 mod gamepads;
+mod input_manager;
 mod lighting;
 mod mtl;
 mod packages;

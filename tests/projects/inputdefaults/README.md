@@ -8,7 +8,7 @@ Manager's axes as `SerializedObject` reads them (all fields of each of `m_Axes`)
 `Input.GetAxisRaw` and `Input.GetButton` answer for the default names and for a missing one.
 
 Measured: the Editor writes `ProjectSettings/InputManager.asset` when it opens the project (also
-when the scripts do not compile), with its 18 default axes (`data/profiles/inputmanager-6000.0.asset`
-is that file); Input answers them, and a name without an axis throws as with the file. Packages
+when the scripts do not compile), with its 18 default axes (generated in
+`crates/unbound-compat/src/input_manager.rs`); Input answers them, and a name without an axis throws as with the file. Packages
 may add axes on top (the render pipeline core package registers 12 debug axes in the Editor),
 which this probe has none of.

@@ -183,12 +183,10 @@ const BUILTINS: &[(&str, &str)] = &[(
     include_str!("../../../data/profiles/builtin-6000.0.json"),
 )];
 
-/// The `ProjectSettings/InputManager.asset` the Editor writes for a project that has none, by
-/// family (Unity 6000.0.71f1, tests/projects/inputdefaults).
-const INPUT_MANAGER_DEFAULTS: &[(&str, &str)] = &[(
-    "6000.0",
-    include_str!("../../../data/profiles/inputmanager-6000.0.asset"),
-)];
+/// The `ProjectSettings/InputManager.asset` generators by family (Unity 6000.0.71f1,
+/// `tests/projects/inputdefaults`).
+const INPUT_MANAGER_DEFAULTS: &[(&str, fn() -> &'static str)] =
+    &[("6000.0", crate::input_manager::default_6000_0)];
 
 /// A bundled table's family.
 fn parse_key(key: &str) -> (u32, u32) {
@@ -203,19 +201,19 @@ fn parse_key(key: &str) -> (u32, u32) {
 
 /// The entry of `tables` for `version`: its family's, else the nearest family's (the newest older
 /// one, else the oldest newer one). True when it is not the release's own family.
-fn select<'a>(tables: &'a [(&str, &str)], version: UnityVersion) -> Option<(&'a str, bool)> {
-    let mut families: Vec<((u32, u32), &str)> = tables
+fn select<T: Copy>(tables: &[(&str, T)], version: UnityVersion) -> Option<(T, bool)> {
+    let mut families: Vec<((u32, u32), T)> = tables
         .iter()
-        .map(|(key, json)| (parse_key(key), *json))
+        .map(|(key, value)| (parse_key(key), *value))
         .collect();
     let family = version.family();
-    if let Some(&(_, json)) = families.iter().find(|(f, _)| *f == family) {
-        return Some((json, false));
+    if let Some(&(_, value)) = families.iter().find(|(f, _)| *f == family) {
+        return Some((value, false));
     }
     families.sort_by_key(|(f, _)| *f);
     let older = families.iter().rev().find(|(f, _)| *f < family);
     let newer = families.iter().find(|(f, _)| *f > family);
-    older.or(newer).map(|&(_, json)| (json, true))
+    older.or(newer).map(|&(_, value)| (value, true))
 }
 
 impl Profile {
@@ -247,7 +245,7 @@ impl Profile {
     /// The Input Manager settings file (its default axes) the Editor writes where a project has
     /// none.
     pub fn default_input_manager(&self) -> &'static str {
-        select(INPUT_MANAGER_DEFAULTS, self.release()).map_or("", |(text, _)| text)
+        select(INPUT_MANAGER_DEFAULTS, self.release()).map_or("", |(render, _)| render())
     }
 
     pub fn has(&self, feature: Feature) -> bool {
