@@ -1,6 +1,10 @@
 //! Pipelines: a compiled program's per (Unity render state, topology, target), the viewport
 //! clear and the present blit. Unity's enums map to wgpu's here.
-use super::resources::{Topology, extra_vertex_layout, vertex_layout};
+use super::resources::{
+    Topology, VERTEX_STREAM_BASE_ALL, VERTEX_STREAM_CUV, VERTEX_STREAM_EXTRA, VERTEX_STREAM_NT,
+    VERTEX_STREAM_POS, VERTEX_STREAM_UV0, color_uv123_vertex_layout, extra_vertex_layout,
+    nt_vertex_layout, pos_vertex_layout, uv0_vertex_layout,
+};
 use super::vulkan_pipeline_cache::VulkanPipelineCache;
 use crate::materials::RenderState;
 use rustc_hash::FxHashMap as HashMap;
@@ -356,16 +360,128 @@ impl Pipelines {
     }
 }
 
+/// Extracts all `@location(N)` numbers occurring in `slice`, calling `record(n)` for each.
+fn scan_wgsl_locations(slice: &str, mut record: impl FnMut(u32)) {
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = slice[i..].find("@location(") {
+        let mut p = i + rel + "@location(".len();
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let start = p;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p > start
+            && let Ok(loc) = slice[start..p].parse::<u32>()
+        {
+            record(loc);
+        }
+        i = p;
+    }
+}
+
+/// Computes the exact 5-bit vertex stream mask (`VERTEX_STREAM_*`) read by `wgsl`'s vertex entry
+/// point, falling back conservatively to all base streams (plus extra if `extra_vertex_inputs`) if
+/// the shader is not WGSL or cannot be inspected.
+pub fn vertex_stream_mask(wgsl: &str, vertex_inputs: bool, extra_vertex_inputs: bool) -> u8 {
+    if !vertex_inputs {
+        return 0;
+    }
+    let fallback = VERTEX_STREAM_BASE_ALL
+        | if extra_vertex_inputs {
+            VERTEX_STREAM_EXTRA
+        } else {
+            0
+        };
+    let Some(at) = wgsl.find("@vertex") else {
+        return fallback;
+    };
+    let after = &wgsl[at..];
+    let Some(fn_pos) = after.find("fn ") else {
+        return fallback;
+    };
+    let sig = &after[fn_pos..];
+    let Some(open) = sig.find('(') else {
+        return fallback;
+    };
+    // Find matching closing `)` for the entry-point parameter list.
+    let mut depth = 0usize;
+    let mut close = None;
+    for (idx, b) in sig[open..].bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return fallback;
+    };
+    let params = &sig[open + 1..close];
+    let mut mask = 0u8;
+    let mut record = |loc: u32| match loc {
+        0 => mask |= VERTEX_STREAM_POS,
+        4 => mask |= VERTEX_STREAM_UV0,
+        1 | 2 => mask |= VERTEX_STREAM_NT,
+        3 | 5 | 6 | 7 => mask |= VERTEX_STREAM_CUV,
+        8..=11 => mask |= VERTEX_STREAM_EXTRA,
+        _ => {}
+    };
+    scan_wgsl_locations(params, &mut record);
+    // Also inspect any struct-typed input parameters (`param: StructName`).
+    for part in params.split(',') {
+        if let Some((_, ty_raw)) = part.rsplit_once(':') {
+            let ty_name = ty_raw.trim();
+            if !ty_name.is_empty()
+                && ty_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                let needle = format!("struct {ty_name}");
+                let mut search = wgsl;
+                while let Some(pos) = search.find(&needle) {
+                    let rest = &search[pos + needle.len()..];
+                    let boundary = rest
+                        .as_bytes()
+                        .first()
+                        .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
+                    let trimmed = rest.trim_start();
+                    if boundary
+                        && let Some(body_rest) = trimmed.strip_prefix('{')
+                        && let Some(end_brace) = body_rest.find('}')
+                    {
+                        scan_wgsl_locations(&body_rest[..end_brace], &mut record);
+                        break;
+                    }
+                    search = rest;
+                }
+            }
+        }
+    }
+    if extra_vertex_inputs {
+        mask |= VERTEX_STREAM_EXTRA;
+    }
+    if mask == 0 { fallback } else { mask }
+}
+
 /// A pipeline drawing with Unity render state `key.state` (blend, depth, stencil, culling, color
-/// mask) through the given layout and entry points, reading `vertex_buffers` vertex buffers (the
-/// channels 0..3, then 4..7; none for a program that reads no vertex inputs).
+/// mask) through the given layout and entry points, reading the vertex streams named in
+/// `vertex_stream_mask` (`0` for a program that reads no vertex inputs).
 pub fn create_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     vertex: (&wgpu::ShaderModule, &str),
     fragment: (&wgpu::ShaderModule, &str),
     key: PipelineKey,
-    vertex_buffers: usize,
+    vertex_stream_mask: u8,
     outputs: u8,
     pipeline_cache: Option<&VulkanPipelineCache>,
 ) -> wgpu::RenderPipeline {
@@ -375,7 +491,7 @@ pub fn create_pipeline(
         vertex,
         fragment,
         key,
-        vertex_buffers,
+        vertex_stream_mask,
         outputs,
         None,
         pipeline_cache,
@@ -393,7 +509,7 @@ pub fn create_pipeline_native_stages(
     vertex: (&wgpu::ShaderModule, &str),
     fragment: (&wgpu::ShaderModule, &str),
     key: PipelineKey,
-    vertex_buffers: usize,
+    vertex_stream_mask: u8,
     outputs: u8,
     native: &wgpu::NativeGraphicsStages,
     pipeline_cache: Option<&VulkanPipelineCache>,
@@ -404,7 +520,7 @@ pub fn create_pipeline_native_stages(
         vertex,
         fragment,
         key,
-        vertex_buffers,
+        vertex_stream_mask,
         outputs,
         Some(native),
         pipeline_cache,
@@ -418,7 +534,7 @@ fn create_pipeline_inner(
     vertex: (&wgpu::ShaderModule, &str),
     fragment: (&wgpu::ShaderModule, &str),
     key: PipelineKey,
-    vertex_buffers: usize,
+    vertex_stream_mask: u8,
     outputs: u8,
     native: Option<&wgpu::NativeGraphicsStages>,
     pipeline_cache: Option<&VulkanPipelineCache>,
@@ -502,7 +618,19 @@ fn create_pipeline_inner(
     });
     let triangles = is_patch || key.topology == Topology::Triangles;
     let cull_triangles = triangles || has_geometry;
-    let buffers = [Some(vertex_layout()), Some(extra_vertex_layout())];
+    let mask = vertex_stream_mask & 0x1F;
+    let buffers = [
+        (mask & VERTEX_STREAM_POS != 0).then(pos_vertex_layout),
+        (mask & VERTEX_STREAM_UV0 != 0).then(uv0_vertex_layout),
+        (mask & VERTEX_STREAM_NT != 0).then(nt_vertex_layout),
+        (mask & VERTEX_STREAM_CUV != 0).then(color_uv123_vertex_layout),
+        (mask & VERTEX_STREAM_EXTRA != 0).then(extra_vertex_layout),
+    ];
+    let buffer_count = if mask == 0 {
+        0
+    } else {
+        (8 - mask.leading_zeros()) as usize
+    };
     let targets: Vec<_> = key
         .format
         .into_iter()
@@ -546,7 +674,7 @@ fn create_pipeline_inner(
             module: vertex.0,
             entry_point: Some(vertex.1),
             compilation_options: Default::default(),
-            buffers: &buffers[..vertex_buffers],
+            buffers: &buffers[..buffer_count],
         },
         primitive: wgpu::PrimitiveState {
             topology: if is_patch {
@@ -895,5 +1023,84 @@ mod tests {
     fn shaders_validate() {
         validate(include_str!("../shaders/clear.wgsl"));
         validate(include_str!("../shaders/blit.wgsl"));
+    }
+
+    #[test]
+    fn vertex_stream_mask_extracts_exact_streams() {
+        use super::super::resources::{
+            VERTEX_STREAM_BASE_ALL, VERTEX_STREAM_CUV, VERTEX_STREAM_EXTRA, VERTEX_STREAM_NT,
+            VERTEX_STREAM_POS, VERTEX_STREAM_UV0,
+        };
+        use super::vertex_stream_mask;
+
+        // Procedural shader (no vertex inputs) binds no streams.
+        assert_eq!(vertex_stream_mask("@vertex fn vs() {}", false, false), 0);
+        assert_eq!(vertex_stream_mask("@vertex fn vs() {}", false, true), 0);
+
+        // Opaque shadow caster: only position (@location(0)).
+        let pos_only = "@vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4(p, 1.0); }";
+        assert_eq!(vertex_stream_mask(pos_only, true, false), VERTEX_STREAM_POS);
+
+        // Alpha-cutout shadow / depth pass: position + uv0 (@location(0), @location(4)).
+        let cutout = "
+            // comment mentioning struct VsIn shouldn't fool the scanner
+            struct VsIn {
+                @location(0) pos: vec3<f32>,
+                @location(4) uv0: vec4<f32>,
+            }
+            @vertex fn vs_main(v: VsIn) -> @builtin(position) vec4<f32> { return vec4(v.pos, 1.0); }
+        ";
+        assert_eq!(
+            vertex_stream_mask(cutout, true, false),
+            VERTEX_STREAM_POS | VERTEX_STREAM_UV0
+        );
+
+        // Depth-normals pass: position + normal + uv0.
+        let depth_normals = "
+            struct In { @location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(4) uv: vec4<f32> }
+            @vertex fn vs(i: In) {}
+        ";
+        assert_eq!(
+            vertex_stream_mask(depth_normals, true, false),
+            VERTEX_STREAM_POS | VERTEX_STREAM_UV0 | VERTEX_STREAM_NT
+        );
+
+        // Full lit shader with color/uv1 + extra UV4..7.
+        let lit_extra = "
+            struct In {
+                @location(0) p: vec3<f32>,
+                @location(2) t: vec4<f32>,
+                @location(3) c: vec4<f32>,
+                @location(4) uv0: vec4<f32>,
+                @location(8) uv4: vec4<f32>,
+            }
+            @vertex fn vs(i: In) {}
+        ";
+        assert_eq!(
+            vertex_stream_mask(lit_extra, true, true),
+            VERTEX_STREAM_POS
+                | VERTEX_STREAM_UV0
+                | VERTEX_STREAM_NT
+                | VERTEX_STREAM_CUV
+                | VERTEX_STREAM_EXTRA
+        );
+
+        // Non-WGSL or builtin-only vertex shader with vertex_inputs=true falls back conservatively.
+        assert_eq!(
+            vertex_stream_mask("not wgsl", true, false),
+            VERTEX_STREAM_BASE_ALL
+        );
+        assert_eq!(
+            vertex_stream_mask("not wgsl", true, true),
+            VERTEX_STREAM_BASE_ALL | VERTEX_STREAM_EXTRA
+        );
+        assert_eq!(
+            vertex_stream_mask(
+                "@vertex fn vs(@builtin(vertex_index) id: u32) {}",
+                true,
+                false
+            ),
+            VERTEX_STREAM_BASE_ALL
+        );
     }
 }

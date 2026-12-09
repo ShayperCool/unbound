@@ -573,6 +573,7 @@ struct SrpMaterialCache {
     main_handle: u64,
     mat_has_buffer_props: bool,
     extra_vertex_inputs: bool,
+    vertex_stream_mask: u8,
     patch_control_points: u32,
     declares_sprite_color: bool,
     use_explicit_lab: bool,
@@ -853,6 +854,10 @@ impl Target {
 struct PlannedDraw {
     pipeline: wgpu::RenderPipeline,
     vertex: wgpu::Buffer,
+    /// Section offsets of the 4 split SoA attribute streams inside `vertex`.
+    vertex_sections: resources::VertexSections,
+    /// 5-bit `VERTEX_STREAM_*` mask of streams declared by `pipeline`.
+    vertex_stream_mask: u8,
     /// Channels 4..7, for programs that read them.
     extra: Option<wgpu::Buffer>,
     index: wgpu::Buffer,
@@ -1759,6 +1764,8 @@ pub struct UnityRenderer {
     framebuffer_dirty: bool,
     meshes: HashMap<u64, GpuMesh>,
     mesh_buffers: HashMap<(u64, u8), mesh_buffers::Binding>,
+    /// Reusable scratch buffer for packing mesh vertices into SoA sections without per-upload allocs.
+    mesh_build_scratch: Vec<u8>,
     /// Zeros standing in for channels 4..7 of meshes without them.
     zero_extra: Option<wgpu::Buffer>,
     textures: HashMap<u64, GpuTexture>,
@@ -2046,6 +2053,7 @@ impl UnityRenderer {
             framebuffer_dirty: true,
             meshes: HashMap::default(),
             mesh_buffers: HashMap::default(),
+            mesh_build_scratch: Vec::new(),
             zero_extra: None,
             textures: HashMap::default(),
             texture_mip_biases: HashMap::default(),
@@ -2324,7 +2332,8 @@ impl UnityRenderer {
                 Planned::Draw(d) => Some(DrawInputs {
                     vertex_inputs: self.compiled.reads_vertex_inputs(d.program.0),
                     indirect: d.indirect.is_some(),
-                    vertex_bytes: d.vertex.size(),
+                    vertex_bytes: u64::from(d.vertex_sections.vertices)
+                        * size_of::<resources::Vertex>() as u64,
                     extra_bytes: d.extra.as_ref().map(wgpu::Buffer::size),
                 }),
                 _ => None,
@@ -2504,11 +2513,91 @@ impl UnityRenderer {
         }
     }
 
+    /// Uploads mesh buffer bytes without transient `wgpu` staging buffer allocations:
+    /// - When creating/growing a buffer, maps it at creation and copies directly.
+    /// - When updating an existing buffer up to `MAX_COALESCED_UPLOAD_BYTES` within the current
+    ///   batch's `MAX_STAGING_BATCH_BYTES` budget, coalesces the upload into `pre_stage_uploads` /
+    ///   `pre_stage_copies` so the reusable [`staging::StagingRing`] carries it on the next
+    ///   submission (zero per-frame `MTLBuffer` / `IOGPUResourceCreate` syscalls for dynamic
+    ///   skinned and particle meshes).
+    /// - Falls back to [`resources::write_buffer`] only when an oversized reused buffer exceeds the
+    ///   staging budget, discarding any earlier pending staged copy targeting the same buffer so
+    ///   the direct write cannot be overwritten on submission.
+    fn write_mesh_buffer(
+        &mut self,
+        existing: Option<wgpu::Buffer>,
+        data: &[u8],
+        usage: wgpu::BufferUsages,
+        label: &str,
+    ) -> wgpu::Buffer {
+        let size = (data.len() as u64).max(16).next_multiple_of(4);
+        match existing {
+            Some(buffer) if buffer.size() >= size => {
+                if !data.is_empty() {
+                    // Drop any superseded pre-stage copy targeting this exact mesh buffer so
+                    // repeated uploads within one batch neither double-copy nor overwrite a
+                    // fallback `queue.write_buffer`.
+                    self.pre_stage_copies.retain(|c| c.destination != buffer);
+                    let aligned = data.len().next_multiple_of(4);
+                    if aligned <= MAX_COALESCED_UPLOAD_BYTES
+                        && self.pre_stage_uploads.len() + self.staging_uploads.len() + aligned
+                            <= MAX_STAGING_BATCH_BYTES
+                    {
+                        let copy = StageCopy::append(
+                            &mut self.pre_stage_uploads,
+                            &buffer,
+                            0,
+                            data,
+                            aligned,
+                        );
+                        self.pre_stage_copies.push(copy);
+                    } else {
+                        return resources::write_buffer(
+                            &self.device,
+                            &self.queue,
+                            Some(buffer),
+                            data,
+                            usage,
+                            label,
+                        );
+                    }
+                }
+                buffer
+            }
+            _ => {
+                let alloc_size = size.next_power_of_two();
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: alloc_size,
+                    usage: usage | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: !data.is_empty(),
+                });
+                if !data.is_empty() {
+                    let copy_len = data.len();
+                    let padded = copy_len.next_multiple_of(4);
+                    {
+                        let mut mapped = buffer
+                            .slice(0..padded as u64)
+                            .get_mapped_range_mut()
+                            .expect("buffer created mapped_at_creation");
+                        mapped.slice(..copy_len).copy_from_slice(data);
+                        if padded > copy_len {
+                            mapped.slice(copy_len..padded).fill(0);
+                        }
+                    }
+                    buffer.unmap();
+                }
+                buffer
+            }
+        }
+    }
+
     fn apply_inner(&mut self, upload: Upload) {
         let device = self.device.clone();
         match upload {
             Upload::UploadMesh(handle, mesh) => {
-                let (vertices, indices, submeshes) = resources::build_mesh(&mesh);
+                let mut scratch = std::mem::take(&mut self.mesh_build_scratch);
+                let (sections, indices, submeshes) = resources::build_mesh_soa(&mesh, &mut scratch);
                 let extra_vertices = resources::build_extra(&mesh);
                 let old = self.meshes.remove(&handle);
                 let (old_vertex, old_extra, old_index) = match old {
@@ -2516,23 +2605,23 @@ impl UnityRenderer {
                     None => (None, None, None),
                 };
                 let extra = extra_vertices.map(|e| {
-                    resources::write_buffer(
-                        &device,
-                        &self.queue,
+                    self.write_mesh_buffer(
                         old_extra,
                         bytemuck::cast_slice(&e),
                         wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
                         "unbound extra vertices",
                     )
                 });
-                let vertex = resources::write_buffer(
-                    &device,
-                    &self.queue,
+                let vertex = self.write_mesh_buffer(
                     old_vertex,
-                    bytemuck::cast_slice(&vertices),
+                    &scratch,
                     wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE,
                     "unbound vertices",
                 );
+                if scratch.capacity() > MAX_COALESCED_UPLOAD_BYTES {
+                    scratch = Vec::new();
+                }
+                self.mesh_build_scratch = scratch;
                 let keep_gpu_indices = self.mesh_has_gpu_indices(handle)
                     && old_index
                         .as_ref()
@@ -2541,9 +2630,7 @@ impl UnityRenderer {
                 let index = if keep_gpu_indices {
                     old_index.unwrap()
                 } else {
-                    resources::write_buffer(
-                        &device,
-                        &self.queue,
+                    self.write_mesh_buffer(
                         old_index,
                         bytemuck::cast_slice(&indices),
                         wgpu::BufferUsages::INDEX | wgpu::BufferUsages::STORAGE,
@@ -2554,6 +2641,7 @@ impl UnityRenderer {
                     handle,
                     GpuMesh {
                         vertex,
+                        sections,
                         extra,
                         index,
                         submeshes,
@@ -4100,7 +4188,7 @@ impl UnityRenderer {
             return;
         }
         let vertices = [
-            Some(d.vertex.size() / size_of::<resources::Vertex>() as u64),
+            Some(u64::from(d.vertex_sections.vertices)),
             d.extra
                 .as_ref()
                 .map(|e| e.size() / size_of::<resources::ExtraVertex>() as u64),
@@ -7368,10 +7456,11 @@ impl UnityRenderer {
         if shape.count > 0 {
             sub.count = sub.count.min(shape.count);
         }
-        let (vertex, index) = (mesh.vertex.clone(), mesh.index.clone());
+        let (vertex, vertex_sections, index) =
+            (mesh.vertex.clone(), mesh.sections, mesh.index.clone());
         let has_mesh_extra = mesh.extra.is_some();
-        let extra_size = vertex.size() / size_of::<resources::Vertex>() as u64
-            * size_of::<resources::ExtraVertex>() as u64;
+        let extra_size =
+            u64::from(vertex_sections.vertices) * size_of::<resources::ExtraVertex>() as u64;
         let viewport = clamp_viewport(self.state.viewport, tw, th);
         if viewport[2] <= 0.0 || viewport[3] <= 0.0 {
             return None;
@@ -7482,6 +7571,7 @@ impl UnityRenderer {
                         cached.main_handle,
                         cached.mat_has_buffer_props,
                         cached.extra_vertex_inputs,
+                        cached.vertex_stream_mask,
                         cached.patch_control_points,
                         cached.declares_sprite_color,
                         cached.use_explicit_lab,
@@ -7504,6 +7594,7 @@ impl UnityRenderer {
                 main_handle,
                 mat_has_buffer_props,
                 extra_vertex_inputs,
+                vertex_stream_mask,
                 patch_control_points,
                 declares_sprite_color,
                 use_explicit_lab,
@@ -7646,6 +7737,8 @@ impl UnityRenderer {
                 planned.push(Planned::Draw(PlannedDraw {
                     pipeline,
                     vertex,
+                    vertex_sections,
+                    vertex_stream_mask,
                     extra,
                     index,
                     index_format: wgpu::IndexFormat::Uint32,
@@ -8545,6 +8638,7 @@ impl UnityRenderer {
                     main_handle,
                     mat_has_buffer_props,
                     extra_vertex_inputs: self.compiled.program(id).extra_vertex_inputs,
+                    vertex_stream_mask: self.compiled.vertex_stream_mask(id),
                     patch_control_points: self.compiled.patch_control_points(id),
                     declares_sprite_color: self.compiled.declares_sprite_color(id),
                     use_explicit_lab: source == 2,
@@ -8571,6 +8665,8 @@ impl UnityRenderer {
             planned.push(Planned::Draw(PlannedDraw {
                 pipeline,
                 vertex: vertex.clone(),
+                vertex_sections,
+                vertex_stream_mask: self.compiled.vertex_stream_mask(id),
                 extra,
                 index: index.clone(),
                 index_format: wgpu::IndexFormat::Uint32,
@@ -10032,8 +10128,7 @@ impl UnityRenderer {
             let mut current_group1: Option<&wgpu::BindGroup> = None;
             let mut current_group2: Option<&wgpu::BindGroup> = None;
             let mut current_group3: Option<&wgpu::BindGroup> = None;
-            let mut current_vb0: Option<(&wgpu::Buffer, u64)> = None;
-            let mut current_vb1: Option<(&wgpu::Buffer, u64)> = None;
+            let mut current_vb: [Option<(&wgpu::Buffer, u64)>; 5] = [None; 5];
             let mut current_ib: Option<(&wgpu::Buffer, wgpu::IndexFormat)> = None;
             let mut current_stencil: Option<u32> = None;
             let mut current_scissor: Option<[u32; 4]> = None;
@@ -10132,17 +10227,48 @@ impl UnityRenderer {
                             rp.set_bind_group(3, buffers, &[]);
                             current_group3 = Some(buffers);
                         }
-                        let first = u64::from(d.first_bound_vertex);
-                        let vb0_offset = first * size_of::<resources::Vertex>() as u64;
-                        if current_vb0 != Some((&d.vertex, vb0_offset)) {
-                            rp.set_vertex_buffer(0, d.vertex.slice(vb0_offset..));
-                            current_vb0 = Some((&d.vertex, vb0_offset));
-                        }
-                        if let Some(extra) = &d.extra {
-                            let vb1_offset = first * size_of::<resources::ExtraVertex>() as u64;
-                            if current_vb1 != Some((extra, vb1_offset)) {
-                                rp.set_vertex_buffer(1, extra.slice(vb1_offset..));
-                                current_vb1 = Some((extra, vb1_offset));
+                        let mask = d.vertex_stream_mask;
+                        if mask != 0 {
+                            let first = u64::from(d.first_bound_vertex);
+                            if mask & resources::VERTEX_STREAM_POS != 0 {
+                                let off = first * size_of::<resources::PositionVertex>() as u64;
+                                if current_vb[0] != Some((&d.vertex, off)) {
+                                    rp.set_vertex_buffer(0, d.vertex.slice(off..));
+                                    current_vb[0] = Some((&d.vertex, off));
+                                }
+                            }
+                            if mask & resources::VERTEX_STREAM_UV0 != 0 {
+                                let off = d.vertex_sections.uv0_offset
+                                    + first * size_of::<resources::Uv0Vertex>() as u64;
+                                if current_vb[1] != Some((&d.vertex, off)) {
+                                    rp.set_vertex_buffer(1, d.vertex.slice(off..));
+                                    current_vb[1] = Some((&d.vertex, off));
+                                }
+                            }
+                            if mask & resources::VERTEX_STREAM_NT != 0 {
+                                let off = d.vertex_sections.nt_offset
+                                    + first * size_of::<resources::NormalTangentVertex>() as u64;
+                                if current_vb[2] != Some((&d.vertex, off)) {
+                                    rp.set_vertex_buffer(2, d.vertex.slice(off..));
+                                    current_vb[2] = Some((&d.vertex, off));
+                                }
+                            }
+                            if mask & resources::VERTEX_STREAM_CUV != 0 {
+                                let off = d.vertex_sections.cuv_offset
+                                    + first * size_of::<resources::ColorUv123Vertex>() as u64;
+                                if current_vb[3] != Some((&d.vertex, off)) {
+                                    rp.set_vertex_buffer(3, d.vertex.slice(off..));
+                                    current_vb[3] = Some((&d.vertex, off));
+                                }
+                            }
+                            if mask & resources::VERTEX_STREAM_EXTRA != 0
+                                && let Some(extra) = &d.extra
+                            {
+                                let off = first * size_of::<resources::ExtraVertex>() as u64;
+                                if current_vb[4] != Some((extra, off)) {
+                                    rp.set_vertex_buffer(4, extra.slice(off..));
+                                    current_vb[4] = Some((extra, off));
+                                }
                             }
                         }
                         if current_ib != Some((&d.index, d.index_format)) {

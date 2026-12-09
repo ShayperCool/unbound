@@ -4,6 +4,120 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, RwLock};
 use unbound_runtime::render_protocol::{owned, texture_format};
 
+/// Compact split vertex streams stored in 4 contiguous 16-byte-aligned sections inside a single
+/// mesh vertex buffer so depth-only, shadow, and motion-vector passes fetch only the attributes
+/// their shaders actually read (`12 B/vert` for position-only instead of `120 B/vert`).
+pub const VERTEX_STREAM_POS: u8 = 1 << 0;
+pub const VERTEX_STREAM_UV0: u8 = 1 << 1;
+pub const VERTEX_STREAM_NT: u8 = 1 << 2;
+pub const VERTEX_STREAM_CUV: u8 = 1 << 3;
+pub const VERTEX_STREAM_EXTRA: u8 = 1 << 4;
+pub const VERTEX_STREAM_BASE_ALL: u8 =
+    VERTEX_STREAM_POS | VERTEX_STREAM_UV0 | VERTEX_STREAM_NT | VERTEX_STREAM_CUV;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct PositionVertex {
+    pub position: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct Uv0Vertex {
+    pub uv0: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct NormalTangentVertex {
+    pub normal: [f32; 3],
+    pub tangent: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct ColorUv123Vertex {
+    pub color: [f32; 4],
+    pub uv123: [[f32; 4]; 3],
+}
+
+pub const POS_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
+    0 => Float32x3,
+];
+pub const UV0_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
+    4 => Float32x4,
+];
+pub const NT_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
+    1 => Float32x3,
+    2 => Float32x4,
+];
+pub const COLOR_UV123_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+    3 => Float32x4,
+    5 => Float32x4,
+    6 => Float32x4,
+    7 => Float32x4,
+];
+
+pub fn pos_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<PositionVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &POS_VERTEX_ATTRIBUTES,
+    }
+}
+
+pub fn uv0_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<Uv0Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &UV0_VERTEX_ATTRIBUTES,
+    }
+}
+
+pub fn nt_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<NormalTangentVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &NT_VERTEX_ATTRIBUTES,
+    }
+}
+
+pub fn color_uv123_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<ColorUv123Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &COLOR_UV123_VERTEX_ATTRIBUTES,
+    }
+}
+
+/// Byte offsets of the 4 SoA attribute sections inside one mesh vertex buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VertexSections {
+    pub vertices: u32,
+    pub uv0_offset: u64,
+    pub nt_offset: u64,
+    pub cuv_offset: u64,
+    pub total_bytes: u64,
+}
+
+impl VertexSections {
+    pub fn of(vertices: u32) -> Self {
+        let n = u64::from(vertices);
+        let uv0_offset = (n * size_of::<PositionVertex>() as u64).next_multiple_of(16);
+        let nt_offset = (uv0_offset + n * size_of::<Uv0Vertex>() as u64).next_multiple_of(16);
+        let cuv_offset =
+            (nt_offset + n * size_of::<NormalTangentVertex>() as u64).next_multiple_of(16);
+        let total_bytes = (cuv_offset + n * size_of::<ColorUv123Vertex>() as u64).max(16);
+        Self {
+            vertices,
+            uv0_offset,
+            nt_offset,
+            cuv_offset,
+            total_bytes,
+        }
+    }
+}
+
 /// The one vertex layout every mesh is uploaded with (`VertexIn` in unity.wgsl).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -108,53 +222,105 @@ pub struct SubMesh {
 
 pub struct GpuMesh {
     pub vertex: wgpu::Buffer,
+    /// Section offsets of the 4 split SoA attribute streams inside `vertex`.
+    pub sections: VertexSections,
     /// Channels 4..7 (`ExtraVertex`), when the mesh has them.
     pub extra: Option<wgpu::Buffer>,
     pub index: wgpu::Buffer,
     pub submeshes: Vec<SubMesh>,
 }
 
-/// `MeshTopology.Quads`: drawn as two triangles per quad.
-const MESH_TOPOLOGY_QUADS: i32 = 2;
-
-/// Interleaves a mesh and rewrites its submeshes' indices into one list (quads become triangles).
-pub fn build_mesh(mesh: &owned::Mesh) -> (Vec<Vertex>, Vec<u32>, Vec<SubMesh>) {
+/// Packs a mesh's vertices into 4 contiguous SoA attribute sections inside `out_bytes`
+/// (`Position`, `Uv0`, `NormalTangent`, `ColorUv123`) and rewrites its submeshes' indices.
+pub fn build_mesh_soa(
+    mesh: &owned::Mesh,
+    out_bytes: &mut Vec<u8>,
+) -> (VertexSections, Vec<u32>, Vec<SubMesh>) {
     let n = mesh.positions.len();
-    // A channel the mesh lacks gives the nearest lower one it has, or zeros (measured on the
-    // 6000.0 Editor: uv and uv3 only, TEXCOORD1 reads uv and TEXCOORD3 uv3; uv3 only, TEXCOORD0
-    // and 1 read zeros). The built-in plane is lightmapped by its uv so (tests/projects/baked);
-    // A mesh with `uv3` drawn by a shader that reads TEXCOORD3, say.
+    let sections = VertexSections::of(n as u32);
+    out_bytes.clear();
+    out_bytes.resize(sections.total_bytes as usize, 0);
+
     let sources: [Option<usize>; 4] =
         std::array::from_fn(|channel| (0..=channel).rev().find(|&c| !mesh.uv[c].is_empty()));
-    let mut vertices = Vec::with_capacity(n);
-    for i in 0..n {
-        let p = mesh.positions[i];
-        let normal = mesh
-            .normals
-            .get(i)
-            .map_or([0.0, 0.0, -1.0], |v| [v.x, v.y, v.z]);
-        let tangent = mesh
-            .tangents
-            .get(i)
-            .map_or([1.0, 0.0, 0.0, 1.0], |v| [v.x, v.y, v.z, v.w]);
-        let color = mesh
-            .colors
-            .get(i)
-            .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
-        let mut uv = [[0.0; 4]; 4];
-        for (channel, out) in uv.iter_mut().enumerate() {
-            if let Some(v) = sources[channel].and_then(|source| mesh.uv[source].get(i)) {
-                *out = [v.x, v.y, v.z, v.w];
+
+    if n > 0 {
+        // Section 0: Position (12 B/vert)
+        let pos_bytes = n * size_of::<PositionVertex>();
+        let pos_dst: &mut [PositionVertex] = bytemuck::cast_slice_mut(&mut out_bytes[..pos_bytes]);
+        for (dst, p) in pos_dst.iter_mut().zip(&mesh.positions) {
+            dst.position = [p.x, p.y, p.z];
+        }
+
+        // Section 1: UV0 (16 B/vert)
+        if let Some(src_ch) = sources[0] {
+            let uv0_start = sections.uv0_offset as usize;
+            let uv0_end = uv0_start + n * size_of::<Uv0Vertex>();
+            let uv0_dst: &mut [Uv0Vertex] =
+                bytemuck::cast_slice_mut(&mut out_bytes[uv0_start..uv0_end]);
+            for (dst, u) in uv0_dst.iter_mut().zip(&mesh.uv[src_ch]) {
+                dst.uv0 = [u.x, u.y, u.z, u.w];
             }
         }
-        vertices.push(Vertex {
-            position: [p.x, p.y, p.z],
-            normal,
-            tangent,
-            color,
-            uv,
-        });
+
+        // Section 2: Normal + Tangent (28 B/vert)
+        let nt_start = sections.nt_offset as usize;
+        let nt_end = nt_start + n * size_of::<NormalTangentVertex>();
+        let nt_dst: &mut [NormalTangentVertex] =
+            bytemuck::cast_slice_mut(&mut out_bytes[nt_start..nt_end]);
+        let has_normals = !mesh.normals.is_empty();
+        let has_tangents = !mesh.tangents.is_empty();
+        if has_normals && has_tangents && mesh.normals.len() >= n && mesh.tangents.len() >= n {
+            for ((dst, nm), tg) in nt_dst.iter_mut().zip(&mesh.normals).zip(&mesh.tangents) {
+                dst.normal = [nm.x, nm.y, nm.z];
+                dst.tangent = [tg.x, tg.y, tg.z, tg.w];
+            }
+        } else {
+            for (i, dst) in nt_dst.iter_mut().enumerate() {
+                dst.normal = mesh
+                    .normals
+                    .get(i)
+                    .map_or([0.0, 0.0, -1.0], |v| [v.x, v.y, v.z]);
+                dst.tangent = mesh
+                    .tangents
+                    .get(i)
+                    .map_or([1.0, 0.0, 0.0, 1.0], |v| [v.x, v.y, v.z, v.w]);
+            }
+        }
+
+        // Section 3: Color + UV1..3 (64 B/vert)
+        let cuv_start = sections.cuv_offset as usize;
+        let cuv_end = cuv_start + n * size_of::<ColorUv123Vertex>();
+        let cuv_dst: &mut [ColorUv123Vertex] =
+            bytemuck::cast_slice_mut(&mut out_bytes[cuv_start..cuv_end]);
+        let has_colors = !mesh.colors.is_empty();
+        let any_uv123 = sources[1].is_some() || sources[2].is_some() || sources[3].is_some();
+        if !has_colors && !any_uv123 {
+            let default_v = ColorUv123Vertex {
+                color: [1.0; 4],
+                uv123: [[0.0; 4]; 3],
+            };
+            cuv_dst.fill(default_v);
+        } else {
+            for (i, dst) in cuv_dst.iter_mut().enumerate() {
+                dst.color = mesh
+                    .colors
+                    .get(i)
+                    .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
+                for (k, out) in dst.uv123.iter_mut().enumerate() {
+                    if let Some(v) = sources[k + 1].and_then(|source| mesh.uv[source].get(i)) {
+                        *out = [v.x, v.y, v.z, v.w];
+                    }
+                }
+            }
+        }
     }
+
+    let (indices, submeshes) = build_mesh_indices(mesh);
+    (sections, indices, submeshes)
+}
+
+fn build_mesh_indices(mesh: &owned::Mesh) -> (Vec<u32>, Vec<SubMesh>) {
     let mut indices = Vec::with_capacity(mesh.indices.len());
     let mut submeshes = Vec::new();
     let all;
@@ -208,6 +374,51 @@ pub fn build_mesh(mesh: &owned::Mesh) -> (Vec<Vertex>, Vec<u32>, Vec<SubMesh>) {
         submeshes[sub_index].quad_start = q_start;
         submeshes[sub_index].quad_count = len as u32;
     }
+    (indices, submeshes)
+}
+
+/// `MeshTopology.Quads`: drawn as two triangles per quad.
+const MESH_TOPOLOGY_QUADS: i32 = 2;
+
+/// Interleaves a mesh and rewrites its submeshes' indices into one list (quads become triangles).
+pub fn build_mesh(mesh: &owned::Mesh) -> (Vec<Vertex>, Vec<u32>, Vec<SubMesh>) {
+    let n = mesh.positions.len();
+    // A channel the mesh lacks gives the nearest lower one it has, or zeros (measured on the
+    // 6000.0 Editor: uv and uv3 only, TEXCOORD1 reads uv and TEXCOORD3 uv3; uv3 only, TEXCOORD0
+    // and 1 read zeros). The built-in plane is lightmapped by its uv so (tests/projects/baked);
+    // A mesh with `uv3` drawn by a shader that reads TEXCOORD3, say.
+    let sources: [Option<usize>; 4] =
+        std::array::from_fn(|channel| (0..=channel).rev().find(|&c| !mesh.uv[c].is_empty()));
+    let mut vertices = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = mesh.positions[i];
+        let normal = mesh
+            .normals
+            .get(i)
+            .map_or([0.0, 0.0, -1.0], |v| [v.x, v.y, v.z]);
+        let tangent = mesh
+            .tangents
+            .get(i)
+            .map_or([1.0, 0.0, 0.0, 1.0], |v| [v.x, v.y, v.z, v.w]);
+        let color = mesh
+            .colors
+            .get(i)
+            .map_or([1.0; 4], |c| [c.x, c.y, c.z, c.w]);
+        let mut uv = [[0.0; 4]; 4];
+        for (channel, out) in uv.iter_mut().enumerate() {
+            if let Some(v) = sources[channel].and_then(|source| mesh.uv[source].get(i)) {
+                *out = [v.x, v.y, v.z, v.w];
+            }
+        }
+        vertices.push(Vertex {
+            position: [p.x, p.y, p.z],
+            normal,
+            tangent,
+            color,
+            uv,
+        });
+    }
+    let (indices, submeshes) = build_mesh_indices(mesh);
     (vertices, indices, submeshes)
 }
 
@@ -4252,5 +4463,95 @@ mod tests {
                 "expected valid matching packed draw, MSAA resolve, and copy to succeed"
             );
         }
+    }
+
+    #[test]
+    fn build_mesh_soa_packs_aligned_sections_defaults_and_uv_aliasing() {
+        use super::{
+            ColorUv123Vertex, NormalTangentVertex, PositionVertex, Uv0Vertex, VertexSections,
+            build_mesh_soa,
+        };
+        use unbound_runtime::render_protocol::{SubMeshPacket, Vector3, Vector4, owned};
+
+        let v3 = |x, y, z| Vector3 { x, y, z };
+        let v4 = |x, y, z, w| Vector4 { x, y, z, w };
+
+        // Empty mesh produces a zeroed 16-byte minimum buffer with zeroed section offsets.
+        let empty = owned::Mesh {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv: Default::default(),
+            indices: Vec::new(),
+            submeshes: Vec::new(),
+        };
+        let mut buf = vec![0xAA; 32];
+        let (sec, idx, subs) = build_mesh_soa(&empty, &mut buf);
+        assert_eq!(sec, VertexSections::of(0));
+        assert_eq!(buf, vec![0u8; 16]);
+        assert!(idx.is_empty());
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].count, 0);
+
+        // Non-power-of-two vertex count (3) checks 16-byte section alignment, defaults, and UV0->UV1..3 aliasing.
+        let mut uv: [Vec<Vector4>; 8] = Default::default();
+        uv[0] = vec![
+            v4(0.1, 0.2, 0.3, 0.4),
+            v4(0.5, 0.6, 0.7, 0.8),
+            v4(0.9, 1.0, 1.1, 1.2),
+        ];
+        uv[2] = vec![
+            v4(2.0, 2.1, 2.2, 2.3),
+            v4(2.4, 2.5, 2.6, 2.7),
+            v4(2.8, 2.9, 3.0, 3.1),
+        ];
+        let mesh = owned::Mesh {
+            positions: vec![v3(1.0, 2.0, 3.0), v3(4.0, 5.0, 6.0), v3(7.0, 8.0, 9.0)],
+            normals: vec![v3(0.0, 1.0, 0.0)], // partial: vertices 1..2 use default [0, 0, -1]
+            tangents: Vec::new(),             // empty: all use default [1, 0, 0, 1]
+            colors: Vec::new(),               // empty: all use default [1, 1, 1, 1]
+            uv,
+            indices: vec![0, 1, 2],
+            submeshes: vec![SubMeshPacket {
+                index_start: 0,
+                index_count: 3,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        };
+        let (sec, idx, subs) = build_mesh_soa(&mesh, &mut buf);
+        assert_eq!(sec.vertices, 3);
+        assert_eq!(sec.uv0_offset % 16, 0);
+        assert_eq!(sec.nt_offset % 16, 0);
+        assert_eq!(sec.cuv_offset % 16, 0);
+        assert_eq!(buf.len() as u64, sec.total_bytes);
+        assert_eq!(idx, vec![0, 1, 2]);
+        assert_eq!(subs.len(), 1);
+
+        let pos: &[PositionVertex] = bytemuck::cast_slice(&buf[..3 * size_of::<PositionVertex>()]);
+        assert_eq!(pos[0].position, [1.0, 2.0, 3.0]);
+        assert_eq!(pos[2].position, [7.0, 8.0, 9.0]);
+
+        let uv0_s = sec.uv0_offset as usize;
+        let uv0: &[Uv0Vertex] =
+            bytemuck::cast_slice(&buf[uv0_s..uv0_s + 3 * size_of::<Uv0Vertex>()]);
+        assert_eq!(uv0[1].uv0, [0.5, 0.6, 0.7, 0.8]);
+
+        let nt_s = sec.nt_offset as usize;
+        let nt: &[NormalTangentVertex] =
+            bytemuck::cast_slice(&buf[nt_s..nt_s + 3 * size_of::<NormalTangentVertex>()]);
+        assert_eq!(nt[0].normal, [0.0, 1.0, 0.0]);
+        assert_eq!(nt[1].normal, [0.0, 0.0, -1.0]);
+        assert_eq!(nt[2].tangent, [1.0, 0.0, 0.0, 1.0]);
+
+        let cuv_s = sec.cuv_offset as usize;
+        let cuv: &[ColorUv123Vertex] =
+            bytemuck::cast_slice(&buf[cuv_s..cuv_s + 3 * size_of::<ColorUv123Vertex>()]);
+        assert_eq!(cuv[0].color, [1.0; 4]);
+        // UV1 aliases UV0; UV2 uses UV2; UV3 aliases UV2.
+        assert_eq!(cuv[0].uv123[0], [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(cuv[0].uv123[1], [2.0, 2.1, 2.2, 2.3]);
+        assert_eq!(cuv[0].uv123[2], [2.0, 2.1, 2.2, 2.3]);
     }
 }

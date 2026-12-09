@@ -15,6 +15,7 @@ struct Conversion {
 pub(super) struct Binding {
     description: MeshBuffers,
     vertex: wgpu::Buffer,
+    sections: super::resources::VertexSections,
     extra: Option<wgpu::Buffer>,
     index: wgpu::Buffer,
     conversions: Vec<Conversion>,
@@ -58,14 +59,25 @@ fn component(format: u32, offset: u32) -> String {
     }
 }
 
-const VERTEX_WORDS: u32 = (size_of::<super::resources::Vertex>() / 4) as u32;
+const POS_WORDS: u32 = (size_of::<super::resources::PositionVertex>() / 4) as u32;
+const UV0_WORDS: u32 = (size_of::<super::resources::Uv0Vertex>() / 4) as u32;
+const NT_WORDS: u32 = (size_of::<super::resources::NormalTangentVertex>() / 4) as u32;
+const CUV_WORDS: u32 = (size_of::<super::resources::ColorUv123Vertex>() / 4) as u32;
 const EXTRA_WORDS: u32 = (size_of::<super::resources::ExtraVertex>() / 4) as u32;
 
 const HEADER: &str = "@group(0) @binding(0) var<storage, read> src: array<u32>;\n@group(0) @binding(1) var<storage, read_write> dst: array<u32>;\n";
 
 /// The renderer supplies absent UVs from the nearest lower channel. Update those aliases too.
-fn vertex_shader(m: &MeshBuffers, stream: u32, extra: bool) -> String {
+fn vertex_shader(
+    m: &MeshBuffers,
+    stream: u32,
+    extra: bool,
+    sections: super::resources::VertexSections,
+) -> String {
     let stride = m.streams[stream as usize].1;
+    let uv0_base = (sections.uv0_offset / 4) as u32;
+    let nt_base = (sections.nt_offset / 4) as u32;
+    let cuv_base = (sections.cuv_offset / 4) as u32;
     let mut code = format!(
         "{HEADER}@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{\nlet v = id.x; if (v >= {}u) {{ return; }}\nlet base = v * {stride}u;\n",
         m.vertices
@@ -90,34 +102,38 @@ fn vertex_shader(m: &MeshBuffers, stream: u32, extra: bool) -> String {
         if m.vertex_mask & (1 << attribute) == 0 {
             continue;
         }
-        let mut targets = Vec::new();
+        // `(section_word_base, element_words, field_word_offset, max_components)`
+        let mut targets: Vec<(u32, u32, u32, u32)> = Vec::new();
         if !extra {
             match attribute {
-                0 => targets.push((0, 3)),
-                1 => targets.push((3, 3)),
-                2 => targets.push((6, 4)),
-                3 => targets.push((10, 4)),
+                0 => targets.push((0, POS_WORDS, 0, 3)),
+                1 => targets.push((nt_base, NT_WORDS, 0, 3)),
+                2 => targets.push((nt_base, NT_WORDS, 3, 4)),
+                3 => targets.push((cuv_base, CUV_WORDS, 0, 4)),
                 4..=7 => {
                     for uv in attribute..=7 {
                         if uv > attribute && m.attributes.iter().any(|a| a[0] == uv) {
                             break;
                         }
                         if m.vertex_mask & (1 << uv) != 0 {
-                            targets.push((14 + (uv - 4) * 4, 4));
+                            if uv == 4 {
+                                targets.push((uv0_base, UV0_WORDS, 0, 4));
+                            } else {
+                                targets.push((cuv_base, CUV_WORDS, 4 + (uv - 5) * 4, 4));
+                            }
                         }
                     }
                 }
                 _ => {}
             }
         } else if (8..=11).contains(&attribute) {
-            targets.push(((attribute - 8) * 4, 4));
+            targets.push((0, EXTRA_WORDS, (attribute - 8) * 4, 4));
         }
-        for (target, count) in targets {
+        for (sec_base, elem_words, field_off, count) in targets {
             for c in 0..count.min(dimension) {
                 code += &format!(
-                    "dst[v * {}u + {}u] = bitcast<u32>({});\n",
-                    if extra { EXTRA_WORDS } else { VERTEX_WORDS },
-                    target + c,
+                    "dst[{sec_base}u + v * {elem_words}u + {}u] = bitcast<u32>({});\n",
+                    field_off + c,
                     values[c as usize]
                 );
             }
@@ -171,14 +187,17 @@ impl UnityRenderer {
         if self.mesh_buffers.get(&key).is_some_and(|b| {
             b.description == m
                 && b.vertex == mesh.vertex
+                && b.sections == mesh.sections
                 && b.extra == mesh.extra
                 && b.index == mesh.index
         }) {
             return;
         }
+        let sections = mesh.sections;
         let mut binding = Binding {
             description: m.clone(),
             vertex: mesh.vertex.clone(),
+            sections,
             extra: mesh.extra.clone(),
             index: mesh.index.clone(),
             conversions: Vec::new(),
@@ -243,7 +262,7 @@ impl UnityRenderer {
                 add(
                     source,
                     &binding.vertex,
-                    vertex_shader(&m, stream, false),
+                    vertex_shader(&m, stream, false, sections),
                     m.vertices,
                     false,
                 );
@@ -255,7 +274,7 @@ impl UnityRenderer {
                     add(
                         source,
                         extra,
-                        vertex_shader(&m, stream, true),
+                        vertex_shader(&m, stream, true, sections),
                         m.vertices,
                         false,
                     );
@@ -361,10 +380,11 @@ mod tests {
                 index_count: 6,
                 submeshes: vec![[0, 4, 2], [0, 2, 3]],
             };
+            let sections = super::super::resources::VertexSections::of(m.vertices);
             for stream in 0..2 {
-                validate(&vertex_shader(&m, stream, false));
+                validate(&vertex_shader(&m, stream, false, sections));
             }
-            validate(&vertex_shader(&m, 2, true));
+            validate(&vertex_shader(&m, 2, true, sections));
             validate(&index_shader(&m).0);
         }
     }
@@ -383,13 +403,16 @@ mod tests {
             index_count: 0,
             submeshes: vec![],
         };
-        let code = vertex_shader(&m, 0, false);
+        let sections = super::super::resources::VertexSections::of(m.vertices);
+        let code = vertex_shader(&m, 0, false, sections);
         validate(&code);
         assert!(code.contains("base + 28u"));
-        assert!(code.contains("+ 14u]"));
-        assert!(code.contains("+ 18u]"));
-        assert!(!code.contains("+ 22u]"));
-        assert!(!code.contains("+ 10u]"));
+        let uv0_base = sections.uv0_offset / 4;
+        let cuv_base = sections.cuv_offset / 4;
+        assert!(code.contains(&format!("dst[{uv0_base}u + v * 4u + 0u]")));
+        assert!(code.contains(&format!("dst[{cuv_base}u + v * 16u + 4u]")));
+        assert!(!code.contains(&format!("dst[{cuv_base}u + v * 16u + 8u]")));
+        assert!(!code.contains(&format!("dst[{cuv_base}u + v * 16u + 0u]")));
     }
 
     #[test]

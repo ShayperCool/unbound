@@ -354,6 +354,8 @@ struct ProgramGpu {
     /// Whether the vertex program reads vertex inputs: one that reads none (built from its
     /// vertex and instance ids) draws without vertex buffers.
     vertex_inputs: bool,
+    /// 5-bit `VERTEX_STREAM_*` mask of split vertex streams actually read by the vertex shader.
+    vertex_stream_mask: u8,
     /// Whether the program declares `unity_SpriteColor` (a renderer's own color reaches it there,
     /// read or not: URP's shader library declares it for every program).
     sprite_color: bool,
@@ -1631,6 +1633,11 @@ impl CompiledPrograms {
                 None,
             )
         };
+        let vertex_stream_mask = super::pipelines::vertex_stream_mask(
+            &program.vertex,
+            program.vertex_inputs,
+            program.extra_vertex_inputs,
+        );
         let gpu = ProgramGpu {
             shader: shader.into(),
             plan,
@@ -1641,6 +1648,7 @@ impl CompiledPrograms {
                 .map(|b| PropName::intern(&b.name))
                 .collect(),
             vertex_inputs: program.vertex_inputs,
+            vertex_stream_mask,
             sprite_color: program.uniforms.iter().any(|u| u.name == SPRITE_COLOR),
             dots: super::dots::DotsLayout::of(&program),
             gpu_instancing: GpuInstancingLayout::of(&program),
@@ -1719,6 +1727,7 @@ impl CompiledPrograms {
             bindings,
             buffer_names: Vec::new(),
             vertex_inputs: false,
+            vertex_stream_mask: 0,
             sprite_color: false,
             dots: super::dots::DotsLayout::of(&program),
             gpu_instancing: GpuInstancingLayout::of(&program),
@@ -1763,6 +1772,11 @@ impl CompiledPrograms {
     /// buffers).
     pub fn reads_vertex_inputs(&self, id: u32) -> bool {
         self.programs[id as usize].vertex_inputs
+    }
+
+    /// 5-bit `VERTEX_STREAM_*` mask of split vertex streams actually read by program `id`.
+    pub fn vertex_stream_mask(&self, id: u32) -> u8 {
+        self.programs[id as usize].vertex_stream_mask
     }
 
     /// Whether program `id` declares `unity_SpriteColor`.
@@ -1838,11 +1852,7 @@ impl CompiledPrograms {
             gpu.last_pipelines[0] = Some((key, p.clone()));
             return Ok(p);
         }
-        let vertex_buffers = match (gpu.vertex_inputs, gpu.program.extra_vertex_inputs) {
-            (false, _) => 0,
-            (true, false) => 1,
-            (true, true) => 2,
-        };
+        let vertex_stream_mask = gpu.vertex_stream_mask;
         if let Some(native) = &gpu.native_stages {
             let kinds = program_output_kinds(&gpu.program, &gpu.program.fragment);
             if let Some((location, kind, format)) =
@@ -1858,7 +1868,7 @@ impl CompiledPrograms {
                 (&gpu.vertex, "vs"),
                 (&gpu.fragment, "fs"),
                 key,
-                vertex_buffers,
+                vertex_stream_mask,
                 gpu.program.native_fragment_outputs,
                 native,
                 self.pipeline_cache.as_deref(),
@@ -1923,7 +1933,7 @@ impl CompiledPrograms {
             (&gpu.vertex, &gpu.program.vertex_entry),
             (fragment, entry),
             key,
-            vertex_buffers,
+            vertex_stream_mask,
             super::pipelines::fragment_outputs(wgsl),
             self.pipeline_cache.as_deref(),
         );
