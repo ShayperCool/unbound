@@ -2784,19 +2784,20 @@ namespace Unbound.Runtime
                                 {
                                     s_DrawCount++;
                                     if (anyFallback) keywords.Apply(keywords.GlobalBits);
-                                    Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(head.PassCount);
-                                    Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(totalTris, totalVerts);
-                                    if (srpBatcherSetPass)
-                                        Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(MixSrpSetPassKey(okeys[i].VariantKey, (okeys[i].StateBits & 1u) != 0, drawMode: 0u));
+                                    ulong srpKey = srpBatcherSetPass
+                                        ? MixSrpSetPassKey(okeys[i].VariantKey, (okeys[i].StateBits & 1u) != 0, drawMode: 0u) : 0UL;
                                     ref readonly var batchModel = ref (head.HasModel ? ref head.Model : ref s_IdentityMatrix);
                                     if (head.RenderingLayerMask == DefaultRenderingLayerMask)
                                     {
-                                        GfxStream.DrawFastNoProps(headMesh, head.Submesh, headMatHandle, GfxStream.TaggedPasses,
-                                            in batchModel, flipWinding: false,
+                                        GfxStream.DrawFastNoPropsWithStats(headMesh, head.Submesh, headMatHandle, GfxStream.TaggedPasses,
+                                            in batchModel, head.PassCount, totalTris, totalVerts, srpKey, flipWinding: false,
                                             indexStart: batchStart, indexCount: batchCount);
                                     }
                                     else
                                     {
+                                        Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(head.PassCount);
+                                        Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(totalTris, totalVerts);
+                                        if (srpKey != 0UL) Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(srpKey);
                                         GfxStream.DrawIndexRange(batchStart, batchCount, 0);
                                         GfxStream.Draw(headMesh, head.Submesh, headMatHandle, GfxStream.TaggedPasses,
                                             in batchModel, Color.white, properties: SingleRenderingLayerProps(head.RenderingLayerMask), immutableProperties: true);
@@ -2839,16 +2840,20 @@ namespace Unbound.Runtime
                                     }
                                     s_DrawCount++;
                                     if (anyFallback) keywords.Apply(keywords.GlobalBits);
-                                    Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(head.PassCount);
-                                    Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(totalTris, totalVerts);
-                                    if (srpBatcherSetPass)
-                                        Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(MixSrpSetPassKey(okeys[i].VariantKey, headMirrored != 0u, drawMode: 1u));
+                                    ulong srpKey = srpBatcherSetPass
+                                        ? MixSrpSetPassKey(okeys[i].VariantKey, headMirrored != 0u, drawMode: 1u) : 0UL;
                                     GfxStream.InstancedBatch(models.AsSpan(0, batchLen), ReadOnlySpan<Vector4>.Empty, ReadOnlySpan<Vector2>.Empty, ReadOnlySpan<Vector4>.Empty);
                                     if (head.RenderingLayerMask == DefaultRenderingLayerMask)
-                                        GfxStream.DrawFastNoProps(headMesh, headSubmesh, headMatHandle, GfxStream.TaggedPasses, in models[0]);
+                                        GfxStream.DrawFastNoPropsWithStats(headMesh, headSubmesh, headMatHandle, GfxStream.TaggedPasses, in models[0],
+                                            head.PassCount, totalTris, totalVerts, srpKey);
                                     else
+                                    {
+                                        Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(head.PassCount);
+                                        Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(totalTris, totalVerts);
+                                        if (srpKey != 0UL) Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(srpKey);
                                         GfxStream.Draw(headMesh, headSubmesh, headMatHandle, GfxStream.TaggedPasses, in models[0], Color.white,
                                             properties: SingleRenderingLayerProps(head.RenderingLayerMask), immutableProperties: true);
+                                    }
                                     if (head.PassCount > 0 && head.Material.m_Handle == headMatHandle)
                                         head.Material.MarkProfilerDrawEmitted();
                                     i += batchLen - 1;
@@ -2858,16 +2863,20 @@ namespace Unbound.Runtime
                             // Path 3: Single fast MeshRenderer shadow draw.
                             s_DrawCount++;
                             if (anyFallback) keywords.Apply(keywords.GlobalBits);
-                            Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(head.PassCount);
-                            Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(head.Triangles, head.Vertices);
-                            if (srpBatcherSetPass)
-                                Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(MixSrpSetPassKey(okeys[i].VariantKey, (okeys[i].StateBits & 1u) != 0, drawMode: 0u));
+                            ulong singleSrpKey = srpBatcherSetPass
+                                ? MixSrpSetPassKey(okeys[i].VariantKey, (okeys[i].StateBits & 1u) != 0, drawMode: 0u) : 0UL;
                             ref readonly var singleModel = ref (head.HasModel ? ref head.Model : ref s_IdentityMatrix);
                             if (head.RenderingLayerMask == DefaultRenderingLayerMask)
-                                GfxStream.DrawFastNoProps(head.Mesh, head.Submesh, headMatHandle, GfxStream.TaggedPasses, in singleModel);
+                                GfxStream.DrawFastNoPropsWithStats(head.Mesh, head.Submesh, headMatHandle, GfxStream.TaggedPasses, in singleModel,
+                                    head.PassCount, head.Triangles, head.Vertices, singleSrpKey);
                             else
+                            {
+                                Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(head.PassCount);
+                                Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(head.Triangles, head.Vertices);
+                                if (singleSrpKey != 0UL) Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(singleSrpKey);
                                 GfxStream.Draw(head.Mesh, head.Submesh, headMatHandle, GfxStream.TaggedPasses, in singleModel, Color.white,
                                     properties: SingleRenderingLayerProps(head.RenderingLayerMask), immutableProperties: true);
+                            }
                             if (head.PassCount > 0 && head.Material.m_Handle == headMatHandle)
                                 head.Material.MarkProfilerDrawEmitted();
                         }

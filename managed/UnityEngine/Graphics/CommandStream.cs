@@ -661,11 +661,17 @@ namespace Unbound.Runtime
             s_State.Viewport = new Rect(0, 0, float.MaxValue, float.MaxValue);
             TrackTexture(color);
             TrackTexture(depth);
-            U8(SetTargetOp);
-            U64(color);
-            U64(depth);
-            I32(mip);
-            I32(Math.Max(slice, 0));
+            Reserve(25);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = SetTargetOp;
+                Unsafe.WriteUnaligned(p + 1, color);
+                Unsafe.WriteUnaligned(p + 9, depth);
+                Unsafe.WriteUnaligned(p + 17, mip);
+                Unsafe.WriteUnaligned(p + 21, Math.Max(slice, 0));
+            }
+            s_Length = pos + 25;
         }
 
         /// <summary>The layers a render target binds at once with slice -1: an array's or a
@@ -970,11 +976,18 @@ namespace Unbound.Runtime
             if (s_State.Scissor is Rect scissor) Viewport(Intersect(viewport, scissor));
             if (OnScreen) ScreenWrites++;
             TrackActiveTargets();
-            U8(ClearOp);
-            U8(flags);
-            Color(color);
-            F32(depth);
-            U32(stencil);
+            Reserve(26);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = ClearOp;
+                p[1] = flags;
+                float* cf = (float*)(p + 2);
+                cf[0] = color.r; cf[1] = color.g; cf[2] = color.b; cf[3] = color.a;
+                Unsafe.WriteUnaligned(p + 18, depth);
+                Unsafe.WriteUnaligned(p + 22, stencil);
+            }
+            s_Length = pos + 26;
             if (s_State.Scissor.HasValue) Viewport(viewport);
         }
 
@@ -1006,8 +1019,15 @@ namespace Unbound.Runtime
         internal static void Viewport(Rect pixels)
         {
             s_State.Viewport = pixels;
-            U8(ViewportOp);
-            Rect(pixels);
+            Reserve(17);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = ViewportOp;
+                float* f = (float*)(p + 1);
+                f[0] = pixels.x; f[1] = pixels.y; f[2] = pixels.width; f[3] = pixels.height;
+            }
+            s_Length = pos + 17;
         }
 
         /// <summary>The active GPU viewport rectangle in pixels, resolving the full-target
@@ -1044,9 +1064,6 @@ namespace Unbound.Runtime
             s_State.HasClipPlanes = hasClipPlanes;
             s_State.NearClip = nearClip;
             s_State.FarClip = farClip;
-            U8(CameraOp);
-            Matrix(view);
-            Matrix(projection);
             uint wireFlags = (flags & ~CameraClipPlanes) | (hasClipPlanes ? CameraClipPlanes : 0u);
             // GL.invertCulling turns the camera's culling around (a camera that already inverts,
             // a cube face's, back again).
@@ -1057,115 +1074,158 @@ namespace Unbound.Runtime
                 s_EmittedCameraPipelineFlags = pipelineFlags;
                 Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
             }
-            U32(emittedFlags);
-            if (hasClipPlanes)
+            int totalBytes = hasClipPlanes ? 141 : 133;
+            Reserve(totalBytes);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
             {
-                F32(nearClip);
-                F32(farClip);
+                p[0] = CameraOp;
+                Unsafe.WriteUnaligned(p + 1, view);
+                Unsafe.WriteUnaligned(p + 65, projection);
+                Unsafe.WriteUnaligned(p + 129, emittedFlags);
+                if (hasClipPlanes)
+                {
+                    Unsafe.WriteUnaligned(p + 133, nearClip);
+                    Unsafe.WriteUnaligned(p + 137, farClip);
+                }
             }
+            s_Length = pos + totalBytes;
         }
 
-        internal static void GlobalFloat(string name, float value)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void WriteGlobalFloat(uint nameId, float value)
         {
-            uint nameId = InternString(name);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(FloatKind);
-            F32(value);
+            Reserve(10);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = GlobalOp;
+                Unsafe.WriteUnaligned(p + 1, nameId);
+                p[5] = FloatKind;
+                Unsafe.WriteUnaligned(p + 6, value);
+            }
+            s_Length = pos + 10;
         }
 
-        internal static void GlobalFloat(int propertyId, float value)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void WriteGlobalInt(uint nameId, int value)
         {
-            uint nameId = InternPropertyId(propertyId);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(FloatKind);
-            F32(value);
+            Reserve(10);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = GlobalOp;
+                Unsafe.WriteUnaligned(p + 1, nameId);
+                p[5] = IntKind;
+                Unsafe.WriteUnaligned(p + 6, value);
+            }
+            s_Length = pos + 10;
         }
 
-        internal static void GlobalInt(string name, int value)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void WriteGlobalVector(uint nameId, Vector4 value)
         {
-            uint nameId = InternString(name);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(IntKind);
-            I32(value);
+            Reserve(22);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = GlobalOp;
+                Unsafe.WriteUnaligned(p + 1, nameId);
+                p[5] = VectorKind;
+                float* f = (float*)(p + 6);
+                f[0] = value.x; f[1] = value.y; f[2] = value.z; f[3] = value.w;
+            }
+            s_Length = pos + 22;
         }
 
-        internal static void GlobalInt(int propertyId, int value)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void WriteGlobalMatrix(uint nameId, in Matrix4x4 value)
         {
-            uint nameId = InternPropertyId(propertyId);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(IntKind);
-            I32(value);
+            Reserve(70);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = GlobalOp;
+                Unsafe.WriteUnaligned(p + 1, nameId);
+                p[5] = MatrixKind;
+                Unsafe.WriteUnaligned(p + 6, value);
+            }
+            s_Length = pos + 70;
         }
 
-        internal static void GlobalVector(string name, Vector4 value)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void WriteGlobalTexture(uint nameId, ulong texture)
         {
-            uint nameId = InternString(name);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(VectorKind);
-            Vec4(value);
+            Reserve(30);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = GlobalOp;
+                Unsafe.WriteUnaligned(p + 1, nameId);
+                p[5] = TextureKind;
+                Unsafe.WriteUnaligned(p + 6, texture);
+                float* f = (float*)(p + 14);
+                f[0] = 1f; f[1] = 1f; f[2] = 0f; f[3] = 0f;
+            }
+            s_Length = pos + 30;
         }
 
-        internal static void GlobalVector(int propertyId, Vector4 value)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void WriteGlobalBuffer(uint nameId, ulong buffer)
         {
-            uint nameId = InternPropertyId(propertyId);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(VectorKind);
-            Vec4(value);
+            Reserve(14);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = GlobalOp;
+                Unsafe.WriteUnaligned(p + 1, nameId);
+                p[5] = BufferKind;
+                Unsafe.WriteUnaligned(p + 6, buffer);
+            }
+            s_Length = pos + 14;
         }
 
-        internal static void GlobalMatrix(string name, in Matrix4x4 value)
-        {
-            uint nameId = InternString(name);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(MatrixKind);
-            Matrix(value);
-        }
+        internal static void GlobalFloat(string name, float value) => WriteGlobalFloat(InternString(name), value);
 
-        internal static void GlobalMatrix(int propertyId, in Matrix4x4 value)
-        {
-            uint nameId = InternPropertyId(propertyId);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(MatrixKind);
-            Matrix(value);
-        }
+        internal static void GlobalFloat(int propertyId, float value) => WriteGlobalFloat(InternPropertyId(propertyId), value);
+
+        internal static void GlobalInt(string name, int value) => WriteGlobalInt(InternString(name), value);
+
+        internal static void GlobalInt(int propertyId, int value) => WriteGlobalInt(InternPropertyId(propertyId), value);
+
+        internal static void GlobalVector(string name, Vector4 value) => WriteGlobalVector(InternString(name), value);
+
+        internal static void GlobalVector(int propertyId, Vector4 value) => WriteGlobalVector(InternPropertyId(propertyId), value);
+
+        internal static void GlobalMatrix(string name, in Matrix4x4 value) => WriteGlobalMatrix(InternString(name), in value);
+
+        internal static void GlobalMatrix(int propertyId, in Matrix4x4 value) => WriteGlobalMatrix(InternPropertyId(propertyId), in value);
 
         internal static void GlobalTexture(string name, ulong texture)
         {
             TrackTexture(texture);
-            uint nameId = InternString(name);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(TextureKind);
-            U64(texture);
-            Vec4(new Vector4(1, 1, 0, 0));
+            WriteGlobalTexture(InternString(name), texture);
         }
 
         internal static void GlobalTexture(int propertyId, ulong texture)
         {
             TrackTexture(texture);
-            uint nameId = InternPropertyId(propertyId);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(TextureKind);
-            U64(texture);
-            Vec4(new Vector4(1, 1, 0, 0));
+            WriteGlobalTexture(InternPropertyId(propertyId), texture);
         }
 
         internal static void Keyword(string name, bool enabled)
         {
             Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
             uint nameId = InternString(name);
-            U8(KeywordOp);
-            U32(nameId);
-            U8(enabled ? (byte)1 : (byte)0);
+            Reserve(6);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = KeywordOp;
+                Unsafe.WriteUnaligned(p + 1, nameId);
+                p[5] = enabled ? (byte)1 : (byte)0;
+            }
+            s_Length = pos + 6;
         }
 
         /// <summary>Pass numbers of <see cref="Draw"/> besides a shader pass index: the built-in
@@ -1205,9 +1265,15 @@ namespace Unbound.Runtime
         internal static void DepthBias(float bias, float slopeBias)
         {
             Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
-            U8(DepthBiasOp);
-            F32(bias);
-            F32(slopeBias);
+            Reserve(9);
+            int pos = s_Length;
+            fixed (byte* p = &s_Buffer[pos])
+            {
+                p[0] = DepthBiasOp;
+                Unsafe.WriteUnaligned(p + 1, bias);
+                Unsafe.WriteUnaligned(p + 5, slopeBias);
+            }
+            s_Length = pos + 9;
         }
 
         /// <summary>The culling of the draws that follow, overriding their passes' (and nothing
@@ -1453,7 +1519,26 @@ namespace Unbound.Runtime
                 | (reuseProps ? DrawFlagReuseProperties : 0));
             var clipRect = clip ?? default;
             int headerBytes = reuseProps ? 130 : 134;
-            Reserve(headerBytes);
+            int fixedPropBytes = 0;
+            bool allFixedProps = !reuseProps && props.Length > 0;
+            if (allFixedProps)
+            {
+                for (int i = 0; i < props.Length; i++)
+                {
+                    switch (props[i].Kind)
+                    {
+                        case FloatKind:
+                        case IntKind: fixedPropBytes += 9; break;
+                        case VectorKind: fixedPropBytes += 21; break;
+                        case MatrixKind: fixedPropBytes += 69; break;
+                        case TextureKind: fixedPropBytes += 29; break;
+                        case BufferKind: fixedPropBytes += 13; break;
+                        default: allFixedProps = false; i = props.Length; break;
+                    }
+                }
+            }
+            int reserveBytes = allFixedProps ? headerBytes + fixedPropBytes : headerBytes;
+            Reserve(reserveBytes);
             int pos = s_Length;
             fixed (byte* dst = &s_Buffer[pos])
             {
@@ -1470,9 +1555,53 @@ namespace Unbound.Runtime
                 float* rf = (float*)(dst + 114);
                 rf[0] = clipRect.x; rf[1] = clipRect.y; rf[2] = clipRect.width; rf[3] = clipRect.height;
                 if (!reuseProps) Unsafe.WriteUnaligned(dst + 130, (uint)props.Length);
+                if (allFixedProps)
+                {
+                    byte* wp = dst + headerBytes;
+                    for (int i = 0; i < props.Length; i++)
+                    {
+                        ref readonly var p = ref props[i];
+                        Unsafe.WriteUnaligned(wp, p.StreamStringId);
+                        wp[4] = p.Kind;
+                        switch (p.Kind)
+                        {
+                            case FloatKind:
+                                Unsafe.WriteUnaligned(wp + 5, p.Vector.x);
+                                wp += 9;
+                                break;
+                            case IntKind:
+                                Unsafe.WriteUnaligned(wp + 5, p.Int);
+                                wp += 9;
+                                break;
+                            case VectorKind:
+                            {
+                                float* vf = (float*)(wp + 5);
+                                vf[0] = p.Vector.x; vf[1] = p.Vector.y; vf[2] = p.Vector.z; vf[3] = p.Vector.w;
+                                wp += 21;
+                                break;
+                            }
+                            case MatrixKind:
+                                Unsafe.WriteUnaligned(wp + 5, p.Matrix);
+                                wp += 69;
+                                break;
+                            case TextureKind:
+                            {
+                                Unsafe.WriteUnaligned(wp + 5, p.Texture);
+                                float* st = (float*)(wp + 13);
+                                st[0] = 1f; st[1] = 1f; st[2] = 0f; st[3] = 0f;
+                                wp += 29;
+                                break;
+                            }
+                            case BufferKind:
+                                Unsafe.WriteUnaligned(wp + 5, p.Texture);
+                                wp += 13;
+                                break;
+                        }
+                    }
+                }
             }
-            s_Length = pos + headerBytes;
-            if (reuseProps || props.Length == 0) return;
+            s_Length = pos + reserveBytes;
+            if (reuseProps || props.Length == 0 || allFixedProps) return;
             for (int i = 0; i < props.Length; i++)
             {
                 ref readonly var p = ref props[i];
@@ -1542,9 +1671,34 @@ namespace Unbound.Runtime
                 Draw(mesh, submesh, material, pass, in model, UnityEngine.Color.white, flipWinding: flipWinding);
                 return;
             }
+            Unbound.Runtime.Profiling.RenderStats.Draw(material, pass);
+            WriteDrawFastNoPropsBody(mesh, submesh, material, pass, in model, flipWinding, indexStart, indexCount);
+        }
+
+        /// <summary>Fast single-reserve draw encoder passing stats directly without staging static fields.</summary>
+        internal static void DrawFastNoPropsWithStats(ulong mesh, int submesh, ulong material, int pass, in Matrix4x4 model,
+            int passes, long triangles, long vertices, ulong srpKey,
+            bool flipWinding = false, uint indexStart = 0, uint indexCount = 0)
+        {
+            if (s_State.Scissor.HasValue || s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None)
+            {
+                Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(triangles, vertices);
+                if (srpKey != 0UL) Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(srpKey);
+                if (indexCount > 0) DrawIndexRange(indexStart, indexCount, 0);
+                Draw(mesh, submesh, material, pass, in model, UnityEngine.Color.white, flipWinding: flipWinding);
+                return;
+            }
+            Unbound.Runtime.Profiling.RenderStats.DrawFast(material, pass, passes, triangles, vertices, srpKey);
+            WriteDrawFastNoPropsBody(mesh, submesh, material, pass, in model, flipWinding, indexStart, indexCount);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static void WriteDrawFastNoPropsBody(ulong mesh, int submesh, ulong material, int pass, in Matrix4x4 model,
+            bool flipWinding, uint indexStart, uint indexCount)
+        {
             s_LastDrawProps = null;
             if (OnScreen) ScreenWrites++;
-            Unbound.Runtime.Profiling.RenderStats.Draw(material, pass);
             if (mesh != s_LastPendingMesh)
             {
                 s_PendingMeshes.Add(mesh);
@@ -1643,23 +1797,9 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static void GlobalBuffer(string name, ulong buffer)
-        {
-            uint nameId = InternString(name);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(BufferKind);
-            U64(buffer);
-        }
+        internal static void GlobalBuffer(string name, ulong buffer) => WriteGlobalBuffer(InternString(name), buffer);
 
-        internal static void GlobalBuffer(int propertyId, ulong buffer)
-        {
-            uint nameId = InternPropertyId(propertyId);
-            U8(GlobalOp);
-            U32(nameId);
-            U8(BufferKind);
-            U64(buffer);
-        }
+        internal static void GlobalBuffer(int propertyId, ulong buffer) => WriteGlobalBuffer(InternPropertyId(propertyId), buffer);
 
         /// <summary>A zeroed buffer of <paramref name="size"/> bytes (GraphicsBuffer.Target flags).</summary>
         internal static void CreateBuffer(ulong handle, long size, uint usage)

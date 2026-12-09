@@ -59,6 +59,50 @@ namespace Unbound.Runtime.Profiling
         /// keyword, or pass-tag changes).</summary>
         internal static void BreakSrpBatch() => s_LastSrpKey = 0;
 
+        /// <summary>Direct fast path for non-instanced draws that already hold their pass count,
+        /// geometry counts, and optional SRP SetPass key without staging static fields.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal static void DrawFast(ulong material, int pass, int passes, long triangles, long vertices, ulong srpKey)
+        {
+            if (s_NextIsInstance)
+            {
+                s_NextPasses = Math.Max(passes, 0);
+                s_NextTriangles = triangles > 0 ? triangles : 0;
+                s_NextVertices = vertices > 0 ? vertices : 0;
+                s_NextSrpKey = srpKey;
+                Draw(material, pass);
+                return;
+            }
+            s_NextPasses = 1;
+            s_NextSrpKey = 0;
+            s_NextTriangles = 0;
+            s_NextVertices = 0;
+            s_NextLight = 0;
+            if (passes <= 0) return;
+            if (triangles > 0) s_Triangles += triangles * passes;
+            if (vertices > 0) s_Vertices += vertices * passes;
+            if (passes > 1)
+            {
+                s_Draws += passes;
+                s_SetPasses += passes;
+                s_LastMaterial = material;
+                s_LastPass = SeveralPasses;
+                s_LastSrpKey = 0;
+                return;
+            }
+            s_Draws++;
+            if (material == s_LastMaterial && pass == s_LastPass && (srpKey == 0 || srpKey == s_LastSrpKey)) return;
+            if (srpKey != 0 && srpKey == s_LastSrpKey && pass == s_LastPass)
+            {
+                s_LastMaterial = material;
+                return;
+            }
+            s_SetPasses++;
+            s_LastMaterial = material;
+            s_LastPass = pass;
+            s_LastSrpKey = srpKey;
+        }
+
         /// <summary>A draw command of <paramref name="material"/>'s <paramref name="pass"/>.</summary>
         internal static void Draw(ulong material, int pass)
         {
