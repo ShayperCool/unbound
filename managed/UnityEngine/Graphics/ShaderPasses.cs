@@ -366,7 +366,7 @@ namespace UnityEngine
                     {
                         var pi = PassInfo;
                         bool aligned = pi == null || !pi.Found
-                            || ((string.IsNullOrEmpty(pi.DrawnShader) || pi.DrawnShader == SourceName)
+                            || ((string.IsNullOrEmpty(pi.DrawnShader) || pi.DrawnShader == SourceName || pi.DrawnShader == m_Name)
                                 && pi.Passes.Count == active.KeywordSets.Count);
                         if (aligned)
                         {

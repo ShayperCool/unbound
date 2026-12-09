@@ -8058,6 +8058,201 @@ mod tests {
         assert!((read_f32(656 + 4) - 0.5).abs() < 1e-5);
         assert!((read_f32(656 + 16 + 8) - 0.75).abs() < 1e-5);
     }
+
+    #[test]
+    fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
+        use unbound_shaders::{Compiled, Scalar, Uniform};
+        let program = Compiled {
+            vertex: String::new(),
+            fragment: String::new(),
+            vertex_entry: String::new(),
+            fragment_entry: String::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniform_size: 128,
+            uniform_bindings: vec![unbound_shaders::UniformBinding {
+                offset: 0,
+                size: 128,
+            }],
+            uniforms: vec![
+                Uniform {
+                    name: "unity_ObjectToWorld".into(),
+                    offset: 0,
+                    scalar: Scalar::Float,
+                    rows: 4,
+                    columns: 4,
+                    count: 1,
+                    stride: 0,
+                    unread: false,
+                },
+                Uniform {
+                    name: "unity_MatrixVP".into(),
+                    offset: 64,
+                    scalar: Scalar::Float,
+                    rows: 4,
+                    columns: 4,
+                    count: 1,
+                    stride: 0,
+                    unread: false,
+                },
+            ],
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            blocks: Vec::new(),
+            extra_vertex_inputs: false,
+            vertex_inputs: true,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+        };
+        let plan: Vec<Source> = program
+            .uniforms
+            .iter()
+            .map(|u| Source::of(&u.name))
+            .collect();
+        let layout = ProgramBindings::of(&program, &plan);
+        assert!(layout.bindings[0].has_per_draw_builtin);
+        let material = Material::default();
+        let lab = ShaderLab::default();
+        let block = material_block(&program, &plan, &layout, &material, &lab, true);
+        let globals = Vec::new();
+        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let size = |_: PropName| None;
+        let cb = |_: PropName| None;
+        let ident = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let mut translated = ident;
+        translated[12] = 7.0;
+
+        let make_values = |model: [f32; 16], view: [f32; 16], color: [f32; 4]| DrawValues {
+            gizmo_draw: false,
+            default_rendering_layer: 1,
+            color,
+            sprite_color: color,
+            model,
+            view,
+            proj: ident,
+            gpu_proj: ident,
+            flipped: false,
+            reversed_z: true,
+            camera_view: view,
+            camera_proj: ident,
+            camera_clip_planes: None,
+            screen: [640.0, 480.0],
+            time: 0.0,
+            linear: true,
+            material: &material,
+            overrides: &[],
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 1,
+            textures_generation: 1,
+            main_texture_handle: 0,
+            texture_size: &size,
+            constant_buffer: &cb,
+            instance: None,
+            instance_empty: false,
+            element: None,
+        };
+
+        let mut caches = UniformCaches::default();
+        let v1 = make_values(ident, ident, [1.0; 4]);
+        let cam1 = CachedCamera::compute(1, CameraInput::from_values(&v1), &v1);
+        let o1 = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &layout,
+            Some(&block),
+            &v1,
+            &cam1,
+            &mut caches,
+        );
+        let bytes_after_first = caches.data.len();
+
+        // Second identical identity-model draw must reuse the exact same dynamic offset without growing data.
+        let o2 = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &layout,
+            Some(&block),
+            &v1,
+            &cam1,
+            &mut caches,
+        );
+        assert_eq!(o1.offsets[0], o2.offsets[0]);
+        assert_eq!(caches.data.len(), bytes_after_first);
+
+        // Control 1: non-identity model must allocate a fresh slot with the translated matrix.
+        let v_moved = make_values(translated, ident, [1.0; 4]);
+        let o_moved = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &layout,
+            Some(&block),
+            &v_moved,
+            &cam1,
+            &mut caches,
+        );
+        assert_ne!(o_moved.offsets[0], o1.offsets[0]);
+        let start = o_moved.offsets[0] as usize;
+        let tx = f32::from_le_bytes(
+            caches.data[start + 12 * 4..start + 13 * 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert!((tx - 7.0).abs() < 1e-5);
+
+        // Control 2: different camera_id (e.g. next shadow slice) must allocate a fresh slot even for identity model.
+        let v_cam2 = make_values(ident, translated, [1.0; 4]);
+        let cam2 = CachedCamera::compute(2, CameraInput::from_values(&v_cam2), &v_cam2);
+        let o_cam2 = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &layout,
+            Some(&block),
+            &v_cam2,
+            &cam2,
+            &mut caches,
+        );
+        assert_ne!(o_cam2.offsets[0], o1.offsets[0]);
+        let mvp_start = o_cam2.offsets[0] as usize + 64;
+        let mvp_tx = f32::from_le_bytes(
+            caches.data[mvp_start + 12 * 4..mvp_start + 13 * 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert!((mvp_tx - 7.0).abs() < 1e-5);
+
+        // Control 3: non-white color must not alias the cached white identity slot.
+        let v_tinted = make_values(ident, ident, [0.5, 0.5, 0.5, 1.0]);
+        let o_tinted = push_program_uniforms(
+            0,
+            &program,
+            &plan,
+            &layout,
+            Some(&block),
+            &v_tinted,
+            &cam1,
+            &mut caches,
+        );
+        assert_ne!(o_tinted.offsets[0], o1.offsets[0]);
+    }
 }
 
 /// The bind group layout's texel type of a slot's texture.

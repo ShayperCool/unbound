@@ -513,7 +513,7 @@ fn pack_variant_flags(linear: bool, mode: InstancingMode, multisampled: bool) ->
 }
 
 /// Target attachment properties that affect a graphics pipeline key.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TargetFormatKey {
     format: Option<wgpu::TextureFormat>,
     depth: Option<wgpu::TextureFormat>,
@@ -13891,5 +13891,232 @@ mod tests {
             cache_path.exists(),
             "UnityRenderer::drop should persist VulkanPipelineCache to disk"
         );
+    }
+
+    #[test]
+    fn srp_cache_per_material_persists_across_interleaved_draws_and_same_format_targets() {
+        let _gpu = crate::render::gpu_test_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Ok(adapter) = crate::render::device::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            },
+        )) else {
+            return;
+        };
+        let Ok((device, queue)) = crate::render::device::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        ) else {
+            return;
+        };
+        let tmp_dir =
+            std::env::temp_dir().join(format!("unbound-srp-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = DirGuard(tmp_dir.clone());
+        std::fs::write(
+            tmp_dir.join("SrpCacheTest.shader"),
+            r#"
+Shader "Tests/SrpCacheSolid" {
+    Properties { _Color ("Color", Color) = (1,1,1,1) }
+    SubShader {
+        Pass {
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 _Color;
+            struct appdata { float4 vertex : POSITION; };
+            struct v2f { float4 pos : SV_POSITION; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; return o; }
+            float4 frag(v2f i) : SV_Target { return _Color; }
+            ENDHLSL
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir]));
+        let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+            unity_version: 600000,
+            device: unbound_compat::GraphicsDevice::Vulkan,
+            ..Default::default()
+        }));
+        let presented = Arc::new(Mutex::new(None));
+        let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+        let mut renderer = UnityRenderer::new(
+            adapter,
+            device,
+            queue,
+            resolver,
+            compiled,
+            presented,
+            conventions,
+            false,
+            None,
+        );
+        // Upload a simple triangle mesh and two materials using the test shader,
+        // plus two identical-format offscreen render targets (simulating multi-slice passes).
+        let mesh_h = 9101u64;
+        let mat_a = 9201u64;
+        let mat_b = 9202u64;
+        let rt_1 = 9301u64;
+        let rt_2 = 9302u64;
+
+        let v3 = |x, y, z| unbound_runtime::render_protocol::Vector3 { x, y, z };
+        renderer.apply(Upload::UploadMesh(
+            mesh_h,
+            owned::Mesh {
+                positions: vec![v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)],
+                normals: vec![v3(0.0, 0.0, 1.0); 3],
+                tangents: Vec::new(),
+                colors: Vec::new(),
+                uv: Default::default(),
+                indices: vec![0, 1, 2],
+                submeshes: vec![unbound_runtime::render_protocol::SubMeshPacket {
+                    index_start: 0,
+                    index_count: 3,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            },
+        ));
+        for mat_h in [mat_a, mat_b] {
+            renderer.apply(Upload::UpdateMaterial(
+                mat_h,
+                owned::Material {
+                    shader: "Tests/SrpCacheSolid".into(),
+                    ..Default::default()
+                },
+            ));
+        }
+        for rt_h in [rt_1, rt_2] {
+            renderer.apply(Upload::UploadTexture(
+                rt_h,
+                owned::Texture {
+                    width: 32,
+                    height: 32,
+                    format: 0,
+                    mip_count: 1,
+                    data: Vec::new(),
+                    filter_mode: 1,
+                    wrap_u: 1,
+                    wrap_v: 1,
+                    wrap_w: 1,
+                    aniso_level: 1,
+                    render_target: true,
+                    random_write: false,
+                    auto_generate_mips: false,
+                    defer_mips: false,
+                    retain_resolve: false,
+                    bind_ms: false,
+                    depth_compare: None,
+                    samples: 1,
+                    depth_bits: 24,
+                    layers: 1,
+                    dimension: 2,
+                    logical: None,
+                    screen_order: false,
+                    blue_first: false,
+                    packed: 0,
+                },
+            ));
+        }
+        let mut setup = CommandBatch::new();
+        setup.push(Command::BeginFrame {
+            screen_width: 32,
+            screen_height: 32,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        setup.push(Command::SrpBatching(true));
+        setup.push(Command::SetTarget {
+            color: rt_1,
+            depth: rt_1,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        setup.push(Command::Viewport([0.0, 0.0, 1.0, 1.0]));
+        setup.push(Command::Clear {
+            flags: 3,
+            color: [0.0, 0.0, 0.0, 1.0],
+            depth: 1.0,
+            stencil: 0,
+        });
+        // Interleave mat_a, mat_b, mat_a on rt_1, then switch to same-format rt_2 and draw mat_a again.
+        let make_draw = |mat_h: u64| {
+            Command::Draw(commands::Draw {
+                mesh: mesh_h,
+                submesh: 0,
+                material: mat_h,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            })
+        };
+        setup.push(make_draw(mat_a));
+        setup.push(make_draw(mat_b));
+        setup.push(make_draw(mat_a));
+        setup.push(Command::SetTarget {
+            color: rt_2,
+            depth: rt_2,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        setup.push(Command::Viewport([0.0, 0.0, 1.0, 1.0]));
+        setup.push(make_draw(mat_a));
+        setup.push(Command::EndFrame);
+        renderer.execute(setup);
+
+        // Both materials must retain populated per-material SRP cache entries without evicting each other,
+        // and mat_a's entry must have `any_render_target == false` so switching rt_1 -> rt_2 reuses it.
+        let cache_a = renderer
+            .materials
+            .get(&mat_a)
+            .and_then(|m| m.srp_cache[0].as_deref())
+            .expect("mat_a should retain its per-material SRP cache entry after mat_b drew");
+        let cache_b = renderer
+            .materials
+            .get(&mat_b)
+            .and_then(|m| m.srp_cache[0].as_deref())
+            .expect("mat_b should retain its own per-material SRP cache entry");
+        assert!(!cache_a.any_render_target);
+        assert!(!cache_b.any_render_target);
+        assert_eq!(cache_a.target_format_key, cache_b.target_format_key);
+        // Control: PassTags interning assigns stable IDs for repeated tag sets.
+        let mut tags_batch = CommandBatch::new();
+        let shd_tags = tags_batch.push_names([PropName::from("ShadowCaster")]);
+        tags_batch.push(Command::PassTags(shd_tags));
+        renderer.execute(tags_batch);
+        let id_shd_1 = renderer.pass_tags_id;
+        let mut tags_batch2 = CommandBatch::new();
+        let fwd_tags2 = tags_batch2.push_names([PropName::from("UniversalForward")]);
+        tags_batch2.push(Command::PassTags(fwd_tags2));
+        renderer.execute(tags_batch2);
+        let id_fwd = renderer.pass_tags_id;
+        assert_ne!(id_shd_1, id_fwd);
+        let mut tags_batch3 = CommandBatch::new();
+        let shd_tags3 = tags_batch3.push_names([PropName::from("ShadowCaster")]);
+        tags_batch3.push(Command::PassTags(shd_tags3));
+        renderer.execute(tags_batch3);
+        assert_eq!(renderer.pass_tags_id, id_shd_1);
     }
 }
