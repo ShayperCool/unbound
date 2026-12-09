@@ -27,6 +27,7 @@ namespace UnityEngine.Tests
 
         public void Dispose()
         {
+            ForwardLights.ClearDomainState();
             Culling.EndFrame();
             foreach (var o in m_Objects) Object.DestroyImmediate(o);
             foreach (var a in m_Assets) Object.DestroyImmediate(a);
@@ -253,14 +254,18 @@ namespace UnityEngine.Tests
             child.transform.SetPositionAndRotation(new Vector3(0f, 2f, 0f), Quaternion.Euler(90f, 0f, 0f));
             var light = child.AddComponent<Light>();
             light.type = LightType.Spot;
+            light.intensity = 2f;
             light.range = 5f;
             light.spotAngle = 20f;
 
             var target = new Bounds(Vector3.zero, new Vector3(0.2f, 0.2f, 0.2f));
             // Control: sheared transform.localToWorldMatrix has skewed Z column that misses the narrow cone.
             Assert.False(LightImportance.SpotReaches(child.transform.localToWorldMatrix, light.range, light.spotAngle, target));
-            // Rigid scale-free matrix reaches the target directly below.
-            Assert.True(LightImportance.SpotReaches(light.LocalToWorldNoScale, light.range, light.spotAngle, target));
+            // ForwardLights.Classify uses the rigid scale-free basis and classifies the spot as a pixel light.
+            ForwardLights.BeginCamera(m_Camera);
+            var objLights = new ForwardLights.ObjectLights();
+            ForwardLights.Classify(target, 0, objLights);
+            Assert.Contains(light, objLights.Pixel);
         }
     }
 }

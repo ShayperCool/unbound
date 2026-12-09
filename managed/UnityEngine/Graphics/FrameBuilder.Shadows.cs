@@ -641,7 +641,7 @@ namespace Unbound.Runtime
             }
             int size = ShadowMapSize(light, PixelSize(context, width, height, points));
             var map = Temporary(new RenderTextureDescriptor(size, size, GraphicsFormat.None, BuiltinShadowDepthFormat) { shadowSamplingMode = ShadowSamplingMode.CompareDepths });
-            var view = Matrix4x4.Scale(new Vector3(1f, 1f, -1f)) * Matrix4x4.TRS(t.position, t.rotation, Vector3.one).inverseDoublePrecision;
+            var view = Matrix4x4.Scale(new Vector3(1f, 1f, -1f)) * light.WorldToLocalNoScale;
             var projection = Matrix4x4.PerspectiveDoublePrecision(light.spotAngle, 1f, near, range);
 
             CollectCasters(light, context);
