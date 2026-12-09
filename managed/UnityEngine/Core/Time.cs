@@ -84,6 +84,12 @@ namespace UnityEngine
         /// deltas (wall time in a window; the simulated frame times headless, so real-time waits
         /// advance with the frames).</summary>
         static double s_FrameRealtime;
+        /// <summary>Accumulated real time before the current Play session so
+        /// <c>EditorApplication.timeSinceStartup</c> stays monotonic across Play mode entry.</summary>
+        static double s_EditorRealtimeOffset;
+        /// <summary>Whether <see cref="PlayStarting"/> started the Play mode real-time clock before
+        /// the first frame began, so frame 0 carries it forward instead of resetting to 0.</summary>
+        static bool s_PlayClockStarted;
         static readonly Stopwatch s_FrameClock = Stopwatch.StartNew();
 
         /// <summary>Under a scripted fixed frame rate (<c>--fixed-fps</c>, Unbound's deterministic
@@ -115,13 +121,20 @@ namespace UnityEngine
         static double Realtime()
         {
             double inFrame = s_FrameClock.Elapsed.TotalSeconds;
-            if (!(s_FixedRealStep > 0)) return s_FrameRealtime + inFrame;
+            if (!(s_FixedRealStep > 0))
+            {
+                double wall = s_FrameRealtime + inFrame;
+                if (wall > s_LastRealtime) s_LastRealtime = wall;
+                return wall;
+            }
             double limit = s_FixedFrameEnd - OverrunReadStep;
             double value = s_FrameRealtime + inFrame < limit ? s_FrameRealtime + inFrame
                 : Math.Max(s_FrameRealtime, limit) + ++s_OverrunReads * OverrunReadStep;
             if (value > s_LastRealtime) s_LastRealtime = value;
             return value;
         }
+
+        internal static double EditorRealtime() => s_EditorRealtimeOffset + Realtime();
 
         public static float fixedDeltaTime
         {
@@ -246,20 +259,33 @@ namespace UnityEngine
         internal static void BeginFrame(double realDelta, double fixedStep = 0)
         {
             // The host's delta covers at least the wall time spent since the last frame began.
-            // Real time counts from the first frame, like unscaledTime (measured in Play mode:
-            // realtimeSinceStartup equal to unscaledTime to the millisecond); loading before it
-            // does not count. In fixed-step mode the frames' steps are the real time, as they are
-            // unscaledTime (this frame's is the sum of the steps before it): the clock starts
-            // there, or where a script last read it if that is later.
+            // Play-mode real time starts at PlayStarting() and continues monotonically through
+            // scene load and Awake into frame 0 (matching the Unity 6000.0.71f1 Editor), so timers
+            // and UIElements schedules created in Awake never see the clock jump backwards. In
+            // fixed-step mode (--fixed-fps) the frames' steps are the real time from frame 0 on,
+            // floored at any pre-frame-0 reading so the clock never moves backwards.
+            bool fromPlayStart = s_FrameCount == 0 && s_PlayClockStarted;
+            s_PlayClockStarted = false;
             if (fixedStep > 0)
             {
-                if (s_FrameCount == 0) s_FixedOutsidePlay = 0;
-                double anchor = s_FrameCount == 0 ? 0.0 : s_UnscaledTime + realDelta + s_FixedOutsidePlay;
-                s_FrameRealtime = s_FrameCount == 0 ? 0.0 : Math.Max(anchor, s_LastRealtime);
-                s_FixedFrameEnd = anchor + fixedStep;
+                if (s_FrameCount == 0)
+                {
+                    double pre = fromPlayStart ? s_LastRealtime : 0.0;
+                    s_FixedOutsidePlay = pre;
+                    s_FrameRealtime = pre;
+                    s_FixedFrameEnd = pre + fixedStep;
+                }
+                else
+                {
+                    double anchor = s_UnscaledTime + realDelta + s_FixedOutsidePlay;
+                    s_FrameRealtime = Math.Max(anchor, s_LastRealtime);
+                    s_FixedFrameEnd = anchor + fixedStep;
+                }
             }
+            else if (s_FrameCount == 0)
+                s_FrameRealtime = fromPlayStart ? Realtime() : 0.0;
             else
-                s_FrameRealtime = s_FrameCount == 0 ? 0.0 : Math.Max(s_FrameRealtime + realDelta, Realtime());
+                s_FrameRealtime = Math.Max(s_FrameRealtime + realDelta, Realtime());
             s_FixedRealStep = fixedStep;
             s_LastRealtime = s_FrameRealtime;
             s_OverrunReads = 0;
@@ -341,6 +367,15 @@ namespace UnityEngine
         /// they read in it (tests/projects/capturestart set.*, at.*).</summary>
         internal static void PlayStarting()
         {
+            s_EditorRealtimeOffset += Realtime();
+            s_FrameRealtime = 0.0;
+            s_LastRealtime = 0.0;
+            s_FixedRealStep = 0.0;
+            s_FixedFrameEnd = 0.0;
+            s_FixedOutsidePlay = 0.0;
+            s_OverrunReads = 0;
+            s_PlayClockStarted = true;
+            s_FrameClock.Restart();
             s_DeltaTime = s_UnscaledDeltaTime = Compat.PlayStartDeltaMeasured ? (float)PlayStartDelta : 0f;
             s_SmoothDeltaTime = 0f;
         }

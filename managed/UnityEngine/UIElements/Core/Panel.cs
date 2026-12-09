@@ -599,7 +599,9 @@ namespace UnityEngine.UIElements
 
         internal static TimeMsFunction TimeSinceStartup { private get => s_TimeSinceStartup; set => s_TimeSinceStartup = value; }
 
-        public static long TimeSinceStartupMs() => s_TimeSinceStartup?.Invoke() ?? (long)(Time.realtimeSinceStartup * 1000f);
+        public static long TimeSinceStartupMs() => s_TimeSinceStartup?.Invoke() ?? (Application.isEditor
+            ? (long)(UnityEditor.EditorApplication.timeSinceStartup * 1000.0)
+            : (long)(Time.realtimeSinceStartup * 1000f));
 
         // Read by editor extensions through reflection to update the panel one phase at a time.
         VisualTreeUpdater m_VisualTreeUpdater;
@@ -1034,6 +1036,7 @@ namespace Unbound.UIElements
             if (!active) Resume();
             this.delayMs = delayMs;
             startMs = Panel.TimeSinceStartupMs();
+            lastMs = startMs;
         }
 
         public IVisualElementScheduledItem StartingIn(long delayMs)

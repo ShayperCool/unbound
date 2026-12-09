@@ -491,7 +491,7 @@ namespace UnityEditor
         public static bool isTemporaryProject => false;
         public static bool isFocused => Application.isFocused;
         public static bool isCreateFolder => false;
-        public static double timeSinceStartup => Time.realtimeSinceStartupAsDouble;
+        public static double timeSinceStartup => Time.EditorRealtime();
         public static string applicationContentsPath => UnityInstallInfo.DataPath;
         /// <summary>The Editor's executable: <c>Editor/Unity</c>, on macOS the <c>Unity.app</c> bundle.</summary>
         public static string applicationPath => OperatingSystem.IsMacOS()
