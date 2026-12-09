@@ -256,6 +256,7 @@ fn preferred_backends(apis: &[String]) -> wgpu::Backends {
 }
 
 fn expose_vulkan_handles(device: &wgpu::Device, queue: &wgpu::Queue) {
+    use ash::vk;
     use plugins::vulkan::UnityVulkanInstance;
     use wgpu::hal::api::Vulkan;
 
@@ -265,16 +266,116 @@ fn expose_vulkan_handles(device: &wgpu::Device, queue: &wgpu::Queue) {
     let Some(queue_hal) = (unsafe { queue.as_hal::<Vulkan>() }) else {
         return;
     };
+    let raw_device = hal.raw_device().clone();
+    let family = hal.queue_family_index();
+    let pipeline_cache =
+        unsafe { raw_device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
+            .unwrap_or_default();
+    let command_pool = unsafe {
+        raw_device.create_command_pool(
+            &vk::CommandPoolCreateInfo::default()
+                .queue_family_index(family)
+                .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+            None,
+        )
+    }
+    .unwrap_or_default();
+
     let shared = hal.shared_instance();
     let handles = UnityVulkanInstance {
-        pipeline_cache: ash::vk::PipelineCache::null(),
+        pipeline_cache,
         instance: shared.raw_instance().handle(),
         physical_device: hal.raw_physical_device(),
-        device: hal.raw_device().handle(),
+        device: raw_device.handle(),
         graphics_queue: queue_hal.as_raw(),
         get_instance_proc_addr: Some(shared.entry().static_fn().get_instance_proc_addr),
-        queue_family_index: hal.queue_family_index(),
+        queue_family_index: family,
         reserved: [0; 8],
     };
+    plugins::vulkan::attach_device(raw_device, command_pool, pipeline_cache);
     plugins::vulkan::provide(handles);
+}
+
+impl Drop for AndroidRenderer {
+    fn drop(&mut self) {
+        if self.backend == wgpu::Backend::Vulkan {
+            plugins::vulkan::detach_device();
+        }
+    }
+}
+
+/// Registers a `wgpu::Texture` with the Android `IUnityGraphicsVulkan` bridge so native render
+/// plugins can inspect and barrier its underlying `VkImage` via `AccessTexture` / `AccessTextureByID`.
+pub fn register_vulkan_texture(
+    texture_id: u32,
+    texture: &wgpu::Texture,
+    native_ptr: *mut std::ffi::c_void,
+) {
+    use ash::vk;
+    use wgpu::hal::api::Vulkan;
+
+    let Some(hal) = (unsafe { texture.as_hal::<Vulkan>() }) else {
+        return;
+    };
+    let size = texture.size();
+    let format = match texture.format() {
+        wgpu::TextureFormat::Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
+        wgpu::TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        wgpu::TextureFormat::Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
+        wgpu::TextureFormat::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+        wgpu::TextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        wgpu::TextureFormat::Depth24Plus | wgpu::TextureFormat::Depth32Float => {
+            vk::Format::D32_SFLOAT
+        }
+        wgpu::TextureFormat::Depth24PlusStencil8 => vk::Format::D24_UNORM_S8_UINT,
+        _ => vk::Format::R8G8B8A8_UNORM,
+    };
+    let aspect = match texture.format() {
+        wgpu::TextureFormat::Depth24Plus | wgpu::TextureFormat::Depth32Float => {
+            vk::ImageAspectFlags::DEPTH
+        }
+        wgpu::TextureFormat::Depth24PlusStencil8 => {
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        }
+        _ => vk::ImageAspectFlags::COLOR,
+    };
+    let image_type = match texture.dimension() {
+        wgpu::TextureDimension::D1 => vk::ImageType::TYPE_1D,
+        wgpu::TextureDimension::D2 => vk::ImageType::TYPE_2D,
+        wgpu::TextureDimension::D3 => vk::ImageType::TYPE_3D,
+    };
+    let samples = vk::SampleCountFlags::from_raw(texture.sample_count().max(1));
+    let raw_image = hal.raw_handle();
+    plugins::register_native_texture_ptr(texture_id as u64, native_ptr);
+    plugins::vulkan::register_texture(
+        native_ptr as usize,
+        texture_id,
+        plugins::vulkan::RegisteredVulkanImage {
+            image: raw_image,
+            resting_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            aspect,
+            usage: vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            format,
+            extent: vk::Extent3D {
+                width: size.width,
+                height: size.height,
+                depth: if texture.dimension() == wgpu::TextureDimension::D3 {
+                    size.depth_or_array_layers
+                } else {
+                    1
+                },
+            },
+            image_type,
+            samples,
+            layers: if texture.dimension() == wgpu::TextureDimension::D3 {
+                1
+            } else {
+                size.depth_or_array_layers as i32
+            },
+            mip_count: texture.mip_level_count() as i32,
+        },
+    );
 }
