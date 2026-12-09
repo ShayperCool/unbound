@@ -117,15 +117,19 @@ namespace UnityEditor
             }
         }
 
-        /// <summary>The <c>userData</c> value loaded from (or last saved to) the asset's .meta,
-        /// used so unsaved <see cref="userData"/> edits on built-in importers are preserved across
-        /// both measured and unmeasured releases.</summary>
+        /// <summary>The <c>userData</c>, <c>assetBundleName</c>, and <c>assetBundleVariant</c>
+        /// values loaded from (or last saved to) the asset's .meta, used so unsaved or unwritten
+        /// in-memory edits on built-in importers are preserved across weak-cache eviction.</summary>
         internal string m_LoadedUserData = "";
+        internal string m_LoadedAssetBundleName = "";
+        internal string m_LoadedAssetBundleVariant = "";
 
         /// <summary>Whether this importer holds unsaved or runtime-only edits that must stay pinned.</summary>
         internal virtual bool HasPendingInMemoryEdits =>
             m_SettingsChanged || m_UserDataChanged || m_BundleFieldsChanged
             || !string.Equals(m_UserData ?? "", m_LoadedUserData ?? "", StringComparison.Ordinal)
+            || !string.Equals(m_AssetBundleName ?? "", m_LoadedAssetBundleName ?? "", StringComparison.Ordinal)
+            || !string.Equals(m_AssetBundleVariant ?? "", m_LoadedAssetBundleVariant ?? "", StringComparison.Ordinal)
             || EditorUtility.IsDirty(this);
 
         /// <summary>Demotes clean, unmodified built-in importers from <see cref="s_ByPath"/> to
@@ -334,6 +338,8 @@ namespace UnityEditor
             m_UserDataChanged = false;
             m_BundleFieldsChanged = false;
             m_LoadedUserData = m_UserData ?? "";
+            m_LoadedAssetBundleName = m_AssetBundleName ?? "";
+            m_LoadedAssetBundleVariant = m_AssetBundleVariant ?? "";
             EditorUtility.ClearDirty(this);
         }
     }

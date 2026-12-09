@@ -98,6 +98,7 @@ namespace UnityEditor
         {
             if (string.IsNullOrEmpty(m_AssetPath)) return;
             bool written = write && Unbound.Runtime.ImporterMeta.Write(this);
+            if (!written || HasPendingInMemoryEdits) PromoteCached();
             AssetDatabase.BundleNameSet(m_AssetPath, m_AssetBundleName, m_AssetBundleVariant, written);
         }
 
@@ -135,6 +136,8 @@ namespace UnityEditor
         {
             m_AssetBundleName = BundleName(body?.Str("assetBundleName") ?? "");
             m_AssetBundleVariant = BundleName(body?.Str("assetBundleVariant") ?? "");
+            m_LoadedAssetBundleName = m_AssetBundleName ?? "";
+            m_LoadedAssetBundleVariant = m_AssetBundleVariant ?? "";
             m_BundleFieldsChanged = false;
         }
 

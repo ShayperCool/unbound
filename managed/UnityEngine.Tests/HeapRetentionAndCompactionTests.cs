@@ -557,10 +557,38 @@ namespace UnityEngine.Tests
             return new WeakReference<AssetImporter>(imp);
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference<AssetImporter> CacheDemoteThenMutateBundleDirectly(string path, string bundleName, string bundleVariant)
+        {
+            var body = TestYaml.DocumentBody("TextureImporter:\n  isReadable: 0\n  userData: \n");
+            var imp = (TextureImporter)AssetImporter.FromMeta(path, "d1b2c3d4e5f60718293a4b5c6d7e8f01", "TextureImporter", body);
+            AssetImporter.CacheForTests(path, imp);
+
+            AssetImporter.DemoteCleanCached();
+            Assert.False(AssetImporter.IsStronglyCachedForTests(path));
+
+            // Setting assetBundleName/assetBundleVariant when .meta cannot be written (e.g. a
+            // read-only package asset) must promote and pin the importer so the in-memory edit
+            // survives GC.
+            using var listing = AssetDatabase.ListForTests("[]");
+            AssetDatabase.SetRootsForTests(("Packages/com.readonly", false));
+            try
+            {
+                imp.SetAssetBundleNameAndVariant(bundleName, bundleVariant);
+            }
+            finally
+            {
+                AssetDatabase.SetRootsForTests(null);
+            }
+            Assert.True(AssetImporter.IsStronglyCachedForTests(path));
+            return new WeakReference<AssetImporter>(imp);
+        }
+
         [Fact]
         public void BuiltInImportersPreserveInMemoryOnlyStateAcrossDemotionAndCollection()
         {
             const string directUserDataPath = "Assets/__O044b_DirectUserData.png";
+            const string directBundlePath = "Packages/com.readonly/__O044b_DirectBundle.png";
             const string texFormatPath = "Assets/__O044b_TexFormat.png";
             const string cleanModelPath = "Assets/__O044b_CleanModel.fbx";
             const string resetModelPath = "Assets/__O044b_ResetModel.fbx";
@@ -569,6 +597,7 @@ namespace UnityEngine.Tests
             try
             {
                 var directUserDataWeak = CacheDemoteThenMutateUserDataDirectly(directUserDataPath, "direct-edit");
+                var directBundleWeak = CacheDemoteThenMutateBundleDirectly(directBundlePath, "mybundle", "hd");
                 var cleanModelWeak = CacheModelImporterWithReimportedAutoMapReset(cleanModelPath, triggerReimport: false);
                 var cleanVfxWeak = CacheVisualEffectImporter(cleanVfxPath, editTemplate: false);
                 var editedVfxWeak = CacheVisualEffectImporter(editedVfxPath, editTemplate: true);
@@ -583,6 +612,7 @@ namespace UnityEngine.Tests
                 AssetImporter.DemoteCleanCached();
 
                 Assert.True(AssetImporter.IsStronglyCachedForTests(directUserDataPath));
+                Assert.True(AssetImporter.IsStronglyCachedForTests(directBundlePath));
                 Assert.False(AssetImporter.IsStronglyCachedForTests(cleanModelPath));
                 Assert.False(AssetImporter.IsStronglyCachedForTests(cleanVfxPath));
                 Assert.True(AssetImporter.IsStronglyCachedForTests(editedVfxPath));
@@ -604,6 +634,10 @@ namespace UnityEngine.Tests
                 Assert.True(directUserDataWeak.TryGetTarget(out var liveUserData));
                 Assert.Equal("direct-edit", liveUserData.userData);
 
+                Assert.True(directBundleWeak.TryGetTarget(out var liveBundle));
+                Assert.Equal("mybundle", liveBundle.assetBundleName);
+                Assert.Equal("hd", liveBundle.assetBundleVariant);
+
                 Assert.True(editedVfxWeak.TryGetTarget(out var liveVfx));
                 Assert.Equal("CustomTemplate", ((UnityEditor.VFX.VisualEffectImporter)liveVfx).templateProperty.name);
 
@@ -621,6 +655,7 @@ namespace UnityEngine.Tests
             finally
             {
                 AssetImporter.Evict(directUserDataPath);
+                AssetImporter.Evict(directBundlePath);
                 AssetImporter.Evict(texFormatPath);
                 AssetImporter.Evict(cleanModelPath);
                 AssetImporter.Evict(resetModelPath);

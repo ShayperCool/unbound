@@ -143,6 +143,9 @@ namespace Unbound.Runtime
             File.WriteAllText(meta, written);
             UnityEditor.ProjectImports.Wrote(meta);
             ClearNativeImportSettings(path);
+            if (!unwritten.Contains("userData")) importer.m_LoadedUserData = common.userData ?? "";
+            if (!unwritten.Contains("assetBundleName")) importer.m_LoadedAssetBundleName = common.assetBundleName ?? "";
+            if (!unwritten.Contains("assetBundleVariant")) importer.m_LoadedAssetBundleVariant = common.assetBundleVariant ?? "";
             importer.SettingsWritten();
             EditorUtility.ClearDirty(importer);
             if (syncBundle && Native.IsReady)
