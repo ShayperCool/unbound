@@ -1378,5 +1378,32 @@ namespace UnityEngine.Tests
                 AssetDatabaseRuntime.Invalidate(guidOther);
             }
         }
+
+        [Fact]
+        public void StableFileHashMemoCachesOldFilesInvalidatesOnEditAndClearsOnSessionReset()
+        {
+            string path = Path.Combine(m_AssetsDir, "HashMemoTarget.txt");
+            File.WriteAllText(path, "v1-payload");
+            // Backdate mtime by 10 seconds so the file qualifies as stable for session memoization.
+            var oldTime = DateTime.UtcNow.AddSeconds(-10);
+            File.SetLastWriteTimeUtc(path, oldTime);
+
+            ScriptedImporterArtifactCache.ClearSessionMemo();
+            string h1 = ScriptedImporterArtifactCache.HashFile(path, null);
+            string h2 = ScriptedImporterArtifactCache.HashFile(path, null);
+            Assert.False(string.IsNullOrEmpty(h1));
+            Assert.Equal(h1, h2);
+
+            // Control 1: editing content + mtime invalidates the memoized hash immediately.
+            File.WriteAllText(path, "v2-payload-changed");
+            File.SetLastWriteTimeUtc(path, oldTime.AddSeconds(3));
+            string h3 = ScriptedImporterArtifactCache.HashFile(path, null);
+            Assert.NotEqual(h1, h3);
+
+            // Control 2: ClearSessionMemo clears cached entries and recomputes cleanly.
+            ScriptedImporterArtifactCache.ClearSessionMemo();
+            string h4 = ScriptedImporterArtifactCache.HashFile(path, null);
+            Assert.Equal(h3, h4);
+        }
     }
 }

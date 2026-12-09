@@ -1922,6 +1922,141 @@ fn cull_shadow_split_swept_hull_point_sphere_spot_obb_and_lightmapped_bvh_parity
     bounds_params.exclude_lightmapped = 0;
     assert!(compute_shadow_caster_bounds(&mut rw, &bounds_params).is_some());
 
+    // 4. Split-planes-first BVH leaf culling parity vs brute-force:
+    //    - Control A: caster inside swept hull planes (`x >= -10`) but outside split planes (`z >= 2`).
+    //    - Control B: caster inside split planes (`z >= 2`) but outside swept hull planes (`x >= -10`).
+    let mut split_and_hull = base_params;
+    split_and_hull.is_point = 0;
+    split_and_hull.is_spot = 0;
+    split_and_hull.exclude_lightmapped = 0;
+    split_and_hull.plane_count = 2;
+    split_and_hull.planes[0] = NativePlane {
+        nx: 0.0,
+        ny: 0.0,
+        nz: 1.0,
+        distance: -2.0, // z >= 2
+    };
+    split_and_hull.planes[1] = NativePlane {
+        nx: 0.0,
+        ny: 0.0,
+        nz: -1.0,
+        distance: 15.0, // z <= 15
+    };
+    split_and_hull.hull_plane_count = 2;
+    split_and_hull.hull_planes[0] = NativePlane {
+        nx: 1.0,
+        ny: 0.0,
+        nz: 0.0,
+        distance: 10.0, // x >= -10
+    };
+    split_and_hull.hull_planes[1] = NativePlane {
+        nx: -1.0,
+        ny: 0.0,
+        nz: 0.0,
+        distance: 10.0, // x <= 10
+    };
+    let c_sh_bvh = cull_shadow_split(&mut rw, &split_and_hull, &mut vis_bvh, &mut dummy);
+    let mut sh_lin = split_and_hull;
+    sh_lin.force_brute_force = 1;
+    let c_sh_lin = cull_shadow_split(&mut rw, &sh_lin, &mut vis_lin, &mut dummy);
+    assert_eq!(c_sh_bvh.visible_count, c_sh_lin.visible_count);
+    assert_eq!(
+        &vis_bvh[..c_sh_bvh.visible_count as usize],
+        &vis_lin[..c_sh_lin.visible_count as usize]
+    );
+    let sh_slice = &vis_bvh[..c_sh_bvh.visible_count as usize];
+    assert!(sh_slice.contains(&s_in_all));
+    assert!(!sh_slice.contains(&s_outside_hull));
+    // Control: removing the z >= 2 split plane admits renderers with z < 2 that were inside hull.
+    let mut hull_only = split_and_hull;
+    hull_only.plane_count = 0;
+    let c_hull_only = cull_shadow_split(&mut rw, &hull_only, &mut vis_bvh, &mut dummy);
+    assert!(c_hull_only.visible_count > c_sh_bvh.visible_count);
+
+    // 5. Active-plane-mask `compute_shadow_caster_bounds` parity vs brute-force (nested BVH nodes)
+    //    plus all-outside control returning None.
+    let mut bvh_bounds = bounds_params;
+    bvh_bounds.is_point = 0;
+    bvh_bounds.exclude_lightmapped = 0;
+    bvh_bounds.volume_plane_count = 2;
+    bvh_bounds.volume_planes[0] = NativePlane {
+        nx: 1.0,
+        ny: 0.0,
+        nz: 0.0,
+        distance: 5.0, // x >= -5
+    };
+    bvh_bounds.volume_planes[1] = NativePlane {
+        nx: -1.0,
+        ny: 0.0,
+        nz: 0.0,
+        distance: 5.0, // x <= 5
+    };
+    bvh_bounds.hull_plane_count = 2;
+    bvh_bounds.hull_planes[0] = NativePlane {
+        nx: 0.0,
+        ny: 0.0,
+        nz: 1.0,
+        distance: 0.0, // z >= 0
+    };
+    bvh_bounds.hull_planes[1] = NativePlane {
+        nx: 0.0,
+        ny: 0.0,
+        nz: -1.0,
+        distance: 20.0, // z <= 20
+    };
+    assert!(rw.renderers.bvh.is_built());
+    let bvh_res =
+        compute_shadow_caster_bounds(&mut rw, &bvh_bounds).expect("expected casters in box");
+    // Brute-force control: clear BVH nodes temporarily via a copy? Instead compare against manual
+    // union of all slots matching the same volume+hull planes.
+    let mut exp_min = [f32::INFINITY; 3];
+    let mut exp_max = [f32::NEG_INFINITY; 3];
+    for s in 0..rw.renderers.slot_count() {
+        let cx = rw.renderers.world_cx[s];
+        let cy = rw.renderers.world_cy[s];
+        let cz = rw.renderers.world_cz[s];
+        let ex = rw.renderers.world_ex[s];
+        let ey = rw.renderers.world_ey[s];
+        let ez = rw.renderers.world_ez[s];
+        if cx + ex >= -5.0 && -cx + ex >= -5.0 && cz + ez >= 0.0 && -cz + ez >= -20.0 {
+            exp_min[0] = exp_min[0].min(cx - ex);
+            exp_min[1] = exp_min[1].min(cy - ey);
+            exp_min[2] = exp_min[2].min(cz - ez);
+            exp_max[0] = exp_max[0].max(cx + ex);
+            exp_max[1] = exp_max[1].max(cy + ey);
+            exp_max[2] = exp_max[2].max(cz + ez);
+        }
+    }
+    let exp_c = [
+        (exp_min[0] + exp_max[0]) * 0.5,
+        (exp_min[1] + exp_max[1]) * 0.5,
+        (exp_min[2] + exp_max[2]) * 0.5,
+    ];
+    let exp_e = [
+        (exp_max[0] - exp_min[0]) * 0.5,
+        (exp_max[1] - exp_min[1]) * 0.5,
+        (exp_max[2] - exp_min[2]) * 0.5,
+    ];
+    for a in 0..3 {
+        assert!(
+            (bvh_res.0[a] - exp_c[a]).abs() < 1e-4,
+            "center[{a}] mismatch"
+        );
+        assert!(
+            (bvh_res.1[a] - exp_e[a]).abs() < 1e-4,
+            "extents[{a}] mismatch"
+        );
+    }
+    // Control: disjoint planes exclude all casters -> None.
+    let mut empty_bounds = bvh_bounds;
+    empty_bounds.volume_planes[0] = NativePlane {
+        nx: 1.0,
+        ny: 0.0,
+        nz: 0.0,
+        distance: -9999.0, // x >= 9999
+    };
+    assert!(compute_shadow_caster_bounds(&mut rw, &empty_bounds).is_none());
+
     for h in headers {
         unsafe { hierarchy::destroy_header(h) };
     }

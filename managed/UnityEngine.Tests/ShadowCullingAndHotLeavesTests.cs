@@ -746,5 +746,235 @@ namespace UnityEngine.Tests
             }
             Assert.Equal(baselineIndexed, SortingGroup.IndexedGameObjectCount);
         }
+
+        [Fact]
+        public void GfxStreamDrawFastNoPropsMatchesDrawByteForByteAndUpdatesRenderStats()
+        {
+            GfxStream.Flush();
+            Unbound.Runtime.Profiling.RenderStats.EndFrame();
+
+            var model = Matrix4x4.TRS(new Vector3(1f, 2f, 3f), Quaternion.Euler(10f, 20f, 30f), new Vector3(1f, 2f, 1f));
+
+            // 1. Plain draw parity.
+            GfxStream.Draw(42UL, 1, 99UL, GfxStream.TaggedPasses, in model, Color.white);
+            byte[] baselinePlain = GfxStream.Recorded.ToArray();
+            GfxStream.Flush();
+
+            GfxStream.DrawFastNoProps(42UL, 1, 99UL, GfxStream.TaggedPasses, in model);
+            byte[] fastPlain = GfxStream.Recorded.ToArray();
+            GfxStream.Flush();
+            Assert.Equal(baselinePlain, fastPlain);
+
+            // 2. Coalesced index-range + flipWinding control parity.
+            GfxStream.DrawIndexRange(12u, 36u, 0);
+            GfxStream.Draw(42UL, 1, 99UL, GfxStream.TaggedPasses, in model, Color.white, flipWinding: true);
+            byte[] baselineRange = GfxStream.Recorded.ToArray();
+            GfxStream.Flush();
+
+            GfxStream.DrawFastNoPropsWithStats(42UL, 1, 99UL, GfxStream.TaggedPasses, in model,
+                passes: 1, triangles: 12, vertices: 24, srpKey: 12345UL, flipWinding: true, indexStart: 12u, indexCount: 36u);
+            byte[] fastRange = GfxStream.Recorded.ToArray();
+            GfxStream.Flush();
+            Assert.Equal(baselineRange, fastRange);
+
+            // 3. RenderStats.DrawFast SRP SetPass batching parity (same srpKey across 2 materials = 1 SetPass).
+            Unbound.Runtime.Profiling.RenderStats.EndFrame();
+            GfxStream.DrawFastNoPropsWithStats(42UL, 0, 100UL, GfxStream.TaggedPasses, in model,
+                passes: 1, triangles: 10, vertices: 30, srpKey: 777UL);
+            GfxStream.DrawFastNoPropsWithStats(42UL, 0, 101UL, GfxStream.TaggedPasses, in model,
+                passes: 1, triangles: 20, vertices: 60, srpKey: 777UL);
+            GfxStream.DrawFastNoPropsWithStats(42UL, 0, 102UL, GfxStream.TaggedPasses, in model,
+                passes: 1, triangles: 5, vertices: 15, srpKey: 888UL);
+            GfxStream.Flush();
+            Unbound.Runtime.Profiling.RenderStats.EndFrame();
+            Assert.Equal(3L, Unbound.Runtime.Profiling.RenderStats.LastDraws);
+            Assert.Equal(2L, Unbound.Runtime.Profiling.RenderStats.LastSetPasses);
+            Assert.Equal(35L, Unbound.Runtime.Profiling.RenderStats.LastTriangles);
+            Assert.Equal(105L, Unbound.Runtime.Profiling.RenderStats.LastVertices);
+        }
+
+        [Fact]
+        public void ShadowFastPathSlotCacheHandlesMultiMatLayerMaskDisabledPassMoveAndStreamingControl()
+        {
+            var created = new List<GameObject>();
+            var mesh = new Mesh
+            {
+                vertices = new[] { Vector3.zero, Vector3.right, Vector3.up },
+                subMeshCount = 2,
+            };
+            mesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+            mesh.SetTriangles(new[] { 0, 1, 2 }, 1);
+            mesh.RecalculateBounds();
+
+            var shader = UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"UnboundTests/ShadowSlotCacheTest\" { SubShader { Pass { Tags { \"LightMode\" = \"ShadowCaster\" } } Pass { Tags { \"LightMode\" = \"MotionVectors\" } } } }");
+            var passInfo = new ShaderPassInfo { Found = true, DrawnShader = shader.name };
+            passInfo.Passes.Add(("ShadowCaster", new Dictionary<string, string> { ["LightMode"] = "ShadowCaster" }));
+            passInfo.Passes.Add(("MotionVectors", new Dictionary<string, string> { ["LightMode"] = "MotionVectors" }));
+            var passCache = (System.Collections.IDictionary)typeof(ShaderPassInfo)
+                .GetField("s_Cache", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static).GetValue(null);
+            var passKey = (shader.DrawnName, Shader.globalRenderPipeline);
+            passCache[passKey] = passInfo;
+            var matA = new Material(shader) { renderQueue = 2000 };
+            // Control: disabling an UNRELATED pass (MotionVectors) must still draw ShadowCaster in fast path!
+            matA.SetShaderPassEnabled("MotionVectors", false);
+            var matB = new Material(shader) { renderQueue = 2000 };
+            var streamMesh = new Mesh();
+
+            using var releasePin = TestRelease.Pin(TestRelease.Measured);
+            try
+            {
+                var camGo = new GameObject("SSC_Cam");
+                created.Add(camGo);
+                camGo.transform.position = new Vector3(0f, 0f, -10f);
+                var cam = camGo.AddComponent<Camera>();
+                cam.farClipPlane = 100f;
+
+                var lightGo = new GameObject("SSC_Dir");
+                created.Add(lightGo);
+                lightGo.transform.rotation = Quaternion.Euler(45f, 0f, 0f);
+                var light = lightGo.AddComponent<Light>();
+                light.type = LightType.Directional;
+                light.shadows = LightShadows.Hard;
+
+                // Single-material renderer with non-default renderingLayerMask.
+                var singleGo = new GameObject("SSC_Single");
+                created.Add(singleGo);
+                singleGo.transform.position = new Vector3(0f, 0f, 2f);
+                singleGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var mrSingle = singleGo.AddComponent<MeshRenderer>();
+                mrSingle.sharedMaterial = matA;
+                mrSingle.renderingLayerMask = 2u;
+
+                // Multi-material renderer.
+                var multiGo = new GameObject("SSC_Multi");
+                created.Add(multiGo);
+                multiGo.transform.position = new Vector3(2f, 0f, 2f);
+                multiGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var mrMulti = multiGo.AddComponent<MeshRenderer>();
+                mrMulti.sharedMaterials = new[] { matA, matB };
+
+                Assert.True(cam.TryGetCullingParameters(out var cp));
+                cp.shadowDistance = 50f;
+                var tags = new List<ShaderTagId> { new ShaderTagId("ShadowCaster") };
+                var drawing = new DrawingSettings(tags[0], new SortingSettings(cam) { criteria = SortingCriteria.OptimizeStateChanges });
+                var filtering = new FilteringSettings(RenderQueueRange.all);
+
+                int DrawShadowPassAndCount()
+                {
+                    GfxStream.Flush();
+                    Unbound.Runtime.Profiling.RenderStats.EndFrame();
+                    var id = Culling.Cull(ref cp);
+                    var data = Culling.Get(id);
+                    FrameBuilder.DrawRendererList(data, drawing, filtering, tags, ShadowObjectsFilter.AllObjects, shadowLight: 0, shadowSplit: 0);
+                    GfxStream.Flush();
+                    Culling.EndFrame();
+                    Unbound.Runtime.Profiling.RenderStats.EndFrame();
+                    return (int)Unbound.Runtime.Profiling.RenderStats.LastDraws;
+                }
+
+                // Frame 1 (cold cache): 1 draw for single + 2 draws for multi = 3 draws.
+                Assert.Equal(3, DrawShadowPassAndCount());
+
+                // Frame 2 (warm persistent cache + private streaming mesh write must NOT break or corrupt cache).
+                int meshVerBefore = Mesh.s_AnyVersion;
+                streamMesh.FinishStreamedWrite(0, 0, streaming: true);
+                Assert.Equal(meshVerBefore, Mesh.s_AnyVersion);
+                Assert.Equal(3, DrawShadowPassAndCount());
+
+                // Control 1: moving a cached renderer updates its matrix cleanly via in-place refresh.
+                singleGo.transform.position = new Vector3(0f, 1f, 3f);
+                Assert.Equal(3, DrawShadowPassAndCount());
+
+                // Control 2: disabling ShadowCaster on matA invalidates cache and drops matA's 2 draws (leaving only matB's 1 draw).
+                matA.SetShaderPassEnabled("ShadowCaster", false);
+                Assert.Equal(1, DrawShadowPassAndCount());
+
+                // Control 3: re-enabling ShadowCaster restores all 3 draws.
+                matA.SetShaderPassEnabled("ShadowCaster", true);
+                Assert.Equal(3, DrawShadowPassAndCount());
+            }
+            finally
+            {
+                FrameBuilder.ClearShadowSlotCache();
+                passCache.Remove(passKey);
+                foreach (var g in created) Object.DestroyImmediate(g);
+                Object.DestroyImmediate(matA);
+                Object.DestroyImmediate(matB);
+                Object.DestroyImmediate(shader);
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(streamMesh);
+            }
+        }
+
+        [Fact]
+        public void CommandBufferSetBufferDataSlabAndGroupsOfPoolingZeroAllocSteadyState()
+        {
+            // 1. CommandBuffer.SetBufferData slab: Array, List<T>, NativeArray<T>, replay & Clear().
+            var cb = new CommandBuffer();
+            var gpu = new ComputeBuffer(4, 4);
+            var arr = new[] { 10, 20, 30, 40 };
+            var list = new List<int> { 1, 2, 3, 4 };
+            var native = new Unity.Collections.NativeArray<int>(new[] { 7, 8, 9, 10 }, Unity.Collections.Allocator.Temp);
+            try
+            {
+                cb.SetBufferData(gpu, arr);
+                cb.SetBufferData(gpu, list);
+                cb.SetBufferData(gpu, native);
+                // Warm up once, then verify steady-state Clear() + SetBufferData allocates 0 bytes.
+                cb.Clear();
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 32; i++)
+                {
+                    cb.Clear();
+                    cb.SetBufferData(gpu, arr);
+                    cb.SetBufferData(gpu, list);
+                    cb.SetBufferData(gpu, native);
+                }
+                long alloc = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.Equal(0L, alloc);
+            }
+            finally
+            {
+                native.Dispose();
+                gpu.Release();
+                cb.Dispose();
+            }
+
+            // 2. FrameBuilder.GroupsOf pooled SortLevel[] parity for depth 1 & depth 2.
+            var root = new GameObject("SG_Pool_Root");
+            var child = new GameObject("SG_Pool_Child");
+            var leaf = new GameObject("SG_Pool_Leaf");
+            child.transform.SetParent(root.transform, false);
+            leaf.transform.SetParent(child.transform, false);
+            try
+            {
+                var gRoot = root.AddComponent<SortingGroup>();
+                gRoot.sortingOrder = 5;
+                var gChild = child.AddComponent<SortingGroup>();
+                gChild.sortingOrder = 12;
+                var sr = leaf.AddComponent<SpriteRenderer>();
+
+                using var ctxScope = FrameBuilder.RentContext();
+                var levels = FrameBuilder.GroupsOf(sr, ctxScope.Context);
+                Assert.NotNull(levels);
+                Assert.Equal(2, levels.Length);
+                Assert.Equal(5, levels[0].SortingOrder);
+                Assert.Equal(12, levels[1].SortingOrder);
+
+                // Control: sortAtRoot on child truncates outer group (depth 1).
+                gChild.sortAtRoot = true;
+                var levelsRoot = FrameBuilder.GroupsOf(sr, ctxScope.Context);
+                Assert.NotNull(levelsRoot);
+                Assert.Single(levelsRoot);
+                Assert.Equal(12, levelsRoot[0].SortingOrder);
+            }
+            finally
+            {
+                Object.DestroyImmediate(leaf);
+                Object.DestroyImmediate(child);
+                Object.DestroyImmediate(root);
+            }
+        }
     }
 }

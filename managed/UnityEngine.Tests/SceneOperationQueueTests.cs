@@ -511,5 +511,94 @@ namespace Unbound.Tests
             Assert.False(op.isDone);
             Assert.Empty(m_Events);
         }
+
+        [Fact]
+        public void TimeSlicedStepPreloadSpreadsWorkReportsMonotonicProgressAndHonorsControls()
+        {
+            // 1. Multi-frame time-sliced preload stays under budget, reports strictly monotonic
+            //    progress below 0.9f, reaches 0.9f when done, then integrates on the next frame.
+            int steps = 0;
+            bool cleaned = false;
+            var op = new AsyncOperation();
+            m_Queue.Enqueue(op, null, () => m_Events.Add("integrate"), SceneOperationQueue.Kind.Load, async: true, frame: 0,
+                prepare: () => m_Events.Add("prepare"),
+                stepPreload: (limitMs, now) =>
+                {
+                    steps++;
+                    m_Now += limitMs + 0.5;
+                    return steps < 3 ? steps / 3f : (float?)null;
+                },
+                cleanup: () => cleaned = true);
+
+            m_Queue.Prepare(1);
+            Assert.Equal(1, steps);
+            Assert.InRange(op.progress, 0.01f, 0.89f);
+            float p1 = op.progress;
+            m_Queue.Process(1);
+            Assert.False(op.isDone);
+
+            m_Queue.Prepare(2);
+            Assert.Equal(2, steps);
+            Assert.True(op.progress > p1 && op.progress < 0.9f);
+            m_Queue.Process(2);
+            Assert.False(op.isDone);
+
+            m_Queue.Prepare(3);
+            Assert.Equal(3, steps);
+            Assert.Equal(0.9f, op.progress);
+            Assert.Equal(new[] { "prepare" }, m_Events);
+            m_Queue.Process(3);
+            Assert.False(op.isDone);
+            m_Queue.Process(4);
+            Assert.True(op.isDone);
+            Assert.Equal(1f, op.progress);
+            Assert.True(cleaned);
+            Assert.Equal(new[] { "prepare", "integrate" }, m_Events);
+
+            // 2. Control: tiny preload completing in 1 pass prepares in frame+1 without extra frames.
+            m_Events.Clear();
+            int tinySteps = 0;
+            var tiny = new AsyncOperation();
+            m_Queue.Enqueue(tiny, null, () => m_Events.Add("tiny.integrate"), SceneOperationQueue.Kind.Load, async: true, frame: 10,
+                prepare: () => m_Events.Add("tiny.prepare"),
+                stepPreload: (_, _) => { tinySteps++; return null; });
+            m_Queue.Prepare(11);
+            Assert.Equal(1, tinySteps);
+            Assert.Equal(0.9f, tiny.progress);
+            m_Queue.Process(11);
+            Assert.False(tiny.isDone);
+            m_Queue.Process(12);
+            Assert.True(tiny.isDone);
+
+            // 3. Control: forced synchronous LoadScene skips remaining preload steps and runs cleanup.
+            m_Events.Clear();
+            int forcedSteps = 0;
+            bool forcedCleaned = false;
+            var asyncLoad = new AsyncOperation();
+            m_Queue.Enqueue(asyncLoad, null, () => m_Events.Add("async.integrate"), SceneOperationQueue.Kind.Load, async: true, frame: 20,
+                prepare: () => m_Events.Add("async.prepare"),
+                stepPreload: (_, _) => { forcedSteps++; return 0.25f; },
+                cleanup: () => forcedCleaned = true);
+            m_Queue.Prepare(21);
+            Assert.Equal(1, forcedSteps);
+            var sync = Load("sync", frame: 21, async: false);
+            m_Queue.Process(22);
+            Assert.True(asyncLoad.isDone && sync.isDone);
+            Assert.Equal(1, forcedSteps);
+            Assert.True(forcedCleaned);
+
+            // 4. Control: Clear() invokes cleanup without integrating.
+            m_Events.Clear();
+            bool clearedCleanup = false;
+            var cleared = new AsyncOperation();
+            m_Queue.Enqueue(cleared, null, () => m_Events.Add("cleared.integrate"), SceneOperationQueue.Kind.Load, async: true, frame: 30,
+                stepPreload: (_, _) => 0.1f,
+                cleanup: () => clearedCleanup = true);
+            m_Queue.Prepare(31);
+            m_Queue.Clear();
+            Assert.True(clearedCleanup);
+            Assert.False(cleared.isDone);
+            Assert.Empty(m_Events);
+        }
     }
 }

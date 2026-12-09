@@ -48,5 +48,76 @@ namespace UnityEngine.Tests
             Assert.Equal(1f, Values(shader, "_Matrices")[0]);
             Object.DestroyImmediate(shader);
         }
+
+        [Fact]
+        public void TypedScalarVectorMatrixAndBindingSettersWorkWithoutSteadyStateBoxing()
+        {
+            var shader = ComputeShader.FromFile("typed.compute", "typed", "#pragma kernel Main");
+            var tex = new Texture2D(2, 2);
+            var buf = new ComputeBuffer(4, 16);
+            int floatId = Shader.PropertyToID("_F");
+            int intId = Shader.PropertyToID("_I");
+            int boolId = Shader.PropertyToID("_B");
+            int vecId = Shader.PropertyToID("_V");
+            int matId = Shader.PropertyToID("_M");
+            int texId = Shader.PropertyToID("_T");
+            int globalTexId = Shader.PropertyToID("_GT");
+            int cbId = Shader.PropertyToID("_CB");
+            try
+            {
+                Shader.SetGlobalTexture(globalTexId, tex);
+                var m = Matrix4x4.Translate(new Vector3(3f, 4f, 5f));
+
+                // Warm up dictionaries and property ID tables.
+                shader.SetFloat(floatId, 1.5f);
+                shader.SetInt(intId, 7);
+                shader.SetBool(boolId, true);
+                shader.SetVector(vecId, new Vector4(1f, 2f, 3f, 4f));
+                shader.SetMatrix(matId, m);
+                shader.SetTexture(0, texId, tex);
+                shader.SetTextureFromGlobal(0, Shader.PropertyToID("_GTSlot"), globalTexId);
+                shader.SetConstantBuffer(cbId, buf, 16, 64);
+
+                // Verify typed values resolve accurately via Properties().
+                var props = shader.Properties(0, null);
+                Assert.Equal(1.5f, props.Single(p => p.Name == "_F").Vector.x);
+                Assert.Equal(7, props.Single(p => p.Name == "_I").Int);
+                Assert.Equal(1, props.Single(p => p.Name == "_B").Int);
+                Assert.Equal(new Vector4(1f, 2f, 3f, 4f), props.Single(p => p.Name == "_V").Vector);
+                Assert.Equal(m, props.Single(p => p.Name == "_M").Matrix);
+                Assert.Equal(16, props.Single(p => p.Name == "_CB@offset").Int);
+                Assert.Equal(64, props.Single(p => p.Name == "_CB@size").Int);
+
+                // Control: overwriting a slot with a different kind replaces cleanly.
+                shader.SetVector(floatId, new Vector4(9f, 8f, 7f, 6f));
+                Assert.Equal(new Vector4(9f, 8f, 7f, 6f), shader.Properties(0, null).Single(p => p.Name == "_F").Vector);
+                shader.SetFloat(floatId, 2.25f);
+                Assert.Equal(2.25f, shader.Properties(0, null).Single(p => p.Name == "_F").Vector.x);
+
+                // Warm up the exact steady-state loop once (Tier0 JIT / dictionary tables), then
+                // verify 64 iterations allocate 0 bytes (no boxing of float/int/Vector4/Matrix4x4).
+                void WriteAll(int i)
+                {
+                    shader.SetFloat(floatId, i);
+                    shader.SetInt(intId, i);
+                    shader.SetBool(boolId, (i & 1) != 0);
+                    shader.SetVector(vecId, new Vector4(i, 1f, 2f, 3f));
+                    shader.SetMatrix(matId, m);
+                    shader.SetTexture(0, texId, tex);
+                    shader.SetConstantBuffer(cbId, buf, 0, 64);
+                }
+                WriteAll(0);
+                long before = System.GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 1; i <= 64; i++) WriteAll(i);
+                long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.Equal(0L, allocated);
+            }
+            finally
+            {
+                buf.Release();
+                Object.DestroyImmediate(tex);
+                Object.DestroyImmediate(shader);
+            }
+        }
     }
 }

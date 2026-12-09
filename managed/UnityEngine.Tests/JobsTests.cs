@@ -247,5 +247,60 @@ namespace UnityEngine.Tests
             asset.MarkDestroyed();
             Assert.Throws<ObjectDisposedException>(() => data[0]);
         }
+
+        struct EmptyJob : IJob
+        {
+            public void Execute() { }
+        }
+
+        [Fact]
+        public void ReclaimFinishedRecordsFreesCompletedChainsWithoutBreakingUnsyncedSafety()
+        {
+            // Drain any prior finished records to get a clean baseline.
+            Unbound.Runtime.Jobs.JobSystem.Flush();
+            Unbound.Runtime.Jobs.JobSystem.ReclaimFinishedRecords();
+            int baseline = Unbound.Runtime.Jobs.JobSystem.ActiveRecordCountForTests;
+
+            // 1. Containerless job + CombineDependencies + NativeArray.Dispose(writeJob) chain:
+            //    all should be reclaimed once finished without caller calling Complete().
+            var arr = new NativeArray<int>(8, Allocator.Persistent);
+            var hEmpty = new EmptyJob().Schedule();
+            var hWrite = new WriteJob { Data = arr }.Schedule();
+            var hCombined = JobHandle.CombineDependencies(hEmpty, hWrite);
+            var hDispose = arr.Dispose(hCombined);
+            Unbound.Runtime.Jobs.JobSystem.Flush();
+
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (!hDispose.IsCompleted && DateTime.UtcNow < deadline) Thread.Sleep(1);
+            Assert.True(hDispose.IsCompleted);
+
+            Unbound.Runtime.Jobs.JobSystem.ReclaimFinishedRecords();
+            Assert.Equal(baseline, Unbound.Runtime.Jobs.JobSystem.ActiveRecordCountForTests);
+
+            // 2. Control: an unsynced completed job that still guards a live NativeArray MUST NOT
+            //    be reclaimed — reading the container must still throw until Complete() is called.
+            var live = new NativeArray<int>(8, Allocator.TempJob);
+            try
+            {
+                var hLive = new WriteJob { Data = live }.Schedule();
+                Unbound.Runtime.Jobs.JobSystem.Flush();
+                deadline = DateTime.UtcNow.AddSeconds(10);
+                while (!hLive.IsCompleted && DateTime.UtcNow < deadline) Thread.Sleep(1);
+                Assert.True(hLive.IsCompleted);
+
+                Unbound.Runtime.Jobs.JobSystem.ReclaimFinishedRecords();
+                Assert.True(Unbound.Runtime.Jobs.JobSystem.ActiveRecordCountForTests > baseline);
+                Assert.Throws<InvalidOperationException>(() => live[0]);
+
+                hLive.Complete();
+                Assert.Equal(7, live[7]);
+                Unbound.Runtime.Jobs.JobSystem.ReclaimFinishedRecords();
+                Assert.Equal(baseline, Unbound.Runtime.Jobs.JobSystem.ActiveRecordCountForTests);
+            }
+            finally
+            {
+                if (live.IsCreated) live.Dispose();
+            }
+        }
     }
 }
