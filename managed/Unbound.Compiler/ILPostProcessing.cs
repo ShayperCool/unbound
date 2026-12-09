@@ -4,10 +4,13 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using Unity.CompilationPipeline.Common.Diagnostics;
 using Unity.CompilationPipeline.Common.ILPostProcessing;
 
@@ -40,6 +43,10 @@ public sealed class ILPostProcessing
     Configuration? _configuration;
     readonly object _lock = new();
     readonly ConcurrentDictionary<string, (long, long, string)> _fileHashes = new();
+
+    /// <summary>Whether the most recent <see cref="Unload"/> confirmed the collectible
+    /// <see cref="ProcessorContext"/> was reclaimed before returning.</summary>
+    public bool LastUnloadCollected { get; private set; } = true;
 
     /// <summary>The name rule of the Editor's build program: <c>Unity.*.CodeGen</c> or <c>Unity.*.Compiler</c>.</summary>
     public static bool IsPostProcessorAssembly(string name) =>
@@ -133,52 +140,99 @@ public sealed class ILPostProcessing
         });
         if (pending.IsEmpty) return;
 
+        var orderedPending = pending.ToList();
+        orderedPending.Sort((a, b) => string.CompareOrdinal(a.Spec.Name, b.Spec.Name));
+
         try
         {
-            ProcessPending(pending.ToList(), results, Configure(configurationKey, processorPaths, hints, processorSpecs.Select(s => s.Name).ToList()));
+            RunOnDedicatedThread(orderedPending, results, configurationKey, processorPaths, hints, processorSpecs.Select(s => s.Name).ToList());
         }
         finally
         {
-            // Outside the frame that used the processors, so nothing of theirs is still alive.
+            // Outside the frame and thread that used the processors, so neither the caller stack nor
+            // long-lived ThreadPool workers retain collectible ALC references during unload.
             Unload();
         }
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    void ProcessPending(List<(AssemblySpec Spec, string[] Refs, string OutputDll, string OutputPdb, string UnchangedMarker)> pending,
-        Dictionary<string, AssemblyResult> results, Configuration configuration)
+    /// <summary>Loads and executes the collectible IL post-processor context on a dedicated
+    /// short-lived thread that exits before <see cref="Unload"/> runs. Running collectible ALC
+    /// processors via <c>Parallel.ForEach</c> on ThreadPool workers leaves worker stacks/contextual
+    /// reflection holding the unloading context alive into subsequent collectible domain loads,
+    /// which corrupts CoreCLR type/MethodTable state on macOS arm64.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    void RunOnDedicatedThread(List<(AssemblySpec Spec, string[] Refs, string OutputDll, string OutputPdb, string UnchangedMarker)> pending,
+        Dictionary<string, AssemblyResult> results, string configurationKey, List<string> processorPaths, List<string> hints, List<string> processorNames)
     {
-        if (configuration.Processors.Count == 0) return;
-        System.Threading.Tasks.Parallel.ForEach(pending, item =>
+        ExceptionDispatchInfo? failure = null;
+        var worker = new Thread(() =>
         {
-            var result = results[item.Spec.Name];
             try
             {
-                Process(item.Spec, result, configuration, item.Refs, item.OutputDll, item.OutputPdb, item.UnchangedMarker);
+                var configuration = Configure(configurationKey, processorPaths, hints, processorNames);
+                if (configuration.Processors.Count == 0) return;
+                foreach (var item in pending)
+                {
+                    var result = results[item.Spec.Name];
+                    try
+                    {
+                        Process(item.Spec, result, configuration, item.Refs, item.OutputDll, item.OutputPdb, item.UnchangedMarker);
+                    }
+                    catch (Exception e)
+                    {
+                        result.Status = "failed";
+                        result.Dll = result.Pdb = null;
+                        result.Errors.Add(new DiagnosticInfo { Id = "UNBOUND0003", Message = $"IL post-processing failed: {e}" });
+                    }
+                }
             }
             catch (Exception e)
             {
-                result.Status = "failed";
-                result.Dll = result.Pdb = null;
-                result.Errors.Add(new DiagnosticInfo { Id = "UNBOUND0003", Message = $"IL post-processing failed: {e}" });
+                failure = ExceptionDispatchInfo.Capture(e);
             }
-        });
+        }, maxStackSize: 4 * 1024 * 1024)
+        {
+            IsBackground = true,
+            Name = "Unbound ILPP",
+        };
+        worker.Start();
+        worker.Join();
+        failure?.Throw();
     }
 
     /// <summary>Unloads the processors' context and waits until its assemblies are gone.</summary>
     void Unload()
     {
+        var weak = BeginUnload();
+        if (weak == null) return;
+        LastUnloadCollected = WaitForUnload(weak);
+    }
+
+    /// <summary>Runs in a non-inlined frame so no local or register holding the context stays on
+    /// <see cref="Unload"/>'s stack while <see cref="WaitForUnload"/> runs GC.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    WeakReference? BeginUnload()
+    {
         lock (_lock)
         {
-            if (_configuration?.Context == null) return;
+            if (_configuration?.Context == null) return null;
+            var weak = new WeakReference(_configuration.Context, trackResurrection: true);
             _configuration.Context.Unload();
             _configuration = null;
+            return weak;
         }
-        for (var i = 0; i < 3; i++)
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static bool WaitForUnload(WeakReference weak)
+    {
+        for (var i = 0; i < 10 && weak.IsAlive; i++)
         {
             GC.Collect();
             GC.WaitForPendingFinalizers();
+            GC.Collect();
         }
+        return !weak.IsAlive;
     }
 
     /// <summary>The compiler's output a result had before post-processing.</summary>
@@ -192,6 +246,7 @@ public sealed class ILPostProcessing
             _configuration?.Context?.Unload();
             var context = new ProcessorContext(hints);
             var configuration = new Configuration { Key = key, Context = context };
+            _configuration = configuration;
             using (context.EnterContextualReflection())
             {
                 foreach (var path in processorPaths)
@@ -213,7 +268,6 @@ public sealed class ILPostProcessing
                 }
             }
             configuration.Processors.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
-            _configuration = configuration;
             return configuration;
         }
     }

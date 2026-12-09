@@ -46,6 +46,10 @@ public sealed partial class CompilerService
     readonly ConcurrentDictionary<string, FileReference> _fileReferences = new();
     readonly object _lock = new();
 
+    /// <summary>Whether the most recent IL post-processing pass confirmed its collectible
+    /// <see cref="System.Runtime.Loader.AssemblyLoadContext"/> was reclaimed before returning.</summary>
+    public bool LastIlppUnloadCollected => _ilpp.LastUnloadCollected;
+
     sealed class AssemblyState
     {
         public CSharpParseOptions? ParseOptions;
