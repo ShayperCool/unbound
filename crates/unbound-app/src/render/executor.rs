@@ -497,6 +497,9 @@ struct FastBufferBindGroup {
     buffer_group_epoch: u64,
     pending_batch: u64,
     last_frame: u64,
+    /// True when no slot used `empty_storage`, or all missing slots have already emitted their
+    /// `warn_once` diagnostic (not suppressed by `unread`).
+    missing_warned: bool,
     bound_handles: Vec<u64>,
     bg: wgpu::BindGroup,
 }
@@ -1419,33 +1422,47 @@ impl ArgsCopy {
     fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
         // Indexed: index count, instance count, first index, base vertex, start instance (20 B);
         // non-indexed: vertex count, instance count, first vertex, start instance (16 B).
+        // `IndirectArgsPool::clear_used_ranges` zeroes every allocated slot once at the start of
+        // the encoder, so trailing zeroed words (`start_instance` and, right before it,
+        // `first_vertex` / `base_vertex`) only need to be omitted from the copy length.
         let size = if self.indexed { INDIRECT_ARGS_SLOT } else { 16 };
         let counts = size - INDIRECT_START_INSTANCE_SIZE;
-        let copy_len = if self.zero_start_instance {
-            counts
-        } else {
-            size
-        };
-        encoder.copy_buffer_to_buffer(
-            &self.source,
-            self.source_offset,
-            &self.destination,
-            self.destination_offset,
-            copy_len,
-        );
         if self.zero_start_instance {
-            encoder.clear_buffer(
+            let copy_len = if self.zero_first_vertex {
+                counts - INDIRECT_FIRST_VERTEX_SIZE
+            } else {
+                counts
+            };
+            encoder.copy_buffer_to_buffer(
+                &self.source,
+                self.source_offset,
+                &self.destination,
+                self.destination_offset,
+                copy_len,
+            );
+        } else if self.zero_first_vertex {
+            let prefix = counts - INDIRECT_FIRST_VERTEX_SIZE;
+            encoder.copy_buffer_to_buffer(
+                &self.source,
+                self.source_offset,
+                &self.destination,
+                self.destination_offset,
+                prefix,
+            );
+            encoder.copy_buffer_to_buffer(
+                &self.source,
+                self.source_offset + counts,
                 &self.destination,
                 self.destination_offset + counts,
-                Some(INDIRECT_START_INSTANCE_SIZE),
+                INDIRECT_START_INSTANCE_SIZE,
             );
-        }
-        if self.zero_first_vertex {
-            // The base vertex (indexed) or start vertex is the word before the start instance.
-            encoder.clear_buffer(
+        } else {
+            encoder.copy_buffer_to_buffer(
+                &self.source,
+                self.source_offset,
                 &self.destination,
-                self.destination_offset + counts - INDIRECT_FIRST_VERTEX_SIZE,
-                Some(INDIRECT_FIRST_VERTEX_SIZE),
+                self.destination_offset,
+                size,
             );
         }
     }
@@ -1474,12 +1491,21 @@ const INDIRECT_START_INSTANCE_SIZE: u64 = 4;
 /// One slot of [`IndirectArgsPool`]: the indexed arguments' 20 bytes (the others use 16).
 const INDIRECT_ARGS_SLOT: u64 = 20;
 
+/// Key deduplicating sanitized indirect draw argument copies within a single submission.
+type IndirectArgsCacheKey = (u64, u64, u64, bool, bool, bool);
+
 /// The arguments buffer every indirect draw of a submission draws from, one slot each, grown by
 /// doubling; slots are reused by the next submission, which the queue runs after this one.
 #[derive(Default)]
 struct IndirectArgsPool {
     buffer: Option<wgpu::Buffer>,
     used: u64,
+    /// Smaller buffers outgrown earlier in the same submission whose used prefix still needs
+    /// bulk zeroing before their `ArgsCopy`s run.
+    retired_to_zero: Vec<(wgpu::Buffer, u64)>,
+    /// Per-submission cache from `(args_handle, revision, offset, indexed, zero_first_vertex,
+    /// zero_start_instance)` to the already-scheduled sanitized `(buffer, offset)`.
+    cache: HashMap<IndirectArgsCacheKey, (wgpu::Buffer, u64)>,
 }
 
 impl IndirectArgsPool {
@@ -1491,6 +1517,12 @@ impl IndirectArgsPool {
             .as_ref()
             .is_none_or(|b| b.size() < offset + INDIRECT_ARGS_SLOT)
         {
+            if let Some(old) = self.buffer.take()
+                && self.used > 0
+            {
+                self.retired_to_zero
+                    .push((old, self.used * INDIRECT_ARGS_SLOT));
+            }
             // Draws planned before keep the smaller buffer they copied into.
             let slots = (self.used + 1).next_power_of_two().max(64);
             self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -1504,6 +1536,27 @@ impl IndirectArgsPool {
         let offset = self.used * INDIRECT_ARGS_SLOT;
         self.used += 1;
         (self.buffer.clone().unwrap(), offset)
+    }
+
+    /// Zeroes every slot allocated during this submission once at encoder start so individual
+    /// `ArgsCopy`s never emit per-draw `clear_buffer` blits.
+    fn clear_used_ranges(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        for (buf, bytes) in self.retired_to_zero.drain(..) {
+            if bytes > 0 {
+                encoder.clear_buffer(&buf, 0, Some(bytes));
+            }
+        }
+        if self.used > 0
+            && let Some(buf) = &self.buffer
+        {
+            encoder.clear_buffer(buf, 0, Some(self.used * INDIRECT_ARGS_SLOT));
+        }
+    }
+
+    fn reset(&mut self) {
+        self.used = 0;
+        self.retired_to_zero.clear();
+        self.cache.clear();
     }
 }
 
@@ -1538,6 +1591,9 @@ struct Pass {
     /// its color (the frame's first use of the screen).
     seed: Option<wgpu::Texture>,
     color_load: wgpu::LoadOp<wgpu::Color>,
+    /// Per-attachment load ops for `target.extra` when a preceding clear-only pass was folded
+    /// into one or more MRT attachments; empty means every extra attachment shares `color_load`.
+    extra_color_loads: Vec<wgpu::LoadOp<wgpu::Color>>,
     /// Depth and stencil clear values; `None` loads them.
     depth_clear: Option<(f32, u32)>,
     items: Vec<PassItem>,
@@ -1794,11 +1850,7 @@ pub struct UnityRenderer {
     /// How many ops this executor has encoded: with the passes not encoded yet, the position
     /// that marks where drawing into the depth target started across mid-frame submissions.
     encoded_ops: usize,
-    /// Whether the dispatch being planned samples the depth target's depth copy (a depth-only
-    /// render texture read through a float slot), which must be brought up to date before it.
-    dispatch_reads_depth_target: bool,
-    /// Depth copies the dispatch being planned made four-channel (`fill_depth_copy`): copied
-    /// right before it.
+    /// Depth copies the dispatch being planned needs updated before it.
     dispatch_fills: Vec<u64>,
     /// [`Self::repack_texture`]'s textures and views, oldest first, with last-used frame.
     repack_textures: Vec<(RepackTexture, u64)>,
@@ -1865,8 +1917,9 @@ pub struct UnityRenderer {
     /// retired after idle frames.
     program_texture_groups: hashbrown::HashMap<TextureGroupKey, (u64, wgpu::BindGroup)>,
     /// Cached program storage-buffer bind groups (group 3), keyed by program and resolved buffer
-    /// handles; evicted on buffer release/recreation and retired after idle frames.
-    program_buffer_groups: hashbrown::HashMap<BufferGroupKey, (u64, wgpu::BindGroup)>,
+    /// handles; value is `(last_frame, missing_warned, bind_group)`. Evicted on buffer
+    /// release/recreation and retired after idle frames.
+    program_buffer_groups: hashbrown::HashMap<BufferGroupKey, (u64, bool, wgpu::BindGroup)>,
     /// Per-program fast storage-buffer bind group cache for read-only programs without overrides.
     fast_buffer_bgs: rustc_hash::FxHashMap<u32, FastBufferBindGroup>,
     /// Monotonic epoch bumped whenever any buffer is released or recreated.
@@ -2065,7 +2118,6 @@ impl UnityRenderer {
             depth_default: [None, None],
             depth_target: None,
             encoded_ops: 0,
-            dispatch_reads_depth_target: false,
             dispatch_fills: Vec::new(),
             repack_textures: Vec::new(),
             framebuffer_resolve_layout: None,
@@ -2468,8 +2520,6 @@ impl UnityRenderer {
         }
         let mut passes = std::mem::take(&mut self.deferred_passes);
         self.deferred_open = false;
-        let depth_mark = self.deferred_depth_mark;
-        self.copy_depth(&mut passes, depth_mark);
         self.process_packed(&mut passes);
         self.encode(passes);
         self.reset_pending_batch();
@@ -3265,6 +3315,7 @@ impl UnityRenderer {
             && let Some(fast) = self.fast_buffer_bgs.get_mut(&id)
             && fast.global_buffers_revision == self.global_buffers_revision
             && fast.buffer_group_epoch == self.buffer_group_epoch
+            && (fast.missing_warned || unread.is_some())
         {
             fast.last_frame = self.frame_number;
             if fast.pending_batch != self.batch_id {
@@ -3422,19 +3473,37 @@ impl UnityRenderer {
             }
         }
 
-        let can_fast_cache = !any_missing
-            && !any_writable
+        let can_fast_cache = !any_writable
             && !has_buf_override
             && !mat_has_buffer_props
             && program.storage_textures.is_empty();
-        if !any_missing {
+        {
             let lookup = BufferGroupLookup {
                 program: id,
                 slots: &self.buffer_slot_scratch,
             };
-            if let Some((last_frame, group)) = self.program_buffer_groups.get_mut(&lookup) {
+            if let Some((last_frame, missing_warned, group)) =
+                self.program_buffer_groups.get_mut(&lookup)
+            {
                 *last_frame = self.frame_number;
+                let needs_warn = any_missing && !*missing_warned && unread.is_none();
                 let group = group.clone();
+                let mut now_warned = *missing_warned;
+                if needs_warn {
+                    *missing_warned = true;
+                    now_warned = true;
+                    for (k, b) in program.buffers.iter().enumerate() {
+                        let slot = self.buffer_slot_scratch[k];
+                        if !slot.counter && slot.handle == 0 {
+                            let name = &b.name;
+                            self.warn_once(format!("drawbuf{shader}{name}"), || {
+                                format!(
+                                    "shader `{shader}` reads buffer `{name}`, which nothing set: it reads zeros"
+                                )
+                            });
+                        }
+                    }
+                }
                 if can_fast_cache {
                     let mut bound_handles: Vec<u64> = self
                         .buffer_slot_scratch
@@ -3450,6 +3519,7 @@ impl UnityRenderer {
                             buffer_group_epoch: self.buffer_group_epoch,
                             pending_batch: self.batch_id,
                             last_frame: self.frame_number,
+                            missing_warned: now_warned,
                             bound_handles,
                             bg: group.clone(),
                         },
@@ -3505,8 +3575,10 @@ impl UnityRenderer {
             layout: self.compiled.buffer_layout(id).ok_or(())?,
             entries: &entries,
         });
+        let mut suppressed_warning = false;
         for name in missing {
             if unread == Some(name.as_ref()) {
+                suppressed_warning = true;
                 continue;
             }
             self.warn_once(format!("drawbuf{shader}{name}"), || {
@@ -3515,35 +3587,35 @@ impl UnityRenderer {
                 )
             });
         }
+        let missing_warned = !suppressed_warning;
 
-        if !any_missing {
-            if can_fast_cache {
-                let mut bound_handles: Vec<u64> = slot_keys
-                    .iter()
-                    .filter_map(|s| (s.handle != 0 && !s.texture).then_some(s.handle))
-                    .collect();
-                bound_handles.sort_unstable();
-                bound_handles.dedup();
-                self.fast_buffer_bgs.insert(
-                    id,
-                    FastBufferBindGroup {
-                        global_buffers_revision: self.global_buffers_revision,
-                        buffer_group_epoch: self.buffer_group_epoch,
-                        pending_batch: self.batch_id,
-                        last_frame: self.frame_number,
-                        bound_handles,
-                        bg: group.clone(),
-                    },
-                );
-            }
-            self.program_buffer_groups.insert(
-                BufferGroupKey {
-                    program: id,
-                    slots: slot_keys,
+        if can_fast_cache {
+            let mut bound_handles: Vec<u64> = slot_keys
+                .iter()
+                .filter_map(|s| (s.handle != 0 && !s.texture).then_some(s.handle))
+                .collect();
+            bound_handles.sort_unstable();
+            bound_handles.dedup();
+            self.fast_buffer_bgs.insert(
+                id,
+                FastBufferBindGroup {
+                    global_buffers_revision: self.global_buffers_revision,
+                    buffer_group_epoch: self.buffer_group_epoch,
+                    pending_batch: self.batch_id,
+                    last_frame: self.frame_number,
+                    missing_warned,
+                    bound_handles,
+                    bg: group.clone(),
                 },
-                (self.frame_number, group.clone()),
             );
         }
+        self.program_buffer_groups.insert(
+            BufferGroupKey {
+                program: id,
+                slots: slot_keys,
+            },
+            (self.frame_number, missing_warned, group.clone()),
+        );
         Ok(Some(group))
     }
 
@@ -4167,17 +4239,36 @@ impl UnityRenderer {
         self.encoded_ops + passes.len()
     }
 
-    /// Queues the copy of the depth target's depth into its color copy, when ops since the
-    /// position `mark` drew into it (including ops already submitted mid-frame).
-    fn copy_depth(&mut self, passes: &mut Vec<Op>, mark: usize) {
-        let Some(handle) = self.depth_target else {
-            return;
-        };
-        if self.op_position(passes) <= mark {
-            return;
+    /// Marks texture `handle`'s float depth copy stale after its hardware depth buffer is written
+    /// or cleared so the next float reader updates `depth_copy` lazily right before sampling.
+    fn mark_depth_dirty(&mut self, handle: u64) {
+        if let Some(t) = self.textures.get_mut(&handle) {
+            t.depth_copy_dirty = true;
         }
-        if let Some(copy) = self.depth_copy_op(handle) {
+    }
+
+    /// Marks the currently bound depth attachment's depth copy stale (when a non-screen render
+    /// texture owns the current target's depth buffer).
+    fn mark_current_depth_dirty(&mut self) {
+        let (color, depth) = self.target_handles;
+        if let Some(handle) = depth_owner(color, depth) {
+            self.mark_depth_dirty(handle);
+        }
+    }
+
+    /// Emits an `Op::DepthCopy` for `handle` if its hardware depth buffer has changed since the
+    /// last copy into `depth_copy`, then marks it clean.
+    fn flush_depth_copy_if_dirty(&mut self, handle: u64, passes: &mut Vec<Op>) {
+        if self
+            .textures
+            .get(&handle)
+            .is_some_and(|t| t.depth_copy_dirty)
+            && let Some(copy) = self.depth_copy_op(handle)
+        {
             passes.push(Op::DepthCopy(copy));
+            if let Some(t) = self.textures.get_mut(&handle) {
+                t.depth_copy_dirty = false;
+            }
         }
     }
 
@@ -4246,6 +4337,11 @@ impl UnityRenderer {
         if let Some(copy) = &t.depth_copy
             && (!filled || resources::filled_depth_copy(copy.texture().format()))
         {
+            let dirty = t.depth_copy_dirty;
+            self.depth_reads
+                .entry(handle)
+                .and_modify(|needed| *needed |= dirty)
+                .or_insert(dirty);
             return false;
         }
         let Some(depth_format) = t.depth_format() else {
@@ -4261,6 +4357,7 @@ impl UnityRenderer {
         };
         let t = self.textures.get_mut(&handle).unwrap();
         t.depth_copy = Some(view);
+        t.depth_copy_dirty = true;
         t.generation = generation;
         t.bind_groups = [None, None];
         self.evict_texture_groups(handle);
@@ -4299,10 +4396,11 @@ impl UnityRenderer {
         };
         if let Some(view) = &t.depth_copy {
             let view = view.clone();
+            let needed = t.depth_copy_dirty;
             self.depth_reads
                 .entry(handle)
-                .and_modify(|needed| *needed |= current)
-                .or_insert(current);
+                .and_modify(|flag| *flag |= needed)
+                .or_insert(needed);
             return Some(view);
         }
         let (width, height) = (t.width, t.height);
@@ -4319,6 +4417,7 @@ impl UnityRenderer {
         let generation = self.generation;
         let t = self.textures.get_mut(&handle).unwrap();
         t.depth_copy = Some(view.clone());
+        t.depth_copy_dirty = true;
         t.generation = generation;
         t.bind_groups = [None, None];
         self.evict_texture_groups(handle);
@@ -5635,6 +5734,7 @@ impl UnityRenderer {
             target,
             seed: None,
             color_load: wgpu::LoadOp::Load,
+            extra_color_loads: Vec::new(),
             depth_clear: None,
             items: self.pass_item_pool.pop_front().unwrap_or_default(),
             args: Vec::new(),
@@ -5751,7 +5851,6 @@ impl UnityRenderer {
                             self.flush_ops(&mut passes, &mut open, &mut depth_mark);
                         } else if !passes.is_empty() {
                             self.sync_msaa_targets(None, &mut passes);
-                            self.copy_depth(&mut passes, depth_mark);
                             self.process_packed(&mut passes);
                             depth_mark = self.op_position(&passes);
                         }
@@ -5787,7 +5886,7 @@ impl UnityRenderer {
                         self.program_texture_groups
                             .retain(|_, (last, _)| *last >= cutoff);
                         self.program_buffer_groups
-                            .retain(|_, (last, _)| *last >= cutoff);
+                            .retain(|_, (last, _, _)| *last >= cutoff);
                         self.fast_buffer_bgs
                             .retain(|_, entry| entry.last_frame >= cutoff);
                         if self.frame_number % 60 == 0 {
@@ -5868,6 +5967,7 @@ impl UnityRenderer {
                         if texture == destination {
                             if let Some(depth) = self.native_depth_resolve(texture) {
                                 passes.push(Op::DepthBlit(depth));
+                                self.mark_depth_dirty(texture);
                             }
                             if let Some(copies) = self.resolve_msaa(texture) {
                                 passes.extend(copies.map(Op::Copy));
@@ -5956,7 +6056,9 @@ impl UnityRenderer {
                     }
                     Command::Plugin(call) => {
                         // The plugin sees everything before it drawn, and draws before what follows.
-                        self.copy_depth(&mut passes, depth_mark);
+                        if let Some(h) = self.depth_target {
+                            self.flush_depth_copy_if_dirty(h, &mut passes);
+                        }
                         // A Metal plugin's encoder over the screen is a use of it: the frame's screen
                         // starts there, as at a pass's first use.
                         #[cfg(target_os = "macos")]
@@ -5976,6 +6078,7 @@ impl UnityRenderer {
                         // care where it runs runs inside it on the Vulkan device.
                         self.plugin_pass_open |= open;
                         self.run_plugin(call);
+                        self.mark_current_depth_dirty();
                         open = false;
                         // What the callback drew into a multisampled target's samples reaches the
                         // resolved image through a pass that draws nothing.
@@ -5993,7 +6096,6 @@ impl UnityRenderer {
                         // A packed level is packed before its mips are made from it.
                         self.process_packed(&mut passes);
                         self.process_mips(&mut passes);
-                        self.copy_depth(&mut passes, depth_mark);
                         self.depth_target = None;
                         if !self.screen_touched {
                             // Nothing drew on the screen: keep the previous frame when one exists
@@ -6022,9 +6124,8 @@ impl UnityRenderer {
                             self.plugin_target_drawn = false;
                             self.plugin_redirect = Default::default();
                         }
-                        self.copy_depth(&mut passes, depth_mark);
                         // The texture whose depth buffer is attached (the color's own, or another's:
-                        // a G-buffer's) is copied where shaders sample it when it has a depth copy.
+                        // a G-buffer's) is tracked so plugins can flush its depth copy when needed.
                         self.depth_target = depth_owner(color, depth).filter(|h| {
                             self.textures.get(h).is_some_and(|t| t.depth_copy.is_some())
                         });
@@ -6425,6 +6526,9 @@ impl UnityRenderer {
                         };
                         let clear_depth =
                             flags & (commands::clear::DEPTH | commands::clear::STENCIL) != 0;
+                        if target.depth.is_some() && flags & commands::clear::DEPTH != 0 {
+                            self.mark_current_depth_dirty();
+                        }
                         let viewport = self.state.viewport;
                         let full = viewport[0] <= 0.0
                             && viewport[1] <= 0.0
@@ -6731,19 +6835,28 @@ impl UnityRenderer {
                                 }
                             }
                         }
-                        // Depth elements the draw samples whose copies lag (made just now, or the
-                        // current target's): copied here, between what was drawn and this draw.
+                        // Depth elements the draw samples whose copies lag (made just now or
+                        // written since the last copy): copied here, right before this draw.
                         if !self.depth_reads.is_empty() {
                             let mut reads = std::mem::take(&mut self.depth_reads);
                             for (texture, now) in reads.drain() {
                                 if let Some(resolve) = self.native_depth_resolve(texture) {
                                     open = false;
                                     passes.push(Op::DepthBlit(resolve));
+                                    self.mark_depth_dirty(texture);
                                 }
-                                if now {
+                                if now
+                                    || self
+                                        .textures
+                                        .get(&texture)
+                                        .is_some_and(|t| t.depth_copy_dirty)
+                                {
                                     if let Some(copy) = self.depth_copy_op(texture) {
                                         open = false;
                                         passes.push(Op::DepthCopy(copy));
+                                        if let Some(t) = self.textures.get_mut(&texture) {
+                                            t.depth_copy_dirty = false;
+                                        }
                                     }
                                 }
                             }
@@ -6798,29 +6911,52 @@ impl UnityRenderer {
                                     // caller's buffer (every GPU buffer carries INDIRECT usage).
                                     buffer = Some(source);
                                 } else {
-                                    let (destination, at) = self.indirect_args.slot(&self.device);
-                                    let copy = ArgsCopy {
-                                        source,
-                                        source_offset: draw_offset,
-                                        destination: destination.clone(),
-                                        destination_offset: at,
+                                    let args_rev =
+                                        self.buffers.get(&args).map_or(0, |b| b.revision);
+                                    let cache_key = (
+                                        args,
+                                        args_rev,
+                                        draw_offset,
                                         indexed,
                                         zero_first_vertex,
                                         zero_start_instance,
-                                    };
-                                    // Hoisted before the open pass unless a draw in it could have
-                                    // written the arguments; then the pass ends here.
-                                    match passes.last_mut() {
-                                        Some(Op::Pass(pass)) if open && !pass.writes_buffers => {
-                                            pass.args.push(copy)
+                                    );
+                                    if let Some((cached_buf, cached_off)) =
+                                        self.indirect_args.cache.get(&cache_key).cloned()
+                                    {
+                                        buffer = Some(cached_buf);
+                                        draw_offset = cached_off;
+                                    } else {
+                                        let (destination, at) =
+                                            self.indirect_args.slot(&self.device);
+                                        self.indirect_args
+                                            .cache
+                                            .insert(cache_key, (destination.clone(), at));
+                                        let copy = ArgsCopy {
+                                            source,
+                                            source_offset: draw_offset,
+                                            destination: destination.clone(),
+                                            destination_offset: at,
+                                            indexed,
+                                            zero_first_vertex,
+                                            zero_start_instance,
+                                        };
+                                        // Hoisted before the open pass unless a draw in it could
+                                        // have written the arguments; then the pass ends here.
+                                        match passes.last_mut() {
+                                            Some(Op::Pass(pass))
+                                                if open && !pass.writes_buffers =>
+                                            {
+                                                pass.args.push(copy)
+                                            }
+                                            _ => {
+                                                open = false;
+                                                passes.push(Op::IndirectArgs(copy));
+                                            }
                                         }
-                                        _ => {
-                                            open = false;
-                                            passes.push(Op::IndirectArgs(copy));
-                                        }
+                                        buffer = Some(destination);
+                                        draw_offset = at;
                                     }
-                                    buffer = Some(destination);
-                                    draw_offset = at;
                                 }
                             }
                             for p in &mut planned {
@@ -6937,6 +7073,9 @@ impl UnityRenderer {
                                         }
                                     }
                                     self.mark_msaa_written_if_needed(&target);
+                                    if target.depth.is_some() {
+                                        self.mark_current_depth_dirty();
+                                    }
                                     draws += 1;
                                     let writes = self
                                         .compiled
@@ -7002,26 +7141,16 @@ impl UnityRenderer {
                     Command::Dispatch(d) => {
                         self.process_packed(&mut passes);
                         open = false;
-                        self.dispatch_reads_depth_target = false;
                         let planned = self.plan_dispatch(
                             d,
                             batch.names(d.keywords),
                             batch.properties(d.properties),
                         );
                         for texture in std::mem::take(&mut self.dispatch_fills) {
-                            if let Some(copy) = self.depth_copy_op(texture) {
-                                passes.push(Op::DepthCopy(copy));
-                            }
+                            self.flush_depth_copy_if_dirty(texture, &mut passes);
                         }
                         if let Some(op) = planned {
-                            // A kernel sampling the depth being drawn reads what was drawn before it.
-                            if self.dispatch_reads_depth_target {
-                                self.copy_depth(&mut passes, depth_mark);
-                                passes.push(op);
-                                depth_mark = self.op_position(&passes);
-                            } else {
-                                passes.push(op);
-                            }
+                            passes.push(op);
                         }
                     }
                     &Command::CopyBuffer {
@@ -7123,10 +7252,8 @@ impl UnityRenderer {
                                 .get(&destination)
                                 .is_some_and(|t| t.depth_only);
                             passes.push(Op::Copy(copy));
-                            if copied_depth
-                                && let Some(depth_copy) = self.depth_copy_op(destination)
-                            {
-                                passes.push(Op::DepthCopy(depth_copy));
+                            if copied_depth {
+                                self.mark_depth_dirty(destination);
                             }
                         }
                     }
@@ -7160,15 +7287,11 @@ impl UnityRenderer {
                         self.mark_pending_texture(source);
                         self.mark_pending_texture(destination);
                         open = false;
-                        self.copy_depth(&mut passes, depth_mark);
-                        depth_mark = self.op_position(&passes);
                         self.prepare_screen_copy(source, destination, &mut passes);
                         if let Some(blit) = self.plan_depth_blit(source, destination) {
                             passes.push(Op::DepthBlit(blit));
-                            // What sampling the destination's depth element reads follows.
-                            if let Some(copy) = self.depth_copy_op(destination) {
-                                passes.push(Op::DepthCopy(copy));
-                            }
+                            // What sampling the destination's depth element reads follows lazily.
+                            self.mark_depth_dirty(destination);
                         }
                     }
                 }
@@ -7198,8 +7321,6 @@ impl UnityRenderer {
                 self.deferred_depth_mark = depth_mark;
                 return true;
             }
-            // A depth-only target still being drawn: read back before the next submission.
-            self.copy_depth(&mut passes, depth_mark);
             self.process_packed(&mut passes);
             closed_in_encode = self.encode_frame(std::mem::take(&mut passes), end_frames_seen > 0);
             self.reset_pending_batch();
@@ -8922,7 +9043,6 @@ impl UnityRenderer {
         if ops.is_empty() && self.pre_stage_copies.is_empty() {
             return false;
         }
-        self.copy_depth(ops, *depth_mark);
         self.process_packed(ops);
         self.encode(std::mem::take(ops));
         self.reset_pending_batch();
@@ -9506,6 +9626,152 @@ impl UnityRenderer {
         }
     }
 
+    /// Folds consecutive empty clear-only render passes into the immediately following draw pass
+    /// when that pass binds the same color/depth attachments (avoiding standalone clear-store +
+    /// reload DRAM round-trips on tile-based GPUs, including multi-RT G-buffer clear runs).
+    /// Never reorders a clear past any draw pass, non-pass op, or kept clear targeting the same
+    /// attachment.
+    fn coalesce_empty_clear_passes(passes: &mut Vec<Op>) {
+        let len = passes.len();
+        if len < 2 {
+            return;
+        }
+        let is_foldable_clear = |op: &Op| match op {
+            Op::Pass(p) => {
+                p.items.is_empty()
+                    && p.args.is_empty()
+                    && p.windows.is_empty()
+                    && p.seed.is_none()
+                    && p.target.extra.is_empty()
+                    && p.target.resolve.is_none()
+                    && p.target.native_packed == wgpu::MetalPackedFormat::None
+                    && (matches!(p.color_load, wgpu::LoadOp::Clear(_)) || p.depth_clear.is_some())
+            }
+            _ => false,
+        };
+        let mut drop_mask = vec![false; len];
+        let mut i = 0;
+        while i < len {
+            if !is_foldable_clear(&passes[i]) {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            let mut j = i + 1;
+            while j < len && is_foldable_clear(&passes[j]) {
+                j += 1;
+            }
+            if j < len
+                && matches!(
+                    &passes[j],
+                    Op::Pass(next)
+                        if next.seed.is_none()
+                            && next.target.native_packed == wgpu::MetalPackedFormat::None
+                            && next
+                                .target
+                                .extra
+                                .iter()
+                                .all(|e| e.native_packed == wgpu::MetalPackedFormat::None)
+                )
+            {
+                let (prefix, tail) = passes.split_at_mut(j);
+                let Op::Pass(next) = &mut tail[0] else {
+                    unreachable!();
+                };
+                let mut blocked_colors: Vec<(&wgpu::TextureView, Option<u32>)> = Vec::new();
+                let mut blocked_depths: Vec<&wgpu::TextureView> = Vec::new();
+                for idx in (run_start..j).rev() {
+                    let Op::Pass(p) = &prefix[idx] else {
+                        continue;
+                    };
+                    let clears_color = matches!(p.color_load, wgpu::LoadOp::Clear(_));
+                    let clears_depth = p.depth_clear.is_some();
+
+                    let color_blocked = clears_color
+                        && p.target
+                            .color
+                            .as_ref()
+                            .is_some_and(|pv| blocked_colors.contains(&(pv, p.target.depth_slice)));
+                    let depth_blocked = clears_depth
+                        && p.target
+                            .depth
+                            .as_ref()
+                            .is_some_and(|dv| blocked_depths.contains(&dv));
+
+                    let color_slot = if clears_color && !color_blocked {
+                        p.target.color.as_ref().and_then(|pv| {
+                            if next.target.color.as_ref() == Some(pv)
+                                && next.target.depth_slice == p.target.depth_slice
+                            {
+                                Some(0usize)
+                            } else {
+                                next.target
+                                    .extra
+                                    .iter()
+                                    .position(|e| {
+                                        &e.color == pv && e.depth_slice == p.target.depth_slice
+                                    })
+                                    .map(|k| k + 1)
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let can_fold_color = !clears_color || color_slot.is_some();
+                    let can_fold_depth = !clears_depth
+                        || (!depth_blocked
+                            && p.target.depth.is_some()
+                            && next.target.depth == p.target.depth);
+
+                    if can_fold_color && can_fold_depth {
+                        if let Some(slot) = color_slot {
+                            if slot == 0 {
+                                if !next.target.extra.is_empty()
+                                    && next.extra_color_loads.is_empty()
+                                {
+                                    next.extra_color_loads =
+                                        vec![next.color_load; next.target.extra.len()];
+                                }
+                                if matches!(next.color_load, wgpu::LoadOp::Load) {
+                                    next.color_load = p.color_load;
+                                }
+                            } else {
+                                let extra_idx = slot - 1;
+                                if next.extra_color_loads.is_empty() {
+                                    next.extra_color_loads =
+                                        vec![next.color_load; next.target.extra.len()];
+                                }
+                                if matches!(next.extra_color_loads[extra_idx], wgpu::LoadOp::Load) {
+                                    next.extra_color_loads[extra_idx] = p.color_load;
+                                }
+                            }
+                        }
+                        if clears_depth && next.depth_clear.is_none() {
+                            next.depth_clear = p.depth_clear;
+                        }
+                        drop_mask[idx] = true;
+                    } else {
+                        if clears_color && let Some(pv) = p.target.color.as_ref() {
+                            blocked_colors.push((pv, p.target.depth_slice));
+                        }
+                        if clears_depth && let Some(dv) = p.target.depth.as_ref() {
+                            blocked_depths.push(dv);
+                        }
+                    }
+                }
+            }
+            i = j;
+        }
+        if drop_mask.iter().any(|&d| d) {
+            let mut idx = 0;
+            passes.retain(|_| {
+                let keep = !drop_mask[idx];
+                idx += 1;
+                keep
+            });
+        }
+    }
+
     /// Uploads the planned uniforms and staged writes through [`StagingRing`], encodes the passes
     /// into a single `CommandEncoder`, and submits once.
     fn encode(&mut self, passes: Vec<Op>) {
@@ -9533,6 +9799,7 @@ impl UnityRenderer {
             self.recycle_passes_scratch(passes);
             return false;
         }
+        Self::coalesce_empty_clear_passes(&mut passes);
         self.encoded_ops += passes.len();
         let device = self.device.clone();
         const _: () = assert!(size_of::<DrawUniform>() == DRAW_SLOT as usize);
@@ -9715,6 +9982,7 @@ impl UnityRenderer {
         if let Some(timing) = self.vulkan_timing.as_mut() {
             timing.begin_encoder(&mut encoder);
         }
+        self.indirect_args.clear_used_ranges(&mut encoder);
         if let Some(upload) = compiled_upload.as_ref()
             && let Some(dst_buf) = compiled_buffer.as_ref()
         {
@@ -10014,40 +10282,43 @@ impl UnityRenderer {
             // store the clear color's bits or truncate floats as their device does, packed ones
             // round it as their device does).
             let conventions = self.conventions;
-            let load = |format, alpha_one, packed, native_packed, level| match pass.color_load {
-                wgpu::LoadOp::Clear(mut c) => {
-                    if alpha_one {
-                        c.a = 1.0;
-                    }
-                    let c = if native_packed != wgpu::MetalPackedFormat::None {
-                        c
-                    } else {
-                        let c = resources::unorm8_clear_color(format, c);
-                        let [r, g, b, a] = packed_clear(
-                            conventions,
-                            packed,
-                            level,
-                            [c.r as f32, c.g as f32, c.b as f32, c.a as f32],
-                        );
-                        if packed == 0 {
-                            c
-                        } else {
-                            wgpu::Color {
-                                r: r as f64,
-                                g: g as f64,
-                                b: b as f64,
-                                a: a as f64,
+            let load =
+                |op: wgpu::LoadOp<wgpu::Color>, format, alpha_one, packed, native_packed, level| {
+                    match op {
+                        wgpu::LoadOp::Clear(mut c) => {
+                            if alpha_one {
+                                c.a = 1.0;
                             }
+                            let c = if native_packed != wgpu::MetalPackedFormat::None {
+                                c
+                            } else {
+                                let c = resources::unorm8_clear_color(format, c);
+                                let [r, g, b, a] = packed_clear(
+                                    conventions,
+                                    packed,
+                                    level,
+                                    [c.r as f32, c.g as f32, c.b as f32, c.a as f32],
+                                );
+                                if packed == 0 {
+                                    c
+                                } else {
+                                    wgpu::Color {
+                                        r: r as f64,
+                                        g: g as f64,
+                                        b: b as f64,
+                                        a: a as f64,
+                                    }
+                                }
+                            };
+                            wgpu::LoadOp::Clear(resources::integer_clear_with_mode(
+                                format,
+                                c,
+                                conventions.integer_clear_truncates_float,
+                            ))
                         }
-                    };
-                    wgpu::LoadOp::Clear(resources::integer_clear_with_mode(
-                        format,
-                        c,
-                        conventions.integer_clear_truncates_float,
-                    ))
-                }
-                load => load,
-            };
+                        load => load,
+                    }
+                };
             let colors: Vec<_> = pass
                 .target
                 .color
@@ -10060,6 +10331,7 @@ impl UnityRenderer {
                         resolve_target: pass.target.resolve.as_ref(),
                         ops: wgpu::Operations {
                             load: load(
+                                pass.color_load,
                                 format,
                                 pass.target.alpha_one,
                                 pass.target.packed,
@@ -10071,13 +10343,19 @@ impl UnityRenderer {
                     })
                 })
                 .into_iter()
-                .chain(pass.target.extra.iter().map(|e| {
+                .chain(pass.target.extra.iter().enumerate().map(|(idx, e)| {
+                    let op = pass
+                        .extra_color_loads
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(pass.color_load);
                     Some(wgpu::RenderPassColorAttachment {
                         view: &e.color,
                         depth_slice: e.depth_slice,
                         resolve_target: e.resolve.as_ref(),
                         ops: wgpu::Operations {
                             load: load(
+                                op,
                                 e.format,
                                 e.alpha_one,
                                 e.packed,
@@ -10363,7 +10641,7 @@ impl UnityRenderer {
                 .arm_submitted(submitted_readbacks, &submission_index);
         }
         // The next submission's argument copies run after this one's draws.
-        self.indirect_args.used = 0;
+        self.indirect_args.reset();
         for op in passes.drain(..) {
             if let Op::Pass(mut pass) = op
                 && pass.items.capacity() > 0
@@ -10657,8 +10935,6 @@ impl UnityRenderer {
         if !self.deferred_passes.is_empty() {
             let mut passes = std::mem::take(&mut self.deferred_passes);
             self.deferred_open = false;
-            let depth_mark = self.deferred_depth_mark;
-            self.copy_depth(&mut passes, depth_mark);
             self.process_packed(&mut passes);
             self.deferred_depth_mark = self.encoded_ops + passes.len();
             self.deferred_passes = passes;
@@ -12647,10 +12923,17 @@ mod tests {
         assert!(renderer.depth_target.is_none());
         assert!(
             renderer
+                .textures
+                .get(&30)
+                .is_some_and(|t| t.depth_copy_dirty),
+            "BeginFrame must preserve depth_copy_dirty across frames until a reader samples texture 30"
+        );
+        assert!(
+            !renderer
                 .deferred_passes
                 .iter()
                 .any(|op| matches!(op, Op::DepthCopy(_))),
-            "BeginFrame must enqueue the depth copy before clearing depth_target"
+            "BeginFrame must not eagerly enqueue an unused DepthCopy when nothing has read texture 30"
         );
 
         renderer.execute(vec![Command::EndFrame].into());
@@ -13087,8 +13370,15 @@ mod tests {
             .filter(|op| matches!(op, Op::DepthCopy(_)))
             .count();
         assert_eq!(
-            depth_copies, 1,
-            "multi-layer async texture readback must emit at most one DepthCopy for prior depth writes"
+            depth_copies, 0,
+            "multi-layer async readback of unrelated texture 402 must not emit a DepthCopy for depth target 401"
+        );
+        assert!(
+            renderer
+                .textures
+                .get(&401)
+                .is_some_and(|t| t.depth_copy_dirty),
+            "depth target 401 remains dirty until a float reader actually samples its depth copy"
         );
         assert_eq!(
             renderer.deferred_depth_mark,
@@ -14661,5 +14951,160 @@ Shader "Tests/SrpCacheBuf" {
             "material with its own buffer property must not inherit global fast_buffer_bgs for cross-batch reuse"
         );
         assert!(cl.bound_buffer_handles.is_empty());
+    }
+
+    #[test]
+    fn coalesce_empty_clear_passes_folds_mrt_clears_and_respects_order() {
+        let Some((mut renderer, _gpu_lock)) = test_renderer() else {
+            return;
+        };
+        let make_rt = |handle: u64, renderer: &mut UnityRenderer| {
+            renderer.apply(Upload::UploadTexture(
+                handle,
+                owned::Texture {
+                    width: 8,
+                    height: 8,
+                    layers: 1,
+                    mip_count: 1,
+                    format: 0,
+                    render_target: true,
+                    depth_bits: 24,
+                    samples: 1,
+                    ..Default::default()
+                },
+            ));
+        };
+        make_rt(501, &mut renderer);
+        make_rt(502, &mut renderer);
+        make_rt(503, &mut renderer);
+
+        let t0 = Arc::new(renderer.resolve_target(501, 0, 0, 0).unwrap());
+        let t1 = Arc::new(renderer.resolve_target(502, 0, 0, 0).unwrap());
+        let t2 = Arc::new(renderer.resolve_target(503, 0, 0, 0).unwrap());
+
+        let mut mrt = (*t0).clone();
+        mrt.extra = vec![
+            ExtraColor {
+                color: t1.color.clone().unwrap(),
+                depth_slice: None,
+                resolve: None,
+                format: t1.format.unwrap(),
+                alpha_one: false,
+                texture: t1.texture.clone(),
+                auto_mips: false,
+                defer_mips: None,
+                packed: 0,
+                native_packed: wgpu::MetalPackedFormat::None,
+            },
+            ExtraColor {
+                color: t2.color.clone().unwrap(),
+                depth_slice: None,
+                resolve: None,
+                format: t2.format.unwrap(),
+                alpha_one: false,
+                texture: t2.texture.clone(),
+                auto_mips: false,
+                defer_mips: None,
+                packed: 0,
+                native_packed: wgpu::MetalPackedFormat::None,
+            },
+        ];
+        mrt.refresh_cached_formats();
+        let mrt = Arc::new(mrt);
+
+        let mut clear0 = renderer.new_pass(t0.clone());
+        clear0.color_load = wgpu::LoadOp::Clear(wgpu::Color {
+            r: 0.1,
+            g: 0.2,
+            b: 0.3,
+            a: 1.0,
+        });
+        let mut clear1 = renderer.new_pass(t1.clone());
+        clear1.color_load = wgpu::LoadOp::Clear(wgpu::Color {
+            r: 0.4,
+            g: 0.5,
+            b: 0.6,
+            a: 1.0,
+        });
+        let mut clear2 = renderer.new_pass(t2.clone());
+        clear2.color_load = wgpu::LoadOp::Clear(wgpu::Color {
+            r: 0.7,
+            g: 0.8,
+            b: 0.9,
+            a: 1.0,
+        });
+        let draw_pass = renderer.new_pass(mrt.clone());
+
+        // 1. All 3 empty single-RT clear passes fold into the immediately following 3-MRT pass.
+        let mut ops = vec![
+            Op::Pass(clear0),
+            Op::Pass(clear1),
+            Op::Pass(clear2),
+            Op::Pass(draw_pass),
+        ];
+        UnityRenderer::coalesce_empty_clear_passes(&mut ops);
+        assert_eq!(
+            ops.len(),
+            1,
+            "all 3 empty clear passes should fold into the MRT pass"
+        );
+        let Op::Pass(folded) = &ops[0] else {
+            panic!("expected Op::Pass");
+        };
+        assert_eq!(
+            folded.color_load,
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: 0.1,
+                g: 0.2,
+                b: 0.3,
+                a: 1.0,
+            })
+        );
+        assert_eq!(folded.extra_color_loads.len(), 2);
+        assert_eq!(
+            folded.extra_color_loads[0],
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: 0.4,
+                g: 0.5,
+                b: 0.6,
+                a: 1.0,
+            })
+        );
+        assert_eq!(
+            folded.extra_color_loads[1],
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: 0.7,
+                g: 0.8,
+                b: 0.9,
+                a: 1.0,
+            })
+        );
+
+        // 2. Ordering control: an earlier clear of `t0` (red) must NOT leapfrog a kept clear of
+        //    `t0` + mismatched depth `t1.depth` (blue) into a following pass on `t0` + `t0.depth`.
+        let mut first_red = renderer.new_pass(t0.clone());
+        first_red.color_load = wgpu::LoadOp::Clear(wgpu::Color::RED);
+        let mut t0_with_t1_depth = (*t0).clone();
+        t0_with_t1_depth.depth = t1.depth.clone();
+        let mut mid_blue = renderer.new_pass(Arc::new(t0_with_t1_depth));
+        mid_blue.color_load = wgpu::LoadOp::Clear(wgpu::Color::BLUE);
+        mid_blue.depth_clear = Some((1.0, 0));
+        let final_pass = renderer.new_pass(t0.clone());
+
+        let mut ops2 = vec![
+            Op::Pass(first_red),
+            Op::Pass(mid_blue),
+            Op::Pass(final_pass),
+        ];
+        UnityRenderer::coalesce_empty_clear_passes(&mut ops2);
+        assert_eq!(
+            ops2.len(),
+            3,
+            "red clear must not leapfrog kept blue clear on the same color attachment"
+        );
+        let Op::Pass(final_p) = &ops2[2] else {
+            panic!("expected Op::Pass");
+        };
+        assert_eq!(final_p.color_load, wgpu::LoadOp::Load);
     }
 }

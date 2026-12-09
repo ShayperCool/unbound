@@ -820,8 +820,12 @@ pub struct GpuTexture {
     /// it: what sampling a depth-format target outside a depth slot reads (Unity's depth textures
     /// read as their depth), and what its depth element reads
     /// (`render_protocol::handle::DEPTH_ELEMENT`); made the first time a draw or dispatch samples
-    /// it so (the executor's `fill_depth_copy` / `depth_element_view`).
+    /// Color copy of a depth texture when shaders sample it outside depth/comparison slots
+    /// (`fill_depth_copy` / `depth_element_view`).
     pub depth_copy: Option<wgpu::TextureView>,
+    /// True when the texture's hardware depth buffer has been written or cleared since the last
+    /// `Op::DepthCopy` into `depth_copy`, so the next float reader must update `depth_copy` first.
+    pub depth_copy_dirty: bool,
     /// A multisampled target's depth buffer, as the depth copy reads it.
     pub depth_msaa: Option<wgpu::TextureView>,
     /// A render target's depth buffer (its layers' views are made as they are drawn into).
@@ -2515,6 +2519,7 @@ pub fn upload_texture_with_packed(
                 depth,
                 depth_sample,
                 depth_copy,
+                depth_copy_dirty: false,
                 depth_msaa,
                 depth_only,
                 depth_texture,

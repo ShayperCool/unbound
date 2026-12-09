@@ -1550,14 +1550,20 @@ fn main() {
                                     wgpu::TextureSampleType::Sint | wgpu::TextureSampleType::Uint
                                 )
                             });
-                        // A depth-only target read as floats reads its filled copy, made now and
-                        // copied before the dispatch.
-                        if wanted.is_none()
-                            && *dim == TextureDim::D2
-                            && self.fill_depth_copy(handle)
-                        {
-                            self.depth_reads.remove(&handle);
-                            self.dispatch_fills.push(handle);
+                        // A depth-only target read as floats reads its filled copy: create it if
+                        // missing and queue a lazy depth copy only when depth has been modified
+                        // since the last copy.
+                        if wanted.is_none() && *dim == TextureDim::D2 {
+                            let created = self.fill_depth_copy(handle);
+                            let dirty = self.textures.get(&handle).is_some_and(|t| {
+                                t.format == 5 && t.depth_copy.is_some() && t.depth_copy_dirty
+                            });
+                            if created || dirty {
+                                self.depth_reads.remove(&handle);
+                                if !self.dispatch_fills.contains(&handle) {
+                                    self.dispatch_fills.push(handle);
+                                }
+                            }
                         }
                         let actual = self
                             .textures
@@ -1565,10 +1571,6 @@ fn main() {
                             .filter(|t| texture_dimension(t) == *dim);
                         let (source, view) = if let Some(texture) = actual.filter(|_| wanted == has)
                         {
-                            // A depth-only target reads through its depth copy (`view_for`).
-                            if texture.format == 5 && self.depth_target == Some(handle) {
-                                self.dispatch_reads_depth_target = true;
-                            }
                             (
                                 Some(texture.texture.clone()),
                                 self.sampled_texture_view(texture, space),
