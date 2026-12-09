@@ -1,3 +1,5 @@
+using System;
+using Unbound.Runtime;
 using UnityEngine.Experimental.Rendering;
 
 namespace UnityEngine
@@ -27,33 +29,28 @@ namespace UnityEngine
     /// </summary>
     public sealed partial class Terrain
     {
+        /// <summary>Maximum row band uploaded per staging blit when filling the terrain normalmap,
+        /// capping transient CPU/GPU staging memory (~2 MB for 2049-wide terrains) while keeping
+        /// full RGBAFloat-to-A2B10G10R10 GPU quantization precision.</summary>
+        const int NormalmapUploadStripRows = 64;
+
         RenderTexture m_Normalmap;
-        Texture2D m_NormalmapSource;
-        Color[] m_NormalmapColors;
         TerrainData m_NormalmapData;
         internal int m_NormalmapVersion;
+
+        /// <summary>Optional test-only observer invoked per uploaded normalmap row band
+        /// (terrain, yStart, rowCount, stripColors). Null in normal execution so no CPU
+        /// normalmap texels are retained.</summary>
+        internal static Action<Terrain, int, int, Color[]> s_OnFillNormalmapStripForTests;
+
         /// <summary>An enabled terrain loaded with instancing on has its map from then on.</summary>
         void EnableNormalmap()
         {
             if (m_DrawInstanced && m_Normalmap == null) MakeNormalmap();
         }
 
-        /// <summary>The normal map and its texels, when made (tests).</summary>
+        /// <summary>The normal map, when made (tests).</summary>
         internal RenderTexture NormalmapIfMade => m_Normalmap;
-        internal Color32[] NormalmapTexelsIfMade
-        {
-            get
-            {
-                if (m_NormalmapColors == null) return null;
-                var texels = new Color32[m_NormalmapColors.Length];
-                for (int i = 0; i < texels.Length; i++)
-                {
-                    var c = m_NormalmapColors[i];
-                    texels[i] = new Color32((byte)(c.r * 255 + 0.5f), (byte)(c.g * 255 + 0.5f), (byte)(c.b * 255 + 0.5f), 255);
-                }
-                return texels;
-            }
-        }
 
         /// <summary>The normal map of an instanced terrain (null otherwise; see the class).</summary>
         public RenderTexture normalmapTexture
@@ -106,31 +103,82 @@ namespace UnityEngine
                     hideFlags = (HideFlags)125,
                 };
                 m_Normalmap.Create();
-                // Full-precision floats quantized to 10-bit UNORM by the blit into A2B10G10R10_UNormPack32.
-                m_NormalmapSource = new Texture2D(resolution, resolution, TextureFormat.RGBAFloat, false, true)
-                {
-                    filterMode = FilterMode.Point,
-                    wrapMode = TextureWrapMode.Clamp,
-                    hideFlags = HideFlags.HideAndDontSave,
-                };
             }
             m_NormalmapData = data;
             FillNormalmap();
         }
 
+        static Texture2D CreateNormalmapStripTexture(int width, int height) =>
+            new Texture2D(width, height, TextureFormat.RGBAFloat, false, true)
+            {
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp,
+                hideFlags = HideFlags.HideAndDontSave,
+            };
+
         void FillNormalmap()
         {
             var data = m_TerrainData;
             int resolution = m_Normalmap.width;
-            if (m_NormalmapColors == null || m_NormalmapColors.Length != resolution * resolution)
-                m_NormalmapColors = new Color[resolution * resolution];
-            NormalmapColors(data, resolution, m_NormalmapColors, null);
-            m_NormalmapSource.SetPixelData(m_NormalmapColors, 0);
-            m_NormalmapSource.Apply(false);
+            int stripRows = Math.Min(resolution, NormalmapUploadStripRows);
             // Blit makes its destination the active render texture: the script's stays active.
             var active = RenderTexture.SaveActive();
-            Graphics.Blit(m_NormalmapSource, m_Normalmap);
-            RenderTexture.RestoreActiveAndBind(active);
+            Texture2D strip = null;
+            try
+            {
+                var stripColors = new Color[resolution * stripRows];
+                // Full-precision floats quantized to 10-bit UNORM by the blit into A2B10G10R10_UNormPack32.
+                // Staging texture and color buffer are transient and destroyed immediately after blit
+                // so neither CPU Color[] arrays nor GPU RGBAFloat staging textures remain resident.
+                strip = CreateNormalmapStripTexture(resolution, stripRows);
+                if (stripRows == resolution)
+                {
+                    NormalmapColorsRange(data, resolution, 0, resolution, stripColors, null);
+                    strip.SetPixelData(stripColors, 0);
+                    strip.ApplyQuietly(false);
+                    Graphics.Blit(strip, m_Normalmap);
+                    s_OnFillNormalmapStripForTests?.Invoke(this, 0, resolution, stripColors);
+                }
+                else
+                {
+                    for (int y = 0; y < resolution; y += stripRows)
+                    {
+                        int rows = Math.Min(stripRows, resolution - y);
+                        if (rows == stripRows)
+                        {
+                            NormalmapColorsRange(data, resolution, y, rows, stripColors, null);
+                            strip.SetPixelData(stripColors, 0);
+                            strip.ApplyQuietly(false);
+                            Immediate.BlitInto(strip, m_Normalmap, new Rect(0, y, resolution, rows));
+                            s_OnFillNormalmapStripForTests?.Invoke(this, y, rows, stripColors);
+                        }
+                        else
+                        {
+                            var remColors = new Color[resolution * rows];
+                            var rem = CreateNormalmapStripTexture(resolution, rows);
+                            try
+                            {
+                                NormalmapColorsRange(data, resolution, y, rows, remColors, null);
+                                rem.SetPixelData(remColors, 0);
+                                rem.ApplyQuietly(false);
+                                Immediate.BlitInto(rem, m_Normalmap, new Rect(0, y, resolution, rows));
+                                s_OnFillNormalmapStripForTests?.Invoke(this, y, rows, remColors);
+                            }
+                            finally
+                            {
+                                Object.DestroyImmediate(rem);
+                            }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (strip != null) Object.DestroyImmediate(strip);
+                RenderTexture.RestoreActiveAndBind(active);
+                if (ReferenceEquals(active.RenderTexture, m_Normalmap))
+                    GfxStream.Viewport(new Rect(0, 0, resolution, resolution));
+            }
             m_Normalmap.GenerateMips();
             m_NormalmapVersion = data.m_HeightsVersion;
         }
@@ -138,10 +186,7 @@ namespace UnityEngine
         void ReleaseNormalmap()
         {
             if (m_Normalmap != null) Object.DestroyImmediate(m_Normalmap);
-            if (m_NormalmapSource != null) Object.DestroyImmediate(m_NormalmapSource);
             m_Normalmap = null;
-            m_NormalmapSource = null;
-            m_NormalmapColors = null;
             m_NormalmapData = null;
         }
 
@@ -150,19 +195,49 @@ namespace UnityEngine
         internal static Color32[] NormalmapTexels(TerrainData data, int resolution)
         {
             var texels = new Color32[resolution * resolution];
-            NormalmapColors(data, resolution, null, texels);
+            NormalmapColorsRange(data, resolution, 0, resolution, null, texels);
             return texels;
         }
 
-        static void NormalmapColors(TerrainData data, int resolution, Color[] colors, Color32[] texels)
+        static void NormalmapColorsRange(TerrainData data, int resolution, int yStart, int rowCount, Color[] colors, Color32[] texels)
         {
             var size = data.size;
             float cells = Mathf.Max(1, resolution - 1);
             float cellX = size.x / cells, cellZ = size.z / cells;
             float heightUnit = size.y / TerrainData.MaxHeight;
-            float H(int x, int y) => data.RawHeight(x, y) * heightUnit;
-            for (int y = 0; y < resolution; y++)
+            int yEnd = yStart + rowCount;
+            int maxIdx = resolution - 1;
+            var rawHeights = data.heightmapResolution == resolution ? data.RawHeights : null;
+            if (rawHeights != null && rawHeights.Length >= resolution * resolution)
             {
+                for (int y = yStart; y < yEnd; y++)
+                {
+                    int r0 = (y > 0 ? y - 1 : 0) * resolution;
+                    int r1 = y * resolution;
+                    int r2 = (y < maxIdx ? y + 1 : maxIdx) * resolution;
+                    int outRow = (y - yStart) * resolution;
+                    for (int x = 0; x < resolution; x++)
+                    {
+                        int x0 = x > 0 ? x - 1 : 0;
+                        int x2 = x < maxIdx ? x + 1 : maxIdx;
+                        var n = TerrainData.SobelNormal(
+                            rawHeights[r0 + x0] * heightUnit, rawHeights[r1 + x0] * heightUnit, rawHeights[r2 + x0] * heightUnit,
+                            rawHeights[r0 + x] * heightUnit, rawHeights[r2 + x] * heightUnit,
+                            rawHeights[r0 + x2] * heightUnit, rawHeights[r1 + x2] * heightUnit, rawHeights[r2 + x2] * heightUnit,
+                            cellX, cellZ);
+                        int idx = outRow + x;
+                        if (colors != null)
+                            colors[idx] = new Color(Mathf.Clamp01(n.x * 0.5f + 0.5f), Mathf.Clamp01(n.y * 0.5f + 0.5f), Mathf.Clamp01(n.z * 0.5f + 0.5f), 1f);
+                        if (texels != null)
+                            texels[idx] = new Color32(Channel(n.x), Channel(n.y), Channel(n.z), 255);
+                    }
+                }
+                return;
+            }
+            float H(int x, int y) => data.RawHeight(x, y) * heightUnit;
+            for (int y = yStart; y < yEnd; y++)
+            {
+                int outRow = (y - yStart) * resolution;
                 for (int x = 0; x < resolution; x++)
                 {
                     var n = TerrainData.SobelNormal(
@@ -170,7 +245,7 @@ namespace UnityEngine
                         H(x, y - 1), H(x, y + 1),
                         H(x + 1, y - 1), H(x + 1, y), H(x + 1, y + 1),
                         cellX, cellZ);
-                    int idx = y * resolution + x;
+                    int idx = outRow + x;
                     if (colors != null)
                         colors[idx] = new Color(Mathf.Clamp01(n.x * 0.5f + 0.5f), Mathf.Clamp01(n.y * 0.5f + 0.5f), Mathf.Clamp01(n.z * 0.5f + 0.5f), 1f);
                     if (texels != null)

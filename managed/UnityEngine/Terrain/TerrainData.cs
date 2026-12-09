@@ -31,7 +31,10 @@ namespace UnityEngine
         int m_Resolution = 33;
         ushort[] m_Heights = new ushort[33 * 33];
         Vector3 m_Scale = new Vector3(1f, 600f, 1f) * 1f;
-        bool[] m_Solid = Filled(32 * 32);
+        /// <summary>Compact 1-bit-per-cell hole mask (bit=1 means hole, bit=0 means solid).
+        /// Null when the terrain has no holes so solid terrains retain 0 bytes (8x smaller than bool[] when holes exist).</summary>
+        byte[] m_HolesBits;
+        int m_HoleCount;
         bool m_EnableHolesTextureCompression = true;
         int m_AlphamapResolution = 512;
         int m_BaseMapResolution = Compat.DefaultConstructorStateMeasured ? 512 : 1024;
@@ -105,13 +108,6 @@ namespace UnityEngine
             m_Scale = Compat.DefaultConstructorStateMeasured ? Vector3.one : new Vector3(1000f / 32f, 600f, 1000f / 32f);
         }
 
-        static bool[] Filled(int n)
-        {
-            var a = new bool[n];
-            Array.Fill(a, true);
-            return a;
-        }
-
         // ------------------------------------------------------------ heightmap
 
         public int heightmapResolution
@@ -127,9 +123,10 @@ namespace UnityEngine
                 // "the overriden values get reset when the terrain resolution is changed" (Scripting
                 // API, OverrideMaximumHeightError / OverrideMinMaxPatchHeights).
                 ClearLodOverrides();
-                m_Solid = Filled((resolution - 1) * (resolution - 1));
-                InvalidateHeightmapTexture(releaseStaging: true);
-                InvalidateHolesTexture(releaseStaging: true);
+                m_HolesBits = null;
+                m_HoleCount = 0;
+                InvalidateHeightmapTexture();
+                InvalidateHolesTexture();
                 m_DirtyHeightmap.Clear();
                 m_DirtyHoles.Clear();
                 this.size = size;
@@ -433,11 +430,10 @@ namespace UnityEngine
         /// (on nearly flat ground a last-digit difference of the normal shows: 0.8673 vs 0.8675).</summary>
         public float GetSteepness(float x, float y) => Mathf.Acos(Mathf.Clamp(GetInterpolatedNormal(x, y).y, -1f, 1f)) * Mathf.Rad2Deg;
 
+        const int TextureUploadStripRows = 128;
+
         RenderTexture m_HeightmapTexture;
-        Texture2D m_HeightmapUpload;
         RenderTexture m_HolesTexture;
-        Texture2D m_HolesUpload;
-        byte[] m_HolesBytes;
 
         /// <summary>The heightmap render texture (<c>TerrainHeightMap</c>, <c>R16_UNorm</c>,
         /// bilinear, clamped, <c>HideFlags(125)</c>), populated with the raw 0..32766 height
@@ -483,39 +479,64 @@ namespace UnityEngine
                 hideFlags = (HideFlags)125,
             };
             rt.Create();
-            if (m_HeightmapUpload == null || m_HeightmapUpload.width != n || m_HeightmapUpload.height != n
-                || m_HeightmapUpload.format != uploadFormat)
+            int stripRows = Math.Min(n, TextureUploadStripRows);
+            var strip = new Texture2D(n, stripRows, uploadFormat, false, true)
             {
-                if (m_HeightmapUpload != null) DestroyImmediate(m_HeightmapUpload);
-                m_HeightmapUpload = new Texture2D(n, n, uploadFormat, false, true)
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp,
+                hideFlags = HideFlags.HideAndDontSave,
+            };
+            try
+            {
+                for (int y = 0; y < n; y += stripRows)
                 {
-                    filterMode = FilterMode.Point,
-                    wrapMode = TextureWrapMode.Clamp,
-                    hideFlags = HideFlags.HideAndDontSave,
-                };
+                    int rows = Math.Min(stripRows, n - y);
+                    if (rows == stripRows)
+                    {
+                        strip.SetPixelData(m_Heights, 0, sourceDataStartIndex: y * n);
+                        strip.ApplyQuietly(false);
+                        Graphics.CopyTexture(strip, 0, 0, 0, 0, n, rows, rt, 0, 0, 0, y);
+                    }
+                    else
+                    {
+                        var rem = new Texture2D(n, rows, uploadFormat, false, true)
+                        {
+                            filterMode = FilterMode.Point,
+                            wrapMode = TextureWrapMode.Clamp,
+                            hideFlags = HideFlags.HideAndDontSave,
+                        };
+                        try
+                        {
+                            rem.SetPixelData(m_Heights, 0, sourceDataStartIndex: y * n);
+                            rem.ApplyQuietly(false);
+                            Graphics.CopyTexture(rem, 0, 0, 0, 0, n, rows, rt, 0, 0, 0, y);
+                        }
+                        finally
+                        {
+                            DestroyImmediate(rem);
+                        }
+                    }
+                }
             }
-            m_HeightmapUpload.SetPixelData(m_Heights, 0);
-            m_HeightmapUpload.Apply(false);
-            Graphics.CopyTexture(m_HeightmapUpload, rt);
+            finally
+            {
+                DestroyImmediate(strip);
+            }
             return rt;
         }
 
-        void InvalidateHeightmapTexture(bool releaseStaging = false)
+        void InvalidateHeightmapTexture()
         {
             if (m_HeightmapTexture != null)
             {
                 DestroyImmediate(m_HeightmapTexture);
                 m_HeightmapTexture = null;
             }
-            if (releaseStaging && m_HeightmapUpload != null)
-            {
-                DestroyImmediate(m_HeightmapUpload);
-                m_HeightmapUpload = null;
-            }
         }
 
-        internal bool HasHeightmapStaging => m_HeightmapUpload != null;
-        internal bool HasHolesStaging => m_HolesUpload != null || m_HolesBytes != null;
+        internal bool HasHeightmapStaging => false;
+        internal bool HasHolesStaging => false;
+        internal bool HasHolesAllocation => m_HolesBits != null;
 
         public void CopyActiveRenderTextureToHeightmap(RectInt sourceRect, Vector2Int dest, TerrainHeightmapSyncControl syncControl) => ReportUnsupported("CopyActiveRenderTextureToHeightmap");
 
@@ -597,11 +618,40 @@ namespace UnityEngine
         internal bool Solid(int x, int y)
         {
             int n = m_Resolution - 1;
-            if (x < 0 || y < 0 || x >= n || y >= n) return true;
-            return m_Solid[y * n + x];
+            if (m_HolesBits == null || x < 0 || y < 0 || x >= n || y >= n) return true;
+            int idx = y * n + x;
+            return (m_HolesBits[idx >> 3] & (1 << (idx & 7))) == 0;
         }
 
-        internal bool HasHoles => Array.IndexOf(m_Solid, false) >= 0;
+        internal bool HasHoles => m_HoleCount > 0;
+
+        void SetSolidCell(int idx, bool solid)
+        {
+            int byteIdx = idx >> 3;
+            byte mask = (byte)(1 << (idx & 7));
+            if (solid)
+            {
+                if (m_HolesBits == null) return;
+                if ((m_HolesBits[byteIdx] & mask) != 0)
+                {
+                    m_HolesBits[byteIdx] &= (byte)~mask;
+                    m_HoleCount--;
+                }
+            }
+            else
+            {
+                if (m_HolesBits == null)
+                {
+                    int n = m_Resolution - 1;
+                    m_HolesBits = new byte[(n * n + 7) >> 3];
+                }
+                if ((m_HolesBits[byteIdx] & mask) == 0)
+                {
+                    m_HolesBits[byteIdx] |= mask;
+                    m_HoleCount++;
+                }
+            }
+        }
 
         public bool IsHole(int x, int y) => !Solid(x, y);
 
@@ -611,9 +661,23 @@ namespace UnityEngine
             if (xBase < 0 || yBase < 0 || width < 0 || height < 0 || xBase + width > n || yBase + height > n)
                 throw new ArgumentException("Trying to access out-of-bounds terrain holes information.");
             var result = new bool[height, width];
+            var bits = m_HolesBits;
+            if (bits == null)
+            {
+                for (int y = 0; y < height; y++)
+                    for (int x = 0; x < width; x++)
+                        result[y, x] = true;
+                return result;
+            }
             for (int y = 0; y < height; y++)
+            {
+                int row = (yBase + y) * n + xBase;
                 for (int x = 0; x < width; x++)
-                    result[y, x] = m_Solid[(yBase + y) * n + xBase + x];
+                {
+                    int idx = row + x;
+                    result[y, x] = (bits[idx >> 3] & (1 << (idx & 7))) == 0;
+                }
+            }
             return result;
         }
 
@@ -629,8 +693,12 @@ namespace UnityEngine
             if (xBase < 0 || yBase < 0 || xBase + width > n || yBase + height > n)
                 throw new ArgumentException("Trying to access out-of-bounds terrain holes information.");
             for (int y = 0; y < height; y++)
+            {
+                int row = (yBase + y) * n + xBase;
                 for (int x = 0; x < width; x++)
-                    m_Solid[(yBase + y) * n + xBase + x] = holes[y, x];
+                    SetSolidCell(row + x, holes[y, x]);
+            }
+            if (m_HoleCount == 0) m_HolesBits = null;
             InvalidateHolesTexture();
             bool synched = !delayLod;
             var region = new RectInt(xBase, yBase, width, height);
@@ -700,48 +768,67 @@ namespace UnityEngine
                 hideFlags = (HideFlags)125,
             };
             rt.Create();
-            if (m_HolesUpload == null || m_HolesUpload.width != n || m_HolesUpload.height != n)
+            int stripRows = Math.Min(n, TextureUploadStripRows);
+            var strip = new Texture2D(n, stripRows, TextureFormat.R8, false, true)
             {
-                if (m_HolesUpload != null) DestroyImmediate(m_HolesUpload);
-                m_HolesUpload = new Texture2D(n, n, TextureFormat.R8, false, true)
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp,
+                hideFlags = HideFlags.HideAndDontSave,
+            };
+            try
+            {
+                var stripBytes = new byte[n * stripRows];
+                var bits = m_HolesBits;
+                if (bits == null)
                 {
-                    filterMode = FilterMode.Point,
-                    wrapMode = TextureWrapMode.Clamp,
-                    hideFlags = HideFlags.HideAndDontSave,
-                };
+                    Array.Fill(stripBytes, (byte)255);
+                    strip.SetPixelData(stripBytes, 0);
+                    strip.ApplyQuietly(false);
+                    for (int y = 0; y < n; y += stripRows)
+                    {
+                        int rows = Math.Min(stripRows, n - y);
+                        Graphics.CopyTexture(strip, 0, 0, 0, 0, n, rows, rt, 0, 0, 0, y);
+                    }
+                }
+                else
+                {
+                    for (int y = 0; y < n; y += stripRows)
+                    {
+                        int rows = Math.Min(stripRows, n - y);
+                        int start = y * n;
+                        int count = rows * n;
+                        for (int i = 0; i < count; i++)
+                        {
+                            int idx = start + i;
+                            stripBytes[i] = (bits[idx >> 3] & (1 << (idx & 7))) == 0 ? (byte)255 : (byte)0;
+                        }
+                        strip.SetPixelData(stripBytes, 0);
+                        strip.ApplyQuietly(false);
+                        Graphics.CopyTexture(strip, 0, 0, 0, 0, n, rows, rt, 0, 0, 0, y);
+                    }
+                }
             }
-            int count = n * n;
-            if (m_HolesBytes == null || m_HolesBytes.Length != count) m_HolesBytes = new byte[count];
-            for (int i = 0; i < count; i++) m_HolesBytes[i] = m_Solid[i] ? (byte)255 : (byte)0;
-            m_HolesUpload.SetPixelData(m_HolesBytes, 0);
-            m_HolesUpload.Apply(false);
-            Graphics.CopyTexture(m_HolesUpload, rt);
+            finally
+            {
+                DestroyImmediate(strip);
+            }
             return rt;
         }
 
-        void InvalidateHolesTexture(bool releaseStaging = false)
+        void InvalidateHolesTexture()
         {
             if (m_HolesTexture != null)
             {
                 DestroyImmediate(m_HolesTexture);
                 m_HolesTexture = null;
             }
-            if (releaseStaging)
-            {
-                if (m_HolesUpload != null)
-                {
-                    DestroyImmediate(m_HolesUpload);
-                    m_HolesUpload = null;
-                }
-                m_HolesBytes = null;
-            }
         }
 
         internal override void OnEngineDestroy()
         {
             base.OnEngineDestroy();
-            InvalidateHeightmapTexture(releaseStaging: true);
-            InvalidateHolesTexture(releaseStaging: true);
+            InvalidateHeightmapTexture();
+            InvalidateHolesTexture();
         }
 
         // ------------------------------------------------------------ splat maps
@@ -805,10 +892,11 @@ namespace UnityEngine
             {
                 var layers = value ?? new TerrainLayer[0];
                 bool wasEmpty = m_Layers.Length == 0;
+                bool hadAlpha0 = m_AlphaTextures.Length > 0;
                 m_Layers = (TerrainLayer[])layers.Clone();
-                EnsureAlphaTextures();
+                EnsureAlphaTextures(fillFirstLayer: wasEmpty && m_Layers.Length > 0);
                 // The first layer of a terrain without any covers it all.
-                if (wasEmpty && m_Layers.Length > 0)
+                if (wasEmpty && m_Layers.Length > 0 && hadAlpha0)
                 {
                     var t = m_AlphaTextures[0];
                     var pixels = new Color32[m_AlphamapResolution * m_AlphamapResolution];
@@ -833,16 +921,16 @@ namespace UnityEngine
             set => ReportUnsupported("splatPrototypes");
         }
 
-        void EnsureAlphaTextures()
+        void EnsureAlphaTextures(bool fillFirstLayer = false)
         {
             int needed = (m_Layers.Length + 3) / 4;
             if (m_AlphaTextures.Length >= needed) return;
             int old = m_AlphaTextures.Length;
             Array.Resize(ref m_AlphaTextures, needed);
-            for (int i = old; i < needed; i++) m_AlphaTextures[i] = NewAlphaTexture(i);
+            for (int i = old; i < needed; i++) m_AlphaTextures[i] = NewAlphaTexture(i, fillFirstLayer && i == 0);
         }
 
-        Texture2D NewAlphaTexture(int index)
+        Texture2D NewAlphaTexture(int index, bool fillFirstLayer = false)
         {
             var t = new Texture2D(m_AlphamapResolution, m_AlphamapResolution, TextureFormat.RGBA32, true, true)
             {
@@ -850,7 +938,9 @@ namespace UnityEngine
                 wrapMode = TextureWrapMode.Clamp,
                 filterMode = FilterMode.Bilinear,
             };
-            t.SetPixels32(new Color32[m_AlphamapResolution * m_AlphamapResolution]);
+            var pixels = new Color32[m_AlphamapResolution * m_AlphamapResolution];
+            if (fillFirstLayer) Array.Fill(pixels, new Color32(255, 0, 0, 0));
+            t.SetPixels32(pixels);
             t.ApplyQuietly();
             return t;
         }
@@ -1247,16 +1337,25 @@ namespace UnityEngine
                     m_Heights[i++] = (ushort)Math.Clamp(h.AsInt(), 0, MaxHeight);
                 }
                 int n = m_Resolution - 1;
-                m_Solid = Filled(n * n);
+                int cellCount = n * n;
+                m_HolesBits = null;
+                m_HoleCount = 0;
                 var holes = heightmap.Str("m_Holes");
                 if (holes.Length >= 2)
                 {
-                    var bytes = Convert.FromHexString(holes.Length % 2 == 0 ? holes : holes.Substring(0, holes.Length - 1));
-                    for (int k = 0; k < bytes.Length && k < m_Solid.Length; k++) m_Solid[k] = bytes[k] != 0;
+                    int pairCount = Math.Min(holes.Length / 2, cellCount);
+                    for (int k = 0; k < pairCount; k++)
+                    {
+                        int hi = HexDigit(holes[k * 2]);
+                        int lo = HexDigit(holes[k * 2 + 1]);
+                        if (hi < 0 || lo < 0)
+                            throw new FormatException("The input is not a valid Hex string as it contains a non-hex character.");
+                        if ((hi | lo) == 0) SetSolidCell(k, false);
+                    }
                 }
                 m_EnableHolesTextureCompression = heightmap.Bool("m_EnableHolesTextureCompression", true);
-                InvalidateHeightmapTexture(releaseStaging: true);
-                InvalidateHolesTexture(releaseStaging: true);
+                InvalidateHeightmapTexture();
+                InvalidateHolesTexture();
             }
             var splat = body.Get("m_SplatDatabase");
             if (splat != null)
@@ -1318,6 +1417,14 @@ namespace UnityEngine
             m_LodVersion++;
             m_SplatVersion++;
             m_TreesVersion++;
+        }
+
+        static int HexDigit(char c)
+        {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
         }
     }
 

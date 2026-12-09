@@ -687,7 +687,17 @@ namespace UnityEngine
         /// <summary>A terrain with holes cuts them out of every material it draws with.</summary>
         void SetHoles(Material material, TerrainData data)
         {
-            if (!data.HasHoles) return;
+            if (!data.HasHoles)
+            {
+                if (m_Holes != null)
+                {
+                    DestroyImmediate(m_Holes);
+                    m_Holes = null;
+                    m_HolesData = null;
+                    m_HolesVersion = -1;
+                }
+                return;
+            }
             material.EnableKeyword("_ALPHATEST_ON");
             material.SetTexture("_TerrainHolesTexture", HolesTexture(data));
         }
@@ -809,7 +819,7 @@ namespace UnityEngine
             if (m_Holes == null || m_Holes.width != n)
             {
                 if (m_Holes != null) DestroyImmediate(m_Holes);
-                m_Holes = new Texture2D(n, n, TextureFormat.RGBA32, false, true)
+                m_Holes = new Texture2D(n, n, TextureFormat.R8, false, true)
                 {
                     name = "Terrain holes",
                     hideFlags = HideFlags.HideAndDontSave,
@@ -817,12 +827,12 @@ namespace UnityEngine
                     filterMode = FilterMode.Point,
                 };
             }
-            var pixels = new Color32[n * n];
+            var pixels = new byte[n * n];
             for (int y = 0; y < n; y++)
                 for (int x = 0; x < n; x++)
-                    pixels[y * n + x] = data.Solid(x, y) ? new Color32(255, 255, 255, 255) : new Color32(0, 0, 0, 0);
-            m_Holes.SetPixels32(pixels);
-            m_Holes.Apply();
+                    pixels[y * n + x] = data.Solid(x, y) ? (byte)255 : (byte)0;
+            m_Holes.SetPixelData(pixels, 0);
+            m_Holes.ApplyQuietly(false);
             return m_Holes;
         }
 
@@ -856,7 +866,11 @@ namespace UnityEngine
             m_CheckedLodEpoch = -1;
             m_PassesInstanced = false;
             m_BaseInstanced = false;
-            if (m_Holes != null) DestroyImmediate(m_Holes);
+            if (m_Holes != null)
+            {
+                DestroyImmediate(m_Holes);
+                m_Holes = null;
+            }
             DestroyDetails();
             DestroyPatches();
             foreach (var m in m_DetailMaterials) if (m != null) DestroyImmediate(m);

@@ -124,8 +124,8 @@ namespace UnityEngine.Tests
             {
                 var hm0 = td.heightmapTexture;
                 var holes0 = td.holesTexture;
-                Assert.True(td.HasHeightmapStaging);
-                Assert.True(td.HasHolesStaging);
+                Assert.False(td.HasHeightmapStaging);
+                Assert.False(td.HasHolesStaging);
 
                 td.SetHeights(0, 0, new float[,] { { 0.5f } });
                 var hm1 = td.heightmapTexture;
@@ -200,8 +200,8 @@ namespace UnityEngine.Tests
                 var holesBefore = td.holesTexture;
                 Assert.Equal((33, 33), (hmBefore.width, hmBefore.height));
                 Assert.Equal((32, 32), (holesBefore.width, holesBefore.height));
-                Assert.True(td.HasHeightmapStaging);
-                Assert.True(td.HasHolesStaging);
+                Assert.False(td.HasHeightmapStaging);
+                Assert.False(td.HasHolesStaging);
 
                 var doc = new YNode
                 {
@@ -304,6 +304,128 @@ namespace UnityEngine.Tests
             Assert.Throws<MissingReferenceException>(() => _ = td.holesTexture);
             Assert.Throws<MissingReferenceException>(() => _ = td.GetHolesTexture());
             Assert.Throws<MissingReferenceException>(() => _ = td.holesRenderTexture);
+        }
+
+        [Fact]
+        public void MultiStripHeightmapAndHolesReleaseStagingAndCompactHolesMask()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var td = new TerrainData { heightmapResolution = 257 };
+            try
+            {
+                // Solid terrain allocates no holes mask at all.
+                Assert.False(td.HasHoles);
+                Assert.False(td.HasHolesAllocation);
+                Assert.False(td.IsHole(0, 0));
+                Assert.False(td.IsHole(255, 255));
+                var solidPatch = td.GetHoles(125, 125, 6, 6);
+                for (int y = 0; y < 6; y++)
+                    for (int x = 0; x < 6; x++)
+                        Assert.True(solidPatch[y, x]);
+
+                int tex2dBefore = LiveTexture2DCount();
+                // Multi-strip heightmap (257 = 2*128 + 1) and solid holes (256 = 2*128) retain no Texture2D staging.
+                var hm = td.heightmapTexture;
+                var holesTex = td.holesTexture;
+                Assert.Equal((257, 257), (hm.width, hm.height));
+                Assert.Equal((256, 256), (holesTex.width, holesTex.height));
+                Assert.False(td.HasHeightmapStaging);
+                Assert.False(td.HasHolesStaging);
+                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+
+                // Paint holes spanning bit-byte and strip boundaries.
+                td.SetHoles(7, 127, new bool[,] { { false, true }, { true, false } });
+                Assert.True(td.HasHoles);
+                Assert.True(td.HasHolesAllocation);
+                Assert.True(td.IsHole(7, 127));
+                Assert.False(td.IsHole(8, 127));
+                Assert.False(td.IsHole(7, 128));
+                Assert.True(td.IsHole(8, 128));
+
+                var readBack = td.GetHoles(7, 127, 2, 2);
+                Assert.False(readBack[0, 0]);
+                Assert.True(readBack[0, 1]);
+                Assert.True(readBack[1, 0]);
+                Assert.False(readBack[1, 1]);
+
+                // Re-materializing holesTexture with holes set releases staging immediately.
+                var holesTex2 = td.holesTexture;
+                Assert.NotSame(holesTex, holesTex2);
+                Assert.False(td.HasHolesStaging);
+                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+
+                // Filling all holes back to solid reclaims the compact bitset.
+                td.SetHoles(7, 127, new bool[,] { { true, true }, { true, true } });
+                Assert.False(td.HasHoles);
+                Assert.False(td.HasHolesAllocation);
+                Assert.False(td.IsHole(7, 127));
+                Assert.False(td.IsHole(8, 128));
+            }
+            finally
+            {
+                Object.DestroyImmediate(td);
+            }
+        }
+
+        [Fact]
+        public void ReadSerializedHolesHexStaysUnallocatedWhenAllSolidAndDecodesHolesExactly()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var td = new TerrainData();
+            try
+            {
+                // All non-zero bytes (including uppercase/lowercase hex and odd trailing char): stays solid, no mask allocated.
+                td.ReadSerialized(MakeHeightmapDoc(33, "ff01A5b3C"), null);
+                Assert.False(td.HasHoles);
+                Assert.False(td.HasHolesAllocation);
+
+                // Explicit 00 holes at cell 0 and cell 35 (x=3, y=1 for holesResolution=32).
+                var hexChars = new char[40 * 2];
+                for (int i = 0; i < 40; i++) { hexChars[i * 2] = '0'; hexChars[i * 2 + 1] = '1'; }
+                hexChars[0] = '0'; hexChars[1] = '0';
+                hexChars[35 * 2] = '0'; hexChars[35 * 2 + 1] = '0';
+                td.ReadSerialized(MakeHeightmapDoc(33, new string(hexChars)), null);
+                Assert.True(td.HasHoles);
+                Assert.True(td.HasHolesAllocation);
+                Assert.True(td.IsHole(0, 0));
+                Assert.False(td.IsHole(1, 0));
+                Assert.True(td.IsHole(3, 1));
+                Assert.False(td.IsHole(4, 1));
+                // Cells beyond m_Holes length remain solid.
+                Assert.False(td.IsHole(31, 31));
+            }
+            finally
+            {
+                Object.DestroyImmediate(td);
+            }
+        }
+
+        static YNode MakeHeightmapDoc(int resolution, string holesHex) =>
+            new YNode
+            {
+                Kind = YKind.Map,
+                Keys = new[] { "m_Heightmap" },
+                Values = new[]
+                {
+                    new YNode
+                    {
+                        Kind = YKind.Map,
+                        Keys = new[] { "m_Resolution", "m_Holes" },
+                        Values = new[]
+                        {
+                            new YNode { Kind = YKind.Scalar, Scalar = resolution.ToString() },
+                            new YNode { Kind = YKind.Scalar, Scalar = holesHex },
+                        },
+                    },
+                },
+            };
+
+        static int LiveTexture2DCount()
+        {
+            int count = 0;
+            foreach (var obj in ObjectRegistry.All(typeof(Texture2D)))
+                if (obj is Texture2D t && !t.m_Destroyed) count++;
+            return count;
         }
     }
 }

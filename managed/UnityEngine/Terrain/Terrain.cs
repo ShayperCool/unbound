@@ -494,16 +494,24 @@ namespace UnityEngine
             var raw = data.RawHeights;
             var size = data.size;
             var heights = new short[resolution * resolution];
-            var holes = new byte[(resolution - 1) * (resolution - 1)];
             for (int x = 0; x < resolution; x++)
                 for (int z = 0; z < resolution; z++)
                     heights[x * resolution + z] = unchecked((short)raw[z * resolution + x]);
-            for (int x = 0; x < resolution - 1; x++)
-                for (int z = 0; z < resolution - 1; z++)
-                    holes[x * (resolution - 1) + z] = data.Solid(x, z) ? (byte)0 : (byte)1;
-            fixed (short* h = heights)
-            fixed (byte* m = holes)
-                m_HeightFieldData = B3.ua3_height_field_samples(h, m, resolution, resolution, 1);
+            if (data.HasHoles)
+            {
+                var holes = new byte[(resolution - 1) * (resolution - 1)];
+                for (int x = 0; x < resolution - 1; x++)
+                    for (int z = 0; z < resolution - 1; z++)
+                        holes[x * (resolution - 1) + z] = data.Solid(x, z) ? (byte)0 : (byte)1;
+                fixed (short* h = heights)
+                fixed (byte* m = holes)
+                    m_HeightFieldData = B3.ua3_height_field_samples(h, m, resolution, resolution, 1);
+            }
+            else
+            {
+                fixed (short* h = heights)
+                    m_HeightFieldData = B3.ua3_height_field_samples(h, null, resolution, resolution, 1);
+            }
             if (m_HeightFieldData == IntPtr.Zero) return 0;
             var shape = B3.ua3_shape_height_field_scaled(body, def, m_HeightFieldData, size.y / TerrainData.MaxHeight,
                 data.heightmapScale.x, data.heightmapScale.z, Vector3.zero);
