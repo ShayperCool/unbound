@@ -2252,26 +2252,28 @@ namespace Unbound.Runtime
         /// </summary>
         internal static int UnloadUnused()
         {
-            var reached = Reachability.Walk();
-            var candidates = new List<Object>();
-            var listed = new HashSet<Object>(ReferenceEqualityComparer.Instance);
+            List<TextAsset> candidates = null;
+            HashSet<Object> targets = null;
             foreach (var obj in s_Objects.Values)
             {
-                if (obj == null || obj.m_Destroyed || !obj.IsPersistentAsset || reached.Contains(obj)) continue;
-                if ((obj.HideFlagsNoThrow & HideFlags.DontUnloadUnusedAsset) != 0) continue;
-                if (listed.Add(obj)) candidates.Add(obj);
+                if (obj is not TextAsset text || text.m_Destroyed || text.Unloaded || !text.IsPersistentAsset) continue;
+                if (!UnloadsLazily(text) || (text.HideFlagsNoThrow & HideFlags.DontUnloadUnusedAsset) != 0) continue;
+                targets ??= new HashSet<Object>(ReferenceEqualityComparer.Instance);
+                if (targets.Add(text)) (candidates ??= new List<TextAsset>()).Add(text);
             }
+            if (candidates == null) return 0;
+            var reached = Reachability.WalkTargets(targets);
             int unloaded = 0;
-            foreach (var obj in candidates)
+            foreach (var text in candidates)
             {
-                if (obj.m_Destroyed) continue;
+                if (text.m_Destroyed || reached.Contains(text)) continue;
                 try
                 {
-                    if (UnloadUnusedOne(obj)) unloaded++;
+                    if (UnloadUnusedOne(text)) unloaded++;
                 }
                 catch (Exception e)
                 {
-                    Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{obj.m_Name}' ({obj.GetType().Name}): {e.Message}");
+                    Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{text.m_Name}' ({text.GetType().Name}): {e.Message}");
                 }
             }
             return unloaded;
@@ -2321,14 +2323,22 @@ namespace Unbound.Runtime
             const System.Reflection.BindingFlags InstanceFields = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
             const System.Reflection.BindingFlags StaticFields = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
             static readonly Dictionary<Type, System.Reflection.FieldInfo[]> s_Fields = new Dictionary<Type, System.Reflection.FieldInfo[]>();
+            static readonly Dictionary<Type, System.Reflection.FieldInfo[]> s_TextAssetFields = new Dictionary<Type, System.Reflection.FieldInfo[]>();
             static readonly Dictionary<Type, bool> s_MayHoldReferences = new Dictionary<Type, bool>();
+            static readonly Dictionary<Type, bool> s_MayReachTextAsset = new Dictionary<Type, bool>();
             static readonly Dictionary<System.Reflection.Assembly, System.Reflection.FieldInfo[]> s_Statics = new Dictionary<System.Reflection.Assembly, System.Reflection.FieldInfo[]>();
+            static readonly Dictionary<System.Reflection.Assembly, System.Reflection.FieldInfo[]> s_TextAssetStatics = new Dictionary<System.Reflection.Assembly, System.Reflection.FieldInfo[]>();
+            static System.Reflection.FieldInfo[] s_EngineRootFields;
 
             internal static void ClearCaches()
             {
                 s_Fields.Clear();
+                s_TextAssetFields.Clear();
                 s_MayHoldReferences.Clear();
+                s_MayReachTextAsset.Clear();
                 s_Statics.Clear();
+                s_TextAssetStatics.Clear();
+                s_EngineRootFields = null;
             }
 
             /// <summary>The engine classes whose statics hold the loaded scenes' state, all of it a
@@ -2337,52 +2347,104 @@ namespace Unbound.Runtime
             /// textures and buffers).</summary>
             internal static readonly Type[] EngineRoots = { typeof(RenderSettings), typeof(LightmapSettings), typeof(Shader) };
 
-            internal static HashSet<object> Walk()
+            static System.Reflection.FieldInfo[] EngineRootFields()
             {
+                if (s_EngineRootFields != null) return s_EngineRootFields;
+                var fields = new List<System.Reflection.FieldInfo>();
+                foreach (var type in EngineRoots)
+                    foreach (var field in type.GetFields(StaticFields))
+                        if (!field.IsLiteral && MayHoldReferences(field.FieldType)) fields.Add(field);
+                return s_EngineRootFields = fields.ToArray();
+            }
+
+            internal static HashSet<object> Walk() => WalkCore(null);
+
+            internal static HashSet<object> WalkTargets(HashSet<Object> targets) => WalkCore(targets);
+
+            static HashSet<object> WalkCore(HashSet<Object> targets)
+            {
+                bool pruneForTextAssets = targets != null;
+                int remaining = targets?.Count ?? 0;
                 var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
                 var pending = new Stack<object>();
-                void Push(object value)
+
+                bool Push(object value)
                 {
-                    if (value == null || value is string || value is System.Reflection.MemberInfo || value is System.Reflection.Assembly || value is System.Reflection.Module || value is System.Reflection.Pointer) return;
+                    if (value == null || value is string || value is System.Reflection.MemberInfo || value is System.Reflection.Assembly || value is System.Reflection.Module || value is System.Reflection.Pointer)
+                        return false;
+                    var valueType = value.GetType();
+                    if (valueType.IsArray)
+                    {
+                        var elemType = valueType.GetElementType();
+                        if (pruneForTextAssets ? !MayReachTextAsset(elemType) : !MayHoldReferences(elemType))
+                            return false;
+                    }
+                    else if (pruneForTextAssets)
+                    {
+                        if (value is Object obj && targets.Contains(obj))
+                        {
+                            if (seen.Add(obj) && --remaining == 0) return true;
+                            return false;
+                        }
+                        if (FieldsOfForTextAsset(valueType).Length == 0)
+                            return false;
+                    }
+                    else if (valueType.IsValueType && !MayHoldReferences(valueType))
+                    {
+                        return false;
+                    }
                     if (seen.Add(value)) pending.Push(value);
+                    return false;
                 }
+
                 foreach (var obj in ObjectRegistry.All(typeof(Object)))
-                    if (!obj.IsPersistentAsset || (obj.HideFlagsNoThrow & HideFlags.DontUnloadUnusedAsset) != 0) Push(obj);
+                    if ((!obj.IsPersistentAsset || (obj.HideFlagsNoThrow & HideFlags.DontUnloadUnusedAsset) != 0) && Push(obj))
+                        return seen;
                 foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
                 {
                     if (GameDomain.IsStaleCollectible(assembly)) continue;
-                    foreach (var field in StaticsOf(assembly))
+                    var statics = pruneForTextAssets ? TextAssetStaticsOf(assembly) : StaticsOf(assembly);
+                    for (int i = 0; i < statics.Length; i++)
                     {
                         object value;
-                        try { value = field.GetValue(null); }
+                        try { value = statics[i].GetValue(null); }
                         catch (Exception) { continue; }
-                        Push(value);
+                        if (Push(value)) return seen;
                     }
                 }
-                foreach (var type in EngineRoots)
-                    foreach (var field in type.GetFields(StaticFields))
-                    {
-                        if (field.IsLiteral || !MayHoldReferences(field.FieldType)) continue;
-                        object value;
-                        try { value = field.GetValue(null); }
-                        catch (Exception) { continue; }
-                        Push(value);
-                    }
+                var engineFields = EngineRootFields();
+                for (int i = 0; i < engineFields.Length; i++)
+                {
+                    if (pruneForTextAssets && !MayReachTextAsset(engineFields[i].FieldType)) continue;
+                    object value;
+                    try { value = engineFields[i].GetValue(null); }
+                    catch (Exception) { continue; }
+                    if (Push(value)) return seen;
+                }
                 while (pending.Count > 0)
                 {
                     var value = pending.Pop();
-                    if (value is Array array)
+                    if (value is object[] objArray)
                     {
-                        if (MayHoldReferences(array.GetType().GetElementType()))
-                            foreach (var item in array) Push(item);
+                        for (int i = 0; i < objArray.Length; i++)
+                            if (Push(objArray[i])) return seen;
                         continue;
                     }
-                    foreach (var field in FieldsOf(value.GetType()))
+                    if (value is Array array)
+                    {
+                        var elemType = array.GetType().GetElementType();
+                        if (pruneForTextAssets ? MayReachTextAsset(elemType) : MayHoldReferences(elemType))
+                            foreach (var item in array)
+                                if (Push(item)) return seen;
+                        continue;
+                    }
+                    var fields = pruneForTextAssets ? FieldsOfForTextAsset(value.GetType()) : FieldsOf(value.GetType());
+                    for (int i = 0; i < fields.Length; i++)
                     {
                         object item;
-                        try { item = field.GetValue(value); }
+                        try { item = fields[i].GetValue(value); }
                         catch (Exception) { continue; }
-                        Push(item);
+                        if (Push(item)) return seen;
                     }
                 }
                 return seen;
@@ -2415,6 +2477,9 @@ namespace Unbound.Runtime
                         if (!refObj.IsPersistentAsset && seen.Add(refObj)) pending.Push(refObj);
                         return false;
                     }
+                    var valueType = value.GetType();
+                    if (valueType.IsArray && !MayHoldReferences(valueType.GetElementType())) return false;
+                    if (valueType.IsValueType && !MayHoldReferences(valueType)) return false;
                     if (seen.Add(value)) pending.Push(value);
                     return false;
                 }
@@ -2422,6 +2487,12 @@ namespace Unbound.Runtime
                 while (pending.Count > 0)
                 {
                     var value = pending.Pop();
+                    if (value is object[] objArray)
+                    {
+                        for (int i = 0; i < objArray.Length; i++)
+                            if (CheckOrPush(objArray[i])) return true;
+                        continue;
+                    }
                     if (value is Array array)
                     {
                         if (MayHoldReferences(array.GetType().GetElementType()))
@@ -2429,10 +2500,11 @@ namespace Unbound.Runtime
                                 if (CheckOrPush(item)) return true;
                         continue;
                     }
-                    foreach (var field in FieldsOf(value.GetType()))
+                    var fields = FieldsOf(value.GetType());
+                    for (int i = 0; i < fields.Length; i++)
                     {
                         object item;
-                        try { item = field.GetValue(value); }
+                        try { item = fields[i].GetValue(value); }
                         catch (Exception) { continue; }
                         if (CheckOrPush(item)) return true;
                     }
@@ -2451,9 +2523,27 @@ namespace Unbound.Runtime
                 return s_Fields[type] = fields.ToArray();
             }
 
+            /// <summary>The instance fields of a concrete runtime type and its bases whose static type
+            /// can transitively reach a <see cref="TextAsset"/>.</summary>
+            static System.Reflection.FieldInfo[] FieldsOfForTextAsset(Type type)
+            {
+                if (s_TextAssetFields.TryGetValue(type, out var cached)) return cached;
+                var fields = new List<System.Reflection.FieldInfo>();
+                for (var t = type; t != null; t = t.BaseType)
+                    foreach (var field in t.GetFields(InstanceFields))
+                        if (MayReachTextAsset(field.FieldType)) fields.Add(field);
+                return s_TextAssetFields[type] = fields.ToArray();
+            }
+
             static bool MayHoldReferences(Type type)
             {
-                if (type == null || type.IsPointer || type.IsFunctionPointer || type.IsByRef || type.IsPrimitive || type.IsEnum || type == typeof(string)) return false;
+                if (type == null || type.IsPointer || type.IsFunctionPointer || type.IsByRef || type.IsPrimitive || type.IsEnum
+                    || type == typeof(string) || type == typeof(System.Text.StringBuilder) || type == typeof(System.Reflection.Pointer)
+                    || typeof(System.Reflection.MemberInfo).IsAssignableFrom(type)
+                    || typeof(System.Reflection.Assembly).IsAssignableFrom(type)
+                    || typeof(System.Reflection.Module).IsAssignableFrom(type))
+                    return false;
+                if (type.IsArray) return MayHoldReferences(type.GetElementType());
                 if (!type.IsValueType) return true;
                 if (s_MayHoldReferences.TryGetValue(type, out var known)) return known;
                 s_MayHoldReferences[type] = false;
@@ -2461,6 +2551,46 @@ namespace Unbound.Runtime
                 foreach (var field in type.GetFields(InstanceFields))
                     if (MayHoldReferences(field.FieldType)) { result = true; break; }
                 return s_MayHoldReferences[type] = result;
+            }
+
+            /// <summary>Conservative static reachability check: whether a value assignable to
+            /// <paramref name="type"/> can be or transitively hold a <see cref="TextAsset"/>.
+            /// Returns true for every interface, <see cref="object"/>, <see cref="Delegate"/>, and
+            /// non-sealed reference type (since a subclass could add a <see cref="TextAsset"/> field),
+            /// and checks the closed field set for structs and sealed classes (returning true on a
+            /// recursive type cycle to remain strictly conservative).</summary>
+            static bool MayReachTextAsset(Type type)
+            {
+                if (!MayHoldReferences(type)) return false;
+                if (typeof(TextAsset).IsAssignableFrom(type)) return true;
+                if (type.IsArray) return MayReachTextAsset(type.GetElementType());
+                if (!type.IsValueType && !type.IsSealed) return true;
+                if (s_MayReachTextAsset.TryGetValue(type, out var known)) return known;
+                // Mark true while recursing so cycles among sealed types stay conservative.
+                s_MayReachTextAsset[type] = true;
+                bool result = false;
+                for (var t = type; t != null && !result; t = t.BaseType)
+                {
+                    foreach (var field in t.GetFields(InstanceFields))
+                    {
+                        if (MayReachTextAsset(field.FieldType))
+                        {
+                            result = true;
+                            break;
+                        }
+                    }
+                }
+                return s_MayReachTextAsset[type] = result;
+            }
+
+            static System.Reflection.FieldInfo[] TextAssetStaticsOf(System.Reflection.Assembly assembly)
+            {
+                if (s_TextAssetStatics.TryGetValue(assembly, out var cached)) return cached;
+                var all = StaticsOf(assembly);
+                var filtered = new List<System.Reflection.FieldInfo>(all.Length);
+                for (int i = 0; i < all.Length; i++)
+                    if (MayReachTextAsset(all[i].FieldType)) filtered.Add(all[i]);
+                return s_TextAssetStatics[assembly] = filtered.ToArray();
             }
 
             static System.Reflection.FieldInfo[] StaticsOf(System.Reflection.Assembly assembly)
