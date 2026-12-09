@@ -345,7 +345,7 @@ pub fn register_vulkan_texture(
         wgpu::TextureDimension::D3 => vk::ImageType::TYPE_3D,
     };
     let samples = vk::SampleCountFlags::from_raw(texture.sample_count().max(1));
-    let raw_image = hal.raw_handle();
+    let raw_image = unsafe { hal.raw_handle() };
     plugins::register_native_texture_ptr(texture_id as u64, native_ptr);
     plugins::vulkan::register_texture(
         native_ptr as usize,
