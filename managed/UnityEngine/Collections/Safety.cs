@@ -634,21 +634,36 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static Jobs.JobRecord WriterOf(in AtomicSafetyHandle handle)
+        internal static Unity.Jobs.JobHandle WriterHandleOf(in AtomicSafetyHandle handle)
         {
-            lock (s_Lock) return RealNode(handle)?.Writer;
+            lock (s_Lock) return RealNode(handle)?.Writer?.Handle ?? default;
         }
 
-        internal static List<Jobs.JobRecord> ReadersOf(in AtomicSafetyHandle handle)
+        internal static string WriterNameOf(in AtomicSafetyHandle handle)
         {
-            var jobs = new List<Jobs.JobRecord>();
+            lock (s_Lock) return RealNode(handle)?.Writer?.Name;
+        }
+
+        internal static int CopyReaderHandles(in AtomicSafetyHandle handle, int maxCount, Unity.Jobs.JobHandle* output)
+        {
             lock (s_Lock)
             {
                 var node = RealNode(handle);
-                if (node != null)
-                    foreach (var (reader, _) in node.Readers) jobs.Add(reader);
+                if (node == null) return 0;
+                int count = node.Readers.Count;
+                for (int i = 0; i < count && i < maxCount; i++) output[i] = node.Readers[i].Job.Handle;
+                return count;
             }
-            return jobs;
+        }
+
+        internal static string ReaderNameOf(in AtomicSafetyHandle handle, int readerIndex)
+        {
+            lock (s_Lock)
+            {
+                var node = RealNode(handle);
+                if (node == null || readerIndex < 0 || readerIndex >= node.Readers.Count) return null;
+                return node.Readers[readerIndex].Job.Name;
+            }
         }
 
         internal static bool IsJobCopy(in AtomicSafetyHandle handle) => ShadowOf(handle) != null;
@@ -727,17 +742,23 @@ namespace Unbound.Runtime
                 throw new InvalidOperationException($"The {type} has been declared as [WriteOnly] in the job, but you are reading from it.");
             }
             Node node;
-            Jobs.JobRecord writer;
+            string writerName;
             string writerField;
-            (Jobs.JobRecord Job, string Field) reader = default;
+            string readerName = null;
+            string readerField = null;
             lock (s_Lock)
             {
                 node = RealNode(handle);
                 if (node == null || (handle.version & VersionMask) != (word & VersionMask)) throw Deallocated(handle);
                 if (node.ExternalWriter && operation == Dispose) throw ExternalWriteError();
-                writer = node.Writer;
+                writerName = node.Writer?.Name;
                 writerField = node.WriterField;
-                if (node.Readers.Count > 0) reader = node.Readers[0];
+                if (node.Readers.Count > 0)
+                {
+                    var r = node.Readers[0];
+                    readerName = r.Job.Name;
+                    readerField = r.Field;
+                }
             }
             if (operation != Dispose && (!node.AllowReadOrWrite || node.ExternalWriter))
                 throw new InvalidOperationException($"The {type} can no longer be accessed, since its owner has been invalidated. You can simply Dispose() the container and create a new one.");
@@ -745,10 +766,10 @@ namespace Unbound.Runtime
                 throw new InvalidOperationException($"The {type} has been declared as [ReadOnly], but you are writing to it.");
             if (operation == Dispose && node.Undisposable)
                 throw new InvalidOperationException($"The {type} has been set to undisposable and cannot be deallocated. ");
-            if (writer != null)
-                throw new InvalidOperationException($"The previously scheduled job {writer.Name} writes to the {type} {writerField}. You must call JobHandle.Complete() on the job {writer.Name}, before you can {Operation(operation)} the {type} safely.");
-            if (operation != Read && reader.Job != null)
-                throw new InvalidOperationException($"The previously scheduled job {reader.Job.Name} reads from the {type} {reader.Field}. You must call JobHandle.Complete() on the job {reader.Job.Name}, before you can {Operation(operation)} the {type} safely.");
+            if (writerName != null)
+                throw new InvalidOperationException($"The previously scheduled job {writerName} writes to the {type} {writerField}. You must call JobHandle.Complete() on the job {writerName}, before you can {Operation(operation)} the {type} safely.");
+            if (operation != Read && readerName != null)
+                throw new InvalidOperationException($"The previously scheduled job {readerName} reads from the {type} {readerField}. You must call JobHandle.Complete() on the job {readerName}, before you can {Operation(operation)} the {type} safely.");
         }
 
         /// <summary>Whether the handle is the main thread's valid view of its node (the checks the

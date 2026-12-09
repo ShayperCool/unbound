@@ -144,15 +144,10 @@ namespace Unity.Collections.LowLevel.Unsafe
 
         /// <summary>The unsynced jobs reading the container, written to <paramref name="output"/> as
         /// JobHandles (at most <paramref name="maxCount"/>); returns how many there are.</summary>
-        public static unsafe int GetReaderArray(AtomicSafetyHandle handle, int maxCount, IntPtr output)
-        {
-            var readers = Safety.ReadersOf(handle);
-            var handles = (JobHandle*)output;
-            for (int i = 0; i < readers.Count && i < maxCount; i++) handles[i] = readers[i].Handle;
-            return readers.Count;
-        }
+        public static unsafe int GetReaderArray(AtomicSafetyHandle handle, int maxCount, IntPtr output) =>
+            Safety.CopyReaderHandles(handle, maxCount, (JobHandle*)output);
 
-        public static JobHandle GetWriter(AtomicSafetyHandle handle) => Safety.WriterOf(handle)?.Handle ?? default;
+        public static JobHandle GetWriter(AtomicSafetyHandle handle) => Safety.WriterHandleOf(handle);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         [Conditional("ENABLE_UNITY_COLLECTIONS_CHECKS")]
@@ -195,13 +190,10 @@ namespace Unity.Collections.LowLevel.Unsafe
             return handle.version == (*ptr & ReadWriteDisposeCheck);
         }
 
-        public static string GetReaderName(AtomicSafetyHandle handle, int readerIndex)
-        {
-            var readers = Safety.ReadersOf(handle);
-            return readerIndex >= 0 && readerIndex < readers.Count ? readers[readerIndex].Name : null;
-        }
+        public static string GetReaderName(AtomicSafetyHandle handle, int readerIndex) =>
+            Safety.ReaderNameOf(handle, readerIndex);
 
-        public static string GetWriterName(AtomicSafetyHandle handle) => Safety.WriterOf(handle)?.Name;
+        public static string GetWriterName(AtomicSafetyHandle handle) => Safety.WriterNameOf(handle);
 
         public static unsafe int NewStaticSafetyId(byte* ownerTypeNameBytes, int byteCount) =>
             Safety.NewStaticSafetyId(Encoding.UTF8.GetString(ownerTypeNameBytes, byteCount));

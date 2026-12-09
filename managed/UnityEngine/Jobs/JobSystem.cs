@@ -376,8 +376,9 @@ namespace Unbound.Runtime.Jobs
                         for (int i = 0; i < depCount; i++) ids[i] = combined.Dependencies[i].Id;
                         fixed (ulong* p = ids) combined.Id = Api->Combine(GCHandle.ToIntPtr(combined.Self), p, depCount);
                     }
+                    var handle = combined.Handle;
                     lock (s_RecordsLock) s_Records[combined.Id] = combined;
-                    return combined.Handle;
+                    return handle;
                 }
                 catch
                 {
@@ -477,13 +478,15 @@ namespace Unbound.Runtime.Jobs
             if (record.Self.IsAllocated) record.Self.Free();
         }
 
-        /// <summary>Hands a checked and prepared job to the native batch.</summary>
-        static void Register(JobRecord record)
+        /// <summary>Hands a checked and prepared job to the native batch and returns its handle.</summary>
+        static JobHandle Register(JobRecord record)
         {
             ulong dependency = record.Dependencies.Count != 0 ? record.Dependencies[0].Id : 0;
             record.Id = Api->Schedule(GCHandle.ToIntPtr(record.Self), dependency);
-            lock (s_RecordsLock) s_Records[record.Id] = record;
+            var handle = record.Handle;
             if (record.Transform) Interlocked.Increment(ref s_PendingTransformJobs);
+            lock (s_RecordsLock) s_Records[record.Id] = record;
+            return handle;
         }
 
         // ------------------------------------------------------------------ scheduling
@@ -566,6 +569,8 @@ namespace Unbound.Runtime.Jobs
                     handles.Add((new JobLayout.Container { Path = reflection.User.Name + ".<deferred list>", Access = ContainerAccess.Read }, -1, deferredListSafety));
                 }
                 var record = RentRecord(reflection.Name, reflection);
+                JobHandle jobHandle;
+                int participants;
                 bool registered = false;
                 try
                 {
@@ -623,7 +628,8 @@ namespace Unbound.Runtime.Jobs
                     }
                     if (additionalData != null) record.AdditionalData = (IntPtr)additionalData;
 
-                    Register(record);
+                    participants = record.Participants;
+                    jobHandle = Register(record);
                     registered = true;
                 }
                 catch
@@ -631,14 +637,13 @@ namespace Unbound.Runtime.Jobs
                     if (!registered) CleanupUnregisteredRecord(record);
                     throw;
                 }
-                var jobHandle = record.Handle;
                 if (mode == ScheduleMode.Run)
                 {
                     // Run executes now on this thread (after its dependencies) and is synced at once.
                     Complete(jobHandle);
                     return default;
                 }
-                if (Trace.JobsOn) Trace.Jobs($"scheduled {record.Name} #{jobHandle.jobGroup:x} ({record.Participants} participants)");
+                if (Trace.JobsOn) Trace.Jobs($"scheduled {reflection.Name} #{jobHandle.jobGroup:x} ({participants} participants)");
                 return jobHandle;
             }
             finally
@@ -834,12 +839,15 @@ namespace Unbound.Runtime.Jobs
                 for (int i = due.Count - 1; i >= 0; i--)
                 {
                     var record = due[i];
+                    due[i] = null;
                     try { RunBeforeStart(record); }
                     finally { ReleaseRecordRef(record); }
                 }
             }
             finally
             {
+                for (int i = 0; i < due.Count; i++)
+                    if (due[i] != null) ReleaseRecordRef(due[i]);
                 due.Clear();
                 if (useScratch) t_RunningBeforeStart = false;
             }
