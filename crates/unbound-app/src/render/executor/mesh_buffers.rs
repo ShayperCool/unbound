@@ -179,6 +179,9 @@ impl UnityRenderer {
         let key = (m.mesh, m.source_slot);
         if m.vertices == 0 && m.indices == 0 && m.attributes.is_empty() {
             self.mesh_buffers.remove(&key);
+            if !(0..4).any(|s| self.mesh_buffers.contains_key(&(m.mesh, s))) {
+                self.mesh_buffer_meshes.remove(&m.mesh);
+            }
             return;
         }
         let Some(mesh) = self.meshes.get(&m.mesh) else {
@@ -284,6 +287,7 @@ impl UnityRenderer {
         let (code, count) = index_shader(&m);
         add(m.indices, &binding.index, code, count, true);
         self.mesh_buffers.insert(key, binding);
+        self.mesh_buffer_meshes.insert(m.mesh);
     }
 
     pub(super) fn mesh_has_gpu_indices(&self, mesh: u64) -> bool {
@@ -307,7 +311,7 @@ impl UnityRenderer {
     }
 
     pub(super) fn sync_mesh_buffers(&mut self, mesh: u64, ops: &mut Vec<Op>) -> bool {
-        if self.mesh_buffers.is_empty() {
+        if self.mesh_buffer_meshes.is_empty() || !self.mesh_buffer_meshes.contains(&mesh) {
             return false;
         }
         let index_source = (0..4).rev().find(|slot| {

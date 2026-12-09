@@ -344,6 +344,9 @@ struct DrawPropertySummary {
     main_tex_override: Option<u64>,
     has_texture_override: bool,
     has_buffer_override: bool,
+    has_other_buffer_override: bool,
+    dots_data_buffer: u64,
+    dots_indirect_vis_buffer: u64,
     has_mesh_batch_limits: bool,
     mesh_batch_limits: Option<[f32; 4]>,
 }
@@ -380,12 +383,41 @@ fn mesh_batch_limits_prop() -> PropName {
     *PROP.get_or_init(|| PropName::intern("<MeshInstanceBatchLimits>"))
 }
 
+#[inline]
+fn dots_instance_data_prop() -> PropName {
+    static PROP: std::sync::OnceLock<PropName> = std::sync::OnceLock::new();
+    *PROP.get_or_init(|| PropName::intern(DOTS_INSTANCE_DATA))
+}
+
+#[inline]
+fn dots_indirect_vis_prop() -> PropName {
+    static PROP: std::sync::OnceLock<PropName> = std::sync::OnceLock::new();
+    *PROP.get_or_init(|| PropName::intern(super::dots::INDIRECT_VISIBILITY_BUFFER))
+}
+
 fn scan_draw_properties(properties: &[(PropName, owned::PropertyValue)]) -> DrawPropertySummary {
+    if properties.is_empty() {
+        return DrawPropertySummary {
+            main_tex_override: None,
+            has_texture_override: false,
+            has_buffer_override: false,
+            has_other_buffer_override: false,
+            dots_data_buffer: 0,
+            dots_indirect_vis_buffer: 0,
+            has_mesh_batch_limits: false,
+            mesh_batch_limits: None,
+        };
+    }
     let main_tex = main_tex_prop();
     let batch_limits = mesh_batch_limits_prop();
+    let dots_data = dots_instance_data_prop();
+    let dots_ind_vis = dots_indirect_vis_prop();
     let mut main_tex_override = None;
     let mut has_texture_override = false;
     let mut has_buffer_override = false;
+    let mut has_other_buffer_override = false;
+    let mut dots_data_buffer = 0u64;
+    let mut dots_indirect_vis_buffer = 0u64;
     let mut has_mesh_batch_limits = false;
     let mut mesh_batch_limits = None;
     for &(name, ref value) in properties {
@@ -396,8 +428,15 @@ fn scan_draw_properties(properties: &[(PropName, owned::PropertyValue)]) -> Draw
                     main_tex_override = Some(*handle);
                 }
             }
-            owned::PropertyValue::Buffer(_) => {
+            owned::PropertyValue::Buffer(h) => {
                 has_buffer_override = true;
+                if name == dots_data {
+                    dots_data_buffer = *h;
+                } else if name == dots_ind_vis {
+                    dots_indirect_vis_buffer = *h;
+                } else {
+                    has_other_buffer_override = true;
+                }
                 if name == main_tex {
                     main_tex_override = Some(0);
                 }
@@ -413,6 +452,12 @@ fn scan_draw_properties(properties: &[(PropName, owned::PropertyValue)]) -> Draw
                     main_tex_override = Some(0);
                 } else if name == batch_limits {
                     has_mesh_batch_limits = true;
+                } else if name == dots_data {
+                    dots_data_buffer = 0;
+                    has_other_buffer_override = true;
+                } else if name == dots_ind_vis {
+                    dots_indirect_vis_buffer = 0;
+                    has_other_buffer_override = true;
                 }
             }
         }
@@ -421,9 +466,70 @@ fn scan_draw_properties(properties: &[(PropName, owned::PropertyValue)]) -> Draw
         main_tex_override,
         has_texture_override,
         has_buffer_override,
+        has_other_buffer_override,
+        dots_data_buffer,
+        dots_indirect_vis_buffer,
         has_mesh_batch_limits,
         mesh_batch_limits,
     }
+}
+
+fn zero_extra_parts(
+    device: &wgpu::Device,
+    slot: &mut Option<wgpu::Buffer>,
+    size: u64,
+) -> wgpu::Buffer {
+    let size = size.max(size_of::<resources::ExtraVertex>() as u64);
+    if let Some(b) = slot.as_ref()
+        && b.size() >= size
+    {
+        return b.clone();
+    }
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("unbound zero extra vertices"),
+        size: size.next_power_of_two(),
+        usage: wgpu::BufferUsages::VERTEX,
+        mapped_at_creation: false,
+    });
+    *slot = Some(buffer.clone());
+    buffer
+}
+
+fn push_draw_color_uniform_parts(
+    uniforms: &mut Vec<DrawUniform>,
+    white_draw_uniform: &mut Option<u32>,
+    draw_color_uniforms: &mut HashMap<[u32; 4], u32>,
+    color: [f32; 4],
+) -> u32 {
+    const WHITE_BITS: [u32; 4] = [
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+        1.0f32.to_bits(),
+    ];
+    let bits = color.map(f32::to_bits);
+    if bits == WHITE_BITS {
+        if let Some(offset) = *white_draw_uniform {
+            return offset;
+        }
+        uniforms.push(DrawUniform {
+            color,
+            ..Zeroable::zeroed()
+        });
+        let offset = ((uniforms.len() - 1) as u64 * DRAW_SLOT) as u32;
+        *white_draw_uniform = Some(offset);
+        return offset;
+    }
+    if let Some(&offset) = draw_color_uniforms.get(&bits) {
+        return offset;
+    }
+    uniforms.push(DrawUniform {
+        color,
+        ..Zeroable::zeroed()
+    });
+    let offset = ((uniforms.len() - 1) as u64 * DRAW_SLOT) as u32;
+    draw_color_uniforms.insert(bits, offset);
+    offset
 }
 
 /// Maximum cached override variants in [`GpuMaterial::fast_texture_bgs`] per material.
@@ -527,7 +633,7 @@ struct TargetFormatKey {
 }
 
 /// Number of per-material SRP cache slots (covers shadow, depth/normals, forward, and mirrored passes).
-const SRP_CACHE_SLOTS: usize = 4;
+const SRP_CACHE_SLOTS: usize = 8;
 
 #[inline]
 fn pack_state_flags(overlay: bool, invert_culling: bool, wireframe: bool, point_mode: bool) -> u8 {
@@ -544,6 +650,10 @@ struct SrpMaterialCache {
     pass: i32,
     pass_tags_id: u32,
     keyword_set: u32,
+    instancing_mode: InstancingMode,
+    dots_data_buffer: u64,
+    dots_indirect_vis_buffer: u64,
+    dots_indirect: bool,
     state_flags: u8,
     depth_bias: [u32; 2],
     state_override: Option<commands::StateOverride>,
@@ -1798,6 +1908,7 @@ pub struct UnityRenderer {
     staging_high_water_frame: u64,
     /// Mesh handles referenced by unsubmitted ops in `deferred_passes`.
     pending_mesh_handles: rustc_hash::FxHashSet<u64>,
+    last_pending_mesh: u64,
     /// Texture handles referenced by unsubmitted ops in `deferred_passes`.
     pending_texture_handles: rustc_hash::FxHashSet<u64>,
     /// Underlying GPU texture storages referenced by deferred `Op::Mips` / `Op::Copy` /
@@ -1819,6 +1930,7 @@ pub struct UnityRenderer {
     framebuffer_dirty: bool,
     meshes: HashMap<u64, GpuMesh>,
     mesh_buffers: HashMap<(u64, u8), mesh_buffers::Binding>,
+    mesh_buffer_meshes: rustc_hash::FxHashSet<u64>,
     /// Reusable scratch buffer for packing mesh vertices into SoA sections without per-upload allocs.
     mesh_build_scratch: Vec<u8>,
     /// Zeros standing in for channels 4..7 of meshes without them.
@@ -2089,6 +2201,7 @@ impl UnityRenderer {
             staging_ring: Default::default(),
             staging_high_water_frame: 0,
             pending_mesh_handles: Default::default(),
+            last_pending_mesh: 0,
             pending_texture_handles: Default::default(),
             pending_texture_storage: Default::default(),
             pending_buffer_handles: Default::default(),
@@ -2101,6 +2214,7 @@ impl UnityRenderer {
             framebuffer_dirty: true,
             meshes: HashMap::default(),
             mesh_buffers: HashMap::default(),
+            mesh_buffer_meshes: Default::default(),
             mesh_build_scratch: Vec::new(),
             zero_extra: None,
             textures: HashMap::default(),
@@ -2232,20 +2346,7 @@ impl UnityRenderer {
 
     /// A buffer of at least `size` zero bytes, for channels 4..7 of meshes without them.
     fn zero_extra(&mut self, size: u64) -> wgpu::Buffer {
-        let size = size.max(size_of::<resources::ExtraVertex>() as u64);
-        if let Some(b) = &self.zero_extra
-            && b.size() >= size
-        {
-            return b.clone();
-        }
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("unbound zero extra vertices"),
-            size: size.next_power_of_two(),
-            usage: wgpu::BufferUsages::VERTEX,
-            mapped_at_creation: false,
-        });
-        self.zero_extra = Some(buffer.clone());
-        buffer
+        zero_extra_parts(&self.device, &mut self.zero_extra, size)
     }
 
     /// Puts a texture's new storage in place of `previous` (its texture and sampler): what
@@ -2466,6 +2567,7 @@ impl UnityRenderer {
         self.pre_stage_copies.clear();
         self.pre_stage_buffer_handles.clear();
         self.pending_mesh_handles.clear();
+        self.last_pending_mesh = 0;
         self.pending_texture_handles.clear();
         self.pending_texture_storage.clear();
         self.pending_buffer_handles.clear();
@@ -2696,6 +2798,7 @@ impl UnityRenderer {
                 for slot in 0..4 {
                     self.mesh_buffers.remove(&(handle, slot));
                 }
+                self.mesh_buffer_meshes.remove(&handle);
             }
             Upload::UploadTexture(handle, mut texture) => {
                 // Stored in the screen's channel order only where the screen is blue first.
@@ -5234,33 +5337,12 @@ impl UnityRenderer {
     /// only read its `color` field (vertex tint). Cuts thousands of redundant 256-byte slots down
     /// to one slot per distinct vertex tint color per submission.
     fn push_draw_color_uniform(&mut self, color: [f32; 4]) -> u32 {
-        const WHITE_BITS: [u32; 4] = [
-            1.0f32.to_bits(),
-            1.0f32.to_bits(),
-            1.0f32.to_bits(),
-            1.0f32.to_bits(),
-        ];
-        let bits = color.map(f32::to_bits);
-        if bits == WHITE_BITS {
-            if let Some(offset) = self.white_draw_uniform {
-                return offset;
-            }
-            let offset = self.push_uniform(DrawUniform {
-                color,
-                ..Zeroable::zeroed()
-            });
-            self.white_draw_uniform = Some(offset);
-            return offset;
-        }
-        if let Some(&offset) = self.draw_color_uniforms.get(&bits) {
-            return offset;
-        }
-        let offset = self.push_uniform(DrawUniform {
+        push_draw_color_uniform_parts(
+            &mut self.uniforms,
+            &mut self.white_draw_uniform,
+            &mut self.draw_color_uniforms,
             color,
-            ..Zeroable::zeroed()
-        });
-        self.draw_color_uniforms.insert(bits, offset);
-        offset
+        )
     }
 
     /// The screen target of a ring slot, (re)created at the frame's size.
@@ -6616,7 +6698,10 @@ impl UnityRenderer {
                             self.plugin_target_drawn = true;
                             self.plugin_redirect = Default::default();
                         }
-                        self.pending_mesh_handles.insert(draw.mesh);
+                        if self.last_pending_mesh != draw.mesh {
+                            self.pending_mesh_handles.insert(draw.mesh);
+                            self.last_pending_mesh = draw.mesh;
+                        }
                         self.mark_active_target_textures();
                         if draw.main_texture != 0 {
                             self.mark_pending_texture(draw.main_texture);
@@ -7584,13 +7669,26 @@ impl UnityRenderer {
         // Single scan of the draw's per-draw properties.
         let prop_summary = scan_draw_properties(overrides);
         let no_uav = self.uav_textures == [0; 8];
+        let draw_instancing_mode = if dots.is_some() {
+            InstancingMode::Dots
+        } else if instanced_batch.is_some() {
+            InstancingMode::GpuBatch
+        } else if mesh_instance.is_some() {
+            InstancingMode::MeshReplay
+        } else {
+            InstancingMode::None
+        };
+        let dots_indirect = dots.is_some_and(|(d, _)| d.indirect != 0);
+        let srp_buffers_ok = if draw_instancing_mode == InstancingMode::Dots {
+            !prop_summary.has_other_buffer_override
+        } else {
+            !prop_summary.has_buffer_override
+        };
         let srp_eligible = self.state.srp_batching
             && no_uav
-            && mesh_instance.is_none()
-            && dots.is_none()
-            && instanced_batch.is_none()
+            && draw_instancing_mode != InstancingMode::MeshReplay
             && !prop_summary.has_texture_override
-            && !prop_summary.has_buffer_override
+            && srp_buffers_ok
             && !prop_summary.has_mesh_batch_limits
             && !trace_render()
             && trace_uniforms().is_none();
@@ -7603,15 +7701,33 @@ impl UnityRenderer {
         let depth_bias_bits = self.state.depth_bias.map(f32::to_bits);
         let target_format_key = target.format_key();
         if srp_eligible {
+            let dots_flip = dots.is_some_and(|(d, _)| {
+                d.header[commands::DOTS_HEADER_FLAGS] & commands::DOTS_FLAG_FLIP_WINDING != 0
+            });
             let mirrored = determinant3(&draw.model) < 0.0;
-            let winding_flip = ((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down;
-            let hit = if let Some(mat) = self.materials.get_mut(&draw.material) {
+            let winding_flip =
+                (((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down) != dots_flip;
+            let dots_data_buf = if draw_instancing_mode == InstancingMode::Dots {
+                prop_summary.dots_data_buffer
+            } else {
+                0
+            };
+            let dots_ind_vis_buf = if dots_indirect {
+                prop_summary.dots_indirect_vis_buffer
+            } else {
+                0
+            };
+            if let Some(mat) = self.materials.get_mut(&draw.material) {
                 let mut found = None;
                 for (i, slot) in mat.srp_cache.iter().enumerate() {
                     if let Some(cached) = slot.as_deref()
                         && cached.pass == draw.pass
                         && (draw.pass != -3 || cached.pass_tags_id == self.pass_tags_id)
                         && cached.keyword_set == self.keyword_set
+                        && cached.instancing_mode == draw_instancing_mode
+                        && cached.dots_data_buffer == dots_data_buf
+                        && cached.dots_indirect_vis_buffer == dots_ind_vis_buf
+                        && cached.dots_indirect == dots_indirect
                         && cached.state_flags == state_flags
                         && cached.depth_bias == depth_bias_bits
                         && cached.state_override == self.state.state_override
@@ -7640,6 +7756,13 @@ impl UnityRenderer {
                         mat.srp_cache[0..=idx].rotate_right(1);
                     }
                     let cached = mat.srp_cache[0].as_deref_mut().expect("srp cache hit");
+                    let id = cached.id;
+                    if let Some((inst, _)) = instanced_batch
+                        && !self.compiled.gpu_instanced(id, inst.flags, inst.count)
+                    {
+                        *gpu_batch_fallback = true;
+                        return None;
+                    }
                     cached.last_frame = self.frame_number;
                     if cached.pending_batch != self.batch_id {
                         cached.pending_batch = self.batch_id;
@@ -7650,206 +7773,226 @@ impl UnityRenderer {
                             self.pending_buffer_handles.insert(h);
                         }
                     }
-                    Some((
-                        cached.id,
-                        cached.resolved.clone(),
-                        cached.pipeline.clone(),
-                        cached.material_bg.clone(),
-                        cached.texture_bg.clone(),
-                        cached.buffers_bg.clone(),
-                        cached.block.clone(),
-                        cached.stencil_ref,
-                        cached.main_handle,
-                        cached.mat_has_buffer_props,
-                        cached.extra_vertex_inputs,
-                        cached.vertex_stream_mask,
-                        cached.patch_control_points,
-                        cached.declares_sprite_color,
-                        cached.use_explicit_lab,
-                    ))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some((
-                id,
-                resolved,
-                pipeline,
-                material_bg,
-                texture_bg,
-                buffers_bg,
-                block,
-                stencil_ref,
-                main_handle,
-                mat_has_buffer_props,
-                extra_vertex_inputs,
-                vertex_stream_mask,
-                patch_control_points,
-                declares_sprite_color,
-                use_explicit_lab,
-            )) = hit
-            {
-                let draw_lab = if use_explicit_lab {
-                    &resolved.explicit_all.as_ref().expect("explicit_all").0
-                } else {
-                    &resolved.lab
-                };
+                    let resolved = &*cached.resolved;
+                    let block = &*cached.block;
+                    let draw_lab = if cached.use_explicit_lab {
+                        &resolved.explicit_all.as_ref().expect("explicit_all").0
+                    } else {
+                        &resolved.lab
+                    };
 
-                let offset = self.push_draw_color_uniform(
-                    if draw.tint == commands::DrawTint::Vertices && declares_sprite_color {
-                        [1.0; 4]
+                    let offset = push_draw_color_uniform_parts(
+                        &mut self.uniforms,
+                        &mut self.white_draw_uniform,
+                        &mut self.draw_color_uniforms,
+                        if draw.tint == commands::DrawTint::Vertices && cached.declares_sprite_color
+                        {
+                            [1.0; 4]
+                        } else {
+                            vertex_tint(draw.tint, draw.color)
+                        },
+                    );
+                    let extra = if cached.extra_vertex_inputs {
+                        Some(if has_mesh_extra {
+                            self.meshes
+                                .get(&draw.mesh)
+                                .and_then(|m| m.extra.clone())
+                                .unwrap_or_else(|| {
+                                    zero_extra_parts(&self.device, &mut self.zero_extra, extra_size)
+                                })
+                        } else {
+                            zero_extra_parts(&self.device, &mut self.zero_extra, extra_size)
+                        })
                     } else {
-                        vertex_tint(draw.tint, draw.color)
-                    },
-                );
-                let extra = if extra_vertex_inputs {
-                    Some(if has_mesh_extra {
-                        self.meshes
-                            .get(&draw.mesh)
-                            .and_then(|m| m.extra.clone())
-                            .unwrap_or_else(|| self.zero_extra(extra_size))
-                    } else {
-                        self.zero_extra(extra_size)
-                    })
-                } else {
-                    None
-                };
-                self.globals_index.refresh(&self.globals);
-                let material_props: &owned::Material = &resolved.material;
-                let globals: &[(PropName, owned::PropertyValue)] = &self.globals;
-                let textures = &self.textures;
-                let globals_index = &self.globals_index;
-                let main_tex_prop = self.known_props.main_tex;
-                let size = |name: PropName| {
-                    let mut handle = if name == main_tex_prop {
-                        main_handle
-                    } else {
-                        layered_texture(overrides, material_props, name)
+                        None
                     };
-                    if handle == 0
-                        && !resolved.declares(name.as_str())
-                        && let Some(owned::PropertyValue::Texture { handle: h, .. }) =
-                            globals_index.find(globals, name)
-                    {
-                        handle = *h;
-                    }
-                    textures
-                        .get(&handle::split(handle).0)
-                        .map(|t| t.logical.unwrap_or((t.width, t.height)))
-                };
-                let buffers = &self.buffers;
-                let global_buffers = &self.global_buffers;
-                let has_any_cb = mat_has_buffer_props || !global_buffers.is_empty();
-                let constant_buffer = |name: PropName| -> Option<compiled::ConstantBufferRef<'_>> {
-                    if !has_any_cb {
-                        return None;
-                    }
-                    let handle = if mat_has_buffer_props
-                        && let Some(owned::PropertyValue::Buffer(h)) = material_props.get_prop(name)
-                    {
-                        Some(*h)
-                    } else {
-                        global_buffers.get(&name).copied()
-                    }?;
-                    let b = buffers.get(&handle)?;
-                    let bytes = b.shadow.as_deref()?;
-                    Some(compiled::ConstantBufferRef {
-                        handle,
-                        revision: b.revision,
-                        bytes,
-                    })
-                };
-                let (camera_view, camera_proj, camera_clip_planes) =
-                    self.state.camera.unwrap_or((view, projection, None));
-                let values = compiled::DrawValues {
-                    gizmo_draw: self.state.gizmo_draw,
-                    default_rendering_layer: self.default_rendering_layer,
-                    color: draw.color,
-                    sprite_color: match draw.tint {
-                        commands::DrawTint::None => [1.0; 4],
-                        _ => draw.color,
-                    },
-                    model: draw.model,
-                    view,
-                    proj: projection,
-                    gpu_proj: gpu_projection,
-                    flipped,
-                    reversed_z: self.conventions.reversed_z,
-                    camera_view,
-                    camera_proj,
-                    camera_clip_planes,
-                    screen: [tw as f32, th as f32],
-                    time,
-                    linear: space == 1,
-                    material: material_props,
-                    overrides,
-                    hidden: (draw.tint == commands::DrawTint::Constant && declares_sprite_color)
-                        .then_some(self.known_props.renderer_color),
-                    lab: draw_lab,
-                    globals,
-                    globals_index,
-                    globals_revision: self.globals_revision,
-                    textures_generation: self.generation,
-                    main_texture_handle: main_handle,
-                    texture_size: &size,
-                    constant_buffer: &constant_buffer,
-                    instance: None,
-                    instance_empty: false,
-                    element: None,
-                };
-                let device = &self.device;
-                let staging_ring = &mut self.staging_ring;
-                let frame_number = self.frame_number;
-                self.compiled.ensure_mapped_chunk(id, |bytes| {
-                    staging_ring
-                        .acquire(device, bytes, frame_number)
-                        .map(staging::AcquiredChunk::into_parts)
-                });
-                let program_offsets = self.compiled.push_with_hints(
-                    id,
-                    &values,
-                    Some(&*block),
-                    self.camera_revision,
-                    has_any_cb,
-                    true,
-                );
-                let range = if patch_control_points == 4 && sub.quad_count > 0 {
-                    let count = if shape.count > 0 {
-                        sub.quad_count.min(shape.count)
-                    } else {
-                        sub.quad_count
+                    self.globals_index.refresh(&self.globals);
+                    let material_props: &owned::Material = &resolved.material;
+                    let globals: &[(PropName, owned::PropertyValue)] = &self.globals;
+                    let textures = &self.textures;
+                    let globals_index = &self.globals_index;
+                    let main_tex_prop = self.known_props.main_tex;
+                    let main_handle = cached.main_handle;
+                    let size = |name: PropName| {
+                        let mut handle = if name == main_tex_prop {
+                            main_handle
+                        } else {
+                            layered_texture(overrides, material_props, name)
+                        };
+                        if handle == 0
+                            && !resolved.declares(name.as_str())
+                            && let Some(owned::PropertyValue::Texture { handle: h, .. }) =
+                                globals_index.find(globals, name)
+                        {
+                            handle = *h;
+                        }
+                        textures
+                            .get(&handle::split(handle).0)
+                            .map(|t| t.logical.unwrap_or((t.width, t.height)))
                     };
-                    sub.quad_start..sub.quad_start + count
-                } else {
-                    sub.start..sub.start + sub.count
-                };
-                planned.push(Planned::Draw(PlannedDraw {
-                    pipeline,
-                    vertex,
-                    vertex_sections,
-                    vertex_stream_mask,
-                    extra,
-                    index,
-                    index_format: wgpu::IndexFormat::Uint32,
-                    range,
-                    base_vertex: sub.base_vertex,
-                    material: material_bg,
-                    texture: texture_bg,
-                    buffers: buffers_bg,
-                    offset,
-                    stencil_ref,
-                    viewport,
-                    scissor,
-                    program: (id, program_offsets),
-                    instances: 1,
-                    first_instance: 0,
-                    first_bound_vertex: 0,
-                    indirect: None,
-                    window: None,
-                }));
-                return None;
+                    let buffers = &self.buffers;
+                    let global_buffers = &self.global_buffers;
+                    let mat_has_buffer_props = cached.mat_has_buffer_props;
+                    let has_any_cb = mat_has_buffer_props
+                        || !global_buffers.is_empty()
+                        || dots_data_buf != 0
+                        || dots_ind_vis_buf != 0;
+                    let dots_data_prop = self.known_props.dots_instance_data;
+                    let dots_ind_vis_prop = dots_indirect_vis_prop();
+                    let constant_buffer =
+                        |name: PropName| -> Option<compiled::ConstantBufferRef<'_>> {
+                            if !has_any_cb {
+                                return None;
+                            }
+                            let handle = if dots_data_buf != 0 && name == dots_data_prop {
+                                Some(dots_data_buf)
+                            } else if dots_ind_vis_buf != 0 && name == dots_ind_vis_prop {
+                                Some(dots_ind_vis_buf)
+                            } else if mat_has_buffer_props
+                                && let Some(owned::PropertyValue::Buffer(h)) =
+                                    material_props.get_prop(name)
+                            {
+                                Some(*h)
+                            } else {
+                                global_buffers.get(&name).copied()
+                            }?;
+                            let b = buffers.get(&handle)?;
+                            let bytes = b.shadow.as_deref()?;
+                            Some(compiled::ConstantBufferRef {
+                                handle,
+                                revision: b.revision,
+                                bytes,
+                            })
+                        };
+                    let (camera_view, camera_proj, camera_clip_planes) =
+                        self.state.camera.unwrap_or((view, projection, None));
+                    let values = compiled::DrawValues {
+                        gizmo_draw: self.state.gizmo_draw,
+                        default_rendering_layer: self.default_rendering_layer,
+                        color: draw.color,
+                        sprite_color: match draw.tint {
+                            commands::DrawTint::None => [1.0; 4],
+                            _ => draw.color,
+                        },
+                        model: draw.model,
+                        view,
+                        proj: projection,
+                        gpu_proj: gpu_projection,
+                        flipped,
+                        reversed_z: self.conventions.reversed_z,
+                        camera_view,
+                        camera_proj,
+                        camera_clip_planes,
+                        screen: [tw as f32, th as f32],
+                        time,
+                        linear: space == 1,
+                        material: material_props,
+                        overrides,
+                        hidden: (draw.tint == commands::DrawTint::Constant
+                            && cached.declares_sprite_color)
+                            .then_some(self.known_props.renderer_color),
+                        lab: draw_lab,
+                        globals,
+                        globals_index,
+                        globals_revision: self.globals_revision,
+                        textures_generation: self.generation,
+                        main_texture_handle: main_handle,
+                        texture_size: &size,
+                        constant_buffer: &constant_buffer,
+                        instance: None,
+                        instance_empty: false,
+                        element: None,
+                    };
+                    let device = &self.device;
+                    let staging_ring = &mut self.staging_ring;
+                    let frame_number = self.frame_number;
+                    self.compiled.ensure_mapped_chunk(id, |bytes| {
+                        staging_ring
+                            .acquire(device, bytes, frame_number)
+                            .map(staging::AcquiredChunk::into_parts)
+                    });
+                    let allow_identity = draw_instancing_mode == InstancingMode::None;
+                    let program_offsets = self.compiled.push_with_hints(
+                        id,
+                        &values,
+                        Some(block),
+                        self.camera_revision,
+                        has_any_cb,
+                        allow_identity,
+                    );
+                    if let Some((inst, inst_floats)) = instanced_batch {
+                        self.compiled.write_instanced_batch(
+                            id,
+                            &program_offsets,
+                            inst,
+                            inst_floats,
+                            &values,
+                        );
+                    }
+                    let mut window = None;
+                    if let Some((dots_draw, visible)) = dots {
+                        if dots_data_buf != 0 {
+                            self.pending_buffer_handles.insert(dots_data_buf);
+                        }
+                        let data = (dots_data_buf != 0)
+                            .then(|| self.buffers.get(&dots_data_buf))
+                            .flatten();
+                        let data_size = data.map_or(0, |b| b.size);
+                        window = self
+                            .compiled
+                            .write_dots(
+                                id,
+                                &program_offsets,
+                                dots_draw,
+                                visible,
+                                overrides,
+                                data_size,
+                            )
+                            .zip(data)
+                            .map(|((offset, source_offset, size), b)| WindowCopy {
+                                source: b.buffer.clone(),
+                                source_offset,
+                                offset,
+                                size,
+                            });
+                    }
+                    let range = if cached.patch_control_points == 4 && sub.quad_count > 0 {
+                        let count = if shape.count > 0 {
+                            sub.quad_count.min(shape.count)
+                        } else {
+                            sub.quad_count
+                        };
+                        sub.quad_start..sub.quad_start + count
+                    } else {
+                        sub.start..sub.start + sub.count
+                    };
+                    let instances = instanced_batch.map_or(1, |(inst, _)| inst.count);
+                    planned.push(Planned::Draw(PlannedDraw {
+                        pipeline: cached.pipeline.clone(),
+                        vertex,
+                        vertex_sections,
+                        vertex_stream_mask: cached.vertex_stream_mask,
+                        extra,
+                        index,
+                        index_format: wgpu::IndexFormat::Uint32,
+                        range,
+                        base_vertex: sub.base_vertex,
+                        material: cached.material_bg.clone(),
+                        texture: cached.texture_bg.clone(),
+                        buffers: cached.buffers_bg.clone(),
+                        offset,
+                        stencil_ref: cached.stencil_ref,
+                        viewport,
+                        scissor,
+                        program: (id, program_offsets),
+                        instances,
+                        first_instance: 0,
+                        first_bound_vertex: 0,
+                        indirect: None,
+                        window,
+                    }));
+                    return None;
+                }
             }
         }
         let Some(material) = self.materials.get(&draw.material) else {
@@ -8618,7 +8761,17 @@ impl UnityRenderer {
                     .cloned()
             {
                 let winding_flip =
-                    ((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down;
+                    (((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down) != flip;
+                let dots_data_buf = if draw_instancing_mode == InstancingMode::Dots {
+                    prop_summary.dots_data_buffer
+                } else {
+                    0
+                };
+                let dots_ind_vis_buf = if dots_indirect {
+                    prop_summary.dots_indirect_vis_buffer
+                } else {
+                    0
+                };
                 let override_hash = texture_overrides_hash(&[], false, draw.main_texture);
                 let main_reads_global =
                     draw.main_texture == 0 && mat_main_tex_handle == 0 && !mat_declares_main_tex;
@@ -8662,14 +8815,35 @@ impl UnityRenderer {
                     main_is_rt || fast_tex_info.as_ref().map_or(true, |(is_rt, _)| *is_rt);
                 let fast_buf_handles = if buffers_bg.is_some() {
                     if !mat_has_buffer_props {
-                        self.fast_buffer_bgs
-                            .get(&id)
-                            .filter(|f| {
-                                f.global_buffers_revision == self.global_buffers_revision
-                                    && f.buffer_group_epoch == self.buffer_group_epoch
-                                    && f.pending_batch == self.batch_id
-                            })
-                            .map(|f| f.bound_handles.clone())
+                        if draw_instancing_mode == InstancingMode::Dots {
+                            let dots_data_prop = self.known_props.dots_instance_data;
+                            let dots_ind_vis_prop = dots_indirect_vis_prop();
+                            let mut handles = Vec::with_capacity(program_ref.buffers.len());
+                            for &name in self.compiled.buffer_names(id) {
+                                let h = if name == dots_data_prop {
+                                    dots_data_buf
+                                } else if dots_indirect && name == dots_ind_vis_prop {
+                                    dots_ind_vis_buf
+                                } else if !dots_indirect && name == dots_ind_vis_prop {
+                                    0
+                                } else {
+                                    self.global_buffers.get(&name).copied().unwrap_or(0)
+                                };
+                                if h != 0 && !handles.contains(&h) {
+                                    handles.push(h);
+                                }
+                            }
+                            Some(handles)
+                        } else {
+                            self.fast_buffer_bgs
+                                .get(&id)
+                                .filter(|f| {
+                                    f.global_buffers_revision == self.global_buffers_revision
+                                        && f.buffer_group_epoch == self.buffer_group_epoch
+                                        && f.pending_batch == self.batch_id
+                                })
+                                .map(|f| f.bound_handles.clone())
+                        }
                     } else {
                         None
                     }
@@ -8697,6 +8871,10 @@ impl UnityRenderer {
                         0
                     },
                     keyword_set: self.keyword_set,
+                    instancing_mode: draw_instancing_mode,
+                    dots_data_buffer: dots_data_buf,
+                    dots_indirect_vis_buffer: dots_ind_vis_buf,
+                    dots_indirect,
                     state_flags,
                     depth_bias: depth_bias_bits,
                     state_override: self.state.state_override,
@@ -8742,6 +8920,10 @@ impl UnityRenderer {
                             s.as_deref().is_some_and(|c| {
                                 c.pass == entry.pass
                                     && c.pass_tags_id == entry.pass_tags_id
+                                    && c.instancing_mode == entry.instancing_mode
+                                    && c.dots_data_buffer == entry.dots_data_buffer
+                                    && c.dots_indirect_vis_buffer == entry.dots_indirect_vis_buffer
+                                    && c.dots_indirect == entry.dots_indirect
                                     && c.winding_flip == entry.winding_flip
                             })
                         })
@@ -12358,8 +12540,52 @@ mod tests {
         assert_eq!(s.main_tex_override, Some(20));
         assert!(s.has_texture_override);
         assert!(s.has_buffer_override);
+        assert!(!s.has_other_buffer_override);
+        assert_eq!(s.dots_data_buffer, 7);
+        assert_eq!(s.dots_indirect_vis_buffer, 0);
         assert!(s.has_mesh_batch_limits);
         assert_eq!(s.mesh_batch_limits, Some([511.0, 1023.0, 16384.0, 0.0]));
+
+        // DOTS indirect visibility buffer is recognized alongside `unity_DOTSInstanceData`, while
+        // any non-DOTS buffer override or non-buffer shadowing sets `has_other_buffer_override`.
+        let dots_both: Vec<(PropName, owned::PropertyValue)> = vec![
+            (
+                "unity_DOTSInstanceData".into(),
+                owned::PropertyValue::Buffer(7),
+            ),
+            (
+                crate::render::dots::INDIRECT_VISIBILITY_BUFFER.into(),
+                owned::PropertyValue::Buffer(9),
+            ),
+        ];
+        let sd = scan_draw_properties(&dots_both);
+        assert!(sd.has_buffer_override);
+        assert!(!sd.has_other_buffer_override);
+        assert_eq!(sd.dots_data_buffer, 7);
+        assert_eq!(sd.dots_indirect_vis_buffer, 9);
+
+        let extra_buf: Vec<(PropName, owned::PropertyValue)> = vec![
+            (
+                "unity_DOTSInstanceData".into(),
+                owned::PropertyValue::Buffer(7),
+            ),
+            ("_CustomBuf".into(), owned::PropertyValue::Buffer(11)),
+        ];
+        assert!(scan_draw_properties(&extra_buf).has_other_buffer_override);
+
+        let shadowed_dots: Vec<(PropName, owned::PropertyValue)> = vec![
+            (
+                "unity_DOTSInstanceData".into(),
+                owned::PropertyValue::Buffer(7),
+            ),
+            (
+                "unity_DOTSInstanceData".into(),
+                owned::PropertyValue::Float(1.0),
+            ),
+        ];
+        let ss = scan_draw_properties(&shadowed_dots);
+        assert!(ss.has_other_buffer_override);
+        assert_eq!(ss.dots_data_buffer, 0);
 
         // Trailing non-texture `_MainTex` masks an earlier texture override.
         let masked: Vec<(PropName, owned::PropertyValue)> = vec![

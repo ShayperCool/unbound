@@ -363,6 +363,8 @@ struct ProgramGpu {
     dots: super::dots::DotsLayout,
     /// Where it takes hardware GPU instancing arrays (`UnityInstancing_*`, `UnityDrawCallInfo`).
     gpu_instancing: GpuInstancingLayout,
+    /// Whether `program.keywords` contains `DOTS_INSTANCING_ON` or `INSTANCING_ON`.
+    has_instancing_keyword: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1055,12 +1057,11 @@ struct UniformCaches {
     override_sig_scratch: Vec<u32>,
     /// Pass-wide base templates for non-shared bindings (`(start, alloc_len)` in `template_data`).
     binding_templates: HashMap<SharedBindingKey, (u32, u32)>,
-    /// 1-entry inline MRU cache for `shared_bindings` hits on consecutive draws.
-    last_shared_binding: Option<(SharedBindingKey, u32)>,
-    /// 1-entry inline MRU cache for `shared_identity_bindings` hits on consecutive draws.
-    last_identity_binding: Option<(SharedBindingKey, u32)>,
-    /// 1-entry inline MRU cache for `binding_templates` hits on consecutive draws.
-    last_binding_template: Option<(SharedBindingKey, u32, u32)>,
+    /// Per-binding inline MRU caches avoiding `HashMap` lookups across consecutive draws with
+    /// multiple uniform bindings (e.g., camera + material + per-draw cbuffers).
+    last_shared_binding: [Option<(SharedBindingKey, u32)>; MAX_UNIFORM_BINDINGS],
+    last_identity_binding: [Option<(SharedBindingKey, u32)>; MAX_UNIFORM_BINDINGS],
+    last_binding_template: [Option<(SharedBindingKey, u32, u32)>; MAX_UNIFORM_BINDINGS],
     /// CPU-only backing storage for pass-wide base templates (not uploaded to GPU).
     template_data: Vec<u8>,
     /// Shared zeroed `DRAW_SLOT` in `data` for programs without uniform bindings.
@@ -1094,9 +1095,9 @@ impl UniformCaches {
         self.override_key_arena.clear();
         self.override_sig_scratch.clear();
         self.binding_templates.clear();
-        self.last_shared_binding = None;
-        self.last_identity_binding = None;
-        self.last_binding_template = None;
+        self.last_shared_binding = [None; MAX_UNIFORM_BINDINGS];
+        self.last_identity_binding = [None; MAX_UNIFORM_BINDINGS];
+        self.last_binding_template = [None; MAX_UNIFORM_BINDINGS];
         self.template_data.clear();
         self.empty_slot = None;
     }
@@ -1652,6 +1653,10 @@ impl CompiledPrograms {
             program.vertex_inputs,
             program.extra_vertex_inputs,
         );
+        let has_instancing_keyword = program
+            .keywords
+            .iter()
+            .any(|k| k == "DOTS_INSTANCING_ON" || k == "INSTANCING_ON");
         let gpu = ProgramGpu {
             shader: shader.into(),
             plan,
@@ -1666,6 +1671,7 @@ impl CompiledPrograms {
             sprite_color: program.uniforms.iter().any(|u| u.name == SPRITE_COLOR),
             dots: super::dots::DotsLayout::of(&program),
             gpu_instancing: GpuInstancingLayout::of(&program),
+            has_instancing_keyword,
             vertex,
             fragment,
             native_stages,
@@ -1735,6 +1741,10 @@ impl CompiledPrograms {
             label: Some("test module"),
             source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
+        let has_instancing_keyword = program
+            .keywords
+            .iter()
+            .any(|k| k == "DOTS_INSTANCING_ON" || k == "INSTANCING_ON");
         let gpu = ProgramGpu {
             shader: "Test/Dummy".into(),
             plan,
@@ -1745,6 +1755,7 @@ impl CompiledPrograms {
             sprite_color: false,
             dots: super::dots::DotsLayout::of(&program),
             gpu_instancing: GpuInstancingLayout::of(&program),
+            has_instancing_keyword,
             vertex: module.clone(),
             fragment: module,
             native_stages: None,
@@ -2011,13 +2022,8 @@ impl CompiledPrograms {
             camera_revision,
         );
         let gpu = &self.programs[idx];
-        let allow_identity = allow_identity_cache
-            && !gpu.dots.instanced()
-            && !gpu
-                .program
-                .keywords
-                .iter()
-                .any(|k| k == "DOTS_INSTANCING_ON" || k == "INSTANCING_ON");
+        let allow_identity =
+            allow_identity_cache && !gpu.dots.instanced() && !gpu.has_instancing_keyword;
         push_program_uniforms_with_hints(
             id,
             &gpu.program,
@@ -2126,7 +2132,10 @@ impl CompiledPrograms {
             self.caches.fallback_dst_offset
         };
         let want = if next_dst == 0 {
-            (need as u64).max(self.last_batch_bytes)
+            let with_headroom = self
+                .last_batch_bytes
+                .saturating_add(self.last_batch_bytes >> 3);
+            (need as u64).max(with_headroom)
         } else {
             (need as u64).saturating_mul(8).max(256 * 1024)
         };
@@ -3985,7 +3994,8 @@ fn push_program_uniforms_with_hints(
             // arrays). Also applies to instanced replay draws since `!bp.has_per_draw_builtin`
             // and `(override_mask & bit) == 0` guarantee no instanced/override uniform lies here.
             if !bp.has_per_draw_builtin && (override_mask & bit) == 0 {
-                if let Some((last_key, cached_at)) = caches.last_shared_binding
+                if k < MAX_UNIFORM_BINDINGS
+                    && let Some((last_key, cached_at)) = caches.last_shared_binding[k]
                     && last_key == key
                 {
                     offsets[k] = cached_at;
@@ -3993,7 +4003,9 @@ fn push_program_uniforms_with_hints(
                     continue;
                 }
                 if let Some(&cached_at) = caches.shared_bindings.get(&key) {
-                    caches.last_shared_binding = Some((key, cached_at));
+                    if k < MAX_UNIFORM_BINDINGS {
+                        caches.last_shared_binding[k] = Some((key, cached_at));
+                    }
                     offsets[k] = cached_at;
                     shared_mask |= bit;
                     continue;
@@ -4022,7 +4034,8 @@ fn push_program_uniforms_with_hints(
                     camera_id: cam.id,
                     ..key
                 };
-                if let Some((last_key, cached_at)) = caches.last_identity_binding
+                if k < MAX_UNIFORM_BINDINGS
+                    && let Some((last_key, cached_at)) = caches.last_identity_binding[k]
                     && last_key == id_key
                 {
                     offsets[k] = cached_at;
@@ -4030,7 +4043,9 @@ fn push_program_uniforms_with_hints(
                     continue;
                 }
                 if let Some(&cached_at) = caches.shared_identity_bindings.get(&id_key) {
-                    caches.last_identity_binding = Some((id_key, cached_at));
+                    if k < MAX_UNIFORM_BINDINGS {
+                        caches.last_identity_binding[k] = Some((id_key, cached_at));
+                    }
                     offsets[k] = cached_at;
                     shared_mask |= bit;
                     continue;
@@ -4126,8 +4141,8 @@ fn push_program_uniforms_with_hints(
                         .is_some()
                 });
             if !has_array_override {
-                let (tpl_start, tpl_len) = if let Some((last_key, s, l)) =
-                    caches.last_binding_template
+                let (tpl_start, tpl_len) = if k < MAX_UNIFORM_BINDINGS
+                    && let Some((last_key, s, l)) = caches.last_binding_template[k]
                     && last_key == key
                 {
                     (s, l)
@@ -4175,7 +4190,9 @@ fn push_program_uniforms_with_hints(
                         }
                         (start as u32, alloc as u32)
                     });
-                    caches.last_binding_template = Some((key, entry.0, entry.1));
+                    if k < MAX_UNIFORM_BINDINGS {
+                        caches.last_binding_template[k] = Some((key, entry.0, entry.1));
+                    }
                     entry
                 };
                 let at = sink.append_slice(
@@ -4490,11 +4507,17 @@ fn push_program_uniforms_with_hints(
 
     for &(key, at) in &pending_cache[..pending_count] {
         caches.shared_bindings.insert(key, at);
-        caches.last_shared_binding = Some((key, at));
+        let bk = key.binding as usize;
+        if bk < MAX_UNIFORM_BINDINGS {
+            caches.last_shared_binding[bk] = Some((key, at));
+        }
     }
     for &(key, at) in &pending_identity_cache[..pending_identity_count] {
         caches.shared_identity_bindings.insert(key, at);
-        caches.last_identity_binding = Some((key, at));
+        let bk = key.binding as usize;
+        if bk < MAX_UNIFORM_BINDINGS {
+            caches.last_identity_binding[bk] = Some((key, at));
+        }
     }
     for &(sig_hash, key, arena_start, arena_len, at) in
         &pending_override_cache[..pending_override_count]
