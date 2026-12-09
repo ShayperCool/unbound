@@ -900,12 +900,10 @@ fn build_without_stubs(family: &str) -> Result<NoStubsBuild> {
         .arg("-p:UnboundNoStubs=true")
         .arg("-p:UnboundNoStubsDirName=UnityEngine-nostubs-cli")
         .arg(format!("-p:UnboundStubFamily={family}"))
-        // Its own intermediate directory, so the normal build stays incremental.
+        // Its own managed-build target + obj dir so the normal build and Unbound.StubGen stay isolated.
         .arg(format!(
-            "-p:IntermediateOutputPath={}/",
-            target
-                .join("managed-build/obj/UnityEngine-nostubs")
-                .display()
+            "-p:UnboundTarget={}/",
+            target.join("managed-build").display()
         ))
         .arg("-o")
         .arg(&no_stubs)

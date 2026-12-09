@@ -10,6 +10,6 @@
     <OutDir>$(BaseOutputPath)$(Configuration)/$(TargetFramework)/</OutDir>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../Unbound.ApiTools/Unbound.ApiTools.csproj" GlobalPropertiesToRemove="OutputPath;OutDir" />
+    <ProjectReference Include="../Unbound.ApiTools/Unbound.ApiTools.csproj" />
   </ItemGroup>
 </Project>

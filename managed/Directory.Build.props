@@ -17,4 +17,12 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <NuGetAudit>false</NuGetAudit>
   </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ProjectReference>
+      <!-- Keep -o / OutputPath local to the root project (e.g. `dotnet build -o <target>/managed
+           Unbound.Host.csproj`) so direct and transitive ProjectReferences do not evaluate as
+           duplicate parallel nodes sharing the same obj/ directory. -->
+      <GlobalPropertiesToRemove>%(GlobalPropertiesToRemove);OutputPath;OutDir</GlobalPropertiesToRemove>
+    </ProjectReference>
+  </ItemDefinitionGroup>
 </Project>
