@@ -41,7 +41,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 85;
+pub const FORMAT_VERSION: u32 = 87;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -709,6 +709,177 @@ fn words(w: &[&str]) -> Vec<String> {
 /// supplied per draw; the GPU instance input still carries the logical ID.
 pub const MESH_INSTANCE_REPLAY: &str = "UNBOUND_MESH_INSTANCE_REPLAY";
 
+/// Internal variant for hardware GPU instanced batches (`INSTANCING_ON` with a fixed uniform-array
+/// upper bound so `UnityInstancing_PerDraw*` cbuffers fit within uniform buffer binding limits).
+pub const GPU_INSTANCING_BATCH: &str = "UNBOUND_GPU_INSTANCING_BATCH";
+
+/// Maximum instances packed into a single hardware GPU instanced draw batch.
+pub const GPU_INSTANCING_MAX_COUNT: u32 = 64;
+
+/// Removes `cbuffer UnityInstancing_*` blocks whose sole struct-array body has no fields (which
+/// Unity's `UnityInstancing` headers emit under options like `nomatrices` or `nolightmap` and
+/// which glslang compiles into SPIR-V block arrays missing `ArrayStride`), preserving newlines.
+fn strip_empty_instancing_cbuffers(text: String) -> String {
+    const NEEDLE: &str = "UnityInstancing_";
+    if !text.contains(NEEDLE) {
+        return text;
+    }
+    let bytes = text.as_bytes();
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut search = 0;
+    while let Some(rel) = text[search..].find(NEEDLE) {
+        let name_start = search + rel;
+        search = name_start + NEEDLE.len();
+        // Must be preceded by `cbuffer` + whitespace.
+        let mut p = name_start;
+        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        if p < 7 || &bytes[p - 7..p] != b"cbuffer" {
+            continue;
+        }
+        let kw_start = p - 7;
+        if kw_start > 0
+            && (bytes[kw_start - 1].is_ascii_alphanumeric() || bytes[kw_start - 1] == b'_')
+        {
+            continue;
+        }
+        // Advance past the cbuffer name and optional `: register(...)` to `{`.
+        let mut q = search;
+        while q < bytes.len() && bytes[q] != b'{' && bytes[q] != b';' {
+            q += 1;
+        }
+        if q >= bytes.len() || bytes[q] != b'{' {
+            continue;
+        }
+        let cb_open = q;
+        let Some(cb_close) = find_matching_brace(bytes, cb_open) else {
+            continue;
+        };
+        let mut cb_end = cb_close + 1;
+        let mut after = cb_end;
+        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        if after < bytes.len() && bytes[after] == b';' {
+            cb_end = after + 1;
+        }
+        if cbuffer_has_only_empty_struct(&bytes[cb_open + 1..cb_close]) {
+            edits.push((kw_start, cb_end));
+        }
+        search = cb_end;
+    }
+    if edits.is_empty() {
+        return text;
+    }
+    let mut out = text.into_bytes();
+    for (s, e) in edits {
+        for b in &mut out[s..e] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    }
+    // SAFETY: only ASCII non-newline bytes in ASCII ranges were replaced with ASCII space.
+    String::from_utf8(out).expect("ASCII replacement preserves UTF-8")
+}
+
+fn find_matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn cbuffer_has_only_empty_struct(body: &[u8]) -> bool {
+    let mut i = skip_ws_and_directives(body, 0);
+    if i >= body.len() {
+        return true;
+    }
+    if !body[i..].starts_with(b"struct") {
+        return false;
+    }
+    i += 6;
+    if i < body.len() && (body[i].is_ascii_alphanumeric() || body[i] == b'_') {
+        return false;
+    }
+    // Optional struct tag name before `{`.
+    while i < body.len() && body[i] != b'{' {
+        if body[i] == b';' {
+            return false;
+        }
+        i += 1;
+    }
+    if i >= body.len() {
+        return false;
+    }
+    let Some(s_close) = find_matching_brace(body, i) else {
+        return false;
+    };
+    // The struct body must contain only whitespace, `;`, or `#line ...` directives.
+    let inner = &body[i + 1..s_close];
+    let mut j = 0;
+    while j < inner.len() {
+        j = skip_ws_and_directives(inner, j);
+        if j < inner.len() {
+            if inner[j] == b';' {
+                j += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    // After `}`, expect the array declarator (`name[N];`) and nothing else.
+    let mut k = s_close + 1;
+    while k < body.len() && body[k] != b';' {
+        if body[k] == b'{' || body[k] == b'}' {
+            return false;
+        }
+        k += 1;
+    }
+    if k < body.len() && body[k] == b';' {
+        k += 1;
+    }
+    skip_ws_and_directives(body, k) == body.len()
+}
+
+fn skip_ws_and_directives(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            break;
+        }
+    }
+    i
+}
+
 /// The keyword Unbound adds for the variant of a framebuffer-fetching program drawn into a
 /// multisampled target: its fetch reads each fragment's own sample ([`fetch::rewrite`]).
 pub const FETCH_MULTISAMPLED: &str = "UNBOUND_FETCH_MULTISAMPLED";
@@ -1129,6 +1300,11 @@ impl ShaderCompiler {
         let mut selected = pragmas.select(keywords);
         if keywords.iter().any(|k| k == MESH_INSTANCE_REPLAY) {
             selected.push(MESH_INSTANCE_REPLAY.into());
+        }
+        if keywords.iter().any(|k| k == GPU_INSTANCING_BATCH)
+            && selected.iter().any(|k| k == "INSTANCING_ON")
+        {
+            selected.push(GPU_INSTANCING_BATCH.into());
         }
         let fetch_multisampled = keywords.iter().any(|k| k == FETCH_MULTISAMPLED);
         if fetch_multisampled {
@@ -1686,6 +1862,12 @@ impl ShaderCompiler {
         for k in keywords {
             d.push((k.clone(), "1".into()));
         }
+        if keywords.iter().any(|k| k == GPU_INSTANCING_BATCH) {
+            d.push((
+                "UNITY_FORCE_MAX_INSTANCE_COUNT".into(),
+                GPU_INSTANCING_MAX_COUNT.to_string(),
+            ));
+        }
         d
     }
 
@@ -1830,6 +2012,12 @@ impl ShaderCompiler {
         // (surface analysis, the compilers) gets them by their usual names.
         if defines.iter().any(|(k, _)| k == FRAMEBUFFER_FETCH_ENABLED) {
             out.text = fetch::semantics(&out.text);
+        }
+        // UnityInstancing declares empty `UnityInstancing_PerDraw*` struct-array cbuffers when
+        // options such as `nomatrices` or `nolightmap` disable all fields in a block; glslang
+        // emits such empty block arrays without `ArrayStride`, failing SPIR-V validation.
+        if defines.iter().any(|(k, _)| k == GPU_INSTANCING_BATCH) {
+            out.text = strip_empty_instancing_cbuffers(out.text);
         }
         Ok(out)
     }
@@ -4412,6 +4600,158 @@ float4 frag() : SV_Target { return 1; }
             compiled.uniforms.iter().any(|u| u.name == "_NormalToWorld"),
             "a per-draw uniform"
         );
+    }
+
+    #[test]
+    fn gpu_instancing_batch_expands_struct_arrays_with_fixed_max_count() {
+        let source = r#"
+#pragma vertex vert
+#pragma fragment frag
+#pragma multi_compile_instancing
+#if defined(INSTANCING_ON)
+    #ifdef UNITY_FORCE_MAX_INSTANCE_COUNT
+        #define UNITY_INSTANCED_ARRAY_SIZE UNITY_FORCE_MAX_INSTANCE_COUNT
+    #else
+        #define UNITY_INSTANCED_ARRAY_SIZE 2
+    #endif
+    static uint unity_InstanceID;
+    cbuffer UnityDrawCallInfo { int unity_BaseInstanceID; int unity_InstanceCount; };
+    cbuffer UnityInstancing_PerDraw0 {
+        struct {
+            float4x4 unity_ObjectToWorldArray;
+            float4x4 unity_WorldToObjectArray;
+        } unity_Builtins0Array[UNITY_INSTANCED_ARRAY_SIZE];
+    };
+    cbuffer UnityInstancing_Props {
+        struct {
+            float4 _BaseColor;
+        } PropsArray[UNITY_INSTANCED_ARRAY_SIZE];
+    };
+#else
+    float4x4 unity_ObjectToWorld;
+    float4 _BaseColor;
+#endif
+struct A {
+    float4 p : POSITION;
+#if defined(INSTANCING_ON)
+    uint instanceID : SV_InstanceID;
+#endif
+};
+struct V {
+    float4 p : SV_POSITION;
+    float4 c : TEXCOORD0;
+};
+V vert(A a) {
+    V o;
+#if defined(INSTANCING_ON)
+    unity_InstanceID = a.instanceID + unity_BaseInstanceID;
+    o.p = mul(unity_Builtins0Array[unity_InstanceID].unity_ObjectToWorldArray, a.p);
+    o.c = PropsArray[unity_InstanceID]._BaseColor + float4(unity_Builtins0Array[unity_InstanceID].unity_WorldToObjectArray[0]);
+#else
+    o.p = mul(unity_ObjectToWorld, a.p);
+    o.c = _BaseColor;
+#endif
+    return o;
+}
+float4 frag(V i) : SV_Target { return i.c; }
+"#;
+        let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+        let compiled = compiler
+            .compile(
+                &program(source, false),
+                &["INSTANCING_ON".into(), GPU_INSTANCING_BATCH.into()],
+                false,
+            )
+            .unwrap();
+        assert!(compiled.keywords.iter().any(|k| k == "INSTANCING_ON"));
+        assert!(compiled.keywords.iter().any(|k| k == GPU_INSTANCING_BATCH));
+        let o2w = compiled
+            .uniforms
+            .iter()
+            .find(|u| u.name == "unity_ObjectToWorldArray")
+            .expect("unity_ObjectToWorldArray reflected");
+        assert_eq!(o2w.count, GPU_INSTANCING_MAX_COUNT);
+        assert_eq!(o2w.stride, 128);
+        assert!(!o2w.unread);
+        let w2o = compiled
+            .uniforms
+            .iter()
+            .find(|u| u.name == "unity_WorldToObjectArray")
+            .expect("unity_WorldToObjectArray reflected");
+        assert_eq!(w2o.count, GPU_INSTANCING_MAX_COUNT);
+        assert_eq!(w2o.offset, o2w.offset + 64);
+        assert_eq!(w2o.stride, 128);
+        assert!(!w2o.unread);
+        let col = compiled
+            .uniforms
+            .iter()
+            .find(|u| u.name == "_BaseColor")
+            .expect("_BaseColor reflected");
+        assert_eq!(col.count, GPU_INSTANCING_MAX_COUNT);
+        assert_eq!(col.stride, 16);
+        assert!(!col.unread);
+    }
+
+    #[test]
+    fn gpu_instancing_batch_strips_empty_instancing_cbuffers() {
+        let source = r#"
+#pragma vertex vert
+#pragma fragment frag
+#pragma multi_compile_instancing
+#if defined(INSTANCING_ON)
+    #ifdef UNITY_FORCE_MAX_INSTANCE_COUNT
+        #define UNITY_INSTANCED_ARRAY_SIZE UNITY_FORCE_MAX_INSTANCE_COUNT
+    #else
+        #define UNITY_INSTANCED_ARRAY_SIZE 500
+    #endif
+    static uint unity_InstanceID;
+    cbuffer UnityDrawCallInfo { int unity_BaseInstanceID; int unity_InstanceCount; };
+    cbuffer UnityInstancing_PerDraw1 {
+        struct _type_PerDraw1 {
+        } unity_Builtins1Array[UNITY_INSTANCED_ARRAY_SIZE];
+    };
+    cbuffer UnityInstancing_Terrain {
+        struct _type_Terrain {
+            float4 _TerrainPatchInstanceData;
+        } TerrainArray[UNITY_INSTANCED_ARRAY_SIZE];
+    };
+#else
+    float4 _TerrainPatchInstanceData;
+#endif
+float4x4 unity_ObjectToWorld;
+struct A {
+    float4 p : POSITION;
+#if defined(INSTANCING_ON)
+    uint instanceID : SV_InstanceID;
+#endif
+};
+float4 vert(A a) : SV_POSITION {
+#if defined(INSTANCING_ON)
+    unity_InstanceID = a.instanceID + unity_BaseInstanceID;
+    float4 tp = TerrainArray[unity_InstanceID]._TerrainPatchInstanceData;
+#else
+    float4 tp = _TerrainPatchInstanceData;
+#endif
+    return mul(unity_ObjectToWorld, a.p + tp);
+}
+float4 frag() : SV_Target { return float4(1, 1, 1, 1); }
+"#;
+        let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+        let compiled = compiler
+            .compile(
+                &program(source, false),
+                &["INSTANCING_ON".into(), GPU_INSTANCING_BATCH.into()],
+                false,
+            )
+            .unwrap();
+        let tp = compiled
+            .uniforms
+            .iter()
+            .find(|u| u.name == "_TerrainPatchInstanceData")
+            .expect("_TerrainPatchInstanceData reflected");
+        assert_eq!(tp.count, GPU_INSTANCING_MAX_COUNT);
+        assert_eq!(tp.stride, 16);
+        assert!(!tp.unread);
     }
 
     #[test]

@@ -145,7 +145,7 @@ const RAISES: [(u64, u32); 6] = [
 /// listed: the renderer is given none of them (scripts see the device's capability keywords
 /// enabled, their variants compile without them). `MESH_INSTANCE_REPLAY` is Unbound's (a draw replaying
 /// mesh instances), drawn as instancing.
-const KEYWORD_REQUIREMENTS: [(&str, u64); 7] = [
+const KEYWORD_REQUIREMENTS: [(&str, u64); 8] = [
     ("SHADOWS_SCREEN", T30),
     ("SHADOWS_SOFT", T30),
     ("DIRLIGHTMAP_COMBINED", T30),
@@ -153,6 +153,7 @@ const KEYWORD_REQUIREMENTS: [(&str, u64); 7] = [
     ("INSTANCING_ON", INSTANCING),
     ("PROCEDURAL_INSTANCING_ON", COMPUTE),
     (crate::MESH_INSTANCE_REPLAY, INSTANCING),
+    (crate::GPU_INSTANCING_BATCH, INSTANCING),
 ];
 
 /// The features whose variants draw with the error shader on a device (measured: sparse

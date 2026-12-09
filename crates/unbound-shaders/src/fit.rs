@@ -3137,6 +3137,28 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
             scan_func(&module.functions[fh], &mut pending_calls);
         }
 
+        let insert_member = |module: &Module,
+                             is_instancing_block: bool,
+                             m: &naga::StructMember,
+                             read_names: &mut HashSet<String>| {
+            if let Some(name) = &m.name {
+                read_names.insert(name.clone());
+            }
+            if is_instancing_block
+                && let TypeInner::Array { base, .. } = &module.types[m.ty].inner
+                && let TypeInner::Struct {
+                    members: fields, ..
+                } = &module.types[*base].inner
+            {
+                for f in fields {
+                    if let Some(fname) = &f.name
+                        && !fname.starts_with("unbound_pad")
+                    {
+                        read_names.insert(fname.clone());
+                    }
+                }
+            }
+        };
         for (g_handle, g) in module.global_variables.iter() {
             if g.space != AddressSpace::Uniform {
                 continue;
@@ -3144,16 +3166,15 @@ fn read_uniform_names(modules: &[&Module]) -> HashSet<String> {
             let TypeInner::Struct { members, .. } = &module.types[g.ty].inner else {
                 continue;
             };
+            let is_instancing_block = block_name(module, g).starts_with("UnityInstancing_");
             if all_read.contains(&g_handle) {
                 for m in members {
-                    if let Some(name) = &m.name {
-                        read_names.insert(name.clone());
-                    }
+                    insert_member(module, is_instancing_block, m, &mut read_names);
                 }
             } else if let Some(indices) = member_reads.get(&g_handle) {
                 for &idx in indices {
-                    if let Some(name) = members.get(idx as usize).and_then(|m| m.name.as_ref()) {
-                        read_names.insert(name.clone());
+                    if let Some(m) = members.get(idx as usize) {
+                        insert_member(module, is_instancing_block, m, &mut read_names);
                     }
                 }
             }
@@ -3172,6 +3193,8 @@ fn is_per_draw_block(
     name == "UnityPerDraw"
         || name == "UnityPerMaterial"
         || name == "PerInstance"
+        || name == "UnityDrawCallInfo"
+        || name.starts_with("UnityInstancing_")
         || name == "UnityInstancingDOTS_InstanceVisibility"
         || name == "unity_DOTSInstanceData"
         || name.starts_with("UnityDOTSInstancing_")
@@ -3862,7 +3885,8 @@ fn rebind(
     }
     let mut uniforms = Vec::new();
     for (block, base) in blocks {
-        let ty = module.global_variables[block].ty;
+        let g = &module.global_variables[block];
+        let ty = g.ty;
         let TypeInner::Struct { members, .. } = &module.types[ty].inner else {
             bail!("the uniform block is not a struct");
         };
@@ -3871,12 +3895,63 @@ fn rebind(
             if name.starts_with("unbound_pad") {
                 continue;
             }
-            if let Some(u) = uniform(module, &name, m.ty, base + m.offset) {
+            let abs_offset = base + m.offset;
+            let in_instancing_block =
+                layout
+                    .bases
+                    .iter()
+                    .zip(layout.spans.iter())
+                    .any(|((bname, bstart), &bspan)| {
+                        bname.starts_with("UnityInstancing_")
+                            && abs_offset >= *bstart
+                            && abs_offset < *bstart + bspan
+                    });
+            if in_instancing_block
+                && expand_instancing_struct_array(module, m.ty, abs_offset, &mut uniforms)
+            {
+                continue;
+            }
+            if let Some(u) = uniform(module, &name, m.ty, abs_offset) {
                 uniforms.push(u);
             }
         }
     }
     Ok(uniforms)
+}
+
+fn expand_instancing_struct_array(
+    module: &Module,
+    ty: Handle<Type>,
+    offset: u32,
+    out: &mut Vec<Uniform>,
+) -> bool {
+    let TypeInner::Array {
+        base: element,
+        size: naga::ArraySize::Constant(count),
+        stride,
+    } = &module.types[ty].inner
+    else {
+        return false;
+    };
+    let TypeInner::Struct { members, .. } = &module.types[*element].inner else {
+        return false;
+    };
+    let mut expanded = false;
+    for field in members {
+        let Some(fname) = &field.name else { continue };
+        if fname.starts_with("unbound_pad") {
+            continue;
+        }
+        if let Some(mut u) = uniform(module, fname, field.ty, offset + field.offset)
+            && u.count == 1
+        {
+            u.count = count.get();
+            u.stride = *stride;
+            out.push(u);
+            expanded = true;
+        }
+    }
+    expanded
 }
 
 pub(crate) fn uniform(
