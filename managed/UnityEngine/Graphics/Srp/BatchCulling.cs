@@ -292,10 +292,8 @@ namespace Unbound.Runtime
         /// (<see cref="FrameBuilder.InLightmap"/>), or it is a mixed light of a Shadowmask bake whose
         /// shadow caster mode leaves them out (NonLightmappedOnly, or Default in the quality's
         /// Shadowmask mode). Not measured: the probe's light is realtime.</summary>
-        static bool ExcludesLightmappedCasters(Light light)
-        {
-            return FrameBuilder.InLightmap(light) || BakedLighting.ShadowmaskLeavesOutLightmapped(light);
-        }
+        static bool ExcludesLightmappedCasters(Light light) =>
+            BakedLighting.ExcludesLightmappedShadowCasters(light);
 
         /// <summary>Invokes the callbacks for a culling (the groups created by a callback wait for
         /// the next culling); a light culling's outputs keep its light.</summary>

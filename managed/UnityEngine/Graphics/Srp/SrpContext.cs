@@ -1472,6 +1472,9 @@ namespace Unbound.Runtime
         internal Plane[] ShadowFrustum;
         /// <summary>Reusable 6-plane backing storage for <see cref="ShadowFrustum"/> across pooled cullings.</summary>
         internal Plane[] ShadowFrustumStorage;
+        /// <summary>Reusable 8-corner backing storage for the camera's shadow frustum.</summary>
+        internal Vector3[] ShadowFrustumCorners;
+        internal Vector3 ShadowFrustumCenter;
         internal bool ShadowFrustumKnown;
         /// <summary>Snapshot of <see cref="Camera.layerCullDistances"/> and
         /// <see cref="Camera.layerCullSpherical"/> captured at <see cref="Culling.Cull"/> time
@@ -1503,6 +1506,7 @@ namespace Unbound.Runtime
             Camera = null;
             Parameters = default;
             ShadowFrustum = null;
+            ShadowFrustumCenter = default;
             ShadowFrustumKnown = false;
             HasCameraLayerCullDistances = false;
             CameraLayerCullSpherical = false;
@@ -2482,14 +2486,17 @@ namespace Unbound.Runtime
             var data = settings.cullingResults.Data;
             if (data == null || data.Camera == null) return;
             var drawing = new DrawingSettings(s_ShadowCaster, new SortingSettings(data.Camera) { criteria = SortingCriteria.CommonOpaque });
+            int lightLayerMask = -1;
             uint renderingMask = uint.MaxValue;
-            if (Compat.RenderingMeasured && settings.useRenderingLayerMaskTest
+            if (Compat.RenderingMeasured
                 && settings.lightIndex >= 0 && settings.lightIndex < data.Lights.Length
                 && data.Lights[settings.lightIndex].light is { } light)
             {
-                renderingMask = (uint)light.renderingLayerMask;
+                lightLayerMask = light.cullingMask;
+                if (settings.useRenderingLayerMaskTest)
+                    renderingMask = (uint)light.renderingLayerMask;
             }
-            var filtering = new FilteringSettings(RenderQueueRange.all)
+            var filtering = new FilteringSettings(RenderQueueRange.all, lightLayerMask)
             {
                 renderingLayerMask = renderingMask,
                 batchLayerMask = Compat.RenderingMeasured ? settings.batchLayerMask : uint.MaxValue,

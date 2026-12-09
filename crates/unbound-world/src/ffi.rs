@@ -16,7 +16,7 @@ use crate::world;
 pub const WORLD_API_VERSION: u32 = 4;
 
 /// Version of [`RenderWorldApi`]; both Rust and managed sides verify this before installing.
-pub const RENDER_WORLD_API_VERSION: u32 = 1;
+pub const RENDER_WORLD_API_VERSION: u32 = 2;
 
 #[repr(C)]
 pub struct WorldApi {

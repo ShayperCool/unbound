@@ -137,6 +137,12 @@ namespace Unbound.Runtime
             [System.Runtime.CompilerServices.InlineArray(10)]
             struct Vec3_10 { Vector3 m_Element0; }
 
+            [System.Runtime.CompilerServices.InlineArray(18)]
+            struct Plane18 { Plane m_Element0; }
+
+            [System.Runtime.CompilerServices.InlineArray(18)]
+            struct Vec3_18 { Vector3 m_Element0; }
+
             [System.Runtime.CompilerServices.InlineArray(MaxCascades)]
             struct Vec4_4 { Vector4 m_Element0; }
 
@@ -157,6 +163,15 @@ namespace Unbound.Runtime
             int m_PlaneCount;
             Plane10 m_Planes;
             Vec3_10 m_AbsNormals;
+
+            int m_HullPlaneCount;
+            Plane18 m_HullPlanes;
+            Vec3_18 m_HullAbsNormals;
+            bool m_IsPoint;
+            bool m_IsSpot;
+            Vector3 m_LightPos;
+            float m_RangeSq;
+            bool m_ExcludeLightmapped;
 
             bool m_CheckCascade;
             int m_Split;
@@ -209,6 +224,40 @@ namespace Unbound.Runtime
                     ctx.m_Planes[i] = plane;
                     var n = plane.normal;
                     ctx.m_AbsNormals[i] = new Vector3(Mathf.Abs(n.x), Mathf.Abs(n.y), Mathf.Abs(n.z));
+                }
+
+                if (shadowLight != null)
+                {
+                    ctx.m_ExcludeLightmapped = BakedLighting.ExcludesLightmappedShadowCasters(shadowLight) && LightmapSettings.HasAnyLightmap;
+                    var lightType = shadowLight.type;
+                    if (lightType == LightType.Point || lightType == LightType.Spot)
+                    {
+                        ctx.m_IsPoint = lightType == LightType.Point;
+                        ctx.m_IsSpot = lightType == LightType.Spot;
+                        Vector3 lightPos = shadowLight.transform.position;
+                        ctx.m_LightPos = lightPos;
+                        float range = shadowLight.range;
+                        ctx.m_RangeSq = range * range;
+                        if (data.HasCamera && shadowLight.useViewFrustumForShadowCasterCull)
+                        {
+                            var faces = EnsureShadowFrustum(data);
+                            if (faces == null)
+                            {
+                                ctx.Excluded = true;
+                                return ctx;
+                            }
+                            Span<Plane> hullBuf = stackalloc Plane[18];
+                            int hullCount = SweepTowardLight(faces, data.ShadowFrustumCorners, s_Edges, data.ShadowFrustumCenter, lightPos, positional: true, hullBuf);
+                            ctx.m_HullPlaneCount = hullCount;
+                            for (int i = 0; i < hullCount; i++)
+                            {
+                                var plane = hullBuf[i];
+                                ctx.m_HullPlanes[i] = plane;
+                                var n = plane.normal;
+                                ctx.m_HullAbsNormals[i] = new Vector3(Mathf.Abs(n.x), Mathf.Abs(n.y), Mathf.Abs(n.z));
+                            }
+                        }
+                    }
                 }
                 return ctx;
             }
@@ -286,6 +335,13 @@ namespace Unbound.Runtime
                 p.LayerCullSpherical = m_Spherical ? 1 : 0;
                 p.CamPos = m_CamPos;
                 p.CamForward = m_CamForward;
+                p.HullPlaneCount = (uint)m_HullPlaneCount;
+                for (int i = 0; i < m_HullPlaneCount; i++) p.HullPlanes[i] = NativePlane.From(in m_HullPlanes[i]);
+                p.IsPoint = m_IsPoint ? 1 : 0;
+                p.IsSpot = m_IsSpot ? 1 : 0;
+                p.LightPos = m_LightPos;
+                p.RangeSq = m_RangeSq;
+                p.ExcludeLightmapped = m_ExcludeLightmapped ? 1 : 0;
             }
 
             internal bool Sees(in Bounds bounds, int layer, bool checkLayerDistance)
@@ -300,11 +356,19 @@ namespace Unbound.Runtime
                 var extent = bounds.extents;
                 if (extent.x <= 0 && extent.y <= 0 && extent.z <= 0) return true;
                 var center = bounds.center;
+                if (m_IsPoint && bounds.SqrDistanceUnchecked(m_LightPos) > m_RangeSq) return false;
                 if (m_CheckCascade && !InCascadeSphereFast(center, extent)) return false;
                 for (int i = 0; i < m_PlaneCount; i++)
                 {
                     var plane = m_Planes[i];
                     var absN = m_AbsNormals[i];
+                    float radius = absN.x * extent.x + absN.y * extent.y + absN.z * extent.z;
+                    if (plane.GetDistanceToPoint(center) + radius < 0) return false;
+                }
+                for (int i = 0; i < m_HullPlaneCount; i++)
+                {
+                    var plane = m_HullPlanes[i];
+                    var absN = m_HullAbsNormals[i];
                     float radius = absN.x * extent.x + absN.y * extent.y + absN.z * extent.z;
                     if (plane.GetDistanceToPoint(center) + radius < 0) return false;
                 }
@@ -342,18 +406,20 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>The camera's frustum cut at the shadow distance, as inward planes, once per
-        /// culling (null when the shadow distance does not reach past the near plane).</summary>
-        static Plane[] ShadowFrustumPlanes(CullingData data)
+        /// <summary>The camera's frustum cut at the shadow distance, as inward planes (with cached
+        /// corners and center on <paramref name="data"/>), computed once per culling (null when
+        /// the shadow distance does not reach past the near plane).</summary>
+        static Plane[] EnsureShadowFrustum(CullingData data)
         {
             if (!data.ShadowFrustumKnown)
             {
                 data.ShadowFrustumKnown = true;
-                Span<Vector3> corners = stackalloc Vector3[8];
+                var corners = data.ShadowFrustumCorners ??= new Vector3[8];
                 if (ShadowFrustum(data, corners))
                 {
                     var planes = data.ShadowFrustumStorage ??= new Plane[6];
-                    FacePlanes(corners, planes, out _);
+                    FacePlanes(corners, planes, out var center);
+                    data.ShadowFrustumCenter = center;
                     data.ShadowFrustum = planes;
                 }
                 else
@@ -363,6 +429,8 @@ namespace Unbound.Runtime
             }
             return data.ShadowFrustum;
         }
+
+        static Plane[] ShadowFrustumPlanes(CullingData data) => EnsureShadowFrustum(data);
 
         /// <summary>How far a caster's shadow reaches along the light before it leaves the frustum:
         /// the distance its center's ray travels to the first face it leaves through, plus its
@@ -446,10 +514,13 @@ namespace Unbound.Runtime
             bounds = default;
             var light = visible.light;
             if (data == null || data.Camera == null || light == null || light.shadows == LightShadows.None) return false;
-            Span<Vector3> corners = stackalloc Vector3[8];
-            if (!ShadowFrustum(data, corners)) return false;
-            Span<Plane> faces = stackalloc Plane[6];
-            FacePlanes(corners, faces, out var center);
+            bool useViewFrustum = !Compat.RenderingMeasured || light.useViewFrustumForShadowCasterCull;
+            Plane[] faces = null;
+            if (useViewFrustum)
+            {
+                faces = EnsureShadowFrustum(data);
+                if (faces == null) return false;
+            }
 
             Span<Plane> volumeBuf = stackalloc Plane[5];
             int volumeCount = 0;
@@ -457,13 +528,13 @@ namespace Unbound.Runtime
             switch (light.type)
             {
                 case LightType.Point:
-                    if (SphereOutside(faces, position, light.range)) return false;
+                    if (useViewFrustum && SphereOutside(faces, position, light.range)) return false;
                     break;
                 case LightType.Spot:
                 {
                     Span<Vector3> points = stackalloc Vector3[5];
                     FillSpotPoints(light, points);
-                    if (PointsOutside(faces, points)) return false;
+                    if (useViewFrustum && PointsOutside(faces, points)) return false;
                     volumeCount = FillPyramidPlanes(points, volumeBuf);
                     break;
                 }
@@ -474,13 +545,18 @@ namespace Unbound.Runtime
             }
             ReadOnlySpan<Plane> volume = volumeBuf.Slice(0, volumeCount);
             Span<Plane> hullBuf = stackalloc Plane[6 + 12];
-            int hullCount = light.type == LightType.Directional
-                ? SweepTowardLight(faces, corners, s_Edges, center, light.transform.forward, false, hullBuf)
-                : SweepTowardLight(faces, corners, s_Edges, center, position, true, hullBuf);
+            int hullCount = 0;
+            if (useViewFrustum)
+            {
+                hullCount = light.type == LightType.Directional
+                    ? SweepTowardLight(faces, data.ShadowFrustumCorners, s_Edges, data.ShadowFrustumCenter, light.transform.forward, false, hullBuf)
+                    : SweepTowardLight(faces, data.ShadowFrustumCorners, s_Edges, data.ShadowFrustumCenter, position, true, hullBuf);
+            }
             ReadOnlySpan<Plane> hull = hullBuf.Slice(0, hullCount);
 
             int mask = light.cullingMask;
             bool checkLayer = Compat.RenderingMeasured;
+            bool excludeLightmapped = checkLayer && BakedLighting.ExcludesLightmappedShadowCasters(light) && LightmapSettings.HasAnyLightmap;
             var camDistances = checkLayer ? data.LayerCullDistancesSnapshot : null;
             bool spherical = checkLayer && data.CameraLayerCullSpherical;
             var camPos = data.Parameters.origin;
@@ -507,6 +583,7 @@ namespace Unbound.Runtime
                     CamForward = camForward,
                     TransformMeasured = Compat.TransformLocalPoseMatrixMeasured ? 1 : 0,
                     BoundsMeasured = Compat.BoundsTransformMeasured ? 1 : 0,
+                    ExcludeLightmapped = excludeLightmapped ? 1 : 0,
                 };
                 for (int i = 0; i < volumeCount; i++) np.VolumePlanes[i] = NativePlane.From(in volume[i]);
                 for (int i = 0; i < hullCount; i++) np.HullPlanes[i] = NativePlane.From(in hull[i]);
@@ -528,13 +605,14 @@ namespace Unbound.Runtime
             foreach (var renderer in data.Renderers)
             {
                 if (!renderer || renderer.shadowCastingMode == ShadowCastingMode.Off) continue;
+                if (excludeLightmapped && BakedLighting.IsLightmapIndex(renderer.lightmapIndex)) continue;
                 int layer = renderer.gameObject.layer;
                 if ((mask & (1 << layer)) == 0) continue;
                 var b = renderer.bounds;
                 if (checkLayer && !WithinLayerDistance(camDistances, spherical, light, layer, b, camPos, camForward)) continue;
                 if (isPoint && b.SqrDistanceUnchecked(position) > rangeSq) continue;
                 if (volumeCount > 0 && BoxOutside(volume, b)) continue;
-                if (BoxOutside(hull, b)) continue;
+                if (hullCount > 0 && BoxOutside(hull, b)) continue;
                 if (!any) { bounds = b; any = true; }
                 else bounds.Encapsulate(b);
             }

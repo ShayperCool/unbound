@@ -469,8 +469,8 @@ fn render_world_ffi_struct_sizes() {
     assert_eq!(std::mem::size_of::<NativeCullingGroupEvent>(), 8);
     assert_eq!(std::mem::size_of::<SrpCullParams>(), 220);
     assert_eq!(std::mem::size_of::<BuiltinCullParams>(), 288);
-    assert_eq!(std::mem::size_of::<ShadowSplitCullParams>(), 680);
-    assert_eq!(std::mem::size_of::<ShadowCasterBoundsParams>(), 604);
+    assert_eq!(std::mem::size_of::<ShadowSplitCullParams>(), 1000);
+    assert_eq!(std::mem::size_of::<ShadowCasterBoundsParams>(), 608);
     assert_eq!(std::mem::size_of::<BuiltinShadowCullParams>(), 336);
 }
 
@@ -889,6 +889,13 @@ fn shadow_split_culling_cascade_and_layer_distance_controls() {
         transform_measured: 1,
         bounds_measured: 1,
         force_brute_force: 0,
+        hull_plane_count: 0,
+        hull_planes: [NativePlane::default(); 18],
+        is_point: 0,
+        is_spot: 0,
+        light_pos: [0.0; 3],
+        range_sq: 0.0,
+        exclude_lightmapped: 0,
     };
 
     let mut vis = [0u32; 8];
@@ -1658,4 +1665,264 @@ fn skinning_fixed_variable_blendshapes_and_parallel_parity() {
     }
     assert_eq!(vec3_hex(tb_par.min), vec3_hex(tb_seq.min));
     assert_eq!(vec3_hex(tb_par.max), vec3_hex(tb_seq.max));
+}
+
+#[test]
+fn cull_shadow_split_swept_hull_point_sphere_spot_obb_and_lightmapped_bvh_parity() {
+    use crate::culling::{
+        NativePlane, ShadowCasterBoundsParams, ShadowSplitCullParams, compute_shadow_caster_bounds,
+        cull_shadow_split,
+    };
+    use crate::render_world::{
+        NativeLodParams, RENDERER_FLAG_ACTIVE, RENDERER_FLAG_LIGHTMAPPED,
+        RENDERER_FLAG_MESH_LIKE_SHADOW, RENDERER_FLAG_TRUSTS_BOUNDS,
+        RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS, RenderWorld, SHADOW_CASTING_ON,
+    };
+    use std::f32::consts::FRAC_PI_4;
+
+    let mut rw = RenderWorld::default();
+    let mut headers = Vec::new();
+    let base_flags = RENDERER_FLAG_ACTIVE
+        | RENDERER_FLAG_TRUSTS_BOUNDS
+        | RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS
+        | RENDERER_FLAG_MESH_LIKE_SHADOW;
+
+    // Helper: create a static-bounds renderer with custom rotation and local extents.
+    let mut add_box = |pos: [f32; 3], rot: [f32; 4], le: [f32; 3], extra_flags: u32| -> u32 {
+        let h = hierarchy::create_root(false, (headers.len() + 1) as i32, 1);
+        headers.push(h);
+        unsafe {
+            *(*h).local_pos = pos;
+            *(*h).local_rot = rot;
+            *(*h).local_scale = [1.0, 1.0, 1.0];
+            hierarchy::mark_subtree_dirty(&mut *h, 0, true);
+        }
+        rw.renderers.add(
+            base_flags | extra_flags,
+            0,
+            SHADOW_CASTING_ON,
+            1,
+            0,
+            -1,
+            0,
+            0,
+            h,
+            0,
+            [0.0, 0.0, 0.0],
+            le,
+            [0.0; 3],
+            [0.0; 3],
+        )
+    };
+
+    let id_q = [0.0, 0.0, 0.0, 1.0];
+    // 45° around Y axis: local beam (extents [5, 0.5, 0.1]) at (0, 0, 5) has world AABB
+    // extents ~(3.606, 0.5, 3.606), reaching x = +3.606, z = +1.394..+8.606.
+    // Its corner closest to (x = 4, z = 8) along (-1, 0, -1) is far from the diagonal!
+    // Specifically, rotated by +45° around Y:
+    //   local +X maps to (+0.707, 0, -0.707) -> beam runs from (-3.54, 0, +8.54) to (+3.54, 0, +1.46).
+    //   Plane `x + z >= 10` (normal (+0.707, 0, +0.707), d = -7.071):
+    //   - World AABB max corner (+3.61, 0.5, +8.61) has (x + z)*0.707 = 8.64 > 7.071 -> PASSES AABB test!
+    //   - True OBB projection onto (+0.707, 0, +0.707):
+    //     center = (0, 0, 5) -> dot = 3.536
+    //     axis_x = (+3.536, 0, -3.536) -> |n·axis_x| = 0
+    //     axis_z = (+0.071, 0, +0.071) -> |n·axis_z| = 0.100
+    //     max dot = 3.636 < 7.071 -> STRICTLY OUTSIDE plane -> CULLED by OBB test!
+    let rot_y45 = [0.0, (FRAC_PI_4 * 0.5).sin(), 0.0, (FRAC_PI_4 * 0.5).cos()];
+
+    // Slot 0: inside split, inside hull, inside point range, non-lightmapped.
+    let s_in_all = add_box([2.0, 0.0, 9.0], id_q, [0.5, 0.5, 0.5], 0);
+    // Slot 1: inside split, inside hull, inside point range, LIGHTMAPPED.
+    let s_lightmapped = add_box(
+        [2.0, 0.0, 9.0],
+        id_q,
+        [0.5, 0.5, 0.5],
+        RENDERER_FLAG_LIGHTMAPPED,
+    );
+    // Slot 2: inside split, OUTSIDE swept view-frustum hull (x = -20).
+    let s_outside_hull = add_box([-20.0, 0.0, 9.0], id_q, [0.5, 0.5, 0.5], 0);
+    // Slot 3: inside split & hull, OUTSIDE point light range sphere (corner at (6, 6, 9), dist > 6 from (0,0,9)).
+    let s_outside_sphere = add_box([6.0, 6.0, 9.0], id_q, [0.5, 0.5, 0.5], 0);
+    // Slot 4: 45° rotated beam whose world AABB crosses `x + z >= 10` but whose OBB does NOT.
+    let s_obb_miss = add_box([0.0, 0.0, 5.0], rot_y45, [5.0, 0.5, 0.1], 0);
+    // Slot 5: 45° rotated beam shifted to (5, 0, 5) whose OBB DOES cross `x + z >= 10`.
+    let s_obb_hit = add_box([5.0, 0.0, 5.0], rot_y45, [5.0, 0.5, 0.1], 0);
+    // Slot 6: isolated lightmapped caster far from the padding grid for compute_shadow_caster_bounds.
+    let _s_isolated_lm = add_box(
+        [500.0, 500.0, 500.0],
+        id_q,
+        [0.5, 0.5, 0.5],
+        RENDERER_FLAG_LIGHTMAPPED,
+    );
+
+    // Pad past BVH_THRESHOLD (512) so both BVH+SIMD and brute-force linear paths are exercised.
+    for i in 0..560 {
+        let fx = ((i * 29) % 80) as f32 - 40.0;
+        let fz = ((i * 41) % 60) as f32 - 10.0;
+        let lm = if i % 2 == 0 {
+            RENDERER_FLAG_LIGHTMAPPED
+        } else {
+            0
+        };
+        add_box([fx, 0.0, fz], id_q, [0.4, 0.4, 0.4], lm);
+    }
+
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let mut split_planes = [NativePlane::default(); 10];
+    // Split plane 0: x + z >= 10 (tests OBB vs AABB) for spot test, or wide box for hull/point test.
+    split_planes[0] = NativePlane {
+        nx: 0.0,
+        ny: 0.0,
+        nz: 1.0,
+        distance: 20.0, // z >= -20
+    };
+    let mut hull_planes = [NativePlane::default(); 18];
+    hull_planes[0] = NativePlane {
+        nx: 1.0,
+        ny: 0.0,
+        nz: 0.0,
+        distance: 10.0, // x >= -10 (culls s_outside_hull at x = -20)
+    };
+
+    let base_params = ShadowSplitCullParams {
+        camera_culling_mask: u32::MAX,
+        filter_layer_mask: u32::MAX,
+        filter_rendering_layer_mask: u32::MAX,
+        sorting_layer_min: i16::MIN,
+        sorting_layer_max: i16::MAX,
+        all_sorting_layers: 1,
+        exclude_motion_object: 0,
+        lod: NativeLodParams::default(),
+        rendering_measured: 1,
+        split_excluded: 0,
+        plane_count: 1,
+        planes: split_planes,
+        check_cascade: 0,
+        cascade_split: 0,
+        cascade_exclusion_mask: 0,
+        cascade_right: [1.0, 0.0, 0.0],
+        cascade_up: [0.0, 1.0, 0.0],
+        cascade_along: [0.0, 0.0, 1.0],
+        shadow_frustum: [NativePlane::default(); 6],
+        cascade_spheres: [[0.0; 4]; 4],
+        cascade_projected: [[0.0; 3]; 4],
+        cascade_blend: [1.0; 4],
+        effective_layer_distances: [0.0; 32],
+        has_layer_distances: 0,
+        layer_cull_spherical: 0,
+        cam_pos: [0.0; 3],
+        cam_forward: [0.0, 0.0, 1.0],
+        frame_count: 1,
+        mark_visible: 0,
+        transform_measured: 1,
+        bounds_measured: 1,
+        force_brute_force: 0,
+        hull_plane_count: 1,
+        hull_planes,
+        is_point: 1,
+        is_spot: 0,
+        light_pos: [0.0, 0.0, 9.0],
+        range_sq: 36.0, // radius 6 around (0, 0, 9)
+        exclude_lightmapped: 1,
+    };
+
+    let mut vis_bvh = vec![0u32; 600];
+    let mut vis_lin = vec![0u32; 600];
+    let mut dummy = vec![0u32; 600];
+
+    // 1. Point light + swept hull + exclude_lightmapped: BVH == Linear bit-for-bit.
+    let c_bvh = cull_shadow_split(&mut rw, &base_params, &mut vis_bvh, &mut dummy);
+    let mut lin_params = base_params;
+    lin_params.force_brute_force = 1;
+    let c_lin = cull_shadow_split(&mut rw, &lin_params, &mut vis_lin, &mut dummy);
+    assert_eq!(c_bvh.visible_count, c_lin.visible_count);
+    let bvh_slice = &vis_bvh[..c_bvh.visible_count as usize];
+    assert_eq!(bvh_slice, &vis_lin[..c_lin.visible_count as usize]);
+    assert!(bvh_slice.contains(&s_in_all));
+    assert!(!bvh_slice.contains(&s_lightmapped));
+    assert!(!bvh_slice.contains(&s_outside_hull));
+    assert!(!bvh_slice.contains(&s_outside_sphere));
+
+    // Control: exclude_lightmapped = 0 includes s_lightmapped.
+    let mut keep_lm = base_params;
+    keep_lm.exclude_lightmapped = 0;
+    let c_lm = cull_shadow_split(&mut rw, &keep_lm, &mut vis_bvh, &mut dummy);
+    assert!(vis_bvh[..c_lm.visible_count as usize].contains(&s_lightmapped));
+
+    // Control: unmeasured (rendering_measured = 0) bypasses hull/sphere/lightmap culling.
+    let mut unmeasured = base_params;
+    unmeasured.rendering_measured = 0;
+    let c_unm = cull_shadow_split(&mut rw, &unmeasured, &mut vis_bvh, &mut dummy);
+    let unm_slice = &vis_bvh[..c_unm.visible_count as usize];
+    assert!(unm_slice.contains(&s_lightmapped));
+    assert!(unm_slice.contains(&s_outside_hull));
+    assert!(unm_slice.contains(&s_outside_sphere));
+
+    // 2. Spot light OBB test vs AABB-only control (BVH == Linear).
+    let mut spot_planes = [NativePlane::default(); 10];
+    spot_planes[0] = NativePlane {
+        nx: inv_sqrt2,
+        ny: 0.0,
+        nz: inv_sqrt2,
+        distance: -10.0 * inv_sqrt2, // x + z >= 10
+    };
+    let mut spot_params = base_params;
+    spot_params.plane_count = 1;
+    spot_params.planes = spot_planes;
+    spot_params.hull_plane_count = 0;
+    spot_params.is_point = 0;
+    spot_params.is_spot = 1;
+    spot_params.exclude_lightmapped = 0;
+
+    let c_spot_bvh = cull_shadow_split(&mut rw, &spot_params, &mut vis_bvh, &mut dummy);
+    let mut spot_lin = spot_params;
+    spot_lin.force_brute_force = 1;
+    let c_spot_lin = cull_shadow_split(&mut rw, &spot_lin, &mut vis_lin, &mut dummy);
+    assert_eq!(c_spot_bvh.visible_count, c_spot_lin.visible_count);
+    let spot_slice = &vis_bvh[..c_spot_bvh.visible_count as usize];
+    assert_eq!(spot_slice, &vis_lin[..c_spot_lin.visible_count as usize]);
+    assert!(
+        !spot_slice.contains(&s_obb_miss),
+        "rotated beam whose world AABB overlaps plane but OBB does not should be culled"
+    );
+    assert!(
+        spot_slice.contains(&s_obb_hit),
+        "rotated beam whose OBB crosses plane must remain visible"
+    );
+
+    // Control: with is_spot = 0 (AABB-only), s_obb_miss passes because its inflated world AABB crosses the plane.
+    let mut aabb_only = spot_params;
+    aabb_only.is_spot = 0;
+    let c_aabb = cull_shadow_split(&mut rw, &aabb_only, &mut vis_bvh, &mut dummy);
+    assert!(vis_bvh[..c_aabb.visible_count as usize].contains(&s_obb_miss));
+
+    // 3. compute_shadow_caster_bounds: exclude_lightmapped and hull_plane_count = 0 (useViewFrustum = false).
+    // Only `_s_isolated_lm` lies inside range_sq around (500, 500, 500).
+    let mut bounds_params = ShadowCasterBoundsParams {
+        camera_culling_mask: u32::MAX,
+        light_culling_mask: u32::MAX,
+        lod: NativeLodParams::default(),
+        is_point: 1,
+        light_pos: [500.0, 500.0, 500.0],
+        range_sq: 1.0,
+        volume_plane_count: 0,
+        volume_planes: [NativePlane::default(); 5],
+        hull_plane_count: 0,
+        hull_planes: [NativePlane::default(); 18],
+        effective_layer_distances: [0.0; 32],
+        check_layer_distance: 0,
+        layer_cull_spherical: 0,
+        cam_pos: [0.0; 3],
+        cam_forward: [0.0, 0.0, 1.0],
+        transform_measured: 1,
+        bounds_measured: 1,
+        exclude_lightmapped: 1,
+    };
+    assert!(compute_shadow_caster_bounds(&mut rw, &bounds_params).is_none());
+    bounds_params.exclude_lightmapped = 0;
+    assert!(compute_shadow_caster_bounds(&mut rw, &bounds_params).is_some());
+
+    for h in headers {
+        unsafe { hierarchy::destroy_header(h) };
+    }
 }

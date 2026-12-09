@@ -22,8 +22,8 @@ namespace UnityEngine.Tests
             Assert.Equal(8, Unsafe.SizeOf<NativeCullingGroupEvent>());
             Assert.Equal(220, Unsafe.SizeOf<NativeSrpCullParams>());
             Assert.Equal(288, Unsafe.SizeOf<NativeBuiltinCullParams>());
-            Assert.Equal(680, Unsafe.SizeOf<NativeShadowSplitCullParams>());
-            Assert.Equal(604, Unsafe.SizeOf<NativeShadowCasterBoundsParams>());
+            Assert.Equal(1000, Unsafe.SizeOf<NativeShadowSplitCullParams>());
+            Assert.Equal(608, Unsafe.SizeOf<NativeShadowCasterBoundsParams>());
             Assert.Equal(336, Unsafe.SizeOf<NativeBuiltinShadowCullParams>());
         }
 

@@ -4,10 +4,12 @@
 use crate::bvh::{BvhNode, is_empty_extents};
 use crate::hierarchy::{self, NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader};
 use crate::render_world::{
-    NativeLodParams, RENDERER_FLAG_ACTIVE, RENDERER_FLAG_ALIVE, RENDERER_FLAG_FORCE_OFF,
-    RENDERER_FLAG_GPU_DRIVEN, RENDERER_FLAG_MESH_LIKE_SHADOW, RENDERER_FLAG_MOTION_OBJECT,
-    RENDERER_FLAG_NOTHING_TO_DRAW, RENDERER_FLAG_TRUSTS_BOUNDS, RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS,
-    RENDERER_FLAG_VISIBLE, RenderWorld, SHADOW_CASTING_OFF, SHADOW_CASTING_SHADOWS_ONLY,
+    NativeLodParams, RENDERER_FLAG_ACTIVE, RENDERER_FLAG_ALIVE, RENDERER_FLAG_DYNAMIC_BOUNDS,
+    RENDERER_FLAG_FORCE_OFF, RENDERER_FLAG_GPU_DRIVEN, RENDERER_FLAG_LIGHTMAPPED,
+    RENDERER_FLAG_MESH_LIKE_SHADOW, RENDERER_FLAG_MOTION_OBJECT, RENDERER_FLAG_NOTHING_TO_DRAW,
+    RENDERER_FLAG_TRUSTS_BOUNDS, RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS, RENDERER_FLAG_VISIBLE,
+    RENDERER_FLAG_WORLD_BOUNDS_OVERRIDE, RenderWorld, SHADOW_CASTING_OFF,
+    SHADOW_CASTING_SHADOWS_ONLY,
 };
 
 /// Inward-facing plane `(nx, ny, nz, distance)` matching `UnityEngine.Plane` layout.
@@ -48,6 +50,31 @@ impl<const N: usize> PlaneSet<N> {
         };
         for i in 0..count {
             let p = planes[i];
+            set.nx[i] = p.nx;
+            set.ny[i] = p.ny;
+            set.nz[i] = p.nz;
+            set.d[i] = p.distance;
+            set.ax[i] = p.nx.abs();
+            set.ay[i] = p.ny.abs();
+            set.az[i] = p.nz.abs();
+        }
+        set
+    }
+
+    fn from_two_plane_slices(first: &[NativePlane], second: &[NativePlane]) -> Self {
+        let n1 = first.len().min(N);
+        let n2 = second.len().min(N - n1);
+        let mut set = Self {
+            count: n1 + n2,
+            nx: [0.0; N],
+            ny: [0.0; N],
+            nz: [0.0; N],
+            d: [0.0; N],
+            ax: [0.0; N],
+            ay: [0.0; N],
+            az: [0.0; N],
+        };
+        for (i, &p) in first[..n1].iter().chain(second[..n2].iter()).enumerate() {
             set.nx[i] = p.nx;
             set.ny[i] = p.ny;
             set.nz[i] = p.nz;
@@ -1319,6 +1346,86 @@ pub struct ShadowSplitCullParams {
     pub transform_measured: i32,
     pub bounds_measured: i32,
     pub force_brute_force: i32,
+
+    pub hull_plane_count: u32,
+    pub hull_planes: [NativePlane; 18],
+    pub is_point: i32,
+    pub is_spot: i32,
+    pub light_pos: [f32; 3],
+    pub range_sq: f32,
+    pub exclude_lightmapped: i32,
+}
+
+#[inline]
+fn obb_inside_planes<const N: usize>(
+    planes: &PlaneSet<N>,
+    plane_count: usize,
+    local_c: [f32; 3],
+    local_e: [f32; 3],
+    m: &[f32; 16],
+) -> bool {
+    let cx = m[0] * local_c[0] + m[4] * local_c[1] + m[8] * local_c[2] + m[12];
+    let cy = m[1] * local_c[0] + m[5] * local_c[1] + m[9] * local_c[2] + m[13];
+    let cz = m[2] * local_c[0] + m[6] * local_c[1] + m[10] * local_c[2] + m[14];
+    let ax = [m[0] * local_e[0], m[1] * local_e[0], m[2] * local_e[0]];
+    let ay = [m[4] * local_e[1], m[5] * local_e[1], m[6] * local_e[1]];
+    let az = [m[8] * local_e[2], m[9] * local_e[2], m[10] * local_e[2]];
+    for i in 0..plane_count {
+        let nx = planes.nx[i];
+        let ny = planes.ny[i];
+        let nz = planes.nz[i];
+        let dist = ((nx * cx + ny * cy) + nz * cz) + planes.d[i];
+        let r = (nx * ax[0] + ny * ax[1] + nz * ax[2]).abs()
+            + (nx * ay[0] + ny * ay[1] + nz * ay[2]).abs()
+            + (nx * az[0] + ny * az[1] + nz * az[2]).abs();
+        if dist + r < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn renderer_obb_inside_spot_planes<const N: usize>(
+    r: &crate::render_world::RendererTable,
+    s: usize,
+    f: u32,
+    planes: &PlaneSet<N>,
+    split_plane_count: usize,
+) -> bool {
+    if split_plane_count == 0
+        || (f & (RENDERER_FLAG_WORLD_BOUNDS_OVERRIDE | RENDERER_FLAG_DYNAMIC_BOUNDS)) != 0
+    {
+        return true;
+    }
+    let header = r.transform_headers[s];
+    if header.is_null() {
+        return true;
+    }
+    let lx = r.local_ex[s];
+    let ly = r.local_ey[s];
+    let lz = r.local_ez[s];
+    if is_empty_extents(lx, ly, lz) {
+        return true;
+    }
+    let lc = [r.local_cx[s], r.local_cy[s], r.local_cz[s]];
+    if !(lc[0] + lc[1] + lc[2] + lx + ly + lz).is_finite() {
+        return true;
+    }
+    let tslot = r.transform_slots[s];
+    // SAFETY: `header` is live (scrubbed before free) and `sync_bounds_and_bvh` already updated
+    // non-dynamic renderers' world matrices.
+    let mat = unsafe {
+        let h = &*header;
+        if tslot >= h.count {
+            return true;
+        }
+        if (*h.node_flags.add(tslot as usize) & NODE_FLAG_WORLD_DIRTY) != 0 {
+            return true;
+        }
+        *h.local_to_world.add(tslot as usize)
+    };
+    obb_inside_planes(planes, split_plane_count, lc, [lx, ly, lz], &mat)
 }
 
 #[inline]
@@ -1400,12 +1507,23 @@ pub fn cull_shadow_split(
     }
 
     let measured = params.rendering_measured != 0;
-    let planes =
-        PlaneSet::<10>::from_planes(&params.planes[..(params.plane_count as usize).min(10)]);
+    let split_plane_count = (params.plane_count as usize).min(10);
+    let hull_plane_count = if measured {
+        (params.hull_plane_count as usize).min(18)
+    } else {
+        0
+    };
+    let planes = PlaneSet::<28>::from_two_plane_slices(
+        &params.planes[..split_plane_count],
+        &params.hull_planes[..hull_plane_count],
+    );
     let cull_pass = rw.lod_groups.next_cull_pass();
     let check_cascade = measured && params.check_cascade != 0;
     let has_dist = measured && params.has_layer_distances != 0;
     let spherical = params.layer_cull_spherical != 0;
+    let is_point = measured && params.is_point != 0;
+    let is_spot = measured && params.is_spot != 0;
+    let exclude_lightmapped = measured && params.exclude_lightmapped != 0;
     let all_sorting = params.all_sorting_layers != 0;
     let exclude_motion = params.exclude_motion_object != 0;
     let mark_visible = params.mark_visible != 0;
@@ -1415,7 +1533,7 @@ pub fn cull_shadow_split(
     let use_bvh = measured
         && params.force_brute_force == 0
         && rw.renderers.bvh.is_built()
-        && planes.count > 0;
+        && (planes.count > 0 || is_point);
     if !use_bvh {
         let vis_cap = out_visible.len();
         let new_cap = out_newly_visible.len();
@@ -1428,6 +1546,9 @@ pub fn cull_shadow_split(
                 continue;
             }
             if rw.renderers.shadow_modes[s] == SHADOW_CASTING_OFF {
+                continue;
+            }
+            if exclude_lightmapped && (f & RENDERER_FLAG_LIGHTMAPPED) != 0 {
                 continue;
             }
             let layer = rw.renderers.layers[s];
@@ -1480,10 +1601,27 @@ pub fn cull_shadow_split(
                     continue;
                 }
                 if !is_empty_extents(ex, ey, ez) {
+                    if is_point
+                        && sqr_distance_aabb_point(cx, cy, cz, ex, ey, ez, params.light_pos)
+                            > params.range_sq
+                    {
+                        continue;
+                    }
                     if check_cascade && !in_cascade_sphere(params, [cx, cy, cz], [ex, ey, ez]) {
                         continue;
                     }
-                    if !planes.inside_plus_scalar(cx, cy, cz, ex, ey, ez) {
+                    if planes.count > 0 && !planes.inside_plus_scalar(cx, cy, cz, ex, ey, ez) {
+                        continue;
+                    }
+                    if is_spot
+                        && !renderer_obb_inside_spot_planes(
+                            &rw.renderers,
+                            s,
+                            f,
+                            &planes,
+                            split_plane_count,
+                        )
+                    {
                         continue;
                     }
                 }
@@ -1510,7 +1648,13 @@ pub fn cull_shadow_split(
     // BVH + SIMD path.
     let words = slot_count.div_ceil(64);
     ensure_bitset(&mut rw.renderers.visible_bits, slot_count);
-    let all_planes_mask = (1u32 << planes.count) - 1;
+    let all_planes_mask = if planes.count >= 32 {
+        u32::MAX
+    } else if planes.count > 0 {
+        (1u32 << planes.count) - 1
+    } else {
+        0
+    };
     let r = &mut rw.renderers;
     let lods = &mut rw.lod_groups;
     r.bvh_stack.clear();
@@ -1523,6 +1667,19 @@ pub fn cull_shadow_split(
         let node = r.bvh.nodes[node_idx];
         if (node.layer_mask & combined_layer_mask) == 0
             || (node.shadow_mode_mask & caster_shadow_mask) == 0
+        {
+            continue;
+        }
+        if is_point
+            && sqr_distance_aabb_point(
+                node.cx,
+                node.cy,
+                node.cz,
+                node.ex,
+                node.ey,
+                node.ez,
+                params.light_pos,
+            ) > params.range_sq
         {
             continue;
         }
@@ -1552,6 +1709,9 @@ pub fn cull_shadow_split(
                 let s = r.bvh.leaf_slots[start + lane] as usize;
                 let f = r.flags[s];
                 if r.shadow_modes[s] == SHADOW_CASTING_OFF {
+                    continue;
+                }
+                if exclude_lightmapped && (f & RENDERER_FLAG_LIGHTMAPPED) != 0 {
                     continue;
                 }
                 let layer = r.layers[s];
@@ -1594,7 +1754,18 @@ pub fn cull_shadow_split(
                     {
                         continue;
                     }
+                    if is_point
+                        && sqr_distance_aabb_point(cx, cy, cz, ex, ey, ez, params.light_pos)
+                            > params.range_sq
+                    {
+                        continue;
+                    }
                     if check_cascade && !in_cascade_sphere(params, [cx, cy, cz], [ex, ey, ez]) {
+                        continue;
+                    }
+                    if is_spot
+                        && !renderer_obb_inside_spot_planes(r, s, f, &planes, split_plane_count)
+                    {
                         continue;
                     }
                 }
@@ -1627,6 +1798,9 @@ pub fn cull_shadow_split(
             || (f & (RENDERER_FLAG_FORCE_OFF | RENDERER_FLAG_GPU_DRIVEN)) != 0
             || r.shadow_modes[s] == SHADOW_CASTING_OFF
         {
+            continue;
+        }
+        if exclude_lightmapped && (f & RENDERER_FLAG_LIGHTMAPPED) != 0 {
             continue;
         }
         let layer = r.layers[s];
@@ -1679,10 +1853,20 @@ pub fn cull_shadow_split(
                 continue;
             }
             if !is_empty_extents(ex, ey, ez) {
+                if is_point
+                    && sqr_distance_aabb_point(cx, cy, cz, ex, ey, ez, params.light_pos)
+                        > params.range_sq
+                {
+                    continue;
+                }
                 if check_cascade && !in_cascade_sphere(params, [cx, cy, cz], [ex, ey, ez]) {
                     continue;
                 }
-                if !planes.inside_plus_scalar(cx, cy, cz, ex, ey, ez) {
+                if planes.count > 0 && !planes.inside_plus_scalar(cx, cy, cz, ex, ey, ez) {
+                    continue;
+                }
+                if is_spot && !renderer_obb_inside_spot_planes(r, s, f, &planes, split_plane_count)
+                {
                     continue;
                 }
             }
@@ -1744,6 +1928,7 @@ pub struct ShadowCasterBoundsParams {
     pub cam_forward: [f32; 3],
     pub transform_measured: i32,
     pub bounds_measured: i32,
+    pub exclude_lightmapped: i32,
 }
 
 #[inline]
@@ -1813,6 +1998,7 @@ pub fn compute_shadow_caster_bounds(
     let is_point = params.is_point != 0;
     let check_layer = params.check_layer_distance != 0;
     let spherical = params.layer_cull_spherical != 0;
+    let exclude_lightmapped = params.exclude_lightmapped != 0;
     let caster_shadow_mask = (1u8 << 1) | (1u8 << 2) | (1u8 << SHADOW_CASTING_SHADOWS_ONLY);
 
     let mut any = false;
@@ -1837,7 +2023,7 @@ pub fn compute_shadow_caster_bounds(
         }
     };
 
-    let use_bvh = rw.renderers.bvh.is_built() && hull.count > 0;
+    let use_bvh = rw.renderers.bvh.is_built() && (hull.count > 0 || volume.count > 0 || is_point);
     if !use_bvh {
         for s in 0..slot_count {
             let f = rw.renderers.flags[s];
@@ -1846,6 +2032,9 @@ pub fn compute_shadow_caster_bounds(
                 || (f & (RENDERER_FLAG_FORCE_OFF | RENDERER_FLAG_GPU_DRIVEN)) != 0
                 || rw.renderers.shadow_modes[s] == SHADOW_CASTING_OFF
             {
+                continue;
+            }
+            if exclude_lightmapped && (f & RENDERER_FLAG_LIGHTMAPPED) != 0 {
                 continue;
             }
             let layer = rw.renderers.layers[s];
@@ -1893,7 +2082,7 @@ pub fn compute_shadow_caster_bounds(
             if volume.count > 0 && !volume.inside_srp_scalar(cx, cy, cz, ex, ey, ez) {
                 continue;
             }
-            if !hull.inside_srp_scalar(cx, cy, cz, ex, ey, ez) {
+            if hull.count > 0 && !hull.inside_srp_scalar(cx, cy, cz, ex, ey, ez) {
                 continue;
             }
             encapsulate(cx, cy, cz, ex, ey, ez);
@@ -1907,8 +2096,10 @@ pub fn compute_shadow_caster_bounds(
         }
         let all_hull = if hull.count >= 32 {
             u32::MAX
-        } else {
+        } else if hull.count > 0 {
             (1u32 << hull.count) - 1
+        } else {
+            0
         };
         let all_vol = if volume.count > 0 {
             (1u32 << volume.count) - 1
@@ -1937,7 +2128,7 @@ pub fn compute_shadow_caster_bounds(
             if all_vol != 0 && volume.test_bvh_node(&node, all_vol).is_none() {
                 continue;
             }
-            if hull.test_bvh_node(&node, all_hull).is_none() {
+            if all_hull != 0 && hull.test_bvh_node(&node, all_hull).is_none() {
                 continue;
             }
             if node.count == 0 {
@@ -1947,16 +2138,20 @@ pub fn compute_shadow_caster_bounds(
             } else {
                 let start = node.first as usize;
                 let end = start + node.count as usize;
-                let mut hit_mask = hull.test_leaf_simd(
-                    &r.bvh.leaf_cx[start..end],
-                    &r.bvh.leaf_cy[start..end],
-                    &r.bvh.leaf_cz[start..end],
-                    &r.bvh.leaf_ex[start..end],
-                    &r.bvh.leaf_ey[start..end],
-                    &r.bvh.leaf_ez[start..end],
-                    all_hull,
-                    false,
-                );
+                let mut hit_mask = if all_hull != 0 {
+                    hull.test_leaf_simd(
+                        &r.bvh.leaf_cx[start..end],
+                        &r.bvh.leaf_cy[start..end],
+                        &r.bvh.leaf_cz[start..end],
+                        &r.bvh.leaf_ex[start..end],
+                        &r.bvh.leaf_ey[start..end],
+                        &r.bvh.leaf_ez[start..end],
+                        all_hull,
+                        false,
+                    )
+                } else {
+                    (1u32 << (end - start)) - 1
+                };
                 if hit_mask != 0 && all_vol != 0 {
                     hit_mask &= volume.test_leaf_simd(
                         &r.bvh.leaf_cx[start..end],
@@ -1974,6 +2169,9 @@ pub fn compute_shadow_caster_bounds(
                     hit_mask &= hit_mask - 1;
                     let s = r.bvh.leaf_slots[start + lane] as usize;
                     if r.shadow_modes[s] == SHADOW_CASTING_OFF {
+                        continue;
+                    }
+                    if exclude_lightmapped && (r.flags[s] & RENDERER_FLAG_LIGHTMAPPED) != 0 {
                         continue;
                     }
                     let layer = r.layers[s];
@@ -2038,6 +2236,9 @@ pub fn compute_shadow_caster_bounds(
             {
                 continue;
             }
+            if exclude_lightmapped && (f & RENDERER_FLAG_LIGHTMAPPED) != 0 {
+                continue;
+            }
             let layer = r.layers[s];
             if (mask & (1u32 << layer)) == 0 {
                 continue;
@@ -2083,7 +2284,7 @@ pub fn compute_shadow_caster_bounds(
             if volume.count > 0 && !volume.inside_srp_scalar(cx, cy, cz, ex, ey, ez) {
                 continue;
             }
-            if !hull.inside_srp_scalar(cx, cy, cz, ex, ey, ez) {
+            if hull.count > 0 && !hull.inside_srp_scalar(cx, cy, cz, ex, ey, ez) {
                 continue;
             }
             encapsulate(cx, cy, cz, ex, ey, ez);

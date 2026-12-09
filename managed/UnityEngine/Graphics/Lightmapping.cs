@@ -46,6 +46,8 @@ namespace UnityEngine
             set => s_Lightmaps = value == null ? Array.Empty<LightmapData>() : Array.ConvertAll(value, l => l?.Copy());
         }
 
+        internal static bool HasAnyLightmap => s_Lightmaps.Length > 0;
+
         internal static LightmapData GetLightmapNoAlloc(int index) =>
             (uint)index < (uint)s_Lightmaps.Length ? s_Lightmaps[index] : null;
 
@@ -432,6 +434,12 @@ namespace UnityEngine
                 _ => QualitySettings.shadowmaskMode == ShadowmaskMode.Shadowmask,
             };
         }
+
+        /// <summary>Whether a light's shadow culling leaves out lightmapped casters: its direct
+        /// light is baked into the lightmaps (Subtractive) or it is a Shadowmask mixed light whose
+        /// shadow caster mode excludes lightmapped objects.</summary>
+        internal static bool ExcludesLightmappedShadowCasters(Light light) =>
+            light != null && (FrameBuilder.InLightmap(light) || ShadowmaskLeavesOutLightmapped(light));
 
         /// <summary>Whether a renderer casts <paramref name="light"/>'s realtime shadows in the
         /// built-in pipeline (<see cref="ShadowmaskLeavesOutLightmapped"/>).</summary>

@@ -161,6 +161,14 @@ namespace Unbound.Runtime
         internal int TransformMeasured;
         internal int BoundsMeasured;
         internal int ForceBruteForce;
+
+        internal uint HullPlaneCount;
+        internal NativePlane18 HullPlanes;
+        internal int IsPoint;
+        internal int IsSpot;
+        internal Vector3 LightPos;
+        internal float RangeSq;
+        internal int ExcludeLightmapped;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -183,6 +191,7 @@ namespace Unbound.Runtime
         internal Vector3 CamForward;
         internal int TransformMeasured;
         internal int BoundsMeasured;
+        internal int ExcludeLightmapped;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -213,7 +222,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct RenderWorldApi
     {
-        internal const uint CurrentVersion = 1;
+        internal const uint CurrentVersion = 2;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<ulong*> TransformEpochPtr;
@@ -263,6 +272,7 @@ namespace Unbound.Runtime
         internal const uint FlagBoundsDirty = 1u << 11;
         internal const uint FlagMeshLikeShadow = 1u << 12;
         internal const uint FlagActive = 1u << 13;
+        internal const uint FlagLightmapped = 1u << 14;
 
         internal const uint BuiltinInViewBit = 1u << 31;
         internal const uint SlotMask = 0x7FFF_FFFFu;
@@ -392,6 +402,7 @@ namespace Unbound.Runtime
             if (renderer.m_ProbeAnchor != null) flags |= FlagHasProbeAnchor;
             if (renderer.motionVectorGenerationMode == MotionVectorGenerationMode.Object) flags |= FlagMotionObject;
             if (meshLikeShadow) flags |= FlagMeshLikeShadow;
+            if (BakedLighting.IsLightmapIndex(renderer.lightmapIndex)) flags |= FlagLightmapped;
             return flags;
         }
 

@@ -25,6 +25,7 @@ pub const RENDERER_FLAG_MOTION_OBJECT: u32 = 1 << 10;
 pub const RENDERER_FLAG_BOUNDS_DIRTY: u32 = 1 << 11;
 pub const RENDERER_FLAG_MESH_LIKE_SHADOW: u32 = 1 << 12;
 pub const RENDERER_FLAG_ACTIVE: u32 = 1 << 13;
+pub const RENDERER_FLAG_LIGHTMAPPED: u32 = 1 << 14;
 
 pub const SHADOW_CASTING_OFF: u8 = 0;
 pub const SHADOW_CASTING_ON: u8 = 1;
