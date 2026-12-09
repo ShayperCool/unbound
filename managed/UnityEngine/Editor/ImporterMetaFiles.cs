@@ -1220,7 +1220,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The release's serialized version of a texture's sampler settings
-        /// (crates/unbound-assets/src/new_meta/texture_importer.yaml textureSettings).</summary>
+        /// (crates/unbound-assets/src/new_meta/emit.rs textureSettings).</summary>
         const string TextureSettingsVersion = "2";
 
         /// <summary>The values an importer reads texture settings without their own serialized version

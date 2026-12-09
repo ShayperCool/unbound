@@ -66,7 +66,7 @@ pub struct AudioSettings {
 }
 
 /// The AudioImporter's serialized version in the 6000.0 Editor's .meta files
-/// (crates/unbound-assets/src/new_meta/audio_importer.yaml).
+/// (`crate::new_meta`).
 const CURRENT_SERIALIZED_VERSION: i64 = 8;
 
 impl AudioSettings {

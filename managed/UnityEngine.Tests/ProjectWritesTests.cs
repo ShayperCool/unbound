@@ -159,17 +159,22 @@ namespace UnityEngine.Tests
             Assert.Null(AssetPaths.WithMainObjectName(text, "2100000", "Copy"));
         }
 
-        /// <summary>The Editor's .meta files (the new-asset templates measured in
+        /// <summary>The Editor's .meta files (the new-asset layouts measured in
         /// tests/projects/projectwrites) read and write back byte for byte, and with CRLF endings
         /// as the same YAML.</summary>
         [Theory]
-        [InlineData("texture_importer.yaml")]
-        [InlineData("model_importer.yaml")]
-        [InlineData("audio_importer.yaml")]
-        public void MetaFilesRoundTrip(string template)
+        [InlineData("TextureImporter")]
+        [InlineData("ModelImporter")]
+        [InlineData("AudioImporter")]
+        public void MetaFilesRoundTrip(string importer)
         {
-            var body = File.ReadAllText(Path.Combine(Repo(), "crates", "unbound-assets", "src", "new_meta", template))
-                .Replace("{platforms}", File.ReadAllText(Path.Combine(Repo(), "crates", "unbound-assets", "src", "new_meta", "texture_platform.yaml")).Replace("{platform}", "Standalone"));
+            var body = importer switch
+            {
+                "TextureImporter" => BuildTextureSection("Standalone"),
+                "ModelImporter" => BuildModelSection(),
+                "AudioImporter" => BuildAudioSection(),
+                _ => throw new ArgumentOutOfRangeException(nameof(importer)),
+            };
             var meta = "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nlabels:\n- a\n" + body;
             Assert.Equal(meta, UnityYamlText.WriteTopLevel(UnityYamlText.ParseTopLevel(meta)));
             Assert.Equal(meta, UnityYamlText.WriteTopLevel(UnityYamlText.ParseTopLevel(meta.Replace("\n", "\r\n"))));
@@ -197,12 +202,151 @@ namespace UnityEngine.Tests
         static string LabelSnapshots() =>
             Path.Combine(Repo(), "tests", "projects", "scenesave", "Reference", "unity-6000.0.71f1", "label-metas", "snapshots");
 
-        static string NewMetaTemplate(string name) => File.ReadAllText(Path.Combine(Repo(), "crates", "unbound-assets", "src", "new_meta", name));
+        static void AppendFields(System.Text.StringBuilder sb, int indent, params (string Key, object Value)[] fields)
+        {
+            var pad = new string(' ', indent * 2);
+            foreach (var (key, value) in fields)
+            {
+                if (value is (string, object)[] children)
+                {
+                    sb.Append(pad).Append(key).Append(":\n");
+                    AppendFields(sb, indent + 1, children);
+                }
+                else
+                    sb.Append(pad).Append(key).Append(": ").Append(value).Append('\n');
+            }
+        }
+
+        static void AppendTexturePlatform(System.Text.StringBuilder sb, string platform)
+        {
+            sb.Append("  - serializedVersion: 4\n");
+            AppendFields(sb, 2,
+                ("buildTarget", platform), ("maxTextureSize", 2048), ("resizeAlgorithm", 0),
+                ("textureFormat", -1), ("textureCompression", 1), ("compressionQuality", 50),
+                ("crunchedCompression", 0), ("allowsAlphaSplitting", 0), ("overridden", 0),
+                ("ignorePlatformSupport", 0), ("androidETC2FallbackOverride", 0),
+                ("forceMaximumCompressionQuality_BC6H_BC7", 0));
+        }
+
+        static string BuildTextureSection(params string[] platforms)
+        {
+            var sb = new System.Text.StringBuilder(2800);
+            sb.Append("TextureImporter:\n");
+            AppendFields(sb, 1,
+                ("internalIDToNameTable", "[]"), ("externalObjects", "{}"), ("serializedVersion", 13),
+                ("mipmaps", new (string, object)[] {
+                    ("mipMapMode", 0), ("enableMipMap", 1), ("sRGBTexture", 1), ("linearTexture", 0),
+                    ("fadeOut", 0), ("borderMipMap", 0), ("mipMapsPreserveCoverage", 0),
+                    ("alphaTestReferenceValue", "0.5"), ("mipMapFadeDistanceStart", 1), ("mipMapFadeDistanceEnd", 3),
+                }),
+                ("bumpmap", new (string, object)[] {
+                    ("convertToNormalMap", 0), ("externalNormalMap", 0), ("heightScale", "0.25"),
+                    ("normalMapFilter", 0), ("flipGreenChannel", 0),
+                }),
+                ("isReadable", 0), ("streamingMipmaps", 0), ("streamingMipmapsPriority", 0),
+                ("vTOnly", 0), ("ignoreMipmapLimit", 0), ("grayScaleToAlpha", 0),
+                ("generateCubemap", 6), ("cubemapConvolution", 0), ("seamlessCubemap", 0),
+                ("textureFormat", 1), ("maxTextureSize", 2048),
+                ("textureSettings", new (string, object)[] {
+                    ("serializedVersion", 2), ("filterMode", 1), ("aniso", 1), ("mipBias", 0),
+                    ("wrapU", 0), ("wrapV", 0), ("wrapW", 0),
+                }),
+                ("nPOTScale", 1), ("lightmap", 0), ("compressionQuality", 50),
+                ("spriteMode", 0), ("spriteExtrude", 1), ("spriteMeshType", 1), ("alignment", 0),
+                ("spritePivot", "{x: 0.5, y: 0.5}"), ("spritePixelsToUnits", 100),
+                ("spriteBorder", "{x: 0, y: 0, z: 0, w: 0}"), ("spriteGenerateFallbackPhysicsShape", 1),
+                ("alphaUsage", 1), ("alphaIsTransparency", 0), ("spriteTessellationDetail", -1),
+                ("textureType", 0), ("textureShape", 1), ("singleChannelComponent", 0),
+                ("flipbookRows", 1), ("flipbookColumns", 1), ("maxTextureSizeSet", 0),
+                ("compressionQualitySet", 0), ("textureFormatSet", 0), ("ignorePngGamma", 0),
+                ("applyGammaDecoding", 0), ("swizzle", 50462976), ("cookieLightType", 0));
+            sb.Append("  platformSettings:\n");
+            foreach (var p in platforms) AppendTexturePlatform(sb, p);
+            AppendFields(sb, 1,
+                ("spriteSheet", new (string, object)[] {
+                    ("serializedVersion", 2), ("sprites", "[]"), ("outline", "[]"), ("customData", ""),
+                    ("physicsShape", "[]"), ("bones", "[]"), ("spriteID", ""), ("internalID", 0),
+                    ("vertices", "[]"), ("indices", ""), ("edges", "[]"), ("weights", "[]"),
+                    ("secondaryTextures", "[]"), ("spriteCustomMetadata", new (string, object)[] { ("entries", "[]") }),
+                    ("nameFileIdTable", "{}"),
+                }),
+                ("mipmapLimitGroupName", ""), ("pSDRemoveMatte", 0),
+                ("userData", ""), ("assetBundleName", ""), ("assetBundleVariant", ""));
+            return sb.ToString();
+        }
+
+        static string BuildAudioSection()
+        {
+            var sb = new System.Text.StringBuilder(512);
+            sb.Append("AudioImporter:\n");
+            AppendFields(sb, 1,
+                ("externalObjects", "{}"), ("serializedVersion", 8),
+                ("defaultSettings", new (string, object)[] {
+                    ("serializedVersion", 2), ("loadType", 0), ("sampleRateSetting", 0),
+                    ("sampleRateOverride", 44100), ("compressionFormat", 1), ("quality", 1),
+                    ("conversionMode", 0), ("preloadAudioData", 0),
+                }),
+                ("platformSettingOverrides", "{}"), ("forceToMono", 0), ("normalize", 1),
+                ("loadInBackground", 0), ("ambisonic", 0), ("3D", 1),
+                ("userData", ""), ("assetBundleName", ""), ("assetBundleVariant", ""));
+            return sb.ToString();
+        }
+
+        static string BuildModelSection()
+        {
+            var sb = new System.Text.StringBuilder(2800);
+            sb.Append("ModelImporter:\n");
+            AppendFields(sb, 1,
+                ("serializedVersion", 22200), ("internalIDToNameTable", "[]"), ("externalObjects", "{}"),
+                ("materials", new (string, object)[] {
+                    ("materialImportMode", 2), ("materialName", 0), ("materialSearch", 1), ("materialLocation", 1),
+                }),
+                ("animations", new (string, object)[] {
+                    ("legacyGenerateAnimations", 4), ("bakeSimulation", 0), ("resampleCurves", 1),
+                    ("optimizeGameObjects", 0), ("removeConstantScaleCurves", 0), ("motionNodeName", ""),
+                    ("animationImportErrors", ""), ("animationImportWarnings", ""), ("animationRetargetingWarnings", ""),
+                    ("animationDoRetargetingWarnings", 0), ("importAnimatedCustomProperties", 0), ("importConstraints", 0),
+                    ("animationCompression", 1), ("animationRotationError", "0.5"), ("animationPositionError", "0.5"),
+                    ("animationScaleError", "0.5"), ("animationWrapMode", 0), ("extraExposedTransformPaths", "[]"),
+                    ("extraUserProperties", "[]"), ("clipAnimations", "[]"), ("isReadable", 0),
+                }),
+                ("meshes", new (string, object)[] {
+                    ("lODScreenPercentages", "[]"), ("globalScale", 1), ("meshCompression", 0), ("addColliders", 0),
+                    ("useSRGBMaterialColor", 1), ("sortHierarchyByName", 1), ("importPhysicalCameras", 1),
+                    ("importVisibility", 1), ("importBlendShapes", 1), ("importCameras", 1), ("importLights", 1),
+                    ("nodeNameCollisionStrategy", 1), ("fileIdsGeneration", 2), ("swapUVChannels", 0),
+                    ("generateSecondaryUV", 0), ("useFileUnits", 1), ("keepQuads", 0), ("weldVertices", 1),
+                    ("bakeAxisConversion", 0), ("preserveHierarchy", 0), ("skinWeightsMode", 0),
+                    ("maxBonesPerVertex", 4), ("minBoneWeight", "0.001"), ("optimizeBones", 1),
+                    ("meshOptimizationFlags", -1), ("indexFormat", 0), ("secondaryUVAngleDistortion", 8),
+                    ("secondaryUVAreaDistortion", "15.000001"), ("secondaryUVHardAngle", 88),
+                    ("secondaryUVMarginMethod", 1), ("secondaryUVMinLightmapResolution", 40),
+                    ("secondaryUVMinObjectScale", 1), ("secondaryUVPackMargin", 4), ("useFileScale", 1),
+                    ("strictVertexDataChecks", 0),
+                }),
+                ("tangentSpace", new (string, object)[] {
+                    ("normalSmoothAngle", 60), ("normalImportMode", 0), ("tangentImportMode", 3),
+                    ("normalCalculationMode", 4), ("legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes", 0),
+                    ("blendShapeNormalImportMode", 1), ("normalSmoothingSource", 0),
+                }),
+                ("referencedClips", "[]"), ("importAnimation", 1),
+                ("humanDescription", new (string, object)[] {
+                    ("serializedVersion", 3), ("human", "[]"), ("skeleton", "[]"), ("armTwist", "0.5"),
+                    ("foreArmTwist", "0.5"), ("upperLegTwist", "0.5"), ("legTwist", "0.5"),
+                    ("armStretch", "0.05"), ("legStretch", "0.05"), ("feetSpacing", 0), ("globalScale", 1),
+                    ("rootMotionBoneName", ""), ("hasTranslationDoF", 0), ("hasExtraRoot", 0), ("skeletonHasParents", 1),
+                }),
+                ("lastHumanDescriptionAvatarSource", "{instanceID: 0}"),
+                ("autoGenerateAvatarMappingIfUnspecified", 1), ("animationType", 2), ("humanoidOversampling", 1),
+                ("avatarSetup", 0), ("addHumanoidExtraRootOnlyWhenUsingAvatar", 1),
+                ("importBlendShapeDeformPercent", 1), ("remapMaterialsIfMaterialImportModeIsNone", 0),
+                ("additionalBone", 0), ("userData", ""), ("assetBundleName", ""), ("assetBundleVariant", ""));
+            return sb.ToString();
+        }
 
         /// <summary>The engine's texture section at its defaults with the platforms of the Mac
         /// Editor that recorded label-metas (its Android module installed).</summary>
-        static string TextureTemplate() => NewMetaTemplate("texture_importer.yaml").Replace("{platforms}",
-            string.Concat(new[] { "DefaultTexturePlatform", "Standalone", "Android" }.Select(p => NewMetaTemplate("texture_platform.yaml").Replace("{platform}", p))));
+        static string TextureTemplate() => BuildTextureSection("DefaultTexturePlatform", "Standalone", "Android");
 
         /// <summary>The settings of a .meta as the importer holds them, the platforms it imports for
         /// added (those of the Mac Editor that recorded label-metas; none for a release family whose

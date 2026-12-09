@@ -140,14 +140,87 @@ CRLF = {
 }
 
 
+def _emit_yaml_fields(lines, indent, fields):
+    prefix = '  ' * indent
+    for key, value in fields:
+        if isinstance(value, list):
+            lines.append(f'{prefix}{key}:')
+            _emit_yaml_fields(lines, indent + 1, value)
+        else:
+            lines.append(f'{prefix}{key}: {value}')
+
+
+def _texture_platform_lines(platform):
+    return [
+        '  - serializedVersion: 4',
+        f'    buildTarget: {platform}',
+        '    maxTextureSize: 2048',
+        '    resizeAlgorithm: 0',
+        '    textureFormat: -1',
+        '    textureCompression: 1',
+        '    compressionQuality: 50',
+        '    crunchedCompression: 0',
+        '    allowsAlphaSplitting: 0',
+        '    overridden: 0',
+        '    ignorePlatformSupport: 0',
+        '    androidETC2FallbackOverride: 0',
+        '    forceMaximumCompressionQuality_BC6H_BC7: 0',
+    ]
+
+
 def crlf_texture_meta():
     """A texture .meta with the importer's defaults (Default and Standalone platform entries), CRLF."""
-    templates = PROBE.parents[2]/'crates/unbound-assets/src/new_meta'
-    entry = (templates/'texture_platform.yaml').read_text()
-    body = (templates/'texture_importer.yaml').read_text().replace(
-        '{platforms}', ''.join(entry.replace('{platform}', name) for name in ('DefaultTexturePlatform', 'Standalone')))
-    text = 'fileFormatVersion: 2\nguid: 8c3f3e0c9b2d4e5f8a7b6c5d4e3f2a10\n' + body
-    return text.replace('\n', '\r\n').encode()
+    lines = [
+        'fileFormatVersion: 2',
+        'guid: 8c3f3e0c9b2d4e5f8a7b6c5d4e3f2a10',
+        'TextureImporter:',
+    ]
+    _emit_yaml_fields(lines, 1, [
+        ('internalIDToNameTable', '[]'),
+        ('externalObjects', '{}'),
+        ('serializedVersion', 13),
+        ('mipmaps', [
+            ('mipMapMode', 0), ('enableMipMap', 1), ('sRGBTexture', 1), ('linearTexture', 0),
+            ('fadeOut', 0), ('borderMipMap', 0), ('mipMapsPreserveCoverage', 0),
+            ('alphaTestReferenceValue', 0.5), ('mipMapFadeDistanceStart', 1), ('mipMapFadeDistanceEnd', 3),
+        ]),
+        ('bumpmap', [
+            ('convertToNormalMap', 0), ('externalNormalMap', 0), ('heightScale', 0.25),
+            ('normalMapFilter', 0), ('flipGreenChannel', 0),
+        ]),
+        ('isReadable', 0), ('streamingMipmaps', 0), ('streamingMipmapsPriority', 0),
+        ('vTOnly', 0), ('ignoreMipmapLimit', 0), ('grayScaleToAlpha', 0),
+        ('generateCubemap', 6), ('cubemapConvolution', 0), ('seamlessCubemap', 0),
+        ('textureFormat', 1), ('maxTextureSize', 2048),
+        ('textureSettings', [
+            ('serializedVersion', 2), ('filterMode', 1), ('aniso', 1), ('mipBias', 0),
+            ('wrapU', 0), ('wrapV', 0), ('wrapW', 0),
+        ]),
+        ('nPOTScale', 1), ('lightmap', 0), ('compressionQuality', 50),
+        ('spriteMode', 0), ('spriteExtrude', 1), ('spriteMeshType', 1), ('alignment', 0),
+        ('spritePivot', '{x: 0.5, y: 0.5}'), ('spritePixelsToUnits', 100),
+        ('spriteBorder', '{x: 0, y: 0, z: 0, w: 0}'), ('spriteGenerateFallbackPhysicsShape', 1),
+        ('alphaUsage', 1), ('alphaIsTransparency', 0), ('spriteTessellationDetail', -1),
+        ('textureType', 0), ('textureShape', 1), ('singleChannelComponent', 0),
+        ('flipbookRows', 1), ('flipbookColumns', 1), ('maxTextureSizeSet', 0),
+        ('compressionQualitySet', 0), ('textureFormatSet', 0), ('ignorePngGamma', 0),
+        ('applyGammaDecoding', 0), ('swizzle', 50462976), ('cookieLightType', 0),
+    ])
+    lines.append('  platformSettings:')
+    for platform in ('DefaultTexturePlatform', 'Standalone'):
+        lines.extend(_texture_platform_lines(platform))
+    _emit_yaml_fields(lines, 1, [
+        ('spriteSheet', [
+            ('serializedVersion', 2), ('sprites', '[]'), ('outline', '[]'), ('customData', ''),
+            ('physicsShape', '[]'), ('bones', '[]'), ('spriteID', ''), ('internalID', 0),
+            ('vertices', '[]'), ('indices', ''), ('edges', '[]'), ('weights', '[]'),
+            ('secondaryTextures', '[]'), ('spriteCustomMetadata', [('entries', '[]')]),
+            ('nameFileIdTable', '{}'),
+        ]),
+        ('mipmapLimitGroupName', ''), ('pSDRemoveMatte', 0),
+        ('userData', ''), ('assetBundleName', ''), ('assetBundleVariant', ''),
+    ])
+    return ('\r\n'.join(lines) + '\r\n').encode()
 
 
 CRLF['Assets/Crlf/Tex.png.meta'] = crlf_texture_meta()

@@ -551,7 +551,7 @@ namespace UnityEditor
         }
 
         /// <summary>The pivot of a .meta without one: the sprite's centre, as a new texture's
-        /// .meta has it (crates/unbound-assets/src/new_meta/texture_importer.yaml).</summary>
+        /// .meta has it (crates/unbound-assets/src/new_meta/emit.rs).</summary>
         const float DefaultPivot = 0.5f;
 
         public bool convertToNormalmap
@@ -719,7 +719,7 @@ namespace UnityEditor
             MetaSettings.Find(root, "serializedVersion") is { } version && version.AsInt(CurrentSerializedVersion) < CurrentSerializedVersion ? -1 : 0;
 
         /// <summary>The TextureImporter's serialized version in the 6000.0 Editor's .meta files
-        /// (crates/unbound-assets/src/new_meta/texture_importer.yaml).</summary>
+        /// (crates/unbound-assets/src/new_meta/emit.rs).</summary>
         const int CurrentSerializedVersion = 13;
 
         /// <summary>What a missing or -1 setting means: Clamp wrapping for the UI types (Sprite,

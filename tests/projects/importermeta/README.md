@@ -7,7 +7,7 @@ from the installation's platform modules, whose per-platform texture entries are
 text (`.platforms` says whether those left out were the installed modules).
 
 `Assets/Textures` holds 4x4 PNGs whose `.meta` files are a new texture's settings (the layout of
-`crates/unbound-assets/src/new_meta/texture_importer.yaml`, the default and Standalone entries)
+`crates/unbound-assets/src/new_meta/emit.rs`, the default and Standalone entries)
 with these edits:
 
 | texture | its `.meta` |

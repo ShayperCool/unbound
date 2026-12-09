@@ -26,7 +26,7 @@ use std::{path::Path, sync::OnceLock};
 use unbound_yaml::Value;
 
 /// The TextureImporter's serialized version in the 6000.0 Editor's .meta files
-/// (crates/unbound-assets/src/new_meta/texture_importer.yaml).
+/// (`crate::new_meta`).
 pub(crate) const CURRENT_SERIALIZED_VERSION: i64 = 13;
 
 /// File extensions Unity's TextureImporter handles that this importer decodes.

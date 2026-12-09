@@ -14,6 +14,8 @@
 //! native source file, a folder plug-in such as `.bundle` or `.framework`) gets a `.meta` with its
 //! GUID alone, as a script does; nothing inside a folder plug-in gets one.
 
+mod emit;
+
 use std::path::Path;
 use unbound_yaml::Guid;
 
@@ -226,7 +228,7 @@ pub const MONO_IMPORTER_SECTION: &str = "MonoImporter:\n  externalObjects: {}\n 
 
 /// The per-platform entry of a texture's settings at its defaults, for the platform `name`.
 pub fn texture_platform_entry(name: &str) -> String {
-    include_str!("new_meta/texture_platform.yaml").replace("{platform}", name)
+    emit::texture_platform_entry(name)
 }
 
 /// The Editor's layout of an importer's settings, as it writes them whenever it saves them: the
@@ -236,8 +238,8 @@ pub fn texture_platform_entry(name: &str) -> String {
 /// second element, a per-platform entry, is for layouts whose own section lists none.
 pub fn importer_layout(importer: &str) -> Option<(String, Option<String>)> {
     match importer {
-        "AudioImporter" => Some((include_str!("new_meta/audio_importer.yaml").into(), None)),
-        "ModelImporter" => Some((include_str!("new_meta/model_importer.yaml").into(), None)),
+        "AudioImporter" => Some((emit::audio_importer_section().into(), None)),
+        "ModelImporter" => Some((emit::model_importer_section().into(), None)),
         _ => None,
     }
 }
@@ -396,36 +398,28 @@ pub fn text(importer: NewImporter, guid: Guid, asset: &Path, context: &MetaConte
             "NativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: {main}\n{TRAILER}"
         )),
         NewImporter::Texture => {
-            let platforms: String = ["DefaultTexturePlatform", "Standalone"]
-                .into_iter()
-                .chain(context.platforms.iter().map(String::as_str))
-                .map(texture_platform_entry)
-                .collect();
-            let section =
-                include_str!("new_meta/texture_importer.yaml").replace("{platforms}", &platforms);
+            let section = emit::texture_importer_section(
+                ["DefaultTexturePlatform", "Standalone"]
+                    .into_iter()
+                    .chain(context.platforms.iter().map(String::as_str)),
+            );
             out.push_str(&if context.mode_2d {
                 sprites_2d(section, asset)
             } else {
                 section
             });
         }
-        NewImporter::IhvImage => out.push_str(include_str!("new_meta/ihv_image_format_importer.yaml")),
-        NewImporter::Model => out.push_str(include_str!("new_meta/model_importer.yaml")),
-        NewImporter::Audio => out.push_str(include_str!("new_meta/audio_importer.yaml")),
+        NewImporter::IhvImage => out.push_str(emit::ihv_image_importer_section()),
+        NewImporter::Model => out.push_str(emit::model_importer_section()),
+        NewImporter::Audio => out.push_str(emit::audio_importer_section()),
         NewImporter::Font => {
             let family = std::fs::read(asset)
                 .ok()
                 .and_then(|data| crate::font::face_family_style(&data, 0))
                 .map(|(family, _)| family);
-            let names = match family {
-                Some(family) => format!("\n  - {family}"),
-                None => " []".into(),
-            };
-            out.push_str(&include_str!("new_meta/font_importer.yaml").replace("{names}", &names));
+            out.push_str(&emit::font_importer_section(family.as_deref()));
         }
-        NewImporter::SpriteAtlas => {
-            out.push_str(include_str!("new_meta/sprite_atlas_importer.yaml"))
-        }
+        NewImporter::SpriteAtlas => out.push_str(emit::sprite_atlas_importer_section()),
         NewImporter::VisualEffect => out.push_str(&format!(
             "VisualEffectImporter:\n  externalObjects: {{}}\n  serializedVersion: 1\n  template:\n    name: \n    category: \n    description: \n    icon: {{instanceID: 0}}\n    thumbnail: {{instanceID: 0}}\n{TRAILER}"
         )),

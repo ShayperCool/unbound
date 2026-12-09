@@ -11,7 +11,7 @@ installed modules, `.modules` whether each was a copy of the first default entry
 
 | texture | its `.meta` |
 | --- | --- |
-| `Control` | a new texture's settings (the layout of `crates/unbound-assets/src/new_meta/texture_importer.yaml`, the default and Standalone entries), a Default texture |
+| `Control` | a new texture's settings (the layout of `crates/unbound-assets/src/new_meta/emit.rs`, the default and Standalone entries), a Default texture |
 | `EmptyId` | the same, `textureType: 8` and `spriteMode: 1` (a Single sprite), no sprite ID, `nPOTScale: 1` |
 | `IdNpot` | as `EmptyId` with the sprite ID the Editor gives a single sprite |
 | `EmptyIdPot0` | as `EmptyId` with `nPOTScale: 0` |
