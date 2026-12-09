@@ -359,6 +359,7 @@ namespace Unity.Profiling
             var recorder = Recorder;
             lock (recorder)
             {
+                if (recorder.Count == 0) return Array.Empty<ProfilerRecorderSample>();
                 var samples = new ProfilerRecorderSample[recorder.Count];
                 for (int i = 0; i < samples.Length; i++) samples[i] = recorder.Sample(i);
                 return samples;

@@ -100,6 +100,7 @@ namespace Unbound.Runtime.Jobs
         static readonly object s_RecordPoolLock = new object();
         static readonly Stack<JobRecord> s_RecordPool = new Stack<JobRecord>(32);
         const int MaxPooledRecords = 1024;
+        static readonly List<JobRecord> s_ReclaimScratch = new List<JobRecord>();
         static int s_PendingTransformJobs;
         [ThreadStatic] static List<JobRecord> t_CombineScratch;
         [ThreadStatic] static List<JobHandle> t_PendingTransforms;
@@ -1155,5 +1156,60 @@ namespace Unbound.Runtime.Jobs
         }
 
         internal static bool TransformJobsPending => Volatile.Read(ref s_PendingTransformJobs) != 0;
+
+        /// <summary>Reclaims finished root job records that hold no live safety nodes (for example
+        /// <c>CombineDependencies</c> handles whose inputs already synced, containerless jobs, or
+        /// fire-and-forget <c>Dispose(JobHandle)</c> / <c>[DeallocateOnJobCompletion]</c> jobs).
+        /// Records with any live container safety reference remain tracked until explicitly
+        /// completed so missing <c>JobHandle.Complete()</c> checks continue to throw.</summary>
+        internal static void ReclaimFinishedRecords()
+        {
+            if (!PlayerLoopDriver.IsMainThread) return;
+            s_ReclaimScratch.Clear();
+            lock (s_RecordsLock)
+            {
+                if (s_Records.Count == 0) return;
+                foreach (var pair in s_Records)
+                {
+                    var record = pair.Value;
+                    if (!record.Synced && !record.Transform && !record.InBeforeStart && Volatile.Read(ref record.RefCount) == 1)
+                    {
+                        Interlocked.Increment(ref record.RefCount);
+                        s_ReclaimScratch.Add(record);
+                    }
+                }
+            }
+            for (int i = 0; i < s_ReclaimScratch.Count; i++)
+            {
+                var record = s_ReclaimScratch[i];
+                s_ReclaimScratch[i] = null;
+                try
+                {
+                    if (CanAutoReclaim(record, 0)) Sync(record);
+                }
+                finally
+                {
+                    ReleaseRecordRef(record);
+                }
+            }
+            s_ReclaimScratch.Clear();
+        }
+
+        static bool CanAutoReclaim(JobRecord record, int depth)
+        {
+            if (record == null || record.Synced) return true;
+            if (depth > 64 || record.Transform || record.InBeforeStart || Volatile.Read(ref record.BeforeStart) != null)
+                return false;
+            if (!record.Done || Safety.IsHoldingAnyNode(record)) return false;
+            var deps = record.Dependencies;
+            for (int i = 0; i < deps.Count; i++)
+                if (!CanAutoReclaim(deps[i], depth + 1)) return false;
+            return true;
+        }
+
+        internal static int ActiveRecordCountForTests
+        {
+            get { lock (s_RecordsLock) return s_Records.Count; }
+        }
     }
 }

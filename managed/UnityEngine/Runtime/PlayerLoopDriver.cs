@@ -721,6 +721,7 @@ namespace Unbound.Runtime
             NativeInput.EditorUpdate();
             // Allocator.Temp memory lives until the end of the frame; recorders take their sample.
             Safety.EndFrame();
+            Jobs.JobSystem.ReclaimFinishedRecords();
             Profiling.ProfilerCore.EndFrame();
             bool paced = input->Paced != 0;
             Trace.Memory();
@@ -741,6 +742,7 @@ namespace Unbound.Runtime
             UnityEditor.EditorApplication.RunEditorCallbacksNow();
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
+            Jobs.JobSystem.ReclaimFinishedRecords();
             bool paced = input->Paced != 0;
             s_Input = null;
             FrameTimings.Present();
@@ -772,6 +774,7 @@ namespace Unbound.Runtime
             UnityEditor.EditorApplication.RunEditorCallbacksNow();
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
+            Jobs.JobSystem.ReclaimFinishedRecords();
             s_Input = null;
             FrameTimings.Present();
             if (s_QuitRequested) Quit();

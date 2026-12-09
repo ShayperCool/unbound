@@ -585,6 +585,28 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Whether <paramref name="job"/> is still registered as the writer or a reader of
+        /// any live (unreleased) container node. Used to distinguish finished fire-and-forget jobs
+        /// (such as <c>Dispose(JobHandle)</c> or <c>[DeallocateOnJobCompletion]</c>) from jobs whose
+        /// containers still require an explicit <see cref="Unity.Jobs.JobHandle.Complete"/>.</summary>
+        internal static bool IsHoldingAnyNode(Jobs.JobRecord job)
+        {
+            lock (s_Lock)
+            {
+                var nodes = job.Nodes;
+                for (int i = 0; i < nodes.Count; i++)
+                {
+                    var node = nodes[i];
+                    if (node.Released) continue;
+                    if (node.Writer == job) return true;
+                    var readers = node.Readers;
+                    for (int r = 0; r < readers.Count; r++)
+                        if (readers[r].Job == job) return true;
+                }
+                return false;
+            }
+        }
+
         /// <summary>After a job synced: it no longer holds its containers, and the secondary
         /// versions it bumped (a list resized in the job) reach the containers.</summary>
         internal static void JobSynced(Jobs.JobRecord job)
