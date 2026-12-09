@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -300,12 +299,6 @@ public sealed class AxisConfig
 /// <summary>The entry points of a running game: start once, then one call per frame.</summary>
 public static unsafe class Game
 {
-    const long PostFirstFrameCompactFragmentationThresholdBytes = 32L * 1024 * 1024;
-    const int PostFirstFrameCompactDemotedImporterThreshold = 32;
-
-    static bool s_PendingPostFirstFrameCleanup;
-    internal static bool PendingPostFirstFrameCleanupForTests => s_PendingPostFirstFrameCleanup;
-
     /// <summary>Connects the native API, loads the game's code and its first scene.
     /// Returns 0, or 1 with an error written to the log.</summary>
     [UnmanagedCallersOnly]
@@ -313,7 +306,6 @@ public static unsafe class Game
     {
         try
         {
-            s_PendingPostFirstFrameCleanup = false;
             Native.Initialize((NativeApi*)api);
             Trace.Install();
             SystemLocale.InstallCulture();
@@ -321,9 +313,6 @@ public static unsafe class Game
             var settings = JsonSerializer.Deserialize<GameConfig>(json, Entry.Json)
                 ?? throw new ArgumentException("empty game configuration");
             Configure(settings);
-            // Release any startup compiler source/parse caches before loading and adapting game
-            // assemblies; per-assembly keys and results stay intact for incremental hot reload.
-            Entry.Compiler.ReleaseStartupCaches();
             var assemblies = new List<GameAssembly>();
             foreach (var a in settings.Assemblies)
             {
@@ -370,8 +359,6 @@ public static unsafe class Game
             // The game's assemblies are adapted and loaded: the rewriters' resolved references
             // (whole framework facades, ~15 MB) are not needed until another one loads.
             AccessChecks.ReleaseResolved();
-            if (!PlayerLoopDriver.QuitRequested)
-                FinishStartupMemoryCleanup(settings.EditMode || !EditorSession.IsPlaying);
             return 0;
         }
         catch (Exception e)
@@ -379,62 +366,6 @@ public static unsafe class Game
             Native.Log((int)LogType.Exception, $"Unbound failed to start the game: {e}");
             return 1;
         }
-    }
-
-    /// <summary>Releases transient startup caches and runs one compacting Gen2+LOH collection
-    /// after initial scene boot (before steady-state gameplay begins), and arms a one-time
-    /// post-first-frame check for Play mode to reclaim first-frame upload spikes.</summary>
-    internal static void FinishStartupMemoryCleanup(bool editMode)
-    {
-        Entry.Compiler.ReleaseStartupCaches();
-        GfxStream.TrimOversizedBuffer();
-        if (!editMode)
-        {
-            UnityEditor.AssetImporter.DemoteCleanCached();
-            CompactManagedHeap();
-            s_PendingPostFirstFrameCleanup = true;
-        }
-        else if (GC.GetGCMemoryInfo().FragmentedBytes >= PostFirstFrameCompactFragmentationThresholdBytes)
-        {
-            CompactManagedHeap();
-        }
-    }
-
-    /// <summary>One-time cleanup immediately after Frame 1 completes (when initial GPU uploads
-    /// release non-readable CPU copies and oversized command-stream spikes): trims the command
-    /// buffer, demotes any newly touched clean importers, and compacts only if meaningful
-    /// fragmentation or buffer growth occurred.</summary>
-    internal static bool RunPostFirstFrameCleanupIfNeeded()
-    {
-        s_PendingPostFirstFrameCleanup = false;
-        bool trimmedStream = GfxStream.TrimOversizedBuffer();
-        int demoted = UnityEditor.AssetImporter.DemoteCleanCached();
-        if (trimmedStream
-            || demoted >= PostFirstFrameCompactDemotedImporterThreshold
-            || GC.GetGCMemoryInfo().FragmentedBytes >= PostFirstFrameCompactFragmentationThresholdBytes)
-        {
-            CompactManagedHeap();
-            return true;
-        }
-        return false;
-    }
-
-    internal static void OnFrameCompletedForPostFirstFrameCleanup(bool quitRequested, bool isPlaying, bool isPaused)
-    {
-        if (!s_PendingPostFirstFrameCleanup) return;
-        if (quitRequested || !isPlaying)
-        {
-            s_PendingPostFirstFrameCleanup = false;
-            return;
-        }
-        if (isPaused) return;
-        RunPostFirstFrameCleanupIfNeeded();
-    }
-
-    static void CompactManagedHeap()
-    {
-        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
     }
 
     static void Configure(GameConfig c)
@@ -613,10 +544,6 @@ public static unsafe class Game
         try
         {
             PlayerLoopDriver.Tick((FrameInput*)input);
-            OnFrameCompletedForPostFirstFrameCleanup(
-                PlayerLoopDriver.QuitRequested,
-                EditorSession.IsPlaying,
-                UnityEditor.EditorApplication.isPaused);
         }
         catch (Exception e)
         {

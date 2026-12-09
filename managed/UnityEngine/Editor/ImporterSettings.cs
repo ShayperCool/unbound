@@ -283,11 +283,7 @@ namespace UnityEditor
         /// <summary>The asset's GUID, as its .meta names it.</summary>
         internal string m_Guid;
 
-        internal void Changed()
-        {
-            m_SettingsChanged = true;
-            PromoteCached();
-        }
+        internal void Changed() => m_SettingsChanged = true;
     }
 
     /// <summary>The texture importer's settings, read from and written to its .meta section (the

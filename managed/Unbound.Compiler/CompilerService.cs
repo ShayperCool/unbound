@@ -5,10 +5,8 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Runtime;
 using System.Security.Cryptography;
 using System.Text;
-using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -18,15 +16,13 @@ using Microsoft.CodeAnalysis.Text;
 namespace Unbound.Compiler;
 
 /// <summary>
-/// An incremental, in-process C# compiler for a project's script assemblies.
+/// A warm, in-process C# compiler for a project's script assemblies.
 ///
-/// Every assembly keeps its lightweight file stamps, content hashes, build key, output paths, and
-/// <c>.ref.dll</c> path across builds; transient Roslyn syntax trees, compilations, generator
-/// drivers, and metadata references are released once <see cref="Compile"/> finishes so idle heap
-/// stays small. A request re-reads only files whose stamp changed and re-emits only assemblies
-/// whose inputs changed. A dependent's inputs include the hash of its references' public surface
-/// (their reference assemblies), so a method body edit recompiles one assembly. Outputs are
-/// content-addressed on disk, so a new process reuses them without compiling.
+/// Every assembly keeps its parsed syntax trees and its last <see cref="CSharpCompilation"/>; a
+/// request re-reads only files whose stamp changed, re-parses only files whose content changed,
+/// and re-emits only assemblies whose inputs changed. A dependent's inputs include the hash of its
+/// references' public surface (their reference assemblies), so a method body edit recompiles one
+/// assembly. Outputs are content-addressed on disk, so a new process reuses them without compiling.
 /// </summary>
 public sealed partial class CompilerService
 {
@@ -35,11 +31,6 @@ public sealed partial class CompilerService
 
     static readonly string CompilerIdentity =
         typeof(CSharpCompilation).Assembly.GetName().Version + "/" + FormatVersion;
-
-    /// <summary>Caps simultaneous in-flight Roslyn compilations during cold builds so large
-    /// multi-assembly projects do not accumulate dozens of concurrent syntax/semantic graphs in RAM
-    /// (each compilation still runs with <c>concurrentBuild: true</c> internally).</summary>
-    static readonly int MaxConcurrentCompiles = Math.Clamp(Environment.ProcessorCount / 4, 2, 6);
 
     readonly ConcurrentDictionary<string, AssemblyState> _states = new();
     readonly ILPostProcessing _ilpp = new();
@@ -53,9 +44,6 @@ public sealed partial class CompilerService
         public CSharpCompilation? Compilation;
         public string? Key;
         public AssemblyResult? Result;
-        /// <summary>On-disk path to the emitted reference assembly (<c>.ref.dll</c>), so
-        /// <see cref="Interface"/> can be released after a compile and reloaded lazily on demand.</summary>
-        public string? RefDll;
         /// <summary>The reference assembly image, referenced by dependents.</summary>
         public MetadataReference? Interface;
         /// <summary>The source generators' driver, kept warm across compiles.</summary>
@@ -63,20 +51,6 @@ public sealed partial class CompilerService
         public string? GeneratorsKey;
         /// <summary><see cref="Compilation"/> with the generated sources: what was emitted.</summary>
         public CSharpCompilation? Generated;
-
-        public void ReleaseTransient(bool releaseInterface)
-        {
-            lock (this)
-            {
-                Compilation = null;
-                Generated = null;
-                Generators = null;
-                GeneratorsKey = null;
-                if (releaseInterface) Interface = null;
-                foreach (var source in Sources.Values)
-                    source.Tree = null;
-            }
-        }
     }
 
     sealed class SourceFile
@@ -98,33 +72,22 @@ public sealed partial class CompilerService
         lock (_lock)
         {
             var watch = Stopwatch.StartNew();
-            using var compileSlots = new SemaphoreSlim(MaxConcurrentCompiles, MaxConcurrentCompiles);
             var tasks = new Dictionary<string, Task<AssemblyResult>>();
-            try
+            foreach (var spec in request.Assemblies)
             {
-                foreach (var spec in request.Assemblies)
+                var dependencies = spec.References
+                    .Where(tasks.ContainsKey)
+                    .Select(r => (Name: r, Task: tasks[r]))
+                    .ToArray();
+                tasks[spec.Name] = Task.Run(async () =>
                 {
-                    var dependencies = spec.References
-                        .Where(tasks.ContainsKey)
-                        .Select(r => (Name: r, Task: tasks[r]))
-                        .ToArray();
-                    tasks[spec.Name] = Task.Run(async () =>
-                    {
-                        await Task.WhenAll(dependencies.Select(d => d.Task)).ConfigureAwait(false);
-                        return await CompileOneAsync(spec, request, dependencies.Select(d => d.Task.Result).ToArray(), compileSlots).ConfigureAwait(false);
-                    });
-                }
-                Task.WaitAll(tasks.Values.ToArray());
-                var results = request.Assemblies.ToDictionary(a => a.Name, a => tasks[a.Name].Result);
-                _ilpp.Run(request, results, PostProcessingReferences);
+                    await Task.WhenAll(dependencies.Select(d => d.Task));
+                    return CompileOne(spec, request, dependencies.Select(d => d.Task.Result).ToArray());
+                });
             }
-            finally
-            {
-                // Always release Roslyn compilations, syntax trees, generator drivers, and metadata
-                // references (even on failure) so transient compiler state never leaks across calls;
-                // lightweight keys, results, source stamps/hashes, and .ref.dll paths stay in _states.
-                ReleaseTransientStateLocked();
-            }
+            Task.WaitAll(tasks.Values.ToArray());
+            var results = request.Assemblies.ToDictionary(a => a.Name, a => tasks[a.Name].Result);
+            _ilpp.Run(request, results, PostProcessingReferences);
             var response = new CompileResponse();
             foreach (var spec in request.Assemblies)
             {
@@ -137,84 +100,12 @@ public sealed partial class CompilerService
                     case "failed": response.Failed++; break;
                 }
             }
-            if (response.Compiled >= 4)
-            {
-                // Multi-assembly cold build: reclaim Roslyn syntax/semantic/emit garbage before the
-                // host proceeds to assembly adaptation and scene load so Peak HWM does not stack.
-                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            }
             response.Milliseconds = watch.ElapsedMilliseconds;
             return response;
         }
     }
 
-    /// <summary>Releases transient Roslyn compilations, syntax trees, generator drivers, and
-    /// metadata references while preserving per-assembly keys, results, source stamps/hashes, and
-    /// reference-assembly paths for incremental recompiles and Edit and Continue.</summary>
-    public void ReleaseMemory()
-    {
-        lock (_lock)
-        {
-            ReleaseTransientStateLocked();
-        }
-    }
-
-    /// <summary>Releases transient state and clears source/parse caches (used when transitioning
-    /// into Play mode without active hot-reload state); per-assembly keys, results, and
-    /// <c>.ref.dll</c> paths remain so a subsequent compile still detects unchanged outputs.</summary>
-    public void ReleaseStartupCaches()
-    {
-        lock (_lock)
-        {
-            foreach (var state in _states.Values)
-            {
-                lock (state)
-                {
-                    state.Compilation = null;
-                    state.Generated = null;
-                    state.Generators = null;
-                    state.GeneratorsKey = null;
-                    state.Interface = null;
-                    state.ParseOptions = null;
-                    state.Sources.Clear();
-                }
-            }
-            _fileReferences.Clear();
-            _ilpp.ReleaseMemory();
-        }
-    }
-
-    /// <summary>Diagnostic counts of retained transient Roslyn objects (used by unit tests).</summary>
-    public (int Compilations, int SyntaxTrees, int Interfaces, int FileReferences, int CachedSources) GetRetentionStats()
-    {
-        lock (_lock)
-        {
-            int compilations = 0, trees = 0, interfaces = 0, sources = 0;
-            foreach (var state in _states.Values)
-            {
-                lock (state)
-                {
-                    if (state.Compilation != null || state.Generated != null || state.Generators != null) compilations++;
-                    if (state.Interface != null) interfaces++;
-                    sources += state.Sources.Count;
-                    foreach (var s in state.Sources.Values)
-                        if (s.Tree != null) trees++;
-                }
-            }
-            return (compilations, trees, interfaces, _fileReferences.Count, sources);
-        }
-    }
-
-    void ReleaseTransientStateLocked()
-    {
-        foreach (var state in _states.Values)
-            state.ReleaseTransient(releaseInterface: true);
-        _fileReferences.Clear();
-        _ilpp.ReleaseMemory();
-    }
-
-    async Task<AssemblyResult> CompileOneAsync(AssemblySpec spec, CompileRequest request, AssemblyResult[] dependencies, SemaphoreSlim compileSlots)
+    AssemblyResult CompileOne(AssemblySpec spec, CompileRequest request, AssemblyResult[] dependencies)
     {
         var watch = Stopwatch.StartNew();
         var state = _states.GetOrAdd(spec.Name, _ => new AssemblyState());
@@ -246,21 +137,26 @@ public sealed partial class CompilerService
             }
             var sources = UpdateSources(state, spec.Sources, parseOptions);
 
-            var referenceIdentities = new List<string>();
+            var references = new List<(string Identity, MetadataReference Reference)>();
             foreach (var path in (spec.NetStandard ? request.NetStandardReferences : request.BclReferences))
-                referenceIdentities.Add(FileIdentity(path));
+                references.Add(FileRef(path));
             foreach (var path in EngineReferences(spec, request))
-                referenceIdentities.Add(FileIdentity(path));
+                references.Add(FileRef(path));
             foreach (var path in spec.Plugins)
-                referenceIdentities.Add(FileIdentity(path));
+                references.Add(FileRef(path));
             foreach (var aliased in spec.AliasedReferences)
-                referenceIdentities.Add($"{FileIdentity(aliased.Path)}:alias={aliased.Alias}");
+            {
+                var (identity, reference) = FileRef(aliased.Path);
+                references.Add(($"{identity}:alias={aliased.Alias}", reference.WithAliases(new[] { aliased.Alias })));
+            }
             foreach (var dependency in dependencies)
-                referenceIdentities.Add($"{dependency.Name}:{dependency.InterfaceHash}");
+            {
+                var interfaceRef = _states[dependency.Name].Interface!;
+                references.Add(($"{dependency.Name}:{dependency.InterfaceHash}", interfaceRef));
+            }
 
-            var key = Key(spec, request, sources, referenceIdentities, commandLine.RuleSet);
-            if (state.Key == key && state.Result != null && File.Exists(state.Result.Dll)
-                && (state.Interface != null || (!string.IsNullOrEmpty(state.RefDll) && File.Exists(state.RefDll))))
+            var key = Key(spec, request, sources, references, commandLine.RuleSet);
+            if (state.Key == key && state.Result != null && File.Exists(state.Result.Dll))
             {
                 return Done(state.Result, "unchanged", watch);
             }
@@ -277,9 +173,9 @@ public sealed partial class CompilerService
             {
                 result.WarningList = stored;
                 result.Warnings = stored.Count;
-                result.InterfaceHash = Hash(File.ReadAllBytes(refDll));
-                state.RefDll = refDll;
-                state.Interface = null;
+                var image = File.ReadAllBytes(refDll);
+                state.Interface = MetadataReference.CreateFromImage(image);
+                result.InterfaceHash = Hash(image);
                 state.Key = key;
                 state.Result = result;
                 // The warm compilation is stale now; it is rebuilt on the next real compile.
@@ -288,100 +184,73 @@ public sealed partial class CompilerService
                 return Done(result, "cached", watch);
             }
 
-            await compileSlots.WaitAsync().ConfigureAwait(false);
-            try
+            var compilation = UpdateCompilation(state, spec, request, sources, references.Select(r => r.Reference).ToList());
+            var generatorDiagnostics = new List<Diagnostic>();
+            compilation = WithGenerators(state, spec, request, compilation, generatorDiagnostics);
+            using var peStream = new MemoryStream();
+            using var pdbStream = new MemoryStream();
+            using var refStream = new MemoryStream();
+            EmitResult? Emit(CSharpCompilation c, out IReadOnlyList<Diagnostic>? early)
             {
-                var references = new List<MetadataReference>();
-                foreach (var path in (spec.NetStandard ? request.NetStandardReferences : request.BclReferences))
-                    references.Add(FileRef(path).Reference);
-                foreach (var path in EngineReferences(spec, request))
-                    references.Add(FileRef(path).Reference);
-                foreach (var path in spec.Plugins)
-                    references.Add(FileRef(path).Reference);
-                foreach (var aliased in spec.AliasedReferences)
+                early = FailedEarlyStage(c);
+                if (early != null) return null;
+                peStream.SetLength(0);
+                pdbStream.SetLength(0);
+                refStream.SetLength(0);
+                return c.Emit(
+                    peStream,
+                    pdbStream,
+                    metadataPEStream: refStream,
+                    options: new EmitOptions(
+                        debugInformationFormat: DebugInformationFormat.PortablePdb,
+                        // The name the PDB is stored under next to the DLL, where the runtime looks
+                        // for the file and line information of stack traces.
+                        pdbFilePath: key + ".pdb",
+                        includePrivateMembers: false));
+            }
+            var emit = Emit(compilation, out var failedStage);
+            if ((emit == null || !emit.Success) && spec.UpdatesMovedTypes
+                && MovedTypes.Update(compilation, failedStage ?? emit!.Diagnostics) is { } updated)
+                emit = Emit(updated, out failedStage);
+            foreach (var option in commandLine.Ignored)
+            {
+                result.Warnings++;
+                result.WarningList.Add(new DiagnosticInfo { Id = "UNBOUND0003", Message = $"Unbound does not apply the response file option {option}" });
+            }
+            foreach (var diagnostic in generatorDiagnostics.Concat(failedStage ?? emit!.Diagnostics))
+            {
+                if (diagnostic.Severity == DiagnosticSeverity.Error || GeneratorFailed(diagnostic))
                 {
-                    var (_, reference) = FileRef(aliased.Path);
-                    references.Add(reference.WithAliases(new[] { aliased.Alias }));
+                    if (result.Errors.Count < 100)
+                        result.Errors.Add(ToInfo(diagnostic, request.DisabledModules));
                 }
-                foreach (var dependency in dependencies)
-                    references.Add(GetInterfaceReference(dependency.Name));
-
-                var compilation = UpdateCompilation(state, spec, request, sources, references);
-                var generatorDiagnostics = new List<Diagnostic>();
-                compilation = WithGenerators(state, spec, request, compilation, generatorDiagnostics);
-                using var peStream = new MemoryStream();
-                using var pdbStream = new MemoryStream();
-                using var refStream = new MemoryStream();
-                EmitResult? Emit(CSharpCompilation c, out IReadOnlyList<Diagnostic>? early)
-                {
-                    early = FailedEarlyStage(c);
-                    if (early != null) return null;
-                    peStream.SetLength(0);
-                    pdbStream.SetLength(0);
-                    refStream.SetLength(0);
-                    return c.Emit(
-                        peStream,
-                        pdbStream,
-                        metadataPEStream: refStream,
-                        options: new EmitOptions(
-                            debugInformationFormat: DebugInformationFormat.PortablePdb,
-                            // The name the PDB is stored under next to the DLL, where the runtime looks
-                            // for the file and line information of stack traces.
-                            pdbFilePath: key + ".pdb",
-                            includePrivateMembers: false));
-                }
-                var emit = Emit(compilation, out var failedStage);
-                if ((emit == null || !emit.Success) && spec.UpdatesMovedTypes
-                    && MovedTypes.Update(compilation, failedStage ?? emit!.Diagnostics) is { } updated)
-                    emit = Emit(updated, out failedStage);
-                foreach (var option in commandLine.Ignored)
+                else if (diagnostic.Severity == DiagnosticSeverity.Warning)
                 {
                     result.Warnings++;
-                    result.WarningList.Add(new DiagnosticInfo { Id = "UNBOUND0003", Message = $"Unbound does not apply the response file option {option}" });
+                    result.WarningList.Add(ToInfo(diagnostic, request.DisabledModules));
                 }
-                foreach (var diagnostic in generatorDiagnostics.Concat(failedStage ?? emit!.Diagnostics))
-                {
-                    if (diagnostic.Severity == DiagnosticSeverity.Error || GeneratorFailed(diagnostic))
-                    {
-                        if (result.Errors.Count < 100)
-                            result.Errors.Add(ToInfo(diagnostic, request.DisabledModules));
-                    }
-                    else if (diagnostic.Severity == DiagnosticSeverity.Warning)
-                    {
-                        result.Warnings++;
-                        result.WarningList.Add(ToInfo(diagnostic, request.DisabledModules));
-                    }
-                }
-                if (emit == null || !emit.Success || generatorDiagnostics.Any(GeneratorFailed))
-                {
-                    state.Key = null;
-                    state.Result = null;
-                    result.Dll = result.Pdb = null;
-                    return Done(result, "failed", watch);
-                }
-                Directory.CreateDirectory(dir);
-                StoreSources(request.CacheDir, sources);
-                File.WriteAllText(Path.Combine(dir, key + ".sources"), SourceManifest(sources));
-                WriteAtomically(pdb, pdbStream);
-                WriteAtomically(refDll, refStream);
-                using (var warningStream = new MemoryStream(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(result.WarningList)))
-                    WriteAtomically(warnings, warningStream);
-                WriteAtomically(dll, peStream);
-                var refImage = refStream.ToArray();
-                state.RefDll = refDll;
-                state.Interface = MetadataReference.CreateFromImage(refImage);
-                result.InterfaceHash = Hash(refImage);
-                state.Key = key;
-                state.Result = result;
-                return Done(result, "compiled", watch);
             }
-            finally
+            if (emit == null || !emit.Success || generatorDiagnostics.Any(GeneratorFailed))
             {
-                // Drop heavy Roslyn syntax/semantic/generator graphs immediately once this assembly
-                // finishes emitting; dependents only need state.Interface (.ref.dll).
-                state.ReleaseTransient(releaseInterface: false);
-                compileSlots.Release();
+                state.Key = null;
+                state.Result = null;
+                result.Dll = result.Pdb = null;
+                return Done(result, "failed", watch);
             }
+            Directory.CreateDirectory(dir);
+            StoreSources(request.CacheDir, sources);
+            File.WriteAllText(Path.Combine(dir, key + ".sources"), SourceManifest(sources));
+            WriteAtomically(pdb, pdbStream);
+            WriteAtomically(refDll, refStream);
+            using (var warningStream = new MemoryStream(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(result.WarningList)))
+                WriteAtomically(warnings, warningStream);
+            WriteAtomically(dll, peStream);
+            var refImage = refStream.ToArray();
+            state.Interface = MetadataReference.CreateFromImage(refImage);
+            result.InterfaceHash = Hash(refImage);
+            state.Key = key;
+            state.Result = result;
+            return Done(result, "compiled", watch);
         }
         catch (Exception e)
         {
@@ -562,31 +431,6 @@ public sealed partial class CompilerService
         return new Options(parse, compilation, errors, ignored, parsed.RuleSetPath);
     }
 
-    static string FileIdentity(string path)
-    {
-        var info = new FileInfo(path);
-        return $"{path}:{info.LastWriteTimeUtc.Ticks}:{info.Length}";
-    }
-
-    MetadataReference GetInterfaceReference(string assemblyName)
-    {
-        if (!_states.TryGetValue(assemblyName, out var depState))
-            throw new InvalidOperationException($"missing compiler state for dependency {assemblyName}");
-        return TryGetInterfaceReference(depState)
-            ?? throw new InvalidOperationException($"reference assembly image for {assemblyName} is missing");
-    }
-
-    static MetadataReference? TryGetInterfaceReference(AssemblyState depState)
-    {
-        lock (depState)
-        {
-            if (depState.Interface != null) return depState.Interface;
-            if (string.IsNullOrEmpty(depState.RefDll) || !File.Exists(depState.RefDll)) return null;
-            depState.Interface = MetadataReference.CreateFromImage(File.ReadAllBytes(depState.RefDll));
-            return depState.Interface;
-        }
-    }
-
     (string Identity, MetadataReference Reference) FileRef(string path)
     {
         var info = new FileInfo(path);
@@ -604,7 +448,7 @@ public sealed partial class CompilerService
         AssemblySpec spec,
         CompileRequest request,
         List<(string Path, SourceFile File)> sources,
-        List<string> referenceIdentities,
+        List<(string Identity, MetadataReference Reference)> references,
         string? ruleSet)
     {
         var builder = new StringBuilder();
@@ -622,7 +466,7 @@ public sealed partial class CompilerService
         foreach (var define in spec.Defines) builder.Append(define).Append(';');
         builder.Append('\n');
         foreach (var (path, file) in sources) builder.Append(path).Append('=').Append(file.Hash).Append('\n');
-        foreach (var identity in referenceIdentities) builder.Append(identity).Append('\n');
+        foreach (var (identity, _) in references) builder.Append(identity).Append('\n');
         foreach (var analyzer in AnalyzerPaths(spec, request))
         {
             var info = new FileInfo(analyzer);
@@ -729,26 +573,17 @@ public sealed partial class CompilerService
     /// after a <see cref="Compile"/>; built from its trees when the output came from the cache.</summary>
     public (CSharpCompilation? Compilation, List<MetadataReference> References) CurrentCompilation(AssemblySpec spec, CompileRequest request)
     {
-        lock (_lock)
-        {
-            if (!_states.TryGetValue(spec.Name, out var state) || state.Result == null) return (null, new List<MetadataReference>());
-            var references = new List<MetadataReference>();
-            foreach (var path in (spec.NetStandard ? request.NetStandardReferences : request.BclReferences)) references.Add(FileRef(path).Reference);
-            foreach (var path in EngineReferences(spec, request)) references.Add(FileRef(path).Reference);
-            foreach (var path in spec.Plugins) references.Add(FileRef(path).Reference);
-            foreach (var aliased in spec.AliasedReferences)
-                references.Add(FileRef(aliased.Path).Reference.WithAliases(new[] { aliased.Alias }));
-            foreach (var dependency in spec.References)
-                if (_states.TryGetValue(dependency, out var d) && TryGetInterfaceReference(d) is { } depRef) references.Add(depRef);
-            if (state.Compilation != null && state.Generated != null) return (state.Generated, references);
-            if (state.ParseOptions == null)
-                state.ParseOptions = CommandLine(spec, request).Parse;
-            var ordered = state.Sources.Count > 0 || spec.Sources.Count == 0
-                ? spec.Sources.Where(state.Sources.ContainsKey).Select(p => (p, state.Sources[p])).ToList()
-                : UpdateSources(state, spec.Sources, state.ParseOptions);
-            var compilation = state.Compilation ?? UpdateCompilation(state, spec, request, ordered, references);
-            return (WithGenerators(state, spec, request, compilation, new List<Diagnostic>()), references);
-        }
+        if (!_states.TryGetValue(spec.Name, out var state) || state.Result == null) return (null, new List<MetadataReference>());
+        var references = new List<MetadataReference>();
+        foreach (var path in (spec.NetStandard ? request.NetStandardReferences : request.BclReferences)) references.Add(FileRef(path).Reference);
+        foreach (var path in EngineReferences(spec, request)) references.Add(FileRef(path).Reference);
+        foreach (var path in spec.Plugins) references.Add(FileRef(path).Reference);
+        foreach (var dependency in spec.References)
+            if (_states.TryGetValue(dependency, out var d) && d.Interface != null) references.Add(d.Interface);
+        if (state.Compilation != null && state.Generated != null) return (state.Generated, references);
+        var ordered = spec.Sources.Where(state.Sources.ContainsKey).Select(p => (p, state.Sources[p])).ToList();
+        var compilation = state.Compilation ?? UpdateCompilation(state, spec, request, ordered, references);
+        return (WithGenerators(state, spec, request, compilation, new List<Diagnostic>()), references);
     }
 
     /// <summary>A cached output's warnings, or null when they cannot be read (a cache miss).</summary>
