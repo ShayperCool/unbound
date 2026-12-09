@@ -11,7 +11,8 @@ use crate::build_android_gradle::{
     self, GradleProjectConfig, GradleSigningConfig, ManifestMergeOptions,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -39,6 +40,8 @@ pub struct AndroidBuildArgs {
     pub export_gradle: Option<PathBuf>,
     pub gradle: bool,
     pub aab: bool,
+    pub run_build_callbacks: bool,
+    pub no_build_callbacks: bool,
     pub keystore: Option<PathBuf>,
     pub keystore_pass: Option<String>,
     pub key_alias: Option<String>,
@@ -556,6 +559,27 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
             .unwrap_or_else(|| "not found".to_string()),
     );
 
+    // Shared CoreCLR host (started lazily at most once per process for callbacks + script compile).
+    let mut managed_runtime: Option<unbound_host::ManagedRuntime> = None;
+    let callbacks_state = prepare_editor_build_callbacks(&project, args, &mut managed_runtime)?;
+    if callbacks_state.has_preprocess() {
+        let rt = ensure_managed_runtime(&mut managed_runtime)?;
+        let invoked = invoke_build_callbacks(
+            rt,
+            "preprocess",
+            &args.out,
+            None,
+            args.release,
+            is_aab,
+            0,
+            started.elapsed().as_secs_f64() * 1000.0,
+            true,
+        )?;
+        if !invoked.is_empty() {
+            println!("Preprocess build callbacks: {}", invoked.join(", "));
+        }
+    }
+
     // Stage all build intermediates under LibraryUnbound/android-build/ (never touching Assets/).
     let stage = project.unbound_dir().join("android-build");
     if stage.exists() {
@@ -587,7 +611,11 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
     let managed_assemblies = if args.skip_scripts {
         Vec::new()
     } else {
-        compile_android_scripts(&project, &unbound_assets.join("managed"))?
+        compile_android_scripts(
+            &project,
+            &unbound_assets.join("managed"),
+            &mut managed_runtime,
+        )?
     };
 
     // 3. Collect Android SDK plugins (.so, .jar, .aar, .androidlib, .java, .kt, manifests,
@@ -663,6 +691,7 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
     let (keystore, ks_pass, key_alias, key_pass) = resolve_signing_config(&toolchain, args)?;
 
     // Optional Gradle project export (`--export-gradle`).
+    let mut post_generate_gradle_ran_on: Option<PathBuf> = None;
     if let Some(gradle_out) = &args.export_gradle {
         build_android_gradle::generate_gradle_project(&GradleProjectConfig {
             out_dir: gradle_out,
@@ -688,11 +717,38 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
                 key_pass: &key_pass,
             }),
         })?;
+        if callbacks_state.has_post_generate_gradle() {
+            let rt = ensure_managed_runtime(&mut managed_runtime)?;
+            let module_dir = gradle_out.join("app");
+            let invoked = invoke_build_callbacks(
+                rt,
+                "post_generate_gradle",
+                &args.out,
+                Some(&module_dir),
+                args.release,
+                is_aab,
+                0,
+                started.elapsed().as_secs_f64() * 1000.0,
+                true,
+            )?;
+            if !invoked.is_empty() {
+                println!(
+                    "Post-generate Gradle callbacks ({}): {}",
+                    module_dir.display(),
+                    invoked.join(", ")
+                );
+            }
+            post_generate_gradle_ran_on = Some(gradle_out.clone());
+        }
         println!("Exported Gradle project to {}", gradle_out.display());
     }
 
-    // Decide between Gradle mode (auto-enabled for SDK projects & AAB) and direct aapt2/d8 mode.
-    let use_gradle = args.gradle || is_aab || plugins.requires_gradle_mode();
+    // Decide between Gradle mode (auto-enabled for SDK projects, AAB, or IPostGenerateGradleAndroidProject)
+    // and direct aapt2/d8 mode.
+    let use_gradle = args.gradle
+        || is_aab
+        || plugins.requires_gradle_mode()
+        || callbacks_state.has_post_generate_gradle();
     if use_gradle {
         if toolchain.gradle.is_none() {
             if args.gradle
@@ -700,13 +756,15 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
                 || !plugins.edm.packages.is_empty()
                 || plugins.has_kotlin()
                 || plugins.has_any_gradle_template()
+                || callbacks_state.has_post_generate_gradle()
             {
                 bail!(
-                    "Gradle build mode is required for this project (aab={is_aab}, edm_packages={}, kotlin={}, templates={}) \
+                    "Gradle build mode is required for this project (aab={is_aab}, edm_packages={}, kotlin={}, templates={}, post_generate_gradle_callbacks={}) \
                      but no Gradle executable was found. Install Gradle or set GRADLE_HOME/UNBOUND_GRADLE.",
                     plugins.edm.packages.len(),
                     plugins.has_kotlin(),
                     plugins.has_any_gradle_template(),
+                    callbacks_state.post_generate_gradle_count,
                 );
             }
             println!(
@@ -714,12 +772,13 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
             );
         } else {
             println!(
-                "Using Gradle Android build mode (aars={}, androidlibs={}, edm_packages={}, google_services={}, aab={})",
+                "Using Gradle Android build mode (aars={}, androidlibs={}, edm_packages={}, google_services={}, aab={}, gradle_callbacks={})",
                 plugins.aars.len(),
                 plugins.androidlibs.len(),
                 plugins.edm.packages.len(),
                 plugins.google_services_json.is_some(),
                 is_aab,
+                callbacks_state.post_generate_gradle_count,
             );
             let gradle_work_dir = args
                 .export_gradle
@@ -751,6 +810,30 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
                     }),
                 })?;
             }
+            if callbacks_state.has_post_generate_gradle()
+                && post_generate_gradle_ran_on.as_deref() != Some(gradle_work_dir.as_path())
+            {
+                let rt = ensure_managed_runtime(&mut managed_runtime)?;
+                let module_dir = gradle_work_dir.join("app");
+                let invoked = invoke_build_callbacks(
+                    rt,
+                    "post_generate_gradle",
+                    &args.out,
+                    Some(&module_dir),
+                    args.release,
+                    is_aab,
+                    0,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    true,
+                )?;
+                if !invoked.is_empty() {
+                    println!(
+                        "Post-generate Gradle callbacks ({}): {}",
+                        module_dir.display(),
+                        invoked.join(", ")
+                    );
+                }
+            }
             build_android_gradle::invoke_gradle_build(
                 &gradle_work_dir,
                 &toolchain,
@@ -758,6 +841,24 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
                 is_aab,
                 &args.out,
             )?;
+            if callbacks_state.has_postprocess() {
+                let rt = ensure_managed_runtime(&mut managed_runtime)?;
+                let out_size = fs::metadata(&args.out).map(|m| m.len()).unwrap_or(0);
+                let invoked = invoke_build_callbacks(
+                    rt,
+                    "postprocess",
+                    &args.out,
+                    None,
+                    args.release,
+                    is_aab,
+                    out_size,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    true,
+                )?;
+                if !invoked.is_empty() {
+                    println!("Postprocess build callbacks: {}", invoked.join(", "));
+                }
+            }
             print_size_report(&args.out, &native_sizes, started.elapsed(), is_aab)?;
             return Ok(());
         }
@@ -850,6 +951,25 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         &key_alias,
         &key_pass,
     )?;
+
+    if callbacks_state.has_postprocess() {
+        let rt = ensure_managed_runtime(&mut managed_runtime)?;
+        let out_size = fs::metadata(&args.out).map(|m| m.len()).unwrap_or(0);
+        let invoked = invoke_build_callbacks(
+            rt,
+            "postprocess",
+            &args.out,
+            None,
+            args.release,
+            false,
+            out_size,
+            started.elapsed().as_secs_f64() * 1000.0,
+            true,
+        )?;
+        if !invoked.is_empty() {
+            println!("Postprocess build callbacks: {}", invoked.join(", "));
+        }
+    }
 
     print_size_report(&args.out, &native_sizes, started.elapsed(), false)?;
     Ok(())
@@ -950,7 +1070,192 @@ fn build_unbound_android_so(
     Ok(so)
 }
 
-fn compile_android_scripts(project: &Project, out_dir: &Path) -> Result<Vec<String>> {
+#[derive(Debug, Default)]
+struct BuildCallbacksState {
+    preprocess_count: usize,
+    post_generate_gradle_count: usize,
+    postprocess_count: usize,
+}
+
+impl BuildCallbacksState {
+    fn has_preprocess(&self) -> bool {
+        self.preprocess_count > 0
+    }
+    fn has_post_generate_gradle(&self) -> bool {
+        self.post_generate_gradle_count > 0
+    }
+    fn has_postprocess(&self) -> bool {
+        self.postprocess_count > 0
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildCallbacksPrepareResponse {
+    failed: usize,
+    #[serde(default)]
+    errors: Vec<String>,
+    #[serde(default)]
+    preprocess_count: usize,
+    #[serde(default)]
+    post_generate_gradle_count: usize,
+    #[serde(default)]
+    postprocess_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunBuildCallbacksResponse {
+    #[serde(default)]
+    invoked: Vec<String>,
+}
+
+fn ensure_managed_runtime(
+    slot: &mut Option<unbound_host::ManagedRuntime>,
+) -> Result<&unbound_host::ManagedRuntime> {
+    if slot.is_none() {
+        *slot = Some(unbound_host::ManagedRuntime::start()?);
+    }
+    Ok(slot.as_ref().expect("managed runtime initialized"))
+}
+
+const BUILD_CALLBACK_MARKERS: &[&str] = &[
+    "IPreprocessBuildWithReport",
+    "IPreprocessBuild",
+    "IPostGenerateGradleAndroidProject",
+    "IPostprocessBuildWithReport",
+    "IPostprocessBuild",
+    "PostProcessBuild",
+];
+
+fn graph_mentions_build_callbacks(graph: &unbound_project::assemblies::Graph) -> bool {
+    for asm in &graph.assemblies {
+        for src in &asm.sources {
+            if let Ok(content) = fs::read_to_string(&src.file)
+                && BUILD_CALLBACK_MARKERS.iter().any(|m| content.contains(m))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn prepare_editor_build_callbacks(
+    project: &Project,
+    args: &AndroidBuildArgs,
+    runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
+) -> Result<BuildCallbacksState> {
+    if args.no_build_callbacks || (args.skip_scripts && !args.run_build_callbacks) {
+        return Ok(BuildCallbacksState::default());
+    }
+
+    let plugins = unbound_runtime::prepare_plugins(project);
+    let graph =
+        project.script_graph_with_plugins(CompileMode::EditorPlayMode, "Android", &plugins)?;
+    if graph.assemblies.is_empty() {
+        return Ok(BuildCallbacksState::default());
+    }
+
+    if !args.run_build_callbacks && !graph_mentions_build_callbacks(&graph) {
+        return Ok(BuildCallbacksState::default());
+    }
+
+    let request = project.compile_request(
+        &graph,
+        CompileMode::EditorPlayMode,
+        true,
+        unbound_project::CodeOptimization::Debug,
+    );
+    if request.assemblies.is_empty() {
+        return Ok(BuildCallbacksState::default());
+    }
+
+    println!(
+        "Discovering Editor build callbacks across {} assemblies...",
+        request.assemblies.len()
+    );
+    let runtime = ensure_managed_runtime(runtime_slot)?;
+    let facade_dir = unbound_project::cache_root()
+        .join("facades")
+        .join(project.version.to_string());
+    let facades: serde_json::Value = runtime.call(
+        "facades",
+        &json!({
+            "unityManagedEngineDir": project.install.managed_engine_dir(),
+            "platformModules": project.install.platform_modules(),
+            "outputDir": facade_dir,
+        }),
+    )?;
+    let prep: BuildCallbacksPrepareResponse = runtime.call(
+        "prepare-build-callbacks",
+        &json!({
+            "compilation": request,
+            "release": project.version.to_string(),
+            "facadeDir": facades["outputDir"],
+        }),
+    )?;
+    if prep.failed > 0 {
+        for err in &prep.errors {
+            eprintln!("  {err}");
+        }
+        bail!(
+            "{} Editor assembly(s) failed to compile while preparing build callbacks",
+            prep.failed
+        );
+    }
+
+    if prep.preprocess_count > 0
+        || prep.post_generate_gradle_count > 0
+        || prep.postprocess_count > 0
+    {
+        println!(
+            "Discovered Editor build callbacks: preprocess={}, post_generate_gradle={}, postprocess={}",
+            prep.preprocess_count, prep.post_generate_gradle_count, prep.postprocess_count
+        );
+    }
+    Ok(BuildCallbacksState {
+        preprocess_count: prep.preprocess_count,
+        post_generate_gradle_count: prep.post_generate_gradle_count,
+        postprocess_count: prep.postprocess_count,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_build_callbacks(
+    runtime: &unbound_host::ManagedRuntime,
+    phase: &str,
+    output_path: &Path,
+    gradle_path: Option<&Path>,
+    release: bool,
+    aab: bool,
+    total_size: u64,
+    elapsed_ms: f64,
+    succeeded: bool,
+) -> Result<Vec<String>> {
+    let resp: RunBuildCallbacksResponse = runtime
+        .call(
+            "run-build-callbacks",
+            &json!({
+                "phase": phase,
+                "outputPath": output_path,
+                "gradlePath": gradle_path,
+                "release": release,
+                "aab": aab,
+                "totalSize": total_size,
+                "elapsedMs": elapsed_ms,
+                "succeeded": succeeded,
+            }),
+        )
+        .with_context(|| format!("invoking Android build callbacks ({phase})"))?;
+    Ok(resp.invoked)
+}
+
+fn compile_android_scripts(
+    project: &Project,
+    out_dir: &Path,
+    runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
+) -> Result<Vec<String>> {
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "Android", &plugins)?;
     if graph.assemblies.is_empty() {
@@ -970,7 +1275,7 @@ fn compile_android_scripts(project: &Project, out_dir: &Path) -> Result<Vec<Stri
         "Compiling {} managed script assemblies for Android...",
         request.assemblies.len()
     );
-    let runtime = unbound_host::ManagedRuntime::start()?;
+    let runtime = ensure_managed_runtime(runtime_slot)?;
     let response: unbound_project::compile::CompileResponse = runtime.call("compile", &request)?;
     if response.failed > 0 {
         for asm in &response.assemblies {
