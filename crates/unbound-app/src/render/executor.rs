@@ -288,6 +288,7 @@ struct MaterialTextureSlot {
 struct MaterialTexturePlan {
     slots: Vec<MaterialTextureSlot>,
     any_uncacheable: bool,
+    any_global_texture: bool,
 }
 
 impl MaterialTexturePlan {
@@ -326,9 +327,11 @@ impl MaterialTexturePlan {
                 global_slot: GlobalTexSlot::default(),
             });
         }
+        let any_global_texture = slots.iter().any(|s| s.material_handle == 0 && !s.declares);
         Self {
             slots,
             any_uncacheable,
+            any_global_texture,
         }
     }
 }
@@ -509,21 +512,51 @@ fn pack_variant_flags(linear: bool, mode: InstancingMode, multisampled: bool) ->
     u8::from(linear) | (mode_bits << 1) | (u8::from(multisampled) << 3)
 }
 
+/// Target attachment properties that affect a graphics pipeline key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TargetFormatKey {
+    format: Option<wgpu::TextureFormat>,
+    depth: Option<wgpu::TextureFormat>,
+    samples: u32,
+    extra: [Option<wgpu::TextureFormat>; 7],
+    packed: [wgpu::MetalPackedFormat; 8],
+    alpha_one_mask: u8,
+}
+
+/// Number of per-material SRP cache slots (covers shadow, depth/normals, forward, and mirrored passes).
+const SRP_CACHE_SLOTS: usize = 4;
+
+#[inline]
+fn pack_state_flags(overlay: bool, invert_culling: bool, wireframe: bool, point_mode: bool) -> u8 {
+    u8::from(overlay)
+        | (u8::from(invert_culling) << 1)
+        | (u8::from(wireframe) << 2)
+        | (u8::from(point_mode) << 3)
+}
+
 /// Cached resolved single-pass material/pipeline/bind-group state for SRP Batcher deduplication
-/// across consecutive draws sharing the same material and pipeline state.
+/// across draws sharing the same material and pipeline state (including across same-format shadow
+/// slices and frames when no render-target feedback is involved).
 struct SrpMaterialCache {
-    material: u64,
     pass: i32,
+    pass_tags_id: u32,
     keyword_set: u32,
-    pass_tags_gen: u64,
-    materials_gen: u64,
-    state_override_gen: u64,
+    state_flags: u8,
+    depth_bias: [u32; 2],
+    state_override: Option<commands::StateOverride>,
     texture_group_epoch: u64,
     buffer_group_epoch: u64,
     global_textures_revision: u64,
     global_buffers_revision: u64,
+    target_format_key: TargetFormatKey,
     target_generation: u64,
-    batch_id: u64,
+    any_render_target: bool,
+    any_global_texture: bool,
+    can_cross_batch: bool,
+    pending_batch: u64,
+    last_frame: u64,
+    bound_texture_handles: Box<[u64]>,
+    bound_buffer_handles: Box<[u64]>,
     color_space: i32,
     main_texture: u64,
     topology: resources::Topology,
@@ -554,13 +587,15 @@ struct GpuMaterial {
     declares_main_tex: bool,
     /// Whether `resolved.material` contains any `PropertyValue::Buffer` entry.
     has_buffer_props: bool,
-    /// Cached `resolved.all` pass indices matching `UnityRenderer::pass_tags` at `pass_tags_gen`.
-    tagged_passes: Option<(u64, Vec<usize>)>,
+    /// Cached `resolved.all` pass indices matching `UnityRenderer::pass_tags` at `pass_tags_id`.
+    tagged_passes: Option<(u32, Vec<usize>)>,
     /// Precomputed per-slot texture plans per compiled program id.
     texture_plans: rustc_hash::FxHashMap<u32, Arc<MaterialTexturePlan>>,
     /// Per-(program, override signature hash) fast texture bind group cache avoiding per-slot
     /// texture/global lookups on repeated material draws with identical global/texture/target state.
     fast_texture_bgs: rustc_hash::FxHashMap<(u32, u64), FastTextureBindGroup>,
+    /// Per-material multi-pass SRP fast-path cache (MRU ordered).
+    srp_cache: [Option<Box<SrpMaterialCache>>; SRP_CACHE_SLOTS],
     /// 1-entry inline cache for the common no-UAV variant lookup `(pass_index, keyword_set, flags)`.
     last_variant: Option<((usize, u32, u8), (Option<u32>, bool))>,
     /// Compact variant map when no random-write UAV textures are bound (`uav_textures == [0; 8]`),
@@ -601,6 +636,7 @@ impl GpuMaterial {
             tagged_passes: None,
             texture_plans: Default::default(),
             fast_texture_bgs: Default::default(),
+            srp_cache: Default::default(),
             last_variant: None,
             variants_no_uav: Default::default(),
             variants: Default::default(),
@@ -740,6 +776,7 @@ struct Target {
     cached_extra_formats: [Option<wgpu::TextureFormat>; 7],
     cached_packed_formats: [wgpu::MetalPackedFormat; 8],
     any_alpha_one: bool,
+    alpha_one_mask: u8,
 }
 
 /// A further color of a target.
@@ -770,7 +807,26 @@ impl Target {
         }
         self.cached_extra_formats = formats;
         self.cached_packed_formats = packed;
-        self.any_alpha_one = self.alpha_one || self.extra.iter().any(|e| e.alpha_one);
+        let mut alpha_one_mask = u8::from(self.alpha_one);
+        for (i, e) in self.extra.iter().enumerate() {
+            if e.alpha_one && i + 1 < 8 {
+                alpha_one_mask |= 1u8 << (i + 1);
+            }
+        }
+        self.alpha_one_mask = alpha_one_mask;
+        self.any_alpha_one = alpha_one_mask != 0;
+    }
+
+    #[inline]
+    fn format_key(&self) -> TargetFormatKey {
+        TargetFormatKey {
+            format: self.format,
+            depth: self.depth_format,
+            samples: self.samples,
+            extra: self.cached_extra_formats,
+            packed: self.cached_packed_formats,
+            alpha_one_mask: self.alpha_one_mask,
+        }
     }
 
     /// The further colors' formats, as pipeline keys carry them.
@@ -1817,12 +1873,6 @@ pub struct UnityRenderer {
     planned_scratch: Vec<Planned>,
     /// Reusable per-draw scratch buffer of `(pass_index, source)` (0=forward, 1=all, 2=explicit_all).
     pass_indices_scratch: Vec<(usize, u8)>,
-    /// Cached single-pass material state for SRP Batcher deduplication across consecutive draws.
-    srp_cache: Option<SrpMaterialCache>,
-    /// Monotonic counter bumped whenever any material is updated, removed, or re-resolved.
-    materials_gen: u64,
-    /// Monotonic counter bumped whenever `state_override` or `depth_bias` changes.
-    state_override_gen: u64,
     /// Reusable override scratch buffer for GPU instanced fallback replay with per-instance props.
     instanced_fallback_overrides: Vec<(PropName, owned::PropertyValue)>,
     /// The pass writing a counter at a byte offset that is not a multiple of 4.
@@ -1882,9 +1932,10 @@ pub struct UnityRenderer {
     /// An id of the global keyword set (equal sets, equal ids): what variants are cached by.
     keyword_set: u32,
     keyword_sets: rustc_hash::FxHashMap<Vec<PropName>, u32>,
-    /// The `LightMode` tags of tagged-pass draws (renderer lists) and their monotonic generation.
+    /// The `LightMode` tags of tagged-pass draws (renderer lists) and their interned set id.
     pass_tags: Vec<PropName>,
-    pass_tags_gen: u64,
+    pass_tags_id: u32,
+    pass_tags_sets: rustc_hash::FxHashMap<Vec<PropName>, u32>,
     /// Monotonic revision bumped whenever camera matrices, target size/flip, or frame time changes.
     camera_revision: u64,
     /// Bit pattern of the last frame time observed by `execute()` for `camera_revision`.
@@ -2042,9 +2093,6 @@ impl UnityRenderer {
             buffer_slot_scratch: Vec::new(),
             planned_scratch: Vec::new(),
             pass_indices_scratch: Vec::new(),
-            srp_cache: None,
-            materials_gen: 1,
-            state_override_gen: 1,
             instanced_fallback_overrides: Vec::new(),
             unaligned_count: None,
             texture_group_epoch: 1,
@@ -2079,7 +2127,8 @@ impl UnityRenderer {
             keyword_set: 0,
             keyword_sets: Default::default(),
             pass_tags: Vec::new(),
-            pass_tags_gen: 1,
+            pass_tags_id: 0,
+            pass_tags_sets: Default::default(),
             camera_revision: 1,
             last_camera_time_bits: u32::MAX,
             state: State {
@@ -2652,13 +2701,9 @@ impl UnityRenderer {
             Upload::UpdateMaterial(handle, material) => {
                 let resolved = self.resolver.resolve(&material);
                 self.materials.insert(handle, GpuMaterial::new(resolved));
-                self.materials_gen = self.materials_gen.wrapping_add(1).max(1);
-                self.srp_cache = None;
             }
             Upload::ReleaseMaterial(handle) => {
                 self.materials.remove(&handle);
-                self.materials_gen = self.materials_gen.wrapping_add(1).max(1);
-                self.srp_cache = None;
             }
         }
     }
@@ -2704,6 +2749,13 @@ impl UnityRenderer {
         for mat in self.materials.values_mut() {
             mat.fast_texture_bgs
                 .retain(|_, entry| !entry.bound_handles.contains(&handle));
+            for slot in &mut mat.srp_cache {
+                if slot.as_deref().is_some_and(|c| {
+                    !c.can_cross_batch || c.bound_texture_handles.contains(&handle)
+                }) {
+                    *slot = None;
+                }
+            }
         }
         self.program_buffer_groups.retain(|key, _| {
             !key.slots
@@ -2717,6 +2769,16 @@ impl UnityRenderer {
         self.buffer_group_epoch = self.buffer_group_epoch.wrapping_add(1).max(1);
         self.fast_buffer_bgs
             .retain(|_, entry| !entry.bound_handles.contains(&handle));
+        for mat in self.materials.values_mut() {
+            for slot in &mut mat.srp_cache {
+                if slot.as_deref().is_some_and(|c| {
+                    c.buffers_bg.is_some()
+                        && (!c.can_cross_batch || c.bound_buffer_handles.contains(&handle))
+                }) {
+                    *slot = None;
+                }
+            }
+        }
         self.program_buffer_groups.retain(|key, _| {
             !key.slots
                 .iter()
@@ -5135,6 +5197,7 @@ impl UnityRenderer {
             cached_extra_formats: [None; 7],
             cached_packed_formats: [wgpu::MetalPackedFormat::None; 8],
             any_alpha_one: false,
+            alpha_one_mask: 0,
         })
     }
 
@@ -5231,6 +5294,7 @@ impl UnityRenderer {
                     cached_extra_formats: [None; 7],
                     cached_packed_formats: [wgpu::MetalPackedFormat::None; 8],
                     any_alpha_one: false,
+                    alpha_one_mask: 0,
                 }
             } else {
                 let view = if t.volume {
@@ -5295,6 +5359,7 @@ impl UnityRenderer {
                         p
                     },
                     any_alpha_one: t.format == texture_format::RGB16_SNORM,
+                    alpha_one_mask: u8::from(t.format == texture_format::RGB16_SNORM),
                 }
             }
         };
@@ -5641,6 +5706,11 @@ impl UnityRenderer {
                             for mat in self.materials.values_mut() {
                                 mat.fast_texture_bgs
                                     .retain(|_, entry| entry.last_frame >= cutoff);
+                                for slot in &mut mat.srp_cache {
+                                    if slot.as_deref().is_some_and(|c| c.last_frame < cutoff) {
+                                        *slot = None;
+                                    }
+                                }
                             }
                             let transient_cutoff = self
                                 .frame_number
@@ -5699,8 +5769,6 @@ impl UnityRenderer {
                         self.state.state_override = None;
                         self.state.instanced_batch = None;
                         self.state.draw_index_range = None;
-                        self.state_override_gen = self.state_override_gen.wrapping_add(1).max(1);
-                        self.srp_cache = None;
                         open = false;
                     }
                     &Command::ResolveTexture {
@@ -6005,9 +6073,6 @@ impl UnityRenderer {
                     }
                     &Command::SrpBatching(enabled) => {
                         self.state.srp_batching = enabled;
-                        if !enabled {
-                            self.srp_cache = None;
-                        }
                     }
                     &Command::Camera {
                         view,
@@ -6030,14 +6095,6 @@ impl UnityRenderer {
                         let new_invert_culling = flags & commands::camera::INVERT_CULLING != 0;
                         let new_wireframe = flags & commands::camera::WIREFRAME != 0;
                         let new_point_mode = flags & commands::camera::POINT_MODE != 0;
-                        if new_overlay != self.state.overlay
-                            || new_invert_culling != self.state.invert_culling
-                            || new_wireframe != self.state.wireframe
-                            || new_point_mode != self.state.point_mode
-                        {
-                            self.state_override_gen = self.state_override_gen.wrapping_add(1);
-                            self.srp_cache = None;
-                        }
                         self.state.overlay = new_overlay;
                         self.state.invert_culling = new_invert_culling;
                         self.state.wireframe = new_wireframe;
@@ -6120,8 +6177,6 @@ impl UnityRenderer {
                                 let resolved = self.resolver.resolve(&material);
                                 self.materials.insert(handle, GpuMaterial::new(resolved));
                             }
-                            self.materials_gen = self.materials_gen.wrapping_add(1).max(1);
-                            self.srp_cache = None;
                         }
                     }
                     &Command::PassTags(tags) => {
@@ -6129,7 +6184,15 @@ impl UnityRenderer {
                         if self.pass_tags.as_slice() != tags {
                             self.pass_tags.clear();
                             self.pass_tags.extend_from_slice(tags);
-                            self.pass_tags_gen = self.pass_tags_gen.wrapping_add(1).max(1);
+                            self.pass_tags_id = if self.pass_tags.is_empty() {
+                                0
+                            } else if let Some(&id) = self.pass_tags_sets.get(&self.pass_tags) {
+                                id
+                            } else {
+                                let id = self.pass_tags_sets.len() as u32 + 1;
+                                self.pass_tags_sets.insert(self.pass_tags.clone(), id);
+                                id
+                            };
                         }
                     }
                     &Command::DepthBias { bias, slope } => {
@@ -6140,11 +6203,9 @@ impl UnityRenderer {
                             1.0
                         };
                         self.state.depth_bias = [bias * sign, slope * sign];
-                        self.state_override_gen = self.state_override_gen.wrapping_add(1).max(1);
                     }
                     &Command::StateOverride(o) => {
                         self.state.state_override = o;
-                        self.state_override_gen = self.state_override_gen.wrapping_add(1).max(1);
                     }
                     &Command::ColorSpace(space) => self.color_space = space.clamp(0, 1),
                     &Command::DefaultRenderingLayer(bits) => self.default_rendering_layer = bits,
@@ -6205,6 +6266,7 @@ impl UnityRenderer {
                             self.program_texture_groups.clear();
                             for mat in self.materials.values_mut() {
                                 mat.fast_texture_bgs.clear();
+                                mat.srp_cache = Default::default();
                             }
                             for texture in
                                 self.textures.values_mut().chain(self.defaults.values_mut())
@@ -7349,43 +7411,105 @@ impl UnityRenderer {
             && instanced_batch.is_none()
             && !prop_summary.has_texture_override
             && !prop_summary.has_buffer_override
-            && !prop_summary.has_mesh_batch_limits;
+            && !prop_summary.has_mesh_batch_limits
+            && !trace_render()
+            && trace_uniforms().is_none();
+        let state_flags = pack_state_flags(
+            self.state.overlay,
+            self.state.invert_culling,
+            self.state.wireframe,
+            self.state.point_mode,
+        );
+        let depth_bias_bits = self.state.depth_bias.map(f32::to_bits);
+        let target_format_key = target.format_key();
         if srp_eligible {
             let mirrored = determinant3(&draw.model) < 0.0;
             let winding_flip = ((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down;
-            if let Some(cached) = self.srp_cache.as_ref()
-                && cached.material == draw.material
-                && cached.pass == draw.pass
-                && cached.keyword_set == self.keyword_set
-                && cached.pass_tags_gen == self.pass_tags_gen
-                && cached.materials_gen == self.materials_gen
-                && cached.state_override_gen == self.state_override_gen
-                && cached.texture_group_epoch == self.texture_group_epoch
-                && cached.buffer_group_epoch == self.buffer_group_epoch
-                && cached.global_textures_revision == self.global_textures_revision
-                && cached.global_buffers_revision == self.global_buffers_revision
-                && cached.target_generation == self.target_generation
-                && cached.batch_id == self.batch_id
-                && cached.color_space == space
-                && cached.main_texture == draw.main_texture
-                && cached.topology == sub.topology
-                && cached.index16 == shape.index16
-                && cached.winding_flip == winding_flip
+            let hit = if let Some(mat) = self.materials.get_mut(&draw.material) {
+                let mut found = None;
+                for (i, slot) in mat.srp_cache.iter().enumerate() {
+                    if let Some(cached) = slot.as_deref()
+                        && cached.pass == draw.pass
+                        && (draw.pass != -3 || cached.pass_tags_id == self.pass_tags_id)
+                        && cached.keyword_set == self.keyword_set
+                        && cached.state_flags == state_flags
+                        && cached.depth_bias == depth_bias_bits
+                        && cached.state_override == self.state.state_override
+                        && cached.texture_group_epoch == self.texture_group_epoch
+                        && cached.buffer_group_epoch == self.buffer_group_epoch
+                        && (!cached.any_global_texture
+                            || cached.global_textures_revision == self.global_textures_revision)
+                        && (cached.buffers_bg.is_none()
+                            || cached.global_buffers_revision == self.global_buffers_revision)
+                        && cached.target_format_key == target_format_key
+                        && (!cached.any_render_target
+                            || cached.target_generation == self.target_generation)
+                        && (cached.can_cross_batch || cached.pending_batch == self.batch_id)
+                        && cached.color_space == space
+                        && cached.main_texture == draw.main_texture
+                        && cached.topology == sub.topology
+                        && cached.index16 == shape.index16
+                        && cached.winding_flip == winding_flip
+                    {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                if let Some(idx) = found {
+                    if idx > 0 {
+                        mat.srp_cache[0..=idx].rotate_right(1);
+                    }
+                    let cached = mat.srp_cache[0].as_deref_mut().expect("srp cache hit");
+                    cached.last_frame = self.frame_number;
+                    if cached.pending_batch != self.batch_id {
+                        cached.pending_batch = self.batch_id;
+                        for &h in &cached.bound_texture_handles {
+                            self.pending_texture_handles.insert(h);
+                        }
+                        for &h in &cached.bound_buffer_handles {
+                            self.pending_buffer_handles.insert(h);
+                        }
+                    }
+                    Some((
+                        cached.id,
+                        cached.resolved.clone(),
+                        cached.pipeline.clone(),
+                        cached.material_bg.clone(),
+                        cached.texture_bg.clone(),
+                        cached.buffers_bg.clone(),
+                        cached.block.clone(),
+                        cached.stencil_ref,
+                        cached.main_handle,
+                        cached.mat_has_buffer_props,
+                        cached.extra_vertex_inputs,
+                        cached.patch_control_points,
+                        cached.declares_sprite_color,
+                        cached.use_explicit_lab,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((
+                id,
+                resolved,
+                pipeline,
+                material_bg,
+                texture_bg,
+                buffers_bg,
+                block,
+                stencil_ref,
+                main_handle,
+                mat_has_buffer_props,
+                extra_vertex_inputs,
+                patch_control_points,
+                declares_sprite_color,
+                use_explicit_lab,
+            )) = hit
             {
-                let id = cached.id;
-                let resolved = cached.resolved.clone();
-                let pipeline = cached.pipeline.clone();
-                let material_bg = cached.material_bg.clone();
-                let texture_bg = cached.texture_bg.clone();
-                let buffers_bg = cached.buffers_bg.clone();
-                let block = cached.block.clone();
-                let stencil_ref = cached.stencil_ref;
-                let main_handle = cached.main_handle;
-                let mat_has_buffer_props = cached.mat_has_buffer_props;
-                let extra_vertex_inputs = cached.extra_vertex_inputs;
-                let patch_control_points = cached.patch_control_points;
-                let declares_sprite_color = cached.declares_sprite_color;
-                let draw_lab = if cached.use_explicit_lab {
+                let draw_lab = if use_explicit_lab {
                     &resolved.explicit_all.as_ref().expect("explicit_all").0
                 } else {
                     &resolved.lab
@@ -7557,8 +7681,8 @@ impl UnityRenderer {
         pass_indices.clear();
         let mut tagged_passes_hit = false;
         if draw.pass == -3
-            && let Some((cached_gen, cached_indices)) = material.tagged_passes.as_ref()
-            && *cached_gen == self.pass_tags_gen
+            && let Some((cached_id, cached_indices)) = material.tagged_passes.as_ref()
+            && *cached_id == self.pass_tags_id
         {
             for &i in cached_indices {
                 pass_indices.push((i, 1));
@@ -7582,7 +7706,7 @@ impl UnityRenderer {
             // A renderer list's: per tag in order, the first pass with that LightMode.
             -3 => {
                 if !tagged_passes_hit {
-                    let tags_gen = self.pass_tags_gen;
+                    let tags_id = self.pass_tags_id;
                     let mut chosen_all = Vec::new();
                     let mut errors: Vec<(usize, String)> = Vec::new();
                     for tag in &self.pass_tags {
@@ -7609,7 +7733,7 @@ impl UnityRenderer {
                         pass_indices.push((i, 1));
                     }
                     if let Some(m) = self.materials.get_mut(&draw.material) {
-                        m.tagged_passes = Some((tags_gen, chosen_all));
+                        m.tagged_passes = Some((tags_id, chosen_all));
                     }
                 }
             }
@@ -8287,7 +8411,11 @@ impl UnityRenderer {
                 sub.start..sub.start + sub.count
             };
             let instances = instanced_batch.map_or(1, |(inst, _)| inst.count);
+            let program_ref = self.compiled.program(id);
+            let srp_cacheable_program = program_ref.storage_textures.is_empty()
+                && program_ref.buffers.iter().all(|b| b.read_only);
             if srp_eligible
+                && srp_cacheable_program
                 && pass_indices.len() == 1
                 && !errored
                 && reads == 0
@@ -8301,19 +8429,81 @@ impl UnityRenderer {
             {
                 let winding_flip =
                     ((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down;
-                self.srp_cache = Some(SrpMaterialCache {
-                    material: draw.material,
+                let override_hash = texture_overrides_hash(&[], false, draw.main_texture);
+                let main_reads_global =
+                    draw.main_texture == 0 && mat_main_tex_handle == 0 && !mat_declares_main_tex;
+                let (plan_any_global, fast_tex_info) = self
+                    .materials
+                    .get(&draw.material)
+                    .map(|m| {
+                        let any_global = m
+                            .texture_plans
+                            .get(&id)
+                            .map_or(true, |p| p.any_global_texture);
+                        let fast = m
+                            .fast_texture_bgs
+                            .get(&(id, override_hash))
+                            .map(|f| (f.any_render_target, f.bound_handles.clone()));
+                        (any_global, fast)
+                    })
+                    .unwrap_or((true, None));
+                let any_global_texture = plan_any_global || main_reads_global;
+                let main_plain = if texture_bg.is_some() {
+                    handle::split(main_handle).0
+                } else {
+                    0
+                };
+                let main_is_rt = main_plain != 0
+                    && self
+                        .textures
+                        .get(&main_plain)
+                        .is_some_and(|t| t.render_target);
+                let any_render_target =
+                    main_is_rt || fast_tex_info.as_ref().map_or(true, |(is_rt, _)| *is_rt);
+                let fast_buf_handles = if buffers_bg.is_some() {
+                    self.fast_buffer_bgs
+                        .get(&id)
+                        .map(|f| f.bound_handles.clone())
+                } else {
+                    Some(Vec::new())
+                };
+                let can_cross_batch =
+                    fast_tex_info.is_some() && fast_buf_handles.is_some() && !main_is_rt;
+                let bound_texture_handles: Box<[u64]> = match fast_tex_info {
+                    Some((_, mut handles)) => {
+                        if main_plain != 0 && !handles.contains(&main_plain) {
+                            handles.push(main_plain);
+                        }
+                        handles.into_boxed_slice()
+                    }
+                    None => Box::new([]),
+                };
+                let bound_buffer_handles: Box<[u64]> =
+                    fast_buf_handles.unwrap_or_default().into_boxed_slice();
+                let entry = Box::new(SrpMaterialCache {
                     pass: draw.pass,
+                    pass_tags_id: if draw.pass == -3 {
+                        self.pass_tags_id
+                    } else {
+                        0
+                    },
                     keyword_set: self.keyword_set,
-                    pass_tags_gen: self.pass_tags_gen,
-                    materials_gen: self.materials_gen,
-                    state_override_gen: self.state_override_gen,
+                    state_flags,
+                    depth_bias: depth_bias_bits,
+                    state_override: self.state.state_override,
                     texture_group_epoch: self.texture_group_epoch,
                     buffer_group_epoch: self.buffer_group_epoch,
                     global_textures_revision: self.global_textures_revision,
                     global_buffers_revision: self.global_buffers_revision,
+                    target_format_key,
                     target_generation: self.target_generation,
-                    batch_id: self.batch_id,
+                    any_render_target,
+                    any_global_texture,
+                    can_cross_batch,
+                    pending_batch: self.batch_id,
+                    last_frame: self.frame_number,
+                    bound_texture_handles,
+                    bound_buffer_handles,
                     color_space: space,
                     main_texture: draw.main_texture,
                     topology: sub.topology,
@@ -8334,6 +8524,24 @@ impl UnityRenderer {
                     declares_sprite_color: self.compiled.declares_sprite_color(id),
                     use_explicit_lab: source == 2,
                 });
+                if let Some(mat) = self.materials.get_mut(&draw.material) {
+                    let target_slot = mat
+                        .srp_cache
+                        .iter()
+                        .position(|s| {
+                            s.as_deref().is_some_and(|c| {
+                                c.pass == entry.pass
+                                    && c.pass_tags_id == entry.pass_tags_id
+                                    && c.winding_flip == entry.winding_flip
+                            })
+                        })
+                        .or_else(|| mat.srp_cache.iter().position(Option::is_none))
+                        .unwrap_or(SRP_CACHE_SLOTS - 1);
+                    mat.srp_cache[target_slot] = Some(entry);
+                    if target_slot > 0 {
+                        mat.srp_cache[0..=target_slot].rotate_right(1);
+                    }
+                }
             }
             planned.push(Planned::Draw(PlannedDraw {
                 pipeline,
