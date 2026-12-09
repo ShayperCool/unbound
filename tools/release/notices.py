@@ -4,7 +4,7 @@
 Collects the license texts of everything the archive ships besides Unbound's own code:
 
   - the vendored native libraries under native/ (PhysX, NvCloth, libvorbis, libtess2, ...);
-  - third-party code ported into managed/ and crates/ (Box2D, DotRecast, Yoga, ...);
+  - third-party code and data in managed/, crates/, and data/ (Box2D, DotRecast, Yoga, SDL_GameControllerDB, ...);
   - the Rust crates linked into the `unbound` binary (normal dependencies only, for the build's
     target platform), including the C/C++ libraries that -sys crates compile in;
   - the NuGet packages copied into managed/ (from the managed build's project.assets.json).
@@ -211,10 +211,11 @@ def quoted_notice(name, path, first, last):
 
 
 def ported_section():
-    section = Section('Ported source code',
-                      'Third-party code in `managed/` (compiled into `UnityEngine.CoreModule.dll`) '
-                      'or `crates/` (linked into `bin/unbound`).')
-    tracked = subprocess.run(['git', 'ls-files', 'managed', 'crates'], check=True,
+    section = Section('Ported source code and bundled data',
+                      'Third-party code and data in `managed/` (compiled into '
+                      '`UnityEngine.CoreModule.dll`), `crates/`, or `data/` '
+                      '(linked into `bin/unbound`).')
+    tracked = subprocess.run(['git', 'ls-files', 'managed', 'crates', 'data'], check=True,
                              capture_output=True, text=True, cwd=ROOT).stdout.splitlines()
     by_directory = {}
     for path in tracked:

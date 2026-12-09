@@ -3,10 +3,12 @@
   "engine_paths": [
     "crates/unbound-app/src/host_pen.rs",
     "crates/unbound-app/src/lib.rs",
+    "crates/unbound-compat/src/gamepads.rs",
     "crates/unbound-runtime/src/game.rs",
     "crates/unbound-runtime/src/gamepads.rs",
     "crates/unbound-runtime/src/config.rs",
     "crates/unbound/src/commands.rs",
+    "data/profiles/sdl-gamecontrollerdb.txt",
     "managed/Unbound.Host/Game.cs",
     "managed/UnityEngine/Input/Gamepads.cs",
     "managed/UnityEngine/Input/LegacyPen.cs",

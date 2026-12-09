@@ -1,7 +1,8 @@
-//! Gamepads and joysticks, as the Unity Editor reads them on Linux: through SDL (Unity embeds
-//! SDL2 with its own controller database; Unbound loads the system's SDL2 and gives it Unity's
-//! mappings, `data/profiles/sdl-gamecontrollerdb-<family>.txt`). The managed engine polls once per
-//! frame and turns the snapshots into Input System devices and legacy joystick input.
+//! Gamepads and joysticks, as the Unity Editor reads them on Linux: through SDL. Unbound loads
+//! the system's SDL2, feeds it the upstream `SDL_GameControllerDB`
+//! (`data/profiles/sdl-gamecontrollerdb.txt`), and layers per-family overrides from
+//! `unbound_compat::sdl_controller_overrides`. The managed engine polls once per frame and turns
+//! the snapshots into Input System devices and legacy joystick input.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -19,11 +20,9 @@ const SDL_HAPTIC_INFINITY: u32 = u32::MAX;
 const CONTROLLER_BUTTONS: c_int = 15;
 const CONTROLLER_AXES: c_int = 6;
 
-/// The controller databases of the Unity families, newest last.
-const MAPPINGS: &[(&str, &str)] = &[(
-    "6000.0",
-    include_str!("../../../data/profiles/sdl-gamecontrollerdb-6000.0.txt"),
-)];
+/// Upstream `SDL_GameControllerDB` (`https://github.com/mdqinc/SDL_GameControllerDB`, zlib
+/// license; see `data/profiles/SDL_GameControllerDB-LICENSE.txt`).
+const UPSTREAM_MAPPINGS: &str = include_str!("../../../data/profiles/sdl-gamecontrollerdb.txt");
 
 // SDL2's SDL_HapticLeftRight and SDL_HapticEffect union (72 bytes on 64-bit hosts; padded to 80).
 #[repr(C)]
@@ -159,7 +158,7 @@ struct Device {
 struct Sdl {
     api: Api,
     devices: HashMap<i32, Device>,
-    /// CRC-qualified GUIDs from Unity's controller database (`crc:XXXX` entries).
+    /// CRC-qualified GUIDs from the loaded controller mappings (`crc:XXXX` entries).
     crc_guids: HashSet<[u8; 16]>,
     /// Counts the changes to the attached set: the managed side asks for the devices' names and
     /// ids (`poll`) only when it moved.
@@ -190,13 +189,12 @@ fn text(ptr: *const c_char) -> String {
     }
 }
 
-fn mappings(family: &str) -> &'static str {
-    MAPPINGS
-        .iter()
-        .find(|(f, _)| *f == family)
-        .or_else(|| MAPPINGS.last())
-        .map(|(_, m)| *m)
-        .unwrap_or("")
+fn mapping_lines(family: &str) -> impl Iterator<Item = &'static str> {
+    UPSTREAM_MAPPINGS.lines().chain(
+        unbound_compat::sdl_controller_overrides(family)
+            .iter()
+            .copied(),
+    )
 }
 
 fn init(family: &str) -> Option<Box<Sdl>> {
@@ -256,15 +254,18 @@ fn init(family: &str) -> Option<Box<Sdl>> {
                 "SDL could not start its haptic subsystem (gamepad rumble disabled): {haptic_err}"
             );
         }
-        // Unity's mappings replace SDL's own for the same pads (and give them Unity's names).
-        let db = mappings(family);
-        for line in db.lines().filter(|l| !l.trim().is_empty()) {
+        // Upstream mappings plus any per-family overrides (SDL keeps the last mapping per GUID).
+        for line in mapping_lines(family) {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
             if let Ok(line) = CString::new(line) {
                 (api.SDL_GameControllerAddMapping)(line.as_ptr());
             }
         }
     }
-    let crc_guids = parse_crc_mappings(mappings(family));
+    let crc_guids = parse_crc_mappings(mapping_lines(family));
     Some(Box::new(Sdl {
         api,
         devices: HashMap::new(),
@@ -275,11 +276,11 @@ fn init(family: &str) -> Option<Box<Sdl>> {
     }))
 }
 
-/// Parses `crc:XXXX`-qualified entries in a gamecontrollerdb string into SDL GUID byte arrays
+/// Parses `crc:XXXX`-qualified entries in gamecontrollerdb mapping lines into SDL GUID byte arrays
 /// (with the 16-bit CRC stored little-endian in bytes 2..4, matching SDL 2.26+).
-fn parse_crc_mappings(db: &str) -> HashSet<[u8; 16]> {
+fn parse_crc_mappings<'a>(lines: impl IntoIterator<Item = &'a str>) -> HashSet<[u8; 16]> {
     let mut set = HashSet::new();
-    for line in db.lines() {
+    for line in lines {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -437,9 +438,8 @@ impl Sdl {
                 // System SDL 2.26+ auto-synthesizes a CRC-qualified mapping on Linux for evdev
                 // sticks that expose gamepad button codes (e.g. BTN_SOUTH), appending it to SDL's
                 // mapping table during joystick detection. Checking a zero-CRC GUID matches every
-                // static non-CRC mapping in Unity's and SDL's databases without matching Linux
-                // auto-synthesized mappings; `self.crc_guids` covers explicit `crc:` entries in
-                // Unity's database.
+                // static non-CRC mapping in the loaded and SDL databases without matching Linux
+                // auto-synthesized mappings; `self.crc_guids` covers explicit `crc:` entries.
                 let is_controller = (api.SDL_IsGameController)(index) != 0
                     && (!cfg!(target_os = "linux")
                         || match (
@@ -1003,18 +1003,51 @@ mod tests {
 
     #[test]
     fn parse_crc_mappings_extracts_little_endian_crc_guids() {
-        let crcs = parse_crc_mappings(mappings("6000.0"));
-        // 03000000790000001100000010010000,Elecom Gamepad,crc:e86c,...
-        let elecom = [
+        let sample = [
+            "# comment",
+            "03000000790000001100000010010000,Sample Pad,crc:e86c,a:b2,b:b3,",
+            "030000005e0400008e02000010010000,Xbox 360 Controller,a:b0,b:b1,platform:Linux,",
+        ];
+        let crcs = parse_crc_mappings(sample);
+        let with_crc = [
             0x03, 0x00, 0x6c, 0xe8, 0x79, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x10, 0x01,
             0x00, 0x00,
         ];
-        assert!(crcs.contains(&elecom));
+        assert!(crcs.contains(&with_crc));
         // Non-CRC entries must not appear in crc_guids.
         let xbox360 = [
             0x03, 0x00, 0x00, 0x00, 0x5e, 0x04, 0x00, 0x00, 0x8e, 0x02, 0x00, 0x00, 0x10, 0x01,
             0x00, 0x00,
         ];
         assert!(!crcs.contains(&xbox360));
+    }
+
+    #[test]
+    fn upstream_db_and_6000_0_overlay_contain_probe_controllers() {
+        let lines: Vec<&str> = mapping_lines("6000.0").collect();
+        // Logitech Dual Action comes directly from upstream SDL_GameControllerDB.
+        assert!(lines.iter().any(|l| {
+            l.starts_with("030000006d04000016c2000010010000,Logitech Dual Action,")
+                && l.contains("platform:Linux")
+        }));
+        // The 6000.0 overlay overrides Xbox 360 to the measured Editor name after upstream entries.
+        let last_xbox = lines
+            .iter()
+            .rfind(|l| {
+                l.starts_with("030000005e0400008e02000010010000,") && l.contains("platform:Linux")
+            })
+            .copied();
+        assert!(
+            last_xbox.is_some_and(|l| l.contains(",X360 Controller,")),
+            "expected 6000.0 overlay last, got {last_xbox:?}"
+        );
+        // Unmeasured families keep upstream's Xbox 360 name with no overlay.
+        let unmeasured_xbox = mapping_lines("6000.3").rfind(|l| {
+            l.starts_with("030000005e0400008e02000010010000,") && l.contains("platform:Linux")
+        });
+        assert!(
+            unmeasured_xbox.is_some_and(|l| l.contains(",Xbox 360 Controller,")),
+            "expected upstream Xbox 360 Controller, got {unmeasured_xbox:?}"
+        );
     }
 }

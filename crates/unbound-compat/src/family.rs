@@ -28,6 +28,18 @@ impl MeasuredFamily {
             .map(|(family, _)| *family)
     }
 
+    /// The measured family matching a `MAJOR.MINOR` string (e.g. `"6000.0"`); None outside every
+    /// measured family.
+    pub fn from_family(family: &str) -> Option<Self> {
+        let (major, minor) = family.split_once('.')?;
+        let major: u32 = major.parse().ok()?;
+        let minor: u32 = minor.parse().ok()?;
+        MEASURED
+            .iter()
+            .find(|(_, release)| release.family() == (major, minor))
+            .map(|(f, _)| *f)
+    }
+
     /// The Editor release the family's answers were measured on (for messages and references).
     pub fn release(self) -> UnityVersion {
         MEASURED

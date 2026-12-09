@@ -7,7 +7,8 @@ namespace Unbound.Runtime
 {
     /// <summary>
     /// The gamepads and joysticks attached, as the Linux Editor reads them: through SDL, with
-    /// Unity's controller database (the native side, <c>gamepads-poll</c>). Polled once per frame,
+    /// the upstream SDL_GameControllerDB and per-family overrides (the native side,
+    /// <c>gamepads-poll</c>). Polled once per frame,
     /// before the frame's input: the legacy Input Manager reads the raw joystick (its buttons and
     /// axes in SDL's order), the Input System gets the pads SDL maps as <c>Gamepad</c>s
     /// (<see cref="NativeInput"/>). Recorded against the Editor in tests/projects/gamepad.

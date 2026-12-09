@@ -9,15 +9,17 @@ it queues, recording the simulated touchscreen and legacy Input's touch answers.
 least 16 ms so the hotplug lands on nearly the same frames.
 
 Measured (see `crates/unbound-runtime/src/gamepads.rs`, `managed/UnityEngine/Input/Gamepads.cs`,
-`NativeInput.cs`): the Editor reads pads through its embedded SDL, with its own controller
-database (`data/profiles/sdl-gamecontrollerdb-6000.0.txt`, matching the measured Editor mappings);
+`NativeInput.cs`): the Editor reads pads through its embedded SDL; Unbound loads the system's SDL2
+with the upstream `SDL_GameControllerDB` (`data/profiles/sdl-gamecontrollerdb.txt`) plus minimal
+per-family mapping overrides in `crates/unbound-compat/src/gamepads.rs`.
 a pad SDL maps is a `Gamepad` of the "SDL" interface, its product the mapping's name, its
 manufacturer udev's vendor name, its version the USB version in decimal. Its state is the
 `GPAD` format (SDL's axes over 32768, y up). The legacy Input Manager reads the raw joystick:
 SDL's button order and axes (over 32767, the dead zone cut out and the rest stretched).
 The Editor reads no touchscreen (on Linux, nor in any Editor): touches come from the touch
 simulation (or `unbound run --simulate-touch` for legacy Input), and `Input.touchSupported` is false.
-Unbound loads the system's SDL2 (`libSDL2-2.0.so.0`) and gives it Unity's mappings.
+Unbound loads the system's SDL2 (`libSDL2-2.0.so.0`) with the upstream SDL controller database and
+per-family overrides.
 
 The machine needs write access to `/dev/uinput` (a udev rule giving it to the `input` group, and
 the user in it) and SDL2.
