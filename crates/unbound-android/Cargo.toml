@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow.workspace = true
+ash = "0.38"
 libc = "0.2"
 libloading = "0.8"
 serde.workspace = true
@@ -26,7 +27,6 @@ unbound-yaml.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
-ash = "0.38"
 jni-sys = "0.3"
 ndk = "0.9"
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "parking_lot", "vulkan", "gles"] }

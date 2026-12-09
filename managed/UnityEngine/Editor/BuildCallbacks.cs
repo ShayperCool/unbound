@@ -1,4 +1,9 @@
 using System;
+using System.Collections.Generic;
+using System.Reflection;
+using UnityEditor.Build.Reporting;
+using UnityEditor.Callbacks;
+using UnityEngine;
 using UnityEngine.SceneManagement;
 
 namespace UnityEditor.Build
@@ -22,13 +27,407 @@ namespace UnityEditor.Build
     {
         void OnProcessScene(Scene scene);
     }
+
+    /// <summary>Runs before a player build starts (ordered by <see cref="IOrderedCallback.callbackOrder"/>).</summary>
+    public partial interface IPreprocessBuildWithReport : IOrderedCallback
+    {
+        void OnPreprocessBuild(Reporting.BuildReport report);
+    }
+
+    /// <summary>The obsolete form of <see cref="IPreprocessBuildWithReport"/>, called alike.</summary>
+    [Obsolete("Use IPreprocessBuildWithReport instead")]
+    public partial interface IPreprocessBuild : IOrderedCallback
+    {
+        void OnPreprocessBuild(BuildTarget target, string path);
+    }
+
+    /// <summary>Runs after a player build completes (ordered by <see cref="IOrderedCallback.callbackOrder"/>).</summary>
+    public partial interface IPostprocessBuildWithReport : IOrderedCallback
+    {
+        void OnPostprocessBuild(Reporting.BuildReport report);
+    }
+
+    /// <summary>The obsolete form of <see cref="IPostprocessBuildWithReport"/>, called alike.</summary>
+    [Obsolete("Use IPostprocessBuildWithReport instead")]
+    public partial interface IPostprocessBuild : IOrderedCallback
+    {
+        void OnPostprocessBuild(BuildTarget target, string path);
+    }
+}
+
+namespace UnityEditor.Android
+{
+    /// <summary>Runs after the Android Gradle project has been generated and before Gradle
+    /// assembles the APK/AAB, receiving the generated module directory path.</summary>
+    public partial interface IPostGenerateGradleAndroidProject : UnityEditor.Build.IOrderedCallback
+    {
+        void OnPostGenerateGradleAndroidProject(string path);
+    }
+}
+
+namespace UnityEditor.Callbacks
+{
+    /// <summary>Marks a static <c>(BuildTarget, string)</c> method to run after a player build completes.</summary>
+    public sealed partial class PostProcessBuildAttribute : CallbackOrderAttribute
+    {
+        public PostProcessBuildAttribute() { m_CallbackOrder = 1; }
+
+        public PostProcessBuildAttribute(int callbackOrder) { m_CallbackOrder = callbackOrder; }
+    }
 }
 
 namespace UnityEditor.Build.Reporting
 {
+    public enum BuildResult
+    {
+        Unknown = 0,
+        Succeeded = 1,
+        Failed = 2,
+        Cancelled = 3,
+    }
+
+    [Flags]
+    public enum BuildType
+    {
+        Player = 1,
+        AssetBundle = 2,
+    }
+
+    public partial struct BuildFile
+    {
+        uint m_Id;
+        string m_Path;
+        string m_Role;
+        ulong m_Size;
+
+        internal BuildFile(uint id, string path, string role, ulong size)
+        {
+            m_Id = id;
+            m_Path = path ?? string.Empty;
+            m_Role = role ?? string.Empty;
+            m_Size = size;
+        }
+
+        public readonly uint id => m_Id;
+        public readonly string path => m_Path;
+        public readonly string role => m_Role;
+        public readonly ulong size => m_Size;
+
+        public override string ToString() => $"{m_Path} ({m_Role}, {m_Size} bytes)";
+    }
+
+    public partial struct BuildSummary
+    {
+        internal long buildStartTimeTicks;
+        internal ulong totalTimeTicks;
+        GUID m_Guid;
+        BuildTarget m_Platform;
+        BuildTargetGroup m_PlatformGroup;
+        int m_Subtarget;
+        BuildOptions m_Options;
+        string m_OutputPath;
+        uint m_Crc;
+        ulong m_TotalSize;
+        int m_TotalErrors;
+        int m_TotalWarnings;
+        BuildResult m_Result;
+        BuildType m_BuildType;
+        bool m_MultiProcessEnabled;
+
+        internal static BuildSummary Create(
+            BuildTarget platform,
+            BuildTargetGroup platformGroup,
+            string outputPath,
+            BuildOptions options,
+            BuildResult result,
+            ulong totalSize,
+            TimeSpan totalTime,
+            DateTime startedAt,
+            int totalErrors = 0,
+            int totalWarnings = 0,
+            BuildType buildType = BuildType.Player)
+        {
+            return new BuildSummary
+            {
+                buildStartTimeTicks = startedAt.Ticks,
+                totalTimeTicks = (ulong)Math.Max(0L, totalTime.Ticks),
+                m_Guid = GUID.Generate(),
+                m_Platform = platform,
+                m_PlatformGroup = platformGroup,
+                m_Options = options,
+                m_OutputPath = outputPath ?? string.Empty,
+                m_TotalSize = totalSize,
+                m_TotalErrors = totalErrors,
+                m_TotalWarnings = totalWarnings,
+                m_Result = result,
+                m_BuildType = buildType,
+            };
+        }
+
+        public T GetSubtarget<T>() where T : Enum => (T)Enum.ToObject(typeof(T), m_Subtarget);
+        public DateTime buildStartedAt => new DateTime(buildStartTimeTicks);
+        public readonly GUID guid => m_Guid;
+        public readonly BuildTarget platform => m_Platform;
+        public readonly BuildTargetGroup platformGroup => m_PlatformGroup;
+        internal readonly int subtarget => m_Subtarget;
+        public readonly BuildOptions options => m_Options;
+        public readonly string outputPath => m_OutputPath;
+        internal readonly uint crc => m_Crc;
+        public readonly ulong totalSize => m_TotalSize;
+        public TimeSpan totalTime => TimeSpan.FromTicks((long)totalTimeTicks);
+        public DateTime buildEndedAt => new DateTime(buildStartTimeTicks + (long)totalTimeTicks);
+        public readonly int totalErrors => m_TotalErrors;
+        public readonly int totalWarnings => m_TotalWarnings;
+        public readonly BuildResult result => m_Result;
+        public readonly BuildType buildType => m_BuildType;
+        public readonly bool multiProcessEnabled => m_MultiProcessEnabled;
+    }
+
     /// <summary>A player build's report; Play mode builds none.</summary>
     public sealed partial class BuildReport : UnityEngine.Object
     {
+        static BuildReport s_LatestReport;
+
+        BuildSummary m_Summary;
+        BuildFile[] m_Files = Array.Empty<BuildFile>();
+        string m_ErrorSummary = string.Empty;
+
         BuildReport() { }
+
+        internal static BuildReport Create(BuildSummary summary, BuildFile[] files = null, string errorSummary = null)
+        {
+            var report = new BuildReport
+            {
+                m_Summary = summary,
+                m_Files = files ?? Array.Empty<BuildFile>(),
+                m_ErrorSummary = errorSummary ?? string.Empty,
+            };
+            s_LatestReport = report;
+            return report;
+        }
+
+        public BuildSummary summary => m_Summary;
+
+        public BuildFile[] GetFiles() => m_Files ?? Array.Empty<BuildFile>();
+
+        [Obsolete("Use GetFiles() method instead (UnityUpgradable) -> GetFiles()", true)]
+        public BuildFile[] files => GetFiles();
+
+        public string SummarizeErrors() => m_ErrorSummary ?? string.Empty;
+
+        public static BuildReport GetLatestReport() => s_LatestReport;
+    }
+}
+
+namespace UnityEditor.Build
+{
+    /// <summary>Discovers and executes Unity build pipeline callbacks
+    /// (<see cref="IPreprocessBuildWithReport"/>, <see cref="IPreprocessBuild"/>,
+    /// <see cref="UnityEditor.Android.IPostGenerateGradleAndroidProject"/>,
+    /// <see cref="IPostprocessBuildWithReport"/>, <see cref="IPostprocessBuild"/>, and
+    /// <see cref="PostProcessBuildAttribute"/>) sorted by ascending <c>callbackOrder</c>.</summary>
+    internal static class BuildCallbackPipeline
+    {
+        internal sealed class DiscoverySummary
+        {
+            public int PreprocessCount;
+            public int PostGenerateGradleCount;
+            public int PostprocessCount;
+        }
+
+        readonly struct OrderedEntry
+        {
+            public readonly int Order;
+            public readonly string Name;
+            public readonly Action Invoke;
+
+            public OrderedEntry(int order, string name, Action invoke)
+            {
+                Order = order;
+                Name = name;
+                Invoke = invoke;
+            }
+        }
+
+        static IEnumerable<Type> SafeTypes(Assembly assembly)
+        {
+            try { return assembly.GetTypes(); }
+            catch (ReflectionTypeLoadException e)
+            {
+                var loaded = new List<Type>();
+                foreach (var t in e.Types)
+                    if (t != null) loaded.Add(t);
+                return loaded;
+            }
+            catch { return Array.Empty<Type>(); }
+        }
+
+        static bool IsConcreteClass(Type type) =>
+            type != null && type.IsClass && !type.IsAbstract && !type.ContainsGenericParameters;
+
+        static int CompareEntries(OrderedEntry a, OrderedEntry b)
+        {
+            int cmp = a.Order.CompareTo(b.Order);
+            return cmp != 0 ? cmp : string.Compare(a.Name, b.Name, StringComparison.Ordinal);
+        }
+
+        internal static DiscoverySummary Discover(IEnumerable<Assembly> assemblies)
+        {
+            var summary = new DiscoverySummary();
+            if (assemblies == null) return summary;
+            foreach (var asm in assemblies)
+            {
+                foreach (var type in SafeTypes(asm))
+                {
+                    if (IsConcreteClass(type))
+                    {
+                        if (typeof(IPreprocessBuildWithReport).IsAssignableFrom(type))
+                            summary.PreprocessCount++;
+#pragma warning disable CS0618
+                        else if (typeof(IPreprocessBuild).IsAssignableFrom(type))
+                            summary.PreprocessCount++;
+#pragma warning restore CS0618
+
+                        if (typeof(UnityEditor.Android.IPostGenerateGradleAndroidProject).IsAssignableFrom(type))
+                            summary.PostGenerateGradleCount++;
+
+                        if (typeof(IPostprocessBuildWithReport).IsAssignableFrom(type))
+                            summary.PostprocessCount++;
+#pragma warning disable CS0618
+                        else if (typeof(IPostprocessBuild).IsAssignableFrom(type))
+                            summary.PostprocessCount++;
+#pragma warning restore CS0618
+                    }
+                    foreach (var m in FindPostProcessBuildMethods(type))
+                    {
+                        _ = m;
+                        summary.PostprocessCount++;
+                    }
+                }
+            }
+            return summary;
+        }
+
+        internal static List<string> RunPreprocessBuild(IEnumerable<Assembly> assemblies, BuildReport report)
+        {
+            var entries = new List<OrderedEntry>();
+            if (assemblies != null)
+            {
+                foreach (var asm in assemblies)
+                {
+                    foreach (var type in SafeTypes(asm))
+                    {
+                        if (!IsConcreteClass(type)) continue;
+                        if (typeof(IPreprocessBuildWithReport).IsAssignableFrom(type))
+                        {
+                            var inst = (IPreprocessBuildWithReport)Activator.CreateInstance(type, nonPublic: true);
+                            entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPreprocessBuild(report)));
+                        }
+#pragma warning disable CS0618
+                        else if (typeof(IPreprocessBuild).IsAssignableFrom(type))
+                        {
+                            var inst = (IPreprocessBuild)Activator.CreateInstance(type, nonPublic: true);
+                            entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPreprocessBuild(report.summary.platform, report.summary.outputPath)));
+                        }
+#pragma warning restore CS0618
+                    }
+                }
+            }
+            return ExecuteOrdered(entries);
+        }
+
+        internal static List<string> RunPostGenerateGradleAndroidProject(IEnumerable<Assembly> assemblies, string gradlePath)
+        {
+            var entries = new List<OrderedEntry>();
+            if (assemblies != null)
+            {
+                foreach (var asm in assemblies)
+                {
+                    foreach (var type in SafeTypes(asm))
+                    {
+                        if (!IsConcreteClass(type)) continue;
+                        if (typeof(UnityEditor.Android.IPostGenerateGradleAndroidProject).IsAssignableFrom(type))
+                        {
+                            var inst = (UnityEditor.Android.IPostGenerateGradleAndroidProject)Activator.CreateInstance(type, nonPublic: true);
+                            entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPostGenerateGradleAndroidProject(gradlePath)));
+                        }
+                    }
+                }
+            }
+            return ExecuteOrdered(entries);
+        }
+
+        internal static List<string> RunPostprocessBuild(IEnumerable<Assembly> assemblies, BuildReport report)
+        {
+            var entries = new List<OrderedEntry>();
+            if (assemblies != null)
+            {
+                foreach (var asm in assemblies)
+                {
+                    foreach (var type in SafeTypes(asm))
+                    {
+                        if (IsConcreteClass(type))
+                        {
+                            if (typeof(IPostprocessBuildWithReport).IsAssignableFrom(type))
+                            {
+                                var inst = (IPostprocessBuildWithReport)Activator.CreateInstance(type, nonPublic: true);
+                                entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPostprocessBuild(report)));
+                            }
+#pragma warning disable CS0618
+                            else if (typeof(IPostprocessBuild).IsAssignableFrom(type))
+                            {
+                                var inst = (IPostprocessBuild)Activator.CreateInstance(type, nonPublic: true);
+                                entries.Add(new OrderedEntry(inst.callbackOrder, type.FullName ?? type.Name, () => inst.OnPostprocessBuild(report.summary.platform, report.summary.outputPath)));
+                            }
+#pragma warning restore CS0618
+                        }
+
+                        foreach (var (method, order) in FindPostProcessBuildMethods(type))
+                        {
+                            var captured = method;
+                            string label = $"{type.FullName}.{captured.Name}";
+                            entries.Add(new OrderedEntry(order, label, () =>
+                                captured.Invoke(null, new object[] { report.summary.platform, report.summary.outputPath })));
+                        }
+                    }
+                }
+            }
+            return ExecuteOrdered(entries);
+        }
+
+        static List<(MethodInfo Method, int Order)> FindPostProcessBuildMethods(Type type)
+        {
+            var found = new List<(MethodInfo, int)>();
+            if (type == null || type.ContainsGenericParameters) return found;
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly;
+            MethodInfo[] methods;
+            try { methods = type.GetMethods(flags); }
+            catch { return found; }
+            foreach (var m in methods)
+            {
+                if (m.ContainsGenericParameters) continue;
+                var ps = m.GetParameters();
+                if (ps.Length != 2 || ps[0].ParameterType != typeof(BuildTarget) || ps[1].ParameterType != typeof(string))
+                    continue;
+                PostProcessBuildAttribute attr;
+                try { attr = m.GetCustomAttribute<PostProcessBuildAttribute>(inherit: true); }
+                catch { continue; }
+                if (attr != null)
+                    found.Add((m, attr.callbackOrder));
+            }
+            return found;
+        }
+
+        static List<string> ExecuteOrdered(List<OrderedEntry> entries)
+        {
+            entries.Sort(CompareEntries);
+            var invoked = new List<string>(entries.Count);
+            foreach (var entry in entries)
+            {
+                entry.Invoke();
+                invoked.Add(entry.Name);
+            }
+            return invoked;
+        }
     }
 }

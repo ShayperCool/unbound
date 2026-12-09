@@ -1967,7 +1967,7 @@ namespace Unbound.Runtime
         {
             if (ProjectInfo.IsAndroidPlayer)
             {
-                AndroidJniNative.IssuePluginEvent(callback, eventId);
+                AndroidBridge.IssuePluginEvent(callback, eventId);
                 return;
             }
             U8(PluginOp);
@@ -1982,7 +1982,7 @@ namespace Unbound.Runtime
         {
             if (ProjectInfo.IsAndroidPlayer)
             {
-                AndroidJniNative.IssuePluginEventAndData(callback, eventId, data);
+                AndroidBridge.IssuePluginEventAndData(callback, eventId, data);
                 return;
             }
             U8(PluginOp);

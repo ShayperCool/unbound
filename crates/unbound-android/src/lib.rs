@@ -126,6 +126,24 @@ mod app_loop {
                     return;
                 }
             };
+            if let Some(renderer) = &mut self.renderer {
+                match renderer.recreate_surface(window.clone()) {
+                    Ok(()) => {
+                        crate::android_log_info(
+                            "Unbound: recreated Android surface after resume (preserved GPU device)",
+                        );
+                        self.window = Some(window.clone());
+                        window.request_redraw();
+                        return;
+                    }
+                    Err(err) => {
+                        crate::android_log_error(&format!(
+                            "Unbound: surface recreation failed ({err:#}); rebuilding renderer"
+                        ));
+                        self.renderer = None;
+                    }
+                }
+            }
             match AndroidRenderer::new(window.clone(), &self.manifest) {
                 Ok(renderer) => {
                     crate::android_log_info(&format!(
@@ -135,7 +153,10 @@ mod app_loop {
                         renderer.backend()
                     ));
                     if !self.plugins_initialized {
-                        plugins::load_plugins(&self.manifest.native_plugins);
+                        plugins::load_plugins_with_preload(
+                            &self.manifest.preloaded_plugins,
+                            &self.manifest.native_plugins,
+                        );
                         plugins::notify_device_initialized();
                         self.plugins_initialized = true;
                     }
@@ -175,7 +196,9 @@ mod app_loop {
 
         fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
             crate::android_log_info("Unbound: Android surface suspended");
-            self.renderer = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.suspend_surface();
+            }
             self.window = None;
         }
 
@@ -203,14 +226,9 @@ mod app_loop {
                     event_loop.exit();
                 }
                 WindowEvent::RedrawRequested => {
-                    for msg in jni_bridge::drain_unity_messages() {
-                        crate::android_log_info(&format!(
-                            "Unbound: UnitySendMessage({}.{}, {:?})",
-                            msg.game_object, msg.method, msg.message
-                        ));
-                        if let Some(managed) = &self.managed {
-                            managed.deliver_message(&msg.game_object, &msg.method, &msg.message);
-                        }
+                    jni_bridge::dispatch_pending_unity_messages();
+                    for ev in jni_bridge::drain_lifecycle_events() {
+                        crate::android_log_info(&format!("Unbound: lifecycle {ev:?}"));
                     }
                     let now = Instant::now();
                     let dt = now.duration_since(self.last_frame).as_secs_f32();

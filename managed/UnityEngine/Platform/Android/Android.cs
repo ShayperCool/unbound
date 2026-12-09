@@ -55,22 +55,22 @@ namespace UnityEngine.Android
     {
         public static void InvokeOnUIThread(Action action)
         {
-            if (!Unbound.Runtime.AndroidJniNative.Enabled || action == null) return;
+            if (!AndroidBridge.IsActive || action == null) return;
             using var activity = currentActivity;
             activity?.Call("runOnUiThread", new AndroidJavaRunnable(action));
         }
         public static void InvokeOnUnityMainThread(Action action)
         {
-            if (Unbound.Runtime.AndroidJniNative.Enabled) Unbound.Runtime.AndroidJniNative.EnqueueMainThread(action);
+            if (AndroidBridge.IsActive) AndroidBridge.EnqueueMainThread(action);
         }
-        internal static IntPtr UnityPlayerRaw => Unbound.Runtime.AndroidJniNative.Enabled ? Unbound.Runtime.AndroidJniNative.GetCurrentActivity() : IntPtr.Zero;
+        internal static IntPtr UnityPlayerRaw => AndroidBridge.IsActive ? AndroidBridge.GetCurrentActivity() : IntPtr.Zero;
         public static AndroidJavaObject currentContext => currentActivity;
         public static AndroidJavaObject currentActivity
         {
             get
             {
-                if (!Unbound.Runtime.AndroidJniNative.Enabled) return null;
-                IntPtr raw = Unbound.Runtime.AndroidJniNative.GetCurrentActivity();
+                if (!AndroidBridge.IsActive) return null;
+                IntPtr raw = AndroidBridge.GetCurrentActivity();
                 return raw == IntPtr.Zero ? null : new AndroidJavaObject(raw);
             }
         }

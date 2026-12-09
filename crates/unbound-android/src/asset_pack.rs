@@ -33,6 +33,9 @@ pub struct AndroidPackManifest {
     pub game_assemblies: Vec<PackedAssemblyEntry>,
     /// Native plugin library names (e.g. `libmyplugin.so`) packaged in `lib/<abi>/`.
     pub native_plugins: Vec<String>,
+    /// Native plugin library names marked `isPreloaded: 1` in `PluginImporter` `.meta`.
+    #[serde(default)]
+    pub preloaded_plugins: Vec<String>,
     /// Packed asset paths relative to `assets/unbound/`.
     pub assets: Vec<String>,
 }
@@ -81,6 +84,7 @@ impl Default for AndroidPackManifest {
             managed_facades: Vec::new(),
             game_assemblies: Vec::new(),
             native_plugins: Vec::new(),
+            preloaded_plugins: Vec::new(),
             assets: Vec::new(),
         }
     }

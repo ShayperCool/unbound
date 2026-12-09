@@ -88,7 +88,9 @@ struct GpuMesh {
 }
 
 pub struct AndroidRenderer {
-    surface: wgpu::Surface<'static>,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -297,7 +299,9 @@ impl AndroidRenderer {
 
         let [r, g, b, a] = manifest.clear_color;
         Ok(Self {
-            surface,
+            instance,
+            adapter,
+            surface: Some(surface),
             device,
             queue,
             config,
@@ -321,6 +325,44 @@ impl AndroidRenderer {
         })
     }
 
+    /// Drops the active `ANativeWindow`-backed `wgpu::Surface` on `onPause` / surface loss
+    /// while preserving `wgpu::Device`, `Queue`, and native plugin `VkDevice` handles.
+    pub fn suspend_surface(&mut self) {
+        if self.surface.is_some() {
+            plugins::notify_before_reset();
+            self.surface = None;
+        }
+    }
+
+    /// Recreates the `wgpu::Surface` after `onResume` (e.g. returning from a full-screen ad or
+    /// billing Activity) on the existing `wgpu::Instance` and `Device`.
+    pub fn recreate_surface(&mut self, window: Arc<Window>) -> Result<()> {
+        let surface = self
+            .instance
+            .create_surface(window.clone())
+            .context("recreating Android wgpu surface after resume")?;
+        let size = window.inner_size();
+        self.config.width = size.width.max(1);
+        self.config.height = size.height.max(1);
+        let caps = surface.get_capabilities(&self.adapter);
+        if !caps.formats.is_empty() && !caps.formats.contains(&self.config.format) {
+            self.config.format = caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| f.is_srgb())
+                .unwrap_or(caps.formats[0]);
+        }
+        if !caps.alpha_modes.is_empty() && !caps.alpha_modes.contains(&self.config.alpha_mode) {
+            self.config.alpha_mode = caps.alpha_modes[0];
+        }
+        surface.configure(&self.device, &self.config);
+        self.depth_view = create_depth_view(&self.device, self.config.width, self.config.height);
+        self.surface = Some(surface);
+        plugins::notify_after_reset();
+        Ok(())
+    }
+
     pub fn backend(&self) -> wgpu::Backend {
         self.backend
     }
@@ -342,16 +384,21 @@ impl AndroidRenderer {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
         self.depth_view = create_depth_view(&self.device, width, height);
     }
 
     pub fn render_frame(&mut self) -> Result<()> {
-        let output = match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else {
+            return Ok(());
+        };
+        let output = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
+                surface.configure(&self.device, &self.config);
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Timeout => {
@@ -574,6 +621,7 @@ fn preferred_backend_order(apis: &[String]) -> Vec<wgpu::Backends> {
 }
 
 fn expose_vulkan_handles(device: &wgpu::Device, queue: &wgpu::Queue) {
+    use ash::vk;
     use plugins::vulkan::UnityVulkanInstance;
     use wgpu::hal::api::Vulkan;
 
@@ -583,16 +631,116 @@ fn expose_vulkan_handles(device: &wgpu::Device, queue: &wgpu::Queue) {
     let Some(queue_hal) = (unsafe { queue.as_hal::<Vulkan>() }) else {
         return;
     };
+    let raw_device = hal.raw_device().clone();
+    let family = hal.queue_family_index();
+    let pipeline_cache =
+        unsafe { raw_device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
+            .unwrap_or_default();
+    let command_pool = unsafe {
+        raw_device.create_command_pool(
+            &vk::CommandPoolCreateInfo::default()
+                .queue_family_index(family)
+                .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+            None,
+        )
+    }
+    .unwrap_or_default();
+
     let shared = hal.shared_instance();
     let handles = UnityVulkanInstance {
-        pipeline_cache: ash::vk::PipelineCache::null(),
+        pipeline_cache,
         instance: shared.raw_instance().handle(),
         physical_device: hal.raw_physical_device(),
-        device: hal.raw_device().handle(),
+        device: raw_device.handle(),
         graphics_queue: queue_hal.as_raw(),
         get_instance_proc_addr: Some(shared.entry().static_fn().get_instance_proc_addr),
-        queue_family_index: hal.queue_family_index(),
+        queue_family_index: family,
         reserved: [0; 8],
     };
+    plugins::vulkan::attach_device(raw_device, command_pool, pipeline_cache);
     plugins::vulkan::provide(handles);
+}
+
+impl Drop for AndroidRenderer {
+    fn drop(&mut self) {
+        if self.backend == wgpu::Backend::Vulkan {
+            plugins::vulkan::detach_device();
+        }
+    }
+}
+
+/// Registers a `wgpu::Texture` with the Android `IUnityGraphicsVulkan` bridge so native render
+/// plugins can inspect and barrier its underlying `VkImage` via `AccessTexture` / `AccessTextureByID`.
+pub fn register_vulkan_texture(
+    texture_id: u32,
+    texture: &wgpu::Texture,
+    native_ptr: *mut std::ffi::c_void,
+) {
+    use ash::vk;
+    use wgpu::hal::api::Vulkan;
+
+    let Some(hal) = (unsafe { texture.as_hal::<Vulkan>() }) else {
+        return;
+    };
+    let size = texture.size();
+    let format = match texture.format() {
+        wgpu::TextureFormat::Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
+        wgpu::TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        wgpu::TextureFormat::Bgra8UnormSrgb => vk::Format::B8G8R8A8_SRGB,
+        wgpu::TextureFormat::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+        wgpu::TextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        wgpu::TextureFormat::Depth24Plus | wgpu::TextureFormat::Depth32Float => {
+            vk::Format::D32_SFLOAT
+        }
+        wgpu::TextureFormat::Depth24PlusStencil8 => vk::Format::D24_UNORM_S8_UINT,
+        _ => vk::Format::R8G8B8A8_UNORM,
+    };
+    let aspect = match texture.format() {
+        wgpu::TextureFormat::Depth24Plus | wgpu::TextureFormat::Depth32Float => {
+            vk::ImageAspectFlags::DEPTH
+        }
+        wgpu::TextureFormat::Depth24PlusStencil8 => {
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        }
+        _ => vk::ImageAspectFlags::COLOR,
+    };
+    let image_type = match texture.dimension() {
+        wgpu::TextureDimension::D1 => vk::ImageType::TYPE_1D,
+        wgpu::TextureDimension::D2 => vk::ImageType::TYPE_2D,
+        wgpu::TextureDimension::D3 => vk::ImageType::TYPE_3D,
+    };
+    let samples = vk::SampleCountFlags::from_raw(texture.sample_count().max(1));
+    let raw_image = unsafe { hal.raw_handle() };
+    plugins::register_native_texture_ptr(texture_id as u64, native_ptr);
+    plugins::vulkan::register_texture(
+        native_ptr as usize,
+        texture_id,
+        plugins::vulkan::RegisteredVulkanImage {
+            image: raw_image,
+            resting_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            aspect,
+            usage: vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            format,
+            extent: vk::Extent3D {
+                width: size.width,
+                height: size.height,
+                depth: if texture.dimension() == wgpu::TextureDimension::D3 {
+                    size.depth_or_array_layers
+                } else {
+                    1
+                },
+            },
+            image_type,
+            samples,
+            layers: if texture.dimension() == wgpu::TextureDimension::D3 {
+                1
+            } else {
+                size.depth_or_array_layers as i32
+            },
+            mip_count: texture.mip_level_count() as i32,
+        },
+    );
 }

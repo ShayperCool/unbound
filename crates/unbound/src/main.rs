@@ -1,5 +1,6 @@
 //! `unbound`: run a Unity project from its sources.
 mod build_android;
+mod build_android_gradle;
 mod commands;
 mod declarations;
 mod doctor;
@@ -343,6 +344,18 @@ enum BuildCommand {
         /// Also export a standard Android Gradle project into this directory.
         #[arg(long)]
         export_gradle: Option<PathBuf>,
+        /// Force Gradle build mode (also auto-enabled for .aar, .androidlib, EDM4U, google-services.json, or Gradle templates).
+        #[arg(long)]
+        gradle: bool,
+        /// Build a signed Android App Bundle (.aab) via Gradle (also auto-detected from `--out *.aab`).
+        #[arg(long)]
+        aab: bool,
+        /// Discover and run Editor build callbacks (`IPreprocessBuildWithReport`, `IPostGenerateGradleAndroidProject`, `IPostprocessBuildWithReport`). Auto-enabled when Editor scripts implement them.
+        #[arg(long, conflicts_with = "no_build_callbacks")]
+        run_build_callbacks: bool,
+        /// Disable Editor build callbacks even if Editor scripts implement them.
+        #[arg(long)]
+        no_build_callbacks: bool,
         /// Keystore file for signing (auto-generates a debug keystore if omitted).
         #[arg(long)]
         keystore: Option<PathBuf>,
@@ -549,6 +562,10 @@ fn main() -> anyhow::Result<()> {
                 package_name,
                 skip_scripts,
                 export_gradle,
+                gradle,
+                aab,
+                run_build_callbacks,
+                no_build_callbacks,
                 keystore,
                 keystore_pass,
                 key_alias,
@@ -563,6 +580,10 @@ fn main() -> anyhow::Result<()> {
                 package_name,
                 skip_scripts,
                 export_gradle,
+                gradle,
+                aab,
+                run_build_callbacks,
+                no_build_callbacks,
                 keystore,
                 keystore_pass,
                 key_alias,

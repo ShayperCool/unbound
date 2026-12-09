@@ -206,8 +206,8 @@ public static unsafe class AndroidEntry
                 string.IsNullOrEmpty(cfg.GraphicsDevice) ? "Vulkan" : cfg.GraphicsDevice,
                 "Direct");
 
-            // Enable real JNI P/Invoke bridge into libunbound.so's live JavaVM*.
-            AndroidJniNative.EnableBridge();
+            // Enable real JNI P/Invoke bridge + proxy & UnitySendMessage callbacks into libunbound.so.
+            AndroidBridge.EnsureInitialized();
 
             Time.SetFixedDeltaTime(0.02f);
             Screen.SetInitialSize(Math.Max(cfg.ScreenWidth, 1), Math.Max(cfg.ScreenHeight, 1));
@@ -239,7 +239,7 @@ public static unsafe class AndroidEntry
             PlayerLoopDriver.Boot(cfg.FirstScene);
 
             s_Initialized = true;
-            LogInfo($"Unbound.AndroidHost: initialized ({cfg.ProductName}, assemblies={gameAssemblies.Count}, scene='{cfg.FirstScene}', jni={AndroidJniNative.Enabled})");
+            LogInfo($"Unbound.AndroidHost: initialized ({cfg.ProductName}, assemblies={gameAssemblies.Count}, scene='{cfg.FirstScene}', jni={AndroidBridge.IsActive})");
             return 0;
         }
         catch (Exception e)
@@ -256,7 +256,7 @@ public static unsafe class AndroidEntry
         if (!s_Initialized) return 0;
         try
         {
-            AndroidJniNative.DrainMainThreadActions();
+            AndroidBridge.DrainMainThreadActions();
 
             double dt = deltaTime > 0f && float.IsFinite(deltaTime) ? Math.Min(deltaTime, 0.25) : 1.0 / 60.0;
             fixed (byte* keysPtr = s_EmptyKeys)
