@@ -6026,10 +6026,22 @@ impl UnityRenderer {
                         {
                             self.state.camera = Some((view, projection, clip_planes));
                         }
-                        self.state.overlay = flags & commands::camera::OVERLAY != 0;
-                        self.state.invert_culling = flags & commands::camera::INVERT_CULLING != 0;
-                        self.state.wireframe = flags & commands::camera::WIREFRAME != 0;
-                        self.state.point_mode = flags & commands::camera::POINT_MODE != 0;
+                        let new_overlay = flags & commands::camera::OVERLAY != 0;
+                        let new_invert_culling = flags & commands::camera::INVERT_CULLING != 0;
+                        let new_wireframe = flags & commands::camera::WIREFRAME != 0;
+                        let new_point_mode = flags & commands::camera::POINT_MODE != 0;
+                        if new_overlay != self.state.overlay
+                            || new_invert_culling != self.state.invert_culling
+                            || new_wireframe != self.state.wireframe
+                            || new_point_mode != self.state.point_mode
+                        {
+                            self.state_override_gen = self.state_override_gen.wrapping_add(1);
+                            self.srp_cache = None;
+                        }
+                        self.state.overlay = new_overlay;
+                        self.state.invert_culling = new_invert_culling;
+                        self.state.wireframe = new_wireframe;
+                        self.state.point_mode = new_point_mode;
                         self.state.no_srgb_write = flags & commands::camera::NO_SRGB_WRITE != 0;
                         self.state.gamma_framebuffer_srgb =
                             flags & commands::camera::GAMMA_FRAMEBUFFER_SRGB != 0;
@@ -7880,10 +7892,12 @@ impl UnityRenderer {
                 continue;
             };
             // A hardware GPU instanced batch of a pass without a compatible `INSTANCING_ON`
-            // variant (or with unsupported instancing fields) falls back to per-instance replay.
+            // variant (or with unsupported instancing fields / insufficient array length) falls
+            // back to per-instance replay.
             if mode == InstancingMode::GpuBatch {
-                let inst_flags = instanced_batch.map_or(0, |(inst, _)| inst.flags);
-                if errored || !self.compiled.gpu_instanced(id, inst_flags) {
+                let (inst_flags, inst_count) =
+                    instanced_batch.map_or((0, 0), |(inst, _)| (inst.flags, inst.count));
+                if errored || !self.compiled.gpu_instanced(id, inst_flags, inst_count) {
                     *gpu_batch_fallback = true;
                     self.pass_indices_scratch = pass_indices;
                     return None;
@@ -8063,7 +8077,9 @@ impl UnityRenderer {
                 None
             };
             // The copies of textures it draws into and the conversions this pass reads run right
-            // before it, after the grabs before it.
+            // before it, after the grabs before it. Record whether any pre-work was queued before
+            // draining so `srp_cache` never skips feedback copies or conversions on later draws.
+            let had_pre_work = !self.pre_copies.is_empty() || !self.pre_draw.is_empty();
             for copy in self.pre_copies.drain(..) {
                 planned.push(Planned::Grab(copy));
             }
@@ -8275,9 +8291,8 @@ impl UnityRenderer {
                 && pass_indices.len() == 1
                 && !errored
                 && reads == 0
+                && !had_pre_work
                 && self.depth_reads.is_empty()
-                && self.pre_draw.is_empty()
-                && self.pre_copies.is_empty()
                 && let Some(cached_block) = self
                     .materials
                     .get(&draw.material)

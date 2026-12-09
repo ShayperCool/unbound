@@ -3949,6 +3949,21 @@ fn expand_instancing_struct_array(
             u.stride = *stride;
             out.push(u);
             expanded = true;
+        } else {
+            // Preserve unsupported struct-array members (nested arrays/structs) as a 0x0 sentinel
+            // so `GpuInstancingLayout` detects them and falls back to per-instance replay rather
+            // than silently dropping the field.
+            out.push(Uniform {
+                name: fname.clone(),
+                offset: offset + field.offset,
+                scalar: Scalar::Float,
+                rows: 0,
+                columns: 0,
+                count: count.get(),
+                stride: *stride,
+                unread: false,
+            });
+            expanded = true;
         }
     }
     expanded

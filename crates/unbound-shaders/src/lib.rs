@@ -41,7 +41,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 87;
+pub const FORMAT_VERSION: u32 = 88;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -789,6 +789,42 @@ fn find_matching_brace(bytes: &[u8], open: usize) -> Option<usize> {
     let mut i = open;
     while i < bytes.len() {
         match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
             b'{' => depth += 1,
             b'}' => {
                 depth = depth.checked_sub(1)?;
@@ -4707,6 +4743,9 @@ float4 frag(V i) : SV_Target { return i.c; }
     static uint unity_InstanceID;
     cbuffer UnityDrawCallInfo { int unity_BaseInstanceID; int unity_InstanceCount; };
     cbuffer UnityInstancing_PerDraw1 {
+        // { brace inside line comment }
+        /* { brace inside block comment } */
+        #line 42 "/tmp/{braced}/UnityInstancing.hlsl"
         struct _type_PerDraw1 {
         } unity_Builtins1Array[UNITY_INSTANCED_ARRAY_SIZE];
     };

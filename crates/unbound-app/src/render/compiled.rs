@@ -401,6 +401,7 @@ struct GpuInstancingLayout {
     base_instance_id_offset: Option<u32>,
     instance_count_offset: Option<u32>,
     fields: Vec<GpuInstancingField>,
+    max_count: u32,
     has_object_to_world: bool,
     has_terrain_patch_data: bool,
     has_unsupported_field: bool,
@@ -411,8 +412,8 @@ impl GpuInstancingLayout {
         name == "UnityDrawCallInfo" || name.starts_with("UnityInstancing_")
     }
 
-    fn supported_for(&self, flags: u8) -> bool {
-        if self.has_unsupported_field {
+    fn supported_for(&self, flags: u8, count: u32) -> bool {
+        if self.has_unsupported_field || count == 0 || count > self.max_count {
             return false;
         }
         if flags & unbound_runtime::render_commands::INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA != 0 {
@@ -423,7 +424,10 @@ impl GpuInstancingLayout {
     }
 
     fn of(program: &Compiled) -> Self {
-        let mut layout = Self::default();
+        let mut layout = Self {
+            max_count: u32::MAX,
+            ..Self::default()
+        };
         let inst_blocks: Vec<(u32, u32)> = program
             .blocks
             .iter()
@@ -451,43 +455,73 @@ impl GpuInstancingLayout {
             if !in_inst {
                 continue;
             }
-            let kind = match u.name.as_str() {
+            if u.rows == 0 || u.columns == 0 {
+                layout.has_unsupported_field = true;
+                continue;
+            }
+            let (kind, expected_dims): (GpuInstancingFieldKind, Option<(u32, u32)>) = match u
+                .name
+                .as_str()
+            {
                 "unity_ObjectToWorldArray" => {
                     layout.has_object_to_world = true;
-                    GpuInstancingFieldKind::ObjectToWorld
+                    (GpuInstancingFieldKind::ObjectToWorld, Some((4, 4)))
                 }
-                "unity_WorldToObjectArray" => GpuInstancingFieldKind::WorldToObject,
-                "unity_LightmapSTArray" => GpuInstancingFieldKind::LightmapST,
-                "unity_LightmapIndexArray" => GpuInstancingFieldKind::LightmapIndex,
-                "unity_DynamicLightmapSTArray" => GpuInstancingFieldKind::DynamicLightmapST,
-                "unity_LODFadeArray" => GpuInstancingFieldKind::LodFade,
-                "unity_RenderingLayerArray" => GpuInstancingFieldKind::RenderingLayer,
-                "unity_SHArArray" => GpuInstancingFieldKind::ShAr,
-                "unity_SHAgArray" => GpuInstancingFieldKind::ShAg,
-                "unity_SHAbArray" => GpuInstancingFieldKind::ShAb,
-                "unity_SHBrArray" => GpuInstancingFieldKind::ShBr,
-                "unity_SHBgArray" => GpuInstancingFieldKind::ShBg,
-                "unity_SHBbArray" => GpuInstancingFieldKind::ShBb,
-                "unity_SHCArray" => GpuInstancingFieldKind::ShC,
-                "unity_ProbesOcclusionArray" => GpuInstancingFieldKind::ProbesOcclusion,
-                "unity_PrevObjectToWorldArray" => GpuInstancingFieldKind::PrevObjectToWorld,
-                "unity_PrevWorldToObjectArray" => GpuInstancingFieldKind::PrevWorldToObject,
+                "unity_WorldToObjectArray" => (GpuInstancingFieldKind::WorldToObject, Some((4, 4))),
+                "unity_LightmapSTArray" => (GpuInstancingFieldKind::LightmapST, Some((4, 1))),
+                "unity_LightmapIndexArray" => (GpuInstancingFieldKind::LightmapIndex, Some((4, 1))),
+                "unity_DynamicLightmapSTArray" => {
+                    (GpuInstancingFieldKind::DynamicLightmapST, Some((4, 1)))
+                }
+                "unity_LODFadeArray" => (GpuInstancingFieldKind::LodFade, Some((2, 1))),
+                "unity_RenderingLayerArray" => {
+                    (GpuInstancingFieldKind::RenderingLayer, Some((1, 1)))
+                }
+                "unity_SHArArray" => (GpuInstancingFieldKind::ShAr, Some((4, 1))),
+                "unity_SHAgArray" => (GpuInstancingFieldKind::ShAg, Some((4, 1))),
+                "unity_SHAbArray" => (GpuInstancingFieldKind::ShAb, Some((4, 1))),
+                "unity_SHBrArray" => (GpuInstancingFieldKind::ShBr, Some((4, 1))),
+                "unity_SHBgArray" => (GpuInstancingFieldKind::ShBg, Some((4, 1))),
+                "unity_SHBbArray" => (GpuInstancingFieldKind::ShBb, Some((4, 1))),
+                "unity_SHCArray" => (GpuInstancingFieldKind::ShC, Some((4, 1))),
+                "unity_ProbesOcclusionArray" => {
+                    (GpuInstancingFieldKind::ProbesOcclusion, Some((4, 1)))
+                }
+                "unity_PrevObjectToWorldArray" => {
+                    (GpuInstancingFieldKind::PrevObjectToWorld, Some((4, 4)))
+                }
+                "unity_PrevWorldToObjectArray" => {
+                    (GpuInstancingFieldKind::PrevWorldToObject, Some((4, 4)))
+                }
                 "_TerrainPatchInstanceData" => {
                     layout.has_terrain_patch_data = true;
-                    GpuInstancingFieldKind::TerrainPatchInstanceData
+                    (
+                        GpuInstancingFieldKind::TerrainPatchInstanceData,
+                        Some((4, 1)),
+                    )
                 }
                 "unity_RendererBounds_MinArray" | "unity_RendererBounds_MaxArray" => {
                     layout.has_unsupported_field = true;
                     continue;
                 }
-                _ => GpuInstancingFieldKind::CustomProp(idx),
+                _ => (GpuInstancingFieldKind::CustomProp(idx), None),
             };
+            if let Some((er, ec)) = expected_dims
+                && (u.rows != er || u.columns != ec)
+            {
+                layout.has_unsupported_field = true;
+                continue;
+            }
+            layout.max_count = layout.max_count.min(u.count);
             layout.fields.push(GpuInstancingField {
                 offset: u.offset,
                 stride: u.stride,
                 count: u.count,
                 kind,
             });
+        }
+        if layout.fields.is_empty() {
+            layout.max_count = 0;
         }
         layout
     }
@@ -1951,12 +1985,12 @@ impl CompiledPrograms {
         self.programs[id as usize].dots.instanced()
     }
 
-    /// Whether a program reads hardware GPU instancing arrays compatible with `flags` and has
-    /// all used instancing fields supported by [`Self::write_instanced_batch`].
-    pub fn gpu_instanced(&self, id: u32, flags: u8) -> bool {
+    /// Whether a program reads hardware GPU instancing arrays compatible with `flags` and
+    /// `count`, and has all used instancing fields supported by [`Self::write_instanced_batch`].
+    pub fn gpu_instanced(&self, id: u32, flags: u8, count: u32) -> bool {
         self.programs[id as usize]
             .gpu_instancing
-            .supported_for(flags)
+            .supported_for(flags, count)
     }
 
     /// Writes a hardware GPU instanced batch's per-instance matrices, optional per-instance
@@ -3225,6 +3259,16 @@ fn draw_vec4_or(values: &DrawValues, name: PropName, default: [f32; 4]) -> [f32;
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn write_checked<W: ByteWriter + ?Sized>(out: &mut W, dst: usize, bytes: &[u8]) {
+    if dst
+        .checked_add(bytes.len())
+        .is_some_and(|end| end <= out.byte_len())
+    {
+        out.write_at(dst, bytes);
+    }
+}
+
 fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
     program: &Compiled,
     plan: &[Source],
@@ -3244,12 +3288,12 @@ fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
     if let Some(off) = layout.base_instance_id_offset
         && let Some(dst) = map(off)
     {
-        out.write_at(dst, &0i32.to_le_bytes());
+        write_checked(out, dst, &0i32.to_le_bytes());
     }
     if let Some(off) = layout.instance_count_offset
         && let Some(dst) = map(off)
     {
-        out.write_at(dst, &(batch.count as i32).to_le_bytes());
+        write_checked(out, dst, &(batch.count as i32).to_le_bytes());
     }
     let count = batch.count as usize;
     let models_end = count.saturating_mul(16);
@@ -3277,7 +3321,7 @@ fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
             GpuInstancingFieldKind::ObjectToWorld | GpuInstancingFieldKind::PrevObjectToWorld => {
                 for i in 0..n {
                     let m = &floats[i * 16..(i + 1) * 16];
-                    out.write_at(base_dst + i * stride, bytemuck::cast_slice(m));
+                    write_checked(out, base_dst + i * stride, bytemuck::cast_slice(m));
                 }
             }
             GpuInstancingFieldKind::WorldToObject | GpuInstancingFieldKind::PrevWorldToObject => {
@@ -3285,20 +3329,20 @@ fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
                     let mut m = [0.0f32; 16];
                     m.copy_from_slice(&floats[i * 16..(i + 1) * 16]);
                     let inv = inverse(&m);
-                    out.write_at(base_dst + i * stride, bytemuck::cast_slice(&inv));
+                    write_checked(out, base_dst + i * stride, bytemuck::cast_slice(&inv));
                 }
             }
             GpuInstancingFieldKind::LightmapST => {
                 if has_lm && floats.len() >= lm_start + n * 4 {
                     for i in 0..n {
                         let st = &floats[lm_start + i * 4..lm_start + (i + 1) * 4];
-                        out.write_at(base_dst + i * stride, bytemuck::cast_slice(st));
+                        write_checked(out, base_dst + i * stride, bytemuck::cast_slice(st));
                     }
                 } else {
                     let st = draw_vec4_or(values, names.lightmap_st, [1.0, 1.0, 0.0, 0.0]);
                     let bytes = bytemuck::cast_slice(&st);
                     for i in 0..n {
-                        out.write_at(base_dst + i * stride, bytes);
+                        write_checked(out, base_dst + i * stride, bytes);
                     }
                 }
             }
@@ -3306,27 +3350,27 @@ fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
                 let zero = [0.0f32; 4];
                 let bytes = bytemuck::cast_slice(&zero);
                 for i in 0..n {
-                    out.write_at(base_dst + i * stride, bytes);
+                    write_checked(out, base_dst + i * stride, bytes);
                 }
             }
             GpuInstancingFieldKind::DynamicLightmapST => {
                 let st = draw_vec4_or(values, names.dynamic_lightmap_st, [1.0, 1.0, 0.0, 0.0]);
                 let bytes = bytemuck::cast_slice(&st);
                 for i in 0..n {
-                    out.write_at(base_dst + i * stride, bytes);
+                    write_checked(out, base_dst + i * stride, bytes);
                 }
             }
             GpuInstancingFieldKind::LodFade => {
                 if has_lod && floats.len() >= lod_start + n * 2 {
                     for i in 0..n {
                         let fade = &floats[lod_start + i * 2..lod_start + (i + 1) * 2];
-                        out.write_at(base_dst + i * stride, bytemuck::cast_slice(fade));
+                        write_checked(out, base_dst + i * stride, bytemuck::cast_slice(fade));
                     }
                 } else {
                     let fade = draw_vec4_or(values, names.lod_fade, [1.0, 1.0, 0.0, 0.0]);
                     let bytes = bytemuck::cast_slice(&fade[..2]);
                     for i in 0..n {
-                        out.write_at(base_dst + i * stride, bytes);
+                        write_checked(out, base_dst + i * stride, bytes);
                     }
                 }
             }
@@ -3338,7 +3382,7 @@ fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
                 };
                 let bytes = rl.to_le_bytes();
                 for i in 0..n {
-                    out.write_at(base_dst + i * stride, &bytes);
+                    write_checked(out, base_dst + i * stride, &bytes);
                 }
             }
             GpuInstancingFieldKind::ShAr
@@ -3363,14 +3407,14 @@ fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
                 let v = draw_vec4_or(values, prop, def);
                 let bytes = bytemuck::cast_slice(&v);
                 for i in 0..n {
-                    out.write_at(base_dst + i * stride, bytes);
+                    write_checked(out, base_dst + i * stride, bytes);
                 }
             }
             GpuInstancingFieldKind::TerrainPatchInstanceData => {
                 if has_tp && floats.len() >= tp_start + n * 4 {
                     for i in 0..n {
                         let tp = &floats[tp_start + i * 4..tp_start + (i + 1) * 4];
-                        out.write_at(base_dst + i * stride, bytemuck::cast_slice(tp));
+                        write_checked(out, base_dst + i * stride, bytemuck::cast_slice(tp));
                     }
                 }
             }
@@ -7799,9 +7843,30 @@ mod tests {
         };
 
         let layout = GpuInstancingLayout::of(&program);
-        assert!(layout.supported_for(0));
-        assert!(layout.supported_for(INSTANCED_BATCH_HAS_LIGHTMAP_ST));
-        assert!(layout.supported_for(INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA));
+        assert!(layout.supported_for(0, 4));
+        assert!(!layout.supported_for(0, 5));
+        assert!(!layout.supported_for(0, 0));
+        assert!(layout.supported_for(INSTANCED_BATCH_HAS_LIGHTMAP_ST, 4));
+        assert!(layout.supported_for(INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA, 4));
+
+        // Dimension mismatch on a builtin instancing array must reject hardware batching.
+        let mut bad_dim_program = program.clone();
+        bad_dim_program.uniforms[4].rows = 1;
+        assert!(!GpuInstancingLayout::of(&bad_dim_program).supported_for(0, 2));
+
+        // 0x0 unsupported field sentinel from fit.rs must reject hardware batching.
+        let mut unsupported_sentinel = program.clone();
+        unsupported_sentinel.uniforms.push(Uniform {
+            name: "_NestedStructProp".into(),
+            offset: 672,
+            scalar: Scalar::Float,
+            rows: 0,
+            columns: 0,
+            count: 4,
+            stride: 16,
+            unread: false,
+        });
+        assert!(!GpuInstancingLayout::of(&unsupported_sentinel).supported_for(0, 2));
 
         let plan: Vec<Source> = program
             .uniforms
