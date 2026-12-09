@@ -1948,7 +1948,7 @@ namespace UnityEngine
             m_StreamVertexCount = streaming ? vertexCount : -1;
             m_StreamIndexCount = streaming ? indexCount : -1;
             m_Dirty = true;
-            s_AnyVersion++;
+            if (m_UsedByMeshFilter) s_AnyVersion++;
         }
 
         /// <summary>Writes UI Toolkit panel geometry (positions, colors, 8 UV4 channels, and one
@@ -2042,7 +2042,7 @@ namespace UnityEngine
             m_PositionsVersion++;
             m_IndicesVersion++;
             m_Dirty = true;
-            s_AnyVersion++;
+            if (m_UsedByMeshFilter) s_AnyVersion++;
             m_GraphicsBuffersDirty = true;
             m_GraphicsVerticesDirty = true;
             m_GraphicsDirtyIndices = true;

@@ -230,6 +230,7 @@ namespace UnityEngine
             if (m_Attached) return;
             m_Attached = true;
             s_Live++;
+            Renderer.s_AnyStateVersion++;
             if (m_GameObject != null && m_GameObject.GetComponent<MeshRenderer>() is { m_NativeRenderSlot: >= 0 } mr)
                 RenderWorldNative.UpdateRendererMeta(mr);
         }
@@ -240,6 +241,7 @@ namespace UnityEngine
             {
                 m_Attached = false;
                 s_Live--;
+                Renderer.s_AnyStateVersion++;
             }
             if (m_GameObject != null && m_GameObject.GetComponent<MeshRenderer>() is { m_NativeRenderSlot: >= 0 } mr)
                 RenderWorldNative.UpdateRendererMeta(mr);

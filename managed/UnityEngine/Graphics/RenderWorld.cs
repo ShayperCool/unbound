@@ -1015,15 +1015,15 @@ namespace Unbound.Runtime
             EnsureCapacity(ref s_GpuDrivenNewScratch, Math.Max(totalSlots, 64));
             EnsureCapacity(ref s_ProbeAnchorScratch, Math.Max(totalSlots, 64));
 
-            NativeSrpCullParams p = parameters;
             NativeCullCounts counts = default;
+            fixed (NativeSrpCullParams* p = &parameters)
             fixed (uint* visPtr = s_VisibleScratch)
             fixed (uint* newPtr = s_NewlyVisibleScratch)
             fixed (uint* gpuPtr = s_GpuDrivenNewScratch)
             fixed (uint* ancPtr = s_ProbeAnchorScratch)
             {
                 api->CullCameraSrp(
-                    &p,
+                    p,
                     visPtr, (uint)s_VisibleScratch.Length,
                     newPtr, (uint)s_NewlyVisibleScratch.Length,
                     gpuPtr, (uint)s_GpuDrivenNewScratch.Length,
@@ -1054,13 +1054,13 @@ namespace Unbound.Runtime
             EnsureCapacity(ref s_VisibleScratch, Math.Max(totalSlots, 64));
             EnsureCapacity(ref s_NewlyVisibleScratch, Math.Max(totalSlots, 64));
 
-            NativeBuiltinCullParams p = parameters;
             NativeCullCounts counts = default;
+            fixed (NativeBuiltinCullParams* p = &parameters)
             fixed (uint* visPtr = s_VisibleScratch)
             fixed (uint* newPtr = s_NewlyVisibleScratch)
             {
                 api->CullCameraBuiltin(
-                    &p,
+                    p,
                     visPtr, (uint)s_VisibleScratch.Length,
                     newPtr, (uint)s_NewlyVisibleScratch.Length,
                     &counts);
@@ -1087,13 +1087,13 @@ namespace Unbound.Runtime
             EnsureCapacity(ref s_VisibleScratch, Math.Max(totalSlots, 64));
             EnsureCapacity(ref s_NewlyVisibleScratch, Math.Max(totalSlots, 64));
 
-            NativeShadowSplitCullParams p = parameters;
             NativeCullCounts counts = default;
+            fixed (NativeShadowSplitCullParams* p = &parameters)
             fixed (uint* visPtr = s_VisibleScratch)
             fixed (uint* newPtr = s_NewlyVisibleScratch)
             {
                 api->CullShadowSplit(
-                    &p,
+                    p,
                     visPtr, (uint)s_VisibleScratch.Length,
                     newPtr, (uint)s_NewlyVisibleScratch.Length,
                     &counts);
@@ -1109,9 +1109,9 @@ namespace Unbound.Runtime
             var api = s_Api;
             if (api == null || api->ComputeShadowCasterBounds == null) return false;
             Transform.SyncJobs();
-            NativeShadowCasterBoundsParams p = parameters;
             Vector3 c = default, e = default;
-            if (api->ComputeShadowCasterBounds(&p, &c.x, &e.x) == 0) return false;
+            fixed (NativeShadowCasterBoundsParams* p = &parameters)
+                if (api->ComputeShadowCasterBounds(p, &c.x, &e.x) == 0) return false;
             bounds = new Bounds { center = c, extents = e };
             return true;
         }

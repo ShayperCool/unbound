@@ -432,6 +432,7 @@ namespace UnityEngine
                 mr.m_StaticBatchBakedLightmapST = cand.BakeLightmapUV;
                 mr.m_StaticBatched = true;
                 cand.Filter.m_Mesh = combined;
+                combined.m_UsedByMeshFilter = true;
                 mr.InvalidateCachedMeshFilter();
                 if (mr.m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(mr);
             }

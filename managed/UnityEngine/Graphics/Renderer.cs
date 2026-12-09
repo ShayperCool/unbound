@@ -1296,7 +1296,7 @@ namespace UnityEngine
         internal override Bounds GetLocalBounds()
         {
             // A TextMesh's generated text replaces a MeshFilter's mesh (see TextMesh).
-            if (TextMesh.Of(m_GameObject) is TextMesh text)
+            if (TextMesh.HasAnyLive && TextMesh.Of(m_GameObject) is TextMesh text)
                 return text.RenderMesh() is Mesh generated ? generated.bounds : default;
             if (UsesCombinedStaticMesh(out _))
                 return m_StaticBatchLocalBounds;
@@ -1306,18 +1306,21 @@ namespace UnityEngine
 
         internal override void CollectDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
         {
-            if (TextMesh.Of(m_GameObject) is TextMesh text)
+            if (TextMesh.HasAnyLive && TextMesh.Of(m_GameObject) is TextMesh text)
             {
                 var textMesh = text.RenderMesh();
                 if (textMesh == null) return;
-                FrameBuilder.AddMeshDraws(this, Streamed(textMesh), RenderMatrix, Color.white, camera, into);
+                FrameBuilder.AddMeshDraws(this, Streamed(textMesh), RenderMatrixFast, Color.white, camera, into);
                 return;
             }
+            if (FrameBuilder.HasActiveListFilter && HasNoPropertyBlocks && m_Materials.Length > 0
+                && FrameBuilder.ActiveListDropsAll(m_Materials))
+                return;
             if (UsesCombinedStaticMesh(out var combined))
             {
                 var streamed = Streamed(combined);
                 if (streamed == null) return;
-                var model = m_StaticBatchRoot != null ? m_StaticBatchRoot.localToWorldMatrix : Matrix4x4.identity;
+                var model = m_StaticBatchRoot != null ? m_StaticBatchRoot.LocalToWorldFast : Matrix4x4.identity;
                 if (ReferenceEquals(streamed, combined) && m_StaticBatchSubMeshCount > 0)
                 {
                     FrameBuilder.AddMeshDraws(this, streamed, model, Color.white, camera, into,
@@ -1332,12 +1335,12 @@ namespace UnityEngine
             if (mesh == null) return;
             var streamedMesh = Streamed(mesh);
             if (streamedMesh == null) return;
-            FrameBuilder.AddMeshDraws(this, streamedMesh, RenderMatrix, Color.white, camera, into);
+            FrameBuilder.AddMeshDraws(this, streamedMesh, RenderMatrixFast, Color.white, camera, into);
         }
 
         internal override int MapDrawSubmesh(int submeshIndex)
         {
-            if (TextMesh.Of(m_GameObject) != null) return submeshIndex;
+            if (TextMesh.HasAnyLive && TextMesh.Of(m_GameObject) != null) return submeshIndex;
             if (!UsesCombinedStaticMesh(out var combined) || m_StaticBatchSubMeshCount <= 0)
                 return submeshIndex;
             int local = Math.Clamp(submeshIndex, 0, m_StaticBatchSubMeshCount - 1);
@@ -1349,7 +1352,7 @@ namespace UnityEngine
 
         internal override Mesh DrawGeometry(out Matrix4x4 model)
         {
-            if (TextMesh.Of(m_GameObject) is TextMesh text)
+            if (TextMesh.HasAnyLive && TextMesh.Of(m_GameObject) is TextMesh text)
             {
                 model = RenderMatrix;
                 var textMesh = text.RenderMesh();
