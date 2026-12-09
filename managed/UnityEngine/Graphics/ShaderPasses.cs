@@ -325,6 +325,85 @@ namespace UnityEngine
             return result;
         }
 
+        static int s_NextPassKeywordsStamp;
+
+        /// <summary>Returns the cached pass-keywords stamp when up to date for the current
+        /// pipeline, LOD, and shader-pass generation, or 0 if not yet loaded or stale.</summary>
+        internal int CurrentPassKeywordsStamp =>
+            m_State.m_PassRelevantKeywordsLoaded
+            && m_State.m_PassRelevantKeywordsGen == Unbound.Runtime.ShaderPassInfo.s_Generation
+            && m_State.m_PassRelevantKeywordsLod == EffectiveLOD
+            && ReferenceEquals(m_State.m_PassRelevantKeywordsPipeline, s_GlobalRenderPipeline)
+                ? m_State.m_PassKeywordsStamp : 0;
+
+        /// <summary>Returns the set of local/multi-compile keyword names declared by pass
+        /// <paramref name="passIndex"/> of this shader's active SubShader, or null if the pass's
+        /// keyword declarations are unknown (so callers conservatively hash all material keywords).
+        /// Also outputs a monotonic stamp for zero-allocation caller caching.</summary>
+        internal HashSet<string> PassRelevantKeywords(int passIndex, out int stamp)
+        {
+            var pipeline = s_GlobalRenderPipeline;
+            int lod = EffectiveLOD;
+            if (!m_State.m_PassRelevantKeywordsLoaded
+                || m_State.m_PassRelevantKeywordsGen != Unbound.Runtime.ShaderPassInfo.s_Generation
+                || m_State.m_PassRelevantKeywordsLod != lod
+                || !ReferenceEquals(m_State.m_PassRelevantKeywordsPipeline, pipeline))
+            {
+                HashSet<string>[] table = null;
+                var decl = Unbound.Runtime.ShaderDeclarations.Of(this);
+                if (decl.SubShadersKnown)
+                {
+                    var active = ActiveSubShader(null, null);
+                    if (active == null && decl.SubShaders.Count > 0)
+                    {
+                        var first = decl.SubShaders[0];
+                        if (first.Lod == null
+                            && Unbound.Runtime.ShaderDeclarations.RunsUnder(
+                                Unbound.Runtime.ShaderDeclarations.Tag(first.Tags, "RenderPipeline"), pipeline))
+                            active = first;
+                    }
+                    if (active != null && active.KeywordSets.Count > 0)
+                    {
+                        var pi = PassInfo;
+                        bool aligned = pi == null || !pi.Found
+                            || ((string.IsNullOrEmpty(pi.DrawnShader) || pi.DrawnShader == SourceName)
+                                && pi.Passes.Count == active.KeywordSets.Count);
+                        if (aligned)
+                        {
+                            table = new HashSet<string>[active.KeywordSets.Count];
+                            for (int p = 0; p < active.KeywordSets.Count; p++)
+                            {
+                                var sets = active.KeywordSets[p];
+                                if (sets == null) continue;
+                                var kws = new HashSet<string>(StringComparer.Ordinal);
+                                for (int g = 0; g < sets.Length; g++)
+                                {
+                                    var group = sets[g];
+                                    if (group == null) continue;
+                                    for (int k = 0; k < group.Length; k++)
+                                    {
+                                        var name = group[k];
+                                        if (!string.IsNullOrEmpty(name) && name != "_" && name != "INSTANCING_ON")
+                                            kws.Add(name);
+                                    }
+                                }
+                                table[p] = kws;
+                            }
+                        }
+                    }
+                }
+                m_State.m_PassRelevantKeywords = table;
+                m_State.m_PassRelevantKeywordsLoaded = true;
+                m_State.m_PassRelevantKeywordsGen = Unbound.Runtime.ShaderPassInfo.s_Generation;
+                m_State.m_PassRelevantKeywordsLod = lod;
+                m_State.m_PassRelevantKeywordsPipeline = pipeline;
+                m_State.m_PassKeywordsStamp = ++s_NextPassKeywordsStamp;
+            }
+            stamp = m_State.m_PassKeywordsStamp;
+            var arr = m_State.m_PassRelevantKeywords;
+            return arr != null && (uint)passIndex < (uint)arr.Length ? arr[passIndex] : null;
+        }
+
         /// <summary>Whether a pass of the active SubShader declares GPU instancing
         /// (<c>#pragma multi_compile_instancing</c>, or a surface shader without <c>noinstancing</c>),
         /// for <paramref name="api"/> (matches the Unity 6000.0.71f1 Editor,

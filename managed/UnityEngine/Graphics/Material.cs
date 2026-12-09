@@ -255,6 +255,10 @@ namespace UnityEngine
             internal int m_VariantKeyVersion = -1;
             internal int m_VariantShaderId;
             internal ulong m_VariantKey;
+            internal int m_PassKeyVersion = -1;
+            internal int m_PassKeyStamp = -1;
+            internal int m_PassKey0 = -1, m_PassKey1 = -1, m_PassKey2 = -1;
+            internal ulong m_PassVal0, m_PassVal1, m_PassVal2;
         }
 
         static readonly int[] s_RenderStatePropIds =
@@ -284,15 +288,16 @@ namespace UnityEngine
         /// SRP Batcher SetPass grouping: identical for materials sharing the same shader, local
         /// keywords (ignoring <c>INSTANCING_ON</c>), and ShaderLab render-state properties.
         /// O(1) zero-allocation lookup when <see cref="m_Version"/> has not changed.</summary>
-        internal ulong SrpVariantKey(out int shaderId)
+        internal ulong SrpVariantKey(out int shaderId) => SrpVariantKeyForPass(-1, out shaderId);
+
+        /// <summary>Computes a zero-allocation cached SRP Batcher pipeline-variant hash for pass
+        /// <paramref name="passIndex"/> (or all keywords when <paramref name="passIndex"/> &lt; 0).
+        /// When the shader's active SubShader declares pass-specific keywords, only material keywords
+        /// declared by that pass are included, matching Unity's per-pass variant compilation.</summary>
+        internal ulong SrpVariantKeyForPass(int passIndex, out int shaderId)
         {
             var s = m_State;
             if (s.m_Parent != null) Inherit();
-            if (s.m_VariantKeyVersion == s.m_Version)
-            {
-                shaderId = s.m_VariantShaderId;
-                return s.m_VariantKey;
-            }
             var sh = s.m_Shader;
             shaderId = sh != null ? sh.GetInstanceID() : 0;
             if (shaderId == 0)
@@ -302,6 +307,51 @@ namespace UnityEngine
                 s.m_VariantKey = 0;
                 return 0;
             }
+            if (passIndex < 0)
+            {
+                if (s.m_VariantKeyVersion == s.m_Version)
+                {
+                    shaderId = s.m_VariantShaderId;
+                    return s.m_VariantKey;
+                }
+                ulong allKey = ComputeSrpVariantKeyCore(s, shaderId, null);
+                s.m_VariantKeyVersion = s.m_Version;
+                s.m_VariantShaderId = shaderId;
+                s.m_VariantKey = allKey;
+                return allKey;
+            }
+            int stamp = sh.CurrentPassKeywordsStamp;
+            if (stamp != 0 && s.m_PassKeyVersion == s.m_Version && s.m_PassKeyStamp == stamp)
+            {
+                if (s.m_PassKey0 == passIndex) return s.m_PassVal0;
+                if (s.m_PassKey1 == passIndex) return s.m_PassVal1;
+                if (s.m_PassKey2 == passIndex) return s.m_PassVal2;
+            }
+            var passKws = sh.PassRelevantKeywords(passIndex, out stamp);
+            ulong h = passKws == null ? SrpVariantKey(out shaderId) : ComputeSrpVariantKeyCore(s, shaderId, passKws);
+            if (s.m_PassKeyVersion != s.m_Version || s.m_PassKeyStamp != stamp)
+            {
+                s.m_PassKeyVersion = s.m_Version;
+                s.m_PassKeyStamp = stamp;
+                s.m_PassKey0 = passIndex;
+                s.m_PassVal0 = h;
+                s.m_PassKey1 = -1;
+                s.m_PassKey2 = -1;
+            }
+            else
+            {
+                s.m_PassKey2 = s.m_PassKey1;
+                s.m_PassVal2 = s.m_PassVal1;
+                s.m_PassKey1 = s.m_PassKey0;
+                s.m_PassVal1 = s.m_PassVal0;
+                s.m_PassKey0 = passIndex;
+                s.m_PassVal0 = h;
+            }
+            return h;
+        }
+
+        static ulong ComputeSrpVariantKeyCore(MaterialState s, int shaderId, HashSet<string> passKeywords)
+        {
             ulong h = 14695981039346656037UL;
             h = (h ^ (uint)shaderId) * 1099511628211UL;
             // Order-independent keyword hash (XOR + sum over per-keyword FNV-1a hashes).
@@ -311,6 +361,7 @@ namespace UnityEngine
             foreach (var kw in s.m_Keywords)
             {
                 if (kw == "INSTANCING_ON") continue;
+                if (passKeywords != null && !passKeywords.Contains(kw)) continue;
                 ulong kh = 14695981039346656037UL;
                 for (int i = 0; i < kw.Length; i++)
                     kh = (kh ^ kw[i]) * 1099511628211UL;
@@ -339,15 +390,10 @@ namespace UnityEngine
                 h = (h ^ (uint)id) * 1099511628211UL;
                 h = (h ^ bits) * 1099511628211UL;
             }
-            // Also distinguish materials with disabled passes or texture/buffer overrides that could
-            // change pass selection.
+            // Also distinguish materials with disabled passes that could change pass selection.
             if (s.m_DisabledPasses != null && s.m_DisabledPasses.Count > 0)
                 h = (h ^ (uint)s.m_DisabledPasses.Count) * 1099511628211UL;
-            if (h == 0) h = 1;
-            s.m_VariantKeyVersion = s.m_Version;
-            s.m_VariantShaderId = shaderId;
-            s.m_VariantKey = h;
-            return h;
+            return h == 0 ? 1UL : h;
         }
         readonly MaterialState m_State = new MaterialState();
 

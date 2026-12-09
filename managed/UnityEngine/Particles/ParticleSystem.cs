@@ -375,6 +375,7 @@ namespace UnityEngine
                 ps.ClearParticles();
                 if (ps.m_StopEmitting) ps.m_IsPlaying = false;
             }
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         /// <summary>The systems Clear empties: <see cref="Systems"/>, then every system linked by
@@ -706,6 +707,7 @@ namespace UnityEngine
                 return;
             }
             EmitParticles(count, 0f, m_Time, emitParams, hasOverrides, simulate: false);
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         [Obsolete("Emit with specific parameters is deprecated. Pass a ParticleSystem.EmitParams parameter instead, which allows you to override some/all of the emission properties", false)]
@@ -735,6 +737,7 @@ namespace UnityEngine
                 MaterializeAxisOfRotation();
                 particle.m_Flags &= ~(Particle.FlagHasLight | Particle.FlagOrphanTrail);
                 m_Particles[index] = particle;
+                Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
             }
         }
 
@@ -1683,6 +1686,7 @@ namespace UnityEngine
             if (CullingRenderer is ParticleSystemRenderer meshRenderer && meshRenderer.renderMode == ParticleSystemRenderMode.Mesh)
                 MaterializeAxisOfRotation();
             m_BoundsGeneration++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
             SubEmittersChanged();
             m_HasLastPosition = false;
             if (m_Main.playOnAwake && m_SubEmitterParent == null)
@@ -1784,6 +1788,7 @@ namespace UnityEngine
             m_HasBounds = true;
             m_BoundsFrozen = m_DrawPending = false;
             m_BoundsGeneration++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         internal void CullingFrameUpdate()

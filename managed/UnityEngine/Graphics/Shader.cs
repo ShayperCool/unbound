@@ -35,6 +35,12 @@ namespace UnityEngine
             internal int m_InstancingSupportGen = -1;
             internal int m_InstancingSupportLod = int.MinValue;
             internal string m_InstancingSupportPipeline;
+            internal HashSet<string>[] m_PassRelevantKeywords;
+            internal bool m_PassRelevantKeywordsLoaded;
+            internal int m_PassRelevantKeywordsGen = -1;
+            internal int m_PassRelevantKeywordsLod = int.MinValue;
+            internal string m_PassRelevantKeywordsPipeline;
+            internal int m_PassKeywordsStamp;
             internal string m_PassInfoPipeline;
             internal string m_PassInfoName;
             internal bool m_QueueFromSource;

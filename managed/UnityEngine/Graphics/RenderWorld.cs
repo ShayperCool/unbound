@@ -283,6 +283,17 @@ namespace Unbound.Runtime
 
         static RenderWorldApi* s_Api;
         static ulong* s_TransformEpochPtr;
+        static int s_DynamicSyncEpoch = 1;
+        static int s_SyncedDynamicEpoch = -1;
+        static int s_SyncedDynamicFrame = int.MinValue;
+        static ulong s_SyncedTransformEpoch;
+        static uint s_SyncedDynamicMask;
+        static bool s_SyncedUseCullingBounds;
+        static bool s_SyncedPrepare;
+        static bool s_InSyncDynamicRenderers;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void InvalidateDynamicSync() => s_DynamicSyncEpoch++;
 
         // Reusable scratch buffers for zero-allocation steady-state culling.
         static uint[] s_VisibleScratch = new uint[1024];
@@ -370,6 +381,8 @@ namespace Unbound.Runtime
             s_MeshBoundRenderers.Clear();
             s_GpuDrivenRenderers.Clear();
             s_LastMeshBoundsRevision = -1;
+            s_DynamicSyncEpoch++;
+            s_SyncedDynamicEpoch = -1;
             RenderRegistry.Renderers.MarkNativeDesynced();
             for (int i = 0; i < LODGroup.s_Live.Count; i++)
                 LODGroup.s_Live[i].m_NativeLodSlot = -1;
@@ -502,6 +515,7 @@ namespace Unbound.Runtime
             {
                 renderer.m_DynamicListIndex = s_DynamicRenderers.Count;
                 s_DynamicRenderers.Add(renderer);
+                s_DynamicSyncEpoch++;
             }
             else if (!staticBaked && renderer is MeshRenderer mr)
             {
@@ -666,6 +680,8 @@ namespace Unbound.Runtime
                 s_MeshBoundRenderers.RemoveAt(last);
                 renderer.m_MeshListIndex = -1;
             }
+            if (!s_InSyncDynamicRenderers && (dynamicBounds || renderer.m_NativeDynamicBounds))
+                s_DynamicSyncEpoch++;
             if (dynamicBounds != renderer.m_NativeDynamicBounds)
             {
                 renderer.m_NativeDynamicBounds = dynamicBounds;
@@ -880,24 +896,62 @@ namespace Unbound.Runtime
             var api = s_Api;
             if (api == null) return;
             SyncDirtyMeshBoundsIfNeeded();
-            for (int i = 0; i < s_DynamicRenderers.Count; i++)
+            if (s_DynamicRenderers.Count == 0 || cullingMask == 0) return;
+
+            int frame = Time.frameCount;
+            ulong tEpoch = s_TransformEpochPtr != null ? *s_TransformEpochPtr : 0UL;
+            uint maskToSync = cullingMask;
+            bool canReuse = s_TransformEpochPtr != null
+                && s_SyncedDynamicEpoch == s_DynamicSyncEpoch
+                && s_SyncedDynamicFrame == frame
+                && s_SyncedTransformEpoch == tEpoch
+                && s_SyncedUseCullingBounds == useCullingBounds
+                && (!prepare || s_SyncedPrepare);
+            if (canReuse)
             {
-                var r = s_DynamicRenderers[i];
-                if (r == null || r.m_Destroyed || r.m_NativeRenderSlot < 0) continue;
-                var go = r.m_GameObject;
-                if (go == null || !go.ActiveInHierarchyNoThrow || !r.m_Enabled || r.forceRenderingOff) continue;
-                if ((cullingMask & (1u << go.m_Layer)) == 0) continue;
-                bool nothingToDraw = r.NothingToDraw;
-                if (prepare && !nothingToDraw) r.PrepareCullingBounds();
-                var b = useCullingBounds ? r.CullingBounds : r.BoundsFast;
-                UpdateRendererWorldBounds(r, in b);
-                bool trusts = prepare ? FrameBuilder.Culler.TrustsBounds(r) : FrameBuilder.Culler.TrustsBoundsFast(r);
-                if (nothingToDraw != r.m_LastNativeNothingToDraw || trusts != r.m_LastNativeTrustsBounds)
+                maskToSync = cullingMask & ~s_SyncedDynamicMask;
+                if (maskToSync == 0) return;
+            }
+
+            s_InSyncDynamicRenderers = true;
+            try
+            {
+                for (int i = 0; i < s_DynamicRenderers.Count; i++)
                 {
-                    r.m_LastNativeNothingToDraw = nothingToDraw;
-                    r.m_LastNativeTrustsBounds = trusts;
-                    UpdateRendererMeta(r);
+                    var r = s_DynamicRenderers[i];
+                    if (r == null || r.m_Destroyed || r.m_NativeRenderSlot < 0) continue;
+                    var go = r.m_GameObject;
+                    if (go == null || !go.ActiveInHierarchyNoThrow || !r.m_Enabled || r.forceRenderingOff) continue;
+                    if ((maskToSync & (1u << go.m_Layer)) == 0) continue;
+                    bool nothingToDraw = r.NothingToDraw;
+                    if (prepare && !nothingToDraw) r.PrepareCullingBounds();
+                    var b = useCullingBounds ? r.CullingBounds : r.BoundsFast;
+                    UpdateRendererWorldBounds(r, in b);
+                    bool trusts = prepare ? FrameBuilder.Culler.TrustsBounds(r) : FrameBuilder.Culler.TrustsBoundsFast(r);
+                    if (nothingToDraw != r.m_LastNativeNothingToDraw || trusts != r.m_LastNativeTrustsBounds)
+                    {
+                        r.m_LastNativeNothingToDraw = nothingToDraw;
+                        r.m_LastNativeTrustsBounds = trusts;
+                        UpdateRendererMeta(r);
+                    }
                 }
+            }
+            finally
+            {
+                s_InSyncDynamicRenderers = false;
+            }
+            if (canReuse)
+            {
+                s_SyncedDynamicMask |= cullingMask;
+            }
+            else
+            {
+                s_SyncedDynamicEpoch = s_DynamicSyncEpoch;
+                s_SyncedDynamicFrame = frame;
+                s_SyncedTransformEpoch = tEpoch;
+                s_SyncedDynamicMask = cullingMask;
+                s_SyncedUseCullingBounds = useCullingBounds;
+                s_SyncedPrepare = prepare;
             }
         }
 

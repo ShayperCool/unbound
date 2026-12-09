@@ -298,6 +298,8 @@ namespace Unbound.Runtime
         /// allowing out-of-band resource mutations on unrelated handles to skip splitting the stream.</summary>
         static readonly HashSet<ulong> s_PendingMaterials = new HashSet<ulong>();
         static readonly HashSet<ulong> s_PendingMeshes = new HashSet<ulong>();
+        static ulong s_LastPendingMaterial;
+        static ulong s_LastPendingMesh;
         static readonly HashSet<ulong> s_PendingTextures = new HashSet<ulong>();
         static bool s_PendingDrawOrDispatch;
         static bool s_PendingPipelineChange;
@@ -447,6 +449,8 @@ namespace Unbound.Runtime
             s_SharedArrays.Clear();
             s_PendingMaterials.Clear();
             s_PendingMeshes.Clear();
+            s_LastPendingMaterial = 0;
+            s_LastPendingMesh = 0;
             s_PendingTextures.Clear();
             s_PendingDrawOrDispatch = false;
             s_PendingPipelineChange = false;
@@ -1363,30 +1367,45 @@ namespace Unbound.Runtime
             Span<PropertyValue> props = default;
             if (!reuseProps)
             {
-                Resolve(properties);
-                props = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(s_Properties);
-                // Emit any DefineStringOp records after Resolve (which may trigger a stream flush)
-                // and before DrawOp so all string ids referenced by DrawOp are already defined.
-                if (props.Length > 0)
+                if (!hasInternalPending && (properties == null || properties.Count == 0))
                 {
-                    EnsureStreamSync();
-                    for (int i = 0; i < props.Length; i++)
-                        props[i].StreamStringId = InternPropertyIdFast(props[i].PropertyId);
-                }
-                if (immutableProperties && !hasInternalPending && properties != null && properties.Count > 0)
-                {
-                    s_LastDrawProps = properties;
-                    s_LastDrawPropsCount = properties.Count;
+                    s_LastDrawProps = null;
                 }
                 else
                 {
-                    s_LastDrawProps = null;
+                    Resolve(properties);
+                    props = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(s_Properties);
+                    // Emit any DefineStringOp records after Resolve (which may trigger a stream flush)
+                    // and before DrawOp so all string ids referenced by DrawOp are already defined.
+                    if (props.Length > 0)
+                    {
+                        EnsureStreamSync();
+                        for (int i = 0; i < props.Length; i++)
+                            props[i].StreamStringId = InternPropertyIdFast(props[i].PropertyId);
+                    }
+                    if (immutableProperties && !hasInternalPending && properties != null && properties.Count > 0)
+                    {
+                        s_LastDrawProps = properties;
+                        s_LastDrawPropsCount = properties.Count;
+                    }
+                    else
+                    {
+                        s_LastDrawProps = null;
+                    }
                 }
             }
             if (OnScreen) ScreenWrites++;
             Unbound.Runtime.Profiling.RenderStats.Draw(material, pass);
-            s_PendingMeshes.Add(mesh);
-            s_PendingMaterials.Add(material);
+            if (mesh != s_LastPendingMesh)
+            {
+                s_PendingMeshes.Add(mesh);
+                s_LastPendingMesh = mesh;
+            }
+            if (material != s_LastPendingMaterial)
+            {
+                s_PendingMaterials.Add(material);
+                s_LastPendingMaterial = material;
+            }
             s_PendingDrawOrDispatch = true;
             U8(DrawOp);
             U64(mesh);

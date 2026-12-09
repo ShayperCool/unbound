@@ -1279,16 +1279,33 @@ namespace UnityEngine
 
         internal override void CollectDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
         {
-            var mesh = DrawGeometry(out var model);
-            if (mesh == null) return;
-            if (UsesCombinedStaticMesh(out var combined) && ReferenceEquals(mesh, combined) && m_StaticBatchSubMeshCount > 0)
+            if (TextMesh.Of(m_GameObject) is TextMesh text)
             {
-                FrameBuilder.AddMeshDraws(this, mesh, model, Color.white, camera, into,
-                    submeshOffset: m_StaticBatchFirstSubMesh, submeshLimit: m_StaticBatchSubMeshCount,
-                    staticBatched: true, staticBatchSubmeshes: m_StaticBatchSubMeshes);
+                var textMesh = text.RenderMesh();
+                if (textMesh == null) return;
+                FrameBuilder.AddMeshDraws(this, Streamed(textMesh), RenderMatrix, Color.white, camera, into);
                 return;
             }
-            FrameBuilder.AddMeshDraws(this, mesh, model, Color.white, camera, into);
+            if (UsesCombinedStaticMesh(out var combined))
+            {
+                var streamed = Streamed(combined);
+                if (streamed == null) return;
+                var model = m_StaticBatchRoot != null ? m_StaticBatchRoot.localToWorldMatrix : Matrix4x4.identity;
+                if (ReferenceEquals(streamed, combined) && m_StaticBatchSubMeshCount > 0)
+                {
+                    FrameBuilder.AddMeshDraws(this, streamed, model, Color.white, camera, into,
+                        submeshOffset: m_StaticBatchFirstSubMesh, submeshLimit: m_StaticBatchSubMeshCount,
+                        staticBatched: true, staticBatchSubmeshes: m_StaticBatchSubMeshes);
+                    return;
+                }
+                FrameBuilder.AddMeshDraws(this, streamed, model, Color.white, camera, into);
+                return;
+            }
+            var mesh = CachedFilterMesh();
+            if (mesh == null) return;
+            var streamedMesh = Streamed(mesh);
+            if (streamedMesh == null) return;
+            FrameBuilder.AddMeshDraws(this, streamedMesh, RenderMatrix, Color.white, camera, into);
         }
 
         internal override int MapDrawSubmesh(int submeshIndex)
