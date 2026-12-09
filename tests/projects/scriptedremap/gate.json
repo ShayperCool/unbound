@@ -5,7 +5,6 @@
   "engine_paths": [
     "managed/UnityEngine/Editor/ScriptedImporter.cs",
     "managed/UnityEngine/Editor/SpeedTree9/SpeedTree9Importer.cs",
-    "managed/UnityEngine/Generated/6000.0/UnityEditor.CoreModule.g.cs",
     "tests/projects/analyticssession/ProjectSettings",
     "tests/projects/imguiskin/Assets/Scenes",
     "tests/value_probe.py"

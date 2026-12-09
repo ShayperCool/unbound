@@ -85,23 +85,28 @@ Modelled on what the Unity Editor itself records in `Library/Bee/*-inputdata.jso
   plugins reference) a **facade** is generated from that release's reference assembly: a forwarder of
   each type to our implementation (`Unbound.ApiTools.FacadeGenerator`, `unbound facades`). Facades
   depend on the release alone and are cached per release in `<cache>/facades/<unity-version>/`.
-* Members our implementation lacks: compatibility stubs are generated per release from the reference
-  assemblies (the full API surface), logging their first use; real implementations replace them over
-  time. `unbound gen-stubs -p <project>` builds `managed/UnityEngine` without stubs
-  (`-p:UnboundNoStubs=true`), compares it with the release's modules (`Unbound.ApiTools.StubGenerator`)
-  and writes `managed/UnityEngine/Generated/<family>/<Module>.g.cs`: new types in full, `partial`
+* Members our implementation lacks: compatibility stubs are generated automatically at build time per
+  release from the reference assemblies (the full API surface), logging their first use; real
+  implementations replace them over time. Building `managed/UnityEngine` runs `Unbound.StubGen`
+  (also invoked by `unbound gen-stubs -p <project>`), which fingerprints the Unity reference
+  assemblies, `Unbound.ApiTools`, and hand-written `managed/UnityEngine` sources. On a cache miss, it
+  builds `managed/UnityEngine` without stubs (`-p:UnboundNoStubs=true`), compares it with the
+  release's modules (`Unbound.ApiTools.StubGenerator`), and writes
+  `target/managed-build/generated-stubs/<family>/<Module>.g.cs`: new types in full, `partial`
   parts adding the missing members to hand-written types (which must therefore be `partial`).
   Generated code is marked `[Unbound.Stub]`; bodies call `Unbound.Runtime.Stubs.NotImplemented`
-  and return defaults. Implementing a member by hand and regenerating drops its stub.
-  Both commands, and `api-defaults` below, read the release's **API reference**, the same files on
-  every machine: the release's Linux Editor with the Android and iOS modules
-  (`PlaybackEngines/AndroidPlayer`, `LinuxStandaloneSupport`, `iOSSupport`; other installed
-  players are left out). On Linux that is the Hub installation when it has those modules;
-  otherwise (macOS, a missing module) the files are downloaded once into `<cache>/editors/`.
-  Editor builds for other OSes declare the same API in a different metadata order and ship other
-  players, so generating from them would rewrite the committed stubs. `Unbound.Assembly.g.cs`
-  lists every Unity assembly read with its module version id, so output generated from other
-  files shows as a change of that list.
+  and return defaults. Implementing a member by hand invalidates the stamp and drops its stub on the
+  next build.
+  `unbound gen-stubs`, `unbound api-check`, `unbound api-defaults`, and release builds read the
+  release's **API reference**, the same files on every machine: the release's Linux Editor with the
+  Android and iOS modules (`PlaybackEngines/AndroidPlayer`, `LinuxStandaloneSupport`, `iOSSupport`;
+  other installed players are left out). On Linux that is the Hub installation when it has those
+  modules; otherwise (macOS, CI, or a missing module) the files are downloaded once into
+  `<cache>/editors/` (for CI or fresh machines without Unity Hub, `fetch-unity-reference` populates
+  this cache when `UNBOUND_ACCEPT_UNITY_DOWNLOAD=1` is set). Local builds fall back to any matching
+  Hub installation (such as macOS `Unity.app`) or `UNBOUND_UNITY` when `UNBOUND_REQUIRE_API_REFERENCE`
+  is not set. `Unbound.Assembly.g.cs` lists every Unity assembly read with its module version id, so
+  output generated from other files shows as a change of that list.
   `unbound api-check -p <project>` fails on unaccepted differences in hand-written declarations:
   signatures, type placement, enum values, accessibility, layout, base types/interfaces, generic
   constraints, modifiers, accessors/events, custom attributes at every metadata target, constants

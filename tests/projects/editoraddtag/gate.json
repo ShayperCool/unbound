@@ -12,7 +12,6 @@
     "managed/UnityEngine/Editor/SerializedObject.cs",
     "managed/UnityEngine/Editor/SettingsAssets.cs",
     "managed/UnityEngine/Editor/UnityYamlText.cs",
-    "managed/UnityEngine/Generated/6000.0/UnityEditor.CoreModule.g.cs",
     "managed/UnityEngine/Graphics/Renderer.cs",
     "managed/UnityEngine/Graphics/Srp/RenderingLayers.cs",
     "managed/UnityEngine/Runtime/Compat.cs",

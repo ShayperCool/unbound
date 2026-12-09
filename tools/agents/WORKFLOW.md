@@ -148,9 +148,10 @@ tools/validation/README.md for why that is unsafe).
      land again.
    - Exit 5 is a failed gate: fix it, land again.
    - When `managed/` or `crates/unbound-compat/` changed, the gate also runs the build's
-     `gen-stubs -p tests/projects/packages` (about 30 s plus a wait for a tool slot). It fails when the hand-written code
-     does not build without stubs or when `managed/UnityEngine/Generated/` differs from what the
-     generator writes, and restores `Generated/` afterwards. Regenerate, commit, land again.
+     `gen-stubs -p tests/projects/packages` (about 30 s plus a wait for a tool slot). It verifies
+     the hand-written code builds without stubs, generates cleanly against the canonical API
+     reference under `target/managed-build/generated-stubs/`, and leaves the checkout clean (with
+     no tracked files under `managed/UnityEngine/Generated/`).
    - Automatic probe checks select a probe when its files or its `gate.json` `engine_paths`
      change (a `gate.json` edit of `engine_paths` alone selects only through those paths). A
      probe whose scripts use parts of other probes names them in `engine_paths`
@@ -327,8 +328,6 @@ A worker with this task, in its own slot on a branch from current `main`:
 
 ## Conflicts
 
-- `managed/UnityEngine/Generated/**`: never merge by hand. Take main's version, then regenerate with
-  `$UNBOUND gen-stubs -p tests/projects/packages` and commit.
 - ABI version numbers (NativeApi, PhysX shim) that both sides bumped: main's value + 1.
 - `docs/COMPATIBILITY_GAPS.md`: keep both sides' row edits.
 - `docs/PARITY_PROGRESS.md` is a historical log; do not add entries. Git history and the gap rows
@@ -355,11 +354,10 @@ spend Editor captures or research just to close such a residual.
 
 - Tests that assert `Unbound:` diagnostics must capture through a `Debug.unityLogger.logHandler`
   wrapper; `Application.logMessageReceived` never sees them.
-- After a hand-written managed API change, run `$UNBOUND gen-stubs -p tests/projects/packages`.
-  Otherwise the build ships an engine WITHOUT compatibility stubs, which the gate refuses.
-- Hand-written code must build without stubs (`-p:UnboundNoStubs=true`, what gen-stubs builds first):
-  declare by hand every type or member it names or overrides, then regenerate; never hand-edit
-  `Generated/`, or gen-stubs stops running for everyone.
+- Hand-written code must build without stubs (`-p:UnboundNoStubs=true`, which build-time stub
+  generation and `gen-stubs` build first): declare by hand every type or member hand-written code
+  names or overrides; stubs are generated automatically at build time under
+  `target/managed-build/generated-stubs/` and are never committed.
 - Run every build, Editor and engine through `tools/build.py` or `~/.cache/compat/with-heavy-job`;
   never nest the launcher around a driver that already uses it.
 - Keep long outputs in log files and print only summaries; context fills up quickly.

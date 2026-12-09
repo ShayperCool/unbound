@@ -174,7 +174,8 @@ The full workflow is in [tools/agents/WORKFLOW.md](tools/agents/WORKFLOW.md). In
   between don't need it.
 - Narrow results with `--path`: our code is `crates/**`, `managed/**`, `native/unbound_*`; vendored
   sources are `native/physx/**`, `native/nvcloth/**`, `native/vorbis/**`; probe projects are
-  `tests/projects/**`. `managed/UnityEngine/Generated/` (generated API stubs) is not indexed.
+  `tests/projects/**`. Compatibility stubs are generated at build time under
+  `target/managed-build/generated-stubs/` and are not tracked in Git.
 
 ## Toolchains
 

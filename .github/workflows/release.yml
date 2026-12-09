@@ -74,8 +74,16 @@ jobs:
         shell: bash
         run: rustup toolchain install && rustc --version
 
+      - name: Fetch Unity 6000.0 API reference
+        shell: bash
+        env:
+          UNBOUND_ACCEPT_UNITY_DOWNLOAD: '1'
+        run: cargo run --release --locked -p unbound-project --bin fetch-unity-reference -- 6000.0
+
       - name: Build
         shell: bash
+        env:
+          UNBOUND_REQUIRE_API_REFERENCE: '1'
         run: cargo build --release --locked -p unbound
       - name: Pack
         shell: bash

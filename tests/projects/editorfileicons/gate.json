@@ -10,7 +10,6 @@
     "managed/UnityEngine/Editor/EditorPrefs.cs",
     "managed/UnityEngine/Editor/InternalEditorUtility.FileIcons.cs",
     "managed/UnityEngine/Editor/SettingsAssets.cs",
-    "managed/UnityEngine/Generated/6000.0/UnityEditor.CoreModule.g.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "managed/UnityEngine/Runtime/MainThreadCheck.cs",
     "managed/UnityEngine/UIElements/Assets/UiAssets.cs",

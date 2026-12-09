@@ -18,10 +18,11 @@ its original worktree and warm build target.
 
 Gate:
   - the oracle guard (tools/agents/oracle_guard.py);
-  - the release build, which fails on "WITHOUT compatibility stubs";
+  - the release build, which generates compatibility stubs at build time into
+    target/managed-build/generated-stubs/<family>/ and fails on "WITHOUT compatibility stubs";
   - when managed/, the compatibility profile or this gate changed: `$UNBOUND gen-stubs` with the
-    gate's own build, which fails when the hand-written code does not build without stubs or when the
-    generator's output differs from the committed managed/UnityEngine/Generated/ (restored after);
+    gate's own build, which verifies the hand-written code builds without stubs and generates
+    cleanly against the canonical API reference without modifying the checkout;
   - API declarations, attribute lookups and API tooling tests in that managed step;
   - managed unit tests, where only failures not listed in known-test-failures.txt count;
   - Rust tests of the touched crates, with their own log (<gate log>.rust-tests.log), at the same
@@ -94,7 +95,7 @@ GENERATED = 'managed/UnityEngine/Generated'
 # What the generated stubs are made from: the hand-written API and the generator (managed/), the
 # profile's stub family and platform modules (unbound-compat), and the choice of Unity's files the
 # generator reads (the API reference, its download and the command). Gate changes exercise this step too.
-STUB_INPUTS = re.compile(r'^(managed/|crates/unbound-compat/|crates/unbound-project/src/(?:install|editor_archive|compile)\.rs$'
+STUB_INPUTS = re.compile(r'^(managed/|crates/unbound-compat/|crates/unbound-project/src/(?:install|editor_archive|compile|bin/fetch_unity_reference)\.rs$'
                          r'|crates/unbound/src/commands\.rs$|tools/agents/(?:land|test_land)\.py$)')
 STUB_PROJECT = 'tests/projects/packages'
 # A change of the public type inventory (a hand-written Unity type added, removed or changed) must
@@ -677,8 +678,8 @@ class Gate:
             lanes.append(lambda: self.rust_tests([*build_py, '--', 'test', '--release', '--locked', *args]))
         try:
             if stubs:
-                # gen-stubs rewrites managed/.../Generated/ until its drift check restores it; Cargo
-                # build scripts that watch managed/ must not see it change under a running `cargo test`.
+                # gen-stubs builds the hand-written assembly without stubs and refreshes the
+                # cached stubs before the parallel Rust/managed test lanes start.
                 self.generate_stubs(cli)
             self.run_lanes(lanes)
         except BaseException:
@@ -725,8 +726,8 @@ class Gate:
             out.seek(mark)
             if 'WITHOUT compatibility stubs' in out.read():
                 print(tail(self.log), file=sys.stderr)
-                die(5, 'the managed engine was built WITHOUT compatibility stubs: run '
-                       '`$UNBOUND gen-stubs -p tests/projects/packages`, commit, land again')
+                die(5, 'the managed engine was built WITHOUT compatibility stubs; check Unity '
+                       'reference assembly discovery and rebuild')
         return build_py, target
 
     def check_only(self):
@@ -949,38 +950,34 @@ class Gate:
         return env
 
     def generate_stubs(self, cli):
-        """gen-stubs with the gate's build: the hand-written code must build without stubs and the
-        generator must reproduce the committed Generated/ tree. gen-stubs writes into the checkout
-        the CLI was compiled from, so it runs only when that is this worktree; Generated/ is
-        restored afterwards either way."""
+        """gen-stubs with the gate's build: the hand-written code must build without stubs,
+        managed/UnityEngine/Generated/ must stay untracked, and gen-stubs must complete cleanly
+        without writing tracked or untracked files into the checkout."""
         # The CLI finds managed/UnityEngine from its crate's compile-time CARGO_MANIFEST_DIR.
         manifest = re.escape(str(self.worktree/'crates/unbound').encode()) + rb'(?!-)'  # not crates/unbound-host etc.
         with open(cli, 'rb') as binary, mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as image:
             if not re.search(manifest, image):
                 die(5, f'{cli} was not compiled from this worktree ({self.worktree}): its gen-stubs would '
                        'write into another checkout; rebuild without a shared compiler cache result')
+        tracked_generated = git('ls-files', '--', GENERATED, cwd=self.worktree).strip()
+        if tracked_generated:
+            listing = '\n  '.join(tracked_generated.splitlines()[:20])
+            die(5, f'gate failed at generated stubs: {GENERATED}/ must not be tracked in Git:\n  {listing}')
         command = [str(cli), 'gen-stubs', '-p', STUB_PROJECT]
         if LAUNCHER.is_file():  # the launcher's kind for unbound subcommands other than run
             command = [str(LAUNCHER), '--kind', 'tool', *command]
         env = self.stub_env()
-        try:
-            code = self.step('generated stubs', command, env=env)
-            drift = git('status', '--porcelain', '--untracked-files=all', '--', GENERATED, cwd=self.worktree)
-            if drift:
-                with self.log.open('a') as out:
-                    out.write(f'\n=== {GENERATED} after gen-stubs:\n{drift}\n'
-                              + git('diff', '--stat', '--', GENERATED, cwd=self.worktree) + '\n')
-        finally:
-            git('checkout', '--', GENERATED, cwd=self.worktree)
-            git('clean', '-fdq', '--', GENERATED, cwd=self.worktree)
+        before = checkout_state(self.worktree, ('managed',))
+        code = self.step('generated stubs', command, env=env)
+        written = checkout_writes(self.worktree, before, ('managed',))
         if code:
             print(tail(self.log), file=sys.stderr)
             die(5, 'gate failed at generated stubs: gen-stubs failed (does the hand-written code build '
                    f'with -p:UnboundNoStubs=true?); full log: {self.log}')
-        if drift:
-            listing = '\n  '.join(drift.splitlines()[:20])
-            die(5, f'gate failed at generated stubs: {GENERATED}/ is not what gen-stubs generates:\n  {listing}\n'
-                   f'Run `$UNBOUND gen-stubs -p {STUB_PROJECT}`, commit the result, land again; full log: {self.log}')
+        if written:
+            listing = '\n  '.join(written[:20])
+            die(5, f'gate failed at generated stubs: gen-stubs wrote into the checkout:\n  {listing}\n'
+                   f'Generated stubs belong under target/managed-build/generated-stubs/; full log: {self.log}')
 
     def api_checks(self, cli):
         """Declarations, attribute lookups and API tooling tests after a passing gen-stubs."""

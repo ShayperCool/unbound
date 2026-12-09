@@ -1191,9 +1191,8 @@ class StubGateTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.tree = Path(self.temp.name)/'tree'
-        generated = self.tree/land.GENERATED/'6000.0'
-        generated.mkdir(parents=True)
-        (generated/'A.g.cs').write_text('// a\n')
+        (self.tree/'managed/UnityEngine').mkdir(parents=True)
+        (self.tree/'.gitignore').write_text('/target\n/managed/UnityEngine/Generated/\n')
         (self.tree/'managed/UnityEngine/Hand.cs').write_text('// hand\n')
         for command in (['init', '-q'], ['add', '.'],
                         ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base']):
@@ -1224,22 +1223,26 @@ class StubGateTests(unittest.TestCase):
                 gate.api_checks(cli)
         except SystemExit as stop:
             return stop.code
-        finally:
-            status = subprocess.run(['git', 'status', '--porcelain'], cwd=self.tree, capture_output=True,
-                                    text=True).stdout
-            self.assertEqual(status, '', 'the gate must leave Generated/ as committed')
         return 0
 
-    def test_unchanged_output_passes(self):
-        self.assertEqual(self.run_stubs('printf "// a\\n" > managed/UnityEngine/Generated/6000.0/A.g.cs'), 0)
+    def test_cached_output_outside_managed_passes(self):
+        self.assertEqual(
+            self.run_stubs('mkdir -p target/managed-build/generated-stubs/6000.0 && '
+                           'printf "// a\\n" > target/managed-build/generated-stubs/6000.0/A.g.cs'),
+            0,
+        )
+        status = subprocess.run(['git', 'status', '--porcelain'], cwd=self.tree, capture_output=True,
+                                text=True).stdout
+        self.assertEqual(status, '', 'gen-stubs must leave the checkout clean')
 
-    def test_drift_fails_and_is_restored(self):
-        changed = 'echo "// b" > managed/UnityEngine/Generated/6000.0/A.g.cs'
-        self.assertEqual(self.run_stubs(changed), 5)
-        added = 'echo "// n" > managed/UnityEngine/Generated/6000.0/New.g.cs'
-        self.assertEqual(self.run_stubs(added), 5)
-        removed = 'rm managed/UnityEngine/Generated/6000.0/A.g.cs'
-        self.assertEqual(self.run_stubs(removed), 5)
+    def test_writes_into_managed_or_tracked_generated_fail(self):
+        self.assertEqual(self.run_stubs('echo "// stray" > managed/UnityEngine/Stray.cs'), 5)
+        (self.tree/'managed/UnityEngine/Stray.cs').unlink()
+        tracked = self.tree/land.GENERATED/'6000.0'
+        tracked.mkdir(parents=True)
+        (tracked/'A.g.cs').write_text('// a\n')
+        subprocess.run(['git', 'add', '-f', str(tracked/'A.g.cs')], cwd=self.tree, check=True)
+        self.assertEqual(self.run_stubs('exit 0'), 5)
 
     def test_failing_no_stubs_build_fails(self):
         self.assertEqual(self.run_stubs('echo "building the implementation without stubs failed"; exit 1'), 5)
