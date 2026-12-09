@@ -53,7 +53,7 @@ namespace UnityEngine.Rendering
         void IndexOnGameObject()
         {
             var go = m_GameObject;
-            if (go != null && !go.m_IsPrefabAsset && !s_ByGameObject.ContainsKey(go))
+            if (go is not null && !go.m_IsPrefabAsset && !s_ByGameObject.ContainsKey(go))
                 s_ByGameObject[go] = FirstOn(go) ?? this;
         }
 
@@ -155,10 +155,10 @@ namespace UnityEngine.Rendering
             ClearUnattached();
             Unregister();
             var go = m_GameObject;
-            if (go != null && s_ByGameObject.TryGetValue(go, out var current) && ReferenceEquals(current, this))
+            if (go is not null && s_ByGameObject.TryGetValue(go, out var current) && ReferenceEquals(current, this))
             {
                 var next = FirstOn(go, excluding: this);
-                if (next != null) s_ByGameObject[go] = next;
+                if (next is not null) s_ByGameObject[go] = next;
                 else s_ByGameObject.Remove(go);
             }
         }

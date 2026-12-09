@@ -231,6 +231,9 @@ namespace UnityEngine.Tests
                     BoundsMeasured = 1,
                 };
                 ctx1.FillNativeParams(ref np1);
+                Assert.True(ctx1.ExcludeLightmapped);
+                Assert.False(ctx1.Sees(rLm.bounds, 0, false, isLightmapped: true));
+                Assert.True(ctx1.Sees(rDyn.bounds, 0, false, isLightmapped: false));
                 var c1 = RenderWorldNative.CullShadowSplit(in np1, out var v1, out _);
                 var s1 = new HashSet<Renderer>();
                 for (int i = 0; i < c1.VisibleCount; i++) s1.Add(RenderRegistry.Renderers.SlotAt((int)v1[i]));
@@ -661,8 +664,13 @@ namespace UnityEngine.Tests
             var mesh = UnitCube();
             var created = new List<GameObject>();
             int baselineIndexed = SortingGroup.IndexedGameObjectCount;
+            int prevLayerCount = SortingLayer.s_Layers.Count;
             try
             {
+                SortingLayer.s_Layers.Add(("SG_TestLayer", 42, false));
+                int expectedLayerVal = SortingLayer.GetLayerValueFromID(42);
+                Assert.NotEqual(0, expectedLayerVal);
+
                 // 1. Inactive GameObject with MeshRenderer BEFORE SortingGroup -> SetActive(true)
                 // must register renderer with the SortingGroup's sorting layer in RenderWorld!
                 var go = new GameObject("SG_AttachOrder");
@@ -675,9 +683,35 @@ namespace UnityEngine.Tests
                 go.SetActive(true);
                 Assert.Same(sg, SortingGroup.Enclosing(mr));
                 Assert.Equal(42, FrameBuilder.FilteredLayerId(mr));
+
                 // Verify RenderWorld received the SortingGroup's sorting layer value during MeshRenderer.OnEngineEnable.
-                int slot = RenderRegistry.Renderers.IndexOf(mr);
-                Assert.True(slot >= 0);
+                Assert.True(RenderRegistry.Renderers.EnsureNativeSynced());
+                var npMatch = new NativeShadowSplitCullParams
+                {
+                    CameraCullingMask = uint.MaxValue,
+                    FilterLayerMask = uint.MaxValue,
+                    FilterRenderingLayerMask = uint.MaxValue,
+                    AllSortingLayers = 0,
+                    SortingLayerMin = (short)expectedLayerVal,
+                    SortingLayerMax = (short)expectedLayerVal,
+                    FrameCount = Time.frameCount,
+                    TransformMeasured = 1,
+                    BoundsMeasured = 1,
+                };
+                var cm = RenderWorldNative.CullShadowSplit(in npMatch, out var vm, out _);
+                bool foundInMatch = false;
+                for (int i = 0; i < cm.VisibleCount; i++)
+                    if (ReferenceEquals(RenderRegistry.Renderers.SlotAt((int)vm[i]), mr)) { foundInMatch = true; break; }
+                Assert.True(foundInMatch, "MeshRenderer must be indexed under SortingGroup's sorting layer in RenderWorld on activation");
+
+                var npDefault = npMatch;
+                npDefault.SortingLayerMin = 0;
+                npDefault.SortingLayerMax = 0;
+                var cd = RenderWorldNative.CullShadowSplit(in npDefault, out var vd, out _);
+                bool foundInDefault = false;
+                for (int i = 0; i < cd.VisibleCount; i++)
+                    if (ReferenceEquals(RenderRegistry.Renderers.SlotAt((int)vd[i]), mr)) { foundInDefault = true; break; }
+                Assert.False(foundInDefault, "MeshRenderer must not remain on Default sorting layer in RenderWorld");
 
                 // 2. Transform -> RectTransform replacement keeps finding the SortingGroup and leaves zero leak on destroy.
                 var child = new GameObject("SG_Child");
@@ -688,18 +722,25 @@ namespace UnityEngine.Tests
                 Assert.Same(sg, SortingGroup.NearestFrom(go.transform));
                 Assert.Same(sg, SortingGroup.NearestFrom(child.transform));
 
-                // 3. Multiple SortingGroups on one GameObject match GetComponent<SortingGroup>() first-component order.
-                var sg2 = go.AddComponent<SortingGroup>();
-                Assert.Same(sg, SortingGroup.NearestFrom(go.transform));
-                sg.enabled = false;
-                Assert.Null(SortingGroup.NearestFrom(go.transform));
-                sg.enabled = true;
-                Assert.Same(sg, SortingGroup.NearestFrom(go.transform));
-                Object.DestroyImmediate(sg);
-                Assert.Same(sg2, SortingGroup.NearestFrom(go.transform));
+                // 3. Multiple SortingGroups on one GameObject (allowed on unmeasured releases / deserialized data)
+                // match GetComponent<SortingGroup>() first-component order and promote the second on destroy.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var sg2 = go.AddComponent<SortingGroup>();
+                    Assert.NotNull(sg2);
+                    Assert.Same(sg, SortingGroup.NearestFrom(go.transform));
+                    sg.enabled = false;
+                    Assert.Null(SortingGroup.NearestFrom(go.transform));
+                    sg.enabled = true;
+                    Assert.Same(sg, SortingGroup.NearestFrom(go.transform));
+                    Object.DestroyImmediate(sg);
+                    Assert.Same(sg2, SortingGroup.NearestFrom(go.transform));
+                }
             }
             finally
             {
+                while (SortingLayer.s_Layers.Count > prevLayerCount)
+                    SortingLayer.s_Layers.RemoveAt(SortingLayer.s_Layers.Count - 1);
                 foreach (var g in created) Object.DestroyImmediate(g);
                 Object.DestroyImmediate(mesh);
             }

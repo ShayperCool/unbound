@@ -154,6 +154,7 @@ namespace Unbound.Runtime
 
             internal bool Measured;
             internal bool Excluded;
+            internal bool ExcludeLightmapped => m_ExcludeLightmapped;
             Light m_ShadowLight;
             float[] m_CameraDistances;
             bool m_Spherical;
@@ -343,6 +344,9 @@ namespace Unbound.Runtime
                 p.RangeSq = m_RangeSq;
                 p.ExcludeLightmapped = m_ExcludeLightmapped ? 1 : 0;
             }
+
+            internal bool Sees(in Bounds bounds, int layer, bool checkLayerDistance, bool isLightmapped) =>
+                (!m_ExcludeLightmapped || !isLightmapped) && Sees(in bounds, layer, checkLayerDistance);
 
             internal bool Sees(in Bounds bounds, int layer, bool checkLayerDistance)
             {
