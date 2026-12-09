@@ -17,6 +17,8 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+walkdir.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }
 unbound-compat.workspace = true
 unbound-project.workspace = true
 unbound-host.workspace = true
