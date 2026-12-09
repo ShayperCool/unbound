@@ -4803,6 +4803,33 @@ dependencies = [
  "unbound-scene",
  "unbound-shaders",
  "unbound-yaml",
+ "walkdir",
+ "zip",
+]
+
+[[package]]
+name = "unbound-android"
+version = "0.2.0"
+dependencies = [
+ "android-activity",
+ "anyhow",
+ "ash",
+ "jni-sys 0.3.1",
+ "libc",
+ "libloading",
+ "ndk",
+ "serde",
+ "serde_json",
+ "tracing",
+ "unbound-compat",
+ "unbound-graphics",
+ "unbound-jobs",
+ "unbound-plugin-api",
+ "unbound-scene",
+ "unbound-world",
+ "unbound-yaml",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]
@@ -4932,6 +4959,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "unbound-plugin-api"
+version = "0.2.0"
+dependencies = [
+ "tracing",
+ "unbound-graphics",
+]
+
+[[package]]
 name = "unbound-project"
 version = "0.2.0"
 dependencies = [
@@ -4994,6 +5029,7 @@ dependencies = [
  "unbound-gi",
  "unbound-host",
  "unbound-jobs",
+ "unbound-plugin-api",
  "unbound-project",
  "unbound-scene",
  "unbound-world",

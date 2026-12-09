@@ -1,0 +1,33 @@
+[package]
+name = "unbound-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone Android runtime library (libunbound.so): winit/wgpu Vulkan+GLES host, real AndroidJNI bridge, and Unity Native Plugin ABI"
+
+[lib]
+name = "unbound"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+libc = "0.2"
+libloading = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+unbound-compat.workspace = true
+unbound-graphics.workspace = true
+unbound-jobs.workspace = true
+unbound-plugin-api.workspace = true
+unbound-scene.workspace = true
+unbound-world.workspace = true
+unbound-yaml.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+ash = "0.38"
+jni-sys = "0.3"
+ndk = "0.9"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "parking_lot", "vulkan", "gles"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "android-native-activity"] }

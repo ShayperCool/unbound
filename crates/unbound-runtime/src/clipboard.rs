@@ -38,8 +38,10 @@ pub trait Backend: Send {
 /// Opens the system clipboard: arboard's, or a test's stand-in.
 pub type Open = fn() -> Result<Box<dyn Backend>>;
 
+#[cfg(not(target_os = "android"))]
 struct Arboard(arboard::Clipboard);
 
+#[cfg(not(target_os = "android"))]
 impl Backend for Arboard {
     fn read_text(&mut self) -> Result<Read> {
         classify_text(self.0.get_text())
@@ -55,6 +57,7 @@ impl Backend for Arboard {
 /// arboard 3.7.0 also reports a selection returning an incompatible target as Unknown.
 /// That reply contains no usable text, just like ContentNotAvailable. Other failures remain
 /// errors so an unavailable clipboard is still diagnosed.
+#[cfg(not(target_os = "android"))]
 fn classify_text(result: std::result::Result<String, arboard::Error>) -> Result<Read> {
     match result {
         Ok(text) => Ok(Read::Text(text)),
@@ -70,10 +73,18 @@ fn classify_text(result: std::result::Result<String, arboard::Error>) -> Result<
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn open_arboard() -> Result<Box<dyn Backend>> {
     let clipboard = arboard::Clipboard::new()
         .map_err(|error| anyhow!("the system clipboard could not be opened: {error}"))?;
     Ok(Box::new(Arboard(clipboard)))
+}
+
+#[cfg(target_os = "android")]
+fn open_arboard() -> Result<Box<dyn Backend>> {
+    Err(anyhow!(
+        "desktop clipboard is not available on Android; use the JNI ClipboardManager bridge"
+    ))
 }
 
 enum Slot {
@@ -178,6 +189,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
 
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn incompatible_selection_targets_have_no_text_but_transport_errors_remain_errors() {
         assert_eq!(

@@ -20,7 +20,7 @@ pub mod lighting;
 pub mod mac_sysinfo;
 mod models;
 pub mod native_api;
-pub mod plugin_api;
+pub use unbound_plugin_api as plugin_api;
 mod plugin_import;
 pub mod presentation;
 pub mod realtime_gi;

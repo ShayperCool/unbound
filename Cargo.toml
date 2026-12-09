@@ -37,6 +37,7 @@ unbound-gi = { path = "crates/unbound-gi" }
 unbound-jobs = { path = "crates/unbound-jobs" }
 unbound-world = { path = "crates/unbound-world" }
 unbound-source-identity = { path = "crates/unbound-source-identity" }
+unbound-plugin-api = { path = "crates/unbound-plugin-api" }
 
 [profile.dev]
 opt-level = 1
@@ -46,6 +47,16 @@ opt-level = 3
 
 [profile.release]
 debug = "line-tables-only"
+
+# Size-optimized mobile release profile for Android `libunbound.so`.
+[profile.android-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
 
 # Native sampler LOD bias, retaining the pinned backend ownership and cache.
 [patch.crates-io]

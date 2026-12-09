@@ -40,6 +40,14 @@ pub struct Settings {
     pub product_guid: String,
     /// `PlayerSettings.bundleVersion`: Application.version.
     pub bundle_version: String,
+    /// `PlayerSettings.Android.bundleVersionCode` (`AndroidBundleVersionCode`, default 1).
+    pub android_bundle_version_code: i32,
+    /// `PlayerSettings.Android.minSdkVersion` (`AndroidMinSdkVersion`, 0 = automatic).
+    pub android_min_sdk_version: i32,
+    /// `PlayerSettings.Android.targetSdkVersion` (`AndroidTargetSdkVersion`, 0 = highest installed).
+    pub android_target_sdk_version: i32,
+    /// `PlayerSettings.Android.androidIsGame` (`AndroidIsGame`).
+    pub android_is_game: bool,
     /// `PlayerSettings.applicationIdentifier` per build target group (`Android`, `iPhone`, ...).
     pub application_identifiers: BTreeMap<String, String>,
     /// `PlayerSettings.preloadedAssets`: (guid, file id) of project assets.
@@ -483,6 +491,10 @@ impl Settings {
                 .get("allowUnsafeCode")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            settings.android_bundle_version_code = int("AndroidBundleVersionCode", 1).max(1) as i32;
+            settings.android_min_sdk_version = int("AndroidMinSdkVersion", 24).max(0) as i32;
+            settings.android_target_sdk_version = int("AndroidTargetSdkVersion", 0).max(0) as i32;
+            settings.android_is_game = flag("AndroidIsGame");
             for (key, map) in [
                 (
                     "m_BuildTargetGroupLightmapEncodingQuality",
