@@ -116,6 +116,37 @@ pub extern "C" fn unbound_get_unity_interfaces() -> *const IUnityInterfaces {
     unbound_plugin_api::interfaces()
 }
 
+/// Invokes a plugin's `UnityPluginLoad(IUnityInterfaces*)` function pointer from managed code.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_plugin_load(load_fn: *const c_void) {
+    if !load_fn.is_null() {
+        let f: UnityPluginLoadFn = unsafe { std::mem::transmute(load_fn) };
+        unsafe { f(unbound_plugin_api::interfaces()) };
+    }
+}
+
+/// Invokes a `GL.IssuePluginEvent` callback from managed code (`UnityEngine.GL`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_issue_plugin_event(callback: usize, event_id: i32) {
+    if callback != 0 {
+        let f: UnityRenderingEvent = unsafe { std::mem::transmute(callback) };
+        unsafe { issue_plugin_event(Some(f), event_id) };
+    }
+}
+
+/// Invokes a `CommandBuffer.IssuePluginEventAndData` callback from managed code.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_android_issue_plugin_event_and_data(
+    callback: usize,
+    event_id: i32,
+    data: *mut c_void,
+) {
+    if callback != 0 {
+        let f: UnityRenderingEventAndData = unsafe { std::mem::transmute(callback) };
+        unsafe { issue_plugin_event_and_data(Some(f), event_id, data) };
+    }
+}
+
 /// Android `IUnityGraphicsVulkan` / `IUnityGraphicsVulkanV2` bridge exposing the active `wgpu`
 /// Vulkan instance, physical device, logical device, and graphics queue.
 #[cfg(target_os = "android")]

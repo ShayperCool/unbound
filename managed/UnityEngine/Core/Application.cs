@@ -164,11 +164,11 @@ namespace UnityEngine
 
         public static bool isPlaying { get { MainThreadCheck.Check("get_isPlaying"); return Unbound.Runtime.EditorSession.IsPlaying; } }
         [Unbound.EditorFaithful("Unbound plays as the Editor")]
-        public static bool isEditor => true;
+        public static bool isEditor => !ProjectInfo.IsAndroidPlayer;
         [Unbound.EditorFaithful("Unbound plays as the interactive Editor (-batchmode is not emulated)")]
         public static bool isBatchMode => false;
         [Unbound.EditorFaithful("the desktop Editor; measured: tests/projects/platform")]
-        public static bool isMobilePlatform => false;
+        public static bool isMobilePlatform => ProjectInfo.IsAndroidPlayer;
         [Unbound.EditorFaithful("the desktop Editor is no console")]
         public static bool isConsolePlatform => false;
         static bool s_IsFocused = true;
@@ -235,6 +235,7 @@ namespace UnityEngine
         public static bool genuineCheckAvailable => false;
         /// <summary>The Editor of the machine's OS (the Editor exists for macOS, Windows and Linux).</summary>
         public static RuntimePlatform platform =>
+            ProjectInfo.IsAndroidPlayer ? RuntimePlatform.Android :
             OperatingSystem.IsMacOS() ? RuntimePlatform.OSXEditor :
             OperatingSystem.IsWindows() ? RuntimePlatform.WindowsEditor : RuntimePlatform.LinuxEditor;
         public static string unityVersion => ProjectInfo.UnityVersion;
@@ -397,6 +398,9 @@ namespace UnityEngine
         /// command line's <c>--project-data</c> or <c>UNBOUND_PROJECT_DATA</c> ("" where no host
         /// runs): the managed side asks no environment for it.</summary>
         internal static string UnboundDirectoryPath = "";
+
+        /// <summary>True when running inside the standalone Android player (`libunbound.so`).</summary>
+        internal static bool IsAndroidPlayer;
 
         /// <summary>Opened with <c>-readonly</c> (e.g. a Multiplayer Play Mode virtual project
         /// clone): never write back into <c>Assets/</c>, <c>Packages/</c>, or

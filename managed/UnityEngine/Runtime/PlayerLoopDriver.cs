@@ -477,7 +477,11 @@ namespace Unbound.Runtime
                 {
                     if (!name.StartsWith(prefix, StringComparison.Ordinal)) continue;
                     var type = phases[i].GetNestedType(name.Substring(prefix.Length), BindingFlags.Public | BindingFlags.NonPublic);
-                    if (type == null) throw new InvalidOperationException("The player-loop profile requires " + name + ". Regenerate the compatibility API.");
+                    if (type == null)
+                    {
+                        if (ProjectInfo.IsAndroidPlayer) continue;
+                        throw new InvalidOperationException("The player-loop profile requires " + name + ". Regenerate the compatibility API.");
+                    }
                     subs.Add(new PlayerLoopSystem { type = type });
                 }
                 root.subSystemList[i] = new PlayerLoopSystem { type = phases[i], subSystemList = subs.ToArray() };
@@ -573,25 +577,31 @@ namespace Unbound.Runtime
             s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
             LoadNativePlugins();
             SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
-            FrameBuilder.EnsureRegistered();
-            AssetImporters.EnsureRegistered();
+            if (!ProjectInfo.IsAndroidPlayer)
+            {
+                FrameBuilder.EnsureRegistered();
+                AssetImporters.EnsureRegistered();
+            }
             CanvasSystem.EnsureRegistered();
             // UnityGUI draws after the overlay canvases.
             GuiDispatch.EnsureRegistered();
             PrepareEditorPipelineTag();
-            // Play mode runs inside the Editor: its editor code prepares Play mode first.
-            UnityEditor.EditorInitialization.BeforePlayMode(initialScene);
-            if (s_QuitRequested) return;
-            if (!EditorSession.IsPlaying)
+            if (!ProjectInfo.IsAndroidPlayer)
             {
-                // Direct Play refused entry (for example unsaved edits with scene reload enabled);
-                // preserve the open Edit-mode scene and stay in Edit mode without launching clones.
-                EditorSession.StartedInEditMode = true;
-                s_Booted = true;
-                return;
+                // Play mode runs inside the Editor: its editor code prepares Play mode first.
+                UnityEditor.EditorInitialization.BeforePlayMode(initialScene);
+                if (s_QuitRequested) return;
+                if (!EditorSession.IsPlaying)
+                {
+                    // Direct Play refused entry (for example unsaved edits with scene reload enabled);
+                    // preserve the open Edit-mode scene and stay in Edit mode without launching clones.
+                    EditorSession.StartedInEditMode = true;
+                    s_Booted = true;
+                    return;
+                }
+                // Activate any Multiplayer Play Mode virtual players requested via --virtual-player.
+                UnityEditor.VirtualPlayerActivation.ActivateRequested();
             }
-            // Activate any Multiplayer Play Mode virtual players requested via --virtual-player.
-            UnityEditor.VirtualPlayerActivation.ActivateRequested();
             // Each Play mode is an analytics session, counted in the project's preferences.
             UnityEngine.Analytics.AnalyticsSessionInfo.BeginPlaySession();
             UnityEngine.Time.PlayStarting();
@@ -632,7 +642,7 @@ namespace Unbound.Runtime
             else RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
             SendPlayModeStart();
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
-            UnityEditor.ActiveEditorTracker.MarkAllDirtyForPlayMode();
+            if (!ProjectInfo.IsAndroidPlayer) UnityEditor.ActiveEditorTracker.MarkAllDirtyForPlayMode();
             s_Booted = true;
         }
 
@@ -714,8 +724,11 @@ namespace Unbound.Runtime
             {
                 AnimationSystem.EndPlayModeEntry();
                 s_EnteredPlayMode = true;
-                UnityEditor.EditorInitialization.AfterFirstFrame();
-                UnityEditor.EditorApplication.RunEditorCallbacksNow();
+                if (!ProjectInfo.IsAndroidPlayer)
+                {
+                    UnityEditor.EditorInitialization.AfterFirstFrame();
+                    UnityEditor.EditorApplication.RunEditorCallbacksNow();
+                }
             }
             // The Editor runs its own input update after each frame of Play mode.
             NativeInput.EditorUpdate();

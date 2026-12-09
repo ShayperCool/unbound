@@ -99,6 +99,14 @@ impl AndroidAbi {
             Self::ArmeabiV7a => "armv7a-linux-androideabi",
         }
     }
+
+    pub fn dotnet_rid(self) -> &'static str {
+        match self {
+            Self::Arm64V8a => "linux-bionic-arm64",
+            Self::X86_64 => "linux-bionic-x64",
+            Self::ArmeabiV7a => "linux-bionic-arm",
+        }
+    }
 }
 
 /// Discovered Android SDK, NDK, Build-Tools, Platform, and JDK paths.
@@ -464,6 +472,7 @@ fn compare_version_dir_names(a: &Path, b: &Path) -> std::cmp::Ordering {
 #[derive(Debug, Serialize)]
 struct PackManifest {
     format_version: u32,
+    build_id: String,
     product_name: String,
     company_name: String,
     package_name: String,
@@ -474,6 +483,8 @@ struct PackManifest {
     clear_color: [f32; 4],
     scenes: Vec<PackedScene>,
     managed_assemblies: Vec<String>,
+    managed_facades: Vec<String>,
+    game_assemblies: Vec<PackedAssembly>,
     native_plugins: Vec<String>,
     assets: Vec<String>,
 }
@@ -483,6 +494,21 @@ struct PackedScene {
     build_index: usize,
     unity_path: String,
     pack_path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PackedAssembly {
+    name: String,
+    pack_path: String,
+    scripts: Vec<PackedScript>,
+}
+
+#[derive(Debug, Serialize)]
+struct PackedScript {
+    file_name: String,
+    class_name: Option<String>,
+    guid: String,
+    namespace: Option<String>,
 }
 
 /// Collected Android plugin artifacts from `Assets/Plugins/Android/` and compatible `.meta` files.
@@ -591,10 +617,11 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
     fs::create_dir_all(&unbound_assets)?;
     fs::create_dir_all(&lib_stage)?;
 
-    // 1. Cross-compile libunbound.so for each requested ABI.
+    // 1. Cross-compile libunbound.so and publish trimmed .NET 10 Android runtime for each ABI.
     let workspace_root = find_workspace_root()?;
     let mut native_sizes: BTreeMap<String, u64> = BTreeMap::new();
-    for &abi in &abis {
+    let mut managed_runtime_dlls: Vec<String> = Vec::new();
+    for (idx, &abi) in abis.iter().enumerate() {
         let so_path =
             build_unbound_android_so(&workspace_root, &toolchain, abi, min_sdk, args.release)?;
         let abi_dir = lib_stage.join(abi.android_name());
@@ -604,13 +631,29 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
             .with_context(|| format!("copying {} -> {}", so_path.display(), dest.display()))?;
         let raw_bytes = fs::metadata(&dest)?.len();
         native_sizes.insert(abi.android_name().to_string(), raw_bytes);
+
+        let dlls = publish_android_managed_runtime(
+            &workspace_root,
+            abi,
+            &abi_dir,
+            &unbound_assets.join("managed"),
+            idx == 0,
+        )?;
+        if idx == 0 {
+            managed_runtime_dlls = dlls;
+        }
     }
 
-    // 2. Compile managed game scripts for Android (Player mode, UNITY_ANDROID, !UNITY_EDITOR).
-    let managed_assemblies = if args.skip_scripts {
-        Vec::new()
+    // 2. Compile managed game scripts for Android (Player mode, UNITY_ANDROID, !UNITY_EDITOR)
+    //    and pack UnityEngine module facades.
+    let (game_assemblies, managed_facades) = if args.skip_scripts {
+        (Vec::new(), Vec::new())
     } else {
-        compile_android_scripts(&project, &unbound_assets.join("managed"))?
+        compile_android_scripts_and_facades(
+            &project,
+            &unbound_assets.join("game"),
+            &unbound_assets.join("facades"),
+        )?
     };
 
     // 3. Collect Assets/Plugins/Android/ (.so, .jar, .aar, .java, AndroidManifest.xml, templates).
@@ -636,8 +679,16 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         pack_reachable_scenes_and_assets(&project, &unbound_assets)?;
 
     let graphics_apis = resolve_android_graphics_apis(settings);
+    let build_id = format!(
+        "{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
     let manifest = PackManifest {
-        format_version: 1,
+        format_version: 2,
+        build_id,
         product_name: product_name.clone(),
         company_name: company_name.clone(),
         package_name: package_name.clone(),
@@ -647,7 +698,9 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         graphics_apis,
         clear_color,
         scenes: packed_scenes,
-        managed_assemblies: managed_assemblies.clone(),
+        managed_assemblies: managed_runtime_dlls,
+        managed_facades,
+        game_assemblies,
         native_plugins: plugin_so_names.into_iter().collect(),
         assets: packed_assets,
     };
@@ -877,57 +930,211 @@ fn build_unbound_android_so(
     Ok(so)
 }
 
-fn compile_android_scripts(project: &Project, out_dir: &Path) -> Result<Vec<String>> {
-    let plugins = unbound_runtime::prepare_plugins(project);
-    let graph = project.script_graph_with_plugins(CompileMode::Player, "Android", &plugins)?;
-    if graph.assemblies.is_empty() {
-        return Ok(Vec::new());
-    }
-    let request = project.compile_request(
-        &graph,
-        CompileMode::Player,
-        false,
-        unbound_project::CodeOptimization::Release,
-    );
-    if request.assemblies.is_empty() {
-        return Ok(Vec::new());
-    }
+/// Native libraries from the .NET 10 `linux-bionic-*` runtime pack that are NOT needed when
+/// `libunbound.so` hosts `libcoreclr.so` directly via `coreclr_initialize` (omitting them saves
+/// ~615 KB compressed in every APK).
+const SKIPPED_DOTNET_NATIVE_LIBS: &[&str] = &["libhostfxr.so", "libhostpolicy.so"];
 
-    println!(
-        "Compiling {} managed script assemblies for Android...",
-        request.assemblies.len()
-    );
-    let runtime = unbound_host::ManagedRuntime::start()?;
-    let response: unbound_project::compile::CompileResponse = runtime.call("compile", &request)?;
-    if response.failed > 0 {
-        for asm in &response.assemblies {
-            if asm.status == "failed" {
-                for err in &asm.errors {
-                    eprintln!("  [{}] {err}", asm.name);
-                }
-            }
-        }
+/// Publishes `managed/Unbound.AndroidHost` for `abi`'s .NET `linux-bionic-*` RID with ILLink
+/// trimming, copies the native runtime `.so`s into `abi_lib_dir`, and (when `copy_managed_dlls`
+/// is true) copies the trimmed BCL + `UnityEngine.CoreModule.dll` + `Unbound.AndroidHost.dll`
+/// into `managed_out_dir`.
+fn publish_android_managed_runtime(
+    workspace_root: &Path,
+    abi: AndroidAbi,
+    abi_lib_dir: &Path,
+    managed_out_dir: &Path,
+    copy_managed_dlls: bool,
+) -> Result<Vec<String>> {
+    let csproj = workspace_root.join("managed/Unbound.AndroidHost/Unbound.AndroidHost.csproj");
+    if !csproj.is_file() {
         bail!(
-            "{} Android script assembly(s) failed to compile",
-            response.failed
+            "Unbound.AndroidHost project not found at {}",
+            csproj.display()
         );
     }
 
-    fs::create_dir_all(out_dir)?;
-    let mut packed = Vec::new();
-    for asm in &response.assemblies {
-        if let Some(dll) = &asm.dll
-            && dll.is_file()
-        {
-            let file_name = if asm.name.ends_with(".dll") {
-                asm.name.clone()
-            } else {
-                format!("{}.dll", asm.name)
-            };
-            fs::copy(dll, out_dir.join(&file_name))?;
-            packed.push(format!("managed/{file_name}"));
+    let rid = abi.dotnet_rid();
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".cache")))
+        .unwrap_or_else(|| workspace_root.join("target"));
+    let publish_dir = cache_root.join("unbound/android-runtime").join(rid);
+    if publish_dir.exists() {
+        fs::remove_dir_all(&publish_dir)?;
+    }
+    fs::create_dir_all(&publish_dir)?;
+
+    let dotnet = unbound_host::dotnet_sdk_root()
+        .map(|root| root.join(exe("dotnet")))
+        .unwrap_or_else(|_| PathBuf::from(exe("dotnet")));
+
+    println!("Publishing trimmed .NET 10 Android runtime ({rid})...");
+    let mut cmd = Command::new(&dotnet);
+    cmd.current_dir(workspace_root).args([
+        "publish",
+        &csproj.to_string_lossy(),
+        "-c",
+        "Release",
+        "-r",
+        rid,
+        "--self-contained",
+        "true",
+        "-p:UnboundNoStubs=true",
+        "-o",
+        &publish_dir.to_string_lossy(),
+        "--nologo",
+        "-v",
+        "minimal",
+    ]);
+    run_checked(&mut cmd, "dotnet publish Unbound.AndroidHost")?;
+
+    let mut packed_dlls = Vec::new();
+    if copy_managed_dlls {
+        fs::create_dir_all(managed_out_dir)?;
+    }
+
+    for entry in fs::read_dir(&publish_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".so") {
+            if SKIPPED_DOTNET_NATIVE_LIBS.contains(&name) {
+                continue;
+            }
+            fs::copy(&path, abi_lib_dir.join(name))?;
+        } else if copy_managed_dlls && name.ends_with(".dll") {
+            fs::copy(&path, managed_out_dir.join(name))?;
+            packed_dlls.push(format!("managed/{name}"));
         }
     }
+
+    if !abi_lib_dir.join("libcoreclr.so").is_file() {
+        bail!(
+            "dotnet publish for {rid} did not produce libcoreclr.so in {}",
+            publish_dir.display()
+        );
+    }
+
+    packed_dlls.sort();
+    Ok(packed_dlls)
+}
+
+fn compile_android_scripts_and_facades(
+    project: &Project,
+    game_out_dir: &Path,
+    facades_out_dir: &Path,
+) -> Result<(Vec<PackedAssembly>, Vec<String>)> {
+    let plugins = unbound_runtime::prepare_plugins(project);
+    let graph = project.script_graph_with_plugins(CompileMode::Player, "Android", &plugins)?;
+    let runtime = unbound_host::ManagedRuntime::start()?;
+
+    // Ensure UnityEngine module facades exist and pack all non-Editor UnityEngine*.dll facades.
+    let mut packed_facades = Vec::new();
+    if let Ok(facades) = unbound_runtime::config::ensure_facades(project, &runtime) {
+        fs::create_dir_all(facades_out_dir)?;
+        for entry in fs::read_dir(&facades.output_dir)?.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".dll")
+                && (name.starts_with("UnityEngine") || name == "netstandard.dll")
+                && name != "UnityEngine.CoreModule.dll"
+            {
+                fs::copy(&p, facades_out_dir.join(name))?;
+                packed_facades.push(format!("facades/{name}"));
+            }
+        }
+        packed_facades.sort();
+    }
+
+    let mut packed_assemblies = Vec::new();
+    if !graph.assemblies.is_empty() {
+        let request = project.compile_request(
+            &graph,
+            CompileMode::Player,
+            false,
+            unbound_project::CodeOptimization::Release,
+        );
+        if !request.assemblies.is_empty() {
+            println!(
+                "Compiling {} managed script assemblies for Android...",
+                request.assemblies.len()
+            );
+            let response: unbound_project::compile::CompileResponse =
+                runtime.call("compile", &request)?;
+            if response.failed > 0 {
+                for asm in &response.assemblies {
+                    if asm.status == "failed" {
+                        for err in &asm.errors {
+                            eprintln!("  [{}] {err}", asm.name);
+                        }
+                    }
+                }
+                bail!(
+                    "{} Android script assembly(s) failed to compile",
+                    response.failed
+                );
+            }
+
+            fs::create_dir_all(game_out_dir)?;
+            for asm in &response.assemblies {
+                if let Some(dll) = &asm.dll
+                    && dll.is_file()
+                {
+                    let file_name = if asm.name.ends_with(".dll") {
+                        asm.name.clone()
+                    } else {
+                        format!("{}.dll", asm.name)
+                    };
+                    fs::copy(dll, game_out_dir.join(&file_name))?;
+                    let mut scripts = Vec::new();
+                    if let Some(graph_asm) = graph.assemblies.iter().find(|a| a.name == asm.name) {
+                        for src in &graph_asm.sources {
+                            let Some(stem) = src.file.file_stem().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
+                            let Some(guid) = fs::read_to_string(&meta_path)
+                                .ok()
+                                .and_then(|t| parse_meta_guid(&t))
+                            else {
+                                continue;
+                            };
+                            let class = fs::read_to_string(&src.file).ok().and_then(|text| {
+                                unbound_project::script_class::script_class(&text, stem)
+                            });
+                            let (namespace, class_name) = match class {
+                                Some((ns, name)) => (Some(ns), name),
+                                None => (None, stem.to_string()),
+                            };
+                            scripts.push(PackedScript {
+                                file_name: stem.to_string(),
+                                class_name: Some(class_name),
+                                guid: guid.to_string(),
+                                namespace,
+                            });
+                        }
+                    }
+                    packed_assemblies.push(PackedAssembly {
+                        name: asm.name.clone(),
+                        pack_path: format!("game/{file_name}"),
+                        scripts,
+                    });
+                }
+            }
+        }
+    }
+
     // Also copy Android-compatible precompiled managed plugin DLLs.
     for plugin in &plugins {
         if plugin.compatible_with("Android")
@@ -938,13 +1145,21 @@ fn compile_android_scripts(project: &Project, out_dir: &Path) -> Result<Vec<Stri
                 .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
             && let Some(name) = plugin.file.file_name()
         {
-            fs::copy(&plugin.file, out_dir.join(name))?;
-            packed.push(format!("managed/{}", name.to_string_lossy()));
+            fs::create_dir_all(game_out_dir)?;
+            let name_str = name.to_string_lossy().into_owned();
+            fs::copy(&plugin.file, game_out_dir.join(&name_str))?;
+            let asm_name = name_str.trim_end_matches(".dll").to_string();
+            if !packed_assemblies.iter().any(|a| a.name == asm_name) {
+                packed_assemblies.push(PackedAssembly {
+                    name: asm_name,
+                    pack_path: format!("game/{name_str}"),
+                    scripts: Vec::new(),
+                });
+            }
         }
     }
-    packed.sort();
-    packed.dedup();
-    Ok(packed)
+
+    Ok((packed_assemblies, packed_facades))
 }
 
 fn collect_android_plugins(
@@ -1535,6 +1750,224 @@ public class UnityPlayerActivity extends NativeActivity {
 }
 "#,
     )?;
+
+    fs::write(
+        pkg_dir.join("ReflectionHelper.java"),
+        r#"package com.unity3d.player;
+
+import java.lang.reflect.Array;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Runtime Java reflection & dynamic proxy helper backing UnityEngine.AndroidJNIHelper and
+ * UnityEngine.AndroidJavaProxy on Android.
+ */
+public final class ReflectionHelper {
+    public static Constructor<?> getConstructorID(Class<?> clazz, String signature) {
+        if (clazz == null) return null;
+        Class<?>[] expected = parseParamTypes(clazz.getClassLoader(), signature);
+        Constructor<?> best = null;
+        float bestScore = 0f;
+        for (Constructor<?> c : clazz.getConstructors()) {
+            float score = matchParams(c.getParameterTypes(), expected);
+            if (score > bestScore) {
+                bestScore = score;
+                best = c;
+                if (score >= 1.0f) break;
+            }
+        }
+        return best;
+    }
+
+    public static Method getMethodID(Class<?> clazz, String methodName, String signature, boolean isStatic) {
+        if (clazz == null || methodName == null) return null;
+        Class<?>[] expectedParams = parseParamTypes(clazz.getClassLoader(), signature);
+        Class<?> expectedRet = parseReturnType(clazz.getClassLoader(), signature);
+        Method best = null;
+        float bestScore = 0f;
+        for (Class<?> cur = clazz; cur != null; cur = cur.getSuperclass()) {
+            for (Method m : cur.getDeclaredMethods()) {
+                if (!m.getName().equals(methodName)) continue;
+                if (Modifier.isStatic(m.getModifiers()) != isStatic) continue;
+                float pScore = matchParams(m.getParameterTypes(), expectedParams);
+                if (pScore <= 0f) continue;
+                float rScore = expectedRet == null ? 1f : matchType(m.getReturnType(), expectedRet);
+                if (rScore <= 0f) continue;
+                float score = pScore * rScore;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = m;
+                    if (score >= 1.0f) return best;
+                }
+            }
+        }
+        for (Method m : clazz.getMethods()) {
+            if (!m.getName().equals(methodName)) continue;
+            if (Modifier.isStatic(m.getModifiers()) != isStatic) continue;
+            float pScore = matchParams(m.getParameterTypes(), expectedParams);
+            if (pScore <= 0f) continue;
+            float rScore = expectedRet == null ? 1f : matchType(m.getReturnType(), expectedRet);
+            if (rScore <= 0f) continue;
+            float score = pScore * rScore;
+            if (score > bestScore) {
+                bestScore = score;
+                best = m;
+                if (score >= 1.0f) break;
+            }
+        }
+        return best;
+    }
+
+    public static Field getFieldID(Class<?> clazz, String fieldName, String signature, boolean isStatic) {
+        if (clazz == null || fieldName == null) return null;
+        Class<?> expected = (signature != null && !signature.isEmpty())
+            ? parseSingleType(clazz.getClassLoader(), signature, new int[] { 0 })
+            : null;
+        Field best = null;
+        float bestScore = 0f;
+        for (Class<?> cur = clazz; cur != null; cur = cur.getSuperclass()) {
+            for (Field f : cur.getDeclaredFields()) {
+                if (!f.getName().equals(fieldName)) continue;
+                if (Modifier.isStatic(f.getModifiers()) != isStatic) continue;
+                float score = expected == null ? 1f : matchType(f.getType(), expected);
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = f;
+                    if (score >= 1.0f) return best;
+                }
+            }
+        }
+        for (Field f : clazz.getFields()) {
+            if (!f.getName().equals(fieldName)) continue;
+            if (Modifier.isStatic(f.getModifiers()) != isStatic) continue;
+            float score = expected == null ? 1f : matchType(f.getType(), expected);
+            if (score > bestScore) {
+                bestScore = score;
+                best = f;
+                if (score >= 1.0f) break;
+            }
+        }
+        return best;
+    }
+
+    public static String getFieldSignature(Field field) {
+        return field == null ? "" : typeToSignature(field.getType());
+    }
+
+    public static Object newProxyInstance(final long delegateHandle, final Class<?> iface) {
+        if (iface == null) return null;
+        return Proxy.newProxyInstance(
+            iface.getClassLoader(),
+            new Class<?>[] { iface },
+            new InvocationHandler() {
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    return nativeProxyInvoke(delegateHandle, method.getName(), args != null ? args : new Object[0]);
+                }
+            }
+        );
+    }
+
+    private static native Object nativeProxyInvoke(long delegateHandle, String methodName, Object[] args);
+
+    private static String typeToSignature(Class<?> t) {
+        if (t == void.class) return "V";
+        if (t == boolean.class) return "Z";
+        if (t == byte.class) return "B";
+        if (t == char.class) return "C";
+        if (t == short.class) return "S";
+        if (t == int.class) return "I";
+        if (t == long.class) return "J";
+        if (t == float.class) return "F";
+        if (t == double.class) return "D";
+        if (t.isArray()) return "[" + typeToSignature(t.getComponentType());
+        return "L" + t.getName().replace('.', '/') + ";";
+    }
+
+    private static Class<?>[] parseParamTypes(ClassLoader cl, String sig) {
+        if (sig == null || sig.isEmpty()) return new Class<?>[0];
+        int start = sig.indexOf('(');
+        int end = sig.indexOf(')');
+        if (start < 0 || end < 0 || end <= start + 1) return new Class<?>[0];
+        String inside = sig.substring(start + 1, end);
+        List<Class<?>> types = new ArrayList<>();
+        int[] idx = new int[] { 0 };
+        while (idx[0] < inside.length()) {
+            Class<?> t = parseSingleType(cl, inside, idx);
+            if (t == null) break;
+            types.add(t);
+        }
+        return types.toArray(new Class<?>[0]);
+    }
+
+    private static Class<?> parseReturnType(ClassLoader cl, String sig) {
+        if (sig == null || sig.isEmpty()) return null;
+        int end = sig.indexOf(')');
+        if (end < 0 || end + 1 >= sig.length()) return null;
+        return parseSingleType(cl, sig.substring(end + 1), new int[] { 0 });
+    }
+
+    private static Class<?> parseSingleType(ClassLoader cl, String s, int[] idx) {
+        if (idx[0] >= s.length()) return null;
+        char c = s.charAt(idx[0]++);
+        switch (c) {
+            case 'V': return void.class;
+            case 'Z': return boolean.class;
+            case 'B': return byte.class;
+            case 'C': return char.class;
+            case 'S': return short.class;
+            case 'I': return int.class;
+            case 'J': return long.class;
+            case 'F': return float.class;
+            case 'D': return double.class;
+            case '[': {
+                Class<?> elem = parseSingleType(cl, s, idx);
+                return elem == null ? null : Array.newInstance(elem, 0).getClass();
+            }
+            case 'L': {
+                int semi = s.indexOf(';', idx[0]);
+                if (semi < 0) return Object.class;
+                String name = s.substring(idx[0], semi).replace('/', '.');
+                idx[0] = semi + 1;
+                try {
+                    return Class.forName(name, false, cl != null ? cl : ReflectionHelper.class.getClassLoader());
+                } catch (ClassNotFoundException e) {
+                    return Object.class;
+                }
+            }
+            default:
+                return Object.class;
+        }
+    }
+
+    private static float matchParams(Class<?>[] actual, Class<?>[] expected) {
+        if (actual.length != expected.length) return 0f;
+        float score = 1f;
+        for (int i = 0; i < actual.length; i++) {
+            float m = matchType(actual[i], expected[i]);
+            if (m <= 0f) return 0f;
+            score *= m;
+        }
+        return score;
+    }
+
+    private static float matchType(Class<?> actual, Class<?> expected) {
+        if (actual == expected) return 1.0f;
+        if (actual.isPrimitive() || expected.isPrimitive()) return 0f;
+        if (expected.isAssignableFrom(actual)) return 0.75f;
+        if (actual.isAssignableFrom(expected)) return 0.5f;
+        return 0f;
+    }
+}
+"#,
+    )?;
     Ok(())
 }
 
@@ -1948,9 +2381,19 @@ fn print_size_report(
     let mut zip = ZipArchive::new(file)?;
     let mut dex_compressed = 0u64;
     let mut dex_raw = 0u64;
-    let mut lib_compressed = 0u64;
-    let mut managed_compressed = 0u64;
-    let mut managed_raw = 0u64;
+    let mut unbound_so_compressed = 0u64;
+    let mut coreclr_so_compressed = 0u64;
+    let mut coreclr_so_raw = 0u64;
+    let mut plugin_so_compressed = 0u64;
+    let mut plugin_so_raw = 0u64;
+    let mut bcl_compressed = 0u64;
+    let mut bcl_raw = 0u64;
+    let mut ue_compressed = 0u64;
+    let mut ue_raw = 0u64;
+    let mut facades_compressed = 0u64;
+    let mut facades_raw = 0u64;
+    let mut game_compressed = 0u64;
+    let mut game_raw = 0u64;
     let mut assets_compressed = 0u64;
     let mut assets_raw = 0u64;
 
@@ -1961,10 +2404,37 @@ fn print_size_report(
             dex_compressed += entry.compressed_size();
             dex_raw += entry.size();
         } else if name.starts_with("lib/") {
-            lib_compressed += entry.compressed_size();
+            let fname = Path::new(name.as_ref())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if fname == "libunbound.so" {
+                unbound_so_compressed += entry.compressed_size();
+            } else if fname == "libcoreclr.so" || fname.starts_with("libSystem.") {
+                coreclr_so_compressed += entry.compressed_size();
+                coreclr_so_raw += entry.size();
+            } else {
+                plugin_so_compressed += entry.compressed_size();
+                plugin_so_raw += entry.size();
+            }
         } else if name.starts_with("assets/unbound/managed/") {
-            managed_compressed += entry.compressed_size();
-            managed_raw += entry.size();
+            let fname = Path::new(name.as_ref())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if fname == "UnityEngine.CoreModule.dll" || fname == "Unbound.AndroidHost.dll" {
+                ue_compressed += entry.compressed_size();
+                ue_raw += entry.size();
+            } else {
+                bcl_compressed += entry.compressed_size();
+                bcl_raw += entry.size();
+            }
+        } else if name.starts_with("assets/unbound/facades/") {
+            facades_compressed += entry.compressed_size();
+            facades_raw += entry.size();
+        } else if name.starts_with("assets/unbound/game/") {
+            game_compressed += entry.compressed_size();
+            game_raw += entry.size();
         } else if name.starts_with("assets/") {
             assets_compressed += entry.compressed_size();
             assets_raw += entry.size();
@@ -1977,32 +2447,52 @@ fn print_size_report(
         apk_path.display()
     );
     println!(
-        "  Total APK size:     {:>10} bytes ({:.2} MB)",
+        "  Total APK size:            {:>10} bytes ({:.2} MB)",
         total_apk,
         total_apk as f64 / 1_048_576.0
     );
     for (abi, raw) in native_raw_sizes {
         println!(
-            "  lib/{abi}/libunbound.so (raw): {:>10} bytes ({:.2} MB)",
-            raw,
+            "  lib/{abi}/libunbound.so:   {:>10} bytes compressed ({:.2} MB raw)",
+            unbound_so_compressed,
             *raw as f64 / 1_048_576.0
         );
     }
     println!(
-        "  Native libs (APK):  {:>10} bytes ({:.2} MB compressed)",
-        lib_compressed,
-        lib_compressed as f64 / 1_048_576.0
+        "  CoreCLR runtime .so:       {:>10} bytes compressed ({:.2} MB raw)",
+        coreclr_so_compressed,
+        coreclr_so_raw as f64 / 1_048_576.0
+    );
+    if plugin_so_raw > 0 {
+        println!(
+            "  Native plugin .so:         {:>10} bytes compressed ({} bytes raw)",
+            plugin_so_compressed, plugin_so_raw
+        );
+    }
+    println!(
+        "  Trimmed .NET 10 BCL:       {:>10} bytes compressed ({:.2} MB raw)",
+        bcl_compressed,
+        bcl_raw as f64 / 1_048_576.0
     );
     println!(
-        "  Managed payload:    {:>10} bytes ({} bytes raw)",
-        managed_compressed, managed_raw
+        "  UnityEngine + AndroidHost: {:>10} bytes compressed ({:.2} MB raw)",
+        ue_compressed,
+        ue_raw as f64 / 1_048_576.0
     );
     println!(
-        "  Packed assets:      {:>10} bytes ({} bytes raw)",
+        "  UnityEngine facades:       {:>10} bytes compressed ({} bytes raw)",
+        facades_compressed, facades_raw
+    );
+    println!(
+        "  Game assemblies:           {:>10} bytes compressed ({} bytes raw)",
+        game_compressed, game_raw
+    );
+    println!(
+        "  Packed scenes & assets:    {:>10} bytes compressed ({} bytes raw)",
         assets_compressed, assets_raw
     );
     println!(
-        "  classes.dex:        {:>10} bytes ({} bytes raw)",
+        "  classes.dex:               {:>10} bytes compressed ({} bytes raw)",
         dex_compressed, dex_raw
     );
     Ok(())

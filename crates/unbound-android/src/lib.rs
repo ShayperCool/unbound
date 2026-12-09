@@ -1,12 +1,15 @@
 //! Standalone Android runtime (`libunbound.so`):
 //! - `android_main` entry point via `android-activity` (`NativeActivity`) + `winit` Android loop
-//! - `wgpu` Vulkan / OpenGL ES 3 surface & frame loop driven by `assets/unbound/manifest.json`
+//! - Embedded .NET 10 CoreCLR (`libcoreclr.so`) managed host running real `UnityEngine.CoreModule`
+//!   and game `MonoBehaviour` scripts (`managed_host`)
+//! - `wgpu` Vulkan / OpenGL ES 3 surface & 3D scene renderer driven by `assets/unbound/manifest.json`
 //! - Real `JavaVM*` / `JNIEnv*` bridge (`jni_bridge`) backing `UnityEngine.AndroidJNI` and
 //!   `com.unity3d.player.UnityPlayer`
 //! - Unity Native Plugin ABI (`plugins`) sharing `unbound_plugin_api` (`IUnityInterfaces`,
 //!   `IUnityGraphics`, `IUnityGraphicsVulkan`, `UnityPluginLoad`, `UnityPluginUnload`)
 pub mod asset_pack;
 pub mod jni_bridge;
+pub mod managed_host;
 pub mod plugins;
 #[cfg(target_os = "android")]
 pub mod renderer;
@@ -16,6 +19,7 @@ mod logcat {
     use std::ffi::{CString, c_char, c_int};
 
     const ANDROID_LOG_INFO: c_int = 4;
+    const ANDROID_LOG_WARN: c_int = 5;
     const ANDROID_LOG_ERROR: c_int = 6;
     const TAG: &std::ffi::CStr = c"Unbound";
 
@@ -24,20 +28,24 @@ mod logcat {
         fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
     }
 
-    pub fn info(msg: &str) {
+    pub fn write(prio: c_int, msg: &str) {
         if let Ok(c) = CString::new(msg) {
             unsafe {
-                __android_log_write(ANDROID_LOG_INFO, TAG.as_ptr(), c.as_ptr());
+                __android_log_write(prio, TAG.as_ptr(), c.as_ptr());
             }
         }
     }
 
+    pub fn info(msg: &str) {
+        write(ANDROID_LOG_INFO, msg);
+    }
+
+    pub fn warn(msg: &str) {
+        write(ANDROID_LOG_WARN, msg);
+    }
+
     pub fn error(msg: &str) {
-        if let Ok(c) = CString::new(msg) {
-            unsafe {
-                __android_log_write(ANDROID_LOG_ERROR, TAG.as_ptr(), c.as_ptr());
-            }
-        }
+        write(ANDROID_LOG_ERROR, msg);
     }
 }
 
@@ -46,6 +54,13 @@ pub(crate) fn android_log_info(msg: &str) {
     logcat::info(msg);
     #[cfg(not(target_os = "android"))]
     tracing::info!("{msg}");
+}
+
+pub(crate) fn android_log_warn(msg: &str) {
+    #[cfg(target_os = "android")]
+    logcat::warn(msg);
+    #[cfg(not(target_os = "android"))]
+    tracing::warn!("{msg}");
 }
 
 pub(crate) fn android_log_error(msg: &str) {
@@ -59,9 +74,11 @@ pub(crate) fn android_log_error(msg: &str) {
 mod app_loop {
     use crate::asset_pack::{AndroidPackManifest, load_android_manifest};
     use crate::jni_bridge;
+    use crate::managed_host::AndroidManagedHost;
     use crate::plugins;
     use crate::renderer::AndroidRenderer;
     use std::sync::Arc;
+    use std::time::Instant;
     use winit::application::ApplicationHandler;
     use winit::event::{TouchPhase, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -70,20 +87,28 @@ mod app_loop {
     use winit::window::{Window, WindowAttributes, WindowId};
 
     struct UnboundAndroidApp {
+        android_app: AndroidApp,
         manifest: AndroidPackManifest,
         window: Option<Arc<Window>>,
         renderer: Option<AndroidRenderer>,
+        managed: Option<AndroidManagedHost>,
+        managed_attempted: bool,
         plugins_initialized: bool,
+        last_frame: Instant,
         frame_count: u64,
     }
 
     impl UnboundAndroidApp {
-        fn new(manifest: AndroidPackManifest) -> Self {
+        fn new(android_app: AndroidApp, manifest: AndroidPackManifest) -> Self {
             Self {
+                android_app,
                 manifest,
                 window: None,
                 renderer: None,
+                managed: None,
+                managed_attempted: false,
                 plugins_initialized: false,
+                last_frame: Instant::now(),
                 frame_count: 0,
             }
         }
@@ -114,6 +139,28 @@ mod app_loop {
                         plugins::notify_device_initialized();
                         self.plugins_initialized = true;
                     }
+                    if !self.managed_attempted && !self.manifest.managed_assemblies.is_empty() {
+                        self.managed_attempted = true;
+                        let (w, h) = renderer.surface_size();
+                        match AndroidManagedHost::start(
+                            &self.android_app,
+                            &self.manifest,
+                            renderer.graphics_device_name(),
+                            w,
+                            h,
+                        ) {
+                            Ok(host) => {
+                                crate::android_log_info("Unbound: managed runtime booted");
+                                self.managed = Some(host);
+                            }
+                            Err(err) => {
+                                crate::android_log_error(&format!(
+                                    "Unbound: failed to boot managed runtime: {err:#}"
+                                ));
+                            }
+                        }
+                    }
+                    self.last_frame = Instant::now();
                     self.renderer = Some(renderer);
                     self.window = Some(window.clone());
                     window.request_redraw();
@@ -161,12 +208,33 @@ mod app_loop {
                             "Unbound: UnitySendMessage({}.{}, {:?})",
                             msg.game_object, msg.method, msg.message
                         ));
+                        if let Some(managed) = &self.managed {
+                            managed.deliver_message(&msg.game_object, &msg.method, &msg.message);
+                        }
                     }
+                    let now = Instant::now();
+                    let dt = now.duration_since(self.last_frame).as_secs_f32();
+                    self.last_frame = now;
+
+                    if let (Some(managed), Some(renderer)) = (&self.managed, &self.renderer) {
+                        let (w, h) = renderer.surface_size();
+                        if managed.tick(dt, w, h) {
+                            event_loop.exit();
+                            return;
+                        }
+                    }
+
                     if let Some(renderer) = &mut self.renderer {
                         if let Err(err) = renderer.render_frame() {
                             crate::android_log_error(&format!("Unbound: frame error: {err:#}"));
                         } else {
                             self.frame_count += 1;
+                            if self.frame_count == 1 || self.frame_count == 30 {
+                                crate::android_log_info(&format!(
+                                    "Unbound: rendered frame {}",
+                                    self.frame_count
+                                ));
+                            }
                         }
                     }
                     if let Some(window) = &self.window {
@@ -182,6 +250,9 @@ mod app_loop {
                 "Unbound: exiting after {} frames",
                 self.frame_count
             ));
+            if let Some(mut managed) = self.managed.take() {
+                managed.shutdown();
+            }
             plugins::shutdown_plugins();
             self.renderer = None;
             self.window = None;
@@ -194,14 +265,16 @@ mod app_loop {
         jni_bridge::register_from_android_app(app.vm_as_ptr(), app.activity_as_ptr());
         let manifest = load_android_manifest(&app);
         crate::android_log_info(&format!(
-            "Unbound: android_main '{}' v{} (scenes={}, managed={}, plugins={})",
+            "Unbound: android_main '{}' v{} (scenes={}, runtime_dlls={}, game_asms={}, plugins={})",
             manifest.product_name,
             manifest.version_name,
             manifest.scenes.len(),
             manifest.managed_assemblies.len(),
+            manifest.game_assemblies.len(),
             manifest.native_plugins.len(),
         ));
 
+        let app_clone = app.clone();
         let event_loop = match EventLoop::builder().with_android_app(app).build() {
             Ok(el) => el,
             Err(err) => {
@@ -212,7 +285,7 @@ mod app_loop {
             }
         };
         event_loop.set_control_flow(ControlFlow::Poll);
-        let mut handler = UnboundAndroidApp::new(manifest);
+        let mut handler = UnboundAndroidApp::new(app_clone, manifest);
         if let Err(err) = event_loop.run_app(&mut handler) {
             crate::android_log_error(&format!("Unbound: Android event loop error: {err}"));
         }

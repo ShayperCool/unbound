@@ -1965,6 +1965,11 @@ namespace Unbound.Runtime
         /// <remarks>Without the native side (tests) the commands stay recorded.</remarks>
         internal static void PluginEvent(IntPtr callback, int eventId)
         {
+            if (ProjectInfo.IsAndroidPlayer)
+            {
+                AndroidJniNative.IssuePluginEvent(callback, eventId);
+                return;
+            }
             U8(PluginOp);
             U8(PluginEventKind);
             U64((ulong)callback);
@@ -1975,6 +1980,11 @@ namespace Unbound.Runtime
         /// <inheritdoc cref="PluginEvent"/>
         internal static void PluginEventAndData(IntPtr callback, int eventId, IntPtr data)
         {
+            if (ProjectInfo.IsAndroidPlayer)
+            {
+                AndroidJniNative.IssuePluginEventAndData(callback, eventId, data);
+                return;
+            }
             U8(PluginOp);
             U8(PluginEventAndDataKind);
             U64((ulong)callback);

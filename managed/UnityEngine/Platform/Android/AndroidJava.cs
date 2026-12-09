@@ -377,8 +377,24 @@ namespace UnityEngine
             IntPtr jthrowable = AndroidJNI.ExceptionOccurred();
             if (jthrowable == IntPtr.Zero) return;
             AndroidJNI.ExceptionClear();
+            string message = "java.lang.Throwable";
+            if (Unbound.Runtime.AndroidJniNative.Enabled)
+            {
+                IntPtr cls = AndroidJNI.GetObjectClass(jthrowable);
+                if (cls != IntPtr.Zero)
+                {
+                    IntPtr toStr = AndroidJNI.GetMethodID(cls, "toString", "()Ljava/lang/String;");
+                    if (toStr != IntPtr.Zero)
+                    {
+                        string s = AndroidJNI.CallStringMethod(jthrowable, toStr, Array.Empty<jvalue>());
+                        if (AndroidJNI.ExceptionOccurred() != IntPtr.Zero) AndroidJNI.ExceptionClear();
+                        else if (!string.IsNullOrEmpty(s)) message = s;
+                    }
+                    AndroidJNI.DeleteLocalRef(cls);
+                }
+            }
             AndroidJNI.DeleteLocalRef(jthrowable);
-            throw new AndroidJavaException("java.lang.Throwable", "");
+            throw new AndroidJavaException(message, "");
         }
 
         public static void DeleteLocalRef(IntPtr localref)
@@ -594,10 +610,63 @@ namespace UnityEngine
 
         public static IntPtr CreateJavaRunnable(AndroidJavaRunnable jrunnable) => CreateJavaProxy(new AndroidJavaRunnableProxy(jrunnable));
 
-        public static IntPtr CreateJavaProxy(AndroidJavaProxy proxy) =>
-            AndroidReflection.NewProxyInstance(IntPtr.Zero, IntPtr.Zero, proxy.javaInterface.GetRawClass());
+        public static IntPtr CreateJavaProxy(AndroidJavaProxy proxy)
+        {
+            if (!Unbound.Runtime.AndroidJniNative.Enabled)
+                return AndroidReflection.NewProxyInstance(IntPtr.Zero, IntPtr.Zero, proxy.javaInterface.GetRawClass());
+            var handle = System.Runtime.InteropServices.GCHandle.Alloc(proxy);
+            return AndroidReflection.NewProxyInstance(IntPtr.Zero, System.Runtime.InteropServices.GCHandle.ToIntPtr(handle), proxy.javaInterface.GetRawClass());
+        }
 
-        public static IntPtr ConvertToJNIArray(Array array) => IntPtr.Zero;
+        public static IntPtr ConvertToJNIArray(Array array)
+        {
+            if (!Unbound.Runtime.AndroidJniNative.Enabled || array == null) return IntPtr.Zero;
+            return array switch
+            {
+                bool[] a => AndroidJNI.ToBooleanArray(a),
+                sbyte[] a => AndroidJNI.ToSByteArray(a),
+                byte[] a => AndroidJNI.ToByteArray(a),
+                char[] a => AndroidJNI.ToCharArray(a),
+                short[] a => AndroidJNI.ToShortArray(a),
+                int[] a => AndroidJNI.ToIntArray(a),
+                long[] a => AndroidJNI.ToLongArray(a),
+                float[] a => AndroidJNI.ToFloatArray(a),
+                double[] a => AndroidJNI.ToDoubleArray(a),
+                string[] a => ConvertStringArrayToJNI(a),
+                AndroidJavaObject[] a => ConvertObjectArrayToJNI(a),
+                _ => IntPtr.Zero,
+            };
+        }
+
+        static IntPtr ConvertStringArrayToJNI(string[] array)
+        {
+            IntPtr strCls = AndroidJNI.FindClass("java/lang/String");
+            try
+            {
+                IntPtr jarr = AndroidJNI.NewObjectArray(array.Length, strCls, IntPtr.Zero);
+                for (int i = 0; i < array.Length; i++)
+                {
+                    IntPtr s = array[i] == null ? IntPtr.Zero : AndroidJNI.NewString(array[i]);
+                    AndroidJNI.SetObjectArrayElement(jarr, i, s);
+                    if (s != IntPtr.Zero) AndroidJNI.DeleteLocalRef(s);
+                }
+                return jarr;
+            }
+            finally { if (strCls != IntPtr.Zero) AndroidJNI.DeleteLocalRef(strCls); }
+        }
+
+        static IntPtr ConvertObjectArrayToJNI(AndroidJavaObject[] array)
+        {
+            IntPtr objCls = AndroidJNI.FindClass("java/lang/Object");
+            try
+            {
+                IntPtr jarr = AndroidJNI.NewObjectArray(array.Length, objCls, IntPtr.Zero);
+                for (int i = 0; i < array.Length; i++)
+                    AndroidJNI.SetObjectArrayElement(jarr, i, array[i]?.GetRawObject() ?? IntPtr.Zero);
+                return jarr;
+            }
+            finally { if (objCls != IntPtr.Zero) AndroidJNI.DeleteLocalRef(objCls); }
+        }
 
         public static jvalue[] CreateJNIArgArray(object[] args)
         {
@@ -695,7 +764,43 @@ namespace UnityEngine
         }
 
         [Unbound.EditorFaithful("measured: tests/projects/platform")]
-        public static ArrayType ConvertFromJNIArray<ArrayType>(IntPtr array) => default;
+        public static ArrayType ConvertFromJNIArray<ArrayType>(IntPtr array)
+        {
+            if (!Unbound.Runtime.AndroidJniNative.Enabled || array == IntPtr.Zero) return default;
+            Type t = typeof(ArrayType);
+            if (t == typeof(bool[])) return (ArrayType)(object)AndroidJNI.FromBooleanArray(array);
+            if (t == typeof(sbyte[])) return (ArrayType)(object)AndroidJNI.FromSByteArray(array);
+            if (t == typeof(byte[])) return (ArrayType)(object)AndroidJNI.FromByteArray(array);
+            if (t == typeof(char[])) return (ArrayType)(object)AndroidJNI.FromCharArray(array);
+            if (t == typeof(short[])) return (ArrayType)(object)AndroidJNI.FromShortArray(array);
+            if (t == typeof(int[])) return (ArrayType)(object)AndroidJNI.FromIntArray(array);
+            if (t == typeof(long[])) return (ArrayType)(object)AndroidJNI.FromLongArray(array);
+            if (t == typeof(float[])) return (ArrayType)(object)AndroidJNI.FromFloatArray(array);
+            if (t == typeof(double[])) return (ArrayType)(object)AndroidJNI.FromDoubleArray(array);
+            if (t == typeof(string[]))
+            {
+                int len = AndroidJNI.GetArrayLength(array);
+                var arr = new string[len];
+                for (int i = 0; i < len; i++)
+                {
+                    IntPtr el = AndroidJNI.GetObjectArrayElement(array, i);
+                    arr[i] = el == IntPtr.Zero ? null : Unbound.Runtime.AndroidJniNative.ReadJStringAndDeleteLocalRef(el);
+                }
+                return (ArrayType)(object)arr;
+            }
+            if (t == typeof(AndroidJavaObject[]))
+            {
+                int len = AndroidJNI.GetArrayLength(array);
+                var arr = new AndroidJavaObject[len];
+                for (int i = 0; i < len; i++)
+                {
+                    IntPtr el = AndroidJNI.GetObjectArrayElement(array, i);
+                    arr[i] = el == IntPtr.Zero ? null : AndroidJavaObject.AndroidJavaObjectDeleteLocalRef(el);
+                }
+                return (ArrayType)(object)arr;
+            }
+            return default;
+        }
 
         public static IntPtr GetMethodID<ReturnType>(IntPtr jclass, string methodName, object[] args, bool isStatic) =>
             GetMethodID(jclass, methodName, GetSignature<ReturnType>(args), isStatic);
@@ -728,15 +833,135 @@ namespace UnityEngine
         public static void Unbox(IntPtr obj, out bool value) => value = default;
     }
 
-    /// <summary>Java reflection through the JNI; the Editor has no VM, so nothing is found.</summary>
+    /// <summary>Java reflection through the JNI; the Editor has no VM, so nothing is found.
+    /// On Android, delegates to <c>com.unity3d.player.ReflectionHelper</c>.</summary>
     [Unbound.EditorFaithful("the Editor on a desktop has no Java VM: nothing is found")]
     internal partial class AndroidReflection
     {
-        public static IntPtr GetConstructorMember(IntPtr jclass, string signature) => IntPtr.Zero;
-        public static IntPtr GetMethodMember(IntPtr jclass, string methodName, string signature, bool isStatic) => IntPtr.Zero;
-        public static IntPtr GetFieldMember(IntPtr jclass, string fieldName, string signature, bool isStatic) => IntPtr.Zero;
-        public static IntPtr GetFieldClass(IntPtr field) => IntPtr.Zero;
-        public static string GetFieldSignature(IntPtr field) => null;
-        public static IntPtr NewProxyInstance(IntPtr player, IntPtr delegateHandle, IntPtr interfaze) => IntPtr.Zero;
+        static IntPtr s_HelperClass;
+        static IntPtr s_GetConstructorID;
+        static IntPtr s_GetMethodID;
+        static IntPtr s_GetFieldID;
+        static IntPtr s_GetFieldSignature;
+        static IntPtr s_GetDeclaringClass;
+        static IntPtr s_NewProxyInstance;
+
+        static bool EnsureHelper()
+        {
+            if (!Unbound.Runtime.AndroidJniNative.Enabled) return false;
+            if (s_HelperClass != IntPtr.Zero) return true;
+            IntPtr cls = AndroidJNI.FindClass("com/unity3d/player/ReflectionHelper");
+            if (cls == IntPtr.Zero)
+            {
+                if (AndroidJNI.ExceptionOccurred() != IntPtr.Zero) AndroidJNI.ExceptionClear();
+                return false;
+            }
+            s_HelperClass = AndroidJNI.NewGlobalRef(cls);
+            AndroidJNI.DeleteLocalRef(cls);
+            s_GetConstructorID = AndroidJNI.GetStaticMethodID(s_HelperClass, "getConstructorID", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/reflect/Constructor;");
+            s_GetMethodID = AndroidJNI.GetStaticMethodID(s_HelperClass, "getMethodID", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/reflect/Method;");
+            s_GetFieldID = AndroidJNI.GetStaticMethodID(s_HelperClass, "getFieldID", "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/reflect/Field;");
+            s_GetFieldSignature = AndroidJNI.GetStaticMethodID(s_HelperClass, "getFieldSignature", "(Ljava/lang/reflect/Field;)Ljava/lang/String;");
+            s_NewProxyInstance = AndroidJNI.GetStaticMethodID(s_HelperClass, "newProxyInstance", "(JLjava/lang/Class;)Ljava/lang/Object;");
+            IntPtr fieldCls = AndroidJNI.FindClass("java/lang/reflect/Field");
+            if (fieldCls != IntPtr.Zero)
+            {
+                s_GetDeclaringClass = AndroidJNI.GetMethodID(fieldCls, "getDeclaringClass", "()Ljava/lang/Class;");
+                AndroidJNI.DeleteLocalRef(fieldCls);
+            }
+            if (AndroidJNI.ExceptionOccurred() != IntPtr.Zero) AndroidJNI.ExceptionClear();
+            return s_HelperClass != IntPtr.Zero;
+        }
+
+        public static IntPtr GetConstructorMember(IntPtr jclass, string signature)
+        {
+            if (!EnsureHelper() || jclass == IntPtr.Zero || s_GetConstructorID == IntPtr.Zero) return IntPtr.Zero;
+            IntPtr jsig = AndroidJNI.NewStringUTF(signature ?? "");
+            try
+            {
+                var args = new jvalue[2];
+                args[0].l = jclass;
+                args[1].l = jsig;
+                IntPtr res = AndroidJNI.CallStaticObjectMethod(s_HelperClass, s_GetConstructorID, args);
+                AndroidJNISafe.CheckException();
+                return res;
+            }
+            finally { AndroidJNISafe.DeleteLocalRef(jsig); }
+        }
+
+        public static IntPtr GetMethodMember(IntPtr jclass, string methodName, string signature, bool isStatic)
+        {
+            if (!EnsureHelper() || jclass == IntPtr.Zero || s_GetMethodID == IntPtr.Zero) return IntPtr.Zero;
+            IntPtr jname = AndroidJNI.NewStringUTF(methodName ?? "");
+            IntPtr jsig = AndroidJNI.NewStringUTF(signature ?? "");
+            try
+            {
+                var args = new jvalue[4];
+                args[0].l = jclass;
+                args[1].l = jname;
+                args[2].l = jsig;
+                args[3].z = isStatic;
+                IntPtr res = AndroidJNI.CallStaticObjectMethod(s_HelperClass, s_GetMethodID, args);
+                AndroidJNISafe.CheckException();
+                return res;
+            }
+            finally
+            {
+                AndroidJNISafe.DeleteLocalRef(jname);
+                AndroidJNISafe.DeleteLocalRef(jsig);
+            }
+        }
+
+        public static IntPtr GetFieldMember(IntPtr jclass, string fieldName, string signature, bool isStatic)
+        {
+            if (!EnsureHelper() || jclass == IntPtr.Zero || s_GetFieldID == IntPtr.Zero) return IntPtr.Zero;
+            IntPtr jname = AndroidJNI.NewStringUTF(fieldName ?? "");
+            IntPtr jsig = AndroidJNI.NewStringUTF(signature ?? "");
+            try
+            {
+                var args = new jvalue[4];
+                args[0].l = jclass;
+                args[1].l = jname;
+                args[2].l = jsig;
+                args[3].z = isStatic;
+                IntPtr res = AndroidJNI.CallStaticObjectMethod(s_HelperClass, s_GetFieldID, args);
+                AndroidJNISafe.CheckException();
+                return res;
+            }
+            finally
+            {
+                AndroidJNISafe.DeleteLocalRef(jname);
+                AndroidJNISafe.DeleteLocalRef(jsig);
+            }
+        }
+
+        public static IntPtr GetFieldClass(IntPtr field)
+        {
+            if (!EnsureHelper() || field == IntPtr.Zero || s_GetDeclaringClass == IntPtr.Zero) return IntPtr.Zero;
+            IntPtr res = AndroidJNI.CallObjectMethod(field, s_GetDeclaringClass, Array.Empty<jvalue>());
+            AndroidJNISafe.CheckException();
+            return res;
+        }
+
+        public static string GetFieldSignature(IntPtr field)
+        {
+            if (!EnsureHelper() || field == IntPtr.Zero || s_GetFieldSignature == IntPtr.Zero) return null;
+            var args = new jvalue[1];
+            args[0].l = field;
+            string res = AndroidJNI.CallStaticStringMethod(s_HelperClass, s_GetFieldSignature, args);
+            AndroidJNISafe.CheckException();
+            return res;
+        }
+
+        public static IntPtr NewProxyInstance(IntPtr player, IntPtr delegateHandle, IntPtr interfaze)
+        {
+            if (!EnsureHelper() || interfaze == IntPtr.Zero || s_NewProxyInstance == IntPtr.Zero) return IntPtr.Zero;
+            var args = new jvalue[2];
+            args[0].j = (long)delegateHandle;
+            args[1].l = interfaze;
+            IntPtr res = AndroidJNI.CallStaticObjectMethod(s_HelperClass, s_NewProxyInstance, args);
+            AndroidJNISafe.CheckException();
+            return res;
+        }
     }
 }

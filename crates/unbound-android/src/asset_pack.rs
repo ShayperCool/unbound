@@ -6,6 +6,9 @@ use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AndroidPackManifest {
     pub format_version: u32,
+    /// Unique build stamp so reinstalled APKs refresh extracted runtime payloads cleanly.
+    #[serde(default)]
+    pub build_id: String,
     pub product_name: String,
     pub company_name: String,
     pub package_name: String,
@@ -18,8 +21,16 @@ pub struct AndroidPackManifest {
     pub clear_color: [f32; 4],
     /// Packed build scenes relative to `assets/unbound/`.
     pub scenes: Vec<PackedSceneEntry>,
-    /// Compiled managed assemblies relative to `assets/unbound/`.
+    /// CoreCLR runtime + trimmed BCL + `UnityEngine.CoreModule.dll` + `Unbound.AndroidHost.dll`
+    /// paths relative to `assets/unbound/`.
+    #[serde(default)]
     pub managed_assemblies: Vec<String>,
+    /// Unity module facade DLL paths relative to `assets/unbound/`.
+    #[serde(default)]
+    pub managed_facades: Vec<String>,
+    /// Compiled game & managed-plugin assemblies with script GUID metadata.
+    #[serde(default)]
+    pub game_assemblies: Vec<PackedAssemblyEntry>,
     /// Native plugin library names (e.g. `libmyplugin.so`) packaged in `lib/<abi>/`.
     pub native_plugins: Vec<String>,
     /// Packed asset paths relative to `assets/unbound/`.
@@ -33,10 +44,29 @@ pub struct PackedSceneEntry {
     pub pack_path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackedAssemblyEntry {
+    pub name: String,
+    pub pack_path: String,
+    #[serde(default)]
+    pub scripts: Vec<PackedScriptEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackedScriptEntry {
+    pub file_name: String,
+    #[serde(default)]
+    pub class_name: Option<String>,
+    pub guid: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
 impl Default for AndroidPackManifest {
     fn default() -> Self {
         Self {
-            format_version: 1,
+            format_version: 2,
+            build_id: String::new(),
             product_name: "UnboundPlayer".to_string(),
             company_name: "DefaultCompany".to_string(),
             package_name: "com.unbound.player".to_string(),
@@ -48,6 +78,8 @@ impl Default for AndroidPackManifest {
             clear_color: [0.19215687, 0.3019608, 0.4745098, 1.0],
             scenes: Vec::new(),
             managed_assemblies: Vec::new(),
+            managed_facades: Vec::new(),
+            game_assemblies: Vec::new(),
             native_plugins: Vec::new(),
             assets: Vec::new(),
         }
@@ -109,12 +141,23 @@ mod tests {
     #[test]
     fn manifest_round_trips_json() {
         let manifest = AndroidPackManifest {
+            build_id: "test-123".into(),
             product_name: "DemoGame".into(),
             package_name: "com.example.demogame".into(),
             scenes: vec![PackedSceneEntry {
                 build_index: 0,
                 unity_path: "Assets/Scenes/Main.unity".into(),
                 pack_path: "scenes/0.unity".into(),
+            }],
+            game_assemblies: vec![PackedAssemblyEntry {
+                name: "Assembly-CSharp".into(),
+                pack_path: "game/Assembly-CSharp.dll".into(),
+                scripts: vec![PackedScriptEntry {
+                    file_name: "Spinner.cs".into(),
+                    class_name: Some("Spinner".into()),
+                    guid: "0123456789abcdef0123456789abcdef".into(),
+                    namespace: None,
+                }],
             }],
             native_plugins: vec!["libcustom.so".into()],
             ..AndroidPackManifest::default()

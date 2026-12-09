@@ -1141,6 +1141,12 @@ namespace Unbound.Runtime
 
             Assembly LoadGameAssemblyLocked(GameAssembly game)
             {
+                if (ProjectInfo.IsAndroidPlayer && ImageFilter == null)
+                {
+                    var direct = LoadFromFile(this, game.Dll, pdbPath: game.Pdb);
+                    if (ShownFileOf(game, game.Dll) is string shownDirect) Show(direct, shownDirect);
+                    return direct;
+                }
                 ResolvedAssemblyCache resolved = null;
                 m_Resolved?.TryGetValue(game, out resolved);
                 string path = null;
@@ -1245,6 +1251,28 @@ namespace Unbound.Runtime
 
             internal static string Hash(byte[] data, string salt)
             {
+                if (ProjectInfo.IsAndroidPlayer)
+                {
+                    // Android ships BoringSSL rather than desktop OpenSSL; compute a deterministic
+                    // 128-bit FNV-1a digest in managed code without invoking native libssl.
+                    ulong h1 = 14695981039346656037UL;
+                    ulong h2 = 1099511628211UL ^ 0x9e3779b97f4a7c15UL;
+                    for (int i = 0; i < data.Length; i++)
+                    {
+                        byte b = data[i];
+                        h1 = (h1 ^ b) * 1099511628211UL;
+                        h2 = (h2 ^ (ulong)(b + i)) * 0x100000001b3UL;
+                    }
+                    if (!string.IsNullOrEmpty(salt))
+                    {
+                        foreach (char ch in salt)
+                        {
+                            h1 = (h1 ^ ch) * 1099511628211UL;
+                            h2 = (h2 ^ (ulong)(ch * 31)) * 0x100000001b3UL;
+                        }
+                    }
+                    return h1.ToString("X16") + h2.ToString("X16");
+                }
                 using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
                 hash.AppendData(data);
                 hash.AppendData(System.Text.Encoding.UTF8.GetBytes(salt));
@@ -1269,6 +1297,11 @@ namespace Unbound.Runtime
                         Unbound.Runtime.NativePlugins.Loaded(library);
                         return library;
                     }
+                if (ProjectInfo.IsAndroidPlayer)
+                {
+                    if (System.Runtime.InteropServices.NativeLibrary.TryLoad(unmanagedDllName, out var direct)) return direct;
+                    if (System.Runtime.InteropServices.NativeLibrary.TryLoad("lib" + wanted + ".so", out var prefixed)) return prefixed;
+                }
                 return IntPtr.Zero;
             }
 
