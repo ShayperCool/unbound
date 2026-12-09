@@ -1042,6 +1042,8 @@ struct UniformCaches {
     shared_constants: HashMap<(u64, u64, u32), u32>,
     /// Shared non-per-draw bindings without draw overrides already packed into `data`.
     shared_bindings: HashMap<SharedBindingKey, u32>,
+    /// Shared per-draw bindings for identity-model draws without overrides already packed into `data`.
+    shared_identity_bindings: HashMap<SharedBindingKey, u32>,
     /// Collision-free cache of non-per-draw bindings with simple scalar/vector/matrix draw
     /// overrides: `(key, arena_start, arena_len, data_offset)`.
     shared_override_bindings: hashbrown::HashTable<(SharedBindingKey, u32, u32, u32)>,
@@ -1053,6 +1055,8 @@ struct UniformCaches {
     binding_templates: HashMap<SharedBindingKey, (u32, u32)>,
     /// 1-entry inline MRU cache for `shared_bindings` hits on consecutive draws.
     last_shared_binding: Option<(SharedBindingKey, u32)>,
+    /// 1-entry inline MRU cache for `shared_identity_bindings` hits on consecutive draws.
+    last_identity_binding: Option<(SharedBindingKey, u32)>,
     /// 1-entry inline MRU cache for `binding_templates` hits on consecutive draws.
     last_binding_template: Option<(SharedBindingKey, u32, u32)>,
     /// CPU-only backing storage for pass-wide base templates (not uploaded to GPU).
@@ -1083,11 +1087,13 @@ impl UniformCaches {
         self.fallback_dst_offset = 0;
         self.shared_constants.clear();
         self.shared_bindings.clear();
+        self.shared_identity_bindings.clear();
         self.shared_override_bindings.clear();
         self.override_key_arena.clear();
         self.override_sig_scratch.clear();
         self.binding_templates.clear();
         self.last_shared_binding = None;
+        self.last_identity_binding = None;
         self.last_binding_template = None;
         self.template_data.clear();
         self.empty_slot = None;
@@ -3739,6 +3745,42 @@ fn push_program_uniforms(
     )
 }
 
+#[inline]
+fn is_identity_matrix(m: &[f32; 16]) -> bool {
+    const ID: [u32; 16] = [
+        1.0f32.to_bits(),
+        0,
+        0,
+        0,
+        0,
+        1.0f32.to_bits(),
+        0,
+        0,
+        0,
+        0,
+        1.0f32.to_bits(),
+        0,
+        0,
+        0,
+        0,
+        1.0f32.to_bits(),
+    ];
+    let mut i = 0;
+    while i < 16 {
+        if m[i].to_bits() != ID[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn is_white_color(c: &[f32; 4]) -> bool {
+    const ONE: u32 = 1.0f32.to_bits();
+    c[0].to_bits() == ONE && c[1].to_bits() == ONE && c[2].to_bits() == ONE && c[3].to_bits() == ONE
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_program_uniforms_with_hints(
     program_id: u32,
@@ -3804,6 +3846,15 @@ fn push_program_uniforms_with_hints(
     }
 
     let can_cache_draw = block.is_some() && values.element.is_none();
+    let is_identity_plain = can_cache_draw
+        && values.instance.is_none()
+        && !values.instance_empty
+        && !values.gizmo_draw
+        && values.hidden.is_none()
+        && values.default_rendering_layer == 1
+        && is_identity_matrix(&values.model)
+        && is_white_color(&values.color)
+        && is_white_color(&values.sprite_color);
 
     let mut shared_mask = 0u8;
     let mut templated_mask = 0u8;
@@ -3821,6 +3872,9 @@ fn push_program_uniforms_with_hints(
     let mut pending_cache: [(SharedBindingKey, u32); MAX_UNIFORM_BINDINGS] =
         [(dummy_key, 0); MAX_UNIFORM_BINDINGS];
     let mut pending_count = 0usize;
+    let mut pending_identity_cache: [(SharedBindingKey, u32); MAX_UNIFORM_BINDINGS] =
+        [(dummy_key, 0); MAX_UNIFORM_BINDINGS];
+    let mut pending_identity_count = 0usize;
     let mut pending_override_cache: [(u64, SharedBindingKey, u32, u32, u32); MAX_UNIFORM_BINDINGS] =
         [(0, dummy_key, 0, 0, 0); MAX_UNIFORM_BINDINGS];
     let mut pending_override_count = 0usize;
@@ -3897,6 +3951,30 @@ fn push_program_uniforms_with_hints(
                     pending_count += 1;
                 }
                 continue;
+            }
+
+            // Fast path 2b: identity-model per-draw binding dedup (e.g. rootless static batches
+            // sharing identical camera, globals, and material state within a submission).
+            let mut identity_cache_key: Option<SharedBindingKey> = None;
+            if bp.has_per_draw_builtin && (override_mask & bit) == 0 && is_identity_plain {
+                let id_key = SharedBindingKey {
+                    camera_id: cam.id,
+                    ..key
+                };
+                if let Some((last_key, cached_at)) = caches.last_identity_binding
+                    && last_key == id_key
+                {
+                    offsets[k] = cached_at;
+                    shared_mask |= bit;
+                    continue;
+                }
+                if let Some(&cached_at) = caches.shared_identity_bindings.get(&id_key) {
+                    caches.last_identity_binding = Some((id_key, cached_at));
+                    offsets[k] = cached_at;
+                    shared_mask |= bit;
+                    continue;
+                }
+                identity_cache_key = Some(id_key);
             }
 
             // Fast path 3: collision-free override-keyed dedup for non-per-draw bindings with
@@ -4044,6 +4122,12 @@ fn push_program_uniforms_with_hints(
                 );
                 offsets[k] = at;
                 templated_mask |= bit;
+                if let Some(id_key) = identity_cache_key
+                    && pending_identity_count < MAX_UNIFORM_BINDINGS
+                {
+                    pending_identity_cache[pending_identity_count] = (id_key, at);
+                    pending_identity_count += 1;
+                }
                 if let Some((sig_hash, arena_start, arena_len)) = override_cache_entry
                     && pending_override_count < MAX_UNIFORM_BINDINGS
                 {
@@ -4346,6 +4430,10 @@ fn push_program_uniforms_with_hints(
     for &(key, at) in &pending_cache[..pending_count] {
         caches.shared_bindings.insert(key, at);
         caches.last_shared_binding = Some((key, at));
+    }
+    for &(key, at) in &pending_identity_cache[..pending_identity_count] {
+        caches.shared_identity_bindings.insert(key, at);
+        caches.last_identity_binding = Some((key, at));
     }
     for &(sig_hash, key, arena_start, arena_len, at) in
         &pending_override_cache[..pending_override_count]
