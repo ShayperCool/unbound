@@ -1820,14 +1820,15 @@ namespace Unbound.Runtime
                 var commandPasses = drawing.overrideMaterial == null && drawing.overrideShader == null ? passTags : null;
                 if (shadows.HasValue) BatchCulling.CollectShadows(data, filtering, shadowLight, shadowSplit, commandPasses, listItems, ref s_Sequence, shadows.Value);
                 else if (defaultSortingLayer) BatchCulling.Collect(context, data, filtering, drawing.mainLightIndex, commandPasses, listItems, ref s_Sequence);
-                if (includeDefaultBatchLayer && !shadows.HasValue)
+                if (includeDefaultBatchLayer)
                 {
                     foreach (var source in Sources)
                     {
+                        if (shadows.HasValue && source is CanvasSystem) continue;
                         try { source.CollectCameraDraws(context, listItems); }
                         catch (Exception e) { Debug.LogException(e); }
                     }
-                    if (defaultSortingLayer)
+                    if (!shadows.HasValue && defaultSortingLayer)
                         SrpCameraPlanes?.Invoke(context, data.Parameters.cullingMask, filtering, listItems);
                 }
                 // Per-object motion vectors: the objects with object motion alone. A list that forces
