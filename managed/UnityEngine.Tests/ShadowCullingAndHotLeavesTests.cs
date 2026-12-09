@@ -860,39 +860,80 @@ namespace UnityEngine.Tests
                 var drawing = new DrawingSettings(tags[0], new SortingSettings(cam) { criteria = SortingCriteria.OptimizeStateChanges });
                 var filtering = new FilteringSettings(RenderQueueRange.all);
 
-                int DrawShadowPassAndCount()
+                int DrawShadowPassAndCapture(out byte[] recorded)
                 {
                     GfxStream.Flush();
                     Unbound.Runtime.Profiling.RenderStats.EndFrame();
                     var id = Culling.Cull(ref cp);
                     var data = Culling.Get(id);
                     FrameBuilder.DrawRendererList(data, drawing, filtering, tags, ShadowObjectsFilter.AllObjects, shadowLight: 0, shadowSplit: 0);
+                    recorded = GfxStream.Recorded.ToArray();
                     GfxStream.Flush();
                     Culling.EndFrame();
                     Unbound.Runtime.Profiling.RenderStats.EndFrame();
                     return (int)Unbound.Runtime.Profiling.RenderStats.LastDraws;
                 }
 
-                // Frame 1 (cold cache): 1 draw for single + 2 draws for multi = 3 draws.
-                Assert.Equal(3, DrawShadowPassAndCount());
+                // Reads the translation column (m03, m13, m23) of the DrawOp matching expectedPosition
+                // (or all DrawOps in the recorded stream when checking updated transforms).
+                static bool StreamContainsDrawTranslation(byte[] bytes, Vector3 expected)
+                {
+                    // Scan for DrawOp(9) followed by 8-byte mesh, 4-byte submesh, 8-byte mat, 4-byte pass,
+                    // then 64-byte Matrix4x4 (translation at byte offsets 25 + 48..60).
+                    for (int off = 0; off + 134 <= bytes.Length; off++)
+                    {
+                        if (bytes[off] != 9) continue;
+                        int pass = BitConverter.ToInt32(bytes, off + 21);
+                        if (pass != GfxStream.TaggedPasses) continue;
+                        float tx = BitConverter.ToSingle(bytes, off + 25 + 48);
+                        float ty = BitConverter.ToSingle(bytes, off + 25 + 52);
+                        float tz = BitConverter.ToSingle(bytes, off + 25 + 56);
+                        float tw = BitConverter.ToSingle(bytes, off + 25 + 60);
+                        if (Math.Abs(tw - 1f) < 1e-4f
+                            && Math.Abs(tx - expected.x) < 1e-4f
+                            && Math.Abs(ty - expected.y) < 1e-4f
+                            && Math.Abs(tz - expected.z) < 1e-4f)
+                            return true;
+                    }
+                    return false;
+                }
+
+                // Frame 1 (cold cache): 1 draw for single at (0,0,2) + 2 draws for multi at (2,0,2) = 3 draws.
+                Assert.Equal(3, DrawShadowPassAndCapture(out var rec1));
+                Assert.True(StreamContainsDrawTranslation(rec1, new Vector3(0f, 0f, 2f)));
 
                 // Frame 2 (warm persistent cache + private streaming mesh write must NOT break or corrupt cache).
                 int meshVerBefore = Mesh.s_AnyVersion;
                 streamMesh.FinishStreamedWrite(0, 0, streaming: true);
                 Assert.Equal(meshVerBefore, Mesh.s_AnyVersion);
-                Assert.Equal(3, DrawShadowPassAndCount());
+                Assert.Equal(3, DrawShadowPassAndCapture(out var rec2));
+                Assert.True(StreamContainsDrawTranslation(rec2, new Vector3(0f, 0f, 2f)));
 
-                // Control 1: moving a cached renderer updates its matrix cleanly via in-place refresh.
+                // Control 1: moving a cached leaf MeshRenderer (which does NOT bump global TRANSFORM_EPOCH)
+                // must update its emitted DrawOp model matrix translation from (0, 0, 2) to (0, 1, 3).
                 singleGo.transform.position = new Vector3(0f, 1f, 3f);
-                Assert.Equal(3, DrawShadowPassAndCount());
+                Assert.Equal(3, DrawShadowPassAndCapture(out var recMoved));
+                Assert.True(StreamContainsDrawTranslation(recMoved, new Vector3(0f, 1f, 3f)));
+                Assert.False(StreamContainsDrawTranslation(recMoved, new Vector3(0f, 0f, 2f)));
 
                 // Control 2: disabling ShadowCaster on matA invalidates cache and drops matA's 2 draws (leaving only matB's 1 draw).
                 matA.SetShaderPassEnabled("ShadowCaster", false);
-                Assert.Equal(1, DrawShadowPassAndCount());
+                Assert.Equal(1, DrawShadowPassAndCapture(out _));
 
                 // Control 3: re-enabling ShadowCaster restores all 3 draws.
                 matA.SetShaderPassEnabled("ShadowCaster", true);
-                Assert.Equal(3, DrawShadowPassAndCount());
+                Assert.Equal(3, DrawShadowPassAndCapture(out _));
+
+                // Control 4: attaching a GPU vertex buffer to a cached shadow mesh bumps Mesh.s_AnyVersion
+                // and falls back to Mesh.Sync() so MeshBuffersOp(31) is emitted before DrawOp.
+                int verBeforeGpu = Mesh.s_AnyVersion;
+                using (var vb = mesh.GetVertexBuffer(0))
+                {
+                    Assert.NotNull(vb);
+                    Assert.True(Mesh.s_AnyVersion > verBeforeGpu);
+                    Assert.Equal(3, DrawShadowPassAndCapture(out var recGpu));
+                    Assert.Contains((byte)31, recGpu);
+                }
             }
             finally
             {
@@ -956,18 +997,55 @@ namespace UnityEngine.Tests
                 var sr = leaf.AddComponent<SpriteRenderer>();
 
                 using var ctxScope = FrameBuilder.RentContext();
+                using var scratchScope = FrameBuilder.RentActiveListScratchForTests();
+
+                // Depth-2 pooled SortLevel[] path + cache hit within same pass.
                 var levels = FrameBuilder.GroupsOf(sr, ctxScope.Context);
                 Assert.NotNull(levels);
                 Assert.Equal(2, levels.Length);
                 Assert.Equal(5, levels[0].SortingOrder);
                 Assert.Equal(12, levels[1].SortingOrder);
+                Assert.Same(levels, FrameBuilder.GroupsOf(sr, ctxScope.Context));
 
-                // Control: sortAtRoot on child truncates outer group (depth 1).
+                // Control: sortAtRoot on child truncates outer group (depth-1 pooled path) after Reset().
+                scratchScope.Reset();
                 gChild.sortAtRoot = true;
                 var levelsRoot = FrameBuilder.GroupsOf(sr, ctxScope.Context);
                 Assert.NotNull(levelsRoot);
                 Assert.Single(levelsRoot);
                 Assert.Equal(12, levelsRoot[0].SortingOrder);
+
+                // Warm up both pools (depth 1 and depth 2), then assert 0 bytes allocated across
+                // repeated Reset() + GroupsOf() passes for each depth without mutating the hierarchy.
+                scratchScope.Reset();
+                gChild.sortAtRoot = false;
+                _ = FrameBuilder.GroupsOf(sr, ctxScope.Context);
+
+                long grpBefore2 = GC.GetAllocatedBytesForCurrentThread();
+                int len2 = 0;
+                for (int i = 0; i < 32; i++)
+                {
+                    scratchScope.Reset();
+                    len2 = FrameBuilder.GroupsOf(sr, ctxScope.Context).Length;
+                }
+                long grpAlloc2 = GC.GetAllocatedBytesForCurrentThread() - grpBefore2;
+                Assert.Equal(2, len2);
+                Assert.Equal(0L, grpAlloc2);
+
+                scratchScope.Reset();
+                gChild.sortAtRoot = true;
+                _ = FrameBuilder.GroupsOf(sr, ctxScope.Context);
+
+                long grpBefore1 = GC.GetAllocatedBytesForCurrentThread();
+                int len1 = 0;
+                for (int i = 0; i < 32; i++)
+                {
+                    scratchScope.Reset();
+                    len1 = FrameBuilder.GroupsOf(sr, ctxScope.Context).Length;
+                }
+                long grpAlloc1 = GC.GetAllocatedBytesForCurrentThread() - grpBefore1;
+                Assert.Equal(1, len1);
+                Assert.Equal(0L, grpAlloc1);
             }
             finally
             {

@@ -982,8 +982,7 @@ namespace Unbound.Runtime
             {
                 p[0] = ClearOp;
                 p[1] = flags;
-                float* cf = (float*)(p + 2);
-                cf[0] = color.r; cf[1] = color.g; cf[2] = color.b; cf[3] = color.a;
+                Unsafe.WriteUnaligned(p + 2, color);
                 Unsafe.WriteUnaligned(p + 18, depth);
                 Unsafe.WriteUnaligned(p + 22, stencil);
             }
@@ -1024,8 +1023,7 @@ namespace Unbound.Runtime
             fixed (byte* p = &s_Buffer[pos])
             {
                 p[0] = ViewportOp;
-                float* f = (float*)(p + 1);
-                f[0] = pixels.x; f[1] = pixels.y; f[2] = pixels.width; f[3] = pixels.height;
+                Unsafe.WriteUnaligned(p + 1, pixels);
             }
             s_Length = pos + 17;
         }
@@ -1132,8 +1130,7 @@ namespace Unbound.Runtime
                 p[0] = GlobalOp;
                 Unsafe.WriteUnaligned(p + 1, nameId);
                 p[5] = VectorKind;
-                float* f = (float*)(p + 6);
-                f[0] = value.x; f[1] = value.y; f[2] = value.z; f[3] = value.w;
+                Unsafe.WriteUnaligned(p + 6, value);
             }
             s_Length = pos + 22;
         }
@@ -1164,8 +1161,7 @@ namespace Unbound.Runtime
                 Unsafe.WriteUnaligned(p + 1, nameId);
                 p[5] = TextureKind;
                 Unsafe.WriteUnaligned(p + 6, texture);
-                float* f = (float*)(p + 14);
-                f[0] = 1f; f[1] = 1f; f[2] = 0f; f[3] = 0f;
+                Unsafe.WriteUnaligned(p + 14, new Vector4(1f, 1f, 0f, 0f));
             }
             s_Length = pos + 30;
         }
@@ -1548,12 +1544,10 @@ namespace Unbound.Runtime
                 Unsafe.WriteUnaligned(dst + 13, material);
                 Unsafe.WriteUnaligned(dst + 21, pass);
                 Unsafe.WriteUnaligned(dst + 25, model);
-                float* cf = (float*)(dst + 89);
-                cf[0] = color.r; cf[1] = color.g; cf[2] = color.b; cf[3] = color.a;
+                Unsafe.WriteUnaligned(dst + 89, color);
                 Unsafe.WriteUnaligned(dst + 105, mainTexture);
                 dst[113] = flags;
-                float* rf = (float*)(dst + 114);
-                rf[0] = clipRect.x; rf[1] = clipRect.y; rf[2] = clipRect.width; rf[3] = clipRect.height;
+                Unsafe.WriteUnaligned(dst + 114, clipRect);
                 if (!reuseProps) Unsafe.WriteUnaligned(dst + 130, (uint)props.Length);
                 if (allFixedProps)
                 {
@@ -1574,24 +1568,18 @@ namespace Unbound.Runtime
                                 wp += 9;
                                 break;
                             case VectorKind:
-                            {
-                                float* vf = (float*)(wp + 5);
-                                vf[0] = p.Vector.x; vf[1] = p.Vector.y; vf[2] = p.Vector.z; vf[3] = p.Vector.w;
+                                Unsafe.WriteUnaligned(wp + 5, p.Vector);
                                 wp += 21;
                                 break;
-                            }
                             case MatrixKind:
                                 Unsafe.WriteUnaligned(wp + 5, p.Matrix);
                                 wp += 69;
                                 break;
                             case TextureKind:
-                            {
                                 Unsafe.WriteUnaligned(wp + 5, p.Texture);
-                                float* st = (float*)(wp + 13);
-                                st[0] = 1f; st[1] = 1f; st[2] = 0f; st[3] = 0f;
+                                Unsafe.WriteUnaligned(wp + 13, new Vector4(1f, 1f, 0f, 0f));
                                 wp += 29;
                                 break;
-                            }
                             case BufferKind:
                                 Unsafe.WriteUnaligned(wp + 5, p.Texture);
                                 wp += 13;
@@ -1731,8 +1719,7 @@ namespace Unbound.Runtime
                 Unsafe.WriteUnaligned(dst + 13, material);
                 Unsafe.WriteUnaligned(dst + 21, pass);
                 Unsafe.WriteUnaligned(dst + 25, model);
-                float* cf = (float*)(dst + 89);
-                cf[0] = 1f; cf[1] = 1f; cf[2] = 1f; cf[3] = 1f;
+                Unsafe.WriteUnaligned(dst + 89, UnityEngine.Color.white);
                 Unsafe.WriteUnaligned(dst + 105, 0UL);
                 dst[113] = flipWinding ? (byte)4 : (byte)0;
                 Unsafe.WriteUnaligned(dst + 114, 0UL);

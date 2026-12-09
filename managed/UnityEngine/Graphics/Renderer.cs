@@ -2345,6 +2345,7 @@ namespace Unbound.Runtime
             }
             m_NativeSlotCount = m_Items.Count;
             m_NativeDesynced = false;
+            UnityEngine.Renderer.s_AnyStateVersion++;
             return true;
         }
 
@@ -2412,6 +2413,7 @@ namespace Unbound.Runtime
         void Compact()
         {
             CompactManagedOnly();
+            UnityEngine.Renderer.s_AnyStateVersion++;
             if (RenderWorldNative.HasNative && !m_NativeDesynced)
             {
                 RenderWorldNative.CompactRenderers(m_Items);

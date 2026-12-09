@@ -154,6 +154,7 @@ namespace UnityEngine
             m_GraphicsBuffersDirty = false;
             m_GraphicsVerticesDirty = false; m_GraphicsDirtyIndices = false; m_GraphicsBindingDirty = true;
             m_GraphicsBindingVersion++;
+            s_AnyVersion++;
         }
 
         internal bool HasPendingGraphicsVertexUpload => m_GraphicsBuffersDirty && m_GraphicsVerticesDirty;
@@ -184,6 +185,7 @@ namespace UnityEngine
             ref var link = ref m_GraphicsSources[slot-1];
             if (ReferenceEquals(link.Mesh,source) && link.VertexMask == vertexMask && link.Indices == indices) return;
             link.Mesh = source; link.VertexMask = vertexMask; link.Indices = indices; link.Version = -1;
+            s_AnyVersion++;
         }
 
         internal void ShareDrawIndices(Mesh source)
