@@ -629,9 +629,11 @@ namespace UnityEngine.InputForUI
 
         float InputManagerGetAxisRawOrDefault(string axisName)
         {
+            if (string.IsNullOrEmpty(axisName)) return 0f;
+            if (_input is Input) return UnityEngine.Input.GetAxisRawOrDefault(axisName);
             try
             {
-                return !string.IsNullOrEmpty(axisName) ? _input.GetAxisRaw(axisName) : 0f;
+                return _input.GetAxisRaw(axisName);
             }
             catch
             {
@@ -641,9 +643,11 @@ namespace UnityEngine.InputForUI
 
         bool InputManagerGetButtonDownOrDefault(string axisName)
         {
+            if (string.IsNullOrEmpty(axisName)) return false;
+            if (_input is Input) return UnityEngine.Input.GetButtonDownOrDefault(axisName);
             try
             {
-                return !string.IsNullOrEmpty(axisName) && _input.GetButtonDown(axisName);
+                return _input.GetButtonDown(axisName);
             }
             catch
             {

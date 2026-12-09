@@ -395,6 +395,15 @@ namespace UnityEngine.UIElements
         }
 
         Queue<Record> m_Queue = new Queue<Record>();
+        readonly Stack<Queue<Record>> m_QueuePool = new Stack<Queue<Record>>();
+
+        Queue<Record> RentQueue() => m_QueuePool.Count > 0 ? m_QueuePool.Pop() : new Queue<Record>();
+
+        void ReturnQueue(Queue<Record> queue)
+        {
+            queue.Clear();
+            m_QueuePool.Push(queue);
+        }
         uint m_GateCount;
         uint m_GateDepth;
         readonly Stack<(uint Gates, Queue<Record> Queue)> m_Contexts = new Stack<(uint, Queue<Record>)>();
@@ -438,14 +447,16 @@ namespace UnityEngine.UIElements
             ProcessEventQueue();
             m_Contexts.Push((m_GateCount, m_Queue));
             m_GateCount = 0;
-            m_Queue = new Queue<Record>();
+            m_Queue = RentQueue();
         }
 
         internal void PopDispatcherContext()
         {
+            var current = m_Queue;
             var (gates, queue) = m_Contexts.Pop();
             m_GateCount = gates;
             m_Queue = queue;
+            ReturnQueue(current);
         }
 
         internal void CloseGate()
@@ -469,8 +480,9 @@ namespace UnityEngine.UIElements
 
         void ProcessEventQueue()
         {
+            if (m_Queue.Count == 0) return;
             var queue = m_Queue;
-            m_Queue = new Queue<Record>();
+            m_Queue = RentQueue();
             ExitGUIException exit = null;
             try
             {
@@ -495,6 +507,7 @@ namespace UnityEngine.UIElements
             finally
             {
                 processingEvents = false;
+                ReturnQueue(queue);
             }
             if (exit != null) throw exit;
         }

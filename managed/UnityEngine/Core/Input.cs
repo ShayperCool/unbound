@@ -994,11 +994,23 @@ namespace UnityEngine
             return value;
         }
 
-        public static float GetAxisRaw(string axisName)
+        public static float GetAxisRaw(string axisName) => ReadAxisRaw(Entries(axisName, "Axis"));
+
+        /// <summary>Non-throwing axis lookup for internal InputForUI polling so missing axes or a
+        /// disabled Input Manager do not allocate exceptions every frame.</summary>
+        internal static float GetAxisRawOrDefault(string axisName)
+        {
+            if (CheckDisabled() || string.IsNullOrEmpty(axisName) || !s_Axes.TryGetValue(axisName, out var entries))
+                return 0f;
+            return ReadAxisRaw(entries);
+        }
+
+        static float ReadAxisRaw(List<AxisState> entries)
         {
             float value = 0f;
-            foreach (var state in Entries(axisName, "Axis"))
+            for (int i = 0; i < entries.Count; i++)
             {
+                var state = entries[i];
                 var a = state.Config;
                 float v;
                 if (a.Type != 0)
@@ -1025,23 +1037,35 @@ namespace UnityEngine
             return entries;
         }
 
-        public static bool GetButton(string buttonName) => ButtonState(buttonName, s_Keys);
-        public static bool GetButtonDown(string buttonName) => ButtonState(buttonName, s_KeysDown);
-        public static bool GetButtonUp(string buttonName) => ButtonState(buttonName, s_KeysUp);
+        public static bool GetButton(string buttonName) => ButtonState(Entries(buttonName, "Button"), s_Keys);
+        public static bool GetButtonDown(string buttonName) => ButtonState(Entries(buttonName, "Button"), s_KeysDown);
+        public static bool GetButtonUp(string buttonName) => ButtonState(Entries(buttonName, "Button"), s_KeysUp);
 
-        static bool ButtonState(string name, bool[] keys)
+        /// <summary>Non-throwing button-down lookup for internal InputForUI polling.</summary>
+        internal static bool GetButtonDownOrDefault(string buttonName)
         {
-            foreach (var state in Entries(name, "Button"))
+            if (CheckDisabled() || string.IsNullOrEmpty(buttonName) || !s_Axes.TryGetValue(buttonName, out var entries))
+                return false;
+            return ButtonState(entries, s_KeysDown);
+        }
+
+        static bool ButtonState(List<AxisState> entries, bool[] keys)
+        {
+            for (int i = 0; i < entries.Count; i++)
             {
-                var a = state.Config;
-                foreach (var key in new[] { a.Positive, a.AltPositive, a.Negative, a.AltNegative })
-                {
-                    if (string.IsNullOrEmpty(key)) continue;
-                    var code = KeyNames.Parse(key);
-                    if (code != KeyCode.None && keys[(int)code]) return true;
-                }
+                var a = entries[i].Config;
+                if (KeyPressed(a.Positive, keys) || KeyPressed(a.AltPositive, keys)
+                    || KeyPressed(a.Negative, keys) || KeyPressed(a.AltNegative, keys))
+                    return true;
             }
             return false;
+        }
+
+        static bool KeyPressed(string key, bool[] keys)
+        {
+            if (string.IsNullOrEmpty(key)) return false;
+            var code = KeyNames.Parse(key);
+            return code != KeyCode.None && keys[(int)code];
         }
 
         public static void ResetInputAxes()

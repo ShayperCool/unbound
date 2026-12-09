@@ -156,15 +156,31 @@ namespace UnityEngine
             GfxStream.Viewport(cur.pixelRect);
         }
 
-        public static int allCamerasCount => CollectActive().Count;
+        static readonly List<Camera> s_ActiveScratch = new List<Camera>(8);
+
+        public static int allCamerasCount
+        {
+            get
+            {
+                int count = 0;
+                for (int i = 0; i < s_Enabled.Count; i++)
+                {
+                    var c = s_Enabled[i];
+                    if (c && c.isActiveAndEnabled) count++;
+                }
+                return count;
+            }
+        }
 
         public static Camera[] allCameras => CollectActive().ToArray();
 
         public static int GetAllCameras(Camera[] cameras)
         {
-            var list = CollectActive();
-            int n = Math.Min(cameras.Length, list.Count);
-            for (int i = 0; i < n; i++) cameras[i] = list[i];
+            s_ActiveScratch.Clear();
+            CollectActiveInto(s_ActiveScratch);
+            int n = Math.Min(cameras.Length, s_ActiveScratch.Count);
+            for (int i = 0; i < n; i++) cameras[i] = s_ActiveScratch[i];
+            s_ActiveScratch.Clear();
             return n;
         }
 
@@ -173,15 +189,21 @@ namespace UnityEngine
         /// enabled in); equal depths keep their enabling order.</summary>
         internal static List<Camera> CollectActive()
         {
-            var list = new List<Camera>();
-            foreach (var c in s_Enabled)
+            var list = new List<Camera>(s_Enabled.Count);
+            CollectActiveInto(list);
+            return list;
+        }
+
+        static void CollectActiveInto(List<Camera> list)
+        {
+            for (int i = 0; i < s_Enabled.Count; i++)
             {
+                var c = s_Enabled[i];
                 if (!c || !c.isActiveAndEnabled) continue;
                 int at = list.Count;
                 while (at > 0 && list[at - 1].m_Depth > c.m_Depth) at--;
                 list.Insert(at, c);
             }
-            return list;
         }
 
         // ------------------------------------------------------------------ properties

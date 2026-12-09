@@ -526,14 +526,22 @@ namespace UnityEngine.UIElements
 
     public static partial class UQueryExtensions
     {
-        public static T Q<T>(this VisualElement e, string name = null, params string[] classes) where T : VisualElement => e.Query<T>(name, classes).Build().First();
+        public static T Q<T>(this VisualElement e, string name = null, params string[] classes) where T : VisualElement
+        {
+            if (e == null) throw new ArgumentNullException(nameof(e));
+            return FindFirst<T>(e, name, classes);
+        }
 
-        public static VisualElement Q(this VisualElement e, string name = null, params string[] classes) => e.Query<VisualElement>(name, classes).Build().First();
+        public static VisualElement Q(this VisualElement e, string name = null, params string[] classes)
+        {
+            if (e == null) throw new ArgumentNullException(nameof(e));
+            return FindFirst<VisualElement>(e, name, classes);
+        }
 
         public static T Q<T>(this VisualElement e, string name = null, string className = null) where T : VisualElement
         {
             if (e == null) throw new ArgumentNullException(nameof(e));
-            return e.Query<T>(name, className).Build().First();
+            return FindFirst<T>(e, name, className);
         }
 
         internal static T MandatoryQ<T>(this VisualElement e, string name, string className = null) where T : VisualElement
@@ -546,7 +554,48 @@ namespace UnityEngine.UIElements
         public static VisualElement Q(this VisualElement e, string name = null, string className = null)
         {
             if (e == null) throw new ArgumentNullException(nameof(e));
-            return e.Query<VisualElement>(name, className).Build().First();
+            return FindFirst<VisualElement>(e, name, className);
+        }
+
+        static T FindFirst<T>(VisualElement element, string name, string className) where T : VisualElement
+        {
+            if (element is T match
+                && (name == null || string.Equals(element.name, name, StringComparison.Ordinal))
+                && (className == null || element.ClassListContains(className)))
+                return match;
+            int count = element.hierarchy.childCount;
+            for (int i = 0; i < count; i++)
+            {
+                var found = FindFirst<T>(element.hierarchy[i], name, className);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        static T FindFirst<T>(VisualElement element, string name, string[] classes) where T : VisualElement
+        {
+            if (element is T match
+                && (name == null || string.Equals(element.name, name, StringComparison.Ordinal))
+                && MatchesAllClasses(element, classes))
+                return match;
+            int count = element.hierarchy.childCount;
+            for (int i = 0; i < count; i++)
+            {
+                var found = FindFirst<T>(element.hierarchy[i], name, classes);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        static bool MatchesAllClasses(VisualElement element, string[] classes)
+        {
+            if (classes == null) return true;
+            for (int i = 0; i < classes.Length; i++)
+            {
+                var c = classes[i];
+                if (c != null && !element.ClassListContains(c)) return false;
+            }
+            return true;
         }
 
         internal static VisualElement MandatoryQ(this VisualElement e, string name, string className = null) => e.MandatoryQ<VisualElement>(name, className);
