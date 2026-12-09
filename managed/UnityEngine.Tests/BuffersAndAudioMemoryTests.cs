@@ -105,13 +105,13 @@ namespace UnityEngine.Tests
                 long Measure(Action step)
                 {
                     GfxStream.Flush();
-                    long before = GC.GetTotalAllocatedBytes(precise: true);
+                    long before = GC.GetAllocatedBytesForCurrentThread();
                     for (int i = 0; i < iterations; i++)
                     {
                         step();
                         if ((i & 31) == 31) GfxStream.Flush();
                     }
-                    long after = GC.GetTotalAllocatedBytes(precise: true);
+                    long after = GC.GetAllocatedBytesForCurrentThread();
                     GfxStream.Flush();
                     return after - before;
                 }
