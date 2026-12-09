@@ -300,6 +300,7 @@ namespace UnityEngine
         /// method answers null (Unity reports it to the Java caller as an exception).</summary>
         public virtual AndroidJavaObject Invoke(string methodName, object[] args)
         {
+            args ??= Array.Empty<object>();
             Exception error = null;
             const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
             var argTypes = new Type[args.Length];
@@ -307,7 +308,10 @@ namespace UnityEngine
             try
             {
                 MethodInfo method = GetType().GetMethod(methodName, flags, null, argTypes, null);
-                if (method != null) return JavaCall.Box(method.Invoke(this, args));
+                object[] invokeArgs = args;
+                if (method == null)
+                    method = FindCompatibleProxyMethod(GetType(), methodName, flags, args, out invokeArgs);
+                if (method != null) return JavaCall.Box(method.Invoke(this, invokeArgs));
             }
             catch (TargetInvocationException invocationError) { error = invocationError.InnerException; }
             catch (Exception invocationError) { error = invocationError; }
@@ -318,8 +322,53 @@ namespace UnityEngine
             return null;
         }
 
+        static MethodInfo FindCompatibleProxyMethod(Type proxyType, string methodName, BindingFlags flags, object[] args, out object[] convertedArgs)
+        {
+            convertedArgs = args;
+            foreach (MethodInfo candidate in proxyType.GetMethods(flags))
+            {
+                if (candidate.Name != methodName) continue;
+                ParameterInfo[] parameters = candidate.GetParameters();
+                if (parameters.Length != args.Length) continue;
+                bool match = true;
+                object[] adapted = null;
+                for (int i = 0; i < parameters.Length; i++)
+                {
+                    Type paramType = parameters[i].ParameterType;
+                    object arg = args[i];
+                    if (arg == null)
+                    {
+                        if (paramType.IsValueType && Nullable.GetUnderlyingType(paramType) == null) { match = false; break; }
+                        continue;
+                    }
+                    if (paramType.IsInstanceOfType(arg)) continue;
+                    if (paramType == typeof(byte) && arg is sbyte sb)
+                    {
+                        adapted ??= (object[])args.Clone();
+                        adapted[i] = unchecked((byte)sb);
+                        continue;
+                    }
+                    if (paramType == typeof(sbyte) && arg is byte b)
+                    {
+                        adapted ??= (object[])args.Clone();
+                        adapted[i] = unchecked((sbyte)b);
+                        continue;
+                    }
+                    match = false;
+                    break;
+                }
+                if (match)
+                {
+                    convertedArgs = adapted ?? args;
+                    return candidate;
+                }
+            }
+            return null;
+        }
+
         public virtual AndroidJavaObject Invoke(string methodName, AndroidJavaObject[] javaArgs)
         {
+            javaArgs ??= Array.Empty<AndroidJavaObject>();
             var args = new object[javaArgs.Length];
             for (int i = 0; i < javaArgs.Length; i++) args[i] = JavaCall.Unbox(javaArgs[i]);
             return Invoke(methodName, args);
@@ -327,12 +376,12 @@ namespace UnityEngine
 
         public virtual IntPtr Invoke(string methodName, IntPtr javaArgs)
         {
-            int length = AndroidJNI.GetArrayLength(javaArgs);
+            int length = javaArgs == IntPtr.Zero ? 0 : AndroidJNI.GetArrayLength(javaArgs);
             var args = new AndroidJavaObject[length];
             for (int i = 0; i < length; i++)
             {
                 IntPtr element = AndroidJNI.GetObjectArrayElement(javaArgs, i);
-                args[i] = element == IntPtr.Zero ? null : new AndroidJavaObject(element);
+                args[i] = element == IntPtr.Zero ? null : AndroidJavaObject.AndroidJavaObjectDeleteLocalRef(element);
             }
             using (AndroidJavaObject result = Invoke(methodName, args))
                 return result == null ? IntPtr.Zero : AndroidJNI.NewLocalRef(result.GetRawObject());
@@ -341,7 +390,22 @@ namespace UnityEngine
         public virtual bool equals(AndroidJavaObject obj) =>
             AndroidJNI.IsSameObject(proxyObject, obj == null ? IntPtr.Zero : obj.GetRawObject());
 
-        public virtual int hashCode() => AndroidJNI.CallStaticIntMethod(IntPtr.Zero, IntPtr.Zero, new jvalue[1]);
+        public virtual int hashCode()
+        {
+            if (!AndroidBridge.IsActive)
+                return AndroidJNI.CallStaticIntMethod(IntPtr.Zero, IntPtr.Zero, new jvalue[1]);
+            IntPtr sysCls = AndroidJNI.FindClass("java/lang/System");
+            if (sysCls == IntPtr.Zero) return 0;
+            try
+            {
+                IntPtr mid = AndroidJNI.GetStaticMethodID(sysCls, "identityHashCode", "(Ljava/lang/Object;)I");
+                if (mid == IntPtr.Zero) return 0;
+                var args = new jvalue[1];
+                args[0].l = GetRawProxy();
+                return AndroidJNI.CallStaticIntMethod(sysCls, mid, args);
+            }
+            finally { AndroidJNISafe.DeleteLocalRef(sysCls); }
+        }
 
         public virtual string toString() => ToString() + " <c# proxy java object>";
 
@@ -377,8 +441,80 @@ namespace UnityEngine
             IntPtr jthrowable = AndroidJNI.ExceptionOccurred();
             if (jthrowable == IntPtr.Zero) return;
             AndroidJNI.ExceptionClear();
-            AndroidJNI.DeleteLocalRef(jthrowable);
-            throw new AndroidJavaException("java.lang.Throwable", "");
+            string message = "java.lang.Throwable";
+            string stackTrace = "";
+            try
+            {
+                IntPtr cls = AndroidJNI.GetObjectClass(jthrowable);
+                if (cls != IntPtr.Zero)
+                {
+                    try
+                    {
+                        IntPtr toStringMid = AndroidJNI.GetMethodID(cls, "toString", "()Ljava/lang/String;");
+                        if (toStringMid != IntPtr.Zero)
+                        {
+                            string s = AndroidJNI.CallStringMethod(jthrowable, toStringMid, Array.Empty<jvalue>());
+                            if (AndroidJNI.ExceptionOccurred() != IntPtr.Zero) AndroidJNI.ExceptionClear();
+                            else if (!string.IsNullOrEmpty(s)) message = s;
+                        }
+                        IntPtr getStackMid = AndroidJNI.GetMethodID(cls, "getStackTrace", "()[Ljava/lang/StackTraceElement;");
+                        if (getStackMid != IntPtr.Zero)
+                        {
+                            IntPtr frames = AndroidJNI.CallObjectMethod(jthrowable, getStackMid, Array.Empty<jvalue>());
+                            if (AndroidJNI.ExceptionOccurred() != IntPtr.Zero)
+                            {
+                                AndroidJNI.ExceptionClear();
+                            }
+                            else if (frames != IntPtr.Zero)
+                            {
+                                try
+                                {
+                                    int count = AndroidJNI.GetArrayLength(frames);
+                                    if (count > 0)
+                                    {
+                                        var sb = new StringBuilder();
+                                        IntPtr elemCls = AndroidJNI.FindClass("java/lang/StackTraceElement");
+                                        IntPtr elemToStr = elemCls != IntPtr.Zero
+                                            ? AndroidJNI.GetMethodID(elemCls, "toString", "()Ljava/lang/String;")
+                                            : IntPtr.Zero;
+                                        try
+                                        {
+                                            for (int i = 0; i < count; i++)
+                                            {
+                                                IntPtr frame = AndroidJNI.GetObjectArrayElement(frames, i);
+                                                if (frame == IntPtr.Zero) continue;
+                                                try
+                                                {
+                                                    if (elemToStr != IntPtr.Zero)
+                                                    {
+                                                        string line = AndroidJNI.CallStringMethod(frame, elemToStr, Array.Empty<jvalue>());
+                                                        if (AndroidJNI.ExceptionOccurred() != IntPtr.Zero) AndroidJNI.ExceptionClear();
+                                                        else if (!string.IsNullOrEmpty(line)) sb.Append("\tat ").AppendLine(line);
+                                                    }
+                                                }
+                                                finally { AndroidJNI.DeleteLocalRef(frame); }
+                                            }
+                                        }
+                                        finally { if (elemCls != IntPtr.Zero) AndroidJNI.DeleteLocalRef(elemCls); }
+                                        stackTrace = sb.ToString();
+                                    }
+                                }
+                                finally { AndroidJNI.DeleteLocalRef(frames); }
+                            }
+                        }
+                    }
+                    finally { AndroidJNI.DeleteLocalRef(cls); }
+                }
+            }
+            catch
+            {
+                if (AndroidJNI.ExceptionOccurred() != IntPtr.Zero) AndroidJNI.ExceptionClear();
+            }
+            finally
+            {
+                AndroidJNI.DeleteLocalRef(jthrowable);
+            }
+            throw new AndroidJavaException(message, stackTrace);
         }
 
         public static void DeleteLocalRef(IntPtr localref)
@@ -436,6 +572,7 @@ namespace UnityEngine
             if (t == typeof(int)) result = isStatic ? AndroidJNI.CallStaticIntMethod(target, methodID, args) : AndroidJNI.CallIntMethod(target, methodID, args);
             else if (t == typeof(bool)) result = isStatic ? AndroidJNI.CallStaticBooleanMethod(target, methodID, args) : AndroidJNI.CallBooleanMethod(target, methodID, args);
             else if (t == typeof(sbyte)) result = isStatic ? AndroidJNI.CallStaticSByteMethod(target, methodID, args) : AndroidJNI.CallSByteMethod(target, methodID, args);
+            else if (t == typeof(byte)) result = unchecked((byte)(isStatic ? AndroidJNI.CallStaticSByteMethod(target, methodID, args) : AndroidJNI.CallSByteMethod(target, methodID, args)));
             else if (t == typeof(short)) result = isStatic ? AndroidJNI.CallStaticShortMethod(target, methodID, args) : AndroidJNI.CallShortMethod(target, methodID, args);
             else if (t == typeof(long)) result = isStatic ? AndroidJNI.CallStaticLongMethod(target, methodID, args) : AndroidJNI.CallLongMethod(target, methodID, args);
             else if (t == typeof(float)) result = isStatic ? AndroidJNI.CallStaticFloatMethod(target, methodID, args) : AndroidJNI.CallFloatMethod(target, methodID, args);
@@ -458,6 +595,7 @@ namespace UnityEngine
             if (t == typeof(int)) result = isStatic ? AndroidJNI.GetStaticIntField(target, fieldID) : AndroidJNI.GetIntField(target, fieldID);
             else if (t == typeof(bool)) result = isStatic ? AndroidJNI.GetStaticBooleanField(target, fieldID) : AndroidJNI.GetBooleanField(target, fieldID);
             else if (t == typeof(sbyte)) result = isStatic ? AndroidJNI.GetStaticSByteField(target, fieldID) : AndroidJNI.GetSByteField(target, fieldID);
+            else if (t == typeof(byte)) result = unchecked((byte)(isStatic ? AndroidJNI.GetStaticSByteField(target, fieldID) : AndroidJNI.GetSByteField(target, fieldID)));
             else if (t == typeof(short)) result = isStatic ? AndroidJNI.GetStaticShortField(target, fieldID) : AndroidJNI.GetShortField(target, fieldID);
             else if (t == typeof(long)) result = isStatic ? AndroidJNI.GetStaticLongField(target, fieldID) : AndroidJNI.GetLongField(target, fieldID);
             else if (t == typeof(float)) result = isStatic ? AndroidJNI.GetStaticFloatField(target, fieldID) : AndroidJNI.GetFloatField(target, fieldID);
@@ -481,6 +619,7 @@ namespace UnityEngine
                 case int i: if (isStatic) AndroidJNI.SetStaticIntField(target, fieldID, i); else AndroidJNI.SetIntField(target, fieldID, i); break;
                 case bool z: if (isStatic) AndroidJNI.SetStaticBooleanField(target, fieldID, z); else AndroidJNI.SetBooleanField(target, fieldID, z); break;
                 case sbyte b: if (isStatic) AndroidJNI.SetStaticSByteField(target, fieldID, b); else AndroidJNI.SetSByteField(target, fieldID, b); break;
+                case byte ub: if (isStatic) AndroidJNI.SetStaticSByteField(target, fieldID, unchecked((sbyte)ub)); else AndroidJNI.SetSByteField(target, fieldID, unchecked((sbyte)ub)); break;
                 case short s: if (isStatic) AndroidJNI.SetStaticShortField(target, fieldID, s); else AndroidJNI.SetShortField(target, fieldID, s); break;
                 case long j: if (isStatic) AndroidJNI.SetStaticLongField(target, fieldID, j); else AndroidJNI.SetLongField(target, fieldID, j); break;
                 case float f: if (isStatic) AndroidJNI.SetStaticFloatField(target, fieldID, f); else AndroidJNI.SetFloatField(target, fieldID, f); break;
@@ -489,14 +628,27 @@ namespace UnityEngine
                 case string str: if (isStatic) AndroidJNI.SetStaticStringField(target, fieldID, str); else AndroidJNI.SetStringField(target, fieldID, str); break;
                 default:
                 {
-                    IntPtr jobject = v switch
+                    bool deleteLocal = false;
+                    IntPtr jobject;
+                    switch (v)
                     {
-                        null => IntPtr.Zero,
-                        AndroidJavaObject o => o.GetRawObject(),
-                        Array a => AndroidJNIHelper.ConvertToJNIArray(a),
-                        _ => throw Unsupported(typeof(FieldType)),
-                    };
-                    if (isStatic) AndroidJNI.SetStaticObjectField(target, fieldID, jobject); else AndroidJNI.SetObjectField(target, fieldID, jobject);
+                        case null: jobject = IntPtr.Zero; break;
+                        case AndroidJavaClass c: jobject = c.GetRawClass(); break;
+                        case AndroidJavaObject o: jobject = o.GetRawObject(); break;
+                        case AndroidJavaProxy p: jobject = p.GetRawProxy(); break;
+                        case AndroidJavaRunnable r: jobject = AndroidJNIHelper.CreateJavaRunnable(r); deleteLocal = true; break;
+                        case Array a: jobject = AndroidJNIHelper.ConvertToJNIArray(a); deleteLocal = true; break;
+                        default: throw Unsupported(typeof(FieldType));
+                    }
+                    try
+                    {
+                        if (isStatic) AndroidJNI.SetStaticObjectField(target, fieldID, jobject);
+                        else AndroidJNI.SetObjectField(target, fieldID, jobject);
+                    }
+                    finally
+                    {
+                        if (deleteLocal) AndroidJNISafe.DeleteLocalRef(jobject);
+                    }
                     break;
                 }
             }
@@ -525,6 +677,7 @@ namespace UnityEngine
                 case int i: return AndroidJavaObject.AndroidJavaObjectDeleteLocalRef(AndroidJNIHelper.Box(i));
                 case bool z: return AndroidJavaObject.AndroidJavaObjectDeleteLocalRef(AndroidJNIHelper.Box(z));
                 case sbyte b: return AndroidJavaObject.AndroidJavaObjectDeleteLocalRef(AndroidJNIHelper.Box(b));
+                case byte ub: return AndroidJavaObject.AndroidJavaObjectDeleteLocalRef(AndroidJNIHelper.Box(unchecked((sbyte)ub)));
                 case short s: return AndroidJavaObject.AndroidJavaObjectDeleteLocalRef(AndroidJNIHelper.Box(s));
                 case long j: return AndroidJavaObject.AndroidJavaObjectDeleteLocalRef(AndroidJNIHelper.Box(j));
                 case float f: return AndroidJavaObject.AndroidJavaObjectDeleteLocalRef(AndroidJNIHelper.Box(f));
@@ -536,9 +689,37 @@ namespace UnityEngine
             }
         }
 
+        static bool IsJavaInstance(IntPtr raw, string className)
+        {
+            IntPtr cls = AndroidJNI.FindClass(className);
+            if (cls == IntPtr.Zero)
+            {
+                if (AndroidJNI.ExceptionOccurred() != IntPtr.Zero) AndroidJNI.ExceptionClear();
+                return false;
+            }
+            try { return AndroidJNI.IsInstanceOf(raw, cls); }
+            finally { AndroidJNI.DeleteLocalRef(cls); }
+        }
+
         /// <summary>A Java argument of a proxy call as the C# value it carries: boxed primitives and
         /// strings unwrap, other objects stay wrapped.</summary>
-        public static object Unbox(AndroidJavaObject obj) => obj;
+        public static object Unbox(AndroidJavaObject obj)
+        {
+            if (obj == null || !AndroidBridge.IsActive) return obj;
+            IntPtr raw = obj.GetRawObject();
+            if (raw == IntPtr.Zero) return obj;
+
+            if (IsJavaInstance(raw, "java/lang/String")) return AndroidJNI.GetStringChars(raw);
+            if (IsJavaInstance(raw, "java/lang/Boolean")) { AndroidJNIHelper.Unbox(raw, out bool v); return v; }
+            if (IsJavaInstance(raw, "java/lang/Byte")) { AndroidJNIHelper.Unbox(raw, out sbyte v); return v; }
+            if (IsJavaInstance(raw, "java/lang/Short")) { AndroidJNIHelper.Unbox(raw, out short v); return v; }
+            if (IsJavaInstance(raw, "java/lang/Integer")) { AndroidJNIHelper.Unbox(raw, out int v); return v; }
+            if (IsJavaInstance(raw, "java/lang/Long")) { AndroidJNIHelper.Unbox(raw, out long v); return v; }
+            if (IsJavaInstance(raw, "java/lang/Float")) { AndroidJNIHelper.Unbox(raw, out float v); return v; }
+            if (IsJavaInstance(raw, "java/lang/Double")) { AndroidJNIHelper.Unbox(raw, out double v); return v; }
+            if (IsJavaInstance(raw, "java/lang/Character")) { AndroidJNIHelper.Unbox(raw, out char v); return v; }
+            return obj;
+        }
     }
 
     public static partial class AndroidJNIHelper
@@ -585,6 +766,11 @@ namespace UnityEngine
                 IntPtr field = isStatic
                     ? AndroidJNI.GetStaticFieldID(fieldClass, fieldName, signature)
                     : AndroidJNI.GetFieldID(fieldClass, fieldName, signature);
+                if (field == IntPtr.Zero && member != IntPtr.Zero && AndroidBridge.IsActive)
+                {
+                    if (AndroidJNI.ExceptionOccurred() != IntPtr.Zero) AndroidJNI.ExceptionClear();
+                    field = AndroidJNI.FromReflectedField(member);
+                }
                 AndroidJNISafe.DeleteLocalRef(fieldClass);
                 if (field == IntPtr.Zero) throw new Exception(string.Format("Field {0} or type signature {1} not found", fieldName, signature));
                 return field;
@@ -592,7 +778,12 @@ namespace UnityEngine
             finally { AndroidJNISafe.DeleteLocalRef(member); }
         }
 
-        public static IntPtr CreateJavaRunnable(AndroidJavaRunnable jrunnable) => CreateJavaProxy(new AndroidJavaRunnableProxy(jrunnable));
+        public static IntPtr CreateJavaRunnable(AndroidJavaRunnable jrunnable)
+        {
+            IntPtr weak = CreateJavaProxy(new AndroidJavaRunnableProxy(jrunnable));
+            if (weak == IntPtr.Zero || !AndroidBridge.IsActive) return weak;
+            return AndroidJNI.NewLocalRef(weak);
+        }
 
         public static IntPtr CreateJavaProxy(AndroidJavaProxy proxy)
         {
@@ -611,7 +802,108 @@ namespace UnityEngine
             return weakProxy;
         }
 
-        public static IntPtr ConvertToJNIArray(Array array) => IntPtr.Zero;
+        public static IntPtr ConvertToJNIArray(Array array)
+        {
+            if (!AndroidBridge.IsActive || array == null) return IntPtr.Zero;
+            if (array.Rank != 1) throw new Exception("JNI; Multi-dimensional arrays not supported");
+
+            Type elemType = array.GetType().GetElementType();
+            if (elemType == typeof(bool)) return AndroidJNI.ToBooleanArray((bool[])array);
+            if (elemType == typeof(sbyte)) return AndroidJNI.ToSByteArray((sbyte[])array);
+#pragma warning disable CS0618
+            if (elemType == typeof(byte)) return AndroidJNI.ToByteArray((byte[])array);
+#pragma warning restore CS0618
+            if (elemType == typeof(char)) return AndroidJNI.ToCharArray((char[])array);
+            if (elemType == typeof(short)) return AndroidJNI.ToShortArray((short[])array);
+            if (elemType == typeof(int)) return AndroidJNI.ToIntArray((int[])array);
+            if (elemType == typeof(long)) return AndroidJNI.ToLongArray((long[])array);
+            if (elemType == typeof(float)) return AndroidJNI.ToFloatArray((float[])array);
+            if (elemType == typeof(double)) return AndroidJNI.ToDoubleArray((double[])array);
+
+            if (elemType == typeof(string))
+            {
+                var strings = (string[])array;
+                IntPtr cls = AndroidJNI.FindClass("java/lang/String");
+                try
+                {
+                    IntPtr result = AndroidJNI.NewObjectArray(strings.Length, cls, IntPtr.Zero);
+                    for (int i = 0; i < strings.Length; i++)
+                    {
+                        if (strings[i] == null) continue;
+                        IntPtr jstr = AndroidJNI.NewString(strings[i]);
+                        try { AndroidJNI.SetObjectArrayElement(result, i, jstr); }
+                        finally { AndroidJNISafe.DeleteLocalRef(jstr); }
+                    }
+                    return result;
+                }
+                finally { AndroidJNISafe.DeleteLocalRef(cls); }
+            }
+
+            if (elemType == typeof(AndroidJavaClass))
+            {
+                var classes = (AndroidJavaClass[])array;
+                IntPtr cls = AndroidJNI.FindClass("java/lang/Class");
+                try
+                {
+                    IntPtr result = AndroidJNI.NewObjectArray(classes.Length, cls, IntPtr.Zero);
+                    for (int i = 0; i < classes.Length; i++)
+                        if (classes[i] != null) AndroidJNI.SetObjectArrayElement(result, i, classes[i].GetRawClass());
+                    return result;
+                }
+                finally { AndroidJNISafe.DeleteLocalRef(cls); }
+            }
+
+            if (typeof(AndroidJavaObject).IsAssignableFrom(elemType))
+            {
+                int len = array.Length;
+                IntPtr cls = AndroidJNI.FindClass("java/lang/Object");
+                try
+                {
+                    IntPtr result = AndroidJNI.NewObjectArray(len, cls, IntPtr.Zero);
+                    for (int i = 0; i < len; i++)
+                        if (array.GetValue(i) is AndroidJavaObject obj)
+                            AndroidJNI.SetObjectArrayElement(result, i, obj.GetRawObject());
+                    return result;
+                }
+                finally { AndroidJNISafe.DeleteLocalRef(cls); }
+            }
+
+            if (typeof(AndroidJavaProxy).IsAssignableFrom(elemType))
+            {
+                int len = array.Length;
+                IntPtr cls = AndroidJNI.FindClass("java/lang/Object");
+                try
+                {
+                    IntPtr result = AndroidJNI.NewObjectArray(len, cls, IntPtr.Zero);
+                    for (int i = 0; i < len; i++)
+                        if (array.GetValue(i) is AndroidJavaProxy proxy)
+                            AndroidJNI.SetObjectArrayElement(result, i, proxy.GetRawProxy());
+                    return result;
+                }
+                finally { AndroidJNISafe.DeleteLocalRef(cls); }
+            }
+
+            if (elemType == typeof(AndroidJavaRunnable))
+            {
+                var runnables = (AndroidJavaRunnable[])array;
+                IntPtr cls = AndroidJNI.FindClass("java/lang/Runnable");
+                try
+                {
+                    IntPtr result = AndroidJNI.NewObjectArray(runnables.Length, cls, IntPtr.Zero);
+                    for (int i = 0; i < runnables.Length; i++)
+                    {
+                        if (runnables[i] == null) continue;
+                        IntPtr local = CreateJavaRunnable(runnables[i]);
+                        try { AndroidJNI.SetObjectArrayElement(result, i, local); }
+                        finally { AndroidJNISafe.DeleteLocalRef(local); }
+                    }
+                    return result;
+                }
+                finally { AndroidJNISafe.DeleteLocalRef(cls); }
+            }
+
+            throw new Exception("JNI; Unknown array type '" + elemType + "'");
+        }
 
         public static jvalue[] CreateJNIArgArray(object[] args)
         {
@@ -628,7 +920,7 @@ namespace UnityEngine
                 {
                     case null: jniArgs[i].l = IntPtr.Zero; break;
                     case bool z: jniArgs[i].z = z; break;
-                    case byte b: jniArgs[i].b = (sbyte)b; break;
+                    case byte b: jniArgs[i].b = unchecked((sbyte)b); break;
                     case sbyte b: jniArgs[i].b = b; break;
                     case char c: jniArgs[i].c = c; break;
                     case short s: jniArgs[i].s = s; break;
@@ -709,7 +1001,65 @@ namespace UnityEngine
         }
 
         [Unbound.EditorFaithful("measured: tests/projects/platform")]
-        public static ArrayType ConvertFromJNIArray<ArrayType>(IntPtr array) => default;
+        public static ArrayType ConvertFromJNIArray<ArrayType>(IntPtr array)
+        {
+            if (!AndroidBridge.IsActive || array == IntPtr.Zero) return default;
+            Type targetType = typeof(ArrayType);
+            if (!targetType.IsArray) throw new Exception("JNI: Target type '" + targetType + "' is not an array");
+            Type elemType = targetType.GetElementType();
+            if (elemType == typeof(bool)) return (ArrayType)(object)AndroidJNI.FromBooleanArray(array);
+            if (elemType == typeof(sbyte)) return (ArrayType)(object)AndroidJNI.FromSByteArray(array);
+#pragma warning disable CS0618
+            if (elemType == typeof(byte)) return (ArrayType)(object)AndroidJNI.FromByteArray(array);
+#pragma warning restore CS0618
+            if (elemType == typeof(char)) return (ArrayType)(object)AndroidJNI.FromCharArray(array);
+            if (elemType == typeof(short)) return (ArrayType)(object)AndroidJNI.FromShortArray(array);
+            if (elemType == typeof(int)) return (ArrayType)(object)AndroidJNI.FromIntArray(array);
+            if (elemType == typeof(long)) return (ArrayType)(object)AndroidJNI.FromLongArray(array);
+            if (elemType == typeof(float)) return (ArrayType)(object)AndroidJNI.FromFloatArray(array);
+            if (elemType == typeof(double)) return (ArrayType)(object)AndroidJNI.FromDoubleArray(array);
+            if (elemType == typeof(IntPtr)) return (ArrayType)(object)AndroidJNI.FromObjectArray(array);
+
+            if (elemType == typeof(string))
+            {
+                int len = AndroidJNI.GetArrayLength(array);
+                var result = new string[len];
+                for (int i = 0; i < len; i++)
+                {
+                    IntPtr elem = AndroidJNI.GetObjectArrayElement(array, i);
+                    if (elem == IntPtr.Zero) continue;
+                    try { result[i] = AndroidJNI.GetStringChars(elem); }
+                    finally { AndroidJNISafe.DeleteLocalRef(elem); }
+                }
+                return (ArrayType)(object)result;
+            }
+
+            if (elemType == typeof(AndroidJavaClass))
+            {
+                int len = AndroidJNI.GetArrayLength(array);
+                var result = new AndroidJavaClass[len];
+                for (int i = 0; i < len; i++)
+                {
+                    IntPtr elem = AndroidJNI.GetObjectArrayElement(array, i);
+                    if (elem != IntPtr.Zero) result[i] = AndroidJavaObject.AndroidJavaClassDeleteLocalRef(elem);
+                }
+                return (ArrayType)(object)result;
+            }
+
+            if (elemType == typeof(AndroidJavaObject))
+            {
+                int len = AndroidJNI.GetArrayLength(array);
+                var result = new AndroidJavaObject[len];
+                for (int i = 0; i < len; i++)
+                {
+                    IntPtr elem = AndroidJNI.GetObjectArrayElement(array, i);
+                    if (elem != IntPtr.Zero) result[i] = AndroidJavaObject.AndroidJavaObjectDeleteLocalRef(elem);
+                }
+                return (ArrayType)(object)result;
+            }
+
+            throw new Exception("JNI: Unknown generic array type '" + targetType + "'");
+        }
 
         public static IntPtr GetMethodID<ReturnType>(IntPtr jclass, string methodName, object[] args, bool isStatic) =>
             GetMethodID(jclass, methodName, GetSignature<ReturnType>(args), isStatic);
@@ -724,33 +1074,645 @@ namespace UnityEngine
             return sb.Append(')').Append(GetSignature(typeof(ReturnType))).ToString();
         }
 
-        public static IntPtr Box(sbyte value) => IntPtr.Zero;
-        public static IntPtr Box(short value) => IntPtr.Zero;
-        public static IntPtr Box(int value) => IntPtr.Zero;
-        public static IntPtr Box(long value) => IntPtr.Zero;
-        public static IntPtr Box(float value) => IntPtr.Zero;
-        public static IntPtr Box(double value) => IntPtr.Zero;
-        public static IntPtr Box(char value) => IntPtr.Zero;
-        public static IntPtr Box(bool value) => IntPtr.Zero;
-        public static void Unbox(IntPtr obj, out sbyte value) => value = default;
-        public static void Unbox(IntPtr obj, out short value) => value = default;
-        public static void Unbox(IntPtr obj, out int value) => value = default;
-        public static void Unbox(IntPtr obj, out long value) => value = default;
-        public static void Unbox(IntPtr obj, out float value) => value = default;
-        public static void Unbox(IntPtr obj, out double value) => value = default;
-        public static void Unbox(IntPtr obj, out char value) => value = default;
-        public static void Unbox(IntPtr obj, out bool value) => value = default;
+        static IntPtr BoxPrimitive(string className, string signature, jvalue arg)
+        {
+            if (!AndroidBridge.IsActive) return IntPtr.Zero;
+            IntPtr cls = AndroidJNI.FindClass(className);
+            if (cls == IntPtr.Zero) return IntPtr.Zero;
+            try
+            {
+                IntPtr mid = AndroidJNI.GetStaticMethodID(cls, "valueOf", signature);
+                if (mid == IntPtr.Zero) return IntPtr.Zero;
+                var args = new jvalue[1];
+                args[0] = arg;
+                return AndroidJNI.CallStaticObjectMethod(cls, mid, args);
+            }
+            finally { AndroidJNISafe.DeleteLocalRef(cls); }
+        }
+
+        public static IntPtr Box(sbyte value) => BoxPrimitive("java/lang/Byte", "(B)Ljava/lang/Byte;", new jvalue { b = value });
+        public static IntPtr Box(short value) => BoxPrimitive("java/lang/Short", "(S)Ljava/lang/Short;", new jvalue { s = value });
+        public static IntPtr Box(int value) => BoxPrimitive("java/lang/Integer", "(I)Ljava/lang/Integer;", new jvalue { i = value });
+        public static IntPtr Box(long value) => BoxPrimitive("java/lang/Long", "(J)Ljava/lang/Long;", new jvalue { j = value });
+        public static IntPtr Box(float value) => BoxPrimitive("java/lang/Float", "(F)Ljava/lang/Float;", new jvalue { f = value });
+        public static IntPtr Box(double value) => BoxPrimitive("java/lang/Double", "(D)Ljava/lang/Double;", new jvalue { d = value });
+        public static IntPtr Box(char value) => BoxPrimitive("java/lang/Character", "(C)Ljava/lang/Character;", new jvalue { c = value });
+        public static IntPtr Box(bool value) => BoxPrimitive("java/lang/Boolean", "(Z)Ljava/lang/Boolean;", new jvalue { z = value });
+
+        static IntPtr FindUnboxMethod(string className, string methodName, string signature, out IntPtr cls)
+        {
+            cls = AndroidJNI.FindClass(className);
+            if (cls == IntPtr.Zero) return IntPtr.Zero;
+            return AndroidJNI.GetMethodID(cls, methodName, signature);
+        }
+
+        public static void Unbox(IntPtr obj, out sbyte value)
+        {
+            value = default;
+            if (!AndroidBridge.IsActive || obj == IntPtr.Zero) return;
+            IntPtr mid = FindUnboxMethod("java/lang/Byte", "byteValue", "()B", out IntPtr cls);
+            try { if (mid != IntPtr.Zero) value = AndroidJNI.CallSByteMethod(obj, mid, Array.Empty<jvalue>()); }
+            finally { AndroidJNISafe.DeleteLocalRef(cls); }
+        }
+        public static void Unbox(IntPtr obj, out short value)
+        {
+            value = default;
+            if (!AndroidBridge.IsActive || obj == IntPtr.Zero) return;
+            IntPtr mid = FindUnboxMethod("java/lang/Short", "shortValue", "()S", out IntPtr cls);
+            try { if (mid != IntPtr.Zero) value = AndroidJNI.CallShortMethod(obj, mid, Array.Empty<jvalue>()); }
+            finally { AndroidJNISafe.DeleteLocalRef(cls); }
+        }
+        public static void Unbox(IntPtr obj, out int value)
+        {
+            value = default;
+            if (!AndroidBridge.IsActive || obj == IntPtr.Zero) return;
+            IntPtr mid = FindUnboxMethod("java/lang/Integer", "intValue", "()I", out IntPtr cls);
+            try { if (mid != IntPtr.Zero) value = AndroidJNI.CallIntMethod(obj, mid, Array.Empty<jvalue>()); }
+            finally { AndroidJNISafe.DeleteLocalRef(cls); }
+        }
+        public static void Unbox(IntPtr obj, out long value)
+        {
+            value = default;
+            if (!AndroidBridge.IsActive || obj == IntPtr.Zero) return;
+            IntPtr mid = FindUnboxMethod("java/lang/Long", "longValue", "()J", out IntPtr cls);
+            try { if (mid != IntPtr.Zero) value = AndroidJNI.CallLongMethod(obj, mid, Array.Empty<jvalue>()); }
+            finally { AndroidJNISafe.DeleteLocalRef(cls); }
+        }
+        public static void Unbox(IntPtr obj, out float value)
+        {
+            value = default;
+            if (!AndroidBridge.IsActive || obj == IntPtr.Zero) return;
+            IntPtr mid = FindUnboxMethod("java/lang/Float", "floatValue", "()F", out IntPtr cls);
+            try { if (mid != IntPtr.Zero) value = AndroidJNI.CallFloatMethod(obj, mid, Array.Empty<jvalue>()); }
+            finally { AndroidJNISafe.DeleteLocalRef(cls); }
+        }
+        public static void Unbox(IntPtr obj, out double value)
+        {
+            value = default;
+            if (!AndroidBridge.IsActive || obj == IntPtr.Zero) return;
+            IntPtr mid = FindUnboxMethod("java/lang/Double", "doubleValue", "()D", out IntPtr cls);
+            try { if (mid != IntPtr.Zero) value = AndroidJNI.CallDoubleMethod(obj, mid, Array.Empty<jvalue>()); }
+            finally { AndroidJNISafe.DeleteLocalRef(cls); }
+        }
+        public static void Unbox(IntPtr obj, out char value)
+        {
+            value = default;
+            if (!AndroidBridge.IsActive || obj == IntPtr.Zero) return;
+            IntPtr mid = FindUnboxMethod("java/lang/Character", "charValue", "()C", out IntPtr cls);
+            try { if (mid != IntPtr.Zero) value = AndroidJNI.CallCharMethod(obj, mid, Array.Empty<jvalue>()); }
+            finally { AndroidJNISafe.DeleteLocalRef(cls); }
+        }
+        public static void Unbox(IntPtr obj, out bool value)
+        {
+            value = default;
+            if (!AndroidBridge.IsActive || obj == IntPtr.Zero) return;
+            IntPtr mid = FindUnboxMethod("java/lang/Boolean", "booleanValue", "()Z", out IntPtr cls);
+            try { if (mid != IntPtr.Zero) value = AndroidJNI.CallBooleanMethod(obj, mid, Array.Empty<jvalue>()); }
+            finally { AndroidJNISafe.DeleteLocalRef(cls); }
+        }
     }
 
-    /// <summary>Java reflection through the JNI; the Editor has no VM, so nothing is found.</summary>
+    /// <summary>Java reflection through the JNI; on desktop Editor there is no VM, so nothing is
+    /// found. On Android (or with an active JNI backend), resolves constructors, methods, and
+    /// fields via exact JNI lookup and <c>java.lang.Class</c> / <c>java.lang.reflect.*</c>.</summary>
     [Unbound.EditorFaithful("the Editor on a desktop has no Java VM: nothing is found")]
     internal partial class AndroidReflection
     {
-        public static IntPtr GetConstructorMember(IntPtr jclass, string signature) => IntPtr.Zero;
-        public static IntPtr GetMethodMember(IntPtr jclass, string methodName, string signature, bool isStatic) => IntPtr.Zero;
-        public static IntPtr GetFieldMember(IntPtr jclass, string fieldName, string signature, bool isStatic) => IntPtr.Zero;
-        public static IntPtr GetFieldClass(IntPtr field) => IntPtr.Zero;
-        public static string GetFieldSignature(IntPtr field) => null;
+        const int ModifierStatic = 0x0008;
+
+        static void ClearPendingException()
+        {
+            if (AndroidJNI.ExceptionOccurred() != IntPtr.Zero) AndroidJNI.ExceptionClear();
+        }
+
+        /// <summary>Converts dotted class descriptors (<c>Ljava.util.HashMap;</c>) and wrapped
+        /// array names (<c>L[I;</c>) into canonical slash-separated JNI signatures.</summary>
+        internal static string NormalizeSignature(string signature)
+        {
+            if (string.IsNullOrEmpty(signature)) return string.Empty;
+            var sb = new StringBuilder(signature.Length);
+            int i = 0;
+            while (i < signature.Length)
+            {
+                char ch = signature[i];
+                if (ch == 'L')
+                {
+                    int semi = signature.IndexOf(';', i + 1);
+                    if (semi > i + 1)
+                    {
+                        string inner = signature.Substring(i + 1, semi - i - 1);
+                        if (inner.StartsWith("[", StringComparison.Ordinal))
+                        {
+                            // `Class.getName()` for array types starts with `[` (e.g. `[I` or `[Ljava.lang.String;`).
+                            sb.Append(inner.Replace('.', '/'));
+                        }
+                        else
+                        {
+                            sb.Append('L').Append(inner.Replace('.', '/')).Append(';');
+                        }
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+                sb.Append(ch);
+                i++;
+            }
+            return sb.ToString();
+        }
+
+        internal static bool ParseMethodSignature(string signature, out string[] paramTypes, out string returnType)
+        {
+            paramTypes = Array.Empty<string>();
+            returnType = string.Empty;
+            if (string.IsNullOrEmpty(signature)) return false;
+            string norm = NormalizeSignature(signature);
+            int open = norm.IndexOf('(');
+            int close = norm.IndexOf(')');
+            if (open != 0 || close < 1) return false;
+
+            var list = new System.Collections.Generic.List<string>();
+            int idx = 1;
+            while (idx < close)
+            {
+                int start = idx;
+                while (idx < close && norm[idx] == '[') idx++;
+                if (idx >= close) return false;
+                if (norm[idx] == 'L')
+                {
+                    int semi = norm.IndexOf(';', idx + 1);
+                    if (semi < 0 || semi >= close) return false;
+                    idx = semi + 1;
+                }
+                else
+                {
+                    idx++;
+                }
+                list.Add(norm.Substring(start, idx - start));
+            }
+            paramTypes = list.ToArray();
+            returnType = close + 1 < norm.Length ? norm.Substring(close + 1) : string.Empty;
+            return true;
+        }
+
+        static string GetClassName(IntPtr jclass)
+        {
+            if (jclass == IntPtr.Zero) return null;
+            IntPtr clsCls = AndroidJNI.FindClass("java/lang/Class");
+            if (clsCls == IntPtr.Zero) { ClearPendingException(); return null; }
+            try
+            {
+                IntPtr getName = AndroidJNI.GetMethodID(clsCls, "getName", "()Ljava/lang/String;");
+                if (getName == IntPtr.Zero) { ClearPendingException(); return null; }
+                string name = AndroidJNI.CallStringMethod(jclass, getName, Array.Empty<jvalue>());
+                ClearPendingException();
+                return name;
+            }
+            finally { AndroidJNISafe.DeleteLocalRef(clsCls); }
+        }
+
+        internal static string ClassNameToJniDescriptor(string javaClassName)
+        {
+            if (string.IsNullOrEmpty(javaClassName)) return null;
+            switch (javaClassName)
+            {
+                case "void": return "V";
+                case "boolean": return "Z";
+                case "byte": return "B";
+                case "char": return "C";
+                case "short": return "S";
+                case "int": return "I";
+                case "long": return "J";
+                case "float": return "F";
+                case "double": return "D";
+            }
+            if (javaClassName[0] == '[') return javaClassName.Replace('.', '/');
+            return "L" + javaClassName.Replace('.', '/') + ";";
+        }
+
+        static string DescriptorToClassName(string descriptor)
+        {
+            if (string.IsNullOrEmpty(descriptor)) return null;
+            if (descriptor[0] == 'L' && descriptor[descriptor.Length - 1] == ';')
+                return descriptor.Substring(1, descriptor.Length - 2);
+            if (descriptor[0] == '[')
+                return descriptor;
+            return null;
+        }
+
+        static float MatchTypeScore(string requestedDesc, IntPtr candidateClass, bool allowObjectWildcard)
+        {
+            string candidateName = GetClassName(candidateClass);
+            string candidateDesc = ClassNameToJniDescriptor(candidateName);
+            if (string.IsNullOrEmpty(candidateDesc)) return 0f;
+            if (string.IsNullOrEmpty(requestedDesc)) return 0.5f;
+            if (candidateDesc == requestedDesc) return 1.0f;
+
+            // Reference assignability check (e.g. HashMap -> Map, null/Object -> any reference type).
+            bool reqRef = requestedDesc[0] == 'L' || requestedDesc[0] == '[';
+            bool candRef = candidateDesc[0] == 'L' || candidateDesc[0] == '[';
+            if (!reqRef || !candRef) return 0f;
+
+            if (allowObjectWildcard && (requestedDesc == "Ljava/lang/Object;" || candidateDesc == "Ljava/lang/Object;"))
+                return 0.5f;
+
+            string reqClassName = DescriptorToClassName(requestedDesc);
+            if (reqClassName == null) return 0f;
+            IntPtr reqClass = AndroidJNI.FindClass(reqClassName);
+            if (reqClass == IntPtr.Zero) { ClearPendingException(); return 0f; }
+            try
+            {
+                // For parameters: requested arg type must be assignable to candidate param type.
+                if (AndroidJNI.IsAssignableFrom(reqClass, candidateClass)) return 0.75f;
+                // For return types (caller asks for base/Object): candidate return type assignable to requested.
+                if (allowObjectWildcard && AndroidJNI.IsAssignableFrom(candidateClass, reqClass)) return 0.75f;
+                return 0f;
+            }
+            finally { AndroidJNISafe.DeleteLocalRef(reqClass); }
+        }
+
+        static float MatchParameterListScore(string[] requestedParams, IntPtr paramClassArray)
+        {
+            int count = paramClassArray == IntPtr.Zero ? 0 : AndroidJNI.GetArrayLength(paramClassArray);
+            if (count != requestedParams.Length) return 0f;
+            if (count == 0) return 1.0f;
+            float total = 0f;
+            for (int i = 0; i < count; i++)
+            {
+                IntPtr pCls = AndroidJNI.GetObjectArrayElement(paramClassArray, i);
+                if (pCls == IntPtr.Zero) return 0f;
+                try
+                {
+                    float s = MatchTypeScore(requestedParams[i], pCls, allowObjectWildcard: true);
+                    if (s <= 0f) return 0f;
+                    total += s;
+                }
+                finally { AndroidJNISafe.DeleteLocalRef(pCls); }
+            }
+            return total / count;
+        }
+
+        public static IntPtr GetConstructorMember(IntPtr jclass, string signature)
+        {
+            if (!AndroidBridge.IsActive || jclass == IntPtr.Zero) return IntPtr.Zero;
+            string normSig = NormalizeSignature(signature);
+            if (!string.IsNullOrEmpty(normSig))
+            {
+                IntPtr directMid = AndroidJNI.GetMethodID(jclass, "<init>", normSig);
+                if (directMid != IntPtr.Zero && AndroidJNI.ExceptionOccurred() == IntPtr.Zero)
+                {
+                    IntPtr reflected = AndroidJNI.ToReflectedMethod(jclass, directMid, false);
+                    if (reflected != IntPtr.Zero && AndroidJNI.ExceptionOccurred() == IntPtr.Zero)
+                        return reflected;
+                }
+                ClearPendingException();
+            }
+
+            bool hasSig = ParseMethodSignature(normSig, out string[] reqParams, out _);
+            IntPtr clsCls = AndroidJNI.FindClass("java/lang/Class");
+            IntPtr ctorCls = AndroidJNI.FindClass("java/lang/reflect/Constructor");
+            if (clsCls == IntPtr.Zero || ctorCls == IntPtr.Zero)
+            {
+                ClearPendingException();
+                AndroidJNISafe.DeleteLocalRef(clsCls);
+                AndroidJNISafe.DeleteLocalRef(ctorCls);
+                return IntPtr.Zero;
+            }
+
+            try
+            {
+                IntPtr getParamTypes = AndroidJNI.GetMethodID(ctorCls, "getParameterTypes", "()[Ljava/lang/Class;");
+                IntPtr best = IntPtr.Zero;
+                float bestScore = 0f;
+
+                foreach (string getterName in new[] { "getConstructors", "getDeclaredConstructors" })
+                {
+                    IntPtr getter = AndroidJNI.GetMethodID(clsCls, getterName, "()[Ljava/lang/reflect/Constructor;");
+                    if (getter == IntPtr.Zero) { ClearPendingException(); continue; }
+                    IntPtr ctors = AndroidJNI.CallObjectMethod(jclass, getter, Array.Empty<jvalue>());
+                    if (ctors == IntPtr.Zero || AndroidJNI.ExceptionOccurred() != IntPtr.Zero) { ClearPendingException(); continue; }
+                    try
+                    {
+                        int len = AndroidJNI.GetArrayLength(ctors);
+                        for (int i = 0; i < len; i++)
+                        {
+                            IntPtr candidate = AndroidJNI.GetObjectArrayElement(ctors, i);
+                            if (candidate == IntPtr.Zero) continue;
+                            float score = 1.0f;
+                            if (hasSig && getParamTypes != IntPtr.Zero)
+                            {
+                                IntPtr pTypes = AndroidJNI.CallObjectMethod(candidate, getParamTypes, Array.Empty<jvalue>());
+                                ClearPendingException();
+                                try { score = MatchParameterListScore(reqParams, pTypes); }
+                                finally { AndroidJNISafe.DeleteLocalRef(pTypes); }
+                            }
+                            if (score > bestScore)
+                            {
+                                AndroidJNISafe.DeleteLocalRef(best);
+                                best = candidate;
+                                bestScore = score;
+                                if (bestScore >= 1.0f) return best;
+                            }
+                            else
+                            {
+                                AndroidJNISafe.DeleteLocalRef(candidate);
+                            }
+                        }
+                    }
+                    finally { AndroidJNISafe.DeleteLocalRef(ctors); }
+                    if (best != IntPtr.Zero) return best;
+                }
+                return best;
+            }
+            finally
+            {
+                AndroidJNISafe.DeleteLocalRef(clsCls);
+                AndroidJNISafe.DeleteLocalRef(ctorCls);
+            }
+        }
+
+        public static IntPtr GetMethodMember(IntPtr jclass, string methodName, string signature, bool isStatic)
+        {
+            if (!AndroidBridge.IsActive || jclass == IntPtr.Zero || string.IsNullOrEmpty(methodName)) return IntPtr.Zero;
+            string normSig = NormalizeSignature(signature);
+            if (!string.IsNullOrEmpty(normSig))
+            {
+                IntPtr directMid = isStatic
+                    ? AndroidJNI.GetStaticMethodID(jclass, methodName, normSig)
+                    : AndroidJNI.GetMethodID(jclass, methodName, normSig);
+                if (directMid != IntPtr.Zero && AndroidJNI.ExceptionOccurred() == IntPtr.Zero)
+                {
+                    IntPtr reflected = AndroidJNI.ToReflectedMethod(jclass, directMid, isStatic);
+                    if (reflected != IntPtr.Zero && AndroidJNI.ExceptionOccurred() == IntPtr.Zero)
+                        return reflected;
+                }
+                ClearPendingException();
+            }
+
+            bool hasSig = ParseMethodSignature(normSig, out string[] reqParams, out string reqRet);
+            IntPtr clsCls = AndroidJNI.FindClass("java/lang/Class");
+            IntPtr methodCls = AndroidJNI.FindClass("java/lang/reflect/Method");
+            if (clsCls == IntPtr.Zero || methodCls == IntPtr.Zero)
+            {
+                ClearPendingException();
+                AndroidJNISafe.DeleteLocalRef(clsCls);
+                AndroidJNISafe.DeleteLocalRef(methodCls);
+                return IntPtr.Zero;
+            }
+
+            try
+            {
+                IntPtr getName = AndroidJNI.GetMethodID(methodCls, "getName", "()Ljava/lang/String;");
+                IntPtr getModifiers = AndroidJNI.GetMethodID(methodCls, "getModifiers", "()I");
+                IntPtr getParamTypes = AndroidJNI.GetMethodID(methodCls, "getParameterTypes", "()[Ljava/lang/Class;");
+                IntPtr getReturnType = AndroidJNI.GetMethodID(methodCls, "getReturnType", "()Ljava/lang/Class;");
+
+                IntPtr best = IntPtr.Zero;
+                float bestScore = 0f;
+
+                IntPtr searchClass = AndroidJNI.NewLocalRef(jclass);
+                bool firstPass = true;
+                while (searchClass != IntPtr.Zero)
+                {
+                    string[] getters = firstPass ? new[] { "getMethods", "getDeclaredMethods" } : new[] { "getDeclaredMethods" };
+                    foreach (string getterName in getters)
+                    {
+                        IntPtr getter = AndroidJNI.GetMethodID(clsCls, getterName, "()[Ljava/lang/reflect/Method;");
+                        if (getter == IntPtr.Zero) { ClearPendingException(); continue; }
+                        IntPtr methods = AndroidJNI.CallObjectMethod(searchClass, getter, Array.Empty<jvalue>());
+                        if (methods == IntPtr.Zero || AndroidJNI.ExceptionOccurred() != IntPtr.Zero) { ClearPendingException(); continue; }
+                        try
+                        {
+                            int len = AndroidJNI.GetArrayLength(methods);
+                            for (int i = 0; i < len; i++)
+                            {
+                                IntPtr candidate = AndroidJNI.GetObjectArrayElement(methods, i);
+                                if (candidate == IntPtr.Zero) continue;
+                                bool keep = false;
+                                try
+                                {
+                                    string name = AndroidJNI.CallStringMethod(candidate, getName, Array.Empty<jvalue>());
+                                    ClearPendingException();
+                                    if (name != methodName) continue;
+
+                                    if (getModifiers != IntPtr.Zero)
+                                    {
+                                        int mods = AndroidJNI.CallIntMethod(candidate, getModifiers, Array.Empty<jvalue>());
+                                        ClearPendingException();
+                                        bool candStatic = (mods & ModifierStatic) != 0;
+                                        if (candStatic != isStatic) continue;
+                                    }
+
+                                    float score = 1.0f;
+                                    if (hasSig)
+                                    {
+                                        IntPtr pTypes = AndroidJNI.CallObjectMethod(candidate, getParamTypes, Array.Empty<jvalue>());
+                                        ClearPendingException();
+                                        float paramScore;
+                                        try { paramScore = MatchParameterListScore(reqParams, pTypes); }
+                                        finally { AndroidJNISafe.DeleteLocalRef(pTypes); }
+                                        if (paramScore <= 0f) continue;
+
+                                        float retScore = 1.0f;
+                                        if (!string.IsNullOrEmpty(reqRet) && getReturnType != IntPtr.Zero)
+                                        {
+                                            IntPtr retCls = AndroidJNI.CallObjectMethod(candidate, getReturnType, Array.Empty<jvalue>());
+                                            ClearPendingException();
+                                            try
+                                            {
+                                                if (retCls != IntPtr.Zero)
+                                                {
+                                                    retScore = MatchTypeScore(reqRet, retCls, allowObjectWildcard: true);
+                                                    // Void request matches any return type as fallback (e.g. Call("foo") ignoring return).
+                                                    if (retScore <= 0f && reqRet == "V") retScore = 0.25f;
+                                                }
+                                            }
+                                            finally { AndroidJNISafe.DeleteLocalRef(retCls); }
+                                        }
+                                        if (retScore <= 0f) continue;
+                                        score = (paramScore + retScore) * 0.5f;
+                                    }
+
+                                    if (score > bestScore)
+                                    {
+                                        AndroidJNISafe.DeleteLocalRef(best);
+                                        best = candidate;
+                                        bestScore = score;
+                                        keep = true;
+                                        if (bestScore >= 1.0f) return best;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (!keep) AndroidJNISafe.DeleteLocalRef(candidate);
+                                }
+                            }
+                        }
+                        finally { AndroidJNISafe.DeleteLocalRef(methods); }
+                        if (best != IntPtr.Zero) return best;
+                    }
+                    firstPass = false;
+                    IntPtr super = AndroidJNI.GetSuperclass(searchClass);
+                    AndroidJNISafe.DeleteLocalRef(searchClass);
+                    searchClass = super;
+                }
+                return best;
+            }
+            finally
+            {
+                AndroidJNISafe.DeleteLocalRef(clsCls);
+                AndroidJNISafe.DeleteLocalRef(methodCls);
+            }
+        }
+
+        public static IntPtr GetFieldMember(IntPtr jclass, string fieldName, string signature, bool isStatic)
+        {
+            if (!AndroidBridge.IsActive || jclass == IntPtr.Zero || string.IsNullOrEmpty(fieldName)) return IntPtr.Zero;
+            string normSig = NormalizeSignature(signature);
+            if (!string.IsNullOrEmpty(normSig))
+            {
+                IntPtr directFid = isStatic
+                    ? AndroidJNI.GetStaticFieldID(jclass, fieldName, normSig)
+                    : AndroidJNI.GetFieldID(jclass, fieldName, normSig);
+                if (directFid != IntPtr.Zero && AndroidJNI.ExceptionOccurred() == IntPtr.Zero)
+                {
+                    IntPtr reflected = AndroidJNI.ToReflectedField(jclass, directFid, isStatic);
+                    if (reflected != IntPtr.Zero && AndroidJNI.ExceptionOccurred() == IntPtr.Zero)
+                        return reflected;
+                }
+                ClearPendingException();
+            }
+
+            IntPtr clsCls = AndroidJNI.FindClass("java/lang/Class");
+            IntPtr fieldCls = AndroidJNI.FindClass("java/lang/reflect/Field");
+            if (clsCls == IntPtr.Zero || fieldCls == IntPtr.Zero)
+            {
+                ClearPendingException();
+                AndroidJNISafe.DeleteLocalRef(clsCls);
+                AndroidJNISafe.DeleteLocalRef(fieldCls);
+                return IntPtr.Zero;
+            }
+
+            try
+            {
+                IntPtr getName = AndroidJNI.GetMethodID(fieldCls, "getName", "()Ljava/lang/String;");
+                IntPtr getModifiers = AndroidJNI.GetMethodID(fieldCls, "getModifiers", "()I");
+                IntPtr getType = AndroidJNI.GetMethodID(fieldCls, "getType", "()Ljava/lang/Class;");
+
+                IntPtr best = IntPtr.Zero;
+                float bestScore = 0f;
+
+                IntPtr searchClass = AndroidJNI.NewLocalRef(jclass);
+                bool firstPass = true;
+                while (searchClass != IntPtr.Zero)
+                {
+                    string[] getters = firstPass ? new[] { "getFields", "getDeclaredFields" } : new[] { "getDeclaredFields" };
+                    foreach (string getterName in getters)
+                    {
+                        IntPtr getter = AndroidJNI.GetMethodID(clsCls, getterName, "()[Ljava/lang/reflect/Field;");
+                        if (getter == IntPtr.Zero) { ClearPendingException(); continue; }
+                        IntPtr fields = AndroidJNI.CallObjectMethod(searchClass, getter, Array.Empty<jvalue>());
+                        if (fields == IntPtr.Zero || AndroidJNI.ExceptionOccurred() != IntPtr.Zero) { ClearPendingException(); continue; }
+                        try
+                        {
+                            int len = AndroidJNI.GetArrayLength(fields);
+                            for (int i = 0; i < len; i++)
+                            {
+                                IntPtr candidate = AndroidJNI.GetObjectArrayElement(fields, i);
+                                if (candidate == IntPtr.Zero) continue;
+                                bool keep = false;
+                                try
+                                {
+                                    string name = AndroidJNI.CallStringMethod(candidate, getName, Array.Empty<jvalue>());
+                                    ClearPendingException();
+                                    if (name != fieldName) continue;
+
+                                    if (getModifiers != IntPtr.Zero)
+                                    {
+                                        int mods = AndroidJNI.CallIntMethod(candidate, getModifiers, Array.Empty<jvalue>());
+                                        ClearPendingException();
+                                        bool candStatic = (mods & ModifierStatic) != 0;
+                                        if (candStatic != isStatic) continue;
+                                    }
+
+                                    float score = 1.0f;
+                                    if (!string.IsNullOrEmpty(normSig) && getType != IntPtr.Zero)
+                                    {
+                                        IntPtr typeCls = AndroidJNI.CallObjectMethod(candidate, getType, Array.Empty<jvalue>());
+                                        ClearPendingException();
+                                        try
+                                        {
+                                            if (typeCls != IntPtr.Zero)
+                                                score = MatchTypeScore(normSig, typeCls, allowObjectWildcard: true);
+                                        }
+                                        finally { AndroidJNISafe.DeleteLocalRef(typeCls); }
+                                    }
+
+                                    if (score > bestScore)
+                                    {
+                                        AndroidJNISafe.DeleteLocalRef(best);
+                                        best = candidate;
+                                        bestScore = score;
+                                        keep = true;
+                                        if (bestScore >= 1.0f) return best;
+                                    }
+                                }
+                                finally
+                                {
+                                    if (!keep) AndroidJNISafe.DeleteLocalRef(candidate);
+                                }
+                            }
+                        }
+                        finally { AndroidJNISafe.DeleteLocalRef(fields); }
+                        if (best != IntPtr.Zero) return best;
+                    }
+                    firstPass = false;
+                    IntPtr super = AndroidJNI.GetSuperclass(searchClass);
+                    AndroidJNISafe.DeleteLocalRef(searchClass);
+                    searchClass = super;
+                }
+                return best;
+            }
+            finally
+            {
+                AndroidJNISafe.DeleteLocalRef(clsCls);
+                AndroidJNISafe.DeleteLocalRef(fieldCls);
+            }
+        }
+
+        public static IntPtr GetFieldClass(IntPtr field)
+        {
+            if (!AndroidBridge.IsActive || field == IntPtr.Zero) return IntPtr.Zero;
+            IntPtr fieldCls = AndroidJNI.FindClass("java/lang/reflect/Field");
+            if (fieldCls == IntPtr.Zero) { ClearPendingException(); return IntPtr.Zero; }
+            try
+            {
+                IntPtr mid = AndroidJNI.GetMethodID(fieldCls, "getDeclaringClass", "()Ljava/lang/Class;");
+                if (mid == IntPtr.Zero) { ClearPendingException(); return IntPtr.Zero; }
+                IntPtr declaring = AndroidJNI.CallObjectMethod(field, mid, Array.Empty<jvalue>());
+                ClearPendingException();
+                return declaring;
+            }
+            finally { AndroidJNISafe.DeleteLocalRef(fieldCls); }
+        }
+
+        public static string GetFieldSignature(IntPtr field)
+        {
+            if (!AndroidBridge.IsActive || field == IntPtr.Zero) return null;
+            IntPtr fieldCls = AndroidJNI.FindClass("java/lang/reflect/Field");
+            if (fieldCls == IntPtr.Zero) { ClearPendingException(); return null; }
+            try
+            {
+                IntPtr mid = AndroidJNI.GetMethodID(fieldCls, "getType", "()Ljava/lang/Class;");
+                if (mid == IntPtr.Zero) { ClearPendingException(); return null; }
+                IntPtr typeCls = AndroidJNI.CallObjectMethod(field, mid, Array.Empty<jvalue>());
+                ClearPendingException();
+                if (typeCls == IntPtr.Zero) return null;
+                try { return ClassNameToJniDescriptor(GetClassName(typeCls)); }
+                finally { AndroidJNISafe.DeleteLocalRef(typeCls); }
+            }
+            finally { AndroidJNISafe.DeleteLocalRef(fieldCls); }
+        }
+
         public static IntPtr NewProxyInstance(IntPtr player, IntPtr delegateHandle, IntPtr interfaze) =>
             AndroidBridge.IsActive ? AndroidBridge.NewProxyInstance(delegateHandle.ToInt64(), interfaze) : IntPtr.Zero;
     }

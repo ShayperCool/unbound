@@ -247,8 +247,10 @@ pub fn class_loader_ptr() -> *mut c_void {
 mod android_impl {
     use super::*;
     use jni_sys::{
-        JNI_EDETACHED, JNI_OK, JNI_VERSION_1_6, JNIEnv, JavaVM, jarray, jboolean, jclass, jfieldID,
-        jint, jlong, jmethodID, jobject, jobjectArray, jsize, jstring, jvalue, jweak,
+        JNI_EDETACHED, JNI_OK, JNI_VERSION_1_6, JNIEnv, JNINativeMethod, JavaVM, jarray, jboolean,
+        jbooleanArray, jbyte, jbyteArray, jchar, jcharArray, jclass, jdouble, jdoubleArray,
+        jfieldID, jfloat, jfloatArray, jint, jintArray, jlong, jlongArray, jmethodID, jobject,
+        jobjectArray, jshort, jshortArray, jsize, jstring, jthrowable, jvalue, jweak,
     };
     use std::ffi::{CStr, CString, c_char};
 
@@ -996,6 +998,729 @@ mod android_impl {
         unsafe { env_fn!(env, FromReflectedMethod)(env, method) }
     }
 
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_from_reflected_field(field: jobject) -> jfieldID {
+        let Some(env) = current_env() else {
+            return std::ptr::null_mut();
+        };
+        if field.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { env_fn!(env, FromReflectedField)(env, field) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_to_reflected_method(
+        clazz: jclass,
+        method_id: jmethodID,
+        is_static: jboolean,
+    ) -> jobject {
+        let Some(env) = current_env() else {
+            return std::ptr::null_mut();
+        };
+        if clazz.is_null() || method_id.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { env_fn!(env, ToReflectedMethod)(env, clazz, method_id, is_static) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_to_reflected_field(
+        clazz: jclass,
+        field_id: jfieldID,
+        is_static: jboolean,
+    ) -> jobject {
+        let Some(env) = current_env() else {
+            return std::ptr::null_mut();
+        };
+        if clazz.is_null() || field_id.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { env_fn!(env, ToReflectedField)(env, clazz, field_id, is_static) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_get_superclass(clazz: jclass) -> jclass {
+        let Some(env) = current_env() else {
+            return std::ptr::null_mut();
+        };
+        if clazz.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { env_fn!(env, GetSuperclass)(env, clazz) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_is_assignable_from(sub: jclass, sup: jclass) -> jboolean {
+        let Some(env) = current_env() else { return 0 };
+        if sub.is_null() || sup.is_null() {
+            return 0;
+        }
+        unsafe { env_fn!(env, IsAssignableFrom)(env, sub, sup) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_is_instance_of(obj: jobject, clazz: jclass) -> jboolean {
+        let Some(env) = current_env() else { return 0 };
+        if clazz.is_null() {
+            return 0;
+        }
+        unsafe { env_fn!(env, IsInstanceOf)(env, obj, clazz) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_alloc_object(clazz: jclass) -> jobject {
+        let Some(env) = current_env() else {
+            return std::ptr::null_mut();
+        };
+        if clazz.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { env_fn!(env, AllocObject)(env, clazz) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_throw(obj: jthrowable) -> jint {
+        let Some(env) = current_env() else {
+            return -1;
+        };
+        if obj.is_null() {
+            return -1;
+        }
+        unsafe { env_fn!(env, Throw)(env, obj) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_throw_new(clazz: jclass, msg: *const c_char) -> jint {
+        let Some(env) = current_env() else {
+            return -1;
+        };
+        if clazz.is_null() {
+            return -1;
+        }
+        let msg_ptr = if msg.is_null() { c"".as_ptr() } else { msg };
+        unsafe { env_fn!(env, ThrowNew)(env, clazz, msg_ptr) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn unbound_jni_exception_describe() {
+        if let Some(env) = current_env() {
+            unsafe { env_fn!(env, ExceptionDescribe)(env) };
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_fatal_error(msg: *const c_char) {
+        if let Some(env) = current_env() {
+            let msg_ptr = if msg.is_null() {
+                c"fatal".as_ptr()
+            } else {
+                msg
+            };
+            unsafe { env_fn!(env, FatalError)(env, msg_ptr) };
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn unbound_jni_push_local_frame(capacity: jint) -> jint {
+        let Some(env) = current_env() else {
+            return -1;
+        };
+        unsafe { env_fn!(env, PushLocalFrame)(env, capacity) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_pop_local_frame(result: jobject) -> jobject {
+        let Some(env) = current_env() else {
+            return std::ptr::null_mut();
+        };
+        unsafe { env_fn!(env, PopLocalFrame)(env, result) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn unbound_jni_ensure_local_capacity(capacity: jint) -> jint {
+        let Some(env) = current_env() else {
+            return -1;
+        };
+        unsafe { env_fn!(env, EnsureLocalCapacity)(env, capacity) }
+    }
+
+    // UTF-16 string operations (`NewString`, `GetStringLength`, `GetStringChars`, `ReleaseStringChars`).
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_new_string(chars: *const jchar, len: jsize) -> jstring {
+        let Some(env) = current_env() else {
+            return std::ptr::null_mut();
+        };
+        if len < 0 || (len > 0 && chars.is_null()) {
+            return std::ptr::null_mut();
+        }
+        let ptr = if chars.is_null() { [].as_ptr() } else { chars };
+        unsafe { env_fn!(env, NewString)(env, ptr, len) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_get_string_length(str_ref: jstring) -> jsize {
+        let Some(env) = current_env() else { return 0 };
+        if str_ref.is_null() {
+            return 0;
+        }
+        unsafe { env_fn!(env, GetStringLength)(env, str_ref) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_get_string_chars(str_ref: jstring) -> *const jchar {
+        let Some(env) = current_env() else {
+            return std::ptr::null();
+        };
+        if str_ref.is_null() {
+            return std::ptr::null();
+        }
+        unsafe { env_fn!(env, GetStringChars)(env, str_ref, std::ptr::null_mut()) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_release_string_chars(
+        str_ref: jstring,
+        chars: *const jchar,
+    ) {
+        let Some(env) = current_env() else { return };
+        if !str_ref.is_null() && !chars.is_null() {
+            unsafe { env_fn!(env, ReleaseStringChars)(env, str_ref, chars) };
+        }
+    }
+
+    // Remaining typed instance & static method calls.
+    macro_rules! define_call_methods {
+        ($inst_export:ident, $inst_jni:ident, $stat_export:ident, $stat_jni:ident, $ret:ty, $zero:expr) => {
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $inst_export(
+                obj: jobject,
+                method_id: jmethodID,
+                args: *const jvalue,
+            ) -> $ret {
+                let Some(env) = current_env() else {
+                    return $zero;
+                };
+                if obj.is_null() || method_id.is_null() {
+                    return $zero;
+                }
+                unsafe { env_fn!(env, $inst_jni)(env, obj, method_id, args) }
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $stat_export(
+                clazz: jclass,
+                method_id: jmethodID,
+                args: *const jvalue,
+            ) -> $ret {
+                let Some(env) = current_env() else {
+                    return $zero;
+                };
+                if clazz.is_null() || method_id.is_null() {
+                    return $zero;
+                }
+                unsafe { env_fn!(env, $stat_jni)(env, clazz, method_id, args) }
+            }
+        };
+    }
+
+    define_call_methods!(
+        unbound_jni_call_byte_method_a,
+        CallByteMethodA,
+        unbound_jni_call_static_byte_method_a,
+        CallStaticByteMethodA,
+        jbyte,
+        0
+    );
+    define_call_methods!(
+        unbound_jni_call_char_method_a,
+        CallCharMethodA,
+        unbound_jni_call_static_char_method_a,
+        CallStaticCharMethodA,
+        jchar,
+        0
+    );
+    define_call_methods!(
+        unbound_jni_call_short_method_a,
+        CallShortMethodA,
+        unbound_jni_call_static_short_method_a,
+        CallStaticShortMethodA,
+        jshort,
+        0
+    );
+    define_call_methods!(
+        unbound_jni_call_long_method_a,
+        CallLongMethodA,
+        unbound_jni_call_static_long_method_a,
+        CallStaticLongMethodA,
+        jlong,
+        0
+    );
+    define_call_methods!(
+        unbound_jni_call_float_method_a,
+        CallFloatMethodA,
+        unbound_jni_call_static_float_method_a,
+        CallStaticFloatMethodA,
+        jfloat,
+        0.0
+    );
+    define_call_methods!(
+        unbound_jni_call_double_method_a,
+        CallDoubleMethodA,
+        unbound_jni_call_static_double_method_a,
+        CallStaticDoubleMethodA,
+        jdouble,
+        0.0
+    );
+
+    // Remaining typed instance & static field getters/setters.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_set_object_field(
+        obj: jobject,
+        field_id: jfieldID,
+        val: jobject,
+    ) {
+        let Some(env) = current_env() else { return };
+        if !obj.is_null() && !field_id.is_null() {
+            unsafe { env_fn!(env, SetObjectField)(env, obj, field_id, val) };
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_set_static_object_field(
+        clazz: jclass,
+        field_id: jfieldID,
+        val: jobject,
+    ) {
+        let Some(env) = current_env() else { return };
+        if !clazz.is_null() && !field_id.is_null() {
+            unsafe { env_fn!(env, SetStaticObjectField)(env, clazz, field_id, val) };
+        }
+    }
+
+    macro_rules! define_field_accessors {
+        (
+            $get_inst:ident, $jni_get_inst:ident,
+            $set_inst:ident, $jni_set_inst:ident,
+            $get_stat:ident, $jni_get_stat:ident,
+            $set_stat:ident, $jni_set_stat:ident,
+            $ty:ty, $zero:expr
+        ) => {
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $get_inst(obj: jobject, field_id: jfieldID) -> $ty {
+                let Some(env) = current_env() else {
+                    return $zero;
+                };
+                if obj.is_null() || field_id.is_null() {
+                    return $zero;
+                }
+                unsafe { env_fn!(env, $jni_get_inst)(env, obj, field_id) }
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $set_inst(obj: jobject, field_id: jfieldID, val: $ty) {
+                let Some(env) = current_env() else { return };
+                if !obj.is_null() && !field_id.is_null() {
+                    unsafe { env_fn!(env, $jni_set_inst)(env, obj, field_id, val) };
+                }
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $get_stat(clazz: jclass, field_id: jfieldID) -> $ty {
+                let Some(env) = current_env() else {
+                    return $zero;
+                };
+                if clazz.is_null() || field_id.is_null() {
+                    return $zero;
+                }
+                unsafe { env_fn!(env, $jni_get_stat)(env, clazz, field_id) }
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $set_stat(clazz: jclass, field_id: jfieldID, val: $ty) {
+                let Some(env) = current_env() else { return };
+                if !clazz.is_null() && !field_id.is_null() {
+                    unsafe { env_fn!(env, $jni_set_stat)(env, clazz, field_id, val) };
+                }
+            }
+        };
+    }
+
+    define_field_accessors!(
+        unbound_jni_get_boolean_field,
+        GetBooleanField,
+        unbound_jni_set_boolean_field,
+        SetBooleanField,
+        unbound_jni_get_static_boolean_field,
+        GetStaticBooleanField,
+        unbound_jni_set_static_boolean_field,
+        SetStaticBooleanField,
+        jboolean,
+        0
+    );
+    define_field_accessors!(
+        unbound_jni_get_byte_field,
+        GetByteField,
+        unbound_jni_set_byte_field,
+        SetByteField,
+        unbound_jni_get_static_byte_field,
+        GetStaticByteField,
+        unbound_jni_set_static_byte_field,
+        SetStaticByteField,
+        jbyte,
+        0
+    );
+    define_field_accessors!(
+        unbound_jni_get_char_field,
+        GetCharField,
+        unbound_jni_set_char_field,
+        SetCharField,
+        unbound_jni_get_static_char_field,
+        GetStaticCharField,
+        unbound_jni_set_static_char_field,
+        SetStaticCharField,
+        jchar,
+        0
+    );
+    define_field_accessors!(
+        unbound_jni_get_short_field,
+        GetShortField,
+        unbound_jni_set_short_field,
+        SetShortField,
+        unbound_jni_get_static_short_field,
+        GetStaticShortField,
+        unbound_jni_set_static_short_field,
+        SetStaticShortField,
+        jshort,
+        0
+    );
+    define_field_accessors!(
+        unbound_jni_get_int_field,
+        GetIntField,
+        unbound_jni_set_int_field,
+        SetIntField,
+        unbound_jni_get_static_int_field,
+        GetStaticIntField,
+        unbound_jni_set_static_int_field,
+        SetStaticIntField,
+        jint,
+        0
+    );
+    define_field_accessors!(
+        unbound_jni_get_long_field,
+        GetLongField,
+        unbound_jni_set_long_field,
+        SetLongField,
+        unbound_jni_get_static_long_field,
+        GetStaticLongField,
+        unbound_jni_set_static_long_field,
+        SetStaticLongField,
+        jlong,
+        0
+    );
+    define_field_accessors!(
+        unbound_jni_get_float_field,
+        GetFloatField,
+        unbound_jni_set_float_field,
+        SetFloatField,
+        unbound_jni_get_static_float_field,
+        GetStaticFloatField,
+        unbound_jni_set_static_float_field,
+        SetStaticFloatField,
+        jfloat,
+        0.0
+    );
+    define_field_accessors!(
+        unbound_jni_get_double_field,
+        GetDoubleField,
+        unbound_jni_set_double_field,
+        SetDoubleField,
+        unbound_jni_get_static_double_field,
+        GetStaticDoubleField,
+        unbound_jni_set_static_double_field,
+        SetStaticDoubleField,
+        jdouble,
+        0.0
+    );
+
+    // Object arrays (`NewObjectArray`, `SetObjectArrayElement`; `GetObjectArrayElement` is above).
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_new_object_array(
+        len: jsize,
+        clazz: jclass,
+        init: jobject,
+    ) -> jobjectArray {
+        let Some(env) = current_env() else {
+            return std::ptr::null_mut();
+        };
+        if len < 0 || clazz.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { env_fn!(env, NewObjectArray)(env, len, clazz, init) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_set_object_array_element(
+        array: jobjectArray,
+        index: jsize,
+        val: jobject,
+    ) {
+        let Some(env) = current_env() else { return };
+        if !array.is_null() && index >= 0 {
+            unsafe { env_fn!(env, SetObjectArrayElement)(env, array, index, val) };
+        }
+    }
+
+    // Primitive arrays (`New*Array`, `Get*ArrayElements`, `Release*ArrayElements`,
+    // `Get*ArrayRegion`, `Set*ArrayRegion`).
+    macro_rules! define_primitive_array_ops {
+        (
+            $new_export:ident, $jni_new:ident,
+            $get_elems_export:ident, $jni_get_elems:ident,
+            $rel_elems_export:ident, $jni_rel_elems:ident,
+            $get_reg_export:ident, $jni_get_reg:ident,
+            $set_reg_export:ident, $jni_set_reg:ident,
+            $arr_ty:ty, $elem_ty:ty
+        ) => {
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $new_export(len: jsize) -> $arr_ty {
+                let Some(env) = current_env() else {
+                    return std::ptr::null_mut();
+                };
+                if len < 0 {
+                    return std::ptr::null_mut();
+                }
+                unsafe { env_fn!(env, $jni_new)(env, len) }
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $get_elems_export(
+                array: $arr_ty,
+                is_copy: *mut jboolean,
+            ) -> *mut $elem_ty {
+                let Some(env) = current_env() else {
+                    return std::ptr::null_mut();
+                };
+                if array.is_null() {
+                    return std::ptr::null_mut();
+                }
+                unsafe { env_fn!(env, $jni_get_elems)(env, array, is_copy) }
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $rel_elems_export(
+                array: $arr_ty,
+                elems: *mut $elem_ty,
+                mode: jint,
+            ) {
+                let Some(env) = current_env() else { return };
+                if !array.is_null() && !elems.is_null() {
+                    unsafe { env_fn!(env, $jni_rel_elems)(env, array, elems, mode) };
+                }
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $get_reg_export(
+                array: $arr_ty,
+                start: jsize,
+                len: jsize,
+                buf: *mut $elem_ty,
+            ) {
+                let Some(env) = current_env() else { return };
+                if !array.is_null() && !buf.is_null() && start >= 0 && len > 0 {
+                    unsafe { env_fn!(env, $jni_get_reg)(env, array, start, len, buf) };
+                }
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $set_reg_export(
+                array: $arr_ty,
+                start: jsize,
+                len: jsize,
+                buf: *const $elem_ty,
+            ) {
+                let Some(env) = current_env() else { return };
+                if !array.is_null() && !buf.is_null() && start >= 0 && len > 0 {
+                    unsafe { env_fn!(env, $jni_set_reg)(env, array, start, len, buf) };
+                }
+            }
+        };
+    }
+
+    define_primitive_array_ops!(
+        unbound_jni_new_boolean_array,
+        NewBooleanArray,
+        unbound_jni_get_boolean_array_elements,
+        GetBooleanArrayElements,
+        unbound_jni_release_boolean_array_elements,
+        ReleaseBooleanArrayElements,
+        unbound_jni_get_boolean_array_region,
+        GetBooleanArrayRegion,
+        unbound_jni_set_boolean_array_region,
+        SetBooleanArrayRegion,
+        jbooleanArray,
+        jboolean
+    );
+    define_primitive_array_ops!(
+        unbound_jni_new_byte_array,
+        NewByteArray,
+        unbound_jni_get_byte_array_elements,
+        GetByteArrayElements,
+        unbound_jni_release_byte_array_elements,
+        ReleaseByteArrayElements,
+        unbound_jni_get_byte_array_region,
+        GetByteArrayRegion,
+        unbound_jni_set_byte_array_region,
+        SetByteArrayRegion,
+        jbyteArray,
+        jbyte
+    );
+    define_primitive_array_ops!(
+        unbound_jni_new_char_array,
+        NewCharArray,
+        unbound_jni_get_char_array_elements,
+        GetCharArrayElements,
+        unbound_jni_release_char_array_elements,
+        ReleaseCharArrayElements,
+        unbound_jni_get_char_array_region,
+        GetCharArrayRegion,
+        unbound_jni_set_char_array_region,
+        SetCharArrayRegion,
+        jcharArray,
+        jchar
+    );
+    define_primitive_array_ops!(
+        unbound_jni_new_short_array,
+        NewShortArray,
+        unbound_jni_get_short_array_elements,
+        GetShortArrayElements,
+        unbound_jni_release_short_array_elements,
+        ReleaseShortArrayElements,
+        unbound_jni_get_short_array_region,
+        GetShortArrayRegion,
+        unbound_jni_set_short_array_region,
+        SetShortArrayRegion,
+        jshortArray,
+        jshort
+    );
+    define_primitive_array_ops!(
+        unbound_jni_new_int_array,
+        NewIntArray,
+        unbound_jni_get_int_array_elements,
+        GetIntArrayElements,
+        unbound_jni_release_int_array_elements,
+        ReleaseIntArrayElements,
+        unbound_jni_get_int_array_region,
+        GetIntArrayRegion,
+        unbound_jni_set_int_array_region,
+        SetIntArrayRegion,
+        jintArray,
+        jint
+    );
+    define_primitive_array_ops!(
+        unbound_jni_new_long_array,
+        NewLongArray,
+        unbound_jni_get_long_array_elements,
+        GetLongArrayElements,
+        unbound_jni_release_long_array_elements,
+        ReleaseLongArrayElements,
+        unbound_jni_get_long_array_region,
+        GetLongArrayRegion,
+        unbound_jni_set_long_array_region,
+        SetLongArrayRegion,
+        jlongArray,
+        jlong
+    );
+    define_primitive_array_ops!(
+        unbound_jni_new_float_array,
+        NewFloatArray,
+        unbound_jni_get_float_array_elements,
+        GetFloatArrayElements,
+        unbound_jni_release_float_array_elements,
+        ReleaseFloatArrayElements,
+        unbound_jni_get_float_array_region,
+        GetFloatArrayRegion,
+        unbound_jni_set_float_array_region,
+        SetFloatArrayRegion,
+        jfloatArray,
+        jfloat
+    );
+    define_primitive_array_ops!(
+        unbound_jni_new_double_array,
+        NewDoubleArray,
+        unbound_jni_get_double_array_elements,
+        GetDoubleArrayElements,
+        unbound_jni_release_double_array_elements,
+        ReleaseDoubleArrayElements,
+        unbound_jni_get_double_array_region,
+        GetDoubleArrayRegion,
+        unbound_jni_set_double_array_region,
+        SetDoubleArrayRegion,
+        jdoubleArray,
+        jdouble
+    );
+
+    // Direct ByteBuffer & RegisterNatives.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_new_direct_byte_buffer(
+        address: *mut c_void,
+        capacity: jlong,
+    ) -> jobject {
+        let Some(env) = current_env() else {
+            return std::ptr::null_mut();
+        };
+        if address.is_null() || capacity < 0 {
+            return std::ptr::null_mut();
+        }
+        unsafe { env_fn!(env, NewDirectByteBuffer)(env, address, capacity) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_get_direct_buffer_address(buf: jobject) -> *mut c_void {
+        let Some(env) = current_env() else {
+            return std::ptr::null_mut();
+        };
+        if buf.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe { env_fn!(env, GetDirectBufferAddress)(env, buf) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_get_direct_buffer_capacity(buf: jobject) -> jlong {
+        let Some(env) = current_env() else { return -1 };
+        if buf.is_null() {
+            return -1;
+        }
+        unsafe { env_fn!(env, GetDirectBufferCapacity)(env, buf) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_register_natives(
+        clazz: jclass,
+        methods: *const JNINativeMethod,
+        count: jint,
+    ) -> jint {
+        let Some(env) = current_env() else {
+            return -1;
+        };
+        if clazz.is_null() || methods.is_null() || count <= 0 {
+            return -1;
+        }
+        unsafe { env_fn!(env, RegisterNatives)(env, clazz, methods, count) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn unbound_jni_unregister_natives(clazz: jclass) -> jint {
+        let Some(env) = current_env() else {
+            return -1;
+        };
+        if clazz.is_null() {
+            return -1;
+        }
+        unsafe { env_fn!(env, UnregisterNatives)(env, clazz) }
+    }
+
     /// Creates a real Java `java.lang.reflect.Proxy` instance via
     /// `com.unbound.android.UnboundProxyHandler.newProxyInstance(delegateHandle, interfaceClass)`.
     #[unsafe(no_mangle)]
@@ -1038,6 +1763,36 @@ mod android_impl {
             proxy
         }
     }
+}
+
+/// ABI-compatible representation of JNI `jvalue` (always 8 bytes on 32-bit and 64-bit targets).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union JniValue {
+    pub z: u8,
+    pub b: i8,
+    pub c: u16,
+    pub s: i16,
+    pub i: i32,
+    pub j: i64,
+    pub f: f32,
+    pub d: f64,
+    pub l: *mut c_void,
+}
+
+/// Validates a JNI array region slice (`start`, `len`) against an array of `array_len` elements.
+pub fn validate_array_region(array_len: i32, start: i32, len: i32) -> bool {
+    if array_len < 0 || start < 0 || len < 0 {
+        return false;
+    }
+    start.checked_add(len).is_some_and(|end| end <= array_len)
+}
+
+/// Normalizes a dotted Java class name or JNI descriptor (`java.util.HashMap` or
+/// `Ljava.util.HashMap;`) into canonical slash-separated JNI form (`java/util/HashMap` or
+/// `Ljava/util/HashMap;`).
+pub fn normalize_jni_class_name(name: &str) -> String {
+    name.replace('.', "/")
 }
 
 #[cfg(target_os = "android")]
@@ -1142,5 +1897,27 @@ mod tests {
         assert_eq!(last_intent_uri(), "myapp://promo?id=42");
         let events = drain_lifecycle_events();
         assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn jni_value_abi_size_and_helpers() {
+        assert_eq!(std::mem::size_of::<JniValue>(), 8);
+        assert_eq!(std::mem::align_of::<JniValue>(), 8);
+
+        assert!(validate_array_region(10, 0, 10));
+        assert!(validate_array_region(10, 4, 6));
+        assert!(validate_array_region(0, 0, 0));
+        assert!(!validate_array_region(10, -1, 2));
+        assert!(!validate_array_region(10, 5, 6));
+        assert!(!validate_array_region(10, i32::MAX, 1));
+
+        assert_eq!(
+            normalize_jni_class_name("java.util.HashMap"),
+            "java/util/HashMap"
+        );
+        assert_eq!(
+            normalize_jni_class_name("Ljava.lang.String;"),
+            "Ljava/lang/String;"
+        );
     }
 }
