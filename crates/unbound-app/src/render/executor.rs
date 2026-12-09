@@ -504,8 +504,45 @@ fn pack_variant_flags(linear: bool, mode: InstancingMode, multisampled: bool) ->
         InstancingMode::None => 0u8,
         InstancingMode::MeshReplay => 1u8,
         InstancingMode::Dots => 2u8,
+        InstancingMode::GpuBatch => 3u8,
     };
     u8::from(linear) | (mode_bits << 1) | (u8::from(multisampled) << 3)
+}
+
+/// Cached resolved single-pass material/pipeline/bind-group state for SRP Batcher deduplication
+/// across consecutive draws sharing the same material and pipeline state.
+struct SrpMaterialCache {
+    material: u64,
+    pass: i32,
+    keyword_set: u32,
+    pass_tags_gen: u64,
+    materials_gen: u64,
+    state_override_gen: u64,
+    texture_group_epoch: u64,
+    buffer_group_epoch: u64,
+    global_textures_revision: u64,
+    global_buffers_revision: u64,
+    target_generation: u64,
+    batch_id: u64,
+    color_space: i32,
+    main_texture: u64,
+    topology: resources::Topology,
+    index16: bool,
+    winding_flip: bool,
+    resolved: Arc<ResolvedMaterial>,
+    id: u32,
+    pipeline: wgpu::RenderPipeline,
+    material_bg: wgpu::BindGroup,
+    texture_bg: Option<wgpu::BindGroup>,
+    buffers_bg: Option<wgpu::BindGroup>,
+    block: Arc<compiled::MaterialBlock>,
+    stencil_ref: u32,
+    main_handle: u64,
+    mat_has_buffer_props: bool,
+    extra_vertex_inputs: bool,
+    patch_control_points: u32,
+    declares_sprite_color: bool,
+    use_explicit_lab: bool,
 }
 
 struct GpuMaterial {
@@ -1494,6 +1531,14 @@ struct State {
     draw_indices: Option<(u64, u8, u32, u32)>,
     /// How the next draw reads its indices (`DrawShape`).
     draw_shape: Option<DrawShape>,
+    /// The next draw is a hardware GPU instanced batch (`InstancedBatch`).
+    instanced_batch: Option<commands::InstancedBatch>,
+    /// Reusable float buffer for `instanced_batch` (keeps slice alive across batch boundaries).
+    instanced_floats: Vec<f32>,
+    /// Explicit index range `(first_index, index_count, base_vertex)` for the next draw (`DrawIndexRange`).
+    draw_index_range: Option<(u32, u32, i32)>,
+    /// Mirrors `GraphicsSettings.useScriptableRenderPipelineBatching`.
+    srp_batching: bool,
 }
 
 /// A draw's place in a mesh-instancing call replayed as one draw per instance.
@@ -1518,6 +1563,7 @@ enum InstancingMode {
     None,
     MeshReplay,
     Dots,
+    GpuBatch,
 }
 
 /// The keyword a BatchRendererGroup draw compiles its material's variant with.
@@ -1771,6 +1817,14 @@ pub struct UnityRenderer {
     planned_scratch: Vec<Planned>,
     /// Reusable per-draw scratch buffer of `(pass_index, source)` (0=forward, 1=all, 2=explicit_all).
     pass_indices_scratch: Vec<(usize, u8)>,
+    /// Cached single-pass material state for SRP Batcher deduplication across consecutive draws.
+    srp_cache: Option<SrpMaterialCache>,
+    /// Monotonic counter bumped whenever any material is updated, removed, or re-resolved.
+    materials_gen: u64,
+    /// Monotonic counter bumped whenever `state_override` or `depth_bias` changes.
+    state_override_gen: u64,
+    /// Reusable override scratch buffer for GPU instanced fallback replay with per-instance props.
+    instanced_fallback_overrides: Vec<(PropName, owned::PropertyValue)>,
     /// The pass writing a counter at a byte offset that is not a multiple of 4.
     unaligned_count: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     /// Monotonic epoch bumped on any texture/sampler/anisotropy/eviction change invalidating
@@ -1988,6 +2042,10 @@ impl UnityRenderer {
             buffer_slot_scratch: Vec::new(),
             planned_scratch: Vec::new(),
             pass_indices_scratch: Vec::new(),
+            srp_cache: None,
+            materials_gen: 1,
+            state_override_gen: 1,
+            instanced_fallback_overrides: Vec::new(),
             unaligned_count: None,
             texture_group_epoch: 1,
             target_generation: 1,
@@ -2047,6 +2105,10 @@ impl UnityRenderer {
                 dots_visible: Vec::new(),
                 draw_indices: None,
                 draw_shape: None,
+                instanced_batch: None,
+                instanced_floats: Vec::new(),
+                draw_index_range: None,
+                srp_batching: false,
             },
             presented,
             fixed_game_view: false,
@@ -2590,9 +2652,13 @@ impl UnityRenderer {
             Upload::UpdateMaterial(handle, material) => {
                 let resolved = self.resolver.resolve(&material);
                 self.materials.insert(handle, GpuMaterial::new(resolved));
+                self.materials_gen = self.materials_gen.wrapping_add(1).max(1);
+                self.srp_cache = None;
             }
             Upload::ReleaseMaterial(handle) => {
                 self.materials.remove(&handle);
+                self.materials_gen = self.materials_gen.wrapping_add(1).max(1);
+                self.srp_cache = None;
             }
         }
     }
@@ -5631,6 +5697,10 @@ impl UnityRenderer {
                         self.depth_target = None;
                         self.state.depth_bias = [0.0; 2];
                         self.state.state_override = None;
+                        self.state.instanced_batch = None;
+                        self.state.draw_index_range = None;
+                        self.state_override_gen = self.state_override_gen.wrapping_add(1).max(1);
+                        self.srp_cache = None;
                         open = false;
                     }
                     &Command::ResolveTexture {
@@ -5919,6 +5989,26 @@ impl UnityRenderer {
                             index16: false,
                         });
                     }
+                    &Command::InstancedBatch(inst) => {
+                        self.state.instanced_floats.clear();
+                        self.state
+                            .instanced_floats
+                            .extend_from_slice(batch.floats(inst.floats));
+                        self.state.instanced_batch = Some(inst);
+                    }
+                    &Command::DrawIndexRange {
+                        first_index,
+                        index_count,
+                        base_vertex,
+                    } => {
+                        self.state.draw_index_range = Some((first_index, index_count, base_vertex));
+                    }
+                    &Command::SrpBatching(enabled) => {
+                        self.state.srp_batching = enabled;
+                        if !enabled {
+                            self.srp_cache = None;
+                        }
+                    }
                     &Command::Camera {
                         view,
                         projection,
@@ -6018,6 +6108,8 @@ impl UnityRenderer {
                                 let resolved = self.resolver.resolve(&material);
                                 self.materials.insert(handle, GpuMaterial::new(resolved));
                             }
+                            self.materials_gen = self.materials_gen.wrapping_add(1).max(1);
+                            self.srp_cache = None;
                         }
                     }
                     &Command::PassTags(tags) => {
@@ -6036,8 +6128,12 @@ impl UnityRenderer {
                             1.0
                         };
                         self.state.depth_bias = [bias * sign, slope * sign];
+                        self.state_override_gen = self.state_override_gen.wrapping_add(1).max(1);
                     }
-                    &Command::StateOverride(o) => self.state.state_override = o,
+                    &Command::StateOverride(o) => {
+                        self.state.state_override = o;
+                        self.state_override_gen = self.state_override_gen.wrapping_add(1).max(1);
+                    }
                     &Command::ColorSpace(space) => self.color_space = space.clamp(0, 1),
                     &Command::DefaultRenderingLayer(bits) => self.default_rendering_layer = bits,
                     &Command::SignalFence(sequence) => {
@@ -6291,6 +6387,13 @@ impl UnityRenderer {
                         } else {
                             Vec::new()
                         };
+                        let instanced_batch = self.state.instanced_batch.take();
+                        let instanced_floats = if instanced_batch.is_some() {
+                            std::mem::take(&mut self.state.instanced_floats)
+                        } else {
+                            Vec::new()
+                        };
+                        let index_range = self.state.draw_index_range.take();
                         // Taken first: a draw's indices and shape never pass to a later draw.
                         let indices = self.state.draw_indices.take();
                         let shape = DrawShape {
@@ -6300,6 +6403,9 @@ impl UnityRenderer {
                         let Some(target) = self.state.target.clone() else {
                             if dots.is_some() {
                                 self.state.dots_visible = dots_visible;
+                            }
+                            if instanced_batch.is_some() {
+                                self.state.instanced_floats = instanced_floats;
                             }
                             if self.target_handles.0 != commands::NO_TEXTURE {
                                 self.warn_once("draw-no-target".into(), || {
@@ -6332,16 +6438,119 @@ impl UnityRenderer {
                         let mut planned = std::mem::take(&mut self.planned_scratch);
                         planned.clear();
                         let overrides = batch.properties(draw.properties);
-                        let mesh_batch_limits = self.plan_draw(
-                            &draw,
-                            overrides,
-                            &target,
-                            time,
-                            mesh_instance,
-                            dots.as_ref().map(|d| (d, dots_visible.as_slice())),
-                            shape,
-                            &mut planned,
-                        );
+                        let mut gpu_batch_fallback =
+                            instanced_batch.is_some() && self.state.instance_multiplier > 1;
+                        let mesh_batch_limits = if gpu_batch_fallback {
+                            None
+                        } else {
+                            self.plan_draw(
+                                &draw,
+                                overrides,
+                                &target,
+                                time,
+                                mesh_instance,
+                                dots.as_ref().map(|d| (d, dots_visible.as_slice())),
+                                instanced_batch
+                                    .as_ref()
+                                    .map(|b| (b, instanced_floats.as_slice())),
+                                index_range,
+                                shape,
+                                &mut planned,
+                                &mut gpu_batch_fallback,
+                            )
+                        };
+                        if gpu_batch_fallback && let Some(inst) = instanced_batch {
+                            planned.clear();
+                            self.depth_reads.clear();
+                            self.pre_draw.clear();
+                            self.pre_copies.clear();
+                            let count = inst.count as usize;
+                            let has_lm =
+                                inst.flags & commands::INSTANCED_BATCH_HAS_LIGHTMAP_ST != 0;
+                            let has_lod = inst.flags & commands::INSTANCED_BATCH_HAS_LOD_FADE != 0;
+                            let has_tp =
+                                inst.flags & commands::INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA != 0;
+                            let lm_start = count * 16;
+                            let lod_start = lm_start + if has_lm { count * 4 } else { 0 };
+                            let tp_start = lod_start + if has_lod { count * 2 } else { 0 };
+                            let lm_prop = has_lm.then(|| PropName::intern("unity_LightmapST"));
+                            let lod_prop = has_lod.then(|| PropName::intern("unity_LODFade"));
+                            let tp_prop =
+                                has_tp.then(|| PropName::intern("_TerrainPatchInstanceData"));
+                            let mut fb_overrides =
+                                std::mem::take(&mut self.instanced_fallback_overrides);
+                            for i in 0..count {
+                                if (i + 1) * 16 > instanced_floats.len() {
+                                    break;
+                                }
+                                draw.model
+                                    .copy_from_slice(&instanced_floats[i * 16..(i + 1) * 16]);
+                                let inst_overrides = if has_lm || has_lod || has_tp {
+                                    fb_overrides.clear();
+                                    fb_overrides.extend_from_slice(overrides);
+                                    if let Some(p) = lm_prop
+                                        && lm_start + (i + 1) * 4 <= instanced_floats.len()
+                                    {
+                                        let v = [
+                                            instanced_floats[lm_start + i * 4],
+                                            instanced_floats[lm_start + i * 4 + 1],
+                                            instanced_floats[lm_start + i * 4 + 2],
+                                            instanced_floats[lm_start + i * 4 + 3],
+                                        ];
+                                        fb_overrides.push((p, owned::PropertyValue::Vector(v)));
+                                    }
+                                    if let Some(p) = lod_prop
+                                        && lod_start + (i + 1) * 2 <= instanced_floats.len()
+                                    {
+                                        let v = [
+                                            instanced_floats[lod_start + i * 2],
+                                            instanced_floats[lod_start + i * 2 + 1],
+                                            0.0,
+                                            0.0,
+                                        ];
+                                        fb_overrides.push((p, owned::PropertyValue::Vector(v)));
+                                    }
+                                    if let Some(p) = tp_prop
+                                        && tp_start + (i + 1) * 4 <= instanced_floats.len()
+                                    {
+                                        let v = [
+                                            instanced_floats[tp_start + i * 4],
+                                            instanced_floats[tp_start + i * 4 + 1],
+                                            instanced_floats[tp_start + i * 4 + 2],
+                                            instanced_floats[tp_start + i * 4 + 3],
+                                        ];
+                                        fb_overrides.push((p, owned::PropertyValue::Vector(v)));
+                                    }
+                                    fb_overrides.as_slice()
+                                } else {
+                                    overrides
+                                };
+                                let mut ignored = false;
+                                let fb_mesh_inst = has_tp.then_some(MeshInstanceSlot {
+                                    index: 0,
+                                    count: 1,
+                                    added: 0,
+                                    mirrored: false,
+                                });
+                                self.plan_draw(
+                                    &draw,
+                                    inst_overrides,
+                                    &target,
+                                    time,
+                                    fb_mesh_inst,
+                                    None,
+                                    None,
+                                    index_range,
+                                    shape,
+                                    &mut planned,
+                                    &mut ignored,
+                                );
+                            }
+                            self.instanced_fallback_overrides = fb_overrides;
+                        }
+                        if instanced_batch.is_some() {
+                            self.state.instanced_floats = instanced_floats;
+                        }
                         if let Some(dots) = &dots {
                             // One instance per visible instance (an empty command draws nothing); an
                             // indirect command's count comes from its arguments buffer (DrawSetup).
@@ -7030,11 +7239,298 @@ impl UnityRenderer {
         time: f32,
         mesh_instance: Option<MeshInstanceSlot>,
         dots: Option<(&commands::DotsDraw, &[u32])>,
+        instanced_batch: Option<(&commands::InstancedBatch, &[f32])>,
+        index_range: Option<(u32, u32, i32)>,
         shape: DrawShape,
         planned: &mut Vec<Planned>,
+        gpu_batch_fallback: &mut bool,
     ) -> Option<[f32; 4]> {
         let space = self.color_space;
         let (tw, th) = (target.width, target.height);
+        let Some(mesh) = self.meshes.get(&draw.mesh) else {
+            self.warn_once(format!("mesh{}", draw.mesh), || {
+                format!("a draw uses unknown mesh {}; skipped", draw.mesh)
+            });
+            return None;
+        };
+        let mut sub = if let Some((first_index, index_count, base_vertex)) = index_range {
+            let max_indices = (mesh.index.size() / 4) as u32;
+            let clamped_start = first_index.min(max_indices);
+            let clamped_count = index_count.min(max_indices.saturating_sub(clamped_start));
+            if clamped_count == 0 {
+                return None;
+            }
+            let topology = mesh
+                .submeshes
+                .get(draw.submesh.max(0) as usize)
+                .map_or(resources::Topology::Triangles, |s| s.topology);
+            resources::SubMesh {
+                start: clamped_start,
+                count: clamped_count,
+                topology,
+                base_vertex,
+                quad_start: 0,
+                quad_count: 0,
+            }
+        } else {
+            let Some(sub) = mesh.submeshes.get(draw.submesh.max(0) as usize).cloned() else {
+                self.warn_once(format!("sub{}/{}", draw.mesh, draw.submesh), || {
+                    format!(
+                        "a draw uses missing submesh {} of mesh {}; skipped",
+                        draw.submesh, draw.mesh
+                    )
+                });
+                return None;
+            };
+            if sub.count == 0 {
+                return None;
+            }
+            sub
+        };
+        // The indices read as another topology, and only the first ones (`DrawShape`).
+        if let Some(topology) = shape.topology {
+            sub.topology = topology;
+        }
+        if shape.count > 0 {
+            sub.count = sub.count.min(shape.count);
+        }
+        let (vertex, index) = (mesh.vertex.clone(), mesh.index.clone());
+        let has_mesh_extra = mesh.extra.is_some();
+        let extra_size = vertex.size() / size_of::<resources::Vertex>() as u64
+            * size_of::<resources::ExtraVertex>() as u64;
+        let viewport = clamp_viewport(self.state.viewport, tw, th);
+        if viewport[2] <= 0.0 || viewport[3] <= 0.0 {
+            return None;
+        }
+        let viewport_scissor = clamp_rect(viewport, tw, th);
+        let scissor = match draw.clip {
+            Some(clip) => intersect(clamp_rect(clip, tw, th), viewport_scissor),
+            None => viewport_scissor,
+        };
+        if scissor[2] == 0 || scissor[3] == 0 {
+            if trace_render() {
+                tracing::info!(
+                    "[trace] draw of mesh {} clipped away (scissor {scissor:?})",
+                    draw.mesh
+                );
+            }
+            return None;
+        }
+        let (view, projection) = (self.state.view, self.state.projection);
+        let flipped = self.conventions.flips(target.screen_like);
+        let gpu_projection = match self.state.cached_gpu_projection {
+            Some((cached_flipped, cached_proj)) if cached_flipped == flipped => cached_proj,
+            _ => {
+                let proj = self.conventions.gpu_projection(&projection, flipped);
+                self.state.cached_gpu_projection = Some((flipped, proj));
+                proj
+            }
+        };
+        let top_down = self.conventions.top_down(target.screen_like);
+        // Single scan of the draw's per-draw properties.
+        let prop_summary = scan_draw_properties(overrides);
+        let no_uav = self.uav_textures == [0; 8];
+        let srp_eligible = self.state.srp_batching
+            && no_uav
+            && mesh_instance.is_none()
+            && dots.is_none()
+            && instanced_batch.is_none()
+            && !prop_summary.has_texture_override
+            && !prop_summary.has_buffer_override
+            && !prop_summary.has_mesh_batch_limits;
+        if srp_eligible {
+            let mirrored = determinant3(&draw.model) < 0.0;
+            let winding_flip = ((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down;
+            if let Some(cached) = self.srp_cache.as_ref()
+                && cached.material == draw.material
+                && cached.pass == draw.pass
+                && cached.keyword_set == self.keyword_set
+                && cached.pass_tags_gen == self.pass_tags_gen
+                && cached.materials_gen == self.materials_gen
+                && cached.state_override_gen == self.state_override_gen
+                && cached.texture_group_epoch == self.texture_group_epoch
+                && cached.buffer_group_epoch == self.buffer_group_epoch
+                && cached.global_textures_revision == self.global_textures_revision
+                && cached.global_buffers_revision == self.global_buffers_revision
+                && cached.target_generation == self.target_generation
+                && cached.batch_id == self.batch_id
+                && cached.color_space == space
+                && cached.main_texture == draw.main_texture
+                && cached.topology == sub.topology
+                && cached.index16 == shape.index16
+                && cached.winding_flip == winding_flip
+            {
+                let id = cached.id;
+                let resolved = cached.resolved.clone();
+                let pipeline = cached.pipeline.clone();
+                let material_bg = cached.material_bg.clone();
+                let texture_bg = cached.texture_bg.clone();
+                let buffers_bg = cached.buffers_bg.clone();
+                let block = cached.block.clone();
+                let stencil_ref = cached.stencil_ref;
+                let main_handle = cached.main_handle;
+                let mat_has_buffer_props = cached.mat_has_buffer_props;
+                let extra_vertex_inputs = cached.extra_vertex_inputs;
+                let patch_control_points = cached.patch_control_points;
+                let declares_sprite_color = cached.declares_sprite_color;
+                let draw_lab = if cached.use_explicit_lab {
+                    &resolved.explicit_all.as_ref().expect("explicit_all").0
+                } else {
+                    &resolved.lab
+                };
+
+                let offset = self.push_draw_color_uniform(
+                    if draw.tint == commands::DrawTint::Vertices && declares_sprite_color {
+                        [1.0; 4]
+                    } else {
+                        vertex_tint(draw.tint, draw.color)
+                    },
+                );
+                let extra = if extra_vertex_inputs {
+                    Some(if has_mesh_extra {
+                        self.meshes
+                            .get(&draw.mesh)
+                            .and_then(|m| m.extra.clone())
+                            .unwrap_or_else(|| self.zero_extra(extra_size))
+                    } else {
+                        self.zero_extra(extra_size)
+                    })
+                } else {
+                    None
+                };
+                self.globals_index.refresh(&self.globals);
+                let material_props: &owned::Material = &resolved.material;
+                let globals: &[(PropName, owned::PropertyValue)] = &self.globals;
+                let textures = &self.textures;
+                let globals_index = &self.globals_index;
+                let main_tex_prop = self.known_props.main_tex;
+                let size = |name: PropName| {
+                    let mut handle = if name == main_tex_prop {
+                        main_handle
+                    } else {
+                        layered_texture(overrides, material_props, name)
+                    };
+                    if handle == 0
+                        && !resolved.declares(name.as_str())
+                        && let Some(owned::PropertyValue::Texture { handle: h, .. }) =
+                            globals_index.find(globals, name)
+                    {
+                        handle = *h;
+                    }
+                    textures
+                        .get(&handle::split(handle).0)
+                        .map(|t| t.logical.unwrap_or((t.width, t.height)))
+                };
+                let buffers = &self.buffers;
+                let global_buffers = &self.global_buffers;
+                let has_any_cb = mat_has_buffer_props || !global_buffers.is_empty();
+                let constant_buffer = |name: PropName| -> Option<compiled::ConstantBufferRef<'_>> {
+                    if !has_any_cb {
+                        return None;
+                    }
+                    let handle = if mat_has_buffer_props
+                        && let Some(owned::PropertyValue::Buffer(h)) = material_props.get_prop(name)
+                    {
+                        Some(*h)
+                    } else {
+                        global_buffers.get(&name).copied()
+                    }?;
+                    let b = buffers.get(&handle)?;
+                    let bytes = b.shadow.as_deref()?;
+                    Some(compiled::ConstantBufferRef {
+                        handle,
+                        revision: b.revision,
+                        bytes,
+                    })
+                };
+                let (camera_view, camera_proj, camera_clip_planes) =
+                    self.state.camera.unwrap_or((view, projection, None));
+                let values = compiled::DrawValues {
+                    gizmo_draw: self.state.gizmo_draw,
+                    default_rendering_layer: self.default_rendering_layer,
+                    color: draw.color,
+                    sprite_color: match draw.tint {
+                        commands::DrawTint::None => [1.0; 4],
+                        _ => draw.color,
+                    },
+                    model: draw.model,
+                    view,
+                    proj: projection,
+                    gpu_proj: gpu_projection,
+                    flipped,
+                    reversed_z: self.conventions.reversed_z,
+                    camera_view,
+                    camera_proj,
+                    camera_clip_planes,
+                    screen: [tw as f32, th as f32],
+                    time,
+                    linear: space == 1,
+                    material: material_props,
+                    overrides,
+                    hidden: (draw.tint == commands::DrawTint::Constant && declares_sprite_color)
+                        .then_some(self.known_props.renderer_color),
+                    lab: draw_lab,
+                    globals,
+                    globals_index,
+                    globals_revision: self.globals_revision,
+                    textures_generation: self.generation,
+                    main_texture_handle: main_handle,
+                    texture_size: &size,
+                    constant_buffer: &constant_buffer,
+                    instance: None,
+                    instance_empty: false,
+                    element: None,
+                };
+                let device = &self.device;
+                let staging_ring = &mut self.staging_ring;
+                let frame_number = self.frame_number;
+                self.compiled.ensure_mapped_chunk(id, |bytes| {
+                    staging_ring
+                        .acquire(device, bytes, frame_number)
+                        .map(staging::AcquiredChunk::into_parts)
+                });
+                let program_offsets = self.compiled.push_with_hints(
+                    id,
+                    &values,
+                    Some(&*block),
+                    self.camera_revision,
+                    has_any_cb,
+                );
+                let range = if patch_control_points == 4 && sub.quad_count > 0 {
+                    let count = if shape.count > 0 {
+                        sub.quad_count.min(shape.count)
+                    } else {
+                        sub.quad_count
+                    };
+                    sub.quad_start..sub.quad_start + count
+                } else {
+                    sub.start..sub.start + sub.count
+                };
+                planned.push(Planned::Draw(PlannedDraw {
+                    pipeline,
+                    vertex,
+                    extra,
+                    index,
+                    index_format: wgpu::IndexFormat::Uint32,
+                    range,
+                    base_vertex: sub.base_vertex,
+                    material: material_bg,
+                    texture: texture_bg,
+                    buffers: buffers_bg,
+                    offset,
+                    stencil_ref,
+                    viewport,
+                    scissor,
+                    program: (id, program_offsets),
+                    instances: 1,
+                    first_instance: 0,
+                    first_bound_vertex: 0,
+                    indirect: None,
+                    window: None,
+                }));
+                return None;
+            }
+        }
         let Some(material) = self.materials.get(&draw.material) else {
             self.warn_once(format!("mat{}", draw.material), || {
                 format!("a draw uses unknown material {}; skipped", draw.material)
@@ -7057,72 +7553,6 @@ impl UnityRenderer {
             }
             tagged_passes_hit = true;
         }
-        let Some(mesh) = self.meshes.get(&draw.mesh) else {
-            self.pass_indices_scratch = pass_indices;
-            self.warn_once(format!("mesh{}", draw.mesh), || {
-                format!("a draw uses unknown mesh {}; skipped", draw.mesh)
-            });
-            return None;
-        };
-        let Some(mut sub) = mesh.submeshes.get(draw.submesh.max(0) as usize).cloned() else {
-            self.pass_indices_scratch = pass_indices;
-            self.warn_once(format!("sub{}/{}", draw.mesh, draw.submesh), || {
-                format!(
-                    "a draw uses missing submesh {} of mesh {}; skipped",
-                    draw.submesh, draw.mesh
-                )
-            });
-            return None;
-        };
-        if sub.count == 0 {
-            self.pass_indices_scratch = pass_indices;
-            return None;
-        }
-        // The indices read as another topology, and only the first ones (`DrawShape`).
-        if let Some(topology) = shape.topology {
-            sub.topology = topology;
-        }
-        if shape.count > 0 {
-            sub.count = sub.count.min(shape.count);
-        }
-        let (vertex, index) = (mesh.vertex.clone(), mesh.index.clone());
-        let has_mesh_extra = mesh.extra.is_some();
-        let extra_size = vertex.size() / size_of::<resources::Vertex>() as u64
-            * size_of::<resources::ExtraVertex>() as u64;
-        let viewport = clamp_viewport(self.state.viewport, tw, th);
-        if viewport[2] <= 0.0 || viewport[3] <= 0.0 {
-            self.pass_indices_scratch = pass_indices;
-            return None;
-        }
-        let viewport_scissor = clamp_rect(viewport, tw, th);
-        let scissor = match draw.clip {
-            Some(clip) => intersect(clamp_rect(clip, tw, th), viewport_scissor),
-            None => viewport_scissor,
-        };
-        if scissor[2] == 0 || scissor[3] == 0 {
-            self.pass_indices_scratch = pass_indices;
-            if trace_render() {
-                tracing::info!(
-                    "[trace] draw of mesh {} clipped away (scissor {scissor:?})",
-                    draw.mesh
-                );
-            }
-            return None;
-        }
-        let (view, projection) = (self.state.view, self.state.projection);
-        // The projection as the device draws with it into this target (Unity's GPU projection:
-        // flipped into render textures where UV starts at the top, depth in its range).
-        let flipped = self.conventions.flips(target.screen_like);
-        let gpu_projection = match self.state.cached_gpu_projection {
-            Some((cached_flipped, cached_proj)) if cached_flipped == flipped => cached_proj,
-            _ => {
-                let proj = self.conventions.gpu_projection(&projection, flipped);
-                self.state.cached_gpu_projection = Some((flipped, proj));
-                proj
-            }
-        };
-        // Rows stored top-down turn the winding (as a mirrored transform does).
-        let top_down = self.conventions.top_down(target.screen_like);
         // The passes drawn: the forward ones (a renderer's), every one, or one by index.
         // Stored into a reusable scratch vector of `(index, source)` (0=forward, 1=all,
         // 2=explicit_all) to avoid per-draw heap allocations and `pass_tags` cloning.
@@ -7216,9 +7646,6 @@ impl UnityRenderer {
             self.pass_indices_scratch = pass_indices;
             return None;
         }
-        // Single scan of the draw's per-draw properties (`MaterialPropertyBlock`, per-renderer
-        // overrides, mesh-instancing limits).
-        let prop_summary = scan_draw_properties(overrides);
         let material_props: &owned::Material = &resolved.material;
         let texture_of = |name: PropName| layered_texture(overrides, material_props, name);
         // `_MainTex`: the renderer's (a sprite's texture), else the draw override's, else the
@@ -7248,7 +7675,6 @@ impl UnityRenderer {
         let linear = space == 1;
         let mesh_replay = mesh_instance.is_some() || prop_summary.has_mesh_batch_limits;
         self.globals_index.refresh(&self.globals);
-        let no_uav = self.uav_textures == [0; 8];
         for &(raw_index, source) in &pass_indices {
             let (pass_index, pass, draw_lab) = match source {
                 0 => (raw_index, &resolved.passes[raw_index], &resolved.lab),
@@ -7283,6 +7709,8 @@ impl UnityRenderer {
             // keyword set (the material's cache goes with it when it changes).
             let mode = if dots.is_some() {
                 InstancingMode::Dots
+            } else if instanced_batch.is_some() {
+                InstancingMode::GpuBatch
             } else if mesh_replay {
                 InstancingMode::MeshReplay
             } else {
@@ -7355,6 +7783,10 @@ impl UnityRenderer {
                         InstancingMode::MeshReplay => {
                             keywords.push(INSTANCING_KEYWORD.into());
                             keywords.push(unbound_shaders::MESH_INSTANCE_REPLAY.into());
+                        }
+                        InstancingMode::GpuBatch => {
+                            keywords.push(INSTANCING_KEYWORD.into());
+                            keywords.push(unbound_shaders::GPU_INSTANCING_BATCH.into());
                         }
                         InstancingMode::Dots => keywords.push(DOTS_INSTANCING_KEYWORD.into()),
                         InstancingMode::None => {}
@@ -7439,7 +7871,24 @@ impl UnityRenderer {
                     }
                 );
             }
-            let Some(id) = id else { continue };
+            let Some(id) = id else {
+                if mode == InstancingMode::GpuBatch {
+                    *gpu_batch_fallback = true;
+                    self.pass_indices_scratch = pass_indices;
+                    return None;
+                }
+                continue;
+            };
+            // A hardware GPU instanced batch of a pass without a compatible `INSTANCING_ON`
+            // variant (or with unsupported instancing fields) falls back to per-instance replay.
+            if mode == InstancingMode::GpuBatch {
+                let inst_flags = instanced_batch.map_or(0, |(inst, _)| inst.flags);
+                if errored || !self.compiled.gpu_instanced(id, inst_flags) {
+                    *gpu_batch_fallback = true;
+                    self.pass_indices_scratch = pass_indices;
+                    return None;
+                }
+            }
             let (mut state, mut stencil_ref) = if errored {
                 (Default::default(), 0)
             } else {
@@ -7779,6 +8228,15 @@ impl UnityRenderer {
             let program_offsets =
                 self.compiled
                     .push_with_hints(id, &values, block, self.camera_revision, has_any_cb);
+            if let Some((inst, inst_floats)) = instanced_batch {
+                self.compiled.write_instanced_batch(
+                    id,
+                    &program_offsets,
+                    inst,
+                    inst_floats,
+                    &values,
+                );
+            }
             let mut window = None;
             if let Some((dots, visible)) = dots {
                 let dots_data_prop = self.known_props.dots_instance_data;
@@ -7812,6 +8270,56 @@ impl UnityRenderer {
             } else {
                 sub.start..sub.start + sub.count
             };
+            let instances = instanced_batch.map_or(1, |(inst, _)| inst.count);
+            if srp_eligible
+                && pass_indices.len() == 1
+                && !errored
+                && reads == 0
+                && self.depth_reads.is_empty()
+                && self.pre_draw.is_empty()
+                && self.pre_copies.is_empty()
+                && let Some(cached_block) = self
+                    .materials
+                    .get(&draw.material)
+                    .and_then(|m| m.blocks.get(&id))
+                    .cloned()
+            {
+                let winding_flip =
+                    ((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down;
+                self.srp_cache = Some(SrpMaterialCache {
+                    material: draw.material,
+                    pass: draw.pass,
+                    keyword_set: self.keyword_set,
+                    pass_tags_gen: self.pass_tags_gen,
+                    materials_gen: self.materials_gen,
+                    state_override_gen: self.state_override_gen,
+                    texture_group_epoch: self.texture_group_epoch,
+                    buffer_group_epoch: self.buffer_group_epoch,
+                    global_textures_revision: self.global_textures_revision,
+                    global_buffers_revision: self.global_buffers_revision,
+                    target_generation: self.target_generation,
+                    batch_id: self.batch_id,
+                    color_space: space,
+                    main_texture: draw.main_texture,
+                    topology: sub.topology,
+                    index16: shape.index16,
+                    winding_flip,
+                    resolved: resolved.clone(),
+                    id,
+                    pipeline: pipeline.clone(),
+                    material_bg: material_bg.clone(),
+                    texture_bg: texture_bg.clone(),
+                    buffers_bg: buffers_bg.clone(),
+                    block: cached_block,
+                    stencil_ref,
+                    main_handle,
+                    mat_has_buffer_props,
+                    extra_vertex_inputs: self.compiled.program(id).extra_vertex_inputs,
+                    patch_control_points: self.compiled.patch_control_points(id),
+                    declares_sprite_color: self.compiled.declares_sprite_color(id),
+                    use_explicit_lab: source == 2,
+                });
+            }
             planned.push(Planned::Draw(PlannedDraw {
                 pipeline,
                 vertex: vertex.clone(),
@@ -7834,7 +8342,7 @@ impl UnityRenderer {
                 viewport,
                 scissor,
                 program: (id, program_offsets),
-                instances: 1,
+                instances,
                 first_instance: 0,
                 first_bound_vertex: 0,
                 indirect: None,

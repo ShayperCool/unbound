@@ -265,6 +265,48 @@ pub const DRAW_SHAPE_LINES: u8 = 3;
 pub const DRAW_SHAPE_LINE_STRIP: u8 = 4;
 pub const DRAW_SHAPE_POINTS: u8 = 5;
 
+/// [`InstancedBatch::flags`] bit: per-instance `unity_LightmapST` (`float4`) follows the models.
+pub const INSTANCED_BATCH_HAS_LIGHTMAP_ST: u8 = 1;
+/// [`InstancedBatch::flags`] bit: per-instance `unity_LODFade.xy` (`float2`) follows the models
+/// (and optional lightmap STs).
+pub const INSTANCED_BATCH_HAS_LOD_FADE: u8 = 2;
+/// [`InstancedBatch::flags`] bit: per-instance `_TerrainPatchInstanceData` (`float4`) follows.
+pub const INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA: u8 = 4;
+
+/// [`op::DRAW`] flag bit: reuse the previous draw's property list in this stream (0 property bytes
+/// follow).
+pub const DRAW_FLAG_REUSE_PROPERTIES: u8 = 32;
+
+/// Per-instance payload for a hardware GPU instanced draw batch (`Command::InstancedBatch`).
+///
+/// Layout inside [`CommandBatch::floats`]:
+/// - `16 * count` floats: column-major `Matrix4x4` per instance (`unity_ObjectToWorldArray`)
+/// - optional `4 * count` floats when [`INSTANCED_BATCH_HAS_LIGHTMAP_ST`] is set
+/// - optional `2 * count` floats when [`INSTANCED_BATCH_HAS_LOD_FADE`] is set
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstancedBatch {
+    pub count: u32,
+    pub flags: u8,
+    pub floats: ArenaRange,
+}
+
+impl InstancedBatch {
+    /// Expected float count for `count` instances and `flags`.
+    pub fn float_count(count: usize, flags: u8) -> Option<usize> {
+        let mut stride = 16usize;
+        if flags & INSTANCED_BATCH_HAS_LIGHTMAP_ST != 0 {
+            stride += 4;
+        }
+        if flags & INSTANCED_BATCH_HAS_LOD_FADE != 0 {
+            stride += 2;
+        }
+        if flags & INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA != 0 {
+            stride += 4;
+        }
+        count.checked_mul(stride)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Publish a multisampled target for later readback and compute reads.
@@ -344,6 +386,19 @@ pub enum Command {
         first: u32,
         count: u32,
     },
+    /// The next `Draw` is a hardware GPU instanced batch of `count` instances carrying per-instance
+    /// transform matrices (and optional lightmap ST / LOD fade) in [`CommandBatch::floats`].
+    InstancedBatch(InstancedBatch),
+    /// Overrides the next `Draw`'s index range directly (`first_index..first_index+index_count`,
+    /// `base_vertex`), used to merge contiguous static-batched submeshes into one indexed draw.
+    DrawIndexRange {
+        first_index: u32,
+        index_count: u32,
+        base_vertex: i32,
+    },
+    /// Mirrors `GraphicsSettings.useScriptableRenderPipelineBatching`: enables per-material state
+    /// deduplication across consecutive draws sharing the same material and pass state.
+    SrpBatching(bool),
     /// How the next `Draw` reads its indices (NativeApi 85): as `topology` (a `MeshTopology`
     /// value, [`DRAW_SHAPE_TRIANGLES`], [`DRAW_SHAPE_LINES`], [`DRAW_SHAPE_LINE_STRIP`] or
     /// [`DRAW_SHAPE_POINTS`];
@@ -536,6 +591,7 @@ pub struct CommandBatch {
     visible: Vec<u32>,
     targets: Vec<u64>,
     bytes: Vec<u8>,
+    floats: Vec<f32>,
 }
 
 struct PooledStorage {
@@ -545,6 +601,7 @@ struct PooledStorage {
     visible: Vec<u32>,
     targets: Vec<u64>,
     bytes: Vec<u8>,
+    floats: Vec<f32>,
 }
 
 const MAX_POOLED_BATCHES: usize = 8;
@@ -554,6 +611,7 @@ const MAX_POOL_NAMES: usize = 8_192;
 const MAX_POOL_VISIBLE: usize = 65_536;
 const MAX_POOL_TARGETS: usize = 1_024;
 const MAX_POOL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_POOL_FLOATS: usize = 262_144;
 
 fn batch_pool() -> &'static Mutex<Vec<PooledStorage>> {
     static POOL: OnceLock<Mutex<Vec<PooledStorage>>> = OnceLock::new();
@@ -577,6 +635,7 @@ impl CommandBatch {
                 visible: s.visible,
                 targets: s.targets,
                 bytes: s.bytes,
+                floats: s.floats,
             },
             None => Self::new(),
         }
@@ -610,6 +669,11 @@ impl CommandBatch {
     #[inline]
     pub fn bytes(&self, range: ArenaRange) -> &[u8] {
         &self.bytes[range.as_usize_range()]
+    }
+
+    #[inline]
+    pub fn floats(&self, range: ArenaRange) -> &[f32] {
+        &self.floats[range.as_usize_range()]
     }
 
     #[inline]
@@ -660,6 +724,15 @@ impl CommandBatch {
             len: data.len() as u32,
         }
     }
+
+    pub fn push_floats(&mut self, data: &[f32]) -> ArenaRange {
+        let start = self.floats.len() as u32;
+        self.floats.extend_from_slice(data);
+        ArenaRange {
+            start,
+            len: data.len() as u32,
+        }
+    }
 }
 
 impl std::ops::Deref for CommandBatch {
@@ -680,6 +753,7 @@ impl From<Vec<Command>> for CommandBatch {
             visible: Vec::new(),
             targets: Vec::new(),
             bytes: Vec::new(),
+            floats: Vec::new(),
         }
     }
 }
@@ -727,6 +801,11 @@ impl PartialEq for CommandBatch {
                         && d1.window_size == d2.window_size
                         && d1.indirect == d2.indirect
                         && self.visible(d1.visible) == other.visible(d2.visible)
+                }
+                (Command::InstancedBatch(b1), Command::InstancedBatch(b2)) => {
+                    b1.count == b2.count
+                        && b1.flags == b2.flags
+                        && self.floats(b1.floats) == other.floats(b2.floats)
                 }
                 (Command::PassTags(t1), Command::PassTags(t2)) => {
                     self.names(*t1) == other.names(*t2)
@@ -778,6 +857,7 @@ impl Drop for CommandBatch {
             && self.visible.capacity() == 0
             && self.targets.capacity() == 0
             && self.bytes.capacity() == 0
+            && self.floats.capacity() == 0
         {
             return;
         }
@@ -787,6 +867,7 @@ impl Drop for CommandBatch {
         self.visible.clear();
         self.targets.clear();
         self.bytes.clear();
+        self.floats.clear();
         fn take_bounded<T>(v: &mut Vec<T>, max: usize) -> Vec<T> {
             let taken = std::mem::take(v);
             if taken.capacity() > max {
@@ -802,6 +883,7 @@ impl Drop for CommandBatch {
             visible: take_bounded(&mut self.visible, MAX_POOL_VISIBLE),
             targets: take_bounded(&mut self.targets, MAX_POOL_TARGETS),
             bytes: take_bounded(&mut self.bytes, MAX_POOL_BYTES),
+            floats: take_bounded(&mut self.floats, MAX_POOL_FLOATS),
         };
         let mut pool = batch_pool().lock().unwrap_or_else(|e| e.into_inner());
         if pool.len() < MAX_POOLED_BATCHES {
@@ -881,6 +963,12 @@ mod op {
     /// from `0` in each submitted stream and are referenced by `u32` in later commands of the same
     /// stream.
     pub const DEFINE_STRING: u8 = 44;
+    /// Hardware GPU instanced batch payload preceding a `DRAW` command.
+    pub const INSTANCED_BATCH: u8 = 45;
+    /// Explicit index range `(first_index, index_count, base_vertex)` for the next `DRAW`.
+    pub const DRAW_INDEX_RANGE: u8 = 46;
+    /// Toggles `GraphicsSettings.useScriptableRenderPipelineBatching` on the render executor.
+    pub const SRP_BATCHING: u8 = 47;
 }
 
 /// The sizes of a `DrawIndices` index on the wire: 16-bit indices, and 32-bit ones from render
@@ -1152,6 +1240,7 @@ impl<'a> Reader<'a> {
 pub fn parse(bytes: &[u8]) -> Result<CommandBatch, String> {
     let mut r = Reader::new(bytes);
     let mut out = CommandBatch::acquire();
+    let mut last_draw_props: Option<ArenaRange> = None;
     while r.at < bytes.len() {
         let opcode = r.u8()?;
         if opcode == op::DEFINE_STRING {
@@ -1258,6 +1347,47 @@ pub fn parse(bytes: &[u8]) -> Result<CommandBatch, String> {
                     count,
                 }
             }
+            op::INSTANCED_BATCH => {
+                let count = r.u32()?;
+                let flags = r.u8()?;
+                if count == 0 {
+                    return Err("InstancedBatch with zero count".into());
+                }
+                if flags
+                    & !(INSTANCED_BATCH_HAS_LIGHTMAP_ST
+                        | INSTANCED_BATCH_HAS_LOD_FADE
+                        | INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA)
+                    != 0
+                {
+                    return Err(format!("InstancedBatch with unknown flags {flags:#x}"));
+                }
+                let float_count = InstancedBatch::float_count(count as usize, flags)
+                    .ok_or("InstancedBatch float count overflows")?;
+                let byte_len = float_count
+                    .checked_mul(4)
+                    .ok_or("InstancedBatch byte length overflows")?;
+                let raw = r.take(byte_len)?;
+                let start = out.floats.len() as u32;
+                out.floats.reserve(float_count);
+                for chunk in raw.chunks_exact(4) {
+                    out.floats
+                        .push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+                Command::InstancedBatch(InstancedBatch {
+                    count,
+                    flags,
+                    floats: ArenaRange {
+                        start,
+                        len: float_count as u32,
+                    },
+                })
+            }
+            op::DRAW_INDEX_RANGE => Command::DrawIndexRange {
+                first_index: r.u32()?,
+                index_count: r.u32()?,
+                base_vertex: r.i32()?,
+            },
+            op::SRP_BATCHING => Command::SrpBatching(r.u8()? != 0),
             op::DRAW_INDICES if INDEXED_DRAWS => {
                 let buffer = r.u64()?;
                 let size = r.u8()?;
@@ -1396,14 +1526,25 @@ pub fn parse(bytes: &[u8]) -> Result<CommandBatch, String> {
                 let main_texture = r.texture("a draw's main texture")?;
                 let draw_flags = r.u8()?;
                 let clip: [f32; 4] = r.floats()?;
-                let count = r.u32()? as usize;
-                let prop_start = out.properties.len() as u32;
-                // Each property is at least 9 bytes (4B string id + 1B kind + 4B payload).
-                let max_possible = (bytes.len() - r.at) / 9;
-                out.properties.reserve(count.min(max_possible));
-                for _ in 0..count {
-                    out.properties.push(r.property(true)?);
-                }
+                let properties = if draw_flags & DRAW_FLAG_REUSE_PROPERTIES != 0 {
+                    last_draw_props
+                        .ok_or("Draw with REUSE_PROPERTIES before any prior draw in this stream")?
+                } else {
+                    let count = r.u32()? as usize;
+                    let prop_start = out.properties.len() as u32;
+                    // Each property is at least 9 bytes (4B string id + 1B kind + 4B payload).
+                    let max_possible = (bytes.len() - r.at) / 9;
+                    out.properties.reserve(count.min(max_possible));
+                    for _ in 0..count {
+                        out.properties.push(r.property(true)?);
+                    }
+                    let range = ArenaRange {
+                        start: prop_start,
+                        len: count as u32,
+                    };
+                    last_draw_props = Some(range);
+                    range
+                };
                 Command::Draw(Draw {
                     mesh,
                     submesh,
@@ -1416,10 +1557,7 @@ pub fn parse(bytes: &[u8]) -> Result<CommandBatch, String> {
                     raw_winding: draw_flags & 2 != 0,
                     flip_winding: draw_flags & 4 != 0,
                     tint: DrawTint::from_flags(draw_flags),
-                    properties: ArenaRange {
-                        start: prop_start,
-                        len: count as u32,
-                    },
+                    properties,
                 })
             }
             op::MESH_BUFFERS => {
@@ -1813,6 +1951,27 @@ impl Writer {
                 self.bytes.push(*topology);
                 self.u32(*base_vertex as u32);
                 self.u32(*count);
+            }
+            Command::InstancedBatch(b) => {
+                let floats = batch.floats(b.floats);
+                self.bytes.push(op::INSTANCED_BATCH);
+                self.u32(b.count);
+                self.bytes.push(b.flags);
+                self.floats(floats);
+            }
+            Command::DrawIndexRange {
+                first_index,
+                index_count,
+                base_vertex,
+            } => {
+                self.bytes.push(op::DRAW_INDEX_RANGE);
+                self.u32(*first_index);
+                self.u32(*index_count);
+                self.u32(*base_vertex as u32);
+            }
+            Command::SrpBatching(enabled) => {
+                self.bytes.push(op::SRP_BATCHING);
+                self.bytes.push(*enabled as u8);
             }
             Command::DrawIndices {
                 buffer,
@@ -2941,5 +3100,125 @@ mod tests {
         expected.extend_from_slice(&20u32.to_le_bytes());
         expected.push(1);
         assert_eq!(w.bytes, expected);
+    }
+
+    #[test]
+    fn instanced_batch_draw_index_range_and_srp_batching_round_trip() {
+        let mut batch = CommandBatch::default();
+        let m0: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 3.0, 4.0, 1.0,
+        ];
+        let m1: [f32; 16] = [
+            2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, -1.0, 0.5, 8.0, 1.0,
+        ];
+        let mut all_floats = Vec::new();
+        all_floats.extend_from_slice(&m0);
+        all_floats.extend_from_slice(&m1);
+        // lightmap ST (2 x 4)
+        all_floats.extend_from_slice(&[0.5, 0.5, 0.1, 0.2, 0.25, 0.25, 0.5, 0.75]);
+        // lod fade (2 x 2)
+        all_floats.extend_from_slice(&[0.8, 0.125, 0.4, 0.25]);
+        // terrain patch data (2 x 4)
+        all_floats.extend_from_slice(&[0.0, 16.0, 1.0, 0.0, 32.0, 48.0, 2.0, 0.0]);
+        let r = batch.push_floats(&all_floats);
+        batch.push(Command::InstancedBatch(InstancedBatch {
+            count: 2,
+            flags: INSTANCED_BATCH_HAS_LIGHTMAP_ST
+                | INSTANCED_BATCH_HAS_LOD_FADE
+                | INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA,
+            floats: r,
+        }));
+        batch.push(Command::DrawIndexRange {
+            first_index: 120,
+            index_count: 360,
+            base_vertex: -4,
+        });
+        batch.push(Command::SrpBatching(true));
+        batch.push(Command::SrpBatching(false));
+
+        let mut w = Writer::default();
+        w.write_batch(&batch);
+        let decoded = parse(&w.bytes).expect("round-trip decode");
+        assert_eq!(decoded, batch);
+        match &decoded.commands()[0] {
+            Command::InstancedBatch(b) => {
+                assert_eq!(b.count, 2);
+                assert_eq!(decoded.floats(b.floats), all_floats.as_slice());
+            }
+            other => panic!("expected InstancedBatch, got {other:?}"),
+        }
+
+        // Reject unknown flags, count=0, and truncated payloads.
+        let mut bad_flags = vec![op::INSTANCED_BATCH, 1, 0, 0, 0, 0x80];
+        bad_flags.extend_from_slice(&[0u8; 64]);
+        assert!(parse(&bad_flags).is_err());
+        let zero_count = vec![op::INSTANCED_BATCH, 0, 0, 0, 0, 0];
+        assert!(parse(&zero_count).is_err());
+        assert!(parse(&w.bytes[..w.bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn draw_reuse_properties_reuses_previous_slice_and_rejects_invalid_uses() {
+        let mut batch = CommandBatch::default();
+        let props = batch.push_properties([(
+            PropName::intern("_BaseColor"),
+            PropertyValue::Vector([0.2, 0.4, 0.6, 1.0]),
+        )]);
+        let d1 = Draw {
+            mesh: 1,
+            submesh: 0,
+            material: 10,
+            pass: 0,
+            model: [0.0; 16],
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            properties: props,
+            flip_winding: false,
+            raw_winding: false,
+            tint: DrawTint::None,
+        };
+        let mut w = Writer::default();
+        w.write_in(&Command::Draw(d1.clone()), &batch);
+
+        // Manually encode a second op::DRAW with DRAW_FLAG_REUSE_PROPERTIES (bit 5 = 32)
+        // and no inline property count/payload.
+        w.bytes.push(op::DRAW);
+        w.bytes.extend_from_slice(&2u64.to_le_bytes()); // mesh
+        w.bytes.extend_from_slice(&0u32.to_le_bytes()); // submesh
+        w.bytes.extend_from_slice(&10u64.to_le_bytes()); // material
+        w.bytes.extend_from_slice(&0i32.to_le_bytes()); // pass
+        for _ in 0..16 {
+            w.bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        for _ in 0..4 {
+            w.bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        w.bytes.extend_from_slice(&0u64.to_le_bytes()); // main_texture
+        w.bytes.push(32); // DRAW_FLAG_REUSE_PROPERTIES
+        w.bytes.extend_from_slice(&[0u8; 16]); // clip rect (always encoded)
+
+        let decoded = parse(&w.bytes).expect("decode draw with reuse_properties");
+        assert_eq!(decoded.commands().len(), 2);
+        let p0 = match &decoded.commands()[0] {
+            Command::Draw(d) => decoded.properties(d.properties),
+            other => panic!("expected Draw, got {other:?}"),
+        };
+        let p1 = match &decoded.commands()[1] {
+            Command::Draw(d) => decoded.properties(d.properties),
+            other => panic!("expected Draw, got {other:?}"),
+        };
+        assert_eq!(p0, p1);
+
+        // Reject REUSE_PROPERTIES when no prior draw exists.
+        let mut orphan = vec![op::DRAW];
+        orphan.extend_from_slice(&1u64.to_le_bytes());
+        orphan.extend_from_slice(&0u32.to_le_bytes());
+        orphan.extend_from_slice(&10u64.to_le_bytes());
+        orphan.extend_from_slice(&0i32.to_le_bytes());
+        orphan.extend_from_slice(&[0u8; 64 + 16 + 8]);
+        orphan.push(32);
+        orphan.extend_from_slice(&[0u8; 16]);
+        assert!(parse(&orphan).is_err());
     }
 }

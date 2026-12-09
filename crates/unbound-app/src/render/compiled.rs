@@ -140,7 +140,9 @@ impl ProgramBindings {
         for (i, block) in program.blocks.iter().enumerate() {
             if let Some(k) = binding_for(&bindings, block.offset) {
                 bindings[k].blocks.push(i as u32);
-                if super::dots::DotsLayout::uses_block(&block.name) {
+                if super::dots::DotsLayout::uses_block(&block.name)
+                    || GpuInstancingLayout::uses_block(&block.name)
+                {
                     bindings[k].has_per_draw_builtin = true;
                 }
             }
@@ -149,7 +151,10 @@ impl ProgramBindings {
             if b.blocks.len() == 1 {
                 let bi = b.blocks[0] as usize;
                 let block = &program.blocks[bi];
-                if block.offset == b.offset && !super::dots::DotsLayout::uses_block(&block.name) {
+                if block.offset == b.offset
+                    && !super::dots::DotsLayout::uses_block(&block.name)
+                    && !GpuInstancingLayout::uses_block(&block.name)
+                {
                     b.standalone_block = Some(block_names[bi]);
                 }
             }
@@ -354,6 +359,138 @@ struct ProgramGpu {
     sprite_color: bool,
     /// Where it takes a BatchRendererGroup draw's DOTS instancing data.
     dots: super::dots::DotsLayout,
+    /// Where it takes hardware GPU instancing arrays (`UnityInstancing_*`, `UnityDrawCallInfo`).
+    gpu_instancing: GpuInstancingLayout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuInstancingFieldKind {
+    ObjectToWorld,
+    WorldToObject,
+    LightmapST,
+    LightmapIndex,
+    DynamicLightmapST,
+    LodFade,
+    RenderingLayer,
+    ShAr,
+    ShAg,
+    ShAb,
+    ShBr,
+    ShBg,
+    ShBb,
+    ShC,
+    ProbesOcclusion,
+    PrevObjectToWorld,
+    PrevWorldToObject,
+    TerrainPatchInstanceData,
+    /// User/material `UNITY_DEFINE_INSTANCED_PROP` inside `UnityInstancing_*`: uniform index in `Compiled::uniforms`.
+    CustomProp(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GpuInstancingField {
+    offset: u32,
+    stride: u32,
+    count: u32,
+    kind: GpuInstancingFieldKind,
+}
+
+/// Precomputed layout of hardware GPU instancing arrays (`INSTANCING_ON` + `GPU_INSTANCING_BATCH`).
+#[derive(Debug, Default)]
+struct GpuInstancingLayout {
+    base_instance_id_offset: Option<u32>,
+    instance_count_offset: Option<u32>,
+    fields: Vec<GpuInstancingField>,
+    has_object_to_world: bool,
+    has_terrain_patch_data: bool,
+    has_unsupported_field: bool,
+}
+
+impl GpuInstancingLayout {
+    fn uses_block(name: &str) -> bool {
+        name == "UnityDrawCallInfo" || name.starts_with("UnityInstancing_")
+    }
+
+    fn supported_for(&self, flags: u8) -> bool {
+        if self.has_unsupported_field {
+            return false;
+        }
+        if flags & unbound_runtime::render_commands::INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA != 0 {
+            self.has_terrain_patch_data
+        } else {
+            self.has_object_to_world
+        }
+    }
+
+    fn of(program: &Compiled) -> Self {
+        let mut layout = Self::default();
+        let inst_blocks: Vec<(u32, u32)> = program
+            .blocks
+            .iter()
+            .filter(|b| b.name.starts_with("UnityInstancing_"))
+            .map(|b| (b.offset, b.offset.saturating_add(b.size)))
+            .collect();
+        for (idx, u) in program.uniforms.iter().enumerate() {
+            if u.unread {
+                continue;
+            }
+            if u.name == "unity_BaseInstanceID" {
+                layout.base_instance_id_offset = Some(u.offset);
+                continue;
+            }
+            if u.name == "unity_InstanceCount" {
+                layout.instance_count_offset = Some(u.offset);
+                continue;
+            }
+            if u.count <= 1 || u.stride == 0 {
+                continue;
+            }
+            let in_inst = inst_blocks
+                .iter()
+                .any(|&(s, e)| u.offset >= s && u.offset < e);
+            if !in_inst {
+                continue;
+            }
+            let kind = match u.name.as_str() {
+                "unity_ObjectToWorldArray" => {
+                    layout.has_object_to_world = true;
+                    GpuInstancingFieldKind::ObjectToWorld
+                }
+                "unity_WorldToObjectArray" => GpuInstancingFieldKind::WorldToObject,
+                "unity_LightmapSTArray" => GpuInstancingFieldKind::LightmapST,
+                "unity_LightmapIndexArray" => GpuInstancingFieldKind::LightmapIndex,
+                "unity_DynamicLightmapSTArray" => GpuInstancingFieldKind::DynamicLightmapST,
+                "unity_LODFadeArray" => GpuInstancingFieldKind::LodFade,
+                "unity_RenderingLayerArray" => GpuInstancingFieldKind::RenderingLayer,
+                "unity_SHArArray" => GpuInstancingFieldKind::ShAr,
+                "unity_SHAgArray" => GpuInstancingFieldKind::ShAg,
+                "unity_SHAbArray" => GpuInstancingFieldKind::ShAb,
+                "unity_SHBrArray" => GpuInstancingFieldKind::ShBr,
+                "unity_SHBgArray" => GpuInstancingFieldKind::ShBg,
+                "unity_SHBbArray" => GpuInstancingFieldKind::ShBb,
+                "unity_SHCArray" => GpuInstancingFieldKind::ShC,
+                "unity_ProbesOcclusionArray" => GpuInstancingFieldKind::ProbesOcclusion,
+                "unity_PrevObjectToWorldArray" => GpuInstancingFieldKind::PrevObjectToWorld,
+                "unity_PrevWorldToObjectArray" => GpuInstancingFieldKind::PrevWorldToObject,
+                "_TerrainPatchInstanceData" => {
+                    layout.has_terrain_patch_data = true;
+                    GpuInstancingFieldKind::TerrainPatchInstanceData
+                }
+                "unity_RendererBounds_MinArray" | "unity_RendererBounds_MaxArray" => {
+                    layout.has_unsupported_field = true;
+                    continue;
+                }
+                _ => GpuInstancingFieldKind::CustomProp(idx),
+            };
+            layout.fields.push(GpuInstancingField {
+                offset: u.offset,
+                stride: u.stride,
+                count: u.count,
+                kind,
+            });
+        }
+        layout
+    }
 }
 
 /// A fragment program without its depth output: its module, entry point and WGSL.
@@ -1466,6 +1603,7 @@ impl CompiledPrograms {
             vertex_inputs: program.vertex_inputs,
             sprite_color: program.uniforms.iter().any(|u| u.name == SPRITE_COLOR),
             dots: super::dots::DotsLayout::of(&program),
+            gpu_instancing: GpuInstancingLayout::of(&program),
             vertex,
             fragment,
             native_stages,
@@ -1543,6 +1681,7 @@ impl CompiledPrograms {
             vertex_inputs: false,
             sprite_color: false,
             dots: super::dots::DotsLayout::of(&program),
+            gpu_instancing: GpuInstancingLayout::of(&program),
             vertex: module.clone(),
             fragment: module,
             native_stages: None,
@@ -1812,6 +1951,64 @@ impl CompiledPrograms {
         self.programs[id as usize].dots.instanced()
     }
 
+    /// Whether a program reads hardware GPU instancing arrays compatible with `flags` and has
+    /// all used instancing fields supported by [`Self::write_instanced_batch`].
+    pub fn gpu_instanced(&self, id: u32, flags: u8) -> bool {
+        self.programs[id as usize]
+            .gpu_instancing
+            .supported_for(flags)
+    }
+
+    /// Writes a hardware GPU instanced batch's per-instance matrices, optional per-instance
+    /// lightmap ST / LOD fade, draw-shared instanced builtins, and replicated custom instanced
+    /// properties directly into the uniform bindings pushed at `offsets`.
+    pub fn write_instanced_batch(
+        &mut self,
+        id: u32,
+        offsets: &DrawOffsets,
+        batch: &unbound_runtime::render_commands::InstancedBatch,
+        floats: &[f32],
+        values: &DrawValues,
+    ) {
+        let gpu = &self.programs[id as usize];
+        if let Some(active) = self.caches.mapped_active.as_mut() {
+            let base = active.dst_offset as usize;
+            let mut slice = active.view.as_mut().expect("active mapped view").slice(..);
+            write_instanced_batch_to(
+                &gpu.program,
+                &gpu.plan,
+                &gpu.bindings,
+                &gpu.gpu_instancing,
+                batch,
+                floats,
+                values,
+                &mut slice,
+                |logical| {
+                    gpu.bindings
+                        .map_offset(offsets, logical)
+                        .and_then(|g| g.checked_sub(base))
+                },
+            );
+        } else {
+            let base = self.caches.fallback_dst_offset as usize;
+            write_instanced_batch_to(
+                &gpu.program,
+                &gpu.plan,
+                &gpu.bindings,
+                &gpu.gpu_instancing,
+                batch,
+                floats,
+                values,
+                &mut self.caches.data[..],
+                |logical| {
+                    gpu.bindings
+                        .map_offset(offsets, logical)
+                        .and_then(|g| g.checked_sub(base))
+                },
+            );
+        }
+    }
+
     /// Ensures an active mapped staging chunk has room for one draw of `id`, acquiring or rolling
     /// over through `acquire` as needed. Falls back cleanly to CPU `caches.data` if `acquire`
     /// returns `None` or mapping fails.
@@ -1935,7 +2132,7 @@ impl CompiledPrograms {
                 draw,
                 visible,
                 overrides,
-                &mut self.caches.data,
+                &mut self.caches.data[..],
                 |logical| {
                     gpu.bindings
                         .map_offset(offsets, logical)
@@ -2979,6 +3176,220 @@ fn write_value_at<W: ByteWriter + ?Sized>(
                 Scalar::Uint => (x as u32).to_le_bytes(),
             };
             out.write_at(at, &bytes);
+        }
+    }
+}
+
+struct InstancedBuiltinNames {
+    lightmap_st: PropName,
+    dynamic_lightmap_st: PropName,
+    lod_fade: PropName,
+    rendering_layer: PropName,
+    sh_ar: PropName,
+    sh_ag: PropName,
+    sh_ab: PropName,
+    sh_br: PropName,
+    sh_bg: PropName,
+    sh_bb: PropName,
+    sh_c: PropName,
+    probes_occlusion: PropName,
+}
+
+fn instanced_builtin_names() -> &'static InstancedBuiltinNames {
+    static NAMES: std::sync::OnceLock<InstancedBuiltinNames> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| InstancedBuiltinNames {
+        lightmap_st: PropName::intern("unity_LightmapST"),
+        dynamic_lightmap_st: PropName::intern("unity_DynamicLightmapST"),
+        lod_fade: PropName::intern("unity_LODFade"),
+        rendering_layer: PropName::intern("unity_RenderingLayer"),
+        sh_ar: PropName::intern("unity_SHAr"),
+        sh_ag: PropName::intern("unity_SHAg"),
+        sh_ab: PropName::intern("unity_SHAb"),
+        sh_br: PropName::intern("unity_SHBr"),
+        sh_bg: PropName::intern("unity_SHBg"),
+        sh_bb: PropName::intern("unity_SHBb"),
+        sh_c: PropName::intern("unity_SHC"),
+        probes_occlusion: PropName::intern("unity_ProbesOcclusion"),
+    })
+}
+
+fn draw_vec4_or(values: &DrawValues, name: PropName, default: [f32; 4]) -> [f32; 4] {
+    match values
+        .get_prop(name)
+        .or_else(|| values.globals_index.find(values.globals, name))
+    {
+        Some(PropertyValue::Vector(v)) => *v,
+        Some(PropertyValue::Float(f)) => [*f, *f, *f, *f],
+        _ => default,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
+    program: &Compiled,
+    plan: &[Source],
+    bindings: &ProgramBindings,
+    layout: &GpuInstancingLayout,
+    batch: &unbound_runtime::render_commands::InstancedBatch,
+    floats: &[f32],
+    values: &DrawValues,
+    out: &mut W,
+    map: impl Fn(u32) -> Option<usize>,
+) {
+    use unbound_runtime::render_commands::{
+        INSTANCED_BATCH_HAS_LIGHTMAP_ST, INSTANCED_BATCH_HAS_LOD_FADE,
+        INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA,
+    };
+
+    if let Some(off) = layout.base_instance_id_offset
+        && let Some(dst) = map(off)
+    {
+        out.write_at(dst, &0i32.to_le_bytes());
+    }
+    if let Some(off) = layout.instance_count_offset
+        && let Some(dst) = map(off)
+    {
+        out.write_at(dst, &(batch.count as i32).to_le_bytes());
+    }
+    let count = batch.count as usize;
+    let models_end = count.saturating_mul(16);
+    if floats.len() < models_end {
+        return;
+    }
+    let has_lm = batch.flags & INSTANCED_BATCH_HAS_LIGHTMAP_ST != 0;
+    let has_lod = batch.flags & INSTANCED_BATCH_HAS_LOD_FADE != 0;
+    let has_tp = batch.flags & INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA != 0;
+    let lm_start = models_end;
+    let lod_start = lm_start + if has_lm { count * 4 } else { 0 };
+    let tp_start = lod_start + if has_lod { count * 2 } else { 0 };
+    let names = instanced_builtin_names();
+
+    for field in &layout.fields {
+        let n = count.min(field.count as usize);
+        if n == 0 {
+            continue;
+        }
+        let Some(base_dst) = map(field.offset) else {
+            continue;
+        };
+        let stride = field.stride as usize;
+        match field.kind {
+            GpuInstancingFieldKind::ObjectToWorld | GpuInstancingFieldKind::PrevObjectToWorld => {
+                for i in 0..n {
+                    let m = &floats[i * 16..(i + 1) * 16];
+                    out.write_at(base_dst + i * stride, bytemuck::cast_slice(m));
+                }
+            }
+            GpuInstancingFieldKind::WorldToObject | GpuInstancingFieldKind::PrevWorldToObject => {
+                for i in 0..n {
+                    let mut m = [0.0f32; 16];
+                    m.copy_from_slice(&floats[i * 16..(i + 1) * 16]);
+                    let inv = inverse(&m);
+                    out.write_at(base_dst + i * stride, bytemuck::cast_slice(&inv));
+                }
+            }
+            GpuInstancingFieldKind::LightmapST => {
+                if has_lm && floats.len() >= lm_start + n * 4 {
+                    for i in 0..n {
+                        let st = &floats[lm_start + i * 4..lm_start + (i + 1) * 4];
+                        out.write_at(base_dst + i * stride, bytemuck::cast_slice(st));
+                    }
+                } else {
+                    let st = draw_vec4_or(values, names.lightmap_st, [1.0, 1.0, 0.0, 0.0]);
+                    let bytes = bytemuck::cast_slice(&st);
+                    for i in 0..n {
+                        out.write_at(base_dst + i * stride, bytes);
+                    }
+                }
+            }
+            GpuInstancingFieldKind::LightmapIndex => {
+                let zero = [0.0f32; 4];
+                let bytes = bytemuck::cast_slice(&zero);
+                for i in 0..n {
+                    out.write_at(base_dst + i * stride, bytes);
+                }
+            }
+            GpuInstancingFieldKind::DynamicLightmapST => {
+                let st = draw_vec4_or(values, names.dynamic_lightmap_st, [1.0, 1.0, 0.0, 0.0]);
+                let bytes = bytemuck::cast_slice(&st);
+                for i in 0..n {
+                    out.write_at(base_dst + i * stride, bytes);
+                }
+            }
+            GpuInstancingFieldKind::LodFade => {
+                if has_lod && floats.len() >= lod_start + n * 2 {
+                    for i in 0..n {
+                        let fade = &floats[lod_start + i * 2..lod_start + (i + 1) * 2];
+                        out.write_at(base_dst + i * stride, bytemuck::cast_slice(fade));
+                    }
+                } else {
+                    let fade = draw_vec4_or(values, names.lod_fade, [1.0, 1.0, 0.0, 0.0]);
+                    let bytes = bytemuck::cast_slice(&fade[..2]);
+                    for i in 0..n {
+                        out.write_at(base_dst + i * stride, bytes);
+                    }
+                }
+            }
+            GpuInstancingFieldKind::RenderingLayer => {
+                let rl = match values.get_prop(names.rendering_layer) {
+                    Some(PropertyValue::Vector(v)) => v[0],
+                    Some(PropertyValue::Float(f)) => *f,
+                    _ => f32::from_bits(values.default_rendering_layer),
+                };
+                let bytes = rl.to_le_bytes();
+                for i in 0..n {
+                    out.write_at(base_dst + i * stride, &bytes);
+                }
+            }
+            GpuInstancingFieldKind::ShAr
+            | GpuInstancingFieldKind::ShAg
+            | GpuInstancingFieldKind::ShAb
+            | GpuInstancingFieldKind::ShBr
+            | GpuInstancingFieldKind::ShBg
+            | GpuInstancingFieldKind::ShBb
+            | GpuInstancingFieldKind::ShC
+            | GpuInstancingFieldKind::ProbesOcclusion => {
+                let (prop, def) = match field.kind {
+                    GpuInstancingFieldKind::ShAr => (names.sh_ar, [0.0; 4]),
+                    GpuInstancingFieldKind::ShAg => (names.sh_ag, [0.0; 4]),
+                    GpuInstancingFieldKind::ShAb => (names.sh_ab, [0.0; 4]),
+                    GpuInstancingFieldKind::ShBr => (names.sh_br, [0.0; 4]),
+                    GpuInstancingFieldKind::ShBg => (names.sh_bg, [0.0; 4]),
+                    GpuInstancingFieldKind::ShBb => (names.sh_bb, [0.0; 4]),
+                    GpuInstancingFieldKind::ShC => (names.sh_c, [0.0; 4]),
+                    GpuInstancingFieldKind::ProbesOcclusion => (names.probes_occlusion, [1.0; 4]),
+                    _ => unreachable!(),
+                };
+                let v = draw_vec4_or(values, prop, def);
+                let bytes = bytemuck::cast_slice(&v);
+                for i in 0..n {
+                    out.write_at(base_dst + i * stride, bytes);
+                }
+            }
+            GpuInstancingFieldKind::TerrainPatchInstanceData => {
+                if has_tp && floats.len() >= tp_start + n * 4 {
+                    for i in 0..n {
+                        let tp = &floats[tp_start + i * 4..tp_start + (i + 1) * 4];
+                        out.write_at(base_dst + i * stride, bytemuck::cast_slice(tp));
+                    }
+                }
+            }
+            GpuInstancingFieldKind::CustomProp(u_idx) => {
+                let u = &program.uniforms[u_idx];
+                let u_name = bindings.uniform_names[u_idx];
+                let tex_base = bindings.uniform_tex_base[u_idx];
+                if let Some(val) = value(
+                    u_name,
+                    tex_base,
+                    plan[u_idx],
+                    values,
+                    &bindings.texture_names,
+                ) {
+                    for i in 0..n {
+                        write_value_at(u, base_dst + i * stride, &val, out);
+                    }
+                }
+            }
         }
     }
 }
@@ -7248,6 +7659,251 @@ mod tests {
         assert_ne!(cam2.id, id1);
         assert_eq!(cam2.screen_params[0], 1280.0);
         assert_eq!(cam2.screen_params[1], 720.0);
+    }
+
+    #[test]
+    fn gpu_instancing_layout_writes_matrices_lightmaps_terrain_and_custom_props() {
+        use unbound_runtime::render_commands::{
+            ArenaRange, INSTANCED_BATCH_HAS_LIGHTMAP_ST, INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA,
+            InstancedBatch,
+        };
+        use unbound_shaders::{BlockRange, Compiled, Scalar, Uniform, UniformBinding};
+
+        let program = Compiled {
+            vertex: String::new(),
+            fragment: String::new(),
+            vertex_entry: String::new(),
+            fragment_entry: String::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniform_size: 720,
+            uniform_bindings: vec![UniformBinding {
+                offset: 0,
+                size: 720,
+            }],
+            uniforms: vec![
+                Uniform {
+                    name: "unity_BaseInstanceID".into(),
+                    offset: 0,
+                    scalar: Scalar::Int,
+                    rows: 1,
+                    columns: 1,
+                    count: 1,
+                    stride: 0,
+                    unread: false,
+                },
+                Uniform {
+                    name: "unity_InstanceCount".into(),
+                    offset: 4,
+                    scalar: Scalar::Int,
+                    rows: 1,
+                    columns: 1,
+                    count: 1,
+                    stride: 0,
+                    unread: false,
+                },
+                Uniform {
+                    name: "unity_ObjectToWorldArray".into(),
+                    offset: 16,
+                    scalar: Scalar::Float,
+                    rows: 4,
+                    columns: 4,
+                    count: 4,
+                    stride: 128,
+                    unread: false,
+                },
+                Uniform {
+                    name: "unity_WorldToObjectArray".into(),
+                    offset: 80,
+                    scalar: Scalar::Float,
+                    rows: 4,
+                    columns: 4,
+                    count: 4,
+                    stride: 128,
+                    unread: false,
+                },
+                Uniform {
+                    name: "unity_LightmapSTArray".into(),
+                    offset: 528,
+                    scalar: Scalar::Float,
+                    rows: 4,
+                    columns: 1,
+                    count: 4,
+                    stride: 16,
+                    unread: false,
+                },
+                Uniform {
+                    name: "_TerrainPatchInstanceData".into(),
+                    offset: 592,
+                    scalar: Scalar::Float,
+                    rows: 4,
+                    columns: 1,
+                    count: 4,
+                    stride: 16,
+                    unread: false,
+                },
+                Uniform {
+                    name: "_TintColor".into(),
+                    offset: 656,
+                    scalar: Scalar::Float,
+                    rows: 4,
+                    columns: 1,
+                    count: 4,
+                    stride: 16,
+                    unread: false,
+                },
+            ],
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: vec!["INSTANCING_ON".into()],
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            blocks: vec![
+                BlockRange {
+                    name: "UnityDrawCallInfo".into(),
+                    offset: 0,
+                    size: 16,
+                },
+                BlockRange {
+                    name: "UnityInstancing_PerDraw0".into(),
+                    offset: 16,
+                    size: 512,
+                },
+                BlockRange {
+                    name: "UnityInstancing_PerDraw2".into(),
+                    offset: 528,
+                    size: 64,
+                },
+                BlockRange {
+                    name: "UnityInstancing_Terrain".into(),
+                    offset: 592,
+                    size: 64,
+                },
+                BlockRange {
+                    name: "UnityInstancing_Props".into(),
+                    offset: 656,
+                    size: 64,
+                },
+            ],
+            extra_vertex_inputs: false,
+            vertex_inputs: false,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+        };
+
+        let layout = GpuInstancingLayout::of(&program);
+        assert!(layout.supported_for(0));
+        assert!(layout.supported_for(INSTANCED_BATCH_HAS_LIGHTMAP_ST));
+        assert!(layout.supported_for(INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA));
+
+        let plan: Vec<Source> = program
+            .uniforms
+            .iter()
+            .map(|u| Source::of(&u.name))
+            .collect();
+        let bindings = ProgramBindings::of(&program, &plan);
+        let mut material = Material::default();
+        material.properties.push((
+            "_TintColor".into(),
+            PropertyValue::Vector([0.25, 0.5, 0.75, 1.0]),
+        ));
+        let lab = ShaderLab::default();
+        let globals = Vec::new();
+        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let size = |_: PropName| None;
+        let cb = |_: PropName| None;
+        let ident = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let values = DrawValues {
+            gizmo_draw: false,
+            default_rendering_layer: 1,
+            color: [1.0; 4],
+            sprite_color: [1.0; 4],
+            model: ident,
+            view: ident,
+            proj: ident,
+            gpu_proj: ident,
+            flipped: false,
+            reversed_z: true,
+            camera_view: ident,
+            camera_proj: ident,
+            camera_clip_planes: None,
+            screen: [640.0, 480.0],
+            time: 0.0,
+            linear: true,
+            material: &material,
+            overrides: &[],
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 0,
+            textures_generation: 0,
+            main_texture_handle: 0,
+            texture_size: &size,
+            constant_buffer: &cb,
+            instance: None,
+            instance_empty: false,
+            element: None,
+        };
+
+        let m0 = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 3.0, -4.0, 5.0, 1.0,
+        ];
+        let m1 = [
+            2.0f32, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 10.0, 0.0, 0.0, 1.0,
+        ];
+        let mut floats = Vec::new();
+        floats.extend_from_slice(&m0);
+        floats.extend_from_slice(&m1);
+        floats.extend_from_slice(&[0.5, 0.5, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5]); // lightmap ST
+        floats.extend_from_slice(&[16.0, 32.0, 1.0, 0.0, 48.0, 64.0, 2.0, 0.0]); // terrain patch
+        let batch = InstancedBatch {
+            count: 2,
+            flags: INSTANCED_BATCH_HAS_LIGHTMAP_ST | INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA,
+            floats: ArenaRange::EMPTY,
+        };
+        let mut buf = vec![0u8; 720];
+        write_instanced_batch_to(
+            &program,
+            &plan,
+            &bindings,
+            &layout,
+            &batch,
+            &floats,
+            &values,
+            &mut buf[..],
+            |off| Some(off as usize),
+        );
+
+        let read_i32 = |off: usize| i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let read_f32 = |off: usize| f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        assert_eq!(read_i32(0), 0); // unity_BaseInstanceID
+        assert_eq!(read_i32(4), 2); // unity_InstanceCount
+        // Instance 0 translation & inverse translation
+        assert!((read_f32(16 + 12 * 4) - 3.0).abs() < 1e-5);
+        assert!((read_f32(80 + 12 * 4) - (-3.0)).abs() < 1e-5);
+        // Instance 1 scale=2 & inverse scale=0.5, inverse tx = -5.0
+        assert!((read_f32(16 + 128) - 2.0).abs() < 1e-5);
+        assert!((read_f32(80 + 128) - 0.5).abs() < 1e-5);
+        assert!((read_f32(80 + 128 + 12 * 4) - (-5.0)).abs() < 1e-5);
+        // Lightmap ST per instance
+        assert!((read_f32(528) - 0.5).abs() < 1e-5);
+        assert!((read_f32(528 + 16 + 8) - 0.5).abs() < 1e-5);
+        // Terrain patch data per instance
+        assert!((read_f32(592) - 16.0).abs() < 1e-5);
+        assert!((read_f32(592 + 16 + 8) - 2.0).abs() < 1e-5);
+        // Custom instanced prop replicated to both instances
+        assert!((read_f32(656 + 4) - 0.5).abs() < 1e-5);
+        assert!((read_f32(656 + 16 + 8) - 0.75).abs() < 1e-5);
     }
 }
 
