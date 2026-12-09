@@ -341,6 +341,7 @@ namespace UnityEngine
         {
             m_BoundsVersion++;
             if (m_UsedByMeshFilter) s_BoundsRevision++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         public Bounds bounds

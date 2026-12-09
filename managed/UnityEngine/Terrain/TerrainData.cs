@@ -532,6 +532,7 @@ namespace UnityEngine
                 DestroyImmediate(m_HeightmapTexture);
                 m_HeightmapTexture = null;
             }
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         internal bool HasHolesAllocation => m_HolesBits != null;

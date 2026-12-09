@@ -474,6 +474,7 @@ namespace UnityEngine
             {
                 m_Mesh = value;
                 FitWeights();
+                RenderWorldNative.InvalidateDynamicSync();
             }
         }
 
@@ -488,13 +489,21 @@ namespace UnityEngine
         public Transform[] bones
         {
             get => (Transform[])m_Bones.Clone();
-            set => m_Bones = value != null ? (Transform[])value.Clone() : Array.Empty<Transform>();
+            set
+            {
+                m_Bones = value != null ? (Transform[])value.Clone() : Array.Empty<Transform>();
+                RenderWorldNative.InvalidateDynamicSync();
+            }
         }
 
         public Transform rootBone
         {
             get => m_RootBone;
-            set => m_RootBone = value;
+            set
+            {
+                m_RootBone = value;
+                RenderWorldNative.InvalidateDynamicSync();
+            }
         }
 
         public SkinQuality quality
@@ -506,7 +515,11 @@ namespace UnityEngine
         public bool updateWhenOffscreen
         {
             get => m_UpdateWhenOffscreen;
-            set => m_UpdateWhenOffscreen = value;
+            set
+            {
+                m_UpdateWhenOffscreen = value;
+                RenderWorldNative.InvalidateDynamicSync();
+            }
         }
 
         public bool forceMatrixRecalculationPerRender { get; set; }
@@ -643,6 +656,7 @@ namespace UnityEngine
                 return;
             }
             m_BlendShapeWeights[index] = value;
+            RenderWorldNative.InvalidateDynamicSync();
         }
 
         bool HasShapes => m_Mesh != null && m_Mesh.HasActiveBlendShapes(CollectionsMarshal.AsSpan(m_BlendShapeWeights));
@@ -1671,6 +1685,7 @@ namespace UnityEngine
             m_HasLocalBounds = m_ExactLocalBounds = m_AuthoredLocalBounds = true;
             // Unlike transform/root changes, a local-bounds write invalidates cached world bounds.
             m_CullingBounds = null;
+            RenderWorldNative.InvalidateDynamicSync();
         }
 
         internal override void ResetLocalBoundsCore()

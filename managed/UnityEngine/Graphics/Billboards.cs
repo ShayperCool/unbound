@@ -18,9 +18,9 @@ namespace UnityEngine
 
         public BillboardAsset() { }
 
-        public float width { get => m_Width; set { m_Width = value; m_Version++; } }
-        public float height { get => m_Height; set { m_Height = value; m_Version++; } }
-        public float bottom { get => m_Bottom; set { m_Bottom = value; m_Version++; } }
+        public float width { get => m_Width; set { m_Width = value; m_Version++; RenderWorldNative.InvalidateDynamicSync(); } }
+        public float height { get => m_Height; set { m_Height = value; m_Version++; RenderWorldNative.InvalidateDynamicSync(); } }
+        public float bottom { get => m_Bottom; set { m_Bottom = value; m_Version++; RenderWorldNative.InvalidateDynamicSync(); } }
         public int imageCount => m_ImageTexCoords.Length;
         public int vertexCount => m_Vertices.Length;
         public int indexCount => m_Indices.Length;
@@ -97,7 +97,11 @@ namespace UnityEngine
         public BillboardAsset billboard
         {
             get => m_Billboard;
-            set => m_Billboard = value;
+            set
+            {
+                m_Billboard = value;
+                RenderWorldNative.InvalidateDynamicSync();
+            }
         }
 
         internal override Material GetSharedMaterial() =>

@@ -199,12 +199,12 @@ namespace UnityEngine
 
         public LineRenderer() { InitializeStripDefaults(); }
 
-        public float startWidth { get => m_Parameters.StartWidth; set => m_Parameters.StartWidth = value; }
-        public float endWidth { get => m_Parameters.EndWidth; set => m_Parameters.EndWidth = value; }
-        public float widthMultiplier { get => m_Parameters.WidthMultiplier; set => m_Parameters.WidthMultiplier = value; }
+        public float startWidth { get => m_Parameters.StartWidth; set { m_Parameters.StartWidth = value; RenderWorldNative.InvalidateDynamicSync(); } }
+        public float endWidth { get => m_Parameters.EndWidth; set { m_Parameters.EndWidth = value; RenderWorldNative.InvalidateDynamicSync(); } }
+        public float widthMultiplier { get => m_Parameters.WidthMultiplier; set { m_Parameters.WidthMultiplier = value; RenderWorldNative.InvalidateDynamicSync(); } }
         public int numCornerVertices { get => m_Parameters.NumCornerVertices; set => m_Parameters.NumCornerVertices = value; }
         public int numCapVertices { get => m_Parameters.NumCapVertices; set => m_Parameters.NumCapVertices = value; }
-        public bool useWorldSpace { get => m_UseWorldSpace; set => m_UseWorldSpace = value; }
+        public bool useWorldSpace { get => m_UseWorldSpace; set { m_UseWorldSpace = value; RenderWorldNative.InvalidateDynamicSync(); } }
         public bool loop { get => m_Loop; set => m_Loop = value; }
         public Color startColor { get => m_Parameters.StartColor; set => m_Parameters.StartColor = value; }
         public Color endColor { get => m_Parameters.EndColor; set => m_Parameters.EndColor = value; }
@@ -215,7 +215,7 @@ namespace UnityEngine
         public LineAlignment alignment { get => m_Parameters.Alignment; set => m_Parameters.Alignment = value; }
         public SpriteMaskInteraction maskInteraction { get => m_MaskInteraction; set => m_MaskInteraction = value; }
         internal override SpriteMaskInteraction MaskInteraction => m_MaskInteraction;
-        public AnimationCurve widthCurve { get => m_Parameters.GetWidthCurve(); set => m_Parameters.SetWidthCurve(value); }
+        public AnimationCurve widthCurve { get => m_Parameters.GetWidthCurve(); set { m_Parameters.SetWidthCurve(value); RenderWorldNative.InvalidateDynamicSync(); } }
         public Gradient colorGradient { get => m_Parameters.ColorGradient; set => m_Parameters.ColorGradient = value ?? new Gradient(); }
 
         public int positionCount
@@ -226,6 +226,7 @@ namespace UnityEngine
                 value = Mathf.Max(0, value);
                 while (m_Positions.Count > value) m_Positions.RemoveAt(m_Positions.Count - 1);
                 while (m_Positions.Count < value) m_Positions.Add(Vector3.zero);
+                RenderWorldNative.InvalidateDynamicSync();
             }
         }
 
@@ -259,6 +260,7 @@ namespace UnityEngine
                 return;
             }
             m_Positions[index] = position;
+            RenderWorldNative.InvalidateDynamicSync();
         }
 
         public Vector3 GetPosition(int index)
@@ -290,6 +292,7 @@ namespace UnityEngine
             if (positions == null) throw new ArgumentNullException(nameof(positions));
             int n = Math.Min(positions.Length, m_Positions.Count);
             for (int i = 0; i < n; i++) m_Positions[i] = positions[i];
+            RenderWorldNative.InvalidateDynamicSync();
         }
 
         public void SetPositions(NativeArray<Vector3> positions) => SetPositions(positions.ToArray());
@@ -316,6 +319,7 @@ namespace UnityEngine
             var kept = new List<Vector3>();
             LineSimplifier.Simplify(m_Positions, tolerance, kept);
             m_Positions = kept;
+            RenderWorldNative.InvalidateDynamicSync();
         }
 
         /// <summary>
@@ -470,15 +474,15 @@ namespace UnityEngine
 
         public TrailRenderer() { InitializeStripDefaults(); }
 
-        public float time { get => m_Time; set => m_Time = value; }
+        public float time { get => m_Time; set { m_Time = value; RenderWorldNative.InvalidateDynamicSync(); } }
         internal float previewTimeScale { get => m_PreviewTimeScale; set => m_PreviewTimeScale = value; }
-        public float startWidth { get => m_Parameters.StartWidth; set => m_Parameters.StartWidth = value; }
-        public float endWidth { get => m_Parameters.EndWidth; set => m_Parameters.EndWidth = value; }
-        public float widthMultiplier { get => m_Parameters.WidthMultiplier; set => m_Parameters.WidthMultiplier = value; }
+        public float startWidth { get => m_Parameters.StartWidth; set { m_Parameters.StartWidth = value; RenderWorldNative.InvalidateDynamicSync(); } }
+        public float endWidth { get => m_Parameters.EndWidth; set { m_Parameters.EndWidth = value; RenderWorldNative.InvalidateDynamicSync(); } }
+        public float widthMultiplier { get => m_Parameters.WidthMultiplier; set { m_Parameters.WidthMultiplier = value; RenderWorldNative.InvalidateDynamicSync(); } }
         public bool autodestruct { get => m_Autodestruct; set => m_Autodestruct = value; }
         public int numCornerVertices { get => m_Parameters.NumCornerVertices; set => m_Parameters.NumCornerVertices = value; }
         public int numCapVertices { get => m_Parameters.NumCapVertices; set => m_Parameters.NumCapVertices = value; }
-        public float minVertexDistance { get => m_MinVertexDistance; set => m_MinVertexDistance = value; }
+        public float minVertexDistance { get => m_MinVertexDistance; set { m_MinVertexDistance = value; RenderWorldNative.InvalidateDynamicSync(); } }
         public Color startColor { get => m_Parameters.StartColor; set => m_Parameters.StartColor = value; }
         public Color endColor { get => m_Parameters.EndColor; set => m_Parameters.EndColor = value; }
         public Vector2 textureScale { get => m_Parameters.TextureScale; set => m_Parameters.TextureScale = value; }
@@ -488,10 +492,10 @@ namespace UnityEngine
         public LineAlignment alignment { get => m_Parameters.Alignment; set => m_Parameters.Alignment = value; }
         public SpriteMaskInteraction maskInteraction { get => m_MaskInteraction; set => m_MaskInteraction = value; }
         internal override SpriteMaskInteraction MaskInteraction => m_MaskInteraction;
-        public AnimationCurve widthCurve { get => m_Parameters.GetWidthCurve(); set => m_Parameters.SetWidthCurve(value); }
+        public AnimationCurve widthCurve { get => m_Parameters.GetWidthCurve(); set { m_Parameters.SetWidthCurve(value); RenderWorldNative.InvalidateDynamicSync(); } }
         public Gradient colorGradient { get => m_Parameters.ColorGradient; set => m_Parameters.ColorGradient = value ?? new Gradient(); }
 
-        public bool emitting { get => m_Emitting; set => m_Emitting = value; }
+        public bool emitting { get => m_Emitting; set { m_Emitting = value; RenderWorldNative.InvalidateDynamicSync(); } }
 
         public int positionCount
         {
@@ -550,6 +554,7 @@ namespace UnityEngine
             if (m_HasAdded) m_StaticPath += Vector3.Distance(m_Newest, point.Position);
             m_HasAdded = true;
             m_Points.Add(point);
+            RenderWorldNative.InvalidateDynamicSync();
         }
 
         /// <summary>Drops the oldest point while the next one is older than <see cref="time"/>,
@@ -558,12 +563,17 @@ namespace UnityEngine
         {
             int expired = 0;
             while (m_Points.Count - expired >= 2 && now - m_Points[expired + 1].Time > m_Time) expired++;
-            if (expired > 0) m_Points.RemoveRange(0, expired);
+            if (expired > 0)
+            {
+                m_Points.RemoveRange(0, expired);
+                RenderWorldNative.InvalidateDynamicSync();
+            }
             if (m_Points.Count == 1 && now - m_Points[0].Time > m_Time)
             {
                 m_Newest = m_Points[0].Position;
                 m_Points.Clear();
                 m_StaticPath = 0f;
+                RenderWorldNative.InvalidateDynamicSync();
             }
             if (m_Points.Count > 0) m_HadPoints = true;
         }
@@ -612,6 +622,7 @@ namespace UnityEngine
                 m_HasLastPosition = true;
                 m_LastObserved = true;
             }
+            RenderWorldNative.InvalidateDynamicSync();
         }
 
         // Setting or reading points first records the object's pending movement, as the other
@@ -624,6 +635,7 @@ namespace UnityEngine
             var p = m_Points[index];
             p.Position = position;
             m_Points[index] = p;
+            RenderWorldNative.InvalidateDynamicSync();
         }
 
         public Vector3 GetPosition(int index)
@@ -669,6 +681,7 @@ namespace UnityEngine
                 p.Position = positions[i];
                 m_Points[i] = p;
             }
+            RenderWorldNative.InvalidateDynamicSync();
         }
 
         public void AddPosition(Vector3 position) => AddPositions(new[] { position });

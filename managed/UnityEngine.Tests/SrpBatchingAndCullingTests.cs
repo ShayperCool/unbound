@@ -575,5 +575,270 @@ namespace UnityEngine.Tests
             Assert.Equal(2, draws.LastValue);
             Assert.Equal(2, setPasses.LastValue);
         }
+
+        [Fact]
+        public void Material_SetShaderPassEnabled_InvalidatesCachedSrpVariantKey()
+        {
+            using var mock = MockPassesAndDecls(
+                pass0Keywords: new[] { new[] { "_", "_ALPHATEST_ON" } },
+                pass1Keywords: new[] { new[] { "_", "_ALPHATEST_ON" } });
+
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/PassToggleSrpKey\" { SubShader { Pass { Tags { \"LightMode\"=\"ShadowCaster\" } } Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { renderQueue = 2000 });
+
+            ulong before = mat.SrpVariantKeyForPass(1, out _);
+            Assert.NotEqual(0UL, before);
+
+            mat.SetShaderPassEnabled("ShadowCaster", false);
+            ulong disabled = mat.SrpVariantKeyForPass(1, out _);
+            Assert.NotEqual(before, disabled);
+
+            // Control: re-enabling the pass restores the original cached key.
+            mat.SetShaderPassEnabled("ShadowCaster", true);
+            ulong restored = mat.SrpVariantKeyForPass(1, out _);
+            Assert.Equal(before, restored);
+        }
+
+        [Fact]
+        public void DrawRendererList_OverrideShader_DoesNotMergeSrpSetPassUsingOriginalMaterial()
+        {
+            using var mock = MockPassesAndDecls(
+                pass0Keywords: new[] { new[] { "_" } },
+                pass1Keywords: new[] { new[] { "_", "_NORMALMAP" } });
+
+            var cam = MakeCamera();
+            var mesh = MakeQuadMesh();
+            var origShader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/OrigNoKeywords\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var overrideShader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/OverrideWithKeywords\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var matA = Track(new Material(origShader) { renderQueue = 2000 });
+            var matB = Track(new Material(origShader) { renderQueue = 2000 });
+            matB.EnableKeyword("_NORMALMAP");
+
+            var g1 = Track(new GameObject("Ov1"));
+            g1.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var r1 = g1.AddComponent<MeshRenderer>(); r1.sharedMaterial = matA;
+
+            var g2 = Track(new GameObject("Ov2"));
+            g2.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var r2 = g2.AddComponent<MeshRenderer>(); r2.sharedMaterial = matB;
+
+            GraphicsSettings.useScriptableRenderPipelineBatching = true;
+            GraphicsSettings.defaultRenderPipeline = Track(ScriptableObject.CreateInstance<DummyPipelineAsset>());
+            var data = new CullingData { Camera = cam };
+            data.Visible.Add(r1);
+            data.Visible.Add(r2);
+
+            using var draws = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Draw Calls Count");
+            using var setPasses = ProfilerRecorder.StartNew(ProfilerCategory.Render, "SetPass Calls Count");
+            ProfilerCore.EndFrame();
+
+            var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam) { criteria = SortingCriteria.CommonOpaque })
+            {
+                overrideShader = overrideShader,
+                overrideShaderPassIndex = 0,
+            };
+            var filtering = new FilteringSettings(RenderQueueRange.opaque);
+            GfxStream.Flush();
+            FrameBuilder.DrawRendererList(data, drawing, filtering, new List<ShaderTagId> { new ShaderTagId("UniversalForward") });
+            ProfilerCore.EndFrame();
+
+            // With overrideShader set, DrawRendererList must not merge SetPass across distinct
+            // materials using the original shader's pass key.
+            Assert.Equal(2, draws.LastValue);
+            Assert.Equal(2, setPasses.LastValue);
+        }
+
+        [Fact]
+        public void GfxStream_Camera_BreaksSrpBatchOnPipelineFlagsChange()
+        {
+            using var draws = ProfilerRecorder.StartNew(ProfilerCategory.Render, "Draw Calls Count");
+            using var setPasses = ProfilerRecorder.StartNew(ProfilerCategory.Render, "SetPass Calls Count");
+            ProfilerCore.EndFrame();
+
+            var view = Matrix4x4.identity;
+            var proj = Matrix4x4.identity;
+            GfxStream.Camera(view, proj, flags: 0u);
+            RenderStats.BreakSrpBatch();
+
+            // Control: unchanged camera pipeline flags preserve the SRP SetPass batch.
+            RenderStats.NextDrawSrpKey(0xCAFEBABEUL);
+            RenderStats.Draw(10, 0);
+            GfxStream.Camera(view, proj, flags: 0u);
+            RenderStats.NextDrawSrpKey(0xCAFEBABEUL);
+            RenderStats.Draw(20, 0);
+            ProfilerCore.EndFrame();
+            Assert.Equal(2, draws.LastValue);
+            Assert.Equal(1, setPasses.LastValue);
+
+            // Flipping CameraInvertCulling breaks the SRP SetPass batch.
+            RenderStats.NextDrawSrpKey(0xCAFEBABEUL);
+            RenderStats.Draw(10, 0);
+            GfxStream.Camera(view, proj, flags: GfxStream.CameraInvertCulling);
+            RenderStats.NextDrawSrpKey(0xCAFEBABEUL);
+            RenderStats.Draw(20, 0);
+            ProfilerCore.EndFrame();
+            Assert.Equal(2, draws.LastValue);
+            Assert.Equal(2, setPasses.LastValue);
+
+            // Restore camera flags.
+            GfxStream.Camera(view, proj, flags: 0u);
+        }
+
+        [Fact]
+        public void SyncDynamicRenderers_SeparatesPreparedMask_AndInvalidatesOnDynamicMutations()
+        {
+            Assert.True(RenderWorldNative.HasNative);
+            const int layerA = 20;
+            const int layerB = 21;
+            uint maskA = 1u << layerA;
+            uint maskB = 1u << layerB;
+
+            var mesh = MakeQuadMesh();
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/DynSync\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var mat = Track(new Material(shader) { renderQueue = 2000 });
+
+            // Layer A: LineRenderer (dynamic bounds without transform changes).
+            var lineGo = Track(new GameObject("DynLine") { layer = layerA });
+            var lr = lineGo.AddComponent<LineRenderer>();
+            lr.sharedMaterial = mat;
+            lr.useWorldSpace = true;
+            lr.positionCount = 2;
+            lr.SetPosition(0, Vector3.zero);
+            lr.SetPosition(1, new Vector3(0f, 0f, 4f));
+
+            // Layer B: ParticleSystemRenderer where PrepareCullingBounds sets ps.m_HasBounds = true.
+            var psPrepareGo = Track(new GameObject("DynPsPrepare") { layer = layerB });
+            var psPrepare = psPrepareGo.AddComponent<ParticleSystem>();
+            var psrPrepare = psPrepareGo.GetComponent<ParticleSystemRenderer>();
+            psrPrepare.sharedMaterial = mat;
+            psPrepare.SetParticles(new[]
+            {
+                new ParticleSystem.Particle
+                {
+                    position = new Vector3(0f, 0f, 0f),
+                    startSize = 1f,
+                    remainingLifetime = 5f,
+                    startLifetime = 5f,
+                },
+            }, 1);
+            Assert.False(psrPrepare.CachedCullingBoundsCoverDraw);
+
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                // 1. Call 1: prepare layerA only -> psrPrepare on layerB has not been prepared.
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(lr, out var lineWb1));
+                Assert.Equal(2f, lineWb1.center.z, 3);
+                Assert.False(psrPrepare.CachedCullingBoundsCoverDraw);
+
+                // 2. Call 2: widen mask to layerA|layerB with prepare:false -> must NOT mark layerB as prepared.
+                RenderWorldNative.SyncDynamicRenderers(maskA | maskB, useCullingBounds: false, prepare: false);
+                Assert.False(psrPrepare.CachedCullingBoundsCoverDraw);
+
+                // 3. Call 3: call with layerA|layerB and prepare:true -> MUST prepare layerB now.
+                RenderWorldNative.SyncDynamicRenderers(maskA | maskB, useCullingBounds: false, prepare: true);
+                Assert.True(psrPrepare.CachedCullingBoundsCoverDraw);
+                Assert.True(psrPrepare.m_LastNativeTrustsBounds);
+
+                // 4. Same-frame LineRenderer mutation without Transform move must invalidate memoization.
+                lr.SetPosition(1, new Vector3(0f, 0f, 20f));
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(lr, out var lineWb2));
+                Assert.Equal(10f, lineWb2.center.z, 3);
+
+                // 5. Same-frame SkinnedMeshRenderer.localBounds mutation must invalidate memoization.
+                var smrGo = Track(new GameObject("DynSmr") { layer = layerB });
+                var smr = smrGo.AddComponent<SkinnedMeshRenderer>();
+                smr.sharedMaterial = mat;
+                smr.sharedMesh = mesh;
+                smr.updateWhenOffscreen = false;
+                RenderWorldNative.SyncDynamicRenderers(maskB, useCullingBounds: false, prepare: true);
+                smr.localBounds = new Bounds(new Vector3(5f, 0f, 0f), new Vector3(2f, 2f, 2f));
+                RenderWorldNative.SyncDynamicRenderers(maskB, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(smr, out var smrWb));
+                Assert.Equal(5f, smrWb.center.x, 3);
+
+                // 6. Same-frame Mesh.bounds mutation on a dynamic RectTransform-hosted MeshRenderer
+                //    and on a SkinnedMeshRenderer mesh (m_UsedByMeshFilter == false).
+                var rectGo = Track(new GameObject("DynRectMesh", typeof(RectTransform)) { layer = layerB });
+                var rectMesh = MakeQuadMesh();
+                rectGo.AddComponent<MeshFilter>().sharedMesh = rectMesh;
+                var rectMr = rectGo.AddComponent<MeshRenderer>();
+                rectMr.sharedMaterial = mat;
+                Assert.True(rectMr.m_NativeDynamicBounds);
+                RenderWorldNative.SyncDynamicRenderers(maskB, useCullingBounds: false, prepare: true);
+                rectMesh.bounds = new Bounds(new Vector3(8f, 0f, 0f), new Vector3(2f, 2f, 2f));
+                RenderWorldNative.SyncDynamicRenderers(maskB, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(rectMr, out var rectWb));
+                Assert.Equal(8f, rectWb.center.x, 3);
+
+                // 7. Same-frame BillboardRenderer.billboard mutation must invalidate memoization.
+                var bbGo = Track(new GameObject("DynBillboard") { layer = layerA });
+                var bb = bbGo.AddComponent<BillboardRenderer>();
+                var bbAsset1 = Track(new BillboardAsset { width = 2f, height = 4f, bottom = 0f });
+                var bbAsset2 = Track(new BillboardAsset { width = 10f, height = 20f, bottom = 0f });
+                bb.billboard = bbAsset1;
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(bb, out var bbWb1));
+                Assert.Equal(2f, bbWb1.center.y, 3);
+                bb.billboard = bbAsset2;
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(bb, out var bbWb2));
+                Assert.Equal(10f, bbWb2.center.y, 3);
+
+                // 8. Same-frame ParticleSystem.SetParticles mutation must invalidate memoization.
+                var psGo = Track(new GameObject("DynParticles") { layer = layerA });
+                var ps = psGo.AddComponent<ParticleSystem>();
+                var psr = psGo.GetComponent<ParticleSystemRenderer>();
+                psr.sharedMaterial = mat;
+                var main = ps.main;
+                main.simulationSpace = ParticleSystemSimulationSpace.World;
+                ps.SetParticles(new[]
+                {
+                    new ParticleSystem.Particle
+                    {
+                        position = new Vector3(0f, 0f, 0f),
+                        startSize = 1f,
+                        remainingLifetime = 5f,
+                        startLifetime = 5f,
+                    },
+                }, 1);
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(psr, out var psWb1));
+                ps.SetParticles(new[]
+                {
+                    new ParticleSystem.Particle
+                    {
+                        position = new Vector3(0f, 30f, 0f),
+                        startSize = 1f,
+                        remainingLifetime = 5f,
+                        startLifetime = 5f,
+                    },
+                }, 1);
+                RenderWorldNative.SyncDynamicRenderers(maskA, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(psr, out var psWb2));
+                Assert.True(psWb2.center.y > psWb1.center.y + 20f);
+            }
+
+            // 9. Control under unmeasured release: Mesh.bounds mutation on a SkinnedMeshRenderer
+            //    whose mesh is NOT attached to any MeshFilter (m_UsedByMeshFilter == false).
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var unmeasuredMesh = MakeQuadMesh();
+                var unmeasuredSmrGo = Track(new GameObject("DynSmrUnmeasured") { layer = layerB });
+                var unmeasuredSmr = unmeasuredSmrGo.AddComponent<SkinnedMeshRenderer>();
+                unmeasuredSmr.sharedMaterial = mat;
+                unmeasuredSmr.sharedMesh = unmeasuredMesh;
+                RenderWorldNative.SyncDynamicRenderers(maskB, useCullingBounds: false, prepare: true);
+                unmeasuredMesh.bounds = new Bounds(new Vector3(-7f, 0f, 0f), new Vector3(2f, 2f, 2f));
+                RenderWorldNative.SyncDynamicRenderers(maskB, useCullingBounds: false, prepare: true);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(unmeasuredSmr, out var unmeasuredWb));
+                Assert.Equal(-7f, unmeasuredWb.center.x, 3);
+            }
+        }
     }
 }

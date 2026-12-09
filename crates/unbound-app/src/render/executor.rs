@@ -8449,6 +8449,16 @@ impl UnityRenderer {
                         let fast = m
                             .fast_texture_bgs
                             .get(&(id, override_hash))
+                            .filter(|f| {
+                                f.space == space
+                                    && f.main_override == draw.main_texture
+                                    && f.global_textures_revision == self.global_textures_revision
+                                    && f.texture_group_epoch == self.texture_group_epoch
+                                    && (!f.any_render_target
+                                        || f.target_generation == self.target_generation)
+                                    && f.override_textures.is_empty()
+                                    && f.pending_batch == self.batch_id
+                            })
                             .map(|f| (f.any_render_target, f.bound_handles.clone()));
                         (any_global, fast)
                     })
@@ -8463,13 +8473,22 @@ impl UnityRenderer {
                     && self
                         .textures
                         .get(&main_plain)
-                        .is_some_and(|t| t.render_target);
+                        .is_some_and(|t| t.render_target || t.depth_only);
                 let any_render_target =
                     main_is_rt || fast_tex_info.as_ref().map_or(true, |(is_rt, _)| *is_rt);
                 let fast_buf_handles = if buffers_bg.is_some() {
-                    self.fast_buffer_bgs
-                        .get(&id)
-                        .map(|f| f.bound_handles.clone())
+                    if !mat_has_buffer_props {
+                        self.fast_buffer_bgs
+                            .get(&id)
+                            .filter(|f| {
+                                f.global_buffers_revision == self.global_buffers_revision
+                                    && f.buffer_group_epoch == self.buffer_group_epoch
+                                    && f.pending_batch == self.batch_id
+                            })
+                            .map(|f| f.bound_handles.clone())
+                    } else {
+                        None
+                    }
                 } else {
                     Some(Vec::new())
                 };
@@ -14125,5 +14144,396 @@ Shader "Tests/SrpCacheSolid" {
         tags_batch3.push(Command::PassTags(shd_tags3));
         renderer.execute(tags_batch3);
         assert_eq!(renderer.pass_tags_id, id_shd_1);
+    }
+
+    #[test]
+    fn srp_cache_invalidates_rt_and_ignores_stale_fast_texture_and_buffer_metadata() {
+        let _gpu = crate::render::gpu_test_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Ok(adapter) = crate::render::device::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            },
+        )) else {
+            return;
+        };
+        let Ok((device, queue)) = crate::render::device::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        ) else {
+            return;
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "unbound-srp-cache-rt-buf-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = DirGuard(tmp_dir.clone());
+        std::fs::write(
+            tmp_dir.join("SrpCacheGlobalTex.shader"),
+            r#"
+Shader "Tests/SrpCacheGlobalTex" {
+    Properties { _Color ("Color", Color) = (1,1,1,1) }
+    SubShader {
+        Pass {
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _TestGlobalTex;
+            SamplerState sampler_TestGlobalTex;
+            float4 _Color;
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.uv = v.uv; return o; }
+            float4 frag(v2f i) : SV_Target { return _TestGlobalTex.Sample(sampler_TestGlobalTex, i.uv) * _Color; }
+            ENDHLSL
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_dir.join("SrpCacheBuf.shader"),
+            r#"
+Shader "Tests/SrpCacheBuf" {
+    Properties { _Color ("Color", Color) = (1,1,1,1) }
+    SubShader {
+        Pass {
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            StructuredBuffer<float4> _TestBuf;
+            float4 _Color;
+            struct appdata { float4 vertex : POSITION; };
+            struct v2f { float4 pos : SV_POSITION; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; return o; }
+            float4 frag(v2f i) : SV_Target { return _TestBuf[0] * _Color; }
+            ENDHLSL
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir]));
+        let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+            unity_version: 600000,
+            device: unbound_compat::GraphicsDevice::Vulkan,
+            ..Default::default()
+        }));
+        let presented = Arc::new(Mutex::new(None));
+        let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+        let mut renderer = UnityRenderer::new(
+            adapter,
+            device,
+            queue,
+            resolver,
+            compiled,
+            presented,
+            conventions,
+            false,
+            None,
+        );
+
+        let mesh_h = 9401u64;
+        let mat_tex = 9501u64;
+        let mat_buf_global = 9502u64;
+        let mat_buf_local = 9503u64;
+        let rt_1 = 9601u64;
+        let rt_2 = 9602u64;
+        let buf_1 = 9701u64;
+        let buf_2 = 9702u64;
+
+        let v3 = |x, y, z| unbound_runtime::render_protocol::Vector3 { x, y, z };
+        let v4 = |x, y| unbound_runtime::render_protocol::Vector4 {
+            x,
+            y,
+            z: 0.0,
+            w: 0.0,
+        };
+        renderer.apply(Upload::UploadMesh(
+            mesh_h,
+            owned::Mesh {
+                positions: vec![v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)],
+                normals: vec![v3(0.0, 0.0, 1.0); 3],
+                tangents: Vec::new(),
+                colors: Vec::new(),
+                uv: [
+                    vec![v4(0.0, 0.0), v4(1.0, 0.0), v4(0.0, 1.0)],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ],
+                indices: vec![0, 1, 2],
+                submeshes: vec![unbound_runtime::render_protocol::SubMeshPacket {
+                    index_start: 0,
+                    index_count: 3,
+                    topology: 0,
+                    base_vertex: 0,
+                }],
+            },
+        ));
+        renderer.apply(Upload::UpdateMaterial(
+            mat_tex,
+            owned::Material {
+                shader: "Tests/SrpCacheGlobalTex".into(),
+                ..Default::default()
+            },
+        ));
+        renderer.apply(Upload::UpdateMaterial(
+            mat_buf_global,
+            owned::Material {
+                shader: "Tests/SrpCacheBuf".into(),
+                ..Default::default()
+            },
+        ));
+        renderer.apply(Upload::UpdateMaterial(
+            mat_buf_local,
+            owned::Material {
+                shader: "Tests/SrpCacheBuf".into(),
+                properties: vec![("_TestBuf".to_string(), owned::PropertyValue::Buffer(buf_2))],
+                ..Default::default()
+            },
+        ));
+        for rt_h in [rt_1, rt_2] {
+            renderer.apply(Upload::UploadTexture(
+                rt_h,
+                owned::Texture {
+                    width: 16,
+                    height: 16,
+                    format: 0,
+                    mip_count: 1,
+                    data: Vec::new(),
+                    filter_mode: 1,
+                    wrap_u: 1,
+                    wrap_v: 1,
+                    wrap_w: 1,
+                    aniso_level: 1,
+                    render_target: true,
+                    random_write: false,
+                    auto_generate_mips: false,
+                    defer_mips: false,
+                    retain_resolve: false,
+                    bind_ms: false,
+                    depth_compare: None,
+                    samples: 1,
+                    depth_bits: 0,
+                    layers: 1,
+                    dimension: 2,
+                    logical: None,
+                    screen_order: false,
+                    blue_first: false,
+                    packed: 0,
+                },
+            ));
+        }
+
+        let make_draw = |mat_h: u64| {
+            Command::Draw(commands::Draw {
+                mesh: mesh_h,
+                submesh: 0,
+                material: mat_h,
+                pass: 0,
+                model: IDENTITY,
+                color: [1.0; 4],
+                main_texture: 0,
+                clip: None,
+                raw_winding: false,
+                flip_winding: false,
+                tint: commands::DrawTint::None,
+                properties: commands::ArenaRange::EMPTY,
+            })
+        };
+
+        // 1. Create buffers and draw mat_tex while _TestGlobalTex is unbound (handle 0).
+        //    This seeds fast_texture_bgs with any_render_target = false.
+        let mut b1 = CommandBatch::new();
+        b1.push(Command::BeginFrame {
+            screen_width: 16,
+            screen_height: 16,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        b1.push(Command::SrpBatching(true));
+        for buf_h in [buf_1, buf_2] {
+            b1.push(Command::CreateBuffer {
+                handle: buf_h,
+                size: 16,
+                usage: commands::buffer::STRUCTURED,
+            });
+            let data = b1.push_bytes(&[0u8; 16]);
+            b1.push(Command::BufferData {
+                handle: buf_h,
+                offset: 0,
+                data,
+            });
+        }
+        b1.push(Command::SetTarget {
+            color: rt_2,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        b1.push(Command::Viewport([0.0, 0.0, 1.0, 1.0]));
+        b1.push(make_draw(mat_tex));
+        b1.push(Command::EndFrame);
+        renderer.execute(b1);
+
+        let c1 = renderer
+            .materials
+            .get(&mat_tex)
+            .and_then(|m| m.srp_cache[0].as_deref())
+            .expect("mat_tex should populate srp_cache on default texture");
+        assert!(!c1.any_render_target);
+        assert!(c1.can_cross_batch);
+
+        // 2. Bind render target rt_1 to _TestGlobalTex and draw mat_tex again into rt_2.
+        //    SrpMaterialCache must NOT inherit stale any_render_target=false from fast_texture_bgs.
+        let mut b2 = CommandBatch::new();
+        b2.push(Command::BeginFrame {
+            screen_width: 16,
+            screen_height: 16,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        b2.push(Command::SrpBatching(true));
+        b2.push(Command::Global(
+            PropName::from("_TestGlobalTex"),
+            owned::PropertyValue::Texture {
+                handle: rt_1,
+                st: [1.0, 1.0, 0.0, 0.0],
+            },
+        ));
+        b2.push(Command::SetTarget {
+            color: rt_2,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        b2.push(Command::Viewport([0.0, 0.0, 1.0, 1.0]));
+        b2.push(make_draw(mat_tex));
+        b2.push(Command::EndFrame);
+        renderer.execute(b2);
+
+        let c2 = renderer
+            .materials
+            .get(&mat_tex)
+            .and_then(|m| m.srp_cache[0].as_deref())
+            .expect("mat_tex should update srp_cache when sampling rt_1");
+        assert!(
+            c2.any_render_target,
+            "sampling a render target must mark srp_cache.any_render_target = true"
+        );
+        let gen_before = c2.target_generation;
+
+        // 3. Render into rt_1 (bumping target_generation), then redraw mat_tex into rt_2.
+        //    The cache entry must miss on target_generation mismatch and refresh its target_generation.
+        let mut b3 = CommandBatch::new();
+        b3.push(Command::BeginFrame {
+            screen_width: 16,
+            screen_height: 16,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        b3.push(Command::SrpBatching(true));
+        b3.push(Command::SetTarget {
+            color: rt_1,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        b3.push(Command::Clear {
+            flags: 1,
+            color: [0.2, 0.4, 0.6, 1.0],
+            depth: 1.0,
+            stencil: 0,
+        });
+        b3.push(Command::SetTarget {
+            color: rt_2,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        b3.push(Command::Viewport([0.0, 0.0, 1.0, 1.0]));
+        b3.push(make_draw(mat_tex));
+        b3.push(Command::EndFrame);
+        renderer.execute(b3);
+
+        let c3 = renderer
+            .materials
+            .get(&mat_tex)
+            .and_then(|m| m.srp_cache[0].as_deref())
+            .expect("mat_tex should retain srp_cache after rt_1 update");
+        assert!(c3.any_render_target);
+        assert!(
+            c3.target_generation > gen_before,
+            "target_generation must advance and invalidate/refresh the RT-sampling srp_cache entry"
+        );
+
+        // 4. Buffer metadata control: mat_buf_global seeds fast_buffer_bgs with [buf_1].
+        //    mat_buf_local has its own material buffer property (buf_2) and must NOT inherit
+        //    mat_buf_global's fast_buffer_bgs entry or set can_cross_batch = true.
+        let mut b4 = CommandBatch::new();
+        b4.push(Command::BeginFrame {
+            screen_width: 16,
+            screen_height: 16,
+            color_space: 0,
+            fixed_game_view: false,
+        });
+        b4.push(Command::SrpBatching(true));
+        b4.push(Command::Global(
+            PropName::from("_TestBuf"),
+            owned::PropertyValue::Buffer(buf_1),
+        ));
+        b4.push(Command::SetTarget {
+            color: rt_2,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        b4.push(Command::Viewport([0.0, 0.0, 1.0, 1.0]));
+        b4.push(make_draw(mat_buf_global));
+        b4.push(make_draw(mat_buf_local));
+        b4.push(Command::EndFrame);
+        renderer.execute(b4);
+
+        let cg = renderer
+            .materials
+            .get(&mat_buf_global)
+            .and_then(|m| m.srp_cache[0].as_deref())
+            .expect("mat_buf_global should cache");
+        assert!(cg.can_cross_batch);
+        assert_eq!(&*cg.bound_buffer_handles, &[buf_1]);
+
+        let cl = renderer
+            .materials
+            .get(&mat_buf_local)
+            .and_then(|m| m.srp_cache[0].as_deref())
+            .expect("mat_buf_local should cache");
+        assert!(
+            !cl.can_cross_batch,
+            "material with its own buffer property must not inherit global fast_buffer_bgs for cross-batch reuse"
+        );
+        assert!(cl.bound_buffer_handles.is_empty());
     }
 }

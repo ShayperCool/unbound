@@ -1518,7 +1518,7 @@ namespace UnityEngine
             if (changed)
             {
                 RecordProfilerPassToggle(passName, enabled);
-                ObjectDispatch.Changed(this);
+                MarkChanged();
             }
         }
 

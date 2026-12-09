@@ -80,11 +80,17 @@ namespace UnityEngine
         /// <summary>Attached, undestroyed TextMeshes: renderers skip the lookup while there are none.</summary>
         static int s_Live;
 
-        static TextMesh() => Font.textureRebuilt += _ => s_FontRebuilds++;
+        static TextMesh() => Font.textureRebuilt += _ => { s_FontRebuilds++; Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync(); };
 
         public TextMesh() { }
 
-        public string text { get => m_Text; set { m_Text = value; m_Dirty = true; } }
+        void MarkDirty()
+        {
+            m_Dirty = true;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+        }
+
+        public string text { get => m_Text; set { m_Text = value; MarkDirty(); } }
 
         /// <summary>The font; without one (or set to null) the built-in LegacyRuntime.ttf.</summary>
         public Font font
@@ -93,12 +99,12 @@ namespace UnityEngine
             set
             {
                 m_Font = value;
-                m_Dirty = true;
+                MarkDirty();
             }
         }
 
-        public int fontSize { get => m_FontSize; set { m_FontSize = value; m_Dirty = true; } }
-        public FontStyle fontStyle { get => m_FontStyle; set { m_FontStyle = value; m_Dirty = true; } }
+        public int fontSize { get => m_FontSize; set { m_FontSize = value; MarkDirty(); } }
+        public FontStyle fontStyle { get => m_FontStyle; set { m_FontStyle = value; MarkDirty(); } }
 
         /// <summary>Each layout of a font that is not dynamic with a size or style override warns
         /// (measured: once per generation, none for setting the properties alone;
@@ -108,14 +114,14 @@ namespace UnityEngine
             if (Compat.AssetCloneResourcesMeasured && !font.dynamic && (m_FontSize != 0 || m_FontStyle != FontStyle.Normal))
                 Debug.LogWarning("Font size and style overrides are only supported for dynamic fonts.");
         }
-        public float offsetZ { get => m_OffsetZ; set { m_OffsetZ = value; m_Dirty = true; } }
-        public TextAlignment alignment { get => m_Alignment; set { m_Alignment = value; m_Dirty = true; } }
-        public TextAnchor anchor { get => m_Anchor; set { m_Anchor = value; m_Dirty = true; } }
-        public float characterSize { get => m_CharacterSize; set { m_CharacterSize = value; m_Dirty = true; } }
-        public float lineSpacing { get => m_LineSpacing; set { m_LineSpacing = value; m_Dirty = true; } }
-        public float tabSize { get => m_TabSize; set { m_TabSize = value; m_Dirty = true; } }
-        public bool richText { get => m_RichText; set { m_RichText = value; m_Dirty = true; } }
-        public Color color { get => m_Color; set { m_Color = value; m_Dirty = true; } }
+        public float offsetZ { get => m_OffsetZ; set { m_OffsetZ = value; MarkDirty(); } }
+        public TextAlignment alignment { get => m_Alignment; set { m_Alignment = value; MarkDirty(); } }
+        public TextAnchor anchor { get => m_Anchor; set { m_Anchor = value; MarkDirty(); } }
+        public float characterSize { get => m_CharacterSize; set { m_CharacterSize = value; MarkDirty(); } }
+        public float lineSpacing { get => m_LineSpacing; set { m_LineSpacing = value; MarkDirty(); } }
+        public float tabSize { get => m_TabSize; set { m_TabSize = value; MarkDirty(); } }
+        public bool richText { get => m_RichText; set { m_RichText = value; MarkDirty(); } }
+        public Color color { get => m_Color; set { m_Color = value; MarkDirty(); } }
 
         /// <summary>The TextMesh of a renderer's GameObject, or null (no lookup while none exists).</summary>
         internal static TextMesh Of(GameObject go)

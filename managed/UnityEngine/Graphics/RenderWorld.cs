@@ -287,9 +287,9 @@ namespace Unbound.Runtime
         static int s_SyncedDynamicEpoch = -1;
         static int s_SyncedDynamicFrame = int.MinValue;
         static ulong s_SyncedTransformEpoch;
-        static uint s_SyncedDynamicMask;
+        static uint s_SyncedPreparedMask;
+        static uint s_SyncedAnyMask;
         static bool s_SyncedUseCullingBounds;
-        static bool s_SyncedPrepare;
         static bool s_InSyncDynamicRenderers;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -383,6 +383,8 @@ namespace Unbound.Runtime
             s_LastMeshBoundsRevision = -1;
             s_DynamicSyncEpoch++;
             s_SyncedDynamicEpoch = -1;
+            s_SyncedPreparedMask = 0;
+            s_SyncedAnyMask = 0;
             RenderRegistry.Renderers.MarkNativeDesynced();
             for (int i = 0; i < LODGroup.s_Live.Count; i++)
                 LODGroup.s_Live[i].m_NativeLodSlot = -1;
@@ -548,6 +550,7 @@ namespace Unbound.Runtime
                 }
                 s_DynamicRenderers.RemoveAt(last);
                 renderer.m_DynamicListIndex = -1;
+                s_DynamicSyncEpoch++;
             }
             int meshIdx = renderer.m_MeshListIndex;
             if (meshIdx >= 0)
@@ -876,6 +879,7 @@ namespace Unbound.Runtime
             int rev = Mesh.s_BoundsRevision;
             if (rev == s_LastMeshBoundsRevision) return;
             s_LastMeshBoundsRevision = rev;
+            s_DynamicSyncEpoch++;
             for (int i = 0; i < s_MeshBoundRenderers.Count; i++)
             {
                 if (s_MeshBoundRenderers[i] is not MeshRenderer mr || mr.m_Destroyed || mr.HasWorldBoundsOverride || mr.LocalBoundsOverride.HasValue) continue;
@@ -899,19 +903,18 @@ namespace Unbound.Runtime
             if (s_DynamicRenderers.Count == 0 || cullingMask == 0) return;
 
             int frame = Time.frameCount;
+            int epochBefore = s_DynamicSyncEpoch;
             ulong tEpoch = s_TransformEpochPtr != null ? *s_TransformEpochPtr : 0UL;
-            uint maskToSync = cullingMask;
-            bool canReuse = s_TransformEpochPtr != null
-                && s_SyncedDynamicEpoch == s_DynamicSyncEpoch
+            bool sameSnapshot = s_TransformEpochPtr != null
+                && s_SyncedDynamicEpoch == epochBefore
                 && s_SyncedDynamicFrame == frame
                 && s_SyncedTransformEpoch == tEpoch
-                && s_SyncedUseCullingBounds == useCullingBounds
-                && (!prepare || s_SyncedPrepare);
-            if (canReuse)
-            {
-                maskToSync = cullingMask & ~s_SyncedDynamicMask;
-                if (maskToSync == 0) return;
-            }
+                && s_SyncedUseCullingBounds == useCullingBounds;
+            uint alreadySynced = sameSnapshot
+                ? (prepare ? s_SyncedPreparedMask : s_SyncedAnyMask)
+                : 0u;
+            uint maskToSync = cullingMask & ~alreadySynced;
+            if (sameSnapshot && maskToSync == 0) return;
 
             s_InSyncDynamicRenderers = true;
             try
@@ -940,18 +943,28 @@ namespace Unbound.Runtime
             {
                 s_InSyncDynamicRenderers = false;
             }
-            if (canReuse)
+            if (s_TransformEpochPtr != null && s_DynamicSyncEpoch == epochBefore && *s_TransformEpochPtr == tEpoch)
             {
-                s_SyncedDynamicMask |= cullingMask;
+                if (sameSnapshot)
+                {
+                    s_SyncedAnyMask |= cullingMask;
+                    if (prepare) s_SyncedPreparedMask |= cullingMask;
+                }
+                else
+                {
+                    s_SyncedDynamicEpoch = epochBefore;
+                    s_SyncedDynamicFrame = frame;
+                    s_SyncedTransformEpoch = tEpoch;
+                    s_SyncedUseCullingBounds = useCullingBounds;
+                    s_SyncedAnyMask = cullingMask;
+                    s_SyncedPreparedMask = prepare ? cullingMask : 0u;
+                }
             }
             else
             {
-                s_SyncedDynamicEpoch = s_DynamicSyncEpoch;
-                s_SyncedDynamicFrame = frame;
-                s_SyncedTransformEpoch = tEpoch;
-                s_SyncedDynamicMask = cullingMask;
-                s_SyncedUseCullingBounds = useCullingBounds;
-                s_SyncedPrepare = prepare;
+                s_SyncedDynamicEpoch = -1;
+                s_SyncedPreparedMask = 0;
+                s_SyncedAnyMask = 0;
             }
         }
 

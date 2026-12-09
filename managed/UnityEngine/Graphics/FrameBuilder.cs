@@ -1937,7 +1937,9 @@ namespace Unbound.Runtime
                 bool allowCoalescing = !motion && overrideShader == null;
                 bool allowAutoInstancing = allowCoalescing && drawing.enableInstancing;
                 bool hasBakedProbes = probes && LightProbes.CurrentRenderSet.Positions.Length > 0;
-                bool srpBatcherSetPass = GraphicsSettings.useScriptableRenderPipelineBatching && GraphicsSettings.currentRenderPipeline != null;
+                bool srpBatcherSetPass = GraphicsSettings.useScriptableRenderPipelineBatching
+                    && GraphicsSettings.currentRenderPipeline != null
+                    && overrideShader == null;
                 try
                 {
                     var emitItems = CollectionsMarshal.AsSpan(listItems);

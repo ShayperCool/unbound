@@ -717,7 +717,7 @@ namespace UnityEngine
             if (s_Assets.Count > 0)
             {
                 s_WindEpoch = unchecked(++s_WindEpoch == 0 ? 1 : s_WindEpoch);
-                GfxStream.InvalidateLastDrawProps();
+                GfxStream.InvalidateDrawPropertyReuse();
             }
         }
 

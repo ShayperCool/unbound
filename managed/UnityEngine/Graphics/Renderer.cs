@@ -618,6 +618,10 @@ namespace UnityEngine
                     var lb = GetLocalBounds();
                     RenderWorldNative.UpdateRendererLocalBounds(this, in lb);
                 }
+                else
+                {
+                    RenderWorldNative.InvalidateDynamicSync();
+                }
             }
         }
 
@@ -668,6 +672,10 @@ namespace UnityEngine
                 else if (!m_NativeDynamicBounds)
                 {
                     RenderWorldNative.UpdateRendererLocalBounds(this, in value);
+                }
+                else
+                {
+                    RenderWorldNative.InvalidateDynamicSync();
                 }
             }
         }

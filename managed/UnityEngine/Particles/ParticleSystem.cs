@@ -831,6 +831,7 @@ namespace UnityEngine
             // trail, also a fading one: it does not fade (6000.0.71f1, tests/projects/particletrails
             // pp/setparticles and pp/killlife, whatever dieWithParticles).
             FreeUnheldTrails();
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         /// <summary>What leaving the buffer means for a dead slot: SetParticles just drops it; a death in a step ends its trail (or leaves it to fade), and can fire
@@ -857,6 +858,7 @@ namespace UnityEngine
             m_ParticleStateVersion++;
             ClearTrails();
             DisableModuleLights();
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         SlotMark[] SlotMarks(int count)

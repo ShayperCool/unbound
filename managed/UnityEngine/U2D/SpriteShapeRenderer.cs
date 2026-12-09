@@ -142,7 +142,11 @@ namespace UnityEngine.U2D
 
         internal override Bounds GetLocalBounds() => m_LocalAABB;
 
-        public void SetLocalAABB(Bounds bounds) => m_LocalAABB = bounds;
+        public void SetLocalAABB(Bounds bounds)
+        {
+            m_LocalAABB = bounds;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+        }
 
         internal Bounds GetLocalAABB() => m_LocalAABB;
 
@@ -302,6 +306,7 @@ namespace UnityEngine.U2D
             m_ShapeTexture = shapeParams.fillTexture;
             m_Sprites = sprites != null ? (Sprite[])sprites.Clone() : Array.Empty<Sprite>();
             m_PreparedVersion++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         void CompletePending()

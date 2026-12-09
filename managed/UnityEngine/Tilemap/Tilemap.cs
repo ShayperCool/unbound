@@ -182,6 +182,7 @@ namespace UnityEngine.Tilemaps
             {
                 m_Origin = value;
                 m_RenderVersion++;
+                Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
             }
         }
 
@@ -192,6 +193,7 @@ namespace UnityEngine.Tilemaps
             {
                 m_Size = value;
                 m_RenderVersion++;
+                Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
             }
         }
 
@@ -589,6 +591,7 @@ namespace UnityEngine.Tilemaps
             m_Size = max - min;
             m_LocalZMin = Math.Min(m_LocalZMin, min.z);
             m_LocalZMax = Math.Max(m_LocalZMax, max.z);
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         void ShapeChanged(Vector3Int position)
@@ -1148,6 +1151,7 @@ namespace UnityEngine.Tilemaps
             else m_Size = Vector3Int.Max(Vector3Int.zero, m_Size - delta);
             m_RenderVersion++;
             m_ShapeVersion++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
             foreach (var p in m_Cells.Keys) m_ShapeChanges.Add(p);
         }
 
@@ -1168,6 +1172,7 @@ namespace UnityEngine.Tilemaps
             m_LocalZMax = 1;
             m_RenderVersion++;
             m_ShapeVersion++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
             foreach (var p in changed) m_ShapeChanges.Add(p);
             SendChanges(changed);
         }
@@ -1220,6 +1225,7 @@ namespace UnityEngine.Tilemaps
                 m_PreviewSize = m_Size;
             }
             m_RenderVersion++;
+            Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
         // ------------------------------------------------------------------ editor preview

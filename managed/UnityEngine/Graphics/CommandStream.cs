@@ -104,6 +104,10 @@ namespace Unbound.Runtime
         /// <summary>Explicit camera [near, far] clip planes follow the flags (NativeApi 111).</summary>
         internal const uint CameraClipPlanes = 512;
 
+        /// <summary>Camera flags that alter GPU pipeline raster/cull state in the executor.</summary>
+        const uint CameraPipelineStateMask = CameraOverlay | CameraInvertCulling | CameraWireframe | CameraPointMode;
+        static uint s_EmittedCameraPipelineFlags;
+
         /// <summary>GL's invertCulling, wireframe and sRGBWrite as camera flags: they apply to every
         /// camera setup and matrix change until changed.</summary>
         static uint s_GlFlags;
@@ -493,7 +497,6 @@ namespace Unbound.Runtime
 
         static Dictionary<int, object> s_LastDrawProps;
         static int s_LastDrawPropsCount;
-        internal static void InvalidateLastDrawProps() => s_LastDrawProps = null;
 
         static void Reserve(int bytes)
         {
@@ -1016,7 +1019,14 @@ namespace Unbound.Runtime
             uint wireFlags = (flags & ~CameraClipPlanes) | (hasClipPlanes ? CameraClipPlanes : 0u);
             // GL.invertCulling turns the camera's culling around (a camera that already inverts,
             // a cube face's, back again).
-            U32((wireFlags ^ (s_GlFlags & CameraInvertCulling)) | (s_GlFlags & ~CameraInvertCulling));
+            uint emittedFlags = (wireFlags ^ (s_GlFlags & CameraInvertCulling)) | (s_GlFlags & ~CameraInvertCulling);
+            uint pipelineFlags = emittedFlags & CameraPipelineStateMask;
+            if (pipelineFlags != s_EmittedCameraPipelineFlags)
+            {
+                s_EmittedCameraPipelineFlags = pipelineFlags;
+                Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
+            }
+            U32(emittedFlags);
             if (hasClipPlanes)
             {
                 F32(nearClip);
