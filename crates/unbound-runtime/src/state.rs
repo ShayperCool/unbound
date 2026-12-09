@@ -1222,8 +1222,8 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 key: String,
             }
             let r: Request = serde_json::from_str(request)?;
-            let generation = prefetch_scene_assets(s, &r.key)?;
-            Ok(json!({ "generation": generation }).to_string())
+            let (generation, guids) = prefetch_scene_assets(s, &r.key)?;
+            Ok(json!({ "generation": generation, "guids": guids }).to_string())
         }
         "scene-prefetch-clear" => {
             #[derive(Deserialize)]
@@ -3575,11 +3575,13 @@ fn prefetch_audio_clip(
 }
 
 /// Pure-native background prefetching of a scene's flattened YAML documents and transitively
-/// referenced textures, sprite atlas pages, large YAML assets, and audio clips.
-fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<u64> {
+/// referenced textures, sprite atlas pages, large YAML assets, and audio clips. Returns the
+/// prefetch generation id alongside a leaf-first ordered list of referenced asset GUIDs that the
+/// main thread can time-slice preload before scene activation.
+fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String>)> {
     use rayon::prelude::*;
     if key.starts_with("meta:") || key.starts_with("bundle:") || key.starts_with("raw:") {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let db = s.db();
     let Some(scene_file) = (if let Some(guid) = Guid::parse(key) {
@@ -3589,10 +3591,10 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<u64> {
     } else {
         db.by_path(key).map(|a| a.file.clone())
     }) else {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     };
     if !scene_file.exists() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let generation = s.scene_prefetch.lock().unwrap().begin_generation();
     let discovered = crate::scene_prefetch::discover_referenced_guids(&scene_file, |g| {
@@ -3606,17 +3608,37 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<u64> {
     let mut large_yaml_files = Vec::new();
     let mut seen_yaml = HashSet::new();
     seen_yaml.insert(scene_file.clone());
+    let mut preload_entries: Vec<(u8, String)> = Vec::new();
 
     for &guid in &discovered {
         let Some(asset) = db.by_guid(guid) else {
             continue;
         };
         let kind = asset_kind(&asset.path);
+        let is_scripted = effective_scripted_importer(s, Some(&asset.path), &asset.file).is_some();
+        if asset.file != scene_file && asset.file.is_file() {
+            let ext = path_extension(&asset.path);
+            let tier = if is_scripted {
+                Some(if ext == "shadersubgraph" { 1u8 } else { 2u8 })
+            } else {
+                match kind {
+                    "texture" | "audio" | "font" | "text" | "model" | "compute" | "video"
+                    | "raytrace" | "speedtree" => Some(0u8),
+                    "shader" => Some(1u8),
+                    "vfx" => Some(2u8),
+                    "uss" | "tss" | "uxml" => Some(3u8),
+                    "yaml" => Some(if ext == "mat" { 3u8 } else { 4u8 }),
+                    "prefab" => Some(5u8),
+                    _ => None,
+                }
+            };
+            if let Some(tier) = tier {
+                preload_entries.push((tier, format!("{guid}")));
+            }
+        }
         match kind {
             "texture" => {
-                if !loaded_textures.contains(&guid)
-                    && effective_scripted_importer(s, Some(&asset.path), &asset.file).is_none()
-                {
+                if !loaded_textures.contains(&guid) && !is_scripted {
                     let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
                     texture_assets.push((asset.file.clone(), meta));
                 }
@@ -3638,6 +3660,8 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<u64> {
             _ => {}
         }
     }
+    preload_entries.sort_by_key(|(tier, _)| *tier);
+    let preload_guids: Vec<String> = preload_entries.into_iter().map(|(_, g)| g).collect();
 
     let mut atlas_page_blobs = Vec::new();
     {
@@ -3763,7 +3787,7 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<u64> {
             tracing::warn!("cannot save the audio metadata cache after prefetch: {e:#}");
         }
     }
-    Ok(generation)
+    Ok((generation, preload_guids))
 }
 
 fn load_yaml_documents_cached(s: &RuntimeState, file: &Path) -> Result<Vec<u8>> {

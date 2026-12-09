@@ -45,8 +45,9 @@ namespace UnityEngine.SceneManagement
         {
             internal AsyncOperation Operation;
             internal SceneData Scene;
-            internal Action Work, PrepareWork;
+            internal Action Work, PrepareWork, Cleanup;
             internal Func<Task> StartBackgroundPrepare;
+            internal Func<double, Func<double>, float?> StepPreload;
             internal Task BackgroundTask;
             internal int Frame, ForcedFrame, ArmedFrame;
             internal Kind Kind;
@@ -86,7 +87,7 @@ namespace UnityEngine.SceneManagement
         }
 
         internal void Enqueue(AsyncOperation operation, SceneData scene, Action work, Kind kind, bool async, int frame,
-            Action prepare = null, Func<Task> startBackgroundPrepare = null)
+            Action prepare = null, Func<Task> startBackgroundPrepare = null, Func<double, Func<double>, float?> stepPreload = null, Action cleanup = null)
         {
             bool load = kind == Kind.Load;
             // An asset load's request comes bound with its own completion progress.
@@ -105,7 +106,9 @@ namespace UnityEngine.SceneManagement
                 }
             m_Requests.Add(new Request { Operation = operation, Scene = scene, Work = work, Kind = kind,
                 Frame = frame, Forced = forced, ForcedFrame = frame + 1, PrepareWork = prepare,
-                StartBackgroundPrepare = load ? startBackgroundPrepare : null, Started = LoaderIdle() });
+                StartBackgroundPrepare = load ? startBackgroundPrepare : null,
+                StepPreload = load && !forced ? stepPreload : null,
+                Cleanup = cleanup, Started = LoaderIdle() });
         }
 
         /// <summary>A request behind a LoadScene request is forced with it.</summary>
@@ -195,20 +198,21 @@ namespace UnityEngine.SceneManagement
             return taken;
         }
 
-        static bool TryPrepare(Request request)
+        bool TryPrepare(Request request)
         {
-            if (!request.Load || request.StartBackgroundPrepare == null)
+            if (!request.Load || (request.StartBackgroundPrepare == null && request.StepPreload == null))
             {
                 Prepare(request);
                 return true;
             }
             if (request.Forced)
             {
+                request.StepPreload = null;
                 WaitBackgroundTask(request);
                 Prepare(request);
                 return true;
             }
-            if (request.BackgroundTask == null)
+            if (request.StartBackgroundPrepare != null && request.BackgroundTask == null)
             {
                 request.Started = true;
                 try { request.BackgroundTask = request.StartBackgroundPrepare(); }
@@ -216,8 +220,6 @@ namespace UnityEngine.SceneManagement
                 {
                     Debug.LogException(e);
                     request.StartBackgroundPrepare = null;
-                    Prepare(request);
-                    return true;
                 }
                 if (request.BackgroundTask != null && !request.BackgroundTask.IsCompleted)
                     WaitIgnoringFault(request.BackgroundTask, BackgroundQuickWaitMs);
@@ -230,7 +232,34 @@ namespace UnityEngine.SceneManagement
                     : Math.Min(BackgroundProgressCap, current + .05f);
                 return false;
             }
-            WaitBackgroundTask(request);
+            if (request.BackgroundTask != null)
+            {
+                WaitBackgroundTask(request);
+                request.StartBackgroundPrepare = null;
+            }
+            if (request.StepPreload != null)
+            {
+                request.Started = true;
+                float? pendingProgress = null;
+                try
+                {
+                    int limit = LoadingLimitMilliseconds(Application.backgroundLoadingPriority);
+                    pendingProgress = request.StepPreload(limit, m_Clock);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogException(e);
+                    request.StepPreload = null;
+                }
+                if (pendingProgress.HasValue)
+                {
+                    float next = Math.Min(BackgroundProgressCap, pendingProgress.Value);
+                    if (next > request.Operation.ProgressInternal)
+                        request.Operation.ProgressInternal = next;
+                    return false;
+                }
+                request.StepPreload = null;
+            }
             Prepare(request);
             return true;
         }
@@ -352,9 +381,19 @@ namespace UnityEngine.SceneManagement
             catch (Exception e) { Debug.LogException(e); }
             finally
             {
+                InvokeCleanup(request);
                 try { request.Operation.Complete(); }
                 finally { m_Current = null; }
             }
+        }
+
+        static void InvokeCleanup(Request request)
+        {
+            var cleanup = request.Cleanup;
+            if (cleanup == null) return;
+            request.Cleanup = null;
+            try { cleanup(); }
+            catch (Exception e) { Debug.LogException(e); }
         }
 
         /// <summary>The main-thread time asynchronous integration may use per frame (Scripting API
@@ -371,6 +410,7 @@ namespace UnityEngine.SceneManagement
 
         internal void Clear()
         {
+            for (int i = 0; i < m_Requests.Count; i++) InvokeCleanup(m_Requests[i]);
             m_Requests.Clear();
             m_Generation++;
         }

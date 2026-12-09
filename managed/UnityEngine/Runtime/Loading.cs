@@ -1162,7 +1162,7 @@ namespace Unbound.Runtime
                 && !key.StartsWith("meta:", StringComparison.Ordinal)
                 && !key.StartsWith("raw:", StringComparison.Ordinal))
             {
-                prefetchGen = Native.PrefetchSceneAssets(key);
+                prefetchGen = Native.PrefetchSceneAssets(key).Generation;
             }
             try { LoadPrepared(scene, ReadDocuments(scene), beforeAwake); }
             finally
@@ -1649,6 +1649,8 @@ namespace Unbound.Runtime
 
         /// <summary>The loaded file of a GUID, without loading it (null: not loaded).</summary>
         internal static LoadedFile LoadedOrNull(string guid) => guid != null && s_Files.TryGetValue(guid, out var f) ? f : null;
+
+        internal static bool IsFileLoaded(string guid) => !string.IsNullOrEmpty(guid) && s_Files.ContainsKey(guid);
 
         internal static LoadedFile LoadFile(string guid)
         {

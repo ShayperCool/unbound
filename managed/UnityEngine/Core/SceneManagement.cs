@@ -599,6 +599,9 @@ namespace UnityEngine.SceneManagement
             var op = new AsyncOperation();
             List<YDocument> documents = null;
             ulong prefetchGen = 0;
+            string[] preloadGuids = null;
+            int preloadIndex = 0;
+            List<LoadedFile> pinnedAssets = null;
             int prefetchStarted = 0;
             int prefetchEpoch = System.Threading.Volatile.Read(ref s_PrefetchEpoch);
             string prefetchKey = data.LoadKey ?? data.Path;
@@ -612,29 +615,63 @@ namespace UnityEngine.SceneManagement
             {
                 if (!canPrefetch || System.Threading.Interlocked.Exchange(ref prefetchStarted, 1) != 0) return;
                 if (System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch) return;
-                ulong gen = Unbound.Runtime.Native.PrefetchSceneAssets(prefetchKey);
-                System.Threading.Volatile.Write(ref prefetchGen, gen);
-                if (gen != 0 && System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch
+                var result = Unbound.Runtime.Native.PrefetchSceneAssets(prefetchKey);
+                System.Threading.Volatile.Write(ref preloadGuids, result.Guids);
+                System.Threading.Volatile.Write(ref prefetchGen, result.Generation);
+                if (result.Generation != 0 && System.Threading.Volatile.Read(ref s_PrefetchEpoch) != prefetchEpoch
                     && Unbound.Runtime.Native.IsReady)
+                    Unbound.Runtime.Native.ClearScenePrefetch(result.Generation);
+            }
+            void CleanupPrefetch()
+            {
+                pinnedAssets?.Clear();
+                pinnedAssets = null;
+                ulong gen = (ulong)System.Threading.Interlocked.Exchange(ref prefetchGen, 0UL);
+                if (gen != 0 && Unbound.Runtime.Native.IsReady)
                     Unbound.Runtime.Native.ClearScenePrefetch(gen);
             }
             Func<System.Threading.Tasks.Task> startBackground = (async && canPrefetch)
                 ? () => System.Threading.Tasks.Task.Run(RunPrefetchOnce)
+                : null;
+            Func<double, Func<double>, float?> stepPreload = (async && canPrefetch)
+                ? (budgetMs, clock) =>
+                {
+                    var guids = System.Threading.Volatile.Read(ref preloadGuids);
+                    if (guids == null || preloadIndex >= guids.Length) return null;
+                    double start = clock();
+                    int loadedThisStep = 0;
+                    while (preloadIndex < guids.Length)
+                    {
+                        string guid = guids[preloadIndex++];
+                        if (string.IsNullOrEmpty(guid) || AssetDatabaseRuntime.IsFileLoaded(guid)) continue;
+                        try
+                        {
+                            var loaded = AssetDatabaseRuntime.LoadFile(guid);
+                            if (loaded != null) (pinnedAssets ??= new List<LoadedFile>()).Add(loaded);
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogException(e);
+                        }
+                        loadedThisStep++;
+                        if (loadedThisStep > 0 && preloadIndex < guids.Length && (clock() - start) >= budgetMs)
+                            return 0.15f + 0.70f * ((float)preloadIndex / guids.Length);
+                    }
+                    return null;
+                }
                 : null;
             s_Operations.Enqueue(op, data, () => {
                 try { Perform(data, parameters, sceneManagerLoad: sceneManagerLoad, documents: documents, prepared: true); }
                 finally
                 {
                     s_Requested.Remove(data);
-                    ulong gen = System.Threading.Volatile.Read(ref prefetchGen);
-                    if (gen != 0 && Unbound.Runtime.Native.IsReady)
-                        Unbound.Runtime.Native.ClearScenePrefetch(gen);
+                    CleanupPrefetch();
                 }
                 Unbound.Runtime.Trace.Scenes($"loaded scene '{data.Name}'");
             }, SceneOperationQueue.Kind.Load, async: async, frame: Time.frameCount, prepare: () => {
                 RunPrefetchOnce();
                 documents = SceneLoader.ReadDocuments(data);
-            }, startBackgroundPrepare: startBackground);
+            }, startBackgroundPrepare: startBackground, stepPreload: stepPreload, cleanup: CleanupPrefetch);
             // The Editor unloads unused assets and collects the managed heap after a Single load
             // when EditorSettings.forceAssetUnloadAndGCOnSceneLoad is on (Scripting API 6000.0), as
             // a queued operation behind the load (measured: tests/projects/editorcallbacks

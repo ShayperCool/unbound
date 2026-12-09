@@ -44,12 +44,16 @@ namespace Unbound.Runtime
         /// <summary>Optional test-only delete override to exercise failed-delete fallback paths deterministically.</summary>
         internal static Action<string> DeleteFileForTests;
 
-        static readonly Dictionary<string, (long Length, long Ticks, string Hash)> s_LargeFileHashes = new Dictionary<string, (long, long, string)>(StringComparer.Ordinal);
+        static readonly Dictionary<string, (long Length, long Ticks, string Hash)> s_FileHashes = new Dictionary<string, (long, long, string)>(StringComparer.Ordinal);
         const long LargeFileHashThreshold = 64 * 1024;
+        // Small files whose mtime is at least 2 seconds old cannot collide with a same-tick overwrite
+        // and are safe to memoize across scripted imports until ClearSessionMemo / AssetDatabase refresh.
+        const long MinStableFileAgeTicks = 2 * TimeSpan.TicksPerSecond;
+        const int MaxCachedFileHashes = 8192;
 
         internal static void ClearSessionMemo()
         {
-            s_LargeFileHashes.Clear();
+            s_FileHashes.Clear();
         }
 
         internal static void ResetStats()
@@ -1040,18 +1044,27 @@ namespace Unbound.Runtime
             {
                 var fi = new FileInfo(fullPath);
                 if (!fi.Exists) result = "<missing>";
-                else if (fi.Length >= LargeFileHashThreshold
-                    && s_LargeFileHashes.TryGetValue(fullPath, out var entry)
-                    && entry.Length == fi.Length && entry.Ticks == fi.LastWriteTimeUtc.Ticks)
-                {
-                    result = entry.Hash;
-                }
                 else
                 {
-                    using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
-                    result = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
-                    if (fi.Length >= LargeFileHashThreshold)
-                        s_LargeFileHashes[fullPath] = (fi.Length, fi.LastWriteTimeUtc.Ticks, result);
+                    long len = fi.Length;
+                    long ticks = fi.LastWriteTimeUtc.Ticks;
+                    bool cacheable = len >= LargeFileHashThreshold || (DateTime.UtcNow.Ticks - ticks) >= MinStableFileAgeTicks;
+                    if (cacheable
+                        && s_FileHashes.TryGetValue(fullPath, out var entry)
+                        && entry.Length == len && entry.Ticks == ticks)
+                    {
+                        result = entry.Hash;
+                    }
+                    else
+                    {
+                        using var stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
+                        result = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+                        if (cacheable)
+                        {
+                            if (s_FileHashes.Count >= MaxCachedFileHashes) s_FileHashes.Clear();
+                            s_FileHashes[fullPath] = (len, ticks, result);
+                        }
+                    }
                 }
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)

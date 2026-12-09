@@ -151,23 +151,49 @@ namespace Unbound.Runtime
             }
         }
 
+        internal readonly struct ScenePrefetchResult
+        {
+            internal readonly ulong Generation;
+            internal readonly string[] Guids;
+
+            internal ScenePrefetchResult(ulong generation, string[] guids)
+            {
+                Generation = generation;
+                Guids = guids ?? Array.Empty<string>();
+            }
+        }
+
         /// <summary>Pre-warms a scene's flattened YAML documents and transitively referenced
         /// textures, sprite atlas pages, large YAML assets, and audio clips on the native worker
-        /// pool. Safe to invoke from a background thread; returns a generation id to pass to
-        /// <see cref="ClearScenePrefetch"/> once the scene load finishes, or 0 when skipped.</summary>
-        internal static ulong PrefetchSceneAssets(string pathOrGuid)
+        /// pool. Safe to invoke from a background thread; returns a generation id (to pass to
+        /// <see cref="ClearScenePrefetch"/> once the scene load finishes, or 0 when skipped) and a
+        /// leaf-first list of referenced asset GUIDs suitable for time-sliced main-thread preload.</summary>
+        internal static ScenePrefetchResult PrefetchSceneAssets(string pathOrGuid)
         {
-            if (!s_Ready || s_Api.Call == null || string.IsNullOrEmpty(pathOrGuid)) return 0;
+            if (!s_Ready || s_Api.Call == null || string.IsNullOrEmpty(pathOrGuid)) return default;
             try
             {
                 var payload = System.Text.Json.JsonSerializer.Serialize(new { key = pathOrGuid });
                 var json = Call("scene-prefetch", payload);
                 using var doc = System.Text.Json.JsonDocument.Parse(json);
-                return doc.RootElement.TryGetProperty("generation", out var gen) ? gen.GetUInt64() : 0;
+                ulong generation = doc.RootElement.TryGetProperty("generation", out var gen) ? gen.GetUInt64() : 0;
+                string[] guids = Array.Empty<string>();
+                if (doc.RootElement.TryGetProperty("guids", out var arr) && arr.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    int len = arr.GetArrayLength();
+                    if (len > 0)
+                    {
+                        guids = new string[len];
+                        int idx = 0;
+                        foreach (var el in arr.EnumerateArray())
+                            guids[idx++] = el.GetString() ?? "";
+                    }
+                }
+                return new ScenePrefetchResult(generation, guids);
             }
             catch
             {
-                return 0;
+                return default;
             }
         }
 
