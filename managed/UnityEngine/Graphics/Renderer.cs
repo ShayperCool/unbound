@@ -47,8 +47,8 @@ namespace UnityEngine
         internal MaterialPropertyBlock m_PropertyBlock;
         /// <summary>The LOD group whose levels list the renderer (drawn only in its camera's level).</summary>
         internal LODGroup m_LODGroup;
-        ShadowCastingMode m_CastShadows = ShadowCastingMode.On;
-        bool m_ReceiveShadows = true;
+        internal ShadowCastingMode m_CastShadows = ShadowCastingMode.On;
+        internal bool m_ReceiveShadows = true;
         uint m_RenderingLayerMask = 1;
         bool m_IsVisible;
         /// <summary>The frame a camera's culling or a light's shadow casters last took it in.</summary>
@@ -1000,7 +1000,7 @@ namespace UnityEngine
             m_StaticShadowCaster = body.Bool("m_StaticShadowCaster", m_StaticShadowCaster);
             m_SmallMeshCulling = body.Bool("m_SmallMeshCulling", m_SmallMeshCulling);
             m_RenderingLayerMask = (uint)body.Long("m_RenderingLayerMask", 1);
-            m_RendererPriority = body.Int("m_RendererPriority");
+            m_RendererPriority = body.Int("m_RendererPriority", m_RendererPriority);
             lightProbeUsage = (LightProbeUsage)body.Int("m_LightProbeUsage", (int)lightProbeUsage);
             reflectionProbeUsage = (ReflectionProbeUsage)body.Int("m_ReflectionProbeUsage", (int)reflectionProbeUsage);
             motionVectorGenerationMode = (MotionVectorGenerationMode)body.Int("m_MotionVectors", (int)motionVectorGenerationMode);
@@ -1035,10 +1035,11 @@ namespace UnityEngine
         internal override void CopyFrom(Component source, Func<Object, Object> remap) =>
             CopyRendererData((Renderer)source, remap);
 
-        internal void CopyRendererData(Renderer source, Func<Object, Object> remap = null)
+        internal void CopyRendererData(Renderer source, Func<Object, Object> remap = null, bool copyMaterials = true)
         {
             m_Enabled = source.m_Enabled;
-            m_Materials = source.m_Materials.Length == 0 ? Array.Empty<Material>() : (Material[])source.m_Materials.Clone();
+            if (copyMaterials)
+                m_Materials = source.m_Materials.Length == 0 ? Array.Empty<Material>() : (Material[])source.m_Materials.Clone();
             m_SortingLayerID = source.m_SortingLayerID;
             m_SortingOrder = source.m_SortingOrder;
             m_CastShadows = source.m_CastShadows;

@@ -114,7 +114,11 @@ namespace UnityEngine.VFX
         /// the renderer of an effect that is off.</summary>
         void EnableRenderer(bool enabled)
         {
-            if (m_Renderer || TryGetComponent(out m_Renderer)) m_Renderer.enabled = enabled;
+            if (!(m_Renderer || TryGetComponent(out m_Renderer))) return;
+            m_Renderer.enabled = enabled;
+            // Reconcile registration if m_Enabled was synced directly during load, clone, or merge.
+            if (enabled && m_GameObject != null && m_GameObject.activeInHierarchy && !m_Renderer.m_Registered)
+                m_Renderer.OnEngineEnable();
         }
 
         /// <summary>The effect's renderer takes what its asset asks of it
@@ -137,6 +141,7 @@ namespace UnityEngine.VFX
             if (m_Asset != null) m_Asset.TakeBuiltPrograms();
             VFXRendererSetup.Apply(renderer, m_Asset);
             renderer.m_Enabled = m_Enabled;
+            if (!m_Enabled && renderer.m_Registered) renderer.OnEngineDisable();
         }
 
         internal override void OnEngineDestroy()

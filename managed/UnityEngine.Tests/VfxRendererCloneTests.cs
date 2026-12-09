@@ -107,8 +107,9 @@ namespace UnityEngine.Tests
             Assert.Same(clone.transform.Find("Lppv").gameObject, cloneRen.lightProbeProxyVolumeOverride);
             Assert.Single(cloneRen.sharedMaterials);
             Assert.Same(mat, cloneRen.sharedMaterials[0]);
+            Assert.False(UnityEditor.EditorUtility.IsDirty(cloneRen));
 
-            // Inactive clone (before OnEnable runs): keeps renderer properties and output materials.
+            // Inactive clone (before OnEnable runs): keeps renderer properties and output materials without dirtying.
             var holder = Track(new GameObject("InactiveHolder"));
             holder.SetActive(false);
             var inactive = Object.Instantiate(source, holder.transform);
@@ -122,6 +123,7 @@ namespace UnityEngine.Tests
             Assert.Same(inactive.transform.Find("Anchor"), inactiveRen.probeAnchor);
             Assert.Single(inactiveRen.sharedMaterials);
             Assert.Same(mat, inactiveRen.sharedMaterials[0]);
+            Assert.False(UnityEditor.EditorUtility.IsDirty(inactiveRen));
         }
 
         [Fact]
@@ -208,6 +210,119 @@ namespace UnityEngine.Tests
             Assert.Same(clone.transform.Find("ProbeAnchor"), cloneMr.probeAnchor);
             Assert.NotSame(anchor.transform, cloneMr.probeAnchor);
             Assert.False(clone.GetComponent<Camera>().enabled);
+        }
+
+        [Fact]
+        public void LiveMergeKeepsVfxRendererRegistrationInSyncWithEnabledState()
+        {
+            var asset = MakeAssetWithOneOutput(out _);
+            var sourceEnabled = Track(new GameObject("SrcEnabled"));
+            sourceEnabled.AddComponent<VisualEffect>().visualEffectAsset = asset;
+            var sourceDisabled = Track(new GameObject("SrcDisabled"));
+            var srcDisabledVfx = sourceDisabled.AddComponent<VisualEffect>();
+            srcDisabledVfx.visualEffectAsset = asset;
+            srcDisabledVfx.enabled = false;
+
+            var target = Track(new GameObject("LiveInstance"));
+            var vfx = target.AddComponent<VisualEffect>();
+            vfx.visualEffectAsset = asset;
+            var ren = target.GetComponent<VFXRenderer>();
+            Assert.True(ren.m_Registered);
+
+            // Simulate PrefabInstances live merge of an enabled VisualEffect:
+            // OnEngineDisable unregisters VFXRenderer, CopyFrom syncs m_Enabled=true, OnEngineEnable re-registers it.
+            vfx.OnEngineDisable();
+            Assert.False(ren.m_Registered);
+            vfx.CopyFrom(sourceEnabled.GetComponent<VisualEffect>(), o => o);
+            vfx.OnEngineEnable();
+            Assert.True(ren.enabled);
+            Assert.True(ren.m_Registered);
+
+            // Merging a disabled VisualEffect onto a registered renderer unregisters it immediately.
+            vfx.CopyFrom(srcDisabledVfx, o => o);
+            Assert.False(ren.enabled);
+            Assert.False(ren.m_Registered);
+        }
+
+        [Fact]
+        public void ReversedComponentOrderAndNamedObjectOverrideRemapOnInstantiate()
+        {
+            var shader = UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/VfxRemapMat\" { SubShader { Pass { } } }");
+            var material = Track(new Material(shader) { name = "VfxRemapOutputMat" });
+            var asset = Track(VisualEffectAsset.Create());
+            var sheet = new VFXExpressionSheet
+            {
+                expressions = new[]
+                {
+                    new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { -1, -1, -1, (int)VFXValueType.SkinnedMeshRenderer } },
+                },
+                values = new VFXExpressionValueContainerDesc[]
+                {
+                    new VFXExpressionObjectValueContainerDesc<SkinnedMeshRenderer> { expressionIndex = 0, instanceID = 0 },
+                },
+                exposed = new[]
+                {
+                    new VFXExposedMapping { mapping = new VFXMapping("TargetRig", 0), space = VFXSpace.None },
+                },
+            };
+            var system = new VFXEditorSystemDesc
+            {
+                type = VFXSystemType.Particle,
+                capacity = 4,
+                name = "System",
+                tasks = new[] { new VFXEditorTaskDesc { type = VFXTaskType.ParticleQuadOutput } },
+            };
+            var data = VisualEffectResource.CompiledData(
+                sheet, new[] { system }, Array.Empty<VFXEventDesc>(), Array.Empty<VFXGPUBufferDesc>(),
+                Array.Empty<VFXCPUBufferDesc>(), Array.Empty<VFXTemporaryGPUBufferDesc>(),
+                ShadowCastingMode.Off, MotionVectorGenerationMode.Camera, VFXInstancingDisabledReason.None, 1u);
+            data.Processors = new Object[][] { new Object[] { material } };
+            data.Seal();
+            asset.m_Data = data;
+
+            var source = Track(new GameObject("ReversedSource"));
+            var rigChild = new GameObject("RigChild");
+            rigChild.transform.SetParent(source.transform, false);
+            var rig = rigChild.AddComponent<SkinnedMeshRenderer>();
+            var vfx = source.AddComponent<VisualEffect>();
+            vfx.visualEffectAsset = asset;
+            vfx.SetSkinnedMeshRenderer("TargetRig", rig);
+            var ren = source.GetComponent<VFXRenderer>();
+            ren.sortingLayerID = 1471039481;
+            ren.sortingOrder = 33;
+            ren.rendererPriority = 4;
+
+            // Place VFXRenderer ahead of VisualEffect in component order.
+            int vfxIdx = source.m_Components.IndexOf(vfx);
+            int renIdx = source.m_Components.IndexOf(ren);
+            Assert.True(vfxIdx >= 0 && renIdx > vfxIdx);
+            source.m_Components[vfxIdx] = ren;
+            source.m_Components[renIdx] = vfx;
+
+            var clone = Track(Object.Instantiate(source));
+            var cloneVfx = clone.GetComponent<VisualEffect>();
+            var cloneRen = clone.GetComponent<VFXRenderer>();
+            Assert.Equal(1471039481, cloneRen.sortingLayerID);
+            Assert.Equal(33, cloneRen.sortingOrder);
+            Assert.Equal(4, cloneRen.rendererPriority);
+            Assert.Single(cloneRen.sharedMaterials);
+            Assert.Same(material, cloneRen.sharedMaterials[0]);
+            var clonedRig = clone.transform.Find("RigChild").GetComponent<SkinnedMeshRenderer>();
+            Assert.Same(clonedRig, cloneVfx.GetSkinnedMeshRenderer("TargetRig"));
+            Assert.NotSame(rig, cloneVfx.GetSkinnedMeshRenderer("TargetRig"));
+        }
+
+        [Fact]
+        public void ReadRendererDataPreservesRendererPriorityWhenOmittedFromYaml()
+        {
+            var go = Track(new GameObject("YamlFallback"));
+            var mr = go.AddComponent<MeshRenderer>();
+            mr.rendererPriority = 17;
+            var body = Unbound.Tests.UnityYaml.Parse("--- !u!23 &1\nMeshRenderer:\n  m_Enabled: 1\n  m_SortingLayerID: 0\n  m_SortingOrder: 3\n")[0].Body;
+            mr.ReadRendererData(body, null);
+            Assert.Equal(17, mr.rendererPriority);
+            Assert.Equal(3, mr.sortingOrder);
         }
     }
 }

@@ -30,8 +30,9 @@ namespace UnityEngine.VFX
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
         {
-            CopyRendererData((Renderer)source, remap);
-            if (TryGetComponent<VisualEffect>(out var effect)) effect.SyncRendererFromAsset(this);
+            bool hasEffect = TryGetComponent<VisualEffect>(out var effect);
+            CopyRendererData((Renderer)source, remap, copyMaterials: !hasEffect);
+            if (hasEffect) effect.SyncRendererFromAsset(this);
         }
 
         /// <summary>The draws of the effect's outputs, system by system.</summary>
