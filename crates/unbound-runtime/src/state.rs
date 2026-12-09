@@ -561,6 +561,7 @@ impl RuntimeState {
         let prefabs = entries
             .iter()
             .any(|(path, _)| path.to_ascii_lowercase().ends_with(".prefab"));
+        let had_entries = !entries.is_empty();
         self.update_db(resources, |db| {
             for (path, asset) in entries {
                 db.remove_path(&path);
@@ -572,7 +573,7 @@ impl RuntimeState {
         if prefabs {
             self.loader.invalidate(None);
         }
-        if !entries.is_empty() {
+        if had_entries {
             self.scene_prefetch.lock().unwrap().clear(0);
         }
         found
