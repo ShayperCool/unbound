@@ -182,18 +182,19 @@ namespace UnityEditor { public sealed class UserSpoofedNsWindow : EditorWindow {
                 Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
                 pe.Position = 0;
 
-                var domainAlc = new AssemblyLoadContext("HdrReadbackSrpDomain", isCollectible: true);
-                var otherAlc = new AssemblyLoadContext("HdrReadbackSrpOther", isCollectible: true);
-                var openDictField = typeof(GraphicsToolLifetimeAnalytic).GetField("s_WindowOpenedMetadata", BindingFlags.Static | BindingFlags.NonPublic);
-                var openDict = (System.Collections.IDictionary)openDictField.GetValue(null);
-                EditorWindow internalWin = null;
-                EditorWindow postOpenInternalWin = null;
-                EditorWindow selfWin = null;
-                EditorWindow userWin = null;
-                EditorWindow userNsWin = null;
-                try
-                {
-                    var dynAsm = domainAlc.LoadFromStream(pe);
+                CollectibleContexts.Use("HdrReadbackSrpDomain", domainAlc =>
+                    CollectibleContexts.Use("HdrReadbackSrpOther", otherAlc =>
+                    {
+                        var openDictField = typeof(GraphicsToolLifetimeAnalytic).GetField("s_WindowOpenedMetadata", BindingFlags.Static | BindingFlags.NonPublic);
+                        var openDict = (System.Collections.IDictionary)openDictField.GetValue(null);
+                        EditorWindow internalWin = null;
+                        EditorWindow postOpenInternalWin = null;
+                        EditorWindow selfWin = null;
+                        EditorWindow userWin = null;
+                        EditorWindow userNsWin = null;
+                        try
+                        {
+                            var dynAsm = domainAlc.LoadFromStream(pe);
                     var dynType = dynAsm.GetType("DynAnalyticWindow");
                     var userNsType = dynAsm.GetType("UnityEditor.UserSpoofedNsWindow");
 
@@ -251,18 +252,17 @@ namespace UnityEditor { public sealed class UserSpoofedNsWindow : EditorWindow {
                     GraphicsToolLifetimeAnalytic.WindowClosed<EditorWindow>();
                     Assert.False(openDict.Contains(typeof(EditorWindow)));
                 }
-                finally
-                {
-                    if (internalWin != null) Object.DestroyImmediate(internalWin);
-                    if (postOpenInternalWin != null) Object.DestroyImmediate(postOpenInternalWin);
-                    if (selfWin != null) Object.DestroyImmediate(selfWin);
-                    if (userWin != null) Object.DestroyImmediate(userWin);
-                    if (userNsWin != null) Object.DestroyImmediate(userNsWin);
-                    GraphicsToolLifetimeAnalytic.WindowClosed<EditorWindow>();
-                    GraphicsToolLifetimeAnalytic.ClearDomainState(domainAlc);
-                    domainAlc.Unload();
-                    otherAlc.Unload();
-                }
+                        finally
+                        {
+                            if (internalWin != null) Object.DestroyImmediate(internalWin);
+                            if (postOpenInternalWin != null) Object.DestroyImmediate(postOpenInternalWin);
+                            if (selfWin != null) Object.DestroyImmediate(selfWin);
+                            if (userWin != null) Object.DestroyImmediate(userWin);
+                            if (userNsWin != null) Object.DestroyImmediate(userNsWin);
+                            GraphicsToolLifetimeAnalytic.WindowClosed<EditorWindow>();
+                            GraphicsToolLifetimeAnalytic.ClearDomainState(domainAlc);
+                        }
+                    }));
             }
         }
 

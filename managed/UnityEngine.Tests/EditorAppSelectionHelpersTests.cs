@@ -674,14 +674,17 @@ public static class S11Subscriber
             var emit = comp.Emit(dllPath);
             Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
 
-            var alc = new System.Runtime.Loader.AssemblyLoadContext("S11Test", isCollectible: true);
             Action<int> hostSelDest = _ => { };
             Action hostPostMeta = () => { };
             UnityAction hostQuit = () => { };
             EditorApplication.CallbackFunction hostGlobal = () => { };
             try
             {
-                var asm = alc.LoadFromAssemblyPath(dllPath);
+                CollectibleContexts.Use("S11Test", alc =>
+                {
+                    try
+                    {
+                        var asm = alc.LoadFromAssemblyPath(dllPath);
                 var sub = asm.GetType("S11Subscriber");
                 var dInt = (Action<int>)Delegate.CreateDelegate(typeof(Action<int>), sub.GetMethod("OnInt"));
                 var dAct = (Action)Delegate.CreateDelegate(typeof(Action), sub.GetMethod("OnAction"));
@@ -722,15 +725,20 @@ public static class S11Subscriber
                 Assert.DoesNotContain(dInt, selDestList);
                 Assert.All(selDestList, d => Assert.NotSame(alc, System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(d.Method.DeclaringType.Assembly)));
                 Assert.Null(nonSelDestField);
-                Assert.Equal(new Delegate[] { hostPostMeta }, postMetaField.GetInvocationList());
+                        Assert.Equal(new Delegate[] { hostPostMeta }, postMetaField.GetInvocationList());
+                    }
+                    finally
+                    {
+                        EditStartupDomainReload.StripAllDomainDelegates(alc);
+                        Selection.selectedObjectWasDestroyed -= hostSelDest;
+                        Selection.postProcessSelectionMetadata -= hostPostMeta;
+                        EditorApplication.editorApplicationQuit -= hostQuit;
+                        EditorApplication.globalEventHandler -= hostGlobal;
+                    }
+                });
             }
             finally
             {
-                Selection.selectedObjectWasDestroyed -= hostSelDest;
-                Selection.postProcessSelectionMetadata -= hostPostMeta;
-                EditorApplication.editorApplicationQuit -= hostQuit;
-                EditorApplication.globalEventHandler -= hostGlobal;
-                alc.Unload();
                 try { Directory.Delete(tempDir, true); } catch { }
             }
         }

@@ -56,12 +56,20 @@ namespace UnityEngine.Tests
             {
                 var copy = Path.Combine(dir.FullName, Path.GetFileName(typeof(Uri).Assembly.Location));
                 File.Copy(typeof(Uri).Assembly.Location, copy);
-                var context = new AssemblyLoadContext("plugin", isCollectible: true);
-                var uri = context.LoadFromAssemblyPath(copy).GetType("System.Uri", true);
-                Assert.NotSame(typeof(Uri), uri);
-                Assert.Equal(uri.AssemblyQualifiedName, MonoTypeNames.get_AssemblyQualifiedName(uri));
-                Assert.Equal(uri.Assembly.FullName, MonoTypeNames.get_FullName(uri.Assembly));
-                context.Unload();
+                CollectibleContexts.Use("plugin", context =>
+                {
+                    try
+                    {
+                        var uri = context.LoadFromAssemblyPath(copy).GetType("System.Uri", true);
+                        Assert.NotSame(typeof(Uri), uri);
+                        Assert.Equal(uri.AssemblyQualifiedName, MonoTypeNames.get_AssemblyQualifiedName(uri));
+                        Assert.Equal(uri.Assembly.FullName, MonoTypeNames.get_FullName(uri.Assembly));
+                    }
+                    finally
+                    {
+                        MonoTypeNames.Reset();
+                    }
+                });
             }
             finally
             {

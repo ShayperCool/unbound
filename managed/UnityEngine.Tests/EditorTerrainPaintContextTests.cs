@@ -342,10 +342,11 @@ namespace UnityEngine.Tests
         {
             using var pin = TestRelease.Pin("6000.0.71f1");
             var cleanup = new List<Object>();
-            var alc = new System.Runtime.Loader.AssemblyLoadContext("TerrainPaintReloadTestAlc", isCollectible: true);
             try
             {
-                var matBefore = TerrainPaintUtility.GetBuiltinPaintMaterial();
+                CollectibleContexts.Use("TerrainPaintReloadTestAlc", alc =>
+                {
+                    var matBefore = TerrainPaintUtility.GetBuiltinPaintMaterial();
                 var prevBefore = TerrainPaintUtilityEditor.GetDefaultBrushPreviewMaterial();
                 Assert.NotNull(matBefore);
                 Assert.NotNull(prevBefore);
@@ -391,11 +392,11 @@ namespace UnityEngine.Tests
                 var pc = TerrainPaintUtility.BeginPaintTexture(t, new Rect(0, 0, 20, 20), layer);
                 Assert.Equal("Adding Terrain Layer", Undo.GetCurrentGroupName());
                 Assert.Equal(0, domainCalls);
-                TerrainPaintUtility.ReleaseContextResources(pc);
+                    TerrainPaintUtility.ReleaseContextResources(pc);
+                });
             }
             finally
             {
-                alc.Unload();
                 DisposeAll(cleanup);
             }
         }

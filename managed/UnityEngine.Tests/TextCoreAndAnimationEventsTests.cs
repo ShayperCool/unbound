@@ -498,13 +498,14 @@ public static class TextCoreDomainSub
             int hostFontCalls = 0, hostPlayStartCalls = 0;
             Action<bool, Object> hostFont = (_, _) => hostFontCalls++;
             Action hostPlayStart = () => hostPlayStartCalls++;
-            var domainAlc = new AssemblyLoadContext("textcore-domain-test", isCollectible: true);
-            var otherAlc = new AssemblyLoadContext("other-textcore-test", isCollectible: true);
-            Action<bool, Object> domainFont = null;
-            Action domainPlayStart = null;
-            try
-            {
-                var asm = domainAlc.LoadFromStream(pe);
+            CollectibleContexts.Use("textcore-domain-test", domainAlc =>
+                CollectibleContexts.Use("other-textcore-test", otherAlc =>
+                {
+                    Action<bool, Object> domainFont = null;
+                    Action domainPlayStart = null;
+                    try
+                    {
+                        var asm = domainAlc.LoadFromStream(pe);
                 var sub = asm.GetType("TextCoreDomainSub");
                 var fontField = sub.GetField("FontCalls");
                 var playField = sub.GetField("PlayStartCalls");
@@ -535,16 +536,15 @@ public static class TextCoreDomainSub
                 Assert.Equal(1, (int)playField.GetValue(null));
                 Assert.NotNull(EditorApplication.s_DeferredReload);
             }
-            finally
-            {
-                TextEventManager.FONT_PROPERTY_EVENT.Remove(hostFont);
-                if (domainFont != null) TextEventManager.FONT_PROPERTY_EVENT.Remove(domainFont);
-                AnimationMode.onAnimationPlaybackStart -= hostPlayStart;
-                if (domainPlayStart != null) AnimationMode.onAnimationPlaybackStart -= domainPlayStart;
-                if (AnimationMode.InAnimationPlaybackMode()) AnimationMode.StopAnimationPlaybackMode();
-                domainAlc.Unload();
-                otherAlc.Unload();
-            }
+                    finally
+                    {
+                        TextEventManager.FONT_PROPERTY_EVENT.Remove(hostFont);
+                        if (domainFont != null) TextEventManager.FONT_PROPERTY_EVENT.Remove(domainFont);
+                        AnimationMode.onAnimationPlaybackStart -= hostPlayStart;
+                        if (domainPlayStart != null) AnimationMode.onAnimationPlaybackStart -= domainPlayStart;
+                        if (AnimationMode.InAnimationPlaybackMode()) AnimationMode.StopAnimationPlaybackMode();
+                    }
+                }));
         }
 
         [Fact]

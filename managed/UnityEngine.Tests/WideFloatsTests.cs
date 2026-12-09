@@ -113,7 +113,7 @@ namespace Unity.Jobs { public interface IJob { void Execute(); } }
         /// as the game's load context does.</summary>
         internal static Assembly Load(byte[] image)
         {
-            var context = new AssemblyLoadContext("wide floats " + Guid.NewGuid(), isCollectible: true);
+            var context = new AssemblyLoadContext("wide floats " + Guid.NewGuid(), isCollectible: false);
             context.Resolving += (c, name) => name.Name == WideFloats.EngineMathAssembly ? c.LoadFromStream(new MemoryStream(WideFloats.EngineMathImage())) : null;
             return context.LoadFromStream(new MemoryStream(image));
         }

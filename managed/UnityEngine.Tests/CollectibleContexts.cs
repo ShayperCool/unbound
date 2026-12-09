@@ -118,6 +118,11 @@ namespace UnityEngine.Tests
         [MethodImpl(MethodImplOptions.NoInlining)]
         static (WeakReference Context, object Table) UnloadWithWarmCastTable()
         {
+            for (int i = 0; i < 2; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
             var context = new AssemblyLoadContext("unloaded only", isCollectible: true);
             LoadThisAssembly(context);
             var weakContext = new WeakReference(context);

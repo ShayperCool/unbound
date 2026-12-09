@@ -814,7 +814,7 @@ public class SeparatePostprocessor : AssetPostprocessor
             var prevUnbound = ProjectInfo.UnboundDirectoryPath;
             var prevFilter = GameDomain.ImageFilter;
             var prevLogger = Debug.unityLogger.logHandler;
-            Assembly pinnedDomain1 = null;
+            WeakReference staleContext = null;
             try
             {
                 ProjectInfo.ProjectPath = tempDir;
@@ -822,8 +822,26 @@ public class SeparatePostprocessor : AssetPostprocessor
                 Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
                 GameDomain.ImageFilter = null;
 
-                var asmName = "UxmlShadowProbe_" + Guid.NewGuid().ToString("N").Substring(0, 8);
-                var dllPath = EmitAssembly(tempDir, asmName, @"
+                staleContext = RunPinnedUxmlParseTypeScenario(tempDir);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevLogger;
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                var currentUnloaded = GameDomain.UnloadCurrent();
+                if (staleContext != null) CollectibleContexts.WaitForCollection(staleContext);
+                if (currentUnloaded != null) CollectibleContexts.WaitForCollection(currentUnloaded);
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference RunPinnedUxmlParseTypeScenario(string tempDir)
+        {
+            var asmName = "UxmlShadowProbe_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            var dllPath = EmitAssembly(tempDir, asmName, @"
 using UnityEngine.UIElements;
 namespace UnityEngine.Tests
 {
@@ -832,73 +850,66 @@ namespace UnityEngine.Tests
 public sealed class ReloadedUxmlOnlyType {}
 [UxmlElement(""Q861PinnedCustomTag"")]
 public partial class ReloadedUxmlElement : VisualElement {}");
-                var gameAsm = new GameAssembly { Name = asmName, Dll = dllPath, SourcePath = "Assets/UxmlShadow.cs", Editor = false, Sources = new[] { "Assets/UxmlShadow.cs" } };
-                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
-                pinnedDomain1 = GameDomain.Find(asmName);
-                Assert.NotNull(pinnedDomain1);
+            var gameAsm = new GameAssembly { Name = asmName, Dll = dllPath, SourcePath = "Assets/UxmlShadow.cs", Editor = false, Sources = new[] { "Assets/UxmlShadow.cs" } };
+            GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+            var pinnedDomain1 = GameDomain.Find(asmName);
+            Assert.NotNull(pinnedDomain1);
+            var staleContext = new WeakReference(GameDomain.CurrentContext);
 
-                // Reload while keeping pinnedDomain1 alive so stale collectible Domain 1 stays in AppDomain.
-                EditStartupDomainReload.Reload();
-                var domain2Asm = GameDomain.Find(asmName);
-                Assert.NotNull(domain2Asm);
-                Assert.NotSame(pinnedDomain1, domain2Asm);
+            // Reload while keeping pinnedDomain1 alive so stale collectible Domain 1 stays in AppDomain.
+            EditStartupDomainReload.Reload();
+            var domain2Asm = GameDomain.Find(asmName);
+            Assert.NotNull(domain2Asm);
+            Assert.NotSame(pinnedDomain1, domain2Asm);
 
-                // Unqualified type resolves to active Domain 2 rather than pinned stale collectible Domain 1.
-                Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
-                    UnityEngine.UIElements.UxmlUtility.ParseType("ReloadedUxmlOnlyType"));
-                // Explicit non-game assembly qualifier resolves to UnityEngine.Tests' ShadowProbeType, not GameDomain's colliding type.
-                var hostTypeName = $"{typeof(ShadowProbeType).FullName}, {typeof(ShadowProbeType).Assembly.GetName().Name}";
-                Assert.Same(typeof(ShadowProbeType), UnityEngine.UIElements.UxmlUtility.ParseType(hostTypeName));
-                // Explicit game assembly qualifier resolves to Domain 2's colliding type.
-                Assert.Same(domain2Asm.GetType("UnityEngine.Tests.ShadowProbeType"),
-                    UnityEngine.UIElements.UxmlUtility.ParseType($"UnityEngine.Tests.ShadowProbeType, {asmName}"));
+            // Unqualified type resolves to active Domain 2 rather than pinned stale collectible Domain 1.
+            Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
+                UnityEngine.UIElements.UxmlUtility.ParseType("ReloadedUxmlOnlyType"));
+            // Explicit non-game assembly qualifier resolves to UnityEngine.Tests' ShadowProbeType, not GameDomain's colliding type.
+            var hostTypeName = $"{typeof(ShadowProbeType).FullName}, {typeof(ShadowProbeType).Assembly.GetName().Name}";
+            Assert.Same(typeof(ShadowProbeType), UnityEngine.UIElements.UxmlUtility.ParseType(hostTypeName));
+            // Explicit game assembly qualifier resolves to Domain 2's colliding type.
+            Assert.Same(domain2Asm.GetType("UnityEngine.Tests.ShadowProbeType"),
+                UnityEngine.UIElements.UxmlUtility.ParseType($"UnityEngine.Tests.ShadowProbeType, {asmName}"));
 
-                // Sibling UXML lookup paths (UxmlTypeIndex.FindCustomName and UxmlBuilder.FindType via VisualTreeAsset)
-                // also skip the pinned stale collectible Domain 1 and instantiate Domain 2's type without duplicate-name errors.
-                var vta = ScriptableObject.CreateInstance<UnityEngine.UIElements.VisualTreeAsset>();
-                vta.name = "Q861PinnedProbe";
-                Unbound.UIElements.UxmlImporter.Import("Assets/Q861PinnedProbe.uxml",
-                    "<ui:UXML xmlns:ui=\"UnityEngine.UIElements\"><Q861PinnedCustomTag /><ReloadedUxmlElement /></ui:UXML>", vta);
-                var root = new UnityEngine.UIElements.VisualElement();
-                vta.CloneTree(root);
-                Assert.Equal(2, root.childCount);
-                Assert.Same(domain2Asm.GetType("ReloadedUxmlElement"), root[0].GetType());
-                Assert.Same(domain2Asm.GetType("ReloadedUxmlElement"), root[1].GetType());
-                Object.DestroyImmediate(vta);
+            // Sibling UXML lookup paths (UxmlTypeIndex.FindCustomName and UxmlBuilder.FindType via VisualTreeAsset)
+            // also skip the pinned stale collectible Domain 1 and instantiate Domain 2's type without duplicate-name errors.
+            var vta = ScriptableObject.CreateInstance<UnityEngine.UIElements.VisualTreeAsset>();
+            vta.name = "Q861PinnedProbe";
+            Unbound.UIElements.UxmlImporter.Import("Assets/Q861PinnedProbe.uxml",
+                "<ui:UXML xmlns:ui=\"UnityEngine.UIElements\"><Q861PinnedCustomTag /><ReloadedUxmlElement /></ui:UXML>", vta);
+            var root = new UnityEngine.UIElements.VisualElement();
+            vta.CloneTree(root);
+            Assert.Equal(2, root.childCount);
+            Assert.Same(domain2Asm.GetType("ReloadedUxmlElement"), root[0].GetType());
+            Assert.Same(domain2Asm.GetType("ReloadedUxmlElement"), root[1].GetType());
+            Object.DestroyImmediate(vta);
 
-                // Sibling engine GetAssemblies() scanners (TypeResolver.Find, PresetType.ResolveManagedType,
-                // Unsupported.GetTypeFromFullName, and AssetDatabaseRuntime.Reachability.Walk) also skip pinned stale collectible Domain 1.
-                Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
-                    TypeResolver.Find("ReloadedUxmlOnlyType", "", "NonMatchingAssemblyName"));
-                Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
-                    Unsupported.GetTypeFromFullName("ReloadedUxmlOnlyType"));
-                var resolveManaged = typeof(UnityEditor.Presets.PresetType)
-                    .GetMethod("ResolveManagedType", BindingFlags.Static | BindingFlags.NonPublic);
-                Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
-                    resolveManaged.Invoke(null, new object[] { "ReloadedUxmlOnlyType" }));
-                var reachabilityType = typeof(AssetDatabaseRuntime).GetNestedType("Reachability", BindingFlags.NonPublic);
-                var staticsField = reachabilityType.GetField("s_Statics", BindingFlags.Static | BindingFlags.NonPublic);
-                var staticsCache = (System.Collections.IDictionary)staticsField.GetValue(null);
-                staticsCache.Clear();
-                var walkMethod = reachabilityType.GetMethod("Walk", BindingFlags.Static | BindingFlags.NonPublic);
-                _ = walkMethod.Invoke(null, null);
-                Assert.False(staticsCache.Contains(pinnedDomain1));
+            // Sibling engine GetAssemblies() scanners (TypeResolver.Find, PresetType.ResolveManagedType,
+            // Unsupported.GetTypeFromFullName, and AssetDatabaseRuntime.Reachability.Walk) also skip pinned stale collectible Domain 1.
+            Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
+                TypeResolver.Find("ReloadedUxmlOnlyType", "", "NonMatchingAssemblyName"));
+            Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
+                Unsupported.GetTypeFromFullName("ReloadedUxmlOnlyType"));
+            var resolveManaged = typeof(UnityEditor.Presets.PresetType)
+                .GetMethod("ResolveManagedType", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
+                resolveManaged.Invoke(null, new object[] { "ReloadedUxmlOnlyType" }));
+            var reachabilityType = typeof(AssetDatabaseRuntime).GetNestedType("Reachability", BindingFlags.NonPublic);
+            var staticsField = reachabilityType.GetField("s_Statics", BindingFlags.Static | BindingFlags.NonPublic);
+            var staticsCache = (System.Collections.IDictionary)staticsField.GetValue(null);
+            staticsCache.Clear();
+            var walkMethod = reachabilityType.GetMethod("Walk", BindingFlags.Static | BindingFlags.NonPublic);
+            _ = walkMethod.Invoke(null, null);
+            Assert.False(staticsCache.Contains(pinnedDomain1));
 
-                // Missing type hits UxmlUtility.ParseType's TypeLoadException log path and returns defaultType.
-                var logCapture = new CapturingLogHandler();
-                Debug.unityLogger.logHandler = logCapture;
-                Assert.Same(typeof(Object), UnityEngine.UIElements.UxmlUtility.ParseType("Missing.Q861.Type, MissingAsm", typeof(Object)));
-                Assert.Contains(logCapture.Exceptions, e => e is TypeLoadException && e.Message.Contains("Missing.Q861.Type"));
-                GC.KeepAlive(pinnedDomain1);
-            }
-            finally
-            {
-                Debug.unityLogger.logHandler = prevLogger;
-                GameDomain.ImageFilter = prevFilter;
-                ProjectInfo.ProjectPath = prevProject;
-                ProjectInfo.UnboundDirectoryPath = prevUnbound;
-                try { Directory.Delete(tempDir, recursive: true); } catch { }
-            }
+            // Missing type hits UxmlUtility.ParseType's TypeLoadException log path and returns defaultType.
+            var logCapture = new CapturingLogHandler();
+            Debug.unityLogger.logHandler = logCapture;
+            Assert.Same(typeof(Object), UnityEngine.UIElements.UxmlUtility.ParseType("Missing.Q861.Type, MissingAsm", typeof(Object)));
+            Assert.Contains(logCapture.Exceptions, e => e is TypeLoadException && e.Message.Contains("Missing.Q861.Type"));
+            GC.KeepAlive(pinnedDomain1);
+            return staleContext;
         }
 
         [Fact]

@@ -73,7 +73,7 @@ namespace Later
 
         static Assembly Load(byte[] image, byte[] core)
         {
-            var context = new AssemblyLoadContext("missing implementations " + Guid.NewGuid(), isCollectible: true);
+            var context = new AssemblyLoadContext("missing implementations " + Guid.NewGuid(), isCollectible: false);
             Assembly loadedCore = null;
             context.Resolving += (c, name) => name.Name == "Core" ? loadedCore ??= c.LoadFromStream(new MemoryStream(core)) : null;
             return context.LoadFromStream(new MemoryStream(image));

@@ -241,11 +241,12 @@ public static class StreamProbe
         public void StreamLoadedAssembliesHoldNoFileDescriptorsAndPreservePathsAndDebugInfo()
         {
             var directory = TempDirectory();
-            var context = new System.Runtime.Loader.AssemblyLoadContext("stream-fd-probe-" + Guid.NewGuid(), isCollectible: true);
-            var controlContext = new System.Runtime.Loader.AssemblyLoadContext("path-fd-control-" + Guid.NewGuid(), isCollectible: true);
             try
             {
-                // Control on Linux: LoadFromAssemblyPath holds an open OS file descriptor for the DLL.
+                CollectibleContexts.Use("stream-fd-probe-" + Guid.NewGuid(), context =>
+                    CollectibleContexts.Use("path-fd-control-" + Guid.NewGuid(), controlContext =>
+                    {
+                        // Control on Linux: LoadFromAssemblyPath holds an open OS file descriptor for the DLL.
                 var controlDir = Directory.CreateDirectory(Path.Combine(directory, "control")).FullName;
                 var controlDll = Path.Combine(controlDir, "PathControl.dll");
                 var (controlRaw, _) = CompileWithPdb("PathControl", Path.Combine(controlDir, "PathControl.pdb"));
@@ -385,15 +386,14 @@ public static class StreamProbe
                 Assert.Equal(shownPath, GameDomain.ModulePath(siblingAsm.ManifestModule));
                 Assert.Equal(Path.GetFullPath(renamedDll), GameDomain.ModulePath(renamedAsm.ManifestModule));
 
-                // Legacy non-portable PDB loaded cleanly without throwing.
-                Assert.NotNull(legacyAsm.GetType("StreamProbe"));
-                GC.KeepAlive(loaded);
-                GC.KeepAlive(controlAsm);
+                        // Legacy non-portable PDB loaded cleanly without throwing.
+                        Assert.NotNull(legacyAsm.GetType("StreamProbe"));
+                        GC.KeepAlive(loaded);
+                        GC.KeepAlive(controlAsm);
+                    }));
             }
             finally
             {
-                context.Unload();
-                controlContext.Unload();
                 Directory.Delete(directory, true);
             }
         }

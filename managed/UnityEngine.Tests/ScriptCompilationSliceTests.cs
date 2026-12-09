@@ -445,7 +445,9 @@ namespace UnityEngine.Tests
                 PlayerSettings.allowUnsafeCode = prevScanUnsafe;
                 EditorUserBuildSettings.development = prevScanDev;
                 UnityEngine.ProjectInfo.ProjectPath = prevScanProj;
-                GameDomain.Load(prevDescs, facadeDir: null, collectible: true);
+                var unloaded = GameDomain.UnloadCurrent();
+                if (unloaded != null) CollectibleContexts.WaitForCollection(unloaded);
+                GameDomain.Load(prevDescs, facadeDir: null, collectible: false);
                 EditorCompilationInterface.ClearDomainState();
                 if (Directory.Exists(scanProj)) Directory.Delete(scanProj, true);
             }

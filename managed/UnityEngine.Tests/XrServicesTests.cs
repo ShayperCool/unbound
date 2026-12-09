@@ -327,8 +327,7 @@ namespace UnityEngine.Tests
                 try
                 {
                     // Stripping an unrelated collectible ALC keeps host subscribers intact; stripping the matching ALC removes them.
-                    var otherAlc = new AssemblyLoadContext("other-connect-test", isCollectible: true);
-                    try
+                    CollectibleContexts.Use("other-connect-test", otherAlc =>
                     {
                         UnityConnect.RemoveDomainDelegates(otherAlc);
                         var fi = typeof(UnityConnect).GetField("m_StateChanged", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -339,11 +338,7 @@ namespace UnityEngine.Tests
                         UnityConnect.RemoveDomainDelegates(hostContext);
                         var after = (Delegate)fi.GetValue(uc);
                         Assert.True(after == null || !Array.Exists(after.GetInvocationList(), d => d.Equals(hostHandler)));
-                    }
-                    finally
-                    {
-                        otherAlc.Unload();
-                    }
+                    });
                 }
                 finally
                 {
