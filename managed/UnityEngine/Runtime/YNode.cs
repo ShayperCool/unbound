@@ -244,11 +244,36 @@ namespace Unbound.Runtime
         internal static List<YDocument> DecodeDocuments(byte* data, long length)
         {
             var reader = new Reader(data, length);
-            if (reader.ReadU32() != 0x31425955) // "UYB1"
+            uint magic = reader.ReadU32();
+            if (magic == 0x32425955) // "UYB2"
+            {
+                uint stringCount = reader.ReadU32();
+                if (stringCount > (ulong)(length / 4))
+                    throw new FormatException("bad string table size");
+                var strings = stringCount == 0 ? Array.Empty<string>() : new string[stringCount];
+                for (uint i = 0; i < stringCount; i++)
+                    strings[i] = reader.ReadString();
+                uint count = reader.ReadU32();
+                var docs = new List<YDocument>((int)count);
+                for (uint i = 0; i < count; i++)
+                {
+                    var doc = new YDocument
+                    {
+                        ClassId = reader.ReadI32(),
+                        FileId = reader.ReadI64(),
+                        Stripped = reader.ReadU8() != 0,
+                        TypeName = reader.ReadTableString(strings),
+                    };
+                    doc.Body = reader.ReadIndexedNode(strings);
+                    docs.Add(doc);
+                }
+                return docs;
+            }
+            if (magic != 0x31425955) // "UYB1"
                 throw new FormatException("not a Unbound YAML buffer");
-            uint count = reader.ReadU32();
-            var docs = new List<YDocument>((int)count);
-            for (uint i = 0; i < count; i++)
+            uint legacyCount = reader.ReadU32();
+            var legacyDocs = new List<YDocument>((int)legacyCount);
+            for (uint i = 0; i < legacyCount; i++)
             {
                 var doc = new YDocument
                 {
@@ -258,9 +283,9 @@ namespace Unbound.Runtime
                     TypeName = reader.ReadString(),
                 };
                 doc.Body = reader.ReadNode();
-                docs.Add(doc);
+                legacyDocs.Add(doc);
             }
-            return docs;
+            return legacyDocs;
         }
 
         internal static YNode DecodeValue(byte* data, long length)
@@ -320,6 +345,48 @@ namespace Unbound.Runtime
                 return s;
             }
 
+            internal string ReadTableString(string[] table)
+            {
+                uint idx = ReadU32();
+                if (idx >= (uint)table.Length) throw new FormatException("bad string table index");
+                return table[idx];
+            }
+
+            internal YNode ReadIndexedNode(string[] table)
+            {
+                var kind = ReadU8();
+                switch (kind)
+                {
+                    case (byte)YKind.Null:
+                        return YNode.Null;
+                    case (byte)YKind.Scalar:
+                        return new YNode { Kind = YKind.Scalar, Scalar = ReadTableString(table) };
+                    case 4:
+                        return new YNode { Kind = YKind.Scalar, Scalar = ReadString() };
+                    case (byte)YKind.Seq:
+                    {
+                        uint n = ReadU32();
+                        var items = n == 0 ? Array.Empty<YNode>() : new YNode[n];
+                        for (uint i = 0; i < n; i++) items[i] = ReadIndexedNode(table);
+                        return new YNode { Kind = YKind.Seq, Items = items };
+                    }
+                    case (byte)YKind.Map:
+                    {
+                        uint n = ReadU32();
+                        var keys = n == 0 ? Array.Empty<string>() : new string[n];
+                        var values = n == 0 ? Array.Empty<YNode>() : new YNode[n];
+                        for (uint i = 0; i < n; i++)
+                        {
+                            keys[i] = ReadTableString(table);
+                            values[i] = ReadIndexedNode(table);
+                        }
+                        return new YNode { Kind = YKind.Map, Keys = keys, Values = values };
+                    }
+                    default:
+                        throw new FormatException($"bad node tag {kind}");
+                }
+            }
+
             internal YNode ReadNode()
             {
                 var kind = (YKind)ReadU8();
@@ -332,15 +399,15 @@ namespace Unbound.Runtime
                     case YKind.Seq:
                     {
                         uint n = ReadU32();
-                        var items = new YNode[n];
+                        var items = n == 0 ? Array.Empty<YNode>() : new YNode[n];
                         for (uint i = 0; i < n; i++) items[i] = ReadNode();
                         return new YNode { Kind = YKind.Seq, Items = items };
                     }
                     case YKind.Map:
                     {
                         uint n = ReadU32();
-                        var keys = new string[n];
-                        var values = new YNode[n];
+                        var keys = n == 0 ? Array.Empty<string>() : new string[n];
+                        var values = n == 0 ? Array.Empty<YNode>() : new YNode[n];
                         for (uint i = 0; i < n; i++)
                         {
                             keys[i] = ReadString();

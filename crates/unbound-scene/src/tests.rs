@@ -282,9 +282,16 @@ PrefabInstance:
 fn encodes_documents() {
     let docs = parse_documents(PREFAB).unwrap();
     let bytes = encode_documents(&docs);
-    assert_eq!(&bytes[..4], b"UYB1");
+    assert_eq!(&bytes[..4], b"UYB2");
+    let string_count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    assert!(string_count > 0);
+    let mut pos = 8usize;
+    for _ in 0..string_count {
+        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4 + len;
+    }
     assert_eq!(
-        u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+        u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()),
         docs.len() as u32
     );
 }
