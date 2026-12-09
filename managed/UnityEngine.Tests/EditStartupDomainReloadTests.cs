@@ -385,28 +385,7 @@ namespace UnityEngine.Tests
                 GameDomain.ImageFilter = null;
                 EditorSession.IsPlaying = true;
 
-                var asmName = "ExitStartupProbe_" + Guid.NewGuid().ToString("N").Substring(0, 8);
-                var dllPath = EmitAssembly(tempDir, asmName, @"
-using UnityEditor;
-public class ExitPostprocessor : AssetPostprocessor
-{
-    static void OnPostprocessAllAssets(string[] i, string[] d, string[] m, string[] mf, bool r) => EditorApplication.Exit(0);
-}");
-                var gameAsm = new GameAssembly
-                {
-                    Name = asmName,
-                    Dll = dllPath,
-                    SourcePath = "Assets/Editor/ExitPostprocessor.cs",
-                    Editor = true,
-                    Sources = new[] { "Assets/Editor/ExitPostprocessor.cs" },
-                };
-
-                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
-                var changes = new ProjectImports.Changes { Imported = new[] { "Assets/Startup.txt" }, First = false };
-                bool quit = EditorInitialization.RunIsolatedEditStartupImportForStart(changes);
-                Assert.True(quit);
-                Assert.False(EditorSession.IsPlaying);
-                Assert.True(AssemblyLoadContext.GetLoadContext(GameDomain.Find(asmName)).IsCollectible);
+                RunIsolatedEditStartupExitScenario(tempDir);
             }
             finally
             {
@@ -417,8 +396,38 @@ public class ExitPostprocessor : AssetPostprocessor
                 ProjectInfo.ProjectPath = prevProject;
                 ProjectInfo.UnboundDirectoryPath = prevUnbound;
                 ProjectInfo.ReadOnly = prevReadOnly;
+                var unloaded = GameDomain.CurrentContext?.IsCollectible == true ? GameDomain.UnloadCurrent() : null;
+                if (unloaded != null) CollectibleContexts.WaitForCollection(unloaded);
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void RunIsolatedEditStartupExitScenario(string tempDir)
+        {
+            var asmName = "ExitStartupProbe_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            var dllPath = EmitAssembly(tempDir, asmName, @"
+using UnityEditor;
+public class ExitPostprocessor : AssetPostprocessor
+{
+    static void OnPostprocessAllAssets(string[] i, string[] d, string[] m, string[] mf, bool r) => EditorApplication.Exit(0);
+}");
+            var gameAsm = new GameAssembly
+            {
+                Name = asmName,
+                Dll = dllPath,
+                SourcePath = "Assets/Editor/ExitPostprocessor.cs",
+                Editor = true,
+                Sources = new[] { "Assets/Editor/ExitPostprocessor.cs" },
+            };
+
+            GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+            var changes = new ProjectImports.Changes { Imported = new[] { "Assets/Startup.txt" }, First = false };
+            bool quit = EditorInitialization.RunIsolatedEditStartupImportForStart(changes);
+            Assert.True(quit);
+            Assert.False(EditorSession.IsPlaying);
+            Assert.True(AssemblyLoadContext.GetLoadContext(GameDomain.Find(asmName)).IsCollectible);
+            EditStartupDomainReload.ClearDomainState(GameDomain.CurrentContext);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -726,42 +735,50 @@ public class SeparatePostprocessor : AssetPostprocessor
             try
             {
                 GameDomain.ImageFilter = null;
-                var asmName = "InputProviderProbe_" + Guid.NewGuid().ToString("N").Substring(0, 8);
-                var dllPath = EmitAssembly(tempDir, asmName, "public sealed class InputDomainMarker {}");
-                var gameAsm = new GameAssembly { Name = asmName, Dll = dllPath, SourcePath = "Assets/Marker.cs", Editor = false, Sources = new[] { "Assets/Marker.cs" } };
-                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
-                var oldContext = GameDomain.CurrentContext;
-                var markerType = GameDomain.Find(asmName).GetType("InputDomainMarker");
-
-                UnityEngine.InputForUI.EventProvider.Subscribe(engineConsumer);
-                var domainImpl = (UnityEngine.InputForUI.IEventProviderImpl)Activator.CreateInstance(typeof(DomainScopedProvider<>).MakeGenericType(markerType));
-                // Case 1: SetMockProvider(domainImpl) over default engine InputManagerProvider clears stale engine s_implMockBackup too.
-                UnityEngine.InputForUI.EventProvider.SetMockProvider(domainImpl);
-                UnityEngine.InputForUI.EventProvider.ClearDomainState(oldContext);
-
-                var implField = typeof(UnityEngine.InputForUI.EventProvider).GetField("s_impl", BindingFlags.Static | BindingFlags.NonPublic);
-                var backupField = typeof(UnityEngine.InputForUI.EventProvider).GetField("s_implMockBackup", BindingFlags.Static | BindingFlags.NonPublic);
-                var initField = typeof(UnityEngine.InputForUI.EventProvider).GetField("m_IsInitialized", BindingFlags.Static | BindingFlags.NonPublic);
-                var enabledField = typeof(UnityEngine.InputForUI.EventProvider).GetField("m_IsEnabled", BindingFlags.Static | BindingFlags.NonPublic);
-                Assert.Null(backupField.GetValue(null));
-                Assert.IsType<UnityEngine.InputForUI.InputManagerProvider>(implField.GetValue(null));
-                Assert.True((bool)initField.GetValue(null));
-                Assert.True((bool)enabledField.GetValue(null));
-
-                // Case 2: Domain-1 SetEnabled(false) while an engine consumer remains registered is restored to enabled + initialized on reload.
-                UnityEngine.InputForUI.EventProvider.SetEnabled(false);
-                Assert.False((bool)enabledField.GetValue(null));
-                Assert.False((bool)initField.GetValue(null));
-                UnityEngine.InputForUI.EventProvider.ClearDomainState(oldContext);
-                Assert.True((bool)enabledField.GetValue(null));
-                Assert.True((bool)initField.GetValue(null));
+                RunEventProviderClearDomainStateScenario(tempDir, engineConsumer);
             }
             finally
             {
                 UnityEngine.InputForUI.EventProvider.Unsubscribe(engineConsumer);
                 GameDomain.ImageFilter = prevFilter;
+                var unloaded = GameDomain.CurrentContext?.IsCollectible == true ? GameDomain.UnloadCurrent() : null;
+                if (unloaded != null) CollectibleContexts.WaitForCollection(unloaded);
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void RunEventProviderClearDomainStateScenario(string tempDir, UnityEngine.InputForUI.EventConsumer engineConsumer)
+        {
+            var asmName = "InputProviderProbe_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            var dllPath = EmitAssembly(tempDir, asmName, "public sealed class InputDomainMarker {}");
+            var gameAsm = new GameAssembly { Name = asmName, Dll = dllPath, SourcePath = "Assets/Marker.cs", Editor = false, Sources = new[] { "Assets/Marker.cs" } };
+            GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+            var oldContext = GameDomain.CurrentContext;
+            var markerType = GameDomain.Find(asmName).GetType("InputDomainMarker");
+
+            UnityEngine.InputForUI.EventProvider.Subscribe(engineConsumer);
+            var domainImpl = (UnityEngine.InputForUI.IEventProviderImpl)Activator.CreateInstance(typeof(DomainScopedProvider<>).MakeGenericType(markerType));
+            // Case 1: SetMockProvider(domainImpl) over default engine InputManagerProvider clears stale engine s_implMockBackup too.
+            UnityEngine.InputForUI.EventProvider.SetMockProvider(domainImpl);
+            UnityEngine.InputForUI.EventProvider.ClearDomainState(oldContext);
+
+            var implField = typeof(UnityEngine.InputForUI.EventProvider).GetField("s_impl", BindingFlags.Static | BindingFlags.NonPublic);
+            var backupField = typeof(UnityEngine.InputForUI.EventProvider).GetField("s_implMockBackup", BindingFlags.Static | BindingFlags.NonPublic);
+            var initField = typeof(UnityEngine.InputForUI.EventProvider).GetField("m_IsInitialized", BindingFlags.Static | BindingFlags.NonPublic);
+            var enabledField = typeof(UnityEngine.InputForUI.EventProvider).GetField("m_IsEnabled", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.Null(backupField.GetValue(null));
+            Assert.IsType<UnityEngine.InputForUI.InputManagerProvider>(implField.GetValue(null));
+            Assert.True((bool)initField.GetValue(null));
+            Assert.True((bool)enabledField.GetValue(null));
+
+            // Case 2: Domain-1 SetEnabled(false) while an engine consumer remains registered is restored to enabled + initialized on reload.
+            UnityEngine.InputForUI.EventProvider.SetEnabled(false);
+            Assert.False((bool)enabledField.GetValue(null));
+            Assert.False((bool)initField.GetValue(null));
+            UnityEngine.InputForUI.EventProvider.ClearDomainState(oldContext);
+            Assert.True((bool)enabledField.GetValue(null));
+            Assert.True((bool)initField.GetValue(null));
         }
 
         [Fact]
@@ -822,7 +839,9 @@ public class SeparatePostprocessor : AssetPostprocessor
                 Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
                 GameDomain.ImageFilter = null;
 
-                staleContext = RunPinnedUxmlParseTypeScenario(tempDir);
+                RunPinnedUxmlParseTypeScenario(tempDir, out staleContext);
+                Assert.NotNull(staleContext);
+                Assert.True(CollectibleContexts.WaitForCollection(staleContext));
             }
             finally
             {
@@ -830,16 +849,18 @@ public class SeparatePostprocessor : AssetPostprocessor
                 GameDomain.ImageFilter = prevFilter;
                 ProjectInfo.ProjectPath = prevProject;
                 ProjectInfo.UnboundDirectoryPath = prevUnbound;
-                var currentUnloaded = GameDomain.UnloadCurrent();
-                if (staleContext != null) CollectibleContexts.WaitForCollection(staleContext);
+                bool currentCollectible = GameDomain.CurrentContext?.IsCollectible == true;
+                var currentUnloaded = currentCollectible ? GameDomain.UnloadCurrent() : null;
+                if (staleContext != null && staleContext.IsAlive) CollectibleContexts.WaitForCollection(staleContext);
                 if (currentUnloaded != null) CollectibleContexts.WaitForCollection(currentUnloaded);
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static WeakReference RunPinnedUxmlParseTypeScenario(string tempDir)
+        static void RunPinnedUxmlParseTypeScenario(string tempDir, out WeakReference staleContext)
         {
+            staleContext = null;
             var asmName = "UxmlShadowProbe_" + Guid.NewGuid().ToString("N").Substring(0, 8);
             var dllPath = EmitAssembly(tempDir, asmName, @"
 using UnityEngine.UIElements;
@@ -852,9 +873,9 @@ public sealed class ReloadedUxmlOnlyType {}
 public partial class ReloadedUxmlElement : VisualElement {}");
             var gameAsm = new GameAssembly { Name = asmName, Dll = dllPath, SourcePath = "Assets/UxmlShadow.cs", Editor = false, Sources = new[] { "Assets/UxmlShadow.cs" } };
             GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+            staleContext = new WeakReference(GameDomain.CurrentContext);
             var pinnedDomain1 = GameDomain.Find(asmName);
             Assert.NotNull(pinnedDomain1);
-            var staleContext = new WeakReference(GameDomain.CurrentContext);
 
             // Reload while keeping pinnedDomain1 alive so stale collectible Domain 1 stays in AppDomain.
             EditStartupDomainReload.Reload();
@@ -909,7 +930,6 @@ public partial class ReloadedUxmlElement : VisualElement {}");
             Assert.Same(typeof(Object), UnityEngine.UIElements.UxmlUtility.ParseType("Missing.Q861.Type, MissingAsm", typeof(Object)));
             Assert.Contains(logCapture.Exceptions, e => e is TypeLoadException && e.Message.Contains("Missing.Q861.Type"));
             GC.KeepAlive(pinnedDomain1);
-            return staleContext;
         }
 
         [Fact]
