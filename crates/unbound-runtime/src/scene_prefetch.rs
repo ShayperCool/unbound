@@ -687,26 +687,33 @@ mod tests {
         let other_only_tex_g = Guid::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").unwrap();
         let inst_prefab_g = Guid::parse("cccccccccccccccccccccccccccccccc").unwrap();
         let field_prefab_g = Guid::parse("dddddddddddddddddddddddddddddddd").unwrap();
+        let dual_prefab_g = Guid::parse("ffffffffffffffffffffffffffffffff").unwrap();
         let inst_tex_g = Guid::parse("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap();
 
         let root_scene = dir.join("Game.unity");
         let other_scene = dir.join("Menu.unity");
         let inst_prefab = dir.join("Placed.prefab");
         let field_prefab = dir.join("Bullet.prefab");
+        let dual_prefab = dir.join("Dual.prefab");
         let inst_tex = dir.join("Placed.png");
         let other_tex = dir.join("MenuOnly.png");
 
+        // Include CRLF endings and a prefab referenced first as m_SourcePrefab/target and later as
+        // a direct MonoBehaviour field so seen-GUID deduplication cannot suppress direct tagging.
         std::fs::write(
             &root_scene,
             format!(
-                "%YAML 1.1\n\
-                 m_NextScene: {{fileID: 102900000, guid: {other_scene_g}, type: 3}}\n\
-                 m_Modification:\n\
-                   m_Modifications:\n\
-                   - target: {{fileID: 123, guid: {inst_prefab_g}, type: 3}}\n\
-                 m_SourcePrefab: {{fileID: 100100000, guid: {inst_prefab_g}, type: 3}}\n\
-                 m_CorrespondingSourceObject: {{fileID: 123, guid: {inst_prefab_g}, type: 3}}\n\
-                 m_BulletPrefab: {{fileID: 100100000, guid: {field_prefab_g}, type: 3}}\n"
+                "%YAML 1.1\r\n\
+                 m_NextScene: {{fileID: 102900000, guid: {other_scene_g}, type: 3}}\r\n\
+                 m_Modification:\r\n\
+                   m_Modifications:\r\n\
+                   - target: {{fileID: 123, guid: {inst_prefab_g}, type: 3}}\r\n\
+                 m_SourcePrefab: {{fileID: 100100000, guid: {inst_prefab_g}, type: 3}}\r\n\
+                 m_CorrespondingSourceObject: {{fileID: 123, guid: {inst_prefab_g}, type: 3}}\r\n\
+                 m_SourcePrefab: {{fileID: 100100000, guid: {dual_prefab_g}, type: 3}}\r\n\
+                 - target: {{fileID: 456, guid: {dual_prefab_g}, type: 3}}\r\n\
+                 m_SpawnTemplate: {{fileID: 100100000, guid: {dual_prefab_g}, type: 3}}\r\n\
+                 m_BulletPrefab: {{fileID: 100100000, guid: {field_prefab_g}, type: 3}}\r\n"
             ),
         )
         .unwrap();
@@ -721,6 +728,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&field_prefab, "%YAML 1.1\n").unwrap();
+        std::fs::write(&dual_prefab, "%YAML 1.1\n").unwrap();
         std::fs::write(&inst_tex, b"\x89PNG\r\n\x1a\n").unwrap();
         std::fs::write(&other_tex, b"\x89PNG\r\n\x1a\n").unwrap();
 
@@ -729,6 +737,7 @@ mod tests {
             (other_only_tex_g, other_tex),
             (inst_prefab_g, inst_prefab),
             (field_prefab_g, field_prefab),
+            (dual_prefab_g, dual_prefab),
             (inst_tex_g, inst_tex),
         ]
         .into_iter()
@@ -747,6 +756,9 @@ mod tests {
         // Field-referenced prefab IS in direct.
         assert!(found.direct.contains(&field_prefab_g));
         assert!(!found.source_prefabs.contains(&field_prefab_g));
+        // Dual-referenced prefab appears in both source_prefabs and direct.
+        assert!(found.source_prefabs.contains(&dual_prefab_g));
+        assert!(found.direct.contains(&dual_prefab_g));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

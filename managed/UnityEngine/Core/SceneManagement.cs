@@ -655,10 +655,10 @@ namespace UnityEngine.SceneManagement
                 ? (budgetMs, clock) =>
                 {
                     double start = clock();
+                    int warmedThisStep = 0;
                     var warms = System.Threading.Volatile.Read(ref warmPrefabs);
                     if (warms != null && warmIndex < warms.Length)
                     {
-                        int warmedThisStep = 0;
                         while (warmIndex < warms.Length)
                         {
                             string guid = warms[warmIndex++];
@@ -681,6 +681,8 @@ namespace UnityEngine.SceneManagement
                                 : null);
                     }
                     var guids = System.Threading.Volatile.Read(ref preloadGuids);
+                    if (warmedThisStep > 0 && guids != null && preloadIndex < guids.Length && (clock() - start) >= budgetMs)
+                        return 0.15f;
                     if (guids != null && preloadIndex < guids.Length)
                     {
                         int loadedThisStep = 0;

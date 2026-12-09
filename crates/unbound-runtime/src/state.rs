@@ -3685,7 +3685,15 @@ fn prefetch_scene_assets(s: &RuntimeState, key: &str) -> Result<(u64, Vec<String
                     audio_assets.push((asset.file.clone(), meta));
                 }
             }
-            "yaml" | "prefab" => {
+            "yaml" => {
+                if large_yaml_files.len() < 64
+                    && seen_yaml.insert(asset.file.clone())
+                    && should_cache_yaml_file(&asset.file)
+                {
+                    large_yaml_files.push(asset.file.clone());
+                }
+            }
+            "prefab" if discovered.direct.contains(&guid) => {
                 if large_yaml_files.len() < 64
                     && seen_yaml.insert(asset.file.clone())
                     && should_cache_yaml_file(&asset.file)
@@ -3886,56 +3894,18 @@ fn load_documents_off_main(s: &RuntimeState, key: &str) -> Result<Vec<u8>> {
     {
         return Ok(Vec::new());
     }
-    let root_hash = s.imports.content_hash_of(&file).ok();
-    if let Some(root_hash) = root_hash
-        && let Some(prefetched) = s
-            .scene_prefetch
-            .lock()
-            .unwrap()
-            .take_documents(&file, &root_hash)
-        && prefetched_doc_deps_valid(s, &prefetched.deps)
-    {
-        return Ok(prefetched.bytes);
-    }
-    let cache_key = if should_cache_yaml_file(&file) {
-        root_hash.map(|hash| yaml_docs_cache_key(&file, &hash))
-    } else {
-        None
-    };
-    if let Some(key) = &cache_key
-        && let Ok(cached) = s
-            .imports
-            .get_blob::<CachedYamlDocs>(YAML_DOCS_CACHE_KIND, key)
-        && cached.encoded.0.starts_with(unbound_scene::BINARY_MAGIC)
-        && cached_yaml_deps_valid(s, &cached.deps)
-    {
-        return Ok(cached.encoded.0);
-    }
-    let Some((docs, deps)) = s
-        .loader
-        .try_load_with_deps_off_main(&file, &|dep_guid, dep_file| {
-            can_expand_prefab_off_main(s, dep_guid, dep_file)
-        })?
-    else {
-        return Ok(Vec::new());
-    };
-    let encoded = unbound_scene::encode_documents(&docs);
-    if let Some(key) = &cache_key
-        && !docs.is_empty()
-        && let Some(cached_deps) = build_cacheable_yaml_deps(s, &deps)
-    {
-        let entry = CachedYamlDocs {
-            deps: cached_deps,
-            encoded: RawBytes(encoded.clone()),
-        };
-        if let Err(e) = s.imports.put_keyed_blob(YAML_DOCS_CACHE_KIND, key, &entry) {
-            tracing::warn!("cannot cache yaml documents for {}: {e:#}", file.display());
-        }
-    }
-    Ok(encoded)
+    Ok(load_yaml_documents_cached_inner(s, &file, true)?.unwrap_or_default())
 }
 
 fn load_yaml_documents_cached(s: &RuntimeState, file: &Path) -> Result<Vec<u8>> {
+    Ok(load_yaml_documents_cached_inner(s, file, false)?.unwrap_or_default())
+}
+
+fn load_yaml_documents_cached_inner(
+    s: &RuntimeState,
+    file: &Path,
+    off_main: bool,
+) -> Result<Option<Vec<u8>>> {
     let root_hash = s.imports.content_hash_of(file).ok();
     if let Some(root_hash) = root_hash
         && let Some(prefetched) = s
@@ -3945,7 +3915,7 @@ fn load_yaml_documents_cached(s: &RuntimeState, file: &Path) -> Result<Vec<u8>> 
             .take_documents(file, &root_hash)
         && prefetched_doc_deps_valid(s, &prefetched.deps)
     {
-        return Ok(prefetched.bytes);
+        return Ok(Some(prefetched.bytes));
     }
     let cache_key = if should_cache_yaml_file(file) {
         root_hash.map(|hash| yaml_docs_cache_key(file, &hash))
@@ -3959,9 +3929,21 @@ fn load_yaml_documents_cached(s: &RuntimeState, file: &Path) -> Result<Vec<u8>> 
         && cached.encoded.0.starts_with(unbound_scene::BINARY_MAGIC)
         && cached_yaml_deps_valid(s, &cached.deps)
     {
-        return Ok(cached.encoded.0);
+        return Ok(Some(cached.encoded.0));
     }
-    let (docs, deps) = s.loader.load_with_deps(file)?;
+    let (docs, deps) = if off_main {
+        let Some(pair) = s
+            .loader
+            .try_load_with_deps_off_main(file, &|dep_guid, dep_file| {
+                can_expand_prefab_off_main(s, dep_guid, dep_file)
+            })?
+        else {
+            return Ok(None);
+        };
+        pair
+    } else {
+        s.loader.load_with_deps(file)?
+    };
     let encoded = unbound_scene::encode_documents(&docs);
     if let Some(key) = &cache_key
         && !docs.is_empty()
@@ -3975,7 +3957,7 @@ fn load_yaml_documents_cached(s: &RuntimeState, file: &Path) -> Result<Vec<u8>> 
             tracing::warn!("cannot cache yaml documents for {}: {e:#}", file.display());
         }
     }
-    Ok(encoded)
+    Ok(Some(encoded))
 }
 
 /// A model asset, imported through the import cache and held in a bounded in-memory LRU cache.
