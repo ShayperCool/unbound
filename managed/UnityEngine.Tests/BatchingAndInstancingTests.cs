@@ -94,7 +94,9 @@ namespace UnityEngine.Tests
             {
                 shader = name,
                 found = true,
-                tags = new Dictionary<string, string>(),
+                tags = name == "Tests/DisableBatch"
+                    ? new Dictionary<string, string> { ["DisableBatching"] = "True" }
+                    : new Dictionary<string, string>(),
                 dependencies = new Dictionary<string, string>(),
                 passes = new[]
                 {
@@ -131,23 +133,32 @@ namespace UnityEngine.Tests
             internal int SrpBatchingOps;
             internal bool LastSrpBatchingValue;
             internal List<float> DrawModelTx;
+            internal List<int> DrawSubmeshes;
         }
 
         static StreamSummary ScanStream(ReadOnlySpan<byte> buf)
         {
-            var s = new StreamSummary { DrawModelTx = new List<float>() };
+            var s = new StreamSummary { DrawModelTx = new List<float>(), DrawSubmeshes = new List<int>() };
             int pos = 0;
             while (pos < buf.Length)
             {
                 byte op = buf[pos++];
                 switch (op)
                 {
+                    case 6: // CameraOp: view(64) + proj(64) + flags(4) + optional clipPlanes(8)
+                    {
+                        uint flags = BitConverter.ToUInt32(buf.Slice(pos + 128, 4));
+                        pos += 132 + ((flags & 512) != 0 ? 8 : 0);
+                        break;
+                    }
                     case 8: // KeywordOp: strId(4) + bool(1)
                         pos += 5;
                         break;
                     case 9: // DrawOp
                     {
                         s.Draws++;
+                        int submesh = BitConverter.ToInt32(buf.Slice(pos + 8, 4));
+                        s.DrawSubmeshes.Add(submesh);
                         // mesh(8) + submesh(4) + material(8) + pass(4) = 24, model(64) -> tx at offset 24 + 48
                         float tx = BitConverter.ToSingle(buf.Slice(pos + 24 + 48, 4));
                         s.DrawModelTx.Add(tx);
@@ -177,6 +188,9 @@ namespace UnityEngine.Tests
                         break;
                     case 30: // MeshInstanceOp: index(4)+count(4)
                         pos += 8;
+                        break;
+                    case 41: // DefaultRenderingLayerOp: mask(4)
+                        pos += 4;
                         break;
                     case 44: // DefineStringOp: id(4) + len(4) + utf8
                     {
@@ -446,6 +460,14 @@ namespace UnityEngine.Tests
             var lmProps = BakedLighting.Apply(renderers[1], null, ref owned, ref kw, lightmaps: true, probes: false, proxyVolumes: false);
             Assert.Equal(new Vector4(1f, 1f, 0f, 0f), (Vector4)lmProps[Shader.PropertyToID("unity_LightmapST")]);
 
+            // Swapping MeshFilter.sharedMesh off the combined mesh restores authored lightmapScaleOffset.
+            renderers[1].GetComponent<MeshFilter>().sharedMesh = mesh;
+            owned = false;
+            kw = 0;
+            var swappedLmProps = BakedLighting.Apply(renderers[1], null, ref owned, ref kw, lightmaps: true, probes: false, proxyVolumes: false);
+            Assert.Equal(renderers[1].lightmapScaleOffset, (Vector4)swappedLmProps[Shader.PropertyToID("unity_LightmapST")]);
+            renderers[1].GetComponent<MeshFilter>().sharedMesh = combined;
+
             // Drawing all 3 static-batched children in a renderer list coalesces into 1 DrawIndexRange + 1 Draw.
             var data = new CullingData { Camera = cam };
             try
@@ -606,6 +628,136 @@ namespace UnityEngine.Tests
                 // 3 walls x 2 materials = 6 submeshes -> 2 contiguous DrawIndexRange calls (1 per material).
                 Assert.Equal(2, summary.DrawIndexRanges);
                 Assert.Equal(2, summary.Draws);
+            }
+            finally
+            {
+                data.Dispose();
+                FrameBuilder.Sources.Clear();
+                FrameBuilder.Sources.AddRange(prevSources);
+            }
+        }
+
+        [Fact]
+        public void StaticBatching_Preserves4DUvs_RespectsDisableBatching_AndMapsCommandBufferDrawRendererSubmesh()
+        {
+            using var mock = MockForwardPassInfo();
+            var shaderDisable = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/DisableBatch\" { SubShader { Tags { \"DisableBatching\"=\"True\" } Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var matDisable = Track(new Material(shaderDisable));
+            var matOverrideDisable = MakeInstancedForwardMaterial(out _, enableInstancing: false);
+            matOverrideDisable.SetOverrideTag("DisableBatching", "True");
+            var matNormal = MakeInstancedForwardMaterial(out _, enableInstancing: false);
+
+            var mesh4D = Track(new Mesh
+            {
+                name = "Mesh4DUV",
+                vertices = new[] { Vector3.zero, Vector3.right, Vector3.up },
+                triangles = new[] { 0, 1, 2 },
+            });
+            mesh4D.SetUVs(0, new List<Vector4>
+            {
+                new Vector4(0.1f, 0.2f, 0.3f, 0.4f),
+                new Vector4(0.5f, 0.6f, 0.7f, 0.8f),
+                new Vector4(0.9f, 1.0f, 1.1f, 1.2f),
+            });
+            mesh4D.RecalculateBounds();
+
+            var root = Track(new GameObject("Root4D"));
+            var rs = new MeshRenderer[3];
+            for (int i = 0; i < 3; i++)
+            {
+                var go = Track(new GameObject("Q" + i));
+                go.transform.SetParent(root.transform, false);
+                go.transform.localPosition = new Vector3(i * 2f, 0f, 0f);
+                go.AddComponent<MeshFilter>().sharedMesh = mesh4D;
+                var mr = go.AddComponent<MeshRenderer>();
+                mr.sharedMaterial = matNormal;
+                rs[i] = mr;
+            }
+            // Add two renderers with DisableBatching=True — neither must be statically batched.
+            var dis0 = Track(new GameObject("Dis0"));
+            dis0.transform.SetParent(root.transform, false);
+            dis0.AddComponent<MeshFilter>().sharedMesh = mesh4D;
+            var disMr0 = dis0.AddComponent<MeshRenderer>();
+            disMr0.sharedMaterial = matDisable;
+            var dis1 = Track(new GameObject("Dis1"));
+            dis1.transform.SetParent(root.transform, false);
+            dis1.AddComponent<MeshFilter>().sharedMesh = mesh4D;
+            var disMr1 = dis1.AddComponent<MeshRenderer>();
+            disMr1.sharedMaterial = matOverrideDisable;
+
+            StaticBatchingUtility.Combine(root);
+            Assert.False(disMr0.isPartOfStaticBatch);
+            Assert.False(disMr1.isPartOfStaticBatch);
+            Assert.All(rs, r => Assert.True(r.isPartOfStaticBatch));
+
+            // 4D UV channel dimension and z/w components must survive combining.
+            var combined = rs[0].GetComponent<MeshFilter>().sharedMesh;
+            Assert.Equal(4, combined.GetVertexAttributeDimension(VertexAttribute.TexCoord0));
+            var outUvs = new List<Vector4>();
+            combined.GetUVs(0, outUvs);
+            Assert.Equal(9, outUvs.Count);
+            Assert.Equal(new Vector4(0.1f, 0.2f, 0.3f, 0.4f), outUvs[0]);
+            Assert.Equal(new Vector4(0.9f, 1.0f, 1.1f, 1.2f), outUvs[8]);
+
+            // CommandBuffer.DrawRenderer on the 2nd and 3rd static-batched children must emit
+            // each renderer's mapped submesh index in the combined mesh, not 0.
+            using var cmd = new CommandBuffer();
+            cmd.DrawRenderer(rs[0], matNormal, 0, 0);
+            cmd.DrawRenderer(rs[1], matNormal, 0, 0);
+            cmd.DrawRenderer(rs[2], matNormal, 0, 0);
+            GfxStream.Flush();
+            Graphics.ExecuteCommandBuffer(cmd);
+            var summary = ScanStream(GfxStream.Recorded);
+            Assert.Equal(3, summary.Draws);
+            Assert.Equal(new[] { rs[0].subMeshStartIndex, rs[1].subMeshStartIndex, rs[2].subMeshStartIndex }, summary.DrawSubmeshes);
+            Assert.Equal(3, new HashSet<int>(summary.DrawSubmeshes).Count);
+        }
+
+        [Fact]
+        public void ReuseProperties_DoesNotAliasInPlaceMutatedPropertyBlockAcrossOverrideDraws()
+        {
+            using var mock = MockForwardPassInfo();
+            var prevSources = FrameBuilder.Sources.ToArray();
+            var cam = Track(new GameObject("Cam")).AddComponent<Camera>();
+            var mesh = MakeQuadMesh();
+            var mat = MakeInstancedForwardMaterial(out _, enableInstancing: false);
+            var overrideMat = MakeInstancedForwardMaterial(out _, enableInstancing: false);
+
+            var go = Track(new GameObject("MpbObj"));
+            go.transform.position = new Vector3(0f, 0f, 5f);
+            go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var mr = go.AddComponent<MeshRenderer>();
+            mr.sharedMaterial = mat;
+
+            var mpb = new MaterialPropertyBlock();
+            mpb.SetVector("_BaseColor", new Vector4(1f, 0f, 0f, 1f));
+            mr.SetPropertyBlock(mpb);
+
+            var data = new CullingData { Camera = cam };
+            try
+            {
+                FrameBuilder.Sources.Clear();
+                data.Visible.Add(mr);
+                var tags = new List<ShaderTagId> { new ShaderTagId("UniversalForward") };
+                var drawing = new DrawingSettings(tags[0], new SortingSettings(cam) { criteria = SortingCriteria.CommonOpaque })
+                {
+                    overrideMaterial = overrideMat,
+                    overrideMaterialPassIndex = 0,
+                };
+                var filtering = new FilteringSettings(RenderQueueRange.all);
+
+                // Two consecutive DrawRendererList calls with overrideMaterial (no PassTags emitted)
+                // and an in-place SetPropertyBlock mutation between them without flushing GfxStream.
+                GfxStream.Flush();
+                FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
+                mpb.SetVector("_BaseColor", new Vector4(0f, 1f, 0f, 1f));
+                mr.SetPropertyBlock(mpb);
+                FrameBuilder.DrawRendererList(data, drawing, filtering, tags);
+
+                var summary = ScanStream(GfxStream.Recorded);
+                Assert.Equal(2, summary.Draws);
+                Assert.Equal(0, summary.ReusePropertyDraws);
             }
             finally
             {

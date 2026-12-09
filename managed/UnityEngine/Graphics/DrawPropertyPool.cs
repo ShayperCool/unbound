@@ -42,9 +42,10 @@ namespace Unbound.Runtime
                 s_Used = m_Start;
                 s_VectorBoxUsed = m_VectorBoxStart;
                 s_VectorPairUsed = m_VectorPairStart;
-                // Recycled dictionaries, boxes, or Vector4[] pairs may be overwritten with new
-                // values on the next scope, so GfxStream must not reuse their reference.
-                if (recycled) GfxStream.InvalidateDrawPropertyReuse();
+                // Recycled dictionaries/boxes/arrays may be overwritten on the next scope, and
+                // exiting the outermost scope returns control to user/SRP code that may mutate
+                // non-pooled dictionaries (such as a renderer's MaterialPropertyBlock) in place.
+                if (recycled || s_Depth == 0) GfxStream.InvalidateDrawPropertyReuse();
             }
         }
 

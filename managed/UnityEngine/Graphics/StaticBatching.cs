@@ -144,6 +144,8 @@ namespace UnityEngine
                     }
                 }
                 if (!allTriangles) continue;
+                var mats = renderer.m_Materials;
+                if (HasDisableBatchingMaterial(mats)) continue;
                 if (!seen.Add(renderer)) continue;
 
                 bool hasBakedLm = renderer.lightmapIndex >= 0 && renderer.lightmapIndex < 0xFFFE
@@ -153,7 +155,6 @@ namespace UnityEngine
                 var key = new GroupKey { Channels = channels, BakeLightmapUV = bakeLm };
                 if (!groups.TryGetValue(key, out var list))
                     groups[key] = list = new List<Candidate>();
-                var mats = renderer.m_Materials;
                 int matId = mats != null && mats.Length > 0 && mats[0] != null ? mats[0].GetInstanceID() : 0;
                 list.Add(new Candidate
                 {
@@ -225,8 +226,7 @@ namespace UnityEngine
                 if (present)
                 {
                     uvs[ch] = new Vector4[totalVertices];
-                    int dim = (channels & (8 << ch)) != 0 ? ((channels >> (16 + 2 * ch)) & 3) : 2;
-                    uvDims[ch] = dim == 0 ? 2 : dim;
+                    uvDims[ch] = (channels & (8 << ch)) != 0 ? (((channels >> (16 + 2 * ch)) & 3) + 1) : 2;
                 }
             }
 
@@ -496,8 +496,21 @@ namespace UnityEngine
             m.m10 * v.x + m.m11 * v.y + m.m12 * v.z,
             m.m20 * v.x + m.m21 * v.y + m.m22 * v.z);
 
+        static bool HasDisableBatchingMaterial(Material[] mats)
+        {
+            if (mats == null) return false;
+            for (int i = 0; i < mats.Length; i++)
+            {
+                var mat = mats[i];
+                if (mat == null || mat.m_Destroyed) continue;
+                if (string.Equals(mat.SilentSubShaderTag("DisableBatching"), "True", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
         /// <summary>A mesh's vertex channels as bits (same layout criteria as Unity's static
-        /// batcher).</summary>
+        /// batcher; encodes UV dimensions 1..4 as 0..3 in two bits per channel).</summary>
         static int Channels(Mesh mesh)
         {
             int bits = 0;
@@ -506,7 +519,11 @@ namespace UnityEngine
             if (mesh.HasVertexAttribute(VertexAttribute.Tangent)) bits |= 2;
             if (mesh.HasVertexAttribute(VertexAttribute.Color)) bits |= 4;
             for (int i = 0; i < 8; i++)
-                if (mesh.HasVertexAttribute(VertexAttribute.TexCoord0 + i)) bits |= (8 << i) | ((mesh.m_UVDimensions[i] & 3) << (16 + 2 * i));
+            {
+                if (!mesh.HasVertexAttribute(VertexAttribute.TexCoord0 + i)) continue;
+                int dimMinus1 = Math.Clamp(mesh.m_UVDimensions[i], 1, 4) - 1;
+                bits |= (8 << i) | (dimMinus1 << (16 + 2 * i));
+            }
             return bits;
         }
     }

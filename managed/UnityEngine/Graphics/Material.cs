@@ -1534,6 +1534,35 @@ namespace UnityEngine
             return info != null && info.DrawnShader == m_Shader.SourceName && info.Tags.TryGetValue(tag, out var drawn) ? drawn : null;
         }
 
+        /// <summary>Silent SubShader tag lookup checking material tag overrides, declared active
+        /// SubShader tags, and resolved pass-info tags without emitting stub warnings.</summary>
+        internal string SilentSubShaderTag(string tag)
+        {
+            if (m_Tags.TryGetValue(tag, out var value)) return value;
+            if (m_Shader != null)
+            {
+                var active = m_Shader.ActiveSubShader(null, null);
+                if (active == null)
+                {
+                    var decl = Unbound.Runtime.ShaderDeclarations.Of(m_Shader);
+                    if (decl.SubShadersKnown && decl.SubShaders.Count > 0)
+                    {
+                        var first = decl.SubShaders[0];
+                        if (first.Lod == null
+                            && Unbound.Runtime.ShaderDeclarations.RunsUnder(
+                                Unbound.Runtime.ShaderDeclarations.Tag(first.Tags, "RenderPipeline"), Shader.globalRenderPipeline))
+                            active = first;
+                    }
+                }
+                if (active != null && Unbound.Runtime.ShaderDeclarations.Tag(active.Tags, tag) is { } declValue)
+                    return declValue;
+                var info = Unbound.Runtime.ShaderPassInfo.Of(m_Shader);
+                if (info != null && info.DrawnShader == m_Shader.SourceName && info.Tags.TryGetValue(tag, out var drawn))
+                    return drawn;
+            }
+            return null;
+        }
+
         /// <summary>Activates a pass for GL drawing and Graphics.DrawMeshNow.</summary>
         public bool SetPass(int pass)
         {

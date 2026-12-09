@@ -542,6 +542,7 @@ namespace UnityEngine
             {
                 (m_OwnBlock ??= new MaterialPropertyBlock()).Assign(properties);
                 m_PropertyBlock = m_OwnBlock;
+                GfxStream.InvalidateDrawPropertyReuse();
             }
             Dirty();
         }
@@ -572,7 +573,10 @@ namespace UnityEngine
             else if (properties.isEmpty)
                 (m_MaterialBlocks ??= new Dictionary<int, MaterialPropertyBlock>())[materialIndex] = null;
             else if (m_MaterialBlocks != null && m_MaterialBlocks.TryGetValue(materialIndex, out var own) && own != null)
+            {
                 own.Assign(properties);
+                GfxStream.InvalidateDrawPropertyReuse();
+            }
             else
                 (m_MaterialBlocks ??= new Dictionary<int, MaterialPropertyBlock>())[materialIndex] = properties.Copy();
             Dirty();
@@ -759,6 +763,10 @@ namespace UnityEngine
             model = RenderMatrix;
             return null;
         }
+
+        /// <summary>Maps a renderer-local submesh index to the submesh index in the mesh returned
+        /// by <see cref="DrawGeometry"/> (differs from identity for static-batched meshes).</summary>
+        internal virtual int MapDrawSubmesh(int submeshIndex) => submeshIndex;
 
         /// <summary>How the renderer's draws interact with sprite masks (renderers that have a
         /// maskInteraction).</summary>
@@ -1255,6 +1263,18 @@ namespace UnityEngine
                 return;
             }
             FrameBuilder.AddMeshDraws(this, mesh, model, Color.white, camera, into);
+        }
+
+        internal override int MapDrawSubmesh(int submeshIndex)
+        {
+            if (TextMesh.Of(m_GameObject) != null) return submeshIndex;
+            if (!UsesCombinedStaticMesh(out var combined) || m_StaticBatchSubMeshCount <= 0)
+                return submeshIndex;
+            int local = Math.Clamp(submeshIndex, 0, m_StaticBatchSubMeshCount - 1);
+            int maxSub = Math.Max(0, combined.subMeshCount - 1);
+            if (m_StaticBatchSubMeshes != null && local < m_StaticBatchSubMeshes.Length)
+                return Math.Min(m_StaticBatchSubMeshes[local], maxSub);
+            return Math.Min(m_StaticBatchFirstSubMesh + local, maxSub);
         }
 
         internal override Mesh DrawGeometry(out Matrix4x4 model)
