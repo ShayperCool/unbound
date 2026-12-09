@@ -2328,6 +2328,10 @@ namespace Unbound.Runtime
             internal byte Kind;
             internal int Start;
             internal int Count;
+            internal Renderer Renderer;
+            internal Transform ModelTransform;
+            internal int ModelVersion;
+            internal ulong CheckedTransformEpoch;
         }
 
         struct CachedShadowDraw
@@ -2355,13 +2359,13 @@ namespace Unbound.Runtime
             internal Matrix4x4 Model;
         }
 
+        const int MaxRetainedShadowSlotDraws = 8192;
         static ShadowSlotCacheEntry[] s_ShadowSlotCache = new ShadowSlotCacheEntry[256];
         static CachedShadowDraw[] s_ShadowSlotDraws = new CachedShadowDraw[256];
         static int s_ShadowSlotDrawCount;
         static int s_ShadowSlotCacheDepth;
+        static bool s_ShadowSlotCachePopulated;
         static int s_ShadowCacheStamp = 1;
-        static int s_ShadowCacheFrame = -1;
-        static ulong s_ShadowCacheTransformEpoch;
         static int s_ShadowCacheLodEpoch = -1;
         static int s_ShadowCachePassGen = -1;
         static int s_ShadowCacheTexSync = -1;
@@ -2376,19 +2380,46 @@ namespace Unbound.Runtime
         static float s_ShadowCacheScaleW = -1f;
         static float s_ShadowCacheScaleH = -1f;
 
-        /// <summary>Releases material and transform references held by the per-frame shadow slot
-        /// draw cache at the end of a frame so unloaded assets are never retained.</summary>
-        internal static void EndFrameShadowSlotCache()
+        /// <summary>Releases all cached shadow slot references immediately (called on domain reload,
+        /// asset unload, or when a cached renderer/material/mesh was mutated or destroyed).</summary>
+        internal static void ClearShadowSlotCache()
         {
             if (s_ShadowSlotCacheDepth != 0) return;
             ClearShadowSlotDraws();
+            ClearShadowSlotEntryRefs();
+            s_ShadowSlotCachePopulated = false;
             s_ShadowCacheStamp++;
             if (s_ShadowCacheStamp <= 0)
             {
                 Array.Clear(s_ShadowSlotCache);
                 s_ShadowCacheStamp = 1;
             }
-            s_ShadowCacheFrame = -1;
+            s_ShadowCacheMatVersion = -1;
+            s_ShadowCacheMeshVersion = -1;
+            s_ShadowCacheRendererVersion = -1;
+        }
+
+        /// <summary>End-of-frame hook: keeps valid static shadow draw entries across frames, while
+        /// immediately dropping references whenever any renderer, material, mesh, or texture was
+        /// edited or destroyed so unloaded assets are never retained past the frame.</summary>
+        internal static void EndFrameShadowSlotCache()
+        {
+            if (s_ShadowSlotCacheDepth != 0 || !s_ShadowSlotCachePopulated) return;
+            if (s_ShadowCacheRendererVersion != Renderer.s_AnyStateVersion
+                || s_ShadowCacheMatVersion != Material.s_AnyVersion
+                || s_ShadowCacheMeshVersion != Mesh.s_AnyVersion
+                || s_ShadowCacheTexDestroyed != Texture.s_DestroyedEpoch
+                || s_ShadowSlotDrawCount > MaxRetainedShadowSlotDraws)
+                ClearShadowSlotCache();
+        }
+
+        static void ClearShadowSlotEntryRefs()
+        {
+            for (int i = 0; i < s_ShadowSlotCache.Length; i++)
+            {
+                s_ShadowSlotCache[i].Renderer = null;
+                s_ShadowSlotCache[i].ModelTransform = null;
+            }
         }
 
         static void ClearShadowSlotDraws()
@@ -2401,9 +2432,8 @@ namespace Unbound.Runtime
             s_ShadowSlotDrawCount = 0;
         }
 
-        static int BeginShadowSlotCachePass(int frameCount, bool hasTransformEpoch, bool useSortLayer, bool anyTextMesh, string singleTag)
+        static int BeginShadowSlotCachePass(bool useSortLayer, bool anyTextMesh, string singleTag)
         {
-            ulong transformEpoch = RenderWorldNative.CurrentTransformEpoch;
             int lodEpoch = Shader.s_LodEpoch;
             int passGen = ShaderPassInfo.s_Generation;
             int texSync = Texture.s_SyncEpoch;
@@ -2415,10 +2445,7 @@ namespace Unbound.Runtime
             float scaleW = ScalableBufferManager.widthScaleFactor;
             float scaleH = ScalableBufferManager.heightScaleFactor;
 
-            bool reusable = hasTransformEpoch
-                && frameCount == s_ShadowCacheFrame
-                && transformEpoch == s_ShadowCacheTransformEpoch
-                && lodEpoch == s_ShadowCacheLodEpoch
+            bool reusable = lodEpoch == s_ShadowCacheLodEpoch
                 && passGen == s_ShadowCachePassGen
                 && texSync == s_ShadowCacheTexSync
                 && texDestroyed == s_ShadowCacheTexDestroyed
@@ -2430,19 +2457,22 @@ namespace Unbound.Runtime
                 && useSortLayer == s_ShadowCacheUseSortLayer
                 && anyTextMesh == s_ShadowCacheAnyTextMesh
                 && scaleW == s_ShadowCacheScaleW
-                && scaleH == s_ShadowCacheScaleH;
+                && scaleH == s_ShadowCacheScaleH
+                && s_ShadowSlotDrawCount <= MaxRetainedShadowSlotDraws;
 
             if (!reusable)
             {
-                if (s_ShadowSlotCacheDepth == 1) ClearShadowSlotDraws();
+                if (s_ShadowSlotCacheDepth == 1)
+                {
+                    ClearShadowSlotDraws();
+                    ClearShadowSlotEntryRefs();
+                }
                 s_ShadowCacheStamp++;
                 if (s_ShadowCacheStamp <= 0)
                 {
                     Array.Clear(s_ShadowSlotCache);
                     s_ShadowCacheStamp = 1;
                 }
-                s_ShadowCacheFrame = hasTransformEpoch ? frameCount : -1;
-                s_ShadowCacheTransformEpoch = transformEpoch;
                 s_ShadowCacheLodEpoch = lodEpoch;
                 s_ShadowCachePassGen = passGen;
                 s_ShadowCacheTexSync = texSync;
@@ -2547,7 +2577,8 @@ namespace Unbound.Runtime
                             }
                         }
                         Unbound.Runtime.Jobs.JobSystem.SyncTransformJobs();
-                        int stamp = BeginShadowSlotCachePass(frameCount, hasTransformEpoch, useSortLayer, anyTextMesh, singleTag);
+                        ulong transformEpoch = hasTransformEpoch ? RenderWorldNative.CurrentTransformEpoch : 0UL;
+                        int stamp = BeginShadowSlotCachePass(useSortLayer, anyTextMesh, singleTag);
                         if (snapVis.Count > 0)
                         {
                             if (keys.Length < snapVis.Count)
@@ -2561,7 +2592,8 @@ namespace Unbound.Runtime
                                 var r = snapVis[i];
                                 if (r is null || r.m_Destroyed) continue;
                                 int slot = r.m_NativeRenderSlot;
-                                if (TryAppendCachedShadowSlot(slot, stamp, rangeLow, rangeHigh, useQueue, slotCache, slotDraws, scratch, ref keys, ref keyCount, out byte hitKind))
+                                if (TryAppendCachedShadowSlot(slot, stamp, frameCount, hasTransformEpoch, transformEpoch,
+                                    rangeLow, rangeHigh, useQueue, slotCache, slotDraws, scratch, ref keys, ref keyCount, out byte hitKind))
                                 {
                                     r.m_RenderedFrame = frameCount;
                                     if (hitKind == ShadowSlotFallback)
@@ -2571,7 +2603,7 @@ namespace Unbound.Runtime
                                     }
                                     continue;
                                 }
-                                CollectFastShadowSlot(slot, r, stamp, frameCount,
+                                CollectFastShadowSlot(slot, r, stamp, frameCount, hasTransformEpoch, transformEpoch,
                                     singleTag, rangeLow, rangeHigh, useSortLayer, useQueue, anyTextMesh,
                                     context, listItems, scratch, ref keys, ref keyCount,
                                     ref lastSyncedMat, ref lastSyncedHandle);
@@ -2588,7 +2620,8 @@ namespace Unbound.Runtime
                 }
                 else if (visCount > 0)
                 {
-                    int stamp = BeginShadowSlotCachePass(frameCount, hasTransformEpoch, useSortLayer, anyTextMesh, singleTag);
+                    ulong transformEpoch = hasTransformEpoch ? RenderWorldNative.CurrentTransformEpoch : 0UL;
+                    int stamp = BeginShadowSlotCachePass(useSortLayer, anyTextMesh, singleTag);
                     if (keys.Length < visCount)
                         keys = scratch.FastShadowKeys = new CameraContext.FastShadowKey[Math.Max(visCount, keys.Length * 2)];
 
@@ -2601,11 +2634,12 @@ namespace Unbound.Runtime
                     for (int i = 0; i < visCount; i++)
                     {
                         int slot = (int)visBuf[i];
-                        if (TryAppendCachedShadowSlot(slot, stamp, rangeLow, rangeHigh, useQueue, slotCache, slotDraws, scratch, ref keys, ref keyCount, out byte hitKind))
+                        if (TryAppendCachedShadowSlot(slot, stamp, frameCount, hasTransformEpoch, transformEpoch,
+                            rangeLow, rangeHigh, useQueue, slotCache, slotDraws, scratch, ref keys, ref keyCount, out byte hitKind))
                         {
                             if (hitKind == ShadowSlotFallback)
                             {
-                                var fb = RenderRegistry.Renderers.SlotAt(slot);
+                                var fb = slotCache[slot].Renderer;
                                 if (fb is null || fb.m_Destroyed) continue;
                                 fb.m_RenderedFrame = frameCount;
                                 if (canSkinBatch && fb is SkinnedMeshRenderer fbSmr && fbSmr.NeedsSkinForCurrentPass)
@@ -2627,7 +2661,7 @@ namespace Unbound.Runtime
                             skinBatch.Add(smr);
                             continue;
                         }
-                        CollectFastShadowSlot(slot, r, stamp, frameCount,
+                        CollectFastShadowSlot(slot, r, stamp, frameCount, hasTransformEpoch, transformEpoch,
                             singleTag, rangeLow, rangeHigh, useSortLayer, useQueue, anyTextMesh,
                             context, listItems, scratch, ref keys, ref keyCount,
                             ref lastSyncedMat, ref lastSyncedHandle);
@@ -2933,44 +2967,55 @@ namespace Unbound.Runtime
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        static bool TryAppendCachedShadowSlot(int slot, int stamp, int rangeLow, int rangeHigh, bool useQueue,
+        static bool TryAppendCachedShadowSlot(int slot, int stamp, int frameCount, bool hasTransformEpoch, ulong transformEpoch,
+            int rangeLow, int rangeHigh, bool useQueue,
             ShadowSlotCacheEntry[] slotCache, CachedShadowDraw[] slotDraws, CameraContext.RendererListScratch scratch,
             ref CameraContext.FastShadowKey[] keys, ref int keyCount, out byte hitKind)
         {
             if ((uint)slot < (uint)slotCache.Length)
             {
-                ref readonly var entry = ref slotCache[slot];
+                ref var entry = ref slotCache[slot];
                 if (entry.Stamp == stamp)
                 {
                     byte kind = entry.Kind;
-                    hitKind = kind;
-                    if (kind == ShadowSlotSingleFast)
+                    if (kind == ShadowSlotSingleFast || kind == ShadowSlotMultiFast)
                     {
-                        ref readonly var d = ref slotDraws[entry.Start];
-                        if (d.Queue >= rangeLow && d.Queue <= rangeHigh)
+                        var modelTransform = entry.ModelTransform;
+                        if (modelTransform != null && (!hasTransformEpoch || entry.CheckedTransformEpoch != transformEpoch))
                         {
-                            if (keyCount == keys.Length)
+                            if (!modelTransform.TryGetCleanWorldVersion(out int ver) || ver != entry.ModelVersion)
                             {
-                                Array.Resize(ref scratch.FastShadowKeys, keys.Length * 2);
-                                keys = scratch.FastShadowKeys;
+                                hitKind = ShadowSlotUncached;
+                                return false;
                             }
-                            keys[keyCount++] = new CameraContext.FastShadowKey
-                            {
-                                HighKey = d.HighKey,
-                                QueueShader = useQueue ? d.QueueShader : d.ZeroQueueShader,
-                                VariantKey = d.VariantKey,
-                                StateMat = d.StateMat,
-                                Mesh = d.Mesh,
-                                SubmeshOrIndexStart = d.SubmeshOrIndexStart,
-                                Index = entry.Start,
-                                Sequence = s_Sequence++,
-                            };
+                            if (hasTransformEpoch) entry.CheckedTransformEpoch = transformEpoch;
                         }
-                        return true;
-                    }
-                    if (kind == ShadowSlotSkip || kind == ShadowSlotFallback) return true;
-                    if (kind == ShadowSlotMultiFast)
-                    {
+                        if (entry.Renderer != null) entry.Renderer.m_RenderedFrame = frameCount;
+                        hitKind = kind;
+                        if (kind == ShadowSlotSingleFast)
+                        {
+                            ref readonly var d = ref slotDraws[entry.Start];
+                            if (d.Queue >= rangeLow && d.Queue <= rangeHigh)
+                            {
+                                if (keyCount == keys.Length)
+                                {
+                                    Array.Resize(ref scratch.FastShadowKeys, keys.Length * 2);
+                                    keys = scratch.FastShadowKeys;
+                                }
+                                keys[keyCount++] = new CameraContext.FastShadowKey
+                                {
+                                    HighKey = d.HighKey,
+                                    QueueShader = useQueue ? d.QueueShader : d.ZeroQueueShader,
+                                    VariantKey = d.VariantKey,
+                                    StateMat = d.StateMat,
+                                    Mesh = d.Mesh,
+                                    SubmeshOrIndexStart = d.SubmeshOrIndexStart,
+                                    Index = entry.Start,
+                                    Sequence = s_Sequence++,
+                                };
+                            }
+                            return true;
+                        }
                         int end = entry.Start + entry.Count;
                         for (int di = entry.Start; di < end; di++)
                         {
@@ -2995,13 +3040,24 @@ namespace Unbound.Runtime
                         }
                         return true;
                     }
+                    if (kind == ShadowSlotSkip)
+                    {
+                        if (entry.Renderer != null) entry.Renderer.m_RenderedFrame = frameCount;
+                        hitKind = kind;
+                        return true;
+                    }
+                    if (kind == ShadowSlotFallback)
+                    {
+                        hitKind = kind;
+                        return true;
+                    }
                 }
             }
             hitKind = ShadowSlotUncached;
             return false;
         }
 
-        static void CollectFastShadowSlot(int slot, Renderer r, int stamp, int frameCount,
+        static void CollectFastShadowSlot(int slot, Renderer r, int stamp, int frameCount, bool hasTransformEpoch, ulong transformEpoch,
             string singleTag, int rangeLow, int rangeHigh,
             bool useSortLayer, bool useQueue, bool anyTextMesh, CameraContext context, List<DrawItem> listItems,
             CameraContext.RendererListScratch scratch,
@@ -3015,11 +3071,58 @@ namespace Unbound.Runtime
                 && mr.MaskInteraction == SpriteMaskInteraction.None
                 && (!anyTextMesh || TextMesh.Of(mr.m_GameObject) == null))
             {
+                // Fast in-place matrix refresh when a cached MeshRenderer moved between frames
+                // without any material, mesh, or renderer-state mutation.
+                if ((uint)slot < (uint)s_ShadowSlotCache.Length)
+                {
+                    ref var existing = ref s_ShadowSlotCache[slot];
+                    if (existing.Stamp == stamp
+                        && (existing.Kind == ShadowSlotSingleFast || existing.Kind == ShadowSlotMultiFast)
+                        && existing.ModelTransform != null
+                        && ReferenceEquals(existing.Renderer, r))
+                    {
+                        Matrix4x4 updatedModel = existing.Count > 0 && s_ShadowSlotDraws[existing.Start].StaticBatchRoot != null
+                            ? existing.ModelTransform.LocalToWorldFast
+                            : mr.RenderMatrixFast;
+                        bool updatedMirrored = IsMirrored(in updatedModel);
+                        bool cleanVer = existing.ModelTransform.TryGetCleanWorldVersion(out int newVer);
+                        existing.ModelVersion = cleanVer ? newVer : int.MinValue;
+                        existing.CheckedTransformEpoch = cleanVer && hasTransformEpoch ? transformEpoch : ulong.MaxValue;
+                        int end = existing.Start + existing.Count;
+                        for (int di = existing.Start; di < end; di++)
+                        {
+                            ref var cd = ref s_ShadowSlotDraws[di];
+                            cd.Model = updatedModel;
+                            bool keyMirrored = cd.SbIndexCount > 0 && !cd.HasModel ? false : updatedMirrored;
+                            cd.StateMat = ((ulong)(keyMirrored ? 1u : 0u) << 32) | (cd.StateMat & 0xFFFFFFFFUL);
+                            if (cd.Queue >= rangeLow && cd.Queue <= rangeHigh)
+                            {
+                                if (keyCount == keys.Length)
+                                {
+                                    Array.Resize(ref scratch.FastShadowKeys, keys.Length * 2);
+                                    keys = scratch.FastShadowKeys;
+                                }
+                                keys[keyCount++] = new CameraContext.FastShadowKey
+                                {
+                                    HighKey = cd.HighKey,
+                                    QueueShader = useQueue ? cd.QueueShader : cd.ZeroQueueShader,
+                                    VariantKey = cd.VariantKey,
+                                    StateMat = cd.StateMat,
+                                    Mesh = cd.Mesh,
+                                    SubmeshOrIndexStart = cd.SubmeshOrIndexStart,
+                                    Index = di,
+                                    Sequence = s_Sequence++,
+                                };
+                            }
+                        }
+                        return;
+                    }
+                }
                 var materials = mr.m_Materials;
                 int matCount = materials.Length;
                 if (matCount == 0)
                 {
-                    WriteShadowSlotEntry(slot, stamp, ShadowSlotSkip, 0, 0);
+                    WriteShadowSlotEntry(slot, stamp, ShadowSlotSkip, 0, 0, r, null, 0, 0UL);
                     return;
                 }
                 bool allFast = true;
@@ -3043,7 +3146,7 @@ namespace Unbound.Runtime
                     Mesh mesh = usesCombined ? combined : mr.CachedFilterMesh();
                     if (mesh == null)
                     {
-                        WriteShadowSlotEntry(slot, stamp, ShadowSlotSkip, 0, 0);
+                        WriteShadowSlotEntry(slot, stamp, ShadowSlotSkip, 0, 0, r, null, 0, 0UL);
                         return;
                     }
                     int submeshOffset = isStaticBatched ? mr.m_StaticBatchFirstSubMesh : 0;
@@ -3055,6 +3158,9 @@ namespace Unbound.Runtime
                     bool rootlessStatic = false;
                     bool hasModel = false;
                     bool mirrored = false;
+                    Transform modelTransform = null;
+                    int modelVersion = 0;
+                    ulong checkedEpoch = 0UL;
                     Matrix4x4 model = default;
                     ulong highKey = 0UL;
                     int drawStart = s_ShadowSlotDrawCount;
@@ -3077,10 +3183,12 @@ namespace Unbound.Runtime
                                     rootlessStatic = true;
                                     hasModel = false;
                                     mirrored = false;
+                                    modelTransform = null;
                                 }
                                 else
                                 {
                                     hasModel = true;
+                                    modelTransform = sbRoot;
                                     model = sbRoot.LocalToWorldFast;
                                     mirrored = IsMirrored(in model);
                                 }
@@ -3088,8 +3196,15 @@ namespace Unbound.Runtime
                             else
                             {
                                 hasModel = true;
+                                modelTransform = mr.m_StaticBatched ? mr.m_StaticBatchRoot : mr.transform;
                                 model = mr.RenderMatrixFast;
                                 mirrored = IsMirrored(in model);
+                            }
+                            if (modelTransform != null)
+                            {
+                                bool cleanVer = modelTransform.TryGetCleanWorldVersion(out int ver);
+                                modelVersion = cleanVer ? ver : int.MinValue;
+                                checkedEpoch = cleanVer && hasTransformEpoch ? transformEpoch : ulong.MaxValue;
                             }
                             if (useSortLayer)
                             {
@@ -3140,7 +3255,7 @@ namespace Unbound.Runtime
                         cd.Mesh = meshHandle;
                         cd.MaterialHandle = matHandle;
                         cd.Material = mat;
-                        cd.StaticBatchRoot = isStaticBatched ? mr.m_StaticBatchRoot : null;
+                        cd.StaticBatchRoot = usesCombined ? mr.m_StaticBatchRoot : null;
                         cd.Submesh = submesh;
                         cd.PassCount = passCount;
                         cd.Queue = queue;
@@ -3182,17 +3297,18 @@ namespace Unbound.Runtime
                     }
 
                     byte kind = addedCount == 0 ? ShadowSlotSkip : (addedCount == 1 ? ShadowSlotSingleFast : ShadowSlotMultiFast);
-                    WriteShadowSlotEntry(slot, stamp, kind, drawStart, addedCount);
+                    WriteShadowSlotEntry(slot, stamp, kind, drawStart, addedCount, r, modelTransform, modelVersion, checkedEpoch);
                     return;
                 }
             }
-            WriteShadowSlotEntry(slot, stamp, ShadowSlotFallback, 0, 0);
+            WriteShadowSlotEntry(slot, stamp, ShadowSlotFallback, 0, 0, r, null, 0, 0UL);
             try { r.CollectDraws(context, listItems); }
             catch (Exception e) { Debug.LogException(e, r); }
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-        static void WriteShadowSlotEntry(int slot, int stamp, byte kind, int start, int count)
+        static void WriteShadowSlotEntry(int slot, int stamp, byte kind, int start, int count,
+            Renderer renderer, Transform modelTransform, int modelVersion, ulong checkedEpoch)
         {
             if (slot < 0) return;
             if (slot >= s_ShadowSlotCache.Length)
@@ -3202,6 +3318,11 @@ namespace Unbound.Runtime
             e.Kind = kind;
             e.Start = start;
             e.Count = count;
+            e.Renderer = renderer;
+            e.ModelTransform = modelTransform;
+            e.ModelVersion = modelVersion;
+            e.CheckedTransformEpoch = checkedEpoch;
+            s_ShadowSlotCachePopulated = true;
         }
 
         static readonly List<int> s_TaggedScratch = new List<int>();

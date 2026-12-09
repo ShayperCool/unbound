@@ -446,6 +446,21 @@ namespace UnityEngine
             }
         }
 
+        /// <summary>Returns true with the transform's current native hierarchy version when its
+        /// cached world matrix is clean and valid (O(1) pointer read, no FFI).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool TryGetCleanWorldVersion(out int version)
+        {
+            var h = m_Header;
+            if (h != null && (h->NodeFlags[m_Slot] & TransformHierarchyHeader.NodeFlagWorldDirty) == 0)
+            {
+                version = h->Versions[m_Slot];
+                return true;
+            }
+            version = 0;
+            return false;
+        }
+
         /// <summary>Main-thread world matrix read after the caller has already synced pending
         /// transform jobs once for the current render pass.</summary>
         internal Matrix4x4 LocalToWorldFast

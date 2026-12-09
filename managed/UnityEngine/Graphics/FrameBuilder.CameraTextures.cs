@@ -543,6 +543,7 @@ namespace Unbound.Runtime
             ReflectionProbe.ClearDomainState();
             Halos.ClearDomainState();
             StaticBatchingUtility.ResetDomainState();
+            ClearShadowSlotCache();
             Immediate.Queued.Clear();
             GraphicsTexture.ClearActiveStandalone();
             Culling.ClearDomainState();

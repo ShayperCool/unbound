@@ -189,7 +189,11 @@ namespace UnityEngine
                 Unbound.Runtime.Trace.Scenes($"unused assets unloaded after a Single load in {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms");
         }
 
-        internal static void UnloadUnusedAssetsInternal() => ObjectRegistry.Compact();
+        internal static void UnloadUnusedAssetsInternal()
+        {
+            Unbound.Runtime.FrameBuilder.ClearShadowSlotCache();
+            ObjectRegistry.Compact();
+        }
 
         public static Object[] FindObjectsOfTypeAll(Type type) =>
             ObjectErrors.FindTypeIsValid(type) ? ObjectRegistry.TypedArray(type, Loaded(ObjectRegistry.All(type))) : null;
