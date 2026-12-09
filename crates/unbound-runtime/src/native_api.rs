@@ -139,7 +139,9 @@ use std::ffi::c_void;
 /// accumulation, linear-blend skinning, and `BakeMesh` vertex transforms.
 /// 118: native `ParticleMeshApi` (`ParticleApi` v2) for zero-alloc particle sorting, billboard /
 /// stretched / horizontal / vertical / mesh particle geometry, and trail/ribbon mesh building.
-pub const NATIVE_API_VERSION: u32 = 118;
+/// 119: `submit_commands_ex` accepting pre-scanned `(end_frames, flags)` hints so multithreaded
+/// render backends can decode binary command streams on the render thread off the main thread.
+pub const NATIVE_API_VERSION: u32 = 119;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -512,6 +514,11 @@ pub struct NativeApi {
     pub wait_async_readback: extern "C" fn(u64, *mut NativeBuffer) -> i32,
     /// Cancels an unconsumed async GPU readback request.
     pub cancel_async_readback: extern "C" fn(u64),
+    // Version 119: async render-thread command stream decoding hints.
+    /// (command stream, length, end_frames, flags: bit 0 has RenderPipeline, bit 1 has Plugin):
+    /// executes rendering commands in order, offloading binary decoding to the render thread when
+    /// safe.
+    pub submit_commands_ex: extern "C" fn(*const u8, i64, i32, u32),
 }
 
 pub fn api() -> NativeApi {
@@ -602,6 +609,7 @@ pub fn api() -> NativeApi {
         try_take_async_readback,
         wait_async_readback,
         cancel_async_readback,
+        submit_commands_ex,
     }
 }
 
@@ -1240,6 +1248,22 @@ extern "C" fn load_documents(key: *const u8, length: i32, out: *mut NativeBuffer
     };
     unsafe { *out = NativeBuffer::from_vec(bytes) };
     status
+}
+
+const SUBMIT_FLAG_HAS_PIPELINE_TAG: u32 = 1 << 0;
+const SUBMIT_FLAG_HAS_PLUGIN: u32 = 1 << 1;
+
+extern "C" fn submit_commands_ex(bytes: *const u8, length: i64, end_frames: i32, flags: u32) {
+    if bytes.is_null() || length <= 0 {
+        return;
+    }
+    if (flags & (SUBMIT_FLAG_HAS_PIPELINE_TAG | SUBMIT_FLAG_HAS_PLUGIN)) == 0 && end_frames >= 0 {
+        let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+        if state::backend().submit_raw_commands(slice, end_frames as usize) {
+            return;
+        }
+    }
+    submit_commands(bytes, length);
 }
 
 extern "C" fn submit_commands(bytes: *const u8, length: i64) {

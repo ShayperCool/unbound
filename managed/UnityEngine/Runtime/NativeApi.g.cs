@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 118;
+        internal const uint CurrentVersion = 119;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -311,5 +311,11 @@ namespace Unbound.Runtime
         internal delegate* unmanaged<ulong, NativeBuffer*, int> WaitAsyncReadback;
         /// <summary>Cancels an unconsumed async GPU readback request.</summary>
         internal delegate* unmanaged<ulong, void> CancelAsyncReadback;
+        /// <summary>
+        /// (command stream, length, end_frames, flags: bit 0 has RenderPipeline, bit 1 has Plugin):
+        /// executes rendering commands in order, offloading binary decoding to the render thread when
+        /// safe.
+        /// </summary>
+        internal delegate* unmanaged<byte*, long, int, uint, void> SubmitCommandsEx;
     }
 }

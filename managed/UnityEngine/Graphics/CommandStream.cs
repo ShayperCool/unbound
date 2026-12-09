@@ -308,6 +308,8 @@ namespace Unbound.Runtime
         static readonly HashSet<ulong> s_PendingTextures = new HashSet<ulong>();
         static bool s_PendingDrawOrDispatch;
         static bool s_PendingPipelineChange;
+        static bool s_PendingPlugin;
+        static int s_PendingEndFrames;
         static bool s_HasExternalTextures;
         static long s_FlushCount;
 
@@ -448,7 +450,10 @@ namespace Unbound.Runtime
             int flushed = s_Length;
             s_LastFlushedLength = flushed;
             s_FlushCount++;
-            fixed (byte* p = s_Buffer) Native.SubmitCommands(p, flushed);
+            uint submitFlags = (s_PendingPipelineChange ? Native.SubmitFlagHasPipelineTag : 0u)
+                | (s_PendingPlugin ? Native.SubmitFlagHasPlugin : 0u);
+            int endFrames = s_PendingEndFrames;
+            fixed (byte* p = s_Buffer) Native.SubmitCommandsEx(p, flushed, endFrames, submitFlags);
             s_Length = 0;
             ResetStreamStrings();
             s_SharedArrays.Clear();
@@ -459,6 +464,8 @@ namespace Unbound.Runtime
             s_PendingTextures.Clear();
             s_PendingDrawOrDispatch = false;
             s_PendingPipelineChange = false;
+            s_PendingPlugin = false;
+            s_PendingEndFrames = 0;
             s_LastDrawProps = null;
             if (s_Buffer.Length > BufferTrimThreshold)
             {
@@ -636,6 +643,7 @@ namespace Unbound.Runtime
         /// <summary>Ends the frame (the screen is shown) and hands it over.</summary>
         internal static void EndFrame()
         {
+            s_PendingEndFrames++;
             U8(EndFrameOp);
             Flush();
             FrameTimings.MarkGpuFrameSubmitted();
@@ -1965,6 +1973,7 @@ namespace Unbound.Runtime
         /// <remarks>Without the native side (tests) the commands stay recorded.</remarks>
         internal static void PluginEvent(IntPtr callback, int eventId)
         {
+            s_PendingPlugin = true;
             U8(PluginOp);
             U8(PluginEventKind);
             U64((ulong)callback);
@@ -1975,6 +1984,7 @@ namespace Unbound.Runtime
         /// <inheritdoc cref="PluginEvent"/>
         internal static void PluginEventAndData(IntPtr callback, int eventId, IntPtr data)
         {
+            s_PendingPlugin = true;
             U8(PluginOp);
             U8(PluginEventAndDataKind);
             U64((ulong)callback);
@@ -1987,6 +1997,7 @@ namespace Unbound.Runtime
         /// plugin's data into the texture's first level.</summary>
         internal static void PluginTextureUpdate(IntPtr callback, ulong texture, uint userData, bool v2, uint format, uint bytesPerPixel)
         {
+            s_PendingPlugin = true;
             U8(PluginOp);
             U8(v2 ? PluginTextureUpdateV2Kind : PluginTextureUpdateV1Kind);
             U64((ulong)callback);
@@ -2000,6 +2011,7 @@ namespace Unbound.Runtime
         /// <summary>A plugin's custom blit into the current target.</summary>
         internal static void PluginCustomBlit(IntPtr callback, uint command, uint source, IntPtr destination, uint param, uint flags)
         {
+            s_PendingPlugin = true;
             U8(PluginOp);
             U8(PluginCustomBlitKind);
             U64((ulong)callback);

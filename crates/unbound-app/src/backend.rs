@@ -106,10 +106,46 @@ impl Rendering for UnityRenderer {
     }
 }
 
+const MAX_RAW_COMMAND_POOL: usize = 8;
+const MAX_RAW_COMMAND_POOL_CAP: usize = 4 * 1024 * 1024;
+
+fn raw_command_pool() -> &'static Mutex<Vec<Vec<u8>>> {
+    static POOL: std::sync::OnceLock<Mutex<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_RAW_COMMAND_POOL)))
+}
+
+fn acquire_raw_command_buffer(min_len: usize) -> Vec<u8> {
+    let mut buf = raw_command_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(min_len));
+    buf.clear();
+    if buf.capacity() < min_len {
+        buf.reserve(min_len - buf.len());
+    }
+    buf
+}
+
+fn recycle_raw_command_buffer(mut buf: Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > MAX_RAW_COMMAND_POOL_CAP {
+        return;
+    }
+    let mut pool = raw_command_pool().lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < MAX_RAW_COMMAND_POOL {
+        pool.push(buf);
+    }
+}
+
 enum RenderMsg<R> {
     Upload(Upload),
     Commands {
         commands: CommandBatch,
+        end_frames: usize,
+    },
+    RawCommands {
+        bytes: Vec<u8>,
         end_frames: usize,
     },
     AsyncReadback(AsyncReadbackRequest),
@@ -176,6 +212,23 @@ impl<R> RenderQueue<R> {
             commands,
             end_frames,
         });
+        self.has_work.notify_one();
+        true
+    }
+
+    fn push_raw_commands(&self, bytes: Vec<u8>, end_frames: usize) -> bool {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if end_frames > 0 {
+            while q.in_flight_frames >= MAX_IN_FLIGHT_FRAMES && !q.closed {
+                q = self.frame_slot.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if q.closed {
+            return false;
+        }
+        q.in_flight_frames += end_frames;
+        q.items
+            .push_back(RenderMsg::RawCommands { bytes, end_frames });
         self.has_work.notify_one();
         true
     }
@@ -267,6 +320,21 @@ impl<R: Rendering> Worker<R> {
                 } => {
                     // Plugin callbacks among them (multithreaded rendering) log after the batch.
                     unbound_runtime::plugin_api::while_rendering(|| renderer.execute(commands));
+                    worker_queue.complete_frames(end_frames);
+                }
+                RenderMsg::RawCommands { bytes, end_frames } => {
+                    let parsed = unbound_runtime::render_commands::parse(&bytes);
+                    recycle_raw_command_buffer(bytes);
+                    match parsed {
+                        Ok(commands) => {
+                            unbound_runtime::plugin_api::while_rendering(|| {
+                                renderer.execute(commands)
+                            });
+                        }
+                        Err(error) => {
+                            tracing::error!("a rendering command stream is malformed: {error}");
+                        }
+                    }
                     worker_queue.complete_frames(end_frames);
                 }
                 RenderMsg::AsyncReadback(request) => renderer.enqueue_async_readback(request),
@@ -618,6 +686,35 @@ impl<R: Rendering> Backend<R> {
         }
     }
 
+    /// Submits an encoded command stream for asynchronous decoding on the render thread when
+    /// multithreaded rendering is active. Returns `false` when direct execution or deferred
+    /// startup queuing requires synchronous parsing on the caller thread.
+    fn submit_raw(&self, bytes: &[u8], end_frames: usize) -> bool {
+        if self.is_direct() {
+            return false;
+        }
+        let worker = {
+            let inner = self.inner.lock().unwrap();
+            match &inner.worker {
+                Some(w) => Arc::clone(w),
+                None => return false,
+            }
+        };
+        if !self.multithreaded() {
+            return false;
+        }
+        if end_frames > 0 {
+            self.submitted_gpu_frames
+                .fetch_add(end_frames as u64, std::sync::atomic::Ordering::Release);
+        }
+        let mut owned = acquire_raw_command_buffer(bytes.len());
+        owned.extend_from_slice(bytes);
+        if !worker.queue.push_raw_commands(owned, end_frames) {
+            return false;
+        }
+        true
+    }
+
     /// Native device work on the renderer (a native pointer handed to a plugin): on the caller,
     /// direct from now on. None without a renderer or when it stopped.
     fn lend<T>(&self, op: impl FnOnce(&mut R) -> T) -> Option<T> {
@@ -728,6 +825,11 @@ impl RenderBackend for GpuBackend {
         // The game thread keeps the plugins' OpenGL context current between script calls.
         crate::render::gl_interop::mark_render_thread();
         self.0.submit(commands);
+    }
+
+    fn submit_raw_commands(&self, bytes: &[u8], end_frames: usize) -> bool {
+        crate::render::gl_interop::mark_render_thread();
+        self.0.submit_raw(bytes, end_frames)
     }
 
     fn read_buffer(&self, buffer: u64, offset: u64, size: u64) -> Option<Vec<u8>> {
@@ -1345,6 +1447,46 @@ SubShader {
                 ("commands 4", false),
             ])
         );
+    }
+
+    /// Raw command streams decode on the render thread in strict FIFO order alongside uploads and
+    /// pre-parsed batches when multithreaded rendering is active, and fall back to synchronous
+    /// parsing when direct or not multithreaded.
+    #[test]
+    fn submit_raw_decodes_on_render_thread_in_fifo_order() {
+        let log = Log::default();
+        let backend = Backend::default();
+        // Before multithreaded + worker installation, submit_raw declines so caller parses synchronously.
+        let raw_cs1: [u8; 5] = [19, 1, 0, 0, 0]; // ColorSpace(1)
+        let raw_cs2_end: [u8; 6] = [19, 2, 0, 0, 0, 2]; // ColorSpace(2), EndFrame
+        assert!(!backend.submit_raw(&raw_cs1, 0));
+
+        backend.multithreaded.set(true).unwrap();
+        backend.install(Recorder(Arc::clone(&log)));
+        assert!(backend.submit_raw(&raw_cs1, 0));
+        backend.upload(Upload::ReleaseMesh(1));
+        assert!(backend.submit_raw(&raw_cs2_end, 1));
+        backend.submit(vec![Command::ColorSpace(3)].into());
+        backend.flush();
+        assert_eq!(
+            backend
+                .submitted_gpu_frames
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            ran(&log),
+            on(&[
+                ("commands 1", false),
+                ("upload", false),
+                ("commands 2", false),
+                ("commands 3", false),
+            ])
+        );
+
+        // Once direct mode is active, submit_raw declines.
+        backend.go_direct();
+        assert!(!backend.submit_raw(&raw_cs1, 0));
     }
 
     /// Without any plugin work everything stays on the render thread.

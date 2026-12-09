@@ -1142,6 +1142,13 @@ pub trait RenderBackend: Send + Sync {
     fn release_material(&self, handle: u64);
     /// Executes rendering commands in order (see [`commands`]).
     fn submit_commands(&self, commands: commands::CommandBatch);
+    /// Submits an encoded command stream with its pre-counted `Command::EndFrame` count when the
+    /// stream contains neither a `RenderPipeline` change nor a `Plugin` callback. Multithreaded
+    /// backends may move binary parsing onto the render thread and return `true`; returning
+    /// `false` falls back to synchronous parsing on the caller thread.
+    fn submit_raw_commands(&self, _bytes: &[u8], _end_frames: usize) -> bool {
+        false
+    }
     /// The pixels of a rectangle of a texture (0: the screen), after every command submitted so
     /// far: RGBA rows bottom first, 4 bytes per pixel, or 16 (f32) when `float`.
     fn read_pixels(&self, _texture: u64, _rect: [i32; 4], _float: bool) -> Option<Vec<u8>> {

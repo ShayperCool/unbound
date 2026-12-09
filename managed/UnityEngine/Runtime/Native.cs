@@ -268,6 +268,22 @@ namespace Unbound.Runtime
             if (s_Ready && length > 0 && fn != null) fn(commands, length);
         }
 
+        internal const uint SubmitFlagHasPipelineTag = 1u << 0;
+        internal const uint SubmitFlagHasPlugin = 1u << 1;
+
+        internal static void SubmitCommandsEx(byte* commands, long length, int endFrames, uint flags)
+        {
+            if (!s_Ready || length <= 0) return;
+            var fnEx = s_Api.SubmitCommandsEx;
+            if (fnEx != null)
+            {
+                fnEx(commands, length, endFrames, flags);
+                return;
+            }
+            var fn = s_Api.SubmitCommands;
+            if (fn != null) fn(commands, length);
+        }
+
         /// <summary>The pixels of a rectangle of a texture (0: the screen) after every command so far:
         /// RGBA rows bottom first, 4 bytes per pixel or 4 floats when <paramref name="asFloat"/>;
         /// null without a GPU.</summary>
