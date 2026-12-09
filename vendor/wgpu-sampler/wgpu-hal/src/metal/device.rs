@@ -256,7 +256,7 @@ impl super::Device {
                         MTLPrimitiveTopologyClass::Point => true,
                         _ => false,
                     },
-                    vertex_pulling_transform: true,
+                    vertex_pulling_transform: !vertex_buffer_mappings.is_empty(),
                     vertex_buffer_mappings: vertex_buffer_mappings.to_vec(),
                     binding_array_length_map: layout.binding_array_length_map.clone(),
                 };
@@ -751,47 +751,68 @@ impl super::Device {
                     ts_info = None;
                     ms_info = None;
 
-                    // Collect vertex buffer mappings
+                    // Prefer native Metal hardware vertex fetch (`[[stage_in]]` +
+                    // `MTLVertexDescriptor`) whenever all vertex buffer layouts satisfy Metal's
+                    // 4-byte stride/offset alignment rules. Only fall back to software byte-level
+                    // vertex pulling for unaligned layouts that `MTLVertexDescriptor` rejects.
+                    let use_vertex_pulling = !vertex_buffers.iter().flatten().all(|vb| {
+                        !vb.attributes.is_empty()
+                            && (vb.array_stride == 0 || vb.array_stride % 4 == 0)
+                            && vb.attributes.iter().all(|a| {
+                                a.offset % 4 == 0
+                                    && !matches!(
+                                        a.format,
+                                        wgt::VertexFormat::Float64
+                                            | wgt::VertexFormat::Float64x2
+                                            | wgt::VertexFormat::Float64x3
+                                            | wgt::VertexFormat::Float64x4
+                                    )
+                            })
+                    });
+
+                    // Collect vertex buffer mappings only when software vertex pulling is needed.
                     let mut vertex_buffer_mappings =
                         Vec::<naga::back::msl::VertexBufferMapping>::new();
-                    for (i, vbl) in vertex_buffers.iter().enumerate() {
-                        let Some(vbl) = vbl else {
-                            continue;
-                        };
-                        let mut attributes = Vec::<naga::back::msl::AttributeMapping>::new();
-                        for attribute in vbl.attributes.iter() {
-                            attributes.push(naga::back::msl::AttributeMapping {
-                                shader_location: attribute.shader_location,
-                                offset: attribute.offset as u32,
-                                format: convert_vertex_format_to_naga(attribute.format),
-                            });
-                        }
+                    if use_vertex_pulling {
+                        for (i, vbl) in vertex_buffers.iter().enumerate() {
+                            let Some(vbl) = vbl else {
+                                continue;
+                            };
+                            let mut attributes = Vec::<naga::back::msl::AttributeMapping>::new();
+                            for attribute in vbl.attributes.iter() {
+                                attributes.push(naga::back::msl::AttributeMapping {
+                                    shader_location: attribute.shader_location,
+                                    offset: attribute.offset as u32,
+                                    format: convert_vertex_format_to_naga(attribute.format),
+                                });
+                            }
 
-                        let mapping = naga::back::msl::VertexBufferMapping {
-                            id: MAX_BUFFERS - 1 - i as u32,
-                            stride: if vbl.array_stride > 0 {
-                                vbl.array_stride.try_into().unwrap()
-                            } else {
-                                vbl.attributes
-                                    .iter()
-                                    .map(|attribute| attribute.offset + attribute.format.size())
-                                    .max()
-                                    .unwrap_or(0)
-                                    .try_into()
-                                    .unwrap()
-                            },
-                            step_mode: match (vbl.array_stride == 0, vbl.step_mode) {
-                                (true, _) => naga::back::msl::VertexBufferStepMode::Constant,
-                                (false, wgt::VertexStepMode::Vertex) => {
-                                    naga::back::msl::VertexBufferStepMode::ByVertex
-                                }
-                                (false, wgt::VertexStepMode::Instance) => {
-                                    naga::back::msl::VertexBufferStepMode::ByInstance
-                                }
-                            },
-                            attributes,
-                        };
-                        vertex_buffer_mappings.push(mapping);
+                            let mapping = naga::back::msl::VertexBufferMapping {
+                                id: MAX_BUFFERS - 1 - i as u32,
+                                stride: if vbl.array_stride > 0 {
+                                    vbl.array_stride.try_into().unwrap()
+                                } else {
+                                    vbl.attributes
+                                        .iter()
+                                        .map(|attribute| attribute.offset + attribute.format.size())
+                                        .max()
+                                        .unwrap_or(0)
+                                        .try_into()
+                                        .unwrap()
+                                },
+                                step_mode: match (vbl.array_stride == 0, vbl.step_mode) {
+                                    (true, _) => naga::back::msl::VertexBufferStepMode::Constant,
+                                    (false, wgt::VertexStepMode::Vertex) => {
+                                        naga::back::msl::VertexBufferStepMode::ByVertex
+                                    }
+                                    (false, wgt::VertexStepMode::Instance) => {
+                                        naga::back::msl::VertexBufferStepMode::ByInstance
+                                    }
+                                },
+                                attributes,
+                            };
+                            vertex_buffer_mappings.push(mapping);
+                        }
                     }
 
                     // Setup vertex shader

@@ -1867,7 +1867,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 self.state.vertex_buffer_size_map.remove(&buffer_index);
             }
 
-            if self.state.stage_infos.vs.sizes_slot.is_some() {
+            if !self.state.stage_infos.vs.vertex_buffer_mappings.is_empty()
+                && self.state.stage_infos.vs.sizes_slot.is_some()
+            {
                 if let Some((index, sizes)) = self.state.make_sizes_buffer_update(
                     naga::ShaderStage::Vertex,
                     &mut self.temp.binding_sizes,

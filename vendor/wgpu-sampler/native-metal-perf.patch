@@ -164,7 +164,7 @@ index 4ffe4e25a..46f930168 100644
  }
  
 diff --git a/wgpu-hal/src/metal/command.rs b/wgpu-hal/src/metal/command.rs
-index f6564be68..9de5b23b2 100644
+index f6564be68..cfd162a5c 100644
 --- a/wgpu-hal/src/metal/command.rs
 +++ b/wgpu-hal/src/metal/command.rs
 @@ -7,10 +7,10 @@ use objc2_metal::{
@@ -847,7 +847,7 @@ index f6564be68..9de5b23b2 100644
              }
          }
          if let Some(ts_info) = &pipeline.ts_info {
-@@ -1504,36 +1818,78 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1504,36 +1818,80 @@ impl crate::CommandEncoder for super::CommandEncoder {
          binding: crate::BufferBinding<'a, super::Buffer>,
      ) {
          let buffer_index = MAX_BUFFERS - 1 - index;
@@ -925,7 +925,9 @@ index f6564be68..9de5b23b2 100644
 -                    index as _,
 -                )
 -            };
-+            if self.state.stage_infos.vs.sizes_slot.is_some() {
++            if !self.state.stage_infos.vs.vertex_buffer_mappings.is_empty()
++                && self.state.stage_infos.vs.sizes_slot.is_some()
++            {
 +                if let Some((index, sizes)) = self.state.make_sizes_buffer_update(
 +                    naga::ShaderStage::Vertex,
 +                    &mut self.temp.binding_sizes,
@@ -951,7 +953,7 @@ index f6564be68..9de5b23b2 100644
          }
      }
  
-@@ -1804,62 +2160,72 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1804,62 +2162,72 @@ impl crate::CommandEncoder for super::CommandEncoder {
  
          autoreleasepool(|_| {
              // Only allocate an `MTLComputePassDescriptor` when timestamp counter
@@ -1075,7 +1077,7 @@ index f6564be68..9de5b23b2 100644
  
              if let Some(label) = desc.label {
                  encoder.setLabel(Some(&NSString::from_str(label)));
-@@ -1870,6 +2236,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1870,6 +2238,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              self.state.compute_has_timestamps = has_timestamps;
              self.state.compute_needs_end_on_pass_exit = false;
              self.state.compute_reused = false;
@@ -1083,7 +1085,7 @@ index f6564be68..9de5b23b2 100644
          });
      }
      unsafe fn end_compute_pass(&mut self) {
-@@ -1886,19 +2253,35 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1886,19 +2255,35 @@ impl crate::CommandEncoder for super::CommandEncoder {
          self.state.stage_infos.cs.assign_from(&pipeline.cs_info);
  
          let encoder = self.state.compute.as_ref().unwrap();
@@ -1131,7 +1133,7 @@ index f6564be68..9de5b23b2 100644
          }
  
          // update the threadgroup memory sizes
-@@ -1925,6 +2308,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1925,6 +2310,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
  
      unsafe fn dispatch_workgroups(&mut self, count: [u32; 3]) {
          if count[0] > 0 && count[1] > 0 && count[2] > 0 {
@@ -1139,7 +1141,7 @@ index f6564be68..9de5b23b2 100644
              let encoder = self.state.compute.as_ref().unwrap();
              let raw_count = MTLSize {
                  width: count[0] as usize,
-@@ -1943,6 +2327,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
+@@ -1943,6 +2329,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          buffer: &super::Buffer,
          offset: wgt::BufferAddress,
      ) {
@@ -1148,7 +1150,7 @@ index f6564be68..9de5b23b2 100644
          unsafe {
              encoder
 diff --git a/wgpu-hal/src/metal/device.rs b/wgpu-hal/src/metal/device.rs
-index 100b30c96..709ae0bbc 100644
+index 100b30c96..eab245920 100644
 --- a/wgpu-hal/src/metal/device.rs
 +++ b/wgpu-hal/src/metal/device.rs
 @@ -20,8 +20,7 @@ use objc2_metal::{
@@ -1161,7 +1163,123 @@ index 100b30c96..709ae0bbc 100644
  };
  use parking_lot::{Condvar, Mutex, RwLock};
  
-@@ -1135,7 +1134,6 @@ impl super::Device {
+@@ -257,7 +256,7 @@ impl super::Device {
+                         MTLPrimitiveTopologyClass::Point => true,
+                         _ => false,
+                     },
+-                    vertex_pulling_transform: true,
++                    vertex_pulling_transform: !vertex_buffer_mappings.is_empty(),
+                     vertex_buffer_mappings: vertex_buffer_mappings.to_vec(),
+                     binding_array_length_map: layout.binding_array_length_map.clone(),
+                 };
+@@ -752,47 +751,68 @@ impl super::Device {
+                     ts_info = None;
+                     ms_info = None;
+ 
+-                    // Collect vertex buffer mappings
++                    // Prefer native Metal hardware vertex fetch (`[[stage_in]]` +
++                    // `MTLVertexDescriptor`) whenever all vertex buffer layouts satisfy Metal's
++                    // 4-byte stride/offset alignment rules. Only fall back to software byte-level
++                    // vertex pulling for unaligned layouts that `MTLVertexDescriptor` rejects.
++                    let use_vertex_pulling = !vertex_buffers.iter().flatten().all(|vb| {
++                        !vb.attributes.is_empty()
++                            && (vb.array_stride == 0 || vb.array_stride % 4 == 0)
++                            && vb.attributes.iter().all(|a| {
++                                a.offset % 4 == 0
++                                    && !matches!(
++                                        a.format,
++                                        wgt::VertexFormat::Float64
++                                            | wgt::VertexFormat::Float64x2
++                                            | wgt::VertexFormat::Float64x3
++                                            | wgt::VertexFormat::Float64x4
++                                    )
++                            })
++                    });
++
++                    // Collect vertex buffer mappings only when software vertex pulling is needed.
+                     let mut vertex_buffer_mappings =
+                         Vec::<naga::back::msl::VertexBufferMapping>::new();
+-                    for (i, vbl) in vertex_buffers.iter().enumerate() {
+-                        let Some(vbl) = vbl else {
+-                            continue;
+-                        };
+-                        let mut attributes = Vec::<naga::back::msl::AttributeMapping>::new();
+-                        for attribute in vbl.attributes.iter() {
+-                            attributes.push(naga::back::msl::AttributeMapping {
+-                                shader_location: attribute.shader_location,
+-                                offset: attribute.offset as u32,
+-                                format: convert_vertex_format_to_naga(attribute.format),
+-                            });
+-                        }
++                    if use_vertex_pulling {
++                        for (i, vbl) in vertex_buffers.iter().enumerate() {
++                            let Some(vbl) = vbl else {
++                                continue;
++                            };
++                            let mut attributes = Vec::<naga::back::msl::AttributeMapping>::new();
++                            for attribute in vbl.attributes.iter() {
++                                attributes.push(naga::back::msl::AttributeMapping {
++                                    shader_location: attribute.shader_location,
++                                    offset: attribute.offset as u32,
++                                    format: convert_vertex_format_to_naga(attribute.format),
++                                });
++                            }
+ 
+-                        let mapping = naga::back::msl::VertexBufferMapping {
+-                            id: MAX_BUFFERS - 1 - i as u32,
+-                            stride: if vbl.array_stride > 0 {
+-                                vbl.array_stride.try_into().unwrap()
+-                            } else {
+-                                vbl.attributes
+-                                    .iter()
+-                                    .map(|attribute| attribute.offset + attribute.format.size())
+-                                    .max()
+-                                    .unwrap_or(0)
+-                                    .try_into()
+-                                    .unwrap()
+-                            },
+-                            step_mode: match (vbl.array_stride == 0, vbl.step_mode) {
+-                                (true, _) => naga::back::msl::VertexBufferStepMode::Constant,
+-                                (false, wgt::VertexStepMode::Vertex) => {
+-                                    naga::back::msl::VertexBufferStepMode::ByVertex
+-                                }
+-                                (false, wgt::VertexStepMode::Instance) => {
+-                                    naga::back::msl::VertexBufferStepMode::ByInstance
+-                                }
+-                            },
+-                            attributes,
+-                        };
+-                        vertex_buffer_mappings.push(mapping);
++                            let mapping = naga::back::msl::VertexBufferMapping {
++                                id: MAX_BUFFERS - 1 - i as u32,
++                                stride: if vbl.array_stride > 0 {
++                                    vbl.array_stride.try_into().unwrap()
++                                } else {
++                                    vbl.attributes
++                                        .iter()
++                                        .map(|attribute| attribute.offset + attribute.format.size())
++                                        .max()
++                                        .unwrap_or(0)
++                                        .try_into()
++                                        .unwrap()
++                                },
++                                step_mode: match (vbl.array_stride == 0, vbl.step_mode) {
++                                    (true, _) => naga::back::msl::VertexBufferStepMode::Constant,
++                                    (false, wgt::VertexStepMode::Vertex) => {
++                                        naga::back::msl::VertexBufferStepMode::ByVertex
++                                    }
++                                    (false, wgt::VertexStepMode::Instance) => {
++                                        naga::back::msl::VertexBufferStepMode::ByInstance
++                                    }
++                                },
++                                attributes,
++                            };
++                            vertex_buffer_mappings.push(mapping);
++                        }
+                     }
+ 
+                     // Setup vertex shader
+@@ -1135,7 +1155,6 @@ impl super::Device {
              })
          })
      }
@@ -1169,7 +1287,7 @@ index 100b30c96..709ae0bbc 100644
  }
  
  impl crate::Device for super::Device {
-@@ -1766,6 +1764,7 @@ impl crate::Device for super::Device {
+@@ -1766,6 +1785,7 @@ impl crate::Device for super::Device {
                                  dynamic_index: None,
                                  binding_size: None,
                                  binding_location: layout.binding,
@@ -1177,7 +1295,7 @@ index 100b30c96..709ae0bbc 100644
                              });
                          }
                          counter.buffers += 1;
-@@ -1815,6 +1814,12 @@ impl crate::Device for super::Device {
+@@ -1815,6 +1835,12 @@ impl crate::Device for super::Device {
                                              },
                                              binding_size,
                                              binding_location: layout.binding,
@@ -1190,7 +1308,7 @@ index 100b30c96..709ae0bbc 100644
                                          }
                                      }));
                                  counter.buffers += 1;
-@@ -1870,6 +1875,7 @@ impl crate::Device for super::Device {
+@@ -1870,6 +1896,7 @@ impl crate::Device for super::Device {
                                      dynamic_index: None,
                                      binding_size: None,
                                      binding_location: layout.binding,

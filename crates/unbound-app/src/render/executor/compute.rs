@@ -1200,12 +1200,21 @@ fn main() {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-        let module = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(kernel),
-                source: wgpu::ShaderSource::Wgsl(compiled.wgsl.clone().into()),
-            });
+        // SAFETY: Compute kernels are compiled from trusted project HLSL sources by
+        // `unbound-shaders`; bounds_checks remain enabled and only artificial 64-bit loop-bound
+        // counters are omitted.
+        let module = unsafe {
+            self.device.create_shader_module_trusted(
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(kernel),
+                    source: wgpu::ShaderSource::Wgsl(compiled.wgsl.clone().into()),
+                },
+                wgpu::ShaderRuntimeChecks {
+                    force_loop_bounding: false,
+                    ..wgpu::ShaderRuntimeChecks::checked()
+                },
+            )
+        };
         let pipeline = self
             .device
             .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

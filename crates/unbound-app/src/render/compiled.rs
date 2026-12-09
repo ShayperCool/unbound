@@ -1460,11 +1460,25 @@ impl CompiledPrograms {
             },
             if linear { ", linear" } else { "" }
         );
+        // Keep WebGPU buffer/image bounds checks (preserving HLSL ReadZeroSkipWrite Texture.Load
+        // and safe storage buffer clamping) while disabling artificial 64-bit loop-bound counters
+        // injected into every shader loop.
+        let runtime_checks = wgpu::ShaderRuntimeChecks {
+            force_loop_bounding: false,
+            ..wgpu::ShaderRuntimeChecks::checked()
+        };
         let module = |label: &str, wgsl: &str| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            })
+            // SAFETY: Shaders are compiled from trusted project HLSL/ShaderLab sources by
+            // `unbound-shaders`; bounds_checks remain enabled and only loop-bounding is omitted.
+            unsafe {
+                device.create_shader_module_trusted(
+                    wgpu::ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                    },
+                    runtime_checks,
+                )
+            }
         };
         let further = program.uniform_bindings.len().saturating_sub(1);
         let uniform_entries: Vec<_> = (0..2 + further as u32)
@@ -1894,10 +1908,20 @@ impl CompiledPrograms {
                     .map_err(|e| format!("its depth output cannot be left out: {e:#}"))
                     .and_then(|found| found.ok_or_else(|| "it has no depth output".to_string()))
                     .map(|(wgsl, entry)| Depthless {
-                        module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some(&format!("{} (fragment, no depth)", gpu.shader)),
-                            source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
-                        }),
+                        // SAFETY: `wgsl` is derived from the program's trusted compiled fragment
+                        // shader; bounds_checks remain enabled and only loop-bounding is omitted.
+                        module: unsafe {
+                            device.create_shader_module_trusted(
+                                wgpu::ShaderModuleDescriptor {
+                                    label: Some(&format!("{} (fragment, no depth)", gpu.shader)),
+                                    source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+                                },
+                                wgpu::ShaderRuntimeChecks {
+                                    force_loop_bounding: false,
+                                    ..wgpu::ShaderRuntimeChecks::checked()
+                                },
+                            )
+                        },
                         entry,
                         wgsl,
                     })

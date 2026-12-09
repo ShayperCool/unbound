@@ -1525,3 +1525,284 @@ fn render_pass_cached_dynamic_offset_rebind_updates_each_draw() {
     assert_eq!(&mapped[0..4], &[255, 0, 0, 255]);
     assert_eq!(&mapped[12..16], &[0, 255, 0, 255]);
 }
+
+#[test]
+fn metal_stage_in_and_unaligned_fallback_render_exact_vertices() {
+    let _guard = crate::render::gpu_test_lock();
+    let Some((device, queue)) = new_gpu_device() else {
+        return;
+    };
+
+    // Test 1: 4-byte aligned sparse multi-stream vertex buffers (slot 0 = position, slot 2 = color,
+    // slot 1 omitted) using native Metal hardware [[stage_in]] + MTLVertexDescriptor with non-zero
+    // base_vertex and vertex buffer offset.
+    let stage_in_wgsl = r#"
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(3) color: vec4<f32>,
+}
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+}
+@vertex
+fn vs(v: VsIn) -> VsOut {
+    var out: VsOut;
+    out.pos = vec4<f32>(v.pos, 1.0);
+    out.color = v.color;
+    return out;
+}
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"#;
+    let stage_in_shader = unsafe {
+        device.create_shader_module_trusted(
+            wgpu::ShaderModuleDescriptor {
+                label: Some("stage_in test"),
+                source: wgpu::ShaderSource::Wgsl(stage_in_wgsl.into()),
+            },
+            wgpu::ShaderRuntimeChecks {
+                force_loop_bounding: false,
+                ..wgpu::ShaderRuntimeChecks::checked()
+            },
+        )
+    };
+    let pos_attrs = [wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    }];
+    let col_attrs = [wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 0,
+        shader_location: 3,
+    }];
+    let stage_in_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("stage_in pipe"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &stage_in_shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &pos_attrs,
+                }),
+                None,
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &col_attrs,
+                }),
+            ],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &stage_in_shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    // Test 2: Unaligned attribute offset (offset=2 with Uint16x2) triggers software vertex-pulling
+    // fallback and still produces exact expected pixels.
+    let unaligned_wgsl = r#"
+@vertex
+fn vs(@location(0) pos: vec2<f32>, @location(1) rg: vec2<f32>) -> @builtin(position) vec4<f32> {
+    let _keep = rg;
+    return vec4<f32>(pos, 0.0, 1.0);
+}
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 1.0, 1.0);
+}
+"#;
+    let unaligned_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("unaligned fallback test"),
+        source: wgpu::ShaderSource::Wgsl(unaligned_wgsl.into()),
+    });
+    let unaligned_attrs = [
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Unorm8x2,
+            offset: 10, // valid 2-byte alignment, not 4-byte aligned -> exercises fallback path
+            shader_location: 1,
+        },
+    ];
+    let unaligned_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("unaligned fallback pipe"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &unaligned_shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: 16,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &unaligned_attrs,
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &unaligned_shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    // Vertex 0 is dummy; vertices 1..4 cover left half with red (drawn via base_vertex = 1).
+    let positions: [[f32; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [-1.0, -1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    let colors: [[f32; 4]; 4] = [
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+    ];
+    let indices: [u32; 3] = [0, 1, 2];
+    // Right half triangle for unaligned fallback test (stride 16 bytes per vertex).
+    let mut unaligned_verts = vec![0u8; 3 * 16];
+    let tri_right: [[f32; 2]; 3] = [[0.0, -1.0], [1.0, -1.0], [1.0, 1.0]];
+    for (i, p) in tri_right.iter().enumerate() {
+        unaligned_verts[i * 16..i * 16 + 8].copy_from_slice(bytemuck::cast_slice(p));
+    }
+
+    let pos_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let col_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let idx_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let unaligned_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&pos_buf, 0, bytemuck::cast_slice(&positions));
+    queue.write_buffer(&col_buf, 0, bytemuck::cast_slice(&colors));
+    queue.write_buffer(&idx_buf, 0, bytemuck::cast_slice(&indices));
+    queue.write_buffer(&unaligned_buf, 0, &unaligned_verts);
+
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 256 * 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rp.set_pipeline(&stage_in_pipe);
+        rp.set_vertex_buffer(0, pos_buf.slice(..));
+        rp.set_vertex_buffer(2, col_buf.slice(..));
+        rp.set_index_buffer(idx_buf.slice(..), wgpu::IndexFormat::Uint32);
+        rp.draw_indexed(0..3, 1, 0..1);
+
+        rp.set_pipeline(&unaligned_pipe);
+        rp.set_vertex_buffer(0, unaligned_buf.slice(..));
+        rp.draw(0..3, 0..1);
+    }
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(4),
+            },
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([enc.finish()]);
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().unwrap().unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    // Bottom-left pixel (0, 3) is inside left triangle -> red from sparse stage_in streams.
+    assert_eq!(&mapped[3 * 256..3 * 256 + 4], &[255, 0, 0, 255]);
+    // Bottom-right pixel (3, 3) is inside right triangle -> blue from unaligned fallback path.
+    assert_eq!(&mapped[3 * 256 + 12..3 * 256 + 16], &[0, 0, 255, 255]);
+}

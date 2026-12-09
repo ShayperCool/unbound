@@ -522,7 +522,13 @@ compute dispatches on Apple Silicon GPUs without changing observable WebGPU or U
     with updated dynamic offsets, skips redundant tracker insertion, device check, `UsageScope`
     merging, and per-resource memory-init action re-scanning (`Binder::init_checked_mask`), while
     still validating and updating dynamic offsets.
+- **Native Metal hardware `[[stage_in]]` vertex fetch (`wgpu-hal/src/metal/{device.rs,command.rs}`):**
+  - Disables Naga's software byte-level `vertex_pulling_transform` whenever all pipeline vertex
+    buffer layouts satisfy Metal's 4-byte stride/offset alignment rules, letting Apple Silicon's
+    hardware vertex fetch unit consume the already-populated `MTLVertexDescriptor` directly and
+    skipping per-draw vertex-buffer `_buffer_sizes` uploads in `set_vertex_buffer`. Unaligned
+    layouts fall back automatically to software vertex pulling.
 
 Verified by `crates/unbound-app/src/render/metal_cb_tests.rs` (including concurrent RAW/WAW/WAR,
-indirect dispatch, and dynamic-offset render tests), `wgpu-core` tests, and macOS Metal parity
-probes.
+indirect dispatch, dynamic-offset render, and `stage_in`/unaligned vertex fetch tests), `wgpu-core`
+tests, and macOS Metal parity probes.

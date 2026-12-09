@@ -10,7 +10,7 @@ use objc2_metal::MTLDevice as _;
 use wgpu::hal::api::Metal;
 
 /// Bump whenever the archive layout, keying policy, or MSL codegen contract changes.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Subdirectory under the global Unbound cache root holding persistent Metal binary archives.
 const CACHE_SUBDIR: &str = "metal-pso-cache";
