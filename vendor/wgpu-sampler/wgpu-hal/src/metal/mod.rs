@@ -573,18 +573,22 @@ impl Queue {
     }
 
     /// Stage an `MTLCommandBuffer::encodeSignalEvent(event, value)` for
-    /// the next [`crate::Queue::submit`]. The signal is encoded after
-    /// the submit's own completion signal, so a foreign API waiting on
-    /// `(event, value)` observes the wgpu work as done.
+    /// the next [`crate::Queue::submit`] on the calling thread. The signal
+    /// is encoded after the submit's own completion signal, so a foreign
+    /// API waiting on `(event, value)` observes the wgpu work as done.
     ///
-    /// Staging is queue-wide, not per-thread or per-submit: see
-    /// [`Self::add_wait_event`] for the threading caveat.
+    /// Staging is tagged by the calling thread so concurrent submissions on
+    /// another thread (e.g. main-thread surface presentation) cannot steal a
+    /// render thread's staged completion signal.
     pub fn add_signal_event(
         &self,
         event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
         value: u64,
     ) {
-        self.shared.pending_signals.lock().push((event, value));
+        self.shared
+            .pending_signals
+            .lock()
+            .push((std::thread::current().id(), event, value));
     }
 
     /// Remove `event` from the pending signal list if it is still present.
@@ -593,12 +597,14 @@ impl Queue {
         let target: *const ProtocolObject<dyn MTLSharedEvent> = event;
         let mut signals = self.shared.pending_signals.lock();
         let before = signals.len();
-        signals.retain(|(e, _)| Retained::as_ptr(e) != target);
+        signals.retain(|(_, e, _)| Retained::as_ptr(e) != target);
         signals.len() != before
     }
 }
 
 type PendingEvents = Mutex<Vec<(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>>;
+type PendingThreadEvents =
+    Mutex<Vec<(std::thread::ThreadId, Retained<ProtocolObject<dyn MTLSharedEvent>>, u64)>>;
 
 /// Internal relay used by [`Queue::enable_strict_event_sync`] to chain
 /// staged waits across all CBs in a submit.
@@ -631,7 +637,7 @@ pub struct QueueShared {
     // commit the buffer immediately, so we don't adjust the counter for them.)
     command_buffer_created_not_submitted: atomic::AtomicUsize,
     pending_waits: PendingEvents,
-    pending_signals: PendingEvents,
+    pending_signals: PendingThreadEvents,
     relay: OnceLock<Relay>,
 }
 
@@ -649,6 +655,7 @@ pub struct Surface {
     render_layer: Mutex<Retained<CAMetalLayer>>,
     swapchain_format: RwLock<Option<wgt::TextureFormat>>,
     extent: RwLock<wgt::Extent3d>,
+    unpresented_drawables: RwLock<Arc<atomic::AtomicU32>>,
 }
 
 unsafe impl Send for Surface {}
@@ -770,12 +777,20 @@ impl crate::Queue for Queue {
                     raw.encodeSignalEvent_value(shared_event.as_ref(), signal_value);
                 }
 
-                // Drain caller-staged signals after our own signal so each
-                // additional event value publishes once the submit completes.
+                // Drain caller-staged signals for this thread after our own signal
+                // so each additional event value publishes once the submit completes,
+                // without stealing signals staged by another thread.
                 {
+                    let current_tid = std::thread::current().id();
                     let mut signals = self.shared.pending_signals.lock();
-                    for (event, value) in signals.drain(..) {
-                        raw.encodeSignalEvent_value(event.as_ref(), value);
+                    let mut i = 0;
+                    while i < signals.len() {
+                        if signals[i].0 == current_tid {
+                            let (_, event, value) = signals.remove(i);
+                            raw.encodeSignalEvent_value(event.as_ref(), value);
+                        } else {
+                            i += 1;
+                        }
                     }
                 }
 
@@ -806,10 +821,34 @@ impl crate::Queue for Queue {
     }
     unsafe fn present(
         &self,
-        _surface: &Surface,
+        surface: &Surface,
         texture: SurfaceTexture,
     ) -> Result<(), crate::SurfaceError> {
         autoreleasepool(|_| {
+            // Track compositor presentation completion via `MTLDrawable::addPresentedHandler`
+            // so callers running with `PresentMode::Immediate` can avoid calling `nextDrawable`
+            // while a prior drawable is still awaiting display scanout.
+            if objc2::available!(macos = 10.15.4, ios = 10.3, tvos = 10.2, visionos = 1.0) {
+                let counter = Arc::clone(&*surface.unpresented_drawables.read());
+                counter.fetch_add(1, atomic::Ordering::AcqRel);
+                let presented_block = block2::RcBlock::new(
+                    move |_drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                        let _ = counter.try_update(
+                            atomic::Ordering::AcqRel,
+                            atomic::Ordering::Acquire,
+                            |n| Some(n.saturating_sub(1)),
+                        );
+                    },
+                );
+                // SAFETY: `presented_block` is a heap-retained Obj-C block matching
+                // `MTLDrawablePresentedHandler`, registered before presenting the drawable.
+                unsafe {
+                    texture
+                        .drawable
+                        .addPresentedHandler(block2::RcBlock::as_ptr(&presented_block));
+                }
+            }
+
             // We do not bother adjusting `command_buffer_created_not_submitted`
             // because we immediately commit this buffer.
             let command_buffer = self.shared.raw.commandBuffer().unwrap();

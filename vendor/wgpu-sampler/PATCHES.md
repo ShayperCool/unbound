@@ -467,3 +467,27 @@ altering public WebGPU APIs or cross-backend barrier/zero-init semantics.
 
 Verified by `wgpu-core` unit tests, `crates/unbound-app/src/render/metal_cb_tests.rs`,
 `crates/unbound-app/src/render/layout_gpu_tests.rs`, and macOS Metal parity probes.
+
+## Metal unsynchronized present pacing and per-thread signal isolation (`native-metal-present-pacing.patch`)
+
+Prevents unsynchronized (`PresentMode::Immediate` / `QualitySettings.vSyncCount = 0`) macOS Metal
+presentation from blocking the main thread in `CAMetalLayer.nextDrawable` when the compositor
+recycles drawables at the display refresh rate, without altering synchronized (`Fifo`) presentation.
+
+- **Compositor presentation completion tracking (`wgpu-hal/src/metal/{mod.rs,surface.rs}`):**
+  - Adds an atomic `unpresented_drawables` counter per surface configuration on `metal::Surface`,
+    exposed via `Surface::unpresented_drawables(&self) -> u32` and reset on `configure` /
+    `unconfigure` so stale callbacks from a previous configuration never affect the new one.
+  - Registers `MTLDrawable::addPresentedHandler` (macOS 10.15.4+) in `Queue::present` before
+    presenting each drawable, incrementing on submit and decrementing once CoreAnimation presents
+    or drops the drawable.
+- **`allowsNextDrawableTimeout` for `PresentMode::Immediate` (`wgpu-hal/src/metal/surface.rs`):**
+  - Sets `render_layer.setAllowsNextDrawableTimeout(!display_sync)` so `Fifo` preserves upstream
+    `false` while `Immediate` cannot hang indefinitely if WindowServer stops recycling drawables.
+- **Per-thread staged signal event isolation (`wgpu-hal/src/metal/mod.rs`):**
+  - Tags `QueueShared::pending_signals` entries with `std::thread::ThreadId` and drains only the
+    calling thread's staged signals during `Queue::submit`, so main-thread surface presentation blits
+    cannot steal a render thread's staged completion signal.
+
+Verified by `crates/unbound-app/src/render/mod.rs` unit and Metal `CAMetalLayer` GPU tests and
+macOS Metal parity probes.

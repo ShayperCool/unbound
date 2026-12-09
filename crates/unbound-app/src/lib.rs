@@ -609,11 +609,18 @@ impl ApplicationHandler for App {
             requested_height
         };
         self.window_state = WindowState::new(width, height, window.scale_factor());
+        let initial_present_mode = if unbound_runtime::presentation::vsync() == Some(false) {
+            render::PresentMode::AutoNoVsync
+        } else {
+            render::PresentMode::AutoVsync
+        };
+        self.window_state.present_mode = initial_present_mode;
         match render::Presenter::new(
             window.clone(),
             &self.resources,
             self.captures.clone(),
             (width, height),
+            initial_present_mode,
         ) {
             Ok(presenter) => {
                 self.presenter = Some(presenter);
@@ -672,6 +679,11 @@ impl ApplicationHandler for App {
                         });
                     }
                     self.pending_events.push(PendingWindowEvent::FocusLost);
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                if let Some(presenter) = self.presenter.as_mut() {
+                    presenter.on_occluded(occluded);
                 }
             }
             WindowEvent::KeyboardInput {

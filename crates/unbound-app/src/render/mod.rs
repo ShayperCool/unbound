@@ -25,6 +25,7 @@ use pipelines::Pipelines;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -186,6 +187,11 @@ struct CaptureJob {
 /// Maximum number of idle [`CaptureResources`] retained for reuse across frames.
 const MAX_POOLED_CAPTURES: usize = 2;
 
+/// Fallback interval before retrying an unsynchronized surface present when a previously presented
+/// Metal drawable's completion callback has not fired yet (e.g. display sleep/wake transition).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const UNPRESENTED_WATCHDOG: Duration = Duration::from_millis(100);
+
 /// Shows the latest complete frame on the window's `wgpu::Surface` and fulfills offscreen window
 /// captures.
 pub struct Presenter {
@@ -199,6 +205,10 @@ pub struct Presenter {
     surface_dirty: bool,
     /// On Wayland, windows must present at least once before they are shown.
     needs_initial_present: bool,
+    /// Sequence number of `Presented::frame` last submitted to the window surface.
+    last_presented_frame: Option<u64>,
+    /// Timestamp of the last surface present attempt (for `AutoNoVsync` watchdog recovery).
+    last_present_attempt: Option<Instant>,
     captures: WindowCaptures,
     capture_scratch: Vec<WindowCapture>,
     capture_pool: Arc<Mutex<Vec<CaptureResources>>>,
@@ -230,6 +240,7 @@ impl Presenter {
         resources: &device::RenderResources,
         captures: WindowCaptures,
         physical_size: (u32, u32),
+        present_mode: PresentMode,
     ) -> anyhow::Result<Self> {
         let surface = resources
             .instance
@@ -238,7 +249,6 @@ impl Presenter {
         let caps = surface.get_capabilities(&resources.adapter);
         let format = select_surface_format(&caps.formats)?;
         let view_format = format.add_srgb_suffix();
-        let present_mode = PresentMode::AutoVsync;
         let wgpu_present_mode = resolve_present_mode(present_mode, &caps.present_modes);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -273,6 +283,8 @@ impl Presenter {
             present_mode,
             surface_dirty: false,
             needs_initial_present: true,
+            last_presented_frame: None,
+            last_present_attempt: None,
             captures,
             capture_scratch: Vec::new(),
             capture_pool: Arc::new(Mutex::new(Vec::new())),
@@ -359,6 +371,7 @@ impl Presenter {
             self.config.width = width;
             self.config.height = height;
             self.surface_dirty = true;
+            self.last_presented_frame = None;
         }
     }
 
@@ -370,19 +383,58 @@ impl Presenter {
         let caps = self.surface.get_capabilities(&self.adapter);
         self.config.present_mode = resolve_present_mode(mode, &caps.present_modes);
         self.surface_dirty = true;
+        self.last_presented_frame = None;
+    }
+
+    /// Notifies the presenter of host window occlusion transitions so an un-occluded window
+    /// repaints immediately even if the game is paused on an unchanged frame.
+    pub fn on_occluded(&mut self, occluded: bool) {
+        if !occluded {
+            self.last_presented_frame = None;
+        }
+    }
+
+    fn unpresented_drawables(&self) -> u32 {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: Read-only query of the Metal surface's atomic unpresented-drawable count.
+            unsafe { self.surface.as_hal::<wgpu::hal::api::Metal>() }
+                .map_or(0, |surface| surface.unpresented_drawables())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
     }
 
     /// Processes pending window captures, presents the latest complete frame when the window is
     /// not minimized, and polls the GPU device so async readback callbacks fire.
     pub fn present(&mut self, window: &winit::window::Window, minimized: bool) {
+        let mut reconfigured = false;
         if !minimized && self.surface_dirty {
             self.surface.configure(&self.device, &self.config);
             self.surface_dirty = false;
+            self.last_presented_frame = None;
+            reconfigured = true;
         }
         self.capture_window();
         if !minimized {
             let frame = self.captures.latest.lock().unwrap().clone();
-            if frame.is_some() || self.needs_initial_present {
+            let unpresented = if self.present_mode == PresentMode::AutoNoVsync {
+                self.unpresented_drawables()
+            } else {
+                0
+            };
+            let since_last_present = self.last_present_attempt.map(|t| t.elapsed());
+            if should_present_surface(
+                self.present_mode,
+                self.needs_initial_present,
+                reconfigured,
+                frame.as_ref().map(|f| f.frame),
+                self.last_presented_frame,
+                unpresented,
+                since_last_present,
+            ) {
                 self.present_surface(window, frame.as_ref());
             }
         }
@@ -401,6 +453,7 @@ impl Presenter {
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
+                self.last_presented_frame = None;
                 match self.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(frame)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
@@ -425,6 +478,7 @@ impl Presenter {
     }
 
     fn present_surface(&mut self, window: &winit::window::Window, frame: Option<&Presented>) {
+        self.last_present_attempt = Some(Instant::now());
         let Some(surface_texture) = self.acquire_surface_texture() else {
             return;
         };
@@ -502,6 +556,7 @@ impl Presenter {
         self.queue.submit([encoder.finish()]);
         window.pre_present_notify();
         self.queue.present(surface_texture);
+        self.last_presented_frame = frame.map(|f| f.frame);
         self.needs_initial_present = false;
     }
 
@@ -562,6 +617,47 @@ fn resolve_present_mode(
         .find(|mode| supported.contains(mode))
         .or_else(|| supported.first().copied())
         .unwrap_or(wgpu::PresentMode::Fifo)
+}
+
+/// Decides whether `Presenter::present` should acquire a swapchain texture and submit a present
+/// on this loop iteration.
+///
+/// - Startup (`needs_initial_present`) and surface reconfiguration (`reconfigured`) always present
+///   so the window maps and reflects resizes/mode switches immediately.
+/// - [`PresentMode::AutoVsync`] always presents every frame when a frame is available so vertical
+///   sync continues pacing the frame loop.
+/// - [`PresentMode::AutoNoVsync`] skips presenting when no newer frame has been produced since the
+///   last present, or while a previously presented drawable is still awaiting compositor
+///   presentation (`unpresented_drawables > 0`) within [`UNPRESENTED_WATCHDOG`]. On macOS Metal,
+///   this keeps at least one drawable free in `CAMetalLayer`'s pool so `nextDrawable` never stalls
+///   the main thread when WindowServer or ProMotion recycles drawables at 60–120 Hz.
+fn should_present_surface(
+    present_mode: PresentMode,
+    needs_initial_present: bool,
+    reconfigured: bool,
+    frame_id: Option<u64>,
+    last_presented_frame: Option<u64>,
+    unpresented_drawables: u32,
+    since_last_present: Option<Duration>,
+) -> bool {
+    if needs_initial_present || reconfigured {
+        return true;
+    }
+    let Some(frame_id) = frame_id else {
+        return false;
+    };
+    if present_mode == PresentMode::AutoVsync {
+        return true;
+    }
+    if last_presented_frame == Some(frame_id) {
+        return false;
+    }
+    if unpresented_drawables > 0
+        && since_last_present.is_none_or(|elapsed| elapsed < UNPRESENTED_WATCHDOG)
+    {
+        return false;
+    }
+    true
 }
 
 /// The present blit's parameters buffer.
@@ -875,5 +971,372 @@ mod tests {
             [1, 2, 3, 255, 5, 6, 7, 255, 11, 12, 13, 255, 15, 16, 17, 255]
         );
         assert!(rgba_rows(&rows, 2, 2, 16, wgpu::TextureFormat::Rgba16Float).is_err());
+    }
+
+    #[test]
+    fn resolve_present_mode_matches_vsync_and_no_vsync_fallbacks() {
+        let metal_modes = [wgpu::PresentMode::Fifo, wgpu::PresentMode::Immediate];
+        assert_eq!(
+            resolve_present_mode(PresentMode::AutoVsync, &metal_modes),
+            wgpu::PresentMode::Fifo
+        );
+        assert_eq!(
+            resolve_present_mode(PresentMode::AutoNoVsync, &metal_modes),
+            wgpu::PresentMode::Immediate
+        );
+
+        let vulkan_modes = [
+            wgpu::PresentMode::Fifo,
+            wgpu::PresentMode::FifoRelaxed,
+            wgpu::PresentMode::Mailbox,
+        ];
+        assert_eq!(
+            resolve_present_mode(PresentMode::AutoVsync, &vulkan_modes),
+            wgpu::PresentMode::FifoRelaxed
+        );
+        assert_eq!(
+            resolve_present_mode(PresentMode::AutoNoVsync, &vulkan_modes),
+            wgpu::PresentMode::Mailbox
+        );
+
+        let fifo_only = [wgpu::PresentMode::Fifo];
+        assert_eq!(
+            resolve_present_mode(PresentMode::AutoNoVsync, &fifo_only),
+            wgpu::PresentMode::Fifo
+        );
+        assert_eq!(
+            resolve_present_mode(PresentMode::AutoNoVsync, &[]),
+            wgpu::PresentMode::Fifo
+        );
+    }
+
+    #[test]
+    fn should_present_surface_paces_no_vsync_without_altering_vsync() {
+        // Startup initial present always runs even before a frame exists.
+        assert!(should_present_surface(
+            PresentMode::AutoNoVsync,
+            true,
+            false,
+            None,
+            None,
+            0,
+            None,
+        ));
+        assert!(!should_present_surface(
+            PresentMode::AutoNoVsync,
+            false,
+            false,
+            None,
+            None,
+            0,
+            None,
+        ));
+
+        // AutoVsync preserves existing every-frame presentation even with in-flight drawables
+        // or unchanged frame ids.
+        assert!(should_present_surface(
+            PresentMode::AutoVsync,
+            false,
+            false,
+            Some(5),
+            Some(5),
+            2,
+            Some(Duration::from_millis(2)),
+        ));
+
+        // AutoNoVsync skips duplicate frames and skips while a previous drawable is unpresented.
+        assert!(should_present_surface(
+            PresentMode::AutoNoVsync,
+            false,
+            false,
+            Some(6),
+            Some(5),
+            0,
+            Some(Duration::from_millis(2)),
+        ));
+        assert!(!should_present_surface(
+            PresentMode::AutoNoVsync,
+            false,
+            false,
+            Some(5),
+            Some(5),
+            0,
+            Some(Duration::from_millis(2)),
+        ));
+        assert!(!should_present_surface(
+            PresentMode::AutoNoVsync,
+            false,
+            false,
+            Some(6),
+            Some(5),
+            1,
+            Some(Duration::from_millis(4)),
+        ));
+
+        // Watchdog allows a retry if the compositor callback was delayed beyond the threshold.
+        assert!(should_present_surface(
+            PresentMode::AutoNoVsync,
+            false,
+            false,
+            Some(6),
+            Some(5),
+            1,
+            Some(UNPRESENTED_WATCHDOG),
+        ));
+
+        // Reconfigure (resize or present-mode switch) always presents immediately.
+        assert!(should_present_surface(
+            PresentMode::AutoNoVsync,
+            false,
+            true,
+            Some(5),
+            Some(5),
+            1,
+            Some(Duration::from_millis(1)),
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_metal_test_device() -> (wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .expect("request Metal adapter");
+        let (device, queue) =
+            device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("request Metal device");
+        (instance, adapter, device, queue)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_surface_present_mode_transitions_resize_and_unpresented_tracking() {
+        use objc2::rc::{Retained, autoreleasepool};
+        use objc2::runtime::{AnyClass, AnyObject};
+
+        let _guard = gpu_test_lock();
+        let (instance, adapter, device, queue) = open_metal_test_device();
+
+        autoreleasepool(|_| {
+            let cls = AnyClass::get(c"CAMetalLayer").expect("CAMetalLayer class");
+            // SAFETY: `+[CAMetalLayer new]` returns a retained CAMetalLayer instance.
+            let layer: Retained<AnyObject> = unsafe { objc2::msg_send![cls, new] };
+            // SAFETY: `layer` is a valid `CAMetalLayer` retained for the duration of this test;
+            // `create_surface_unsafe` retains it internally via `Surface::from_layer`.
+            let surface = unsafe {
+                instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
+                    Retained::as_ptr(&layer) as *mut std::ffi::c_void,
+                ))
+            }
+            .expect("create Metal surface from CAMetalLayer");
+
+            let caps = surface.get_capabilities(&adapter);
+            assert!(
+                caps.present_modes.contains(&wgpu::PresentMode::Fifo),
+                "Metal must support Fifo"
+            );
+            assert!(
+                caps.present_modes.contains(&wgpu::PresentMode::Immediate),
+                "macOS Metal must support Immediate (displaySyncEnabled = NO)"
+            );
+            let format = select_surface_format(&caps.formats).expect("surface format");
+
+            let mut config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width: 64,
+                height: 64,
+                present_mode: resolve_present_mode(PresentMode::AutoVsync, &caps.present_modes),
+                desired_maximum_frame_latency: 2,
+                alpha_mode: wgpu::CompositeAlphaMode::Auto,
+                view_formats: Vec::new(),
+                color_space: wgpu::SurfaceColorSpace::Auto,
+            };
+
+            // AutoVsync -> Fifo: displaySyncEnabled=true, allowsNextDrawableTimeout=false,
+            // maximumDrawableCount=3.
+            surface.configure(&device, &config);
+            let (display_sync, allows_timeout, max_drawables): (bool, bool, usize) = unsafe {
+                (
+                    objc2::msg_send![&*layer, displaySyncEnabled],
+                    objc2::msg_send![&*layer, allowsNextDrawableTimeout],
+                    objc2::msg_send![&*layer, maximumDrawableCount],
+                )
+            };
+            assert!(display_sync, "Fifo must enable displaySyncEnabled");
+            assert!(
+                !allows_timeout,
+                "Fifo must keep allowsNextDrawableTimeout=false"
+            );
+            assert_eq!(max_drawables, 3, "latency 2 must set 3 drawables");
+
+            // Transition AutoVsync -> AutoNoVsync (Immediate): displaySyncEnabled=false,
+            // allowsNextDrawableTimeout=true.
+            config.present_mode =
+                resolve_present_mode(PresentMode::AutoNoVsync, &caps.present_modes);
+            assert_eq!(config.present_mode, wgpu::PresentMode::Immediate);
+            surface.configure(&device, &config);
+            let (display_sync, allows_timeout): (bool, bool) = unsafe {
+                (
+                    objc2::msg_send![&*layer, displaySyncEnabled],
+                    objc2::msg_send![&*layer, allowsNextDrawableTimeout],
+                )
+            };
+            assert!(!display_sync, "Immediate must disable displaySyncEnabled");
+            assert!(
+                allows_timeout,
+                "Immediate must enable allowsNextDrawableTimeout"
+            );
+
+            let unpresented = || -> u32 {
+                // SAFETY: Read-only atomic query on the Metal HAL surface.
+                unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
+                    .expect("Metal HAL surface")
+                    .unpresented_drawables()
+            };
+            assert_eq!(unpresented(), 0);
+
+            // Present one drawable on the standalone layer and verify `addPresentedHandler`
+            // tracks it and never stalls pacing when gated by `should_present_surface`.
+            let frame = match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(tex)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                other => panic!("expected standalone CAMetalLayer drawable, got {other:?}"),
+            };
+            let encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("metal present pacing test"),
+            });
+            queue.submit([encoder.finish()]);
+            queue.present(frame);
+
+            // Wait briefly for the offscreen layer's presentedHandler to fire (or verify resize
+            // cleanly resets the counter to 0 even if unpresented).
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while unpresented() > 0 && Instant::now() < deadline {
+                let _ = device.poll(wgpu::PollType::Poll);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                unpresented(),
+                0,
+                "MTLDrawable::addPresentedHandler must release unpresented_drawables back to 0"
+            );
+
+            // Resize reconfigure + transition back to AutoVsync must succeed cleanly and keep
+            // `unpresented_drawables == 0`.
+            config.width = 128;
+            config.height = 96;
+            config.present_mode = resolve_present_mode(PresentMode::AutoVsync, &caps.present_modes);
+            surface.configure(&device, &config);
+            let display_sync_after: bool = unsafe { objc2::msg_send![&*layer, displaySyncEnabled] };
+            assert!(display_sync_after, "AutoVsync transition must restore sync");
+            assert_eq!(unpresented(), 0);
+
+            // Sustained AutoNoVsync pacing loop: switch back to Immediate and run 120 rapid
+            // frames gated by `should_present_surface` + `unpresented_drawables()`. Even if a
+            // drawable is in flight, no frame blocks on `nextDrawable`, and every completed
+            // present drains cleanly back to 0.
+            config.present_mode =
+                resolve_present_mode(PresentMode::AutoNoVsync, &caps.present_modes);
+            surface.configure(&device, &config);
+            let mut last_presented_frame = None;
+            let mut last_present_attempt = None;
+            let mut presented_count = 0u32;
+            let loop_start = Instant::now();
+            for frame_id in 1..=120u64 {
+                let since = last_present_attempt.map(|t: Instant| t.elapsed());
+                if should_present_surface(
+                    PresentMode::AutoNoVsync,
+                    false,
+                    false,
+                    Some(frame_id),
+                    last_presented_frame,
+                    unpresented(),
+                    since,
+                ) {
+                    last_present_attempt = Some(Instant::now());
+                    let tex = match surface.get_current_texture() {
+                        wgpu::CurrentSurfaceTexture::Success(tex)
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                        other => panic!("unexpected surface acquire result: {other:?}"),
+                    };
+                    let enc = device.create_command_encoder(&Default::default());
+                    queue.submit([enc.finish()]);
+                    queue.present(tex);
+                    last_presented_frame = Some(frame_id);
+                    presented_count += 1;
+                }
+            }
+            assert!(
+                presented_count >= 1,
+                "AutoNoVsync pacing loop must present at least one frame"
+            );
+            assert!(
+                loop_start.elapsed() < Duration::from_secs(2),
+                "AutoNoVsync pacing loop must complete without nextDrawable stalls"
+            );
+            let drain_deadline = Instant::now() + Duration::from_millis(500);
+            while unpresented() > 0 && Instant::now() < drain_deadline {
+                let _ = device.poll(wgpu::PollType::Poll);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                unpresented(),
+                0,
+                "all presented drawables must drain unpresented_drawables back to 0"
+            );
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_queue_signal_event_is_isolated_per_thread() {
+        use objc2_metal::{MTLDevice, MTLSharedEvent};
+
+        let _guard = gpu_test_lock();
+        let (_instance, _adapter, device, queue) = open_metal_test_device();
+
+        let raw_device = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }
+            .expect("Metal device")
+            .raw_device()
+            .clone();
+        let event = raw_device.newSharedEvent().expect("newSharedEvent");
+
+        // Stage a signal on the current thread (simulating `Unbound Render`).
+        unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }
+            .expect("Metal queue")
+            .add_signal_event(event.clone(), 42);
+
+        // Submit from another thread (simulating Main Thread `Presenter::present_surface`).
+        let other_device = device.clone();
+        let other_queue = queue.clone();
+        std::thread::spawn(move || {
+            let enc = other_device.create_command_encoder(&Default::default());
+            other_queue.submit([enc.finish()]);
+            let _ = other_device.poll(wgpu::PollType::wait_indefinitely());
+        })
+        .join()
+        .expect("worker thread");
+
+        // The other thread's submit must NOT have stolen our staged signal!
+        assert_eq!(
+            event.signaledValue(),
+            0,
+            "concurrent submit on another thread must not steal staged signal_event"
+        );
+
+        // Submitting on the staging thread drains and signals the event.
+        let enc = device.create_command_encoder(&Default::default());
+        queue.submit([enc.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(
+            event.signaledValue(),
+            42,
+            "staging thread's own submit must signal the staged event"
+        );
     }
 }
