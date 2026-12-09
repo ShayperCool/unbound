@@ -1,6 +1,7 @@
 //! `unbound`: run a Unity project from its sources.
 mod build_android;
 mod build_android_gradle;
+mod build_ios;
 mod commands;
 mod declarations;
 mod doctor;
@@ -348,7 +349,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Build a standalone player package (`android`, ...).
+    /// Build a standalone player package (`android`, `ios`).
     Build {
         #[command(subcommand)]
         target: BuildCommand,
@@ -417,6 +418,55 @@ enum BuildCommand {
         /// Key password.
         #[arg(long)]
         key_pass: Option<String>,
+    },
+    /// Build a standalone iOS Xcode project, `.app` bundle, and optional `.ipa` directly from the
+    /// Unity project.
+    Ios {
+        /// The Unity project directory.
+        #[arg(long, short, default_value = ".")]
+        project: PathBuf,
+        /// Output directory (or `.ipa` path when packaging an archive).
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Target Apple Silicon iOS Simulator (`iphonesimulator`, `aarch64-apple-ios-sim`).
+        #[arg(long, conflicts_with = "device")]
+        simulator: bool,
+        /// Target physical iOS arm64 devices (`iphoneos`, `aarch64-apple-ios`).
+        #[arg(long)]
+        device: bool,
+        /// Package the built `.app` into a `Payload/<App>.app` `.ipa` archive.
+        #[arg(long)]
+        ipa: bool,
+        /// Size-optimized release build (default when `--debug` is not given).
+        #[arg(long, conflicts_with = "debug")]
+        release: bool,
+        /// Unstripped debug build.
+        #[arg(long)]
+        debug: bool,
+        /// Override iOS bundle identifier (`CFBundleIdentifier`).
+        #[arg(long)]
+        bundle_id: Option<String>,
+        /// Override minimum iOS deployment target (default: PlayerSettings or 15.0).
+        #[arg(long)]
+        deployment_target: Option<String>,
+        /// Apple Developer Team ID for code signing (`DEVELOPMENT_TEAM`).
+        #[arg(long)]
+        team_id: Option<String>,
+        /// Skip managed C# script compilation (packs scenes, assets, and plugins only).
+        #[arg(long)]
+        skip_scripts: bool,
+        /// Generate the Xcode project and Podfile without invoking `xcodebuild`.
+        #[arg(long)]
+        no_xcodebuild: bool,
+        /// Run `pod install` when EDM4U `<iosPods>` generated a `Podfile`.
+        #[arg(long)]
+        pod_install: bool,
+        /// Discover and run Editor iOS build callbacks (`IPreprocessBuildWithReport`, `IPostprocessBuildWithReport`, `[PostProcessBuild]`).
+        #[arg(long, conflicts_with = "no_build_callbacks")]
+        run_build_callbacks: bool,
+        /// Disable Editor iOS build callbacks even if Editor scripts implement them.
+        #[arg(long)]
+        no_build_callbacks: bool,
     },
 }
 
@@ -676,6 +726,38 @@ fn main() -> anyhow::Result<()> {
                 keystore_pass,
                 key_alias,
                 key_pass,
+            }),
+            BuildCommand::Ios {
+                project,
+                out,
+                simulator,
+                device,
+                ipa,
+                release,
+                debug,
+                bundle_id,
+                deployment_target,
+                team_id,
+                skip_scripts,
+                no_xcodebuild,
+                pod_install,
+                run_build_callbacks,
+                no_build_callbacks,
+            } => build_ios::build_ios(&build_ios::IosBuildArgs {
+                project,
+                out,
+                simulator,
+                device,
+                ipa,
+                release: if debug { false } else { release || !debug },
+                bundle_id,
+                deployment_target,
+                team_id,
+                skip_scripts,
+                no_xcodebuild,
+                pod_install,
+                run_build_callbacks,
+                no_build_callbacks,
             }),
         },
     }

@@ -313,7 +313,7 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn compare_version_strings(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_version_strings(a: &str, b: &str) -> std::cmp::Ordering {
     let parse = |s: &str| -> Vec<u64> {
         s.split(|c: char| !c.is_ascii_digit())
             .filter_map(|n| n.parse::<u64>().ok())
@@ -3099,7 +3099,7 @@ fn find_built_artifact(dir: &Path, ext: &str) -> Option<PathBuf> {
 // Minimal XML & String Utilities (Zero Extra Crate Dependencies)
 // =============================================================================
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -3124,7 +3124,7 @@ fn indent_xml(xml: &str, prefix: &str) -> String {
         .join("\n")
 }
 
-fn strip_xml_comments(xml: &str) -> String {
+pub(crate) fn strip_xml_comments(xml: &str) -> String {
     let mut out = String::with_capacity(xml.len());
     let mut rest = xml;
     while let Some(start) = rest.find("<!--") {
@@ -3138,7 +3138,7 @@ fn strip_xml_comments(xml: &str) -> String {
     out
 }
 
-fn opening_tag_slice(element_xml: &str) -> &str {
+pub(crate) fn opening_tag_slice(element_xml: &str) -> &str {
     match element_xml.find('>') {
         Some(idx) => &element_xml[..=idx],
         None => element_xml,
@@ -3162,7 +3162,7 @@ fn strip_outer_tag(element_xml: &str) -> String {
     trimmed[open_end + 1..close_start].to_string()
 }
 
-fn inner_xml_text(element_xml: &str) -> String {
+pub(crate) fn inner_xml_text(element_xml: &str) -> String {
     strip_outer_tag(element_xml)
 }
 
@@ -3173,7 +3173,7 @@ fn extract_first_tag_text(xml: &str, tag: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn extract_xml_attr(tag_header: &str, attr_name: &str) -> Option<String> {
+pub(crate) fn extract_xml_attr(tag_header: &str, attr_name: &str) -> Option<String> {
     let bytes = tag_header.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -3205,7 +3205,7 @@ fn extract_xml_attr(tag_header: &str, attr_name: &str) -> Option<String> {
 }
 
 /// Extracts all top-level occurrences of `<tag .../>` or `<tag ...>...</tag>` from `xml`.
-fn extract_xml_elements(xml: &str, tag: &str) -> Vec<String> {
+pub(crate) fn extract_xml_elements(xml: &str, tag: &str) -> Vec<String> {
     let mut results = Vec::new();
     let open_pat = format!("<{tag}");
     let close_pat = format!("</{tag}>");

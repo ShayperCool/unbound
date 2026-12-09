@@ -201,6 +201,12 @@ impl Plugin {
     pub fn android_cpu(&self) -> Option<String> {
         self.android_setting("CPU")
     }
+
+    /// A setting of the iOS platform (`SDK`, `CPU`, `AddToEmbeddedBinaries`, `CompileFlags`,
+    /// `FrameworkDependencies`, etc.).
+    pub fn ios_setting(&self, key: &str) -> Option<String> {
+        self.platform_setting("iOS", key)
+    }
 }
 
 /// Reads a DLL's `.meta`; `None` when it is not a managed assembly. A DLL without a `.meta` yet

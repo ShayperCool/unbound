@@ -42,6 +42,12 @@ pub struct Settings {
     pub bundle_version: String,
     /// `PlayerSettings.Android.bundleVersionCode` (`AndroidBundleVersionCode`, default 1).
     pub android_bundle_version_code: i32,
+    /// `PlayerSettings.iOS.buildNumber` (`buildNumber.iPhone`, default `"1"`).
+    pub ios_build_number: String,
+    /// `PlayerSettings.iOS.targetOSVersionString` (`iOSTargetOSVersionString`, default `"15.0"`).
+    pub ios_target_os_version: String,
+    /// `PlayerSettings.iOS.appleDeveloperTeamID` (`appleDeveloperTeamID`).
+    pub apple_developer_team_id: String,
     /// `PlayerSettings.Android.minSdkVersion` (`AndroidMinSdkVersion`, 0 = automatic).
     pub android_min_sdk_version: i32,
     /// `PlayerSettings.Android.targetSdkVersion` (`AndroidTargetSdkVersion`, 0 = highest installed).
@@ -492,6 +498,25 @@ impl Settings {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             settings.android_bundle_version_code = int("AndroidBundleVersionCode", 1).max(1) as i32;
+            settings.ios_build_number = body
+                .get("buildNumber")
+                .and_then(Value::as_map)
+                .and_then(|m| m.get("iPhone").or_else(|| m.get("iOS")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("1")
+                .to_string();
+            settings.ios_target_os_version = body
+                .get("iOSTargetOSVersionString")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("15.0")
+                .to_string();
+            settings.apple_developer_team_id = body
+                .get("appleDeveloperTeamID")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             settings.android_min_sdk_version = int("AndroidMinSdkVersion", 24).max(0) as i32;
             settings.android_target_sdk_version = int("AndroidTargetSdkVersion", 0).max(0) as i32;
             settings.android_is_game = flag("AndroidIsGame");
