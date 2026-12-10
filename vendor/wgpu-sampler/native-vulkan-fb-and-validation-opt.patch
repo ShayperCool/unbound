@@ -16,8 +16,197 @@ index 61eaffff5f..827c5f5966 100644
                  return Err(BindError::UnalignedDynamicBinding {
                      bind_group: self.error_ident(),
                      group: bind_group_index,
+diff --git a/wgpu-core/src/command/bind.rs b/wgpu-core/src/command/bind.rs
+index 64d0f03b7d..102b83d0cb 100644
+--- a/wgpu-core/src/command/bind.rs
++++ b/wgpu-core/src/command/bind.rs
+@@ -333,10 +333,57 @@ struct LateBufferBinding {
+     bound_size: wgt::BufferAddress,
+ }
+ 
++#[derive(Debug)]
++struct SmallDynamicOffsets {
++    inline: [wgt::DynamicOffset; 8],
++    inline_len: usize,
++    spill: Vec<wgt::DynamicOffset>,
++}
++
++impl Default for SmallDynamicOffsets {
++    fn default() -> Self {
++        Self {
++            inline: [0; 8],
++            inline_len: 0,
++            spill: Vec::new(),
++        }
++    }
++}
++
++impl SmallDynamicOffsets {
++    #[inline]
++    fn clear(&mut self) {
++        self.inline_len = 0;
++        self.spill.clear();
++    }
++
++    #[inline]
++    fn as_slice(&self) -> &[wgt::DynamicOffset] {
++        if self.spill.is_empty() {
++            &self.inline[..self.inline_len]
++        } else {
++            &self.spill
++        }
++    }
++
++    #[inline]
++    fn set_from_slice(&mut self, offsets: &[wgt::DynamicOffset]) {
++        if offsets.len() <= self.inline.len() {
++            self.spill.clear();
++            self.inline[..offsets.len()].copy_from_slice(offsets);
++            self.inline_len = offsets.len();
++        } else {
++            self.inline_len = 0;
++            self.spill.clear();
++            self.spill.extend_from_slice(offsets);
++        }
++    }
++}
++
+ #[derive(Debug, Default)]
+ struct EntryPayload {
+     group: Option<Arc<BindGroup>>,
+-    dynamic_offsets: Vec<wgt::DynamicOffset>,
++    dynamic_offsets: SmallDynamicOffsets,
+     late_buffer_bindings: Vec<LateBufferBinding>,
+     /// Since `LateBufferBinding` may contain information about the bindings
+     /// not used by the pipeline, we need to know when to stop validating.
+@@ -392,8 +439,7 @@ impl Binder {
+         if payload.dynamic_offsets.as_slice() == offsets {
+             return;
+         }
+-        payload.dynamic_offsets.clear();
+-        payload.dynamic_offsets.extend_from_slice(offsets);
++        payload.dynamic_offsets.set_from_slice(offsets);
+         self.manager.mark_dirty(index);
+     }
+ 
+@@ -450,8 +496,7 @@ impl Binder {
+             return;
+         }
+         payload.group = Some(bind_group.clone());
+-        payload.dynamic_offsets.clear();
+-        payload.dynamic_offsets.extend_from_slice(offsets);
++        payload.dynamic_offsets.set_from_slice(offsets);
+ 
+         // Fill out the actual binding sizes for buffers,
+         // whose layout doesn't specify `min_binding_size`.
+diff --git a/wgpu-core/src/command/compute.rs b/wgpu-core/src/command/compute.rs
+index d370254b92..1ebd2f0e18 100644
+--- a/wgpu-core/src/command/compute.rs
++++ b/wgpu-core/src/command/compute.rs
+@@ -753,11 +753,14 @@ fn compute_pass_overlaps_discards(
+     })
+ }
+ 
+-pub(super) fn encode_compute_pass(
++pub(super) fn encode_compute_pass<'scope>(
+     parent_state: &mut EncodingState<InnerCommandEncoder>,
++    scope_device: &'scope Device,
+     mut base: BasePass<ArcComputeCommand, Infallible>,
+     mut timestamp_writes: Option<ArcPassTimestampWrites>,
+     intermediate_trackers: &mut Tracker,
++    shared_usage_scope: &mut Option<crate::track::UsageScope<'scope>>,
++    shared_binder: &mut Binder,
+ ) -> Result<(), ComputePassError> {
+     let pass_scope = PassErrorScope::Pass;
+ 
+@@ -797,6 +800,14 @@ pub(super) fn encode_compute_pass(
+     };
+ 
+     let mut debug_scope_depth = 0;
++    let pass_scope_tracker = match shared_usage_scope.take() {
++        Some(mut s) => {
++            s.clear_and_sync_size(&scope_device.tracker_indices);
++            s
++        }
++        None => scope_device.new_usage_scope(),
++    };
++    shared_binder.reset();
+ 
+     let mut state = State {
+         pipeline: None,
+@@ -816,10 +827,10 @@ pub(super) fn encode_compute_pass(
+                 query_set_writes: parent_state.query_set_writes,
+                 deferred_query_set_resolves: parent_state.deferred_query_set_resolves,
+             },
+-            binder: Binder::new(),
++            binder: core::mem::replace(shared_binder, Binder::new()),
+             dynamic_offset_count: 0,
+             pending_discard_init_fixups: SurfacesInDiscardState::new(),
+-            scope: device.new_usage_scope(),
++            scope: pass_scope_tracker,
+             string_offset: 0,
+         },
+         active_query: None,
+@@ -1036,10 +1047,15 @@ pub(super) fn encode_compute_pass(
+     let State {
+         pass: pass::PassState {
+             pending_discard_init_fixups,
++            scope: returned_scope,
++            binder: mut returned_binder,
+             ..
+         },
+         ..
+     } = state;
++    returned_binder.reset();
++    *shared_binder = returned_binder;
++    *shared_usage_scope = Some(returned_scope);
+ 
+     if can_reuse_open_encoder {
+         debug_assert!(pending_discard_init_fixups.is_empty());
+diff --git a/wgpu-core/src/command/mod.rs b/wgpu-core/src/command/mod.rs
+index ca44decf10..df6f154b72 100644
+--- a/wgpu-core/src/command/mod.rs
++++ b/wgpu-core/src/command/mod.rs
+@@ -1138,6 +1138,8 @@ impl CommandEncoder {
+         }
+ 
+         let mut compute_intermediate_trackers: Option<Tracker> = None;
++        let mut shared_usage_scope: Option<UsageScope<'_>> = None;
++        let mut shared_binder = bind::Binder::new();
+ 
+         for command in commands {
+             if matches!(
+@@ -1182,12 +1184,15 @@ impl CommandEncoder {
+                         );
+                         let res = render::encode_render_pass(
+                             &mut state,
++                            device,
+                             pass,
+                             color_attachments,
+                             depth_stencil_attachment,
+                             timestamp_writes,
+                             occlusion_query_set,
+                             multiview_mask,
++                            &mut shared_usage_scope,
++                            &mut shared_binder,
+                         );
+                         match res.as_ref() {
+                             Err(err) => {
+@@ -1215,9 +1220,12 @@ impl CommandEncoder {
+                         });
+                         let res = compute::encode_compute_pass(
+                             &mut state,
++                            device,
+                             pass,
+                             timestamp_writes,
+                             intermediate_trackers,
++                            &mut shared_usage_scope,
++                            &mut shared_binder,
+                         );
+                         match res.as_ref() {
+                             Err(err) => {
 diff --git a/wgpu-core/src/command/render.rs b/wgpu-core/src/command/render.rs
-index 5277c36adc..38ebe217e9 100644
+index 5277c36adc..08fc191973 100644
 --- a/wgpu-core/src/command/render.rs
 +++ b/wgpu-core/src/command/render.rs
 @@ -569,8 +569,10 @@ pub(crate) struct VertexSlot {
@@ -138,7 +327,119 @@ index 5277c36adc..38ebe217e9 100644
          }
          let vertex = &mut self.vertex;
          if vertex.dirty_mask == 0 {
-@@ -3305,8 +3359,11 @@ fn set_index_buffer(
+@@ -2591,8 +2645,9 @@ fn try_prescan_vulkan_render_pass(
+     true
+ }
+ 
+-pub(super) fn encode_render_pass(
++pub(super) fn encode_render_pass<'scope>(
+     parent_state: &mut EncodingState<InnerCommandEncoder>,
++    scope_device: &'scope Device,
+     mut base: BasePass<ArcRenderCommand, Infallible>,
+     color_attachments: ColorAttachments<Arc<TextureView>>,
+     mut depth_stencil_attachment: Option<
+@@ -2601,6 +2656,8 @@ pub(super) fn encode_render_pass(
+     mut timestamp_writes: Option<ArcPassTimestampWrites>,
+     occlusion_query_set: Option<Arc<QuerySet>>,
+     multiview_mask: Option<NonZeroU32>,
++    shared_usage_scope: &mut Option<UsageScope<'scope>>,
++    shared_binder: &mut Binder,
+ ) -> Result<(), RenderPassError> {
+     let pass_scope = PassErrorScope::Pass;
+ 
+@@ -2627,26 +2684,33 @@ pub(super) fn encode_render_pass(
+         && !(device.indirect_validation.is_some()
+             && render_pass_has_indirect_or_bundle(&base.commands));
+ 
++    let mut pass_scope_tracker = match shared_usage_scope.take() {
++        Some(mut s) => {
++            s.clear_and_sync_size(&scope_device.tracker_indices);
++            s
++        }
++        None => scope_device.new_usage_scope(),
++    };
++
+     // On Vulkan, pre-scanning the pass's resource usages lets us emit query resets and
+     // pipeline barriers directly into the currently open VkCommandBuffer before
+     // `vkCmdBeginRenderPass`, avoiding a separate Pass CB + Pre Pass CB per render pass.
+-    let mut pre_scanned_scope = if is_vulkan && no_discards && occlusion_query_set.is_none() {
+-        let mut scope = device.new_usage_scope();
++    let vulkan_prescanned = if is_vulkan && no_discards && occlusion_query_set.is_none() {
+         if try_prescan_vulkan_render_pass(
+             device,
+             &base.commands,
+             parent_state.snatch_guard,
+-            &mut scope,
++            &mut pass_scope_tracker,
+         ) {
+-            Some(scope)
++            true
+         } else {
+-            None
++            pass_scope_tracker.clear();
++            false
+         }
+     } else {
+-        None
++        false
+     };
+ 
+-    let vulkan_prescanned = pre_scanned_scope.is_some();
+     let can_reuse_open_encoder = can_reuse_metal || vulkan_prescanned;
+ 
+     let raw_encoder = if can_reuse_open_encoder {
+@@ -2699,11 +2763,12 @@ pub(super) fn encode_render_pass(
+             parent_state.snatch_guard,
+             parent_state.query_set_writes,
+             multiview_mask,
+-            pre_scanned_scope.as_mut(),
++            vulkan_prescanned.then_some(&mut pass_scope_tracker),
+         )
+         .map_pass_err(pass_scope)?;
+ 
+         let mut debug_scope_depth = 0;
++        shared_binder.reset();
+ 
+         let mut state = State {
+             pipeline_flags: PipelineFlags::empty(),
+@@ -2732,8 +2797,8 @@ pub(super) fn encode_render_pass(
+                     deferred_query_set_resolves: parent_state.deferred_query_set_resolves,
+                 },
+                 pending_discard_init_fixups,
+-                scope: pre_scanned_scope.unwrap_or_else(|| device.new_usage_scope()),
+-                binder: Binder::new(),
++                scope: pass_scope_tracker,
++                binder: core::mem::replace(shared_binder, Binder::new()),
+ 
+                 dynamic_offset_count: 0,
+ 
+@@ -3086,6 +3151,9 @@ pub(super) fn encode_render_pass(
+             .map_pass_err(pass_scope)?;
+ 
+         let trackers = state.pass.scope;
++        let mut returned_binder = state.pass.binder;
++        returned_binder.reset();
++        *shared_binder = returned_binder;
+ 
+         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
+ 
+@@ -3110,6 +3178,7 @@ pub(super) fn encode_render_pass(
+             tracker.buffers.clear_pending_transitions();
+             tracker.textures.clear_pending_transitions();
+         }
++        *shared_usage_scope = Some(scope);
+         return Ok(());
+     }
+ 
+@@ -3197,6 +3266,7 @@ pub(super) fn encode_render_pass(
+         }
+     }
+ 
++    *shared_usage_scope = Some(scope);
+     Ok(())
+ }
+ 
+@@ -3305,8 +3375,11 @@ fn set_index_buffer(
          .binding(offset, size, state.pass.base.snatch_guard)
          .map_err(RenderCommandError::from)?;
      let end = offset + resolved_size;
@@ -151,7 +452,7 @@ index 5277c36adc..38ebe217e9 100644
  
      if let Some(action) =
          buffer.create_init_action(offset..end, MemoryInitKind::NeedsInitializedMemory)
-@@ -3352,6 +3409,7 @@ fn set_vertex_buffer(
+@@ -3352,6 +3425,7 @@ fn set_vertex_buffer(
          .into());
      }
  
@@ -159,7 +460,7 @@ index 5277c36adc..38ebe217e9 100644
      if let Some(buffer) = buffer {
          buffer.same_device(device)?;
          buffer.check_usage(BufferUsages::VERTEX)?;
-@@ -3401,7 +3459,9 @@ fn set_vertex_buffer(
+@@ -3401,7 +3475,9 @@ fn set_vertex_buffer(
  
          state.vertex.clear_buffer(slot as usize);
      }
@@ -170,7 +471,7 @@ index 5277c36adc..38ebe217e9 100644
  
      Ok(())
  }
-@@ -3543,7 +3603,7 @@ fn draw(
+@@ -3543,7 +3619,7 @@ fn draw(
      api_log!("RenderPass::draw {vertex_count} {instance_count} {first_vertex} {first_instance}");
  
      state.is_ready(DrawCommandFamily::Draw)?;
@@ -179,7 +480,7 @@ index 5277c36adc..38ebe217e9 100644
      state.flush_bindings()?;
  
      state
-@@ -3581,7 +3641,7 @@ fn draw_indexed(
+@@ -3581,7 +3657,7 @@ fn draw_indexed(
      );
  
      state.is_ready(DrawCommandFamily::DrawIndexed)?;
@@ -188,7 +489,7 @@ index 5277c36adc..38ebe217e9 100644
      state.flush_bindings()?;
  
      let last_index = first_index as u64 + index_count as u64;
-@@ -3676,7 +3736,7 @@ fn multi_draw_indirect(
+@@ -3676,7 +3752,7 @@ fn multi_draw_indirect(
      );
  
      state.is_ready(family)?;
@@ -197,7 +498,7 @@ index 5277c36adc..38ebe217e9 100644
      state.flush_bindings()?;
  
      if family == DrawCommandFamily::DrawMeshTasks {
-@@ -3871,7 +3931,7 @@ fn multi_draw_indirect_count(
+@@ -3871,7 +3947,7 @@ fn multi_draw_indirect_count(
      );
  
      state.is_ready(family)?;
@@ -413,6 +714,32 @@ index 912a0ba0b1..77e57b89e3 100644
 +        }
 +    }
  }
+diff --git a/wgpu-core/src/track/mod.rs b/wgpu-core/src/track/mod.rs
+index 9a6346406d..d948a3ebcb 100644
+--- a/wgpu-core/src/track/mod.rs
++++ b/wgpu-core/src/track/mod.rs
+@@ -559,6 +559,21 @@ impl UsageScope<'static> {
+ }
+ 
+ impl<'a> UsageScope<'a> {
++    /// Clears tracked usages without returning this scope to the device pool,
++    /// and ensures storage covers any newly allocated tracker indices.
++    pub(crate) fn clear_and_sync_size(&mut self, tracker_indices: &TrackerIndexAllocators) {
++        self.buffers.clear();
++        self.textures.clear();
++        self.buffers.set_size(tracker_indices.buffers.size());
++        self.textures.set_size(tracker_indices.textures.size());
++    }
++
++    /// Clears tracked buffer and texture usages in place.
++    pub(crate) fn clear(&mut self) {
++        self.buffers.clear();
++        self.textures.clear();
++    }
++
+     /// Merge the inner contents of a bind group into the usage scope.
+     ///
+     /// Only stateful things are merged in herell other resources are owned
 diff --git a/wgpu-hal/src/vulkan/adapter.rs b/wgpu-hal/src/vulkan/adapter.rs
 index 73b83dc051..9150c59c6f 100644
 --- a/wgpu-hal/src/vulkan/adapter.rs

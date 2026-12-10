@@ -1138,6 +1138,8 @@ impl CommandEncoder {
         }
 
         let mut compute_intermediate_trackers: Option<Tracker> = None;
+        let mut shared_usage_scope: Option<UsageScope<'_>> = None;
+        let mut shared_binder = bind::Binder::new();
 
         for command in commands {
             if matches!(
@@ -1182,12 +1184,15 @@ impl CommandEncoder {
                         );
                         let res = render::encode_render_pass(
                             &mut state,
+                            device,
                             pass,
                             color_attachments,
                             depth_stencil_attachment,
                             timestamp_writes,
                             occlusion_query_set,
                             multiview_mask,
+                            &mut shared_usage_scope,
+                            &mut shared_binder,
                         );
                         match res.as_ref() {
                             Err(err) => {
@@ -1215,9 +1220,12 @@ impl CommandEncoder {
                         });
                         let res = compute::encode_compute_pass(
                             &mut state,
+                            device,
                             pass,
                             timestamp_writes,
                             intermediate_trackers,
+                            &mut shared_usage_scope,
+                            &mut shared_binder,
                         );
                         match res.as_ref() {
                             Err(err) => {

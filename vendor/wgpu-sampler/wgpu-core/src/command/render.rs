@@ -2645,8 +2645,9 @@ fn try_prescan_vulkan_render_pass(
     true
 }
 
-pub(super) fn encode_render_pass(
+pub(super) fn encode_render_pass<'scope>(
     parent_state: &mut EncodingState<InnerCommandEncoder>,
+    scope_device: &'scope Device,
     mut base: BasePass<ArcRenderCommand, Infallible>,
     color_attachments: ColorAttachments<Arc<TextureView>>,
     mut depth_stencil_attachment: Option<
@@ -2655,6 +2656,8 @@ pub(super) fn encode_render_pass(
     mut timestamp_writes: Option<ArcPassTimestampWrites>,
     occlusion_query_set: Option<Arc<QuerySet>>,
     multiview_mask: Option<NonZeroU32>,
+    shared_usage_scope: &mut Option<UsageScope<'scope>>,
+    shared_binder: &mut Binder,
 ) -> Result<(), RenderPassError> {
     let pass_scope = PassErrorScope::Pass;
 
@@ -2681,26 +2684,33 @@ pub(super) fn encode_render_pass(
         && !(device.indirect_validation.is_some()
             && render_pass_has_indirect_or_bundle(&base.commands));
 
+    let mut pass_scope_tracker = match shared_usage_scope.take() {
+        Some(mut s) => {
+            s.clear_and_sync_size(&scope_device.tracker_indices);
+            s
+        }
+        None => scope_device.new_usage_scope(),
+    };
+
     // On Vulkan, pre-scanning the pass's resource usages lets us emit query resets and
     // pipeline barriers directly into the currently open VkCommandBuffer before
     // `vkCmdBeginRenderPass`, avoiding a separate Pass CB + Pre Pass CB per render pass.
-    let mut pre_scanned_scope = if is_vulkan && no_discards && occlusion_query_set.is_none() {
-        let mut scope = device.new_usage_scope();
+    let vulkan_prescanned = if is_vulkan && no_discards && occlusion_query_set.is_none() {
         if try_prescan_vulkan_render_pass(
             device,
             &base.commands,
             parent_state.snatch_guard,
-            &mut scope,
+            &mut pass_scope_tracker,
         ) {
-            Some(scope)
+            true
         } else {
-            None
+            pass_scope_tracker.clear();
+            false
         }
     } else {
-        None
+        false
     };
 
-    let vulkan_prescanned = pre_scanned_scope.is_some();
     let can_reuse_open_encoder = can_reuse_metal || vulkan_prescanned;
 
     let raw_encoder = if can_reuse_open_encoder {
@@ -2753,11 +2763,12 @@ pub(super) fn encode_render_pass(
             parent_state.snatch_guard,
             parent_state.query_set_writes,
             multiview_mask,
-            pre_scanned_scope.as_mut(),
+            vulkan_prescanned.then_some(&mut pass_scope_tracker),
         )
         .map_pass_err(pass_scope)?;
 
         let mut debug_scope_depth = 0;
+        shared_binder.reset();
 
         let mut state = State {
             pipeline_flags: PipelineFlags::empty(),
@@ -2786,8 +2797,8 @@ pub(super) fn encode_render_pass(
                     deferred_query_set_resolves: parent_state.deferred_query_set_resolves,
                 },
                 pending_discard_init_fixups,
-                scope: pre_scanned_scope.unwrap_or_else(|| device.new_usage_scope()),
-                binder: Binder::new(),
+                scope: pass_scope_tracker,
+                binder: core::mem::replace(shared_binder, Binder::new()),
 
                 dynamic_offset_count: 0,
 
@@ -3140,6 +3151,9 @@ pub(super) fn encode_render_pass(
             .map_pass_err(pass_scope)?;
 
         let trackers = state.pass.scope;
+        let mut returned_binder = state.pass.binder;
+        returned_binder.reset();
+        *shared_binder = returned_binder;
 
         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
 
@@ -3164,6 +3178,7 @@ pub(super) fn encode_render_pass(
             tracker.buffers.clear_pending_transitions();
             tracker.textures.clear_pending_transitions();
         }
+        *shared_usage_scope = Some(scope);
         return Ok(());
     }
 
@@ -3251,6 +3266,7 @@ pub(super) fn encode_render_pass(
         }
     }
 
+    *shared_usage_scope = Some(scope);
     Ok(())
 }
 

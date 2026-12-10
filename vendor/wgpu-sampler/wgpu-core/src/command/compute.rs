@@ -753,11 +753,14 @@ fn compute_pass_overlaps_discards(
     })
 }
 
-pub(super) fn encode_compute_pass(
+pub(super) fn encode_compute_pass<'scope>(
     parent_state: &mut EncodingState<InnerCommandEncoder>,
+    scope_device: &'scope Device,
     mut base: BasePass<ArcComputeCommand, Infallible>,
     mut timestamp_writes: Option<ArcPassTimestampWrites>,
     intermediate_trackers: &mut Tracker,
+    shared_usage_scope: &mut Option<crate::track::UsageScope<'scope>>,
+    shared_binder: &mut Binder,
 ) -> Result<(), ComputePassError> {
     let pass_scope = PassErrorScope::Pass;
 
@@ -797,6 +800,14 @@ pub(super) fn encode_compute_pass(
     };
 
     let mut debug_scope_depth = 0;
+    let pass_scope_tracker = match shared_usage_scope.take() {
+        Some(mut s) => {
+            s.clear_and_sync_size(&scope_device.tracker_indices);
+            s
+        }
+        None => scope_device.new_usage_scope(),
+    };
+    shared_binder.reset();
 
     let mut state = State {
         pipeline: None,
@@ -816,10 +827,10 @@ pub(super) fn encode_compute_pass(
                 query_set_writes: parent_state.query_set_writes,
                 deferred_query_set_resolves: parent_state.deferred_query_set_resolves,
             },
-            binder: Binder::new(),
+            binder: core::mem::replace(shared_binder, Binder::new()),
             dynamic_offset_count: 0,
             pending_discard_init_fixups: SurfacesInDiscardState::new(),
-            scope: device.new_usage_scope(),
+            scope: pass_scope_tracker,
             string_offset: 0,
         },
         active_query: None,
@@ -1036,10 +1047,15 @@ pub(super) fn encode_compute_pass(
     let State {
         pass: pass::PassState {
             pending_discard_init_fixups,
+            scope: returned_scope,
+            binder: mut returned_binder,
             ..
         },
         ..
     } = state;
+    returned_binder.reset();
+    *shared_binder = returned_binder;
+    *shared_usage_scope = Some(returned_scope);
 
     if can_reuse_open_encoder {
         debug_assert!(pending_discard_init_fixups.is_empty());

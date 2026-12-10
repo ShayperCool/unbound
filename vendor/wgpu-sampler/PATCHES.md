@@ -587,4 +587,10 @@ Verified by `wgpu-core` unit tests and Linux Vulkan/OpenGL rendering probes.
     per-vertex-stream division calculations when no `VertexStepMode::Instance` streams are used.
   - Tracks `VertexState::occupied_mask` and preserves `State::ready_mask` across vertex/index
     buffer switches whose occupied slot mask and index format are unchanged.
+- **Per-encoder `UsageScope` & `Binder` reuse and inline dynamic offsets (`wgpu-core/src/{track/mod.rs,command/{bind.rs,mod.rs,render.rs,compute.rs}}`):**
+  - Reuses one pooled `UsageScope` (via `clear_and_sync_size`) and one `Binder` across all render
+    and compute passes in `CommandEncoder::encode_commands`, eliminating per-pass pool lock churn
+    and `Binder` allocations.
+  - Stores up to 8 dynamic offsets inline in `EntryPayload::dynamic_offsets` (`SmallDynamicOffsets`)
+    with `Vec` overflow for larger counts, avoiding heap allocations on bind-group updates.
 

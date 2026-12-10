@@ -333,10 +333,57 @@ struct LateBufferBinding {
     bound_size: wgt::BufferAddress,
 }
 
+#[derive(Debug)]
+struct SmallDynamicOffsets {
+    inline: [wgt::DynamicOffset; 8],
+    inline_len: usize,
+    spill: Vec<wgt::DynamicOffset>,
+}
+
+impl Default for SmallDynamicOffsets {
+    fn default() -> Self {
+        Self {
+            inline: [0; 8],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+}
+
+impl SmallDynamicOffsets {
+    #[inline]
+    fn clear(&mut self) {
+        self.inline_len = 0;
+        self.spill.clear();
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[wgt::DynamicOffset] {
+        if self.spill.is_empty() {
+            &self.inline[..self.inline_len]
+        } else {
+            &self.spill
+        }
+    }
+
+    #[inline]
+    fn set_from_slice(&mut self, offsets: &[wgt::DynamicOffset]) {
+        if offsets.len() <= self.inline.len() {
+            self.spill.clear();
+            self.inline[..offsets.len()].copy_from_slice(offsets);
+            self.inline_len = offsets.len();
+        } else {
+            self.inline_len = 0;
+            self.spill.clear();
+            self.spill.extend_from_slice(offsets);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct EntryPayload {
     group: Option<Arc<BindGroup>>,
-    dynamic_offsets: Vec<wgt::DynamicOffset>,
+    dynamic_offsets: SmallDynamicOffsets,
     late_buffer_bindings: Vec<LateBufferBinding>,
     /// Since `LateBufferBinding` may contain information about the bindings
     /// not used by the pipeline, we need to know when to stop validating.
@@ -392,8 +439,7 @@ impl Binder {
         if payload.dynamic_offsets.as_slice() == offsets {
             return;
         }
-        payload.dynamic_offsets.clear();
-        payload.dynamic_offsets.extend_from_slice(offsets);
+        payload.dynamic_offsets.set_from_slice(offsets);
         self.manager.mark_dirty(index);
     }
 
@@ -450,8 +496,7 @@ impl Binder {
             return;
         }
         payload.group = Some(bind_group.clone());
-        payload.dynamic_offsets.clear();
-        payload.dynamic_offsets.extend_from_slice(offsets);
+        payload.dynamic_offsets.set_from_slice(offsets);
 
         // Fill out the actual binding sizes for buffers,
         // whose layout doesn't specify `min_binding_size`.

@@ -559,6 +559,21 @@ impl UsageScope<'static> {
 }
 
 impl<'a> UsageScope<'a> {
+    /// Clears tracked usages without returning this scope to the device pool,
+    /// and ensures storage covers any newly allocated tracker indices.
+    pub(crate) fn clear_and_sync_size(&mut self, tracker_indices: &TrackerIndexAllocators) {
+        self.buffers.clear();
+        self.textures.clear();
+        self.buffers.set_size(tracker_indices.buffers.size());
+        self.textures.set_size(tracker_indices.textures.size());
+    }
+
+    /// Clears tracked buffer and texture usages in place.
+    pub(crate) fn clear(&mut self) {
+        self.buffers.clear();
+        self.textures.clear();
+    }
+
     /// Merge the inner contents of a bind group into the usage scope.
     ///
     /// Only stateful things are merged in herell other resources are owned
