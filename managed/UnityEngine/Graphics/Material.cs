@@ -303,6 +303,28 @@ namespace UnityEngine
         /// <summary>Cached single-LightMode pass match, queue, and SRP variant key for hot
         /// renderer-list loops (for example shadow-caster lists across many lights). Invalidates
         /// automatically on material edits, LOD changes, shader reloads, or pass-keyword updates.</summary>
+        int m_SingleTagEnabledVersion = -1;
+        int m_SingleTagEnabledLod = -1;
+        string m_SingleTagEnabledTag;
+        bool m_SingleTagEnabledValue;
+
+        internal bool HasEnabledSingleTagPass(string tag)
+        {
+            var s = m_State;
+            if (s.m_Parent == null && PendingEditorValidation == PendingValidation.None
+                && m_SingleTagEnabledVersion == m_Version
+                && m_SingleTagEnabledLod == Shader.s_LodEpoch
+                && ReferenceEquals(m_SingleTagEnabledTag, tag))
+                return m_SingleTagEnabledValue;
+            GetSingleTagDrawInfo(tag, out _, out _, out _, out _, out _, out bool hd, out bool hp);
+            bool enabled = hp && !hd;
+            m_SingleTagEnabledVersion = m_Version;
+            m_SingleTagEnabledLod = Shader.s_LodEpoch;
+            m_SingleTagEnabledTag = tag;
+            m_SingleTagEnabledValue = enabled;
+            return enabled;
+        }
+
         internal void GetSingleTagDrawInfo(string tag, out int queue, out int firstPass, out int passCount,
             out ulong variantKey, out int shaderId, out bool hasDisabled, out bool hasPass)
         {

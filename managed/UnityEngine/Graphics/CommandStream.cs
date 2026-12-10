@@ -1798,17 +1798,17 @@ namespace Unbound.Runtime
         }
 
         /// <summary>An array's components per element, its length and its floats.</summary>
-        static void Floats(uint components, float[] data)
+        static void Floats(uint components, ReadOnlySpan<float> data)
         {
             U32(components);
             U32((uint)data.Length);
             Reserve(data.Length * 4);
-            System.Runtime.InteropServices.MemoryMarshal.AsBytes(data.AsSpan()).CopyTo(new Span<byte>(s_Buffer, s_Length, data.Length * 4));
+            System.Runtime.InteropServices.MemoryMarshal.AsBytes(data).CopyTo(new Span<byte>(s_Buffer, s_Length, data.Length * 4));
             s_Length += data.Length * 4;
         }
 
         /// <summary>A global array: <paramref name="components"/> floats per element.</summary>
-        internal static void GlobalArray(string name, uint components, float[] data)
+        internal static void GlobalArray(string name, uint components, ReadOnlySpan<float> data)
         {
             uint nameId = InternString(name);
             U8(GlobalOp);
@@ -1817,7 +1817,7 @@ namespace Unbound.Runtime
             Floats(components, data);
         }
 
-        internal static void GlobalArray(int propertyId, uint components, float[] data)
+        internal static void GlobalArray(int propertyId, uint components, ReadOnlySpan<float> data)
         {
             uint nameId = InternPropertyId(propertyId);
             U8(GlobalOp);

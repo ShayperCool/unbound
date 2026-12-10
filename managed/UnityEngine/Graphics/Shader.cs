@@ -1025,18 +1025,17 @@ namespace UnityEngine
         static void SetGlobalTextureCore(int nameID, Texture value)
         {
             s_Globals[nameID] = value;
-            var name = IdToName(nameID);
-            if (name == null) return;
+            if (!IsValidPropertyId(nameID)) return;
             if (value != null)
             {
                 GfxStream.GlobalTexture(nameID, TextureHandles.Of(value));
                 // Its decode values with it (tests/projects/lightmapencoding global/*).
-                GfxStream.GlobalVector(HdrDecode.NameOf(name), (Vector4)HdrDecode.Of(value));
+                GfxStream.GlobalVector(HdrDecode.FastIdOf(nameID), (Vector4)HdrDecode.Of(value));
             }
             else
             {
                 GfxStream.GlobalTexture(nameID, 0);
-                GfxStream.GlobalVector(HdrDecode.NameOf(name), (Vector4)HdrDecode.Of(null));
+                GfxStream.GlobalVector(HdrDecode.FastIdOf(nameID), (Vector4)HdrDecode.Of(null));
             }
         }
 
@@ -1098,16 +1097,7 @@ namespace UnityEngine
         }
         public static void SetGlobalMatrix(int nameID, Matrix4x4 value) => SetGlobalMatrixCore(nameID, value);
 
-        static readonly Dictionary<int, float[]> s_GlobalArrayFloats = new Dictionary<int, float[]>();
-
-        internal static void ClearGlobalArrayPool() => s_GlobalArrayFloats.Clear();
-
-        static float[] GlobalFloatScratch(int nameID, int floatCount)
-        {
-            if (!s_GlobalArrayFloats.TryGetValue(nameID, out var buf) || buf.Length != floatCount)
-                s_GlobalArrayFloats[nameID] = buf = new float[floatCount];
-            return buf;
-        }
+        internal static void ClearGlobalArrayPool() { }
 
         public static void SetGlobalFloatArray(string name, float[] values) => SetGlobalFloatArray(PropertyToID(name), values);
         public static void SetGlobalFloatArray(int nameID, float[] values)
@@ -1137,16 +1127,7 @@ namespace UnityEngine
                 s_Globals[nameID] = copy;
             }
             if (!IsValidPropertyId(nameID)) return;
-            var floats = GlobalFloatScratch(nameID, copy.Length * 4);
-            for (int i = 0; i < copy.Length; i++)
-            {
-                int j = i * 4;
-                floats[j] = copy[i].x;
-                floats[j + 1] = copy[i].y;
-                floats[j + 2] = copy[i].z;
-                floats[j + 3] = copy[i].w;
-            }
-            GfxStream.GlobalArray(nameID, 4, floats);
+            GfxStream.GlobalArray(nameID, 4, System.Runtime.InteropServices.MemoryMarshal.Cast<Vector4, float>(copy.AsSpan()));
         }
 
         public static void SetGlobalMatrixArray(string name, Matrix4x4[] values) => SetGlobalMatrixArray(PropertyToID(name), values);
@@ -1162,13 +1143,7 @@ namespace UnityEngine
                 s_Globals[nameID] = copy;
             }
             if (!IsValidPropertyId(nameID)) return;
-            var floats = GlobalFloatScratch(nameID, copy.Length * 16);
-            for (int i = 0; i < copy.Length; i++)
-            {
-                int j = i * 16;
-                for (int k = 0; k < 16; k++) floats[j + k] = copy[i][k];
-            }
-            GfxStream.GlobalArray(nameID, 16, floats);
+            GfxStream.GlobalArray(nameID, 16, System.Runtime.InteropServices.MemoryMarshal.Cast<Matrix4x4, float>(copy.AsSpan()));
         }
 
         public static float GetGlobalFloat(string name) => GetGlobalFloat(PropertyToID(name));

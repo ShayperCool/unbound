@@ -119,6 +119,9 @@ pub struct RendererTable {
     pub probe_anchor_slots: Vec<u32>,
     /// Reusable visible-slot bitset for O(N/64 + hits) ascending insertion-order output.
     pub visible_bits: Vec<u64>,
+    /// Always-zeroed shadow-split visible bitset + touched word list for O(touched) per-split output.
+    pub shadow_vis_bits: Vec<u64>,
+    pub shadow_vis_words: Vec<u32>,
     /// Reusable flag bitset marking `in_view` for untrusted Built-in RP draw collection.
     pub in_view_bits: Vec<u64>,
     /// Reusable BVH traversal stack `(node_idx, active_plane_mask)`.

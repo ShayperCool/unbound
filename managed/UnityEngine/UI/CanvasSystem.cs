@@ -406,6 +406,19 @@ namespace Unbound.Runtime
             }
         }
 
+        internal bool HasActiveCameraDraws(FrameBuilder.CameraContext camera)
+        {
+            if (camera.CanvasCopies <= 0 || camera.Camera == null) return false;
+            var cameraCanvases = DrawnCameraCanvases(camera.Camera);
+            int mask = camera.Camera.cullingMask;
+            for (int ci = 0; ci < cameraCanvases.Count; ci++)
+            {
+                if ((mask & (1 << cameraCanvases[ci].m_GameObject.m_Layer)) != 0)
+                    return true;
+            }
+            return false;
+        }
+
         public void CollectCameraDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into)
         {
             // A Preview camera's scriptable culling draws no canvases unless UI geometry was

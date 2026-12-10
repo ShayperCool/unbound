@@ -1190,33 +1190,31 @@ fn encode_draw(
     rlm_str_id: u32,
 ) {
     let custom_rlm = rendering_layer_mask != default_rlm;
-    buf.reserve(if custom_rlm { 155 } else { 134 });
-    buf.push(GFX_OP_DRAW);
-    buf.extend_from_slice(&mesh.to_le_bytes());
-    buf.extend_from_slice(&submesh.to_le_bytes());
-    buf.extend_from_slice(&material.to_le_bytes());
-    buf.extend_from_slice(&GFX_TAGGED_PASSES.to_le_bytes());
-    for &f in model {
-        buf.extend_from_slice(&f.to_le_bytes());
+    let mut raw = [0u8; 155];
+    raw[0] = GFX_OP_DRAW;
+    raw[1..9].copy_from_slice(&mesh.to_le_bytes());
+    raw[9..13].copy_from_slice(&submesh.to_le_bytes());
+    raw[13..21].copy_from_slice(&material.to_le_bytes());
+    raw[21..25].copy_from_slice(&GFX_TAGGED_PASSES.to_le_bytes());
+    for (i, &f) in model.iter().enumerate() {
+        let off = 25 + i * 4;
+        raw[off..off + 4].copy_from_slice(&f.to_le_bytes());
     }
     // color = Color.white (1, 1, 1, 1)
     let one = 1.0f32.to_le_bytes();
-    buf.extend_from_slice(&one);
-    buf.extend_from_slice(&one);
-    buf.extend_from_slice(&one);
-    buf.extend_from_slice(&one);
-    // mainTexture = 0, flags = 0, clip = (0, 0, 0, 0)
-    buf.extend_from_slice(&0u64.to_le_bytes());
-    buf.push(0u8);
-    buf.extend_from_slice(&[0u8; 16]);
+    raw[89..93].copy_from_slice(&one);
+    raw[93..97].copy_from_slice(&one);
+    raw[97..101].copy_from_slice(&one);
+    raw[101..105].copy_from_slice(&one);
+    // mainTexture = 0 (105..113), flags = 0 (113), clip = 0 (114..130) are already zeroed.
     if custom_rlm {
-        buf.extend_from_slice(&1u32.to_le_bytes());
-        buf.extend_from_slice(&rlm_str_id.to_le_bytes());
-        buf.push(GFX_PROP_VECTOR_KIND);
-        buf.extend_from_slice(&rendering_layer_mask.to_le_bytes());
-        buf.extend_from_slice(&[0u8; 12]);
+        raw[130..134].copy_from_slice(&1u32.to_le_bytes());
+        raw[134..138].copy_from_slice(&rlm_str_id.to_le_bytes());
+        raw[138] = GFX_PROP_VECTOR_KIND;
+        raw[139..143].copy_from_slice(&rendering_layer_mask.to_le_bytes());
+        buf.extend_from_slice(&raw);
     } else {
-        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&raw[..134]);
     }
 }
 

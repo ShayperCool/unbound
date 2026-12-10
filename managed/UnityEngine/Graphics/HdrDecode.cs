@@ -60,6 +60,35 @@ namespace UnityEngine
         static readonly Dictionary<string, string> s_Names = new();
         static readonly Dictionary<int, int> s_Ids = new();
         static readonly Dictionary<int, int> s_Owners = new();
+        static int[] s_FastIds = System.Array.Empty<int>();
+
+        /// <summary>Lock-free fast lookup for <see cref="IdOf"/> on the hot main-thread path.</summary>
+        internal static int FastIdOf(int texture)
+        {
+            var fast = s_FastIds;
+            if ((uint)texture < (uint)fast.Length)
+            {
+                int cached = fast[texture];
+                if (cached > 0) return cached;
+            }
+            int id = IdOf(texture);
+            if (texture >= 0 && texture < 65536 && id > 0)
+            {
+                lock (s_Lock)
+                {
+                    if (texture >= s_FastIds.Length)
+                    {
+                        int nextLen = System.Math.Max(256, s_FastIds.Length * 2);
+                        while (nextLen <= texture) nextLen *= 2;
+                        var grown = new int[nextLen];
+                        System.Array.Copy(s_FastIds, grown, s_FastIds.Length);
+                        System.Threading.Volatile.Write(ref s_FastIds, grown);
+                    }
+                    s_FastIds[texture] = id;
+                }
+            }
+            return id;
+        }
 
         /// <summary>The property ID of a texture property's <c>&lt;name&gt;_HDR</c> (made once per
         /// property, with its other companions: <see cref="Shader.TextureCompanionIds"/>),

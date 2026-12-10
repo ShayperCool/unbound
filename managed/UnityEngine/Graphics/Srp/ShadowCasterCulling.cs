@@ -501,6 +501,11 @@ namespace Unbound.Runtime
             int count = parameters.cullingPlaneCount;
             Span<Plane> planes = count <= 16 ? stackalloc Plane[count] : new Plane[count];
             for (int i = 0; i < count; i++) planes[i] = parameters.GetCullingPlane(i);
+            return LightVisible(light, planes);
+        }
+
+        internal static bool LightVisible(Light light, ReadOnlySpan<Plane> planes)
+        {
             switch (light.type)
             {
                 case LightType.Point:

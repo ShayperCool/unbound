@@ -1111,7 +1111,7 @@ namespace Unbound.Runtime
             if (screen) GfxStream.BeginFrame(Screen.width, Screen.height, QualitySettings.activeColorSpace);
             else GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
             GfxStream.SyncDefaultRenderingLayer();
-            EmitLightingGlobals();
+            if (GraphicsSettings.currentRenderPipeline == null) EmitLightingGlobals();
             EmitFrameGlobals();
             ReflectionProbe.UpdateRealtime();
 
@@ -1921,8 +1921,7 @@ namespace Unbound.Runtime
                                         {
                                             var m = mats[mi];
                                             if (m is null || m.m_Destroyed) { allSkipped = false; break; }
-                                            m.GetSingleTagDrawInfo(motionTag, out _, out _, out _, out _, out _, out bool hd, out bool hp);
-                                            if (hp && !hd) { allSkipped = false; break; }
+                                            if (m.HasEnabledSingleTagPass(motionTag)) { allSkipped = false; break; }
                                         }
                                         if (allSkipped) continue;
                                     }
@@ -3020,7 +3019,20 @@ namespace Unbound.Runtime
             bool allowAutoInstancing = drawing.enableInstancing;
             bool excludeMotionUnmeasured = !Compat.RenderingMeasured && filtering.excludeMotionVectorObjects;
 
-            bool canDirectEmit = data.QueuedVisible.Count == 0 && data.Batches.Count == 0 && Sources.Count == 0;
+            bool hasActiveSources = false;
+            for (int si = 0; si < Sources.Count; si++)
+            {
+                if (Sources[si] is CanvasSystem cs)
+                {
+                    if (cs.HasActiveCameraDraws(context)) { hasActiveSources = true; break; }
+                }
+                else
+                {
+                    hasActiveSources = true;
+                    break;
+                }
+            }
+            bool canDirectEmit = data.QueuedVisible.Count == 0 && data.Batches.Count == 0 && !hasActiveSources;
             var table = AcquireNativeDrawTable(isShadows: false, useSortLayer, passTags);
 
             var prevCollecting = s_CollectingList;

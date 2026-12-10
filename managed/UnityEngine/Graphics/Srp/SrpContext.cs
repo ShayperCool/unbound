@@ -2219,10 +2219,13 @@ namespace Unbound.Runtime
             // overlay camera that sees one layer is lit by a light on another); its culling mask does.
             // Lights baked alone are not visible lights (they light through lightmaps and probes).
             // Local lights outside the frustum are not visible (measured: ShadowCasterCulling).
+            int camPlaneCount = parameters.cullingPlaneCount;
+            Span<Plane> camPlanes = camPlaneCount <= 16 ? stackalloc Plane[camPlaneCount] : new Plane[camPlaneCount];
+            for (int pi = 0; pi < camPlaneCount; pi++) camPlanes[pi] = parameters.GetCullingPlane(pi);
             foreach (var l in Light.s_Enabled)
             {
                 if (!l || !l.isActiveAndEnabled || l.IsFullyBaked || l.intensity < Unbound.Runtime.LightImportance.MinimumVisibleIntensity) continue;
-                if ((l.cullingMask & (int)parameters.cullingMask) == 0 || !ShadowCasterCulling.LightVisible(l, ref parameters)) continue;
+                if ((l.cullingMask & (int)parameters.cullingMask) == 0 || !ShadowCasterCulling.LightVisible(l, camPlanes)) continue;
                 if (l.type == LightType.Directional) lights.Add(l);
                 else local.Add((l, (l.transform.position - origin).sqrMagnitude, local.Count));
             }

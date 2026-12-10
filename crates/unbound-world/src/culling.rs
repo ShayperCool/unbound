@@ -1645,9 +1645,13 @@ pub fn cull_shadow_split(
         return counts;
     }
 
-    // BVH + SIMD path.
+    // BVH + SIMD path: use an always-zeroed shadow bitset with dirty-word tracking so sparse
+    // point/spot shadow splits avoid zeroing and scanning all `slot_count/64` words.
     let words = slot_count.div_ceil(64);
-    ensure_bitset(&mut rw.renderers.visible_bits, slot_count);
+    if rw.renderers.shadow_vis_bits.len() < words {
+        rw.renderers.shadow_vis_bits.resize(words, 0);
+    }
+    rw.renderers.shadow_vis_words.clear();
     let all_planes_mask = if planes.count >= 32 {
         u32::MAX
     } else if planes.count > 0 {
@@ -1689,9 +1693,25 @@ pub fn cull_shadow_split(
         {
             continue;
         }
-        let Some(next_planes) = planes.test_bvh_node(&node, active_planes) else {
-            continue;
+        let active_split = active_planes & split_planes_mask;
+        let active_hull = active_planes & hull_planes_mask;
+        let next_split = if active_split != 0 {
+            let Some(ns) = planes.test_bvh_node(&node, active_split) else {
+                continue;
+            };
+            ns
+        } else {
+            0
         };
+        let next_hull = if active_hull != 0 {
+            let Some(nh) = planes.test_bvh_node(&node, active_hull) else {
+                continue;
+            };
+            nh
+        } else {
+            0
+        };
+        let next_planes = next_split | next_hull;
         if node.count == 0 {
             let left = node.first;
             r.bvh_stack.push((left + 1, next_planes));
@@ -1814,7 +1834,12 @@ pub fn cull_shadow_split(
                 ) {
                     continue;
                 }
-                set_bit(&mut r.visible_bits, s);
+                let w = s >> 6;
+                let mask_bit = 1u64 << (s & 63);
+                if r.shadow_vis_bits[w] == 0 {
+                    r.shadow_vis_words.push(w as u32);
+                }
+                r.shadow_vis_bits[w] |= mask_bit;
             }
         }
     }
@@ -1907,13 +1932,23 @@ pub fn cull_shadow_split(
                 }
             }
         }
-        set_bit(&mut r.visible_bits, s);
+        let w = s >> 6;
+        let mask_bit = 1u64 << (s & 63);
+        if r.shadow_vis_bits[w] == 0 {
+            r.shadow_vis_words.push(w as u32);
+        }
+        r.shadow_vis_bits[w] |= mask_bit;
     }
 
     let vis_cap = out_visible.len();
     let new_cap = out_newly_visible.len();
-    for w in 0..words {
-        let mut word = r.visible_bits[w];
+    if r.shadow_vis_words.len() > 1 {
+        r.shadow_vis_words.sort_unstable();
+    }
+    for i in 0..r.shadow_vis_words.len() {
+        let w = r.shadow_vis_words[i] as usize;
+        let mut word = r.shadow_vis_bits[w];
+        r.shadow_vis_bits[w] = 0;
         let base = w * 64;
         while word != 0 {
             let bit = word.trailing_zeros() as usize;
@@ -1936,6 +1971,7 @@ pub fn cull_shadow_split(
             }
         }
     }
+    r.shadow_vis_words.clear();
 
     counts
 }
@@ -2040,13 +2076,24 @@ pub fn compute_shadow_caster_bounds(
     let mut any = false;
     let mut union_min = [0.0f32; 3];
     let mut union_max = [0.0f32; 3];
-    let mut encapsulate = |cx: f32, cy: f32, cz: f32, ex: f32, ey: f32, ez: f32| {
+    #[inline]
+    fn encapsulate(
+        any: &mut bool,
+        union_min: &mut [f32; 3],
+        union_max: &mut [f32; 3],
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        ex: f32,
+        ey: f32,
+        ez: f32,
+    ) {
         let bmin = [cx - ex, cy - ey, cz - ez];
         let bmax = [cx + ex, cy + ey, cz + ez];
-        if !any {
-            union_min = bmin;
-            union_max = bmax;
-            any = true;
+        if !*any {
+            *union_min = bmin;
+            *union_max = bmax;
+            *any = true;
         } else {
             for k in 0..3 {
                 if bmin[k] < union_min[k] {
@@ -2057,7 +2104,7 @@ pub fn compute_shadow_caster_bounds(
                 }
             }
         }
-    };
+    }
 
     let use_bvh = rw.renderers.bvh.is_built() && (hull.count > 0 || volume.count > 0 || is_point);
     if !use_bvh {
@@ -2121,7 +2168,17 @@ pub fn compute_shadow_caster_bounds(
             if hull.count > 0 && !hull.inside_srp_scalar(cx, cy, cz, ex, ey, ez) {
                 continue;
             }
-            encapsulate(cx, cy, cz, ex, ey, ez);
+            encapsulate(
+                &mut any,
+                &mut union_min,
+                &mut union_max,
+                cx,
+                cy,
+                cz,
+                ex,
+                ey,
+                ez,
+            );
         }
     } else {
         let all_hull = if hull.count >= 32 {
@@ -2146,6 +2203,16 @@ pub fn compute_shadow_caster_bounds(
         while let Some((node_idx, packed_planes)) = r.bvh_stack.pop() {
             let node = r.bvh.nodes[node_idx as usize];
             if (node.layer_mask & mask) == 0 || (node.shadow_mode_mask & caster_shadow_mask) == 0 {
+                continue;
+            }
+            if any
+                && (node.cx - node.ex) >= union_min[0]
+                && (node.cx + node.ex) <= union_max[0]
+                && (node.cy - node.ey) >= union_min[1]
+                && (node.cy + node.ey) <= union_max[1]
+                && (node.cz - node.ez) >= union_min[2]
+                && (node.cz + node.ez) <= union_max[2]
+            {
                 continue;
             }
             if is_point
@@ -2265,7 +2332,17 @@ pub fn compute_shadow_caster_bounds(
                     ) {
                         continue;
                     }
-                    encapsulate(cx, cy, cz, ex, ey, ez);
+                    encapsulate(
+                        &mut any,
+                        &mut union_min,
+                        &mut union_max,
+                        cx,
+                        cy,
+                        cz,
+                        ex,
+                        ey,
+                        ez,
+                    );
                 }
             }
         }
@@ -2336,7 +2413,17 @@ pub fn compute_shadow_caster_bounds(
             if hull.count > 0 && !hull.inside_srp_scalar(cx, cy, cz, ex, ey, ez) {
                 continue;
             }
-            encapsulate(cx, cy, cz, ex, ey, ez);
+            encapsulate(
+                &mut any,
+                &mut union_min,
+                &mut union_max,
+                cx,
+                cy,
+                cz,
+                ex,
+                ey,
+                ez,
+            );
         }
     }
 
