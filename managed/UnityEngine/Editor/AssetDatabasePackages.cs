@@ -70,6 +70,11 @@ namespace UnityEditor
         /// <summary>A package's files listed (not reported to OnPostprocessAllAssets: not measured).</summary>
         internal static void RefreshWritten()
         {
+            if (!Native.IsReady)
+            {
+                Invalidate();
+                return;
+            }
             using (SessionImports.Muted()) ApplyRefresh(Native.Call("asset-refresh", "{}"));
         }
     }
