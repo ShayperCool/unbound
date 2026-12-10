@@ -1214,18 +1214,14 @@ fn main() {
                 immediate_size: 0,
             });
         // SAFETY: Compute kernels are compiled from trusted project HLSL sources by
-        // `unbound-shaders`; bounds_checks remain enabled and only artificial 64-bit loop-bound
-        // counters are omitted.
+        // `unbound-shaders` using `compiled::shader_runtime_checks()`.
         let module = unsafe {
             self.device.create_shader_module_trusted(
                 wgpu::ShaderModuleDescriptor {
                     label: Some(kernel),
                     source: wgpu::ShaderSource::Wgsl(compiled.wgsl.clone().into()),
                 },
-                wgpu::ShaderRuntimeChecks {
-                    force_loop_bounding: false,
-                    ..wgpu::ShaderRuntimeChecks::checked()
-                },
+                crate::render::compiled::shader_runtime_checks(),
             )
         };
         let pipeline = self

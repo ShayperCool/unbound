@@ -8475,7 +8475,7 @@ impl UnityRenderer {
             vis_elements: if d.indirect != 0 { 4 } else { vis.len().max(4) },
             props_range: Some((draw.properties.start, draw.properties.len)),
         });
-        let program_offsets = self.compiled.push_with_hints(
+        let (program_offsets, metadata_prewritten) = self.compiled.push_with_hints(
             id,
             &values,
             Some(block),
@@ -8506,7 +8506,7 @@ impl UnityRenderer {
                     visible,
                     overrides,
                     data_size,
-                    dots_hint.and_then(|h| h.props_range).is_some(),
+                    metadata_prewritten,
                 )
                 .zip(data)
                 .map(|((offset, source_offset, size), b)| WindowCopy {
@@ -9595,7 +9595,7 @@ impl UnityRenderer {
                 vis_elements: if d.indirect != 0 { 4 } else { vis.len().max(4) },
                 props_range: Some((draw.properties.start, draw.properties.len)),
             });
-            let program_offsets = self.compiled.push_with_hints(
+            let (program_offsets, metadata_prewritten) = self.compiled.push_with_hints(
                 id,
                 &values,
                 block,
@@ -9634,7 +9634,7 @@ impl UnityRenderer {
                         visible,
                         overrides,
                         size,
-                        dots_hint.and_then(|h| h.props_range).is_some(),
+                        metadata_prewritten,
                     )
                     .zip(data)
                     .map(|((offset, source_offset, size), b)| WindowCopy {
@@ -15059,7 +15059,7 @@ mod tests {
                     .acquire(&renderer.device, bytes, 1)
                     .map(|c| c.into_parts())
             });
-            let offs = renderer.compiled.push_with_hints(
+            let (offs, _) = renderer.compiled.push_with_hints(
                 pid,
                 &values,
                 Some(&block),

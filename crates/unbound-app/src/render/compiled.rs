@@ -33,9 +33,12 @@ struct BindingPlan {
     /// True if any uniform in this binding varies per draw (per-draw builtins, instanced
     /// properties, per-draw derived values, or DOTS instancing blocks).
     has_per_draw_builtin: bool,
-    /// True if this binding contains any DOTS instancing block or metadata uniform (must not
-    /// share slots through the generic identity-model binding cache).
-    is_dots_written: bool,
+    /// True if this binding holds per-draw DOTS data (`UnityInstancingDOTS_InstanceVisibility` or
+    /// `unity_DOTSInstanceData`) that varies per draw and must never be shared across draws.
+    has_per_draw_dots: bool,
+    /// True if this binding contains any `UnityDOTSInstancing_*` metadata block or metadata
+    /// uniform (shareable across draws sharing identical `(SharedBindingKey, props_range)`).
+    has_dots_metadata: bool,
     /// True if this binding holds solely `UnityInstancingDOTS_InstanceVisibility` and no other
     /// uniforms, allowing compact per-draw allocation sized to the active visibility prefix.
     is_standalone_dots_visibility: bool,
@@ -104,9 +107,14 @@ struct ProgramBindings {
     /// Upper-bound byte allocation for one draw of this program (sum of aligned binding sizes).
     max_draw_bytes: usize,
     /// True when every DOTS metadata uniform in this program resides in a binding with
-    /// `is_standalone_dots_metadata == true` (allowing `write_dots` to skip metadata writes
-    /// once `push_with_hints` has populated/reused those bindings).
+    /// `is_standalone_dots_metadata == true`.
     all_dots_metadata_standalone: bool,
+    /// True when every DOTS metadata uniform in this program resides in a binding `<
+    /// MAX_UNIFORM_BINDINGS` without `has_per_draw_dots`, so all metadata can be prewritten and
+    /// cached during `push_program_uniforms_with_hints`.
+    all_dots_metadata_cacheable: bool,
+    /// Bitmask of uniform bindings (`< MAX_UNIFORM_BINDINGS`) containing DOTS metadata uniforms.
+    dots_metadata_mask: u8,
 }
 
 impl ProgramBindings {
@@ -122,7 +130,8 @@ impl ProgramBindings {
                     blocks: Vec::new(),
                     arrays: Vec::new(),
                     has_per_draw_builtin: false,
-                    is_dots_written: false,
+                    has_per_draw_dots: false,
+                    has_dots_metadata: false,
                     is_standalone_dots_visibility: false,
                     is_standalone_dots_metadata: false,
                     has_camera_builtin: false,
@@ -139,7 +148,8 @@ impl ProgramBindings {
                 blocks: Vec::new(),
                 arrays: Vec::new(),
                 has_per_draw_builtin: false,
-                is_dots_written: false,
+                has_per_draw_dots: false,
+                has_dots_metadata: false,
                 is_standalone_dots_visibility: false,
                 is_standalone_dots_metadata: false,
                 has_camera_builtin: false,
@@ -165,9 +175,12 @@ impl ProgramBindings {
         for (i, block) in program.blocks.iter().enumerate() {
             if let Some(k) = binding_for(&bindings, block.offset) {
                 bindings[k].blocks.push(i as u32);
-                if super::dots::DotsLayout::uses_block(&block.name) {
+                if super::dots::DotsLayout::is_metadata_block(&block.name) {
                     bindings[k].has_per_draw_builtin = true;
-                    bindings[k].is_dots_written = true;
+                    bindings[k].has_dots_metadata = true;
+                } else if super::dots::DotsLayout::uses_block(&block.name) {
+                    bindings[k].has_per_draw_builtin = true;
+                    bindings[k].has_per_draw_dots = true;
                 } else if GpuInstancingLayout::uses_block(&block.name) {
                     bindings[k].has_per_draw_builtin = true;
                 }
@@ -278,7 +291,7 @@ impl ProgramBindings {
                 }
                 if super::dots::DotsLayout::is_metadata_uniform(&u.name) {
                     b.has_per_draw_builtin = true;
-                    b.is_dots_written = true;
+                    b.has_dots_metadata = true;
                 }
                 if let Some(base) = u
                     .name
@@ -381,6 +394,23 @@ impl ProgramBindings {
                 true
             }
         });
+        let mut dots_metadata_mask = 0u8;
+        for (k, b) in bindings.iter().enumerate() {
+            if b.has_dots_metadata && k < MAX_UNIFORM_BINDINGS {
+                dots_metadata_mask |= 1u8 << k;
+            }
+        }
+        let all_dots_metadata_cacheable = program.uniforms.iter().enumerate().all(|(i, u)| {
+            if u.count == 1
+                && u.rows * u.columns == 1
+                && super::dots::DotsLayout::is_metadata_uniform(&u.name)
+            {
+                let k = uniform_binding[i] as usize;
+                k < MAX_UNIFORM_BINDINGS && bindings.get(k).is_some_and(|b| !b.has_per_draw_dots)
+            } else {
+                true
+            }
+        });
 
         let max_draw_bytes = bindings
             .iter()
@@ -402,6 +432,8 @@ impl ProgramBindings {
             override_bits,
             max_draw_bytes,
             all_dots_metadata_standalone,
+            all_dots_metadata_cacheable,
+            dots_metadata_mask,
         }
     }
 
@@ -1176,6 +1208,10 @@ struct UniformCaches {
     /// keyed by `(program_id, binding_index, props_start, props_len) -> byte offset`.
     shared_dots_metadata: HashMap<(u32, u8, u32, u32), u32>,
     last_dots_metadata: Option<((u32, u8, u32, u32), u32)>,
+    /// Submission-scoped deduplication for mixed identity-model per-draw + DOTS metadata bindings
+    /// keyed by `(SharedBindingKey, props_start, props_len) -> byte offset`.
+    shared_dots_identity_bindings: HashMap<(SharedBindingKey, u32, u32), u32>,
+    last_dots_identity_binding: [Option<((SharedBindingKey, u32, u32), u32)>; MAX_UNIFORM_BINDINGS],
     /// 1-entry cache remembering `(program_id, props_start, props_len)` when scanning `overrides`
     /// matched zero declared uniform overrides (typical of DOTS batches with metadata-only props).
     last_empty_override: Option<(u32, u32, u32)>,
@@ -1225,7 +1261,28 @@ impl UniformCaches {
         self.max_tail_pad = 0;
         self.shared_dots_metadata.clear();
         self.last_dots_metadata = None;
+        self.shared_dots_identity_bindings.clear();
+        self.last_dots_identity_binding = [None; MAX_UNIFORM_BINDINGS];
         self.last_empty_override = None;
+    }
+}
+
+/// Runtime checks for shaders compiled from trusted project HLSL/ShaderLab sources.
+///
+/// Always disables artificial 64-bit loop-bound counters, guarded integer div/mod wrappers, and
+/// unused ray/task/mesh tracking. On Vulkan, hardware `robustBufferAccess2` and
+/// `robustImageAccess` preserve HLSL ReadZeroSkipWrite for buffers and `Texture.Load`, so
+/// software fixed-array index clamping is omitted; OpenGL and Metal retain `bounds_checks: true`.
+pub(crate) fn shader_runtime_checks() -> wgpu::ShaderRuntimeChecks {
+    let vulkan = unbound_runtime::graphics_device::get()
+        == unbound_runtime::graphics_device::GraphicsDevice::Vulkan;
+    wgpu::ShaderRuntimeChecks {
+        bounds_checks: !vulkan,
+        force_loop_bounding: false,
+        ray_query_initialization_tracking: false,
+        task_shader_dispatch_tracking: false,
+        mesh_shader_primitive_indices_clamp: false,
+        int_div_checks: false,
     }
 }
 
@@ -1587,16 +1644,10 @@ impl CompiledPrograms {
             },
             if linear { ", linear" } else { "" }
         );
-        // Keep WebGPU buffer/image bounds checks (preserving HLSL ReadZeroSkipWrite Texture.Load
-        // and safe storage buffer clamping) while disabling artificial 64-bit loop-bound counters
-        // injected into every shader loop.
-        let runtime_checks = wgpu::ShaderRuntimeChecks {
-            force_loop_bounding: false,
-            ..wgpu::ShaderRuntimeChecks::checked()
-        };
+        let runtime_checks = shader_runtime_checks();
         let module = |label: &str, wgsl: &str| {
             // SAFETY: Shaders are compiled from trusted project HLSL/ShaderLab sources by
-            // `unbound-shaders`; bounds_checks remain enabled and only loop-bounding is omitted.
+            // `unbound-shaders`; see `shader_runtime_checks()` for per-backend bounds semantics.
             unsafe {
                 device.create_shader_module_trusted(
                     wgpu::ShaderModuleDescriptor {
@@ -1779,10 +1830,7 @@ impl CompiledPrograms {
             program.vertex_inputs,
             program.extra_vertex_inputs,
         );
-        let has_instancing_keyword = program
-            .keywords
-            .iter()
-            .any(|k| k == "DOTS_INSTANCING_ON" || k == "INSTANCING_ON");
+        let has_instancing_keyword = program.keywords.iter().any(|k| k == "INSTANCING_ON");
         let gpu = ProgramGpu {
             shader: shader.into(),
             plan,
@@ -1867,10 +1915,7 @@ impl CompiledPrograms {
             label: Some("test module"),
             source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
-        let has_instancing_keyword = program
-            .keywords
-            .iter()
-            .any(|k| k == "DOTS_INSTANCING_ON" || k == "INSTANCING_ON");
+        let has_instancing_keyword = program.keywords.iter().any(|k| k == "INSTANCING_ON");
         let gpu = ProgramGpu {
             shader: "Test/Dummy".into(),
             plan,
@@ -2046,17 +2091,14 @@ impl CompiledPrograms {
                     .and_then(|found| found.ok_or_else(|| "it has no depth output".to_string()))
                     .map(|(wgsl, entry)| Depthless {
                         // SAFETY: `wgsl` is derived from the program's trusted compiled fragment
-                        // shader; bounds_checks remain enabled and only loop-bounding is omitted.
+                        // shader; see `shader_runtime_checks()` for per-backend bounds semantics.
                         module: unsafe {
                             device.create_shader_module_trusted(
                                 wgpu::ShaderModuleDescriptor {
                                     label: Some(&format!("{} (fragment, no depth)", gpu.shader)),
                                     source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
                                 },
-                                wgpu::ShaderRuntimeChecks {
-                                    force_loop_bounding: false,
-                                    ..wgpu::ShaderRuntimeChecks::checked()
-                                },
+                                shader_runtime_checks(),
                             )
                         },
                         entry,
@@ -2120,13 +2162,14 @@ impl CompiledPrograms {
         block: Option<&MaterialBlock>,
     ) -> DrawOffsets {
         self.push_with_hints(id, values, block, 0, true, false, None)
+            .0
     }
 
     /// Like [`Self::push`], using a non-zero `camera_revision` to skip redundant `CameraInput`
     /// comparisons, `has_constant_buffers` to skip cbuffer lookup callbacks when none are bound,
     /// `allow_identity_cache` to enable identity-model per-draw uniform deduplication on bindings
-    /// that are not written post-push, and `dots_hint` for compact visibility allocation and
-    /// standalone DOTS metadata deduplication.
+    /// that are not written post-push, and `dots_hint` for compact visibility allocation and DOTS
+    /// metadata binding deduplication. Returns `(offsets, dots_metadata_prewritten)`.
     #[allow(clippy::too_many_arguments)]
     pub fn push_with_hints(
         &mut self,
@@ -2137,7 +2180,7 @@ impl CompiledPrograms {
         has_constant_buffers: bool,
         allow_identity_cache: bool,
         dots_hint: Option<DotsPushHint>,
-    ) -> DrawOffsets {
+    ) -> (DrawOffsets, bool) {
         let idx = id as usize;
         if !self.used_mask[idx] {
             self.used_mask[idx] = true;
@@ -2336,7 +2379,7 @@ impl CompiledPrograms {
         metadata_prewritten: bool,
     ) -> Option<(u64, u64, u64)> {
         let gpu = &self.programs[id as usize];
-        let skip_metadata = metadata_prewritten && gpu.bindings.all_dots_metadata_standalone;
+        let skip_metadata = metadata_prewritten;
         if let Some(active) = self.caches.mapped_active.as_mut() {
             let base = active.dst_offset as usize;
             let mut slice = active.view.as_mut().expect("active mapped view").slice(..);
@@ -3948,22 +3991,23 @@ fn push_program_uniforms(
     cam: &CachedCamera,
     caches: &mut UniformCaches,
 ) -> DrawOffsets {
-    let allow_identity = !program
-        .keywords
-        .iter()
-        .any(|k| k == "DOTS_INSTANCING_ON" || k == "INSTANCING_ON");
+    let allow_identity = !program.keywords.iter().any(|k| k == "INSTANCING_ON");
+    let dots = super::dots::DotsLayout::of(program);
     push_program_uniforms_with_hints(
         program_id,
         program,
         plan,
         layout,
+        &dots,
         block,
         values,
         cam,
         true,
         allow_identity,
+        None,
         caches,
     )
+    .0
 }
 
 #[inline]
@@ -4016,7 +4060,7 @@ fn push_program_uniforms_with_hints(
     allow_identity_cache: bool,
     dots_hint: Option<DotsPushHint>,
     caches: &mut UniformCaches,
-) -> DrawOffsets {
+) -> (DrawOffsets, bool) {
     use std::hash::{Hash, Hasher};
 
     let mut offsets = [0u32; MAX_UNIFORM_BINDINGS];
@@ -4031,7 +4075,7 @@ fn push_program_uniforms_with_hints(
             .empty_slot
             .get_or_insert_with(|| sink.append_zeroes(DRAW_SLOT as usize));
         offsets[0] = slot;
-        return DrawOffsets { offsets, count: 0 };
+        return (DrawOffsets { offsets, count: 0 }, false);
     }
 
     // Resolve all taken draw overrides against `layout.override_targets` in one pass using integer
@@ -4101,15 +4145,24 @@ fn push_program_uniforms_with_hints(
         && is_white_color(&values.color)
         && is_white_color(&values.sprite_color);
 
+    let can_cache_all_dots_metadata = layout.all_dots_metadata_cacheable
+        && dots_hint.and_then(|h| h.props_range).is_some()
+        && (layout.all_dots_metadata_standalone
+            || (is_identity_plain && (override_mask & layout.dots_metadata_mask) == 0));
+
     let mut shared_mask = 0u8;
     let mut templated_mask = 0u8;
     let mut cb_present_mask = 0u8;
+    let mut dots_metadata_handled_mask = 0u8;
     let mut pending_cache: [std::mem::MaybeUninit<(SharedBindingKey, u32)>; MAX_UNIFORM_BINDINGS] =
         [const { std::mem::MaybeUninit::uninit() }; MAX_UNIFORM_BINDINGS];
     let mut pending_count = 0usize;
     let mut pending_identity_cache: [std::mem::MaybeUninit<(SharedBindingKey, u32)>;
         MAX_UNIFORM_BINDINGS] = [const { std::mem::MaybeUninit::uninit() }; MAX_UNIFORM_BINDINGS];
     let mut pending_identity_count = 0usize;
+    let mut pending_dots_identity_cache: [std::mem::MaybeUninit<(SharedBindingKey, u32, u32, u32)>;
+        MAX_UNIFORM_BINDINGS] = [const { std::mem::MaybeUninit::uninit() }; MAX_UNIFORM_BINDINGS];
+    let mut pending_dots_identity_count = 0usize;
     let mut pending_override_cache: [std::mem::MaybeUninit<(u64, SharedBindingKey, u32, u32, u32)>;
         MAX_UNIFORM_BINDINGS] = [const { std::mem::MaybeUninit::uninit() }; MAX_UNIFORM_BINDINGS];
     let mut pending_override_count = 0usize;
@@ -4140,6 +4193,7 @@ fn push_program_uniforms_with_hints(
         // Fast path 0b: standalone DOTS metadata cbuffer — deduplicate per `(program, binding,
         // draw.properties range)` across draws sharing immutable batch properties.
         if bp.is_standalone_dots_metadata
+            && can_cache_all_dots_metadata
             && let Some(hint) = dots_hint
             && let Some((p_start, p_len)) = hint.props_range
         {
@@ -4149,12 +4203,14 @@ fn push_program_uniforms_with_hints(
             {
                 offsets[k] = cached_at;
                 shared_mask |= bit;
+                dots_metadata_handled_mask |= bit;
                 continue;
             }
             if let Some(&cached_at) = caches.shared_dots_metadata.get(&mkey) {
                 caches.last_dots_metadata = Some((mkey, cached_at));
                 offsets[k] = cached_at;
                 shared_mask |= bit;
+                dots_metadata_handled_mask |= bit;
                 continue;
             }
             let at = sink.append_zeroes(alloc);
@@ -4166,6 +4222,7 @@ fn push_program_uniforms_with_hints(
             caches.last_dots_metadata = Some((mkey, at));
             offsets[k] = at;
             shared_mask |= bit;
+            dots_metadata_handled_mask |= bit;
             continue;
         }
 
@@ -4238,11 +4295,12 @@ fn push_program_uniforms_with_hints(
                 continue;
             }
 
-            // Fast path 2b: identity-model per-draw binding dedup (e.g. rootless static batches
-            // sharing identical camera, globals, and material state within a submission).
+            // Fast path 2b: identity-model per-draw binding dedup (rootless static batches and
+            // DOTS draws sharing identical camera, globals, material, and DOTS metadata range).
             let mut identity_cache_key: Option<SharedBindingKey> = None;
+            let mut dots_identity_cache_key: Option<(SharedBindingKey, u32, u32)> = None;
             if bp.has_per_draw_builtin
-                && !bp.is_dots_written
+                && !bp.has_per_draw_dots
                 && (override_mask & bit) == 0
                 && is_identity_plain
             {
@@ -4250,23 +4308,48 @@ fn push_program_uniforms_with_hints(
                     camera_id: cam.id,
                     ..key
                 };
-                if k < MAX_UNIFORM_BINDINGS
-                    && let Some((last_key, cached_at)) = caches.last_identity_binding[k]
-                    && last_key == id_key
-                {
-                    offsets[k] = cached_at;
-                    shared_mask |= bit;
-                    continue;
-                }
-                if let Some(&cached_at) = caches.shared_identity_bindings.get(&id_key) {
-                    if k < MAX_UNIFORM_BINDINGS {
-                        caches.last_identity_binding[k] = Some((id_key, cached_at));
+                if !bp.has_dots_metadata {
+                    if k < MAX_UNIFORM_BINDINGS
+                        && let Some((last_key, cached_at)) = caches.last_identity_binding[k]
+                        && last_key == id_key
+                    {
+                        offsets[k] = cached_at;
+                        shared_mask |= bit;
+                        continue;
                     }
-                    offsets[k] = cached_at;
-                    shared_mask |= bit;
-                    continue;
+                    if let Some(&cached_at) = caches.shared_identity_bindings.get(&id_key) {
+                        if k < MAX_UNIFORM_BINDINGS {
+                            caches.last_identity_binding[k] = Some((id_key, cached_at));
+                        }
+                        offsets[k] = cached_at;
+                        shared_mask |= bit;
+                        continue;
+                    }
+                    identity_cache_key = Some(id_key);
+                } else if can_cache_all_dots_metadata
+                    && let Some((p_start, p_len)) = dots_hint.and_then(|h| h.props_range)
+                {
+                    let dkey = (id_key, p_start, p_len);
+                    if k < MAX_UNIFORM_BINDINGS
+                        && let Some((last_key, cached_at)) = caches.last_dots_identity_binding[k]
+                        && last_key == dkey
+                    {
+                        offsets[k] = cached_at;
+                        shared_mask |= bit;
+                        dots_metadata_handled_mask |= bit;
+                        continue;
+                    }
+                    if let Some(&cached_at) = caches.shared_dots_identity_bindings.get(&dkey) {
+                        if k < MAX_UNIFORM_BINDINGS {
+                            caches.last_dots_identity_binding[k] = Some((dkey, cached_at));
+                        }
+                        offsets[k] = cached_at;
+                        shared_mask |= bit;
+                        dots_metadata_handled_mask |= bit;
+                        continue;
+                    }
+                    dots_identity_cache_key = Some(dkey);
                 }
-                identity_cache_key = Some(id_key);
             }
 
             // Fast path 3: collision-free override-keyed dedup for non-per-draw bindings with
@@ -4415,6 +4498,13 @@ fn push_program_uniforms_with_hints(
                 {
                     pending_identity_cache[pending_identity_count].write((id_key, at));
                     pending_identity_count += 1;
+                }
+                if let Some((id_key, p_start, p_len)) = dots_identity_cache_key
+                    && pending_dots_identity_count < MAX_UNIFORM_BINDINGS
+                {
+                    pending_dots_identity_cache[pending_dots_identity_count]
+                        .write((id_key, p_start, p_len, at));
+                    pending_dots_identity_count += 1;
                 }
                 if let Some((sig_hash, arena_start, arena_len)) = override_cache_entry
                     && pending_override_count < MAX_UNIFORM_BINDINGS
@@ -4727,6 +4817,22 @@ fn push_program_uniforms_with_hints(
             caches.last_identity_binding[bk] = Some((key, at));
         }
     }
+    for item in &pending_dots_identity_cache[..pending_dots_identity_count] {
+        // SAFETY: slots `0..pending_dots_identity_count` were initialized above.
+        let (key, p_start, p_len, at) = unsafe { item.assume_init() };
+        let bk = key.binding as usize;
+        let bp = &layout.bindings[bk];
+        {
+            let out = sink.binding_mut(at, bp.size as usize);
+            dots.write_metadata_in_binding(bp.offset, bp.size, values.overrides, out);
+        }
+        let dkey = (key, p_start, p_len);
+        caches.shared_dots_identity_bindings.insert(dkey, at);
+        if bk < MAX_UNIFORM_BINDINGS {
+            caches.last_dots_identity_binding[bk] = Some((dkey, at));
+            dots_metadata_handled_mask |= 1u8 << bk;
+        }
+    }
     for item in &pending_override_cache[..pending_override_count] {
         // SAFETY: slots `0..pending_override_count` were initialized above.
         let (sig_hash, key, arena_start, arena_len, at) = unsafe { item.assume_init() };
@@ -4743,10 +4849,15 @@ fn push_program_uniforms_with_hints(
         );
     }
 
-    DrawOffsets {
-        offsets,
-        count: layout.bindings.len() as u8,
-    }
+    let metadata_prewritten = layout.all_dots_metadata_cacheable
+        && (dots_metadata_handled_mask & layout.dots_metadata_mask) == layout.dots_metadata_mask;
+    (
+        DrawOffsets {
+            offsets,
+            count: layout.bindings.len() as u8,
+        },
+        metadata_prewritten,
+    )
 }
 
 /// The uniforms a texture property's name gives: its scale and offset, and its size.
@@ -8545,34 +8656,261 @@ mod tests {
         );
         assert_ne!(o_tinted.offsets[0], o1.offsets[0]);
 
-        // Control 4: allow_identity_cache=false (used by DOTS/GPU-instanced draws that mutate
+        // Control 4: allow_identity_cache=false (used by GPU-instanced draws that mutate
         // uniform slots in place after push) must allocate distinct slots even for identical inputs.
-        let o_no_id_1 = push_program_uniforms_with_hints(
+        let empty_dots = crate::render::dots::DotsLayout::default();
+        let (o_no_id_1, _) = push_program_uniforms_with_hints(
             0,
             &program,
             &plan,
             &layout,
+            &empty_dots,
             Some(&block),
             &v1,
             &cam1,
             true,
             false,
+            None,
             &mut caches,
         );
-        let o_no_id_2 = push_program_uniforms_with_hints(
+        let (o_no_id_2, _) = push_program_uniforms_with_hints(
             0,
             &program,
             &plan,
             &layout,
+            &empty_dots,
             Some(&block),
             &v1,
             &cam1,
             true,
             false,
+            None,
             &mut caches,
         );
         assert_ne!(o_no_id_1.offsets[0], o1.offsets[0]);
         assert_ne!(o_no_id_2.offsets[0], o_no_id_1.offsets[0]);
+    }
+
+    #[test]
+    fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
+        let program = Compiled {
+            vertex: String::new(),
+            fragment: String::new(),
+            vertex_entry: String::new(),
+            fragment_entry: String::new(),
+            uniforms: vec![
+                Uniform {
+                    name: "unity_ObjectToWorld".into(),
+                    offset: 0,
+                    scalar: Scalar::Float,
+                    rows: 4,
+                    columns: 4,
+                    count: 1,
+                    stride: 0,
+                    unread: false,
+                },
+                Uniform {
+                    name: "unity_DOTSInstancingF16_Metadata_BaseColor".into(),
+                    offset: 64,
+                    scalar: Scalar::Uint,
+                    rows: 1,
+                    columns: 1,
+                    count: 1,
+                    stride: 0,
+                    unread: false,
+                },
+                Uniform {
+                    name: "unity_DOTSVisibleInstances".into(),
+                    offset: 256,
+                    scalar: Scalar::Uint,
+                    rows: 4,
+                    columns: 1,
+                    count: 1024,
+                    stride: 16,
+                    unread: false,
+                },
+            ],
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniform_size: 256 + 16384,
+            uniform_bindings: vec![
+                unbound_shaders::UniformBinding {
+                    offset: 0,
+                    size: 128,
+                },
+                unbound_shaders::UniformBinding {
+                    offset: 256,
+                    size: 16384,
+                },
+            ],
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: vec!["DOTS_INSTANCING_ON".into()],
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            blocks: vec![
+                unbound_shaders::BlockRange {
+                    name: "UnityPerDraw".into(),
+                    offset: 0,
+                    size: 64,
+                },
+                unbound_shaders::BlockRange {
+                    name: "UnityDOTSInstancing_Test".into(),
+                    offset: 64,
+                    size: 64,
+                },
+                unbound_shaders::BlockRange {
+                    name: "UnityInstancingDOTS_InstanceVisibility".into(),
+                    offset: 256,
+                    size: 16384,
+                },
+            ],
+            vertex_inputs: true,
+            extra_vertex_inputs: false,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+        };
+        let plan: Vec<Source> = program
+            .uniforms
+            .iter()
+            .map(|u| Source::of(&u.name))
+            .collect();
+        let layout = ProgramBindings::of(&program, &plan);
+        let dots = crate::render::dots::DotsLayout::of(&program);
+        assert!(layout.bindings[0].has_dots_metadata);
+        assert!(!layout.bindings[0].has_per_draw_dots);
+        assert!(layout.bindings[1].is_standalone_dots_visibility);
+        assert!(layout.all_dots_metadata_cacheable);
+
+        let material = Material::default();
+        let lab = ShaderLab::default();
+        let block = material_block(&program, &plan, &layout, &material, &lab, true);
+        let globals = Vec::new();
+        let globals_index = unbound_runtime::render_protocol::owned::NameIndex::default();
+        let tex_size = |_: PropName| None;
+        let cb = |_: PropName| None;
+        let ident = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let meta_key = PropName::intern("<DOTS>_BaseColor");
+        let ov_a = vec![(meta_key, PropertyValue::Int(0x1234_5678))];
+        let ov_b = vec![(meta_key, PropertyValue::Int(0x00AB_CDEF))];
+        let mut caches = UniformCaches::default();
+        let v_a = DrawValues {
+            gizmo_draw: false,
+            default_rendering_layer: 1,
+            color: [1.0; 4],
+            sprite_color: [1.0; 4],
+            model: ident,
+            view: ident,
+            proj: ident,
+            gpu_proj: ident,
+            flipped: false,
+            reversed_z: true,
+            camera_view: ident,
+            camera_proj: ident,
+            camera_clip_planes: None,
+            screen: [1280.0, 720.0],
+            time: 0.0,
+            linear: true,
+            material: &material,
+            overrides: &ov_a,
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 1,
+            textures_generation: 1,
+            main_texture_handle: 0,
+            texture_size: &tex_size,
+            constant_buffer: &cb,
+            instance: None,
+            instance_empty: false,
+            element: None,
+        };
+        let cam = CachedCamera::compute(1, CameraInput::from_values(&v_a), &v_a);
+        let hint_a = Some(DotsPushHint {
+            vis_elements: 4,
+            props_range: Some((10, 1)),
+        });
+        let (o1, pre1) = push_program_uniforms_with_hints(
+            0,
+            &program,
+            &plan,
+            &layout,
+            &dots,
+            Some(&block),
+            &v_a,
+            &cam,
+            false,
+            true,
+            hint_a,
+            &mut caches,
+        );
+        let (o2, pre2) = push_program_uniforms_with_hints(
+            0,
+            &program,
+            &plan,
+            &layout,
+            &dots,
+            Some(&block),
+            &v_a,
+            &cam,
+            false,
+            true,
+            hint_a,
+            &mut caches,
+        );
+        assert!(pre1 && pre2);
+        // Mixed UnityPerDraw + DOTS metadata binding deduplicates; visibility binding stays per-draw and compact.
+        assert_eq!(o1.offsets[0], o2.offsets[0]);
+        assert_ne!(o1.offsets[1], o2.offsets[1]);
+        assert!(caches.max_tail_pad >= 16384 - 256);
+        let m1 = u32::from_le_bytes(
+            caches.data[o1.offsets[0] as usize + 64..o1.offsets[0] as usize + 68]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(m1, 0x1234_5678);
+
+        // Control: distinct props_range allocates a distinct binding with its own metadata value.
+        let v_b = DrawValues {
+            overrides: &ov_b,
+            ..v_a
+        };
+        let hint_b = Some(DotsPushHint {
+            vis_elements: 4,
+            props_range: Some((20, 1)),
+        });
+        let (o3, pre3) = push_program_uniforms_with_hints(
+            0,
+            &program,
+            &plan,
+            &layout,
+            &dots,
+            Some(&block),
+            &v_b,
+            &cam,
+            false,
+            true,
+            hint_b,
+            &mut caches,
+        );
+        assert!(pre3);
+        assert_ne!(o3.offsets[0], o1.offsets[0]);
+        let m3 = u32::from_le_bytes(
+            caches.data[o3.offsets[0] as usize + 64..o3.offsets[0] as usize + 68]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(m3, 0x00AB_CDEF);
     }
 }
 

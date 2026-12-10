@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use super::device::block_on;
 
 /// Bump whenever the cache file layout, keying policy, or shader codegen contract changes.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Subdirectory under the global Unbound cache root holding persistent Vulkan pipeline caches.
 const CACHE_SUBDIR: &str = "pipeline-cache";
