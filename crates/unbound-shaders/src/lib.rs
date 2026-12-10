@@ -41,7 +41,7 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 89;
+pub const FORMAT_VERSION: u32 = 90;
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside
@@ -949,12 +949,20 @@ const SRP_INSTANCE_MACROS: &str =
 /// references, whereas passing `sampler*_f` through a helper function leaves an uncombined
 /// `OpTypeImage` inside `OpImageSampleExplicitLod`.
 const SAMPLERS_TEX_MACROS_OPENGL: &str = "\
+float _unbound_tex1dproj_u(float2 v) { return v.x / v.y; } float _unbound_tex1dproj_u(float4 v) { return v.x / v.w; }\n\
 float2 _unbound_tex2dproj_uv(float3 v) { return v.xy / v.z; } float2 _unbound_tex2dproj_uv(float4 v) { return v.xy / v.w; }\n\
+#define _UNBOUND_T1D_2(x, v) ((x).t.Sample((x).s, float2((v), 0.5)))\n\
+#define _UNBOUND_T1D_4(x, v, dx, dy) ((x).t.SampleGrad((x).s, float2((v), 0.5), float2((dx), 0.0), float2((dy), 0.0)))\n\
+#define _UNBOUND_T1D_PICK(_1, _2, _3, _4, M, ...) M\n\
+#define tex1D(...) _UNBOUND_T1D_PICK(__VA_ARGS__, _UNBOUND_T1D_4, _, _UNBOUND_T1D_2)(__VA_ARGS__)\n\
+#define tex1Dlod(x, v) ((x).t.SampleLevel((x).s, float2((v).x, 0.5), (v).w))\n\
+#define tex1Dbias(x, v) ((x).t.SampleBias((x).s, float2((v).x, 0.5), (v).w))\n\
+#define tex1Dgrad(x, v, dx, dy) ((x).t.SampleGrad((x).s, float2((v), 0.5), float2((dx), 0.0), float2((dy), 0.0)))\n\
+#define tex1Dproj(x, v) ((x).t.Sample((x).s, float2(_unbound_tex1dproj_u(v), 0.5)))\n\
 #define _UNBOUND_T2D_2(x, v) ((x).t.Sample((x).s, (v)))\n\
 #define _UNBOUND_T2D_4(x, v, dx, dy) ((x).t.SampleGrad((x).s, (v), (dx), (dy)))\n\
 #define _UNBOUND_T2D_PICK(_1, _2, _3, _4, M, ...) M\n\
 #define tex2D(...) _UNBOUND_T2D_PICK(__VA_ARGS__, _UNBOUND_T2D_4, _, _UNBOUND_T2D_2)(__VA_ARGS__)\n\
-#define tex1D(x, v) ((x).t.Sample((x).s, (v)))\n\
 #define tex2Dlod(x, v) ((x).t.SampleLevel((x).s, (v).xy, (v).w))\n\
 #define tex2Dbias(x, v) ((x).t.SampleBias((x).s, (v).xy, (v).w))\n\
 #define tex2Dgrad(x, v, dx, dy) ((x).t.SampleGrad((x).s, (v), (dx), (dy)))\n\
@@ -967,10 +975,11 @@ float2 _unbound_tex2dproj_uv(float3 v) { return v.xy / v.z; } float2 _unbound_te
 
 /// DX9-style samplers as texture-and-sampler pairs (glslang has no `sampler2D` for HLSL), the
 /// way Unity's own DXC path emulates them; Unity's emulation is skipped (it names the struct
-/// `sampler2D` on OpenGL, a glslang keyword).
+/// `sampler2D` on OpenGL, a glslang keyword). `sampler1D` wraps a 2D texture sampled at `v = 0.5`
+/// (matches the Unity 6000.0.71f1 Editor, `tests/projects/shaderlab1d`).
 const SAMPLERS_HEAD: &str = r#"
 #define DXC_SAMPLER_COMPATIBILITY 1
-struct sampler1D_f { Texture1D<float4> t; SamplerState s; };
+struct sampler1D_f { Texture2D<float4> t; SamplerState s; };
 struct sampler2D_f { Texture2D<float4> t; SamplerState s; };
 struct sampler3D_f { Texture3D<float4> t; SamplerState s; };
 struct samplerCUBE_f { TextureCube<float4> t; SamplerState s; };
@@ -1000,7 +1009,7 @@ float4x4 abs(float4x4 m) { return float4x4(abs(m[0]), abs(m[1]), abs(m[2]), abs(
 
 const SAMPLERS: &str = r#"
 #define DXC_SAMPLER_COMPATIBILITY 1
-struct sampler1D_f { Texture1D<float4> t; SamplerState s; };
+struct sampler1D_f { Texture2D<float4> t; SamplerState s; };
 struct sampler2D_f { Texture2D<float4> t; SamplerState s; };
 struct sampler3D_f { Texture3D<float4> t; SamplerState s; };
 struct samplerCUBE_f { TextureCube<float4> t; SamplerState s; };
@@ -1012,7 +1021,13 @@ struct samplerCUBE_f { TextureCube<float4> t; SamplerState s; };
 #define sampler2D_float sampler2D_f
 #define samplerCUBE_half samplerCUBE_f
 #define samplerCUBE_float samplerCUBE_f
-float4 tex1D(sampler1D_f x, float v) { return x.t.Sample(x.s, v); }
+float4 tex1D(sampler1D_f x, float v) { return x.t.Sample(x.s, float2(v, 0.5)); }
+float4 tex1D(sampler1D_f x, float v, float dx, float dy) { return x.t.SampleGrad(x.s, float2(v, 0.5), float2(dx, 0.0), float2(dy, 0.0)); }
+float4 tex1Dlod(sampler1D_f x, float4 v) { return x.t.SampleLevel(x.s, float2(v.x, 0.5), v.w); }
+float4 tex1Dbias(sampler1D_f x, float4 v) { return x.t.SampleBias(x.s, float2(v.x, 0.5), v.w); }
+float4 tex1Dgrad(sampler1D_f x, float v, float dx, float dy) { return x.t.SampleGrad(x.s, float2(v, 0.5), float2(dx, 0.0), float2(dy, 0.0)); }
+float4 tex1Dproj(sampler1D_f x, float2 v) { return x.t.Sample(x.s, float2(v.x / v.y, 0.5)); }
+float4 tex1Dproj(sampler1D_f x, float4 v) { return x.t.Sample(x.s, float2(v.x / v.w, 0.5)); }
 float4 tex2D(sampler2D_f x, float2 v) { return x.t.Sample(x.s, v); }
 float4 tex2D(sampler2D_f x, float2 v, float2 dx, float2 dy) { return x.t.SampleGrad(x.s, v, dx, dy); }
 float4 tex2Dlod(sampler2D_f x, float4 v) { return x.t.SampleLevel(x.s, v.xy, v.w); }
@@ -8946,5 +8961,89 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         assert!(needs_shaderc_preprocess("#line 5\nfloat x;\n"));
         assert!(needs_shaderc_preprocess("int v = __VERSION__;\n"));
         assert!(needs_shaderc_preprocess("float x = 1 + \\\n2;\n"));
+    }
+
+    #[test]
+    fn sampler1d_compiles_as_2d_at_v_half_and_explicit_texture1d_fails_loudly() {
+        let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+        let prog = Program {
+            file: PathBuf::from("Sampler1D.shader"),
+            source: r#"
+                #pragma vertex vert
+                #pragma fragment frag
+                sampler1D _DiffuseRampTex;
+                float _U;
+                int _Mode;
+                struct v2f {
+                    float4 pos : SV_POSITION;
+                    float4 vSample : TEXCOORD0;
+                };
+                v2f vert(float4 p : POSITION) {
+                    v2f o;
+                    o.pos = p;
+                    o.vSample = tex1Dlod(_DiffuseRampTex, float4(_U, 0.0, 0.0, 0.0));
+                    return o;
+                }
+                float4 frag(v2f i) : SV_Target {
+                    if (_Mode == 0) return tex1D(_DiffuseRampTex, _U);
+                    if (_Mode == 1) return tex1Dlod(_DiffuseRampTex, float4(_U, 0.0, 0.0, 0.0));
+                    if (_Mode == 2) return tex1Dbias(_DiffuseRampTex, float4(_U, 0.0, 0.0, 0.0));
+                    if (_Mode == 3) return tex1Dgrad(_DiffuseRampTex, _U, 0.0, 0.0);
+                    if (_Mode == 4) return tex1D(_DiffuseRampTex, _U, 0.0, 0.0);
+                    if (_Mode == 5) return tex1Dproj(_DiffuseRampTex, float2(_U * 2.0, 2.0));
+                    if (_Mode == 6) return tex1Dproj(_DiffuseRampTex, float4(_U * 2.0, 0.0, 0.0, 2.0));
+                    return i.vSample;
+                }
+            "#
+            .into(),
+            cg: false,
+            light_mode: None,
+        };
+        let compiled = compiler
+            .compile(&prog, &[], true)
+            .expect("sampler1D shader must compile");
+        let idx = compiled
+            .textures
+            .iter()
+            .position(|t| t == "_DiffuseRampTex")
+            .expect("_DiffuseRampTex must be reflected");
+        assert_eq!(compiled.texture_dims[idx], TextureDim::D2);
+        assert!(
+            compiled.fragment.contains("texture_2d<f32>")
+                && compiled.vertex.contains("texture_2d<f32>"),
+            "expected 2D texture in vertex and fragment WGSL:\n{}\n---\n{}",
+            compiled.vertex,
+            compiled.fragment
+        );
+        assert!(
+            compiled.fragment.contains("0.5") && compiled.vertex.contains("0.5"),
+            "expected v = 0.5 sample coordinate in vertex and fragment WGSL:\n{}\n---\n{}",
+            compiled.vertex,
+            compiled.fragment
+        );
+
+        // Explicit HLSL `Texture1D` (not legacy `sampler1D`) still fails loudly because Unity
+        // has no 1D texture asset type and `ImageDimension::D1` is unsupported.
+        let explicit_t1d = Program {
+            file: PathBuf::from("ExplicitTexture1D.shader"),
+            source: r#"
+                #pragma vertex vert
+                #pragma fragment frag
+                Texture1D<float4> _Ramp;
+                SamplerState sampler_Ramp;
+                float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                float4 frag() : SV_Target { return _Ramp.Sample(sampler_Ramp, 0.5); }
+            "#
+            .into(),
+            cg: false,
+            light_mode: None,
+        };
+        let err = compiler
+            .compile(&explicit_t1d, &[], true)
+            .expect_err("explicit Texture1D must fail loudly");
+        assert!(
+            err.to_string().contains("D1") && err.to_string().contains("not supported"),
+            "unexpected error for explicit Texture1D: {err}"
+        );
     }
 }
