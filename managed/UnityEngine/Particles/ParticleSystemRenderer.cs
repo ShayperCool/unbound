@@ -303,6 +303,29 @@ namespace UnityEngine
 
         /// <summary>The camera-facing geometry with the selected parts of the simulation pose.
         /// World-space systems already contain their world pose.</summary>
+        internal bool BuildDirectGeometry(Camera camera, out Geometry geometry)
+        {
+            geometry = null;
+            var ps = System;
+            if (ps == null || ps.m_DrawPending || ps.m_Count == 0 || m_RenderMode == ParticleSystemRenderMode.None)
+                return false;
+            if (!m_Geometry.Build(this, ps, View.Of(camera)) || m_Geometry.VertexCount == 0 || m_Geometry.IndexCount < 3)
+                return false;
+            geometry = m_Geometry;
+            return true;
+        }
+
+        internal bool BuildDirectTrailsGeometry(Camera camera, out Geometry geometry)
+        {
+            geometry = null;
+            var ps = System;
+            if (ps == null || ps.m_DrawPending || !ps.m_Trails.enabled) return false;
+            if (!m_TrailGeometry.BuildTrails(ps, View.Of(camera), TrailStreams(ps)) || m_TrailGeometry.VertexCount == 0 || m_TrailGeometry.IndexCount < 3)
+                return false;
+            geometry = m_TrailGeometry;
+            return true;
+        }
+
         public void BakeMesh(Mesh mesh, Camera camera, ParticleSystemBakeMeshOptions options)
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh), "The mesh to bake into is null.");

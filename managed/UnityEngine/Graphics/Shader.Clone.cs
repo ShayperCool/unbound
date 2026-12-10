@@ -9,6 +9,7 @@ namespace UnityEngine
             var copy = new Shader
             {
                 m_RenderQueue = m_RenderQueue,
+                m_PassState = m_PassState,
                 m_CustomEditor = m_CustomEditor,
                 m_Fallback = m_Fallback,
                 m_FallbackParsed = m_FallbackParsed,

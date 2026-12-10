@@ -42,7 +42,7 @@ mod font_freetype;
 mod font_legacy;
 #[cfg(feature = "full")]
 mod font_textcore;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "fsb5"))]
 pub mod fsb5;
 #[cfg(feature = "full")]
 pub mod image_io;

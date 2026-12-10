@@ -495,6 +495,7 @@ mod tests {
 
     /// A full search (every quality FMOD's headers are tried at) writes each header without an
     /// encoder's analyser, whose tables make most of an encoder's start-up.
+    #[cfg(feature = "full")]
     #[test]
     fn searches_the_qualities_quickly() {
         use crate::cpu_time::least_cpu_times;

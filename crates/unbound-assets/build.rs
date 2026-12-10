@@ -3,12 +3,51 @@
 //! `native/unbound_vorbis.c`. Also libtess2 (`native/libtess2`), which triangulates Tight sprite
 //! meshes as the Editor does (see `src/sprite_mesh.rs`), and the GLU polygon tessellator for
 //! model n-gons (`native/glu_tess`, `src/model/triangulation.rs`).
-#[cfg(not(feature = "full"))]
+#[cfg(not(any(feature = "full", feature = "fsb5")))]
 fn main() {}
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "fsb5"))]
 fn main() {
+    vorbis_build::run();
+    #[cfg(feature = "full")]
     full_build::run();
+}
+
+#[cfg(any(feature = "full", feature = "fsb5"))]
+mod vorbis_build {
+    use std::path::{Path, PathBuf};
+
+    pub fn run() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/vorbis");
+        let mut sources: Vec<PathBuf> = Vec::new();
+        for dir in ["lib", "ogg/src"] {
+            for entry in std::fs::read_dir(root.join(dir))
+                .unwrap_or_else(|e| panic!("reading native/vorbis/{dir}: {e}"))
+            {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "c") {
+                    sources.push(path);
+                }
+            }
+        }
+        sources.sort();
+        // The flat API the crate calls.
+        sources.push(root.join("../unbound_vorbis.c"));
+        println!("cargo:rerun-if-changed={}", root.display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            root.join("../unbound_vorbis.c").display()
+        );
+        cc::Build::new()
+            .files(&sources)
+            .include(root.join("include"))
+            .include(root.join("lib"))
+            .include(root.join("ogg/include"))
+            .define("NDEBUG", None)
+            .opt_level(2)
+            .warnings(false)
+            .compile("unbound_vorbis");
+    }
 }
 
 #[cfg(feature = "full")]
@@ -76,35 +115,6 @@ mod full_build {
             .flag_if_supported("-ffp-contract=off")
             .warnings(false)
             .compile("unbound_bc7e");
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/vorbis");
-        let mut sources: Vec<PathBuf> = Vec::new();
-        for dir in ["lib", "ogg/src"] {
-            for entry in std::fs::read_dir(root.join(dir))
-                .unwrap_or_else(|e| panic!("reading native/vorbis/{dir}: {e}"))
-            {
-                let path = entry.unwrap().path();
-                if path.extension().is_some_and(|e| e == "c") {
-                    sources.push(path);
-                }
-            }
-        }
-        sources.sort();
-        // The flat API the crate calls.
-        sources.push(root.join("../unbound_vorbis.c"));
-        println!("cargo:rerun-if-changed={}", root.display());
-        println!(
-            "cargo:rerun-if-changed={}",
-            root.join("../unbound_vorbis.c").display()
-        );
-        cc::Build::new()
-            .files(&sources)
-            .include(root.join("include"))
-            .include(root.join("lib"))
-            .include(root.join("ogg/include"))
-            .define("NDEBUG", None)
-            .opt_level(2)
-            .warnings(false)
-            .compile("unbound_vorbis");
         let tess = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/libtess2");
         println!("cargo:rerun-if-changed={}", tess.display());
         let mut tess_sources: Vec<PathBuf> = std::fs::read_dir(tess.join("Source"))

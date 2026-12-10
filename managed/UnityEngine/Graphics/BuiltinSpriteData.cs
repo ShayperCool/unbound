@@ -29,8 +29,17 @@ namespace Unbound.Runtime
         /// Texture2D loader, with the sampler of its record (`m_TextureSettings`: filter mode,
         /// anisotropic level, mip bias, wrap modes). Null, with an error naming it, when its record
         /// or its pixels cannot be read or it is not the texture the profile's table names.</summary>
+        /// <summary>Optional offline texture resolver for standalone players (such as iOS
+        /// NativeAOT) where no desktop Editor host is connected.</summary>
+        internal static Func<string, long, string, Texture2D> TextureOverride;
+
         internal static Texture2D LoadTexture(string guid, long fileId, string name)
         {
+            if (TextureOverride != null)
+            {
+                var overridden = TextureOverride(guid, fileId, name);
+                if (overridden != null) return overridden;
+            }
             var identity = Identity("Texture2D", guid, fileId, name);
             if (!Native.IsReady)
             {
@@ -188,8 +197,17 @@ namespace Unbound.Runtime
         /// texture (the record's reference, shared with every other reference to it), rect,
         /// pivot, pixels per unit, border, mesh, texture rect and physics shapes. Null, with an
         /// error naming it, when the record cannot be read or is not supported.</summary>
+        /// <summary>Optional offline sprite resolver for standalone players (such as iOS
+        /// NativeAOT) where no desktop Editor host is connected.</summary>
+        internal static Func<string, long, string, Sprite> SpriteOverride;
+
         internal static Sprite LoadSprite(string guid, long fileId, string name)
         {
+            if (SpriteOverride != null)
+            {
+                var overridden = SpriteOverride(guid, fileId, name);
+                if (overridden != null) return overridden;
+            }
             var identity = Identity("Sprite", guid, fileId, name);
             if (!Native.IsReady)
             {
