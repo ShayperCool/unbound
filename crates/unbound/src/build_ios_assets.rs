@@ -1267,6 +1267,17 @@ fn vs_main(in: VertexIn) -> VertexOut {
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let texel = textureSample(t_albedo, s_albedo, in.uv);
+    if (u_draw.params.w > 0.5) {
+        let sd = texel.a;
+        let width = max(fwidth(sd), 0.04);
+        let mask = smoothstep(0.5 - width, 0.5 + width, sd);
+        let sdf_color = u_draw.base_color * in.color;
+        let final_a = sdf_color.a * mask;
+        if (final_a < 0.004) {
+            discard;
+        }
+        return vec4<f32>(sdf_color.rgb + u_draw.emission_metallic.rgb, final_a);
+    }
     let albedo = texel * u_draw.base_color * in.color;
 
     if (u_draw.params.z > 0.0 && albedo.a < u_draw.params.z) {

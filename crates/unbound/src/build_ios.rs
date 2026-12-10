@@ -4649,6 +4649,8 @@ int32_t unbound_ios_gfx_load_packed_mesh(uint32_t mesh_id, const char* rel_path_
 void unbound_ios_gfx_upload_texture_rgba(uint32_t tex_id, uint32_t width, uint32_t height, int32_t srgb, uint32_t wrap_mode, uint32_t filter_mode, const uint8_t* pixels, uint32_t byte_len);
 int32_t unbound_ios_gfx_load_packed_texture(uint32_t tex_id, const char* rel_path_utf8);
 void unbound_ios_gfx_submit_frame(const void* camera, const void* lights, uint32_t light_count, const float* ambient_rgba, const void* draws, uint32_t draw_count);
+int32_t unbound_ios_decode_image(const uint8_t* data, int32_t data_len, int32_t* out_width, int32_t* out_height, int32_t* out_is_jpeg, uint8_t** out_pixels, int32_t* out_pixels_len);
+void unbound_ios_free_bytes(uint8_t* ptr);
 
 UNITY_INTERFACE_EXPORT void UnboundSetAppControllerClass(Class cls);
 UNITY_INTERFACE_EXPORT Class UnboundGetAppControllerClass(void);
@@ -4771,6 +4773,82 @@ static void UnboundNativeOsLogSink(int32_t level, const char* msg) {
         logType = OS_LOG_TYPE_INFO;
     }
     os_log_with_type(s_unboundLog, logType, "%{public}s", msg);
+}
+
+extern "C" int32_t unbound_ios_decode_image(
+    const uint8_t* data,
+    int32_t data_len,
+    int32_t* out_width,
+    int32_t* out_height,
+    int32_t* out_is_jpeg,
+    uint8_t** out_pixels,
+    int32_t* out_pixels_len)
+{
+    if (data == NULL || data_len <= 0 || out_width == NULL || out_height == NULL ||
+        out_is_jpeg == NULL || out_pixels == NULL || out_pixels_len == NULL) {
+        return 0;
+    }
+    @autoreleasepool {
+        NSData* nsData = [NSData dataWithBytesNoCopy:(void*)data length:(NSUInteger)data_len freeWhenDone:NO];
+        UIImage* image = [UIImage imageWithData:nsData];
+        CGImageRef cgImg = image.CGImage;
+        if (cgImg == NULL) {
+            return 0;
+        }
+        size_t width = CGImageGetWidth(cgImg);
+        size_t height = CGImageGetHeight(cgImg);
+        if (width == 0 || height == 0 || width > 16384 || height > 16384) {
+            return 0;
+        }
+        size_t byteLen = width * height * 4;
+        uint8_t* buf = (uint8_t*)calloc(1, byteLen);
+        if (buf == NULL) {
+            return 0;
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(
+            buf,
+            width,
+            height,
+            8,
+            width * 4,
+            cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (ctx == NULL) {
+            free(buf);
+            return 0;
+        }
+        // Flip vertically so row 0 is the bottom row, matching Unity Texture2D.GetPixels32 layout.
+        CGContextTranslateCTM(ctx, 0.0, (CGFloat)height);
+        CGContextScaleCTM(ctx, 1.0, -1.0);
+        CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)width, (CGFloat)height), cgImg);
+        CGContextRelease(ctx);
+
+        // Un-premultiply alpha for straight-alpha Color32 fidelity.
+        for (size_t i = 0; i < byteLen; i += 4) {
+            uint8_t a = buf[i + 3];
+            if (a > 0 && a < 255) {
+                buf[i]     = (uint8_t)MIN(255, ((uint32_t)buf[i] * 255 + (a >> 1)) / a);
+                buf[i + 1] = (uint8_t)MIN(255, ((uint32_t)buf[i + 1] * 255 + (a >> 1)) / a);
+                buf[i + 2] = (uint8_t)MIN(255, ((uint32_t)buf[i + 2] * 255 + (a >> 1)) / a);
+            }
+        }
+
+        int32_t isJpeg = (data_len >= 2 && data[0] == 0xFF && data[1] == 0xD8) ? 1 : 0;
+        *out_width = (int32_t)width;
+        *out_height = (int32_t)height;
+        *out_is_jpeg = isJpeg;
+        *out_pixels = buf;
+        *out_pixels_len = (int32_t)byteLen;
+        return 1;
+    }
+}
+
+extern "C" void unbound_ios_free_bytes(uint8_t* ptr) {
+    if (ptr != NULL) {
+        free(ptr);
+    }
 }
 
 static NSString* UnboundMachineModelIdentifier(void) {

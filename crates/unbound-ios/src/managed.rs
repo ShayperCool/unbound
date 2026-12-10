@@ -282,11 +282,19 @@ pub fn tick_managed(delta_time: f64) -> i32 {
         }
         let tick = state.hooks.tick;
         let snap = state.snapshot.clone();
-        // Ended (3) and Canceled (4) touches live for a single frame in Unity.
+        // Ended (3) and Canceled (4) touches live for a single frame in Unity; Began (0) / Moved (1)
+        // transition to Stationary (2) with zero delta on subsequent frames until UIKit sends an update.
         state
             .snapshot
             .touches
             .retain(|t| t.phase != 3 && t.phase != 4);
+        for t in &mut state.snapshot.touches {
+            if t.phase == 0 || t.phase == 1 {
+                t.phase = 2;
+                t.delta_x = 0.0;
+                t.delta_y = 0.0;
+            }
+        }
         (tick, snap)
     };
 

@@ -25,6 +25,7 @@ pub const SHADER_KIND_SPRITE_TRANSPARENT: u32 = 2;
 pub const SHADER_KIND_UI_OVERLAY: u32 = 3;
 
 pub const DRAW_FLAG_DOUBLE_SIDED: u32 = 1 << 0;
+pub const DRAW_FLAG_TMP_SDF: u32 = 1 << 1;
 
 /// Interleaved 48-byte vertex matching `Unbound.IosHost` and `.umesh`.
 #[repr(C)]
@@ -514,7 +515,17 @@ fn vs_main(in: VertexIn) -> VertexOut {
 }
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let albedo = textureSample(t_albedo, s_albedo, in.uv) * u_draw.base_color * in.color;
+    let texel = textureSample(t_albedo, s_albedo, in.uv);
+    if (u_draw.params.w > 0.5) {
+        let sd = texel.a;
+        let width = max(fwidth(sd), 0.04);
+        let mask = smoothstep(0.5 - width, 0.5 + width, sd);
+        let sdf_color = u_draw.base_color * in.color;
+        let final_a = sdf_color.a * mask;
+        if (final_a < 0.004) { discard; }
+        return vec4<f32>(sdf_color.rgb + u_draw.emission_metallic.rgb, final_a);
+    }
+    let albedo = texel * u_draw.base_color * in.color;
     if (u_draw.params.z > 0.0 && albedo.a < u_draw.params.z) { discard; }
     if (u_draw.params.y > 0.5) {
         return vec4<f32>(albedo.rgb + u_draw.emission_metallic.rgb, albedo.a);

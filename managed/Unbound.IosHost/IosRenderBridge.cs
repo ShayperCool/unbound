@@ -105,7 +105,9 @@ namespace Unbound.IosHost
         const uint ShaderKindLit3D = 0;
         const uint ShaderKindUnlit3D = 1;
         const uint ShaderKindSpriteTransparent = 2;
+        const uint ShaderKindUiOverlay = 3;
         const uint DrawFlagDoubleSided = 1u << 0;
+        const uint DrawFlagTmpSdf = 1u << 1;
 
         [DllImport("__Internal")]
         static extern void unbound_ios_gfx_upload_mesh(
@@ -149,6 +151,7 @@ namespace Unbound.IosHost
         static readonly Dictionary<string, List<(long FileId, string Key)>> s_SpriteKeysByTextureGuid = new(StringComparer.OrdinalIgnoreCase);
 
         static readonly Dictionary<int, uint> s_UploadedMeshes = new();
+        static readonly Dictionary<int, (uint NativeId, int Version)> s_UploadedCanvasMeshes = new();
         static readonly Dictionary<int, uint> s_UploadedTextures = new();
         static readonly Dictionary<int, string> s_PackedMeshPathsByInstanceId = new();
         static readonly Dictionary<int, string> s_PackedTexPathsByInstanceId = new();
@@ -176,6 +179,7 @@ namespace Unbound.IosHost
             s_SpritesByKey.Clear();
             s_SpriteKeysByTextureGuid.Clear();
             s_UploadedMeshes.Clear();
+            s_UploadedCanvasMeshes.Clear();
             s_UploadedTextures.Clear();
             s_PackedMeshPathsByInstanceId.Clear();
             s_PackedTexPathsByInstanceId.Clear();
@@ -311,6 +315,14 @@ namespace Unbound.IosHost
             Ensure("Unlit/Transparent", 3000);
             Ensure("Sprites/Default", 3000);
             Ensure("UI/Default", 3000);
+            Ensure("UI/DefaultETC1", 3000);
+            Ensure("UI/Lit/Transparent", 3000);
+            Ensure("TextMeshPro/Distance Field", 3000);
+            Ensure("TextMeshPro/Mobile/Distance Field", 3000);
+            Ensure("TextMeshPro/Bitmap", 3000);
+            Ensure("TextMeshPro/Mobile/Bitmap", 3000);
+            Ensure("TextMeshPro/Sprite", 3000);
+            Ensure("Hidden/Internal-Colored", 3000);
             Ensure("Mobile/Diffuse", 2000);
             Ensure("Legacy Shaders/Diffuse", 2000);
             Ensure("Universal Render Pipeline/Lit", 2000);
@@ -568,6 +580,18 @@ namespace Unbound.IosHost
                     ref var item = ref s_DrawBuf[drawCount++];
                     FillMeshDrawItem(ref item, mr, meshId, mat);
                 }
+                else if (r is SkinnedMeshRenderer smr)
+                {
+                    var mesh = smr.sharedMesh;
+                    if (mesh == null) continue;
+                    uint meshId = EnsureMeshUploaded(mesh);
+                    if (meshId == 0) continue;
+
+                    var mat = smr.m_Materials != null && smr.m_Materials.Length > 0 ? smr.m_Materials[0] : null;
+                    EnsureDrawCapacity(drawCount + 1);
+                    ref var item = ref s_DrawBuf[drawCount++];
+                    FillRendererMeshDrawItem(ref item, smr, meshId, mat);
+                }
                 else if (r is SpriteRenderer sr)
                 {
                     var sp = sr.sprite;
@@ -578,6 +602,29 @@ namespace Unbound.IosHost
                     ref var item = ref s_DrawBuf[drawCount++];
                     FillSpriteDrawItem(ref item, sr, sp, texId);
                 }
+            }
+
+            // Collect active uGUI / TextMeshPro CanvasRenderer draws (camera/world canvases + overlay canvases).
+            int uiOrder = 0;
+            if (cam != null)
+            {
+                var camCanvases = CanvasSystem.DrawnCameraCanvases(cam);
+                for (int ci = 0; ci < camCanvases.Count; ci++)
+                {
+                    var canvas = camCanvases[ci];
+                    if (canvas == null || canvas.m_Destroyed || !canvas.isActiveAndEnabled) continue;
+                    if ((cam.cullingMask & (1 << canvas.m_GameObject.m_Layer)) == 0) continue;
+                    CollectCanvasDraws(canvas, isOverlay: false, ref drawCount, ref uiOrder);
+                }
+            }
+            var overlayCanvases = CanvasSystem.OverlayCanvases();
+            for (int ci = 0; ci < overlayCanvases.Count; ci++)
+            {
+                var canvas = overlayCanvases[ci];
+                if (canvas == null || canvas.m_Destroyed || !canvas.isActiveAndEnabled) continue;
+                var rootCanvas = canvas.rootCanvas;
+                if ((rootCanvas != null ? rootCanvas : canvas).m_TargetDisplay != 0) continue;
+                CollectCanvasDraws(canvas, isOverlay: true, ref drawCount, ref uiOrder);
             }
 
             var ambColor = RenderSettings.ambientLight.linear;
@@ -646,7 +693,10 @@ namespace Unbound.IosHost
             return proj * cam.worldToCameraMatrix;
         }
 
-        static void FillMeshDrawItem(ref IosDrawItem item, MeshRenderer mr, uint meshId, Material mat)
+        static void FillMeshDrawItem(ref IosDrawItem item, MeshRenderer mr, uint meshId, Material mat) =>
+            FillRendererMeshDrawItem(ref item, mr, meshId, mat);
+
+        static void FillRendererMeshDrawItem(ref IosDrawItem item, Renderer mr, uint meshId, Material mat)
         {
             item = default;
             fixed (float* dst = item.Model)
@@ -767,6 +817,194 @@ namespace Unbound.IosHost
             item.ShaderKind = ShaderKindSpriteTransparent;
             item.Flags = DrawFlagDoubleSided;
             item.SortingOrder = sr.sortingOrder;
+        }
+
+        static void CollectCanvasDraws(Canvas canvas, bool isOverlay, ref int drawCount, ref int uiOrder)
+        {
+            float parentAlpha = 1f;
+            for (var p = canvas.transform.m_Parent; p != null; p = p.m_Parent)
+            {
+                var comps = p.m_GameObject.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    if (comps[i] is CanvasGroup g && g.m_Enabled && !g.m_Destroyed)
+                    {
+                        parentAlpha *= g.m_Alpha;
+                        if (g.m_IgnoreParentGroups) goto DoneParentAlpha;
+                    }
+                }
+            }
+        DoneParentAlpha:
+            WalkCanvasTransform(canvas.transform, isCanvasRoot: true, isOverlay, parentAlpha, ref drawCount, ref uiOrder);
+        }
+
+        static void WalkCanvasTransform(
+            Transform t,
+            bool isCanvasRoot,
+            bool isOverlay,
+            float parentAlpha,
+            ref int drawCount,
+            ref int uiOrder)
+        {
+            var go = t.m_GameObject;
+            if (go == null || !go.m_IsActive) return;
+
+            var comps = go.m_Components;
+            int compCount = comps.Count;
+            float localAlpha = 1f;
+            bool ignoreParentGroups = false;
+            bool stopGroups = false;
+
+            for (int i = 0; i < compCount; i++)
+            {
+                var c = comps[i];
+                if (!isCanvasRoot && c is Canvas nested && !nested.m_Destroyed)
+                {
+                    if (!nested.m_Enabled) return;
+                    if (nested.m_OverrideSorting) return;
+                }
+                else if (!stopGroups && c is CanvasGroup g && g.m_Enabled && !g.m_Destroyed)
+                {
+                    localAlpha *= g.m_Alpha;
+                    if (g.m_IgnoreParentGroups)
+                    {
+                        ignoreParentGroups = true;
+                        stopGroups = true;
+                    }
+                }
+            }
+
+            float groupAlpha = ignoreParentGroups ? localAlpha : parentAlpha * localAlpha;
+            for (int i = 0; i < compCount; i++)
+            {
+                if (comps[i] is CanvasRenderer cr && !cr.m_Destroyed)
+                    EmitCanvasRendererDraw(cr, t, isOverlay, groupAlpha, ref drawCount, ref uiOrder);
+            }
+
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++)
+                WalkCanvasTransform(children[i], isCanvasRoot: false, isOverlay, groupAlpha, ref drawCount, ref uiOrder);
+        }
+
+        static void EmitCanvasRendererDraw(
+            CanvasRenderer cr,
+            Transform t,
+            bool isOverlay,
+            float groupAlpha,
+            ref int drawCount,
+            ref int uiOrder)
+        {
+            if (cr.m_Cull || cr.m_Mesh == null || cr.m_MaterialCount == 0) return;
+            float alpha = cr.m_Color.a * groupAlpha;
+            if (alpha <= 0.0001f) return;
+            if (cr.m_CullTransparentMesh && cr.IsMeshAllTransparent()) return;
+
+            uint meshId = EnsureCanvasMeshUploaded(cr);
+            if (meshId == 0) return;
+
+            int matCount = cr.m_MaterialCount;
+            for (int mi = 0; mi < matCount; mi++)
+            {
+                var held = mi < cr.m_Materials.Length ? cr.m_Materials[mi] : null;
+                if (!ReferenceEquals(held, null) && held == null) continue;
+                var mat = held ?? CanvasSystem.DefaultMaterial;
+
+                string shaderName = mat?.shader != null ? (mat.shader.name ?? "") : "";
+                bool isSdf = shaderName.IndexOf("Distance Field", StringComparison.OrdinalIgnoreCase) >= 0
+                    || shaderName.IndexOf("SDF", StringComparison.OrdinalIgnoreCase) >= 0
+                    || (mat != null && mat.HasProperty("_FaceColor") && mat.HasProperty("_GradientScale"));
+
+                Texture2D tex = cr.m_Texture as Texture2D;
+                if (tex == null && mat != null)
+                {
+                    tex = mat.mainTexture as Texture2D;
+                    if (tex == null && mat.HasProperty("_MainTex"))
+                        tex = mat.GetTexture("_MainTex") as Texture2D;
+                }
+
+                uint texId = tex != null ? EnsureTextureUploaded(tex) : 0u;
+                Color matColor = Color.white;
+                if (mat != null)
+                {
+                    if (isSdf && mat.HasProperty("_FaceColor"))
+                        matColor = mat.GetColor("_FaceColor");
+                    else if (mat.HasProperty("_Color"))
+                        matColor = mat.GetColor("_Color");
+                }
+
+                var combined = new Color(
+                    cr.m_Color.r * matColor.r,
+                    cr.m_Color.g * matColor.g,
+                    cr.m_Color.b * matColor.b,
+                    alpha * matColor.a);
+                var lin = combined.linear;
+
+                EnsureDrawCapacity(drawCount + 1);
+                ref var item = ref s_DrawBuf[drawCount++];
+                item = default;
+                fixed (float* dst = item.Model)
+                    WriteMatrix(t.localToWorldMatrix, dst);
+                item.BaseR = lin.r;
+                item.BaseG = lin.g;
+                item.BaseB = lin.b;
+                item.BaseA = combined.a;
+                item.StX = 1f;
+                item.StY = 1f;
+                item.MeshId = meshId;
+                item.TextureId = texId;
+                item.ShaderKind = isOverlay ? ShaderKindUiOverlay : ShaderKindSpriteTransparent;
+                item.Flags = DrawFlagDoubleSided | (isSdf ? DrawFlagTmpSdf : 0u);
+                item.SortingOrder = isOverlay ? uiOrder++ : (10000 + uiOrder++);
+            }
+        }
+
+        static uint EnsureCanvasMeshUploaded(CanvasRenderer cr)
+        {
+            var mesh = cr.m_Mesh;
+            if (mesh == null) return 0;
+            int crId = cr.GetInstanceID();
+            int version = cr.m_MeshVersion;
+            if (s_UploadedCanvasMeshes.TryGetValue(crId, out var entry) && entry.Version == version)
+                return entry.NativeId;
+
+            var verts = mesh.vertices;
+            var tris = mesh.triangles;
+            if (verts == null || verts.Length == 0 || tris == null || tris.Length == 0)
+                return 0;
+
+            var uvs = mesh.uv;
+            var cols = mesh.colors;
+
+            if (s_VertScratch.Length < verts.Length)
+                s_VertScratch = new IosVertex[verts.Length];
+            if (s_IdxScratch.Length < tris.Length)
+                s_IdxScratch = new uint[tris.Length];
+
+            for (int i = 0; i < verts.Length; i++)
+            {
+                var v = verts[i];
+                var uv = (uvs != null && i < uvs.Length) ? uvs[i] : Vector2.zero;
+                var c = (cols != null && i < cols.Length) ? cols[i] : Color.white;
+                var lc = c.linear;
+                s_VertScratch[i] = new IosVertex
+                {
+                    Px = v.x, Py = v.y, Pz = v.z,
+                    Nx = 0f, Ny = 0f, Nz = -1f,
+                    U = uv.x, V = uv.y,
+                    Cr = lc.r, Cg = lc.g, Cb = lc.b, Ca = c.a,
+                };
+            }
+            for (int i = 0; i < tris.Length; i++)
+                s_IdxScratch[i] = (uint)tris[i];
+
+            uint nativeId = entry.NativeId != 0 ? entry.NativeId : s_NextNativeMeshId++;
+            fixed (IosVertex* vp = s_VertScratch)
+            fixed (uint* ip = s_IdxScratch)
+            {
+                unbound_ios_gfx_upload_mesh(nativeId, vp, (uint)verts.Length, ip, (uint)tris.Length);
+            }
+            s_UploadedCanvasMeshes[crId] = (nativeId, version);
+            return nativeId;
         }
 
         static void EnsureSpriteQuadMesh()

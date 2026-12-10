@@ -343,7 +343,7 @@ namespace Unbound.Runtime
             return list;
         }
 
-        static List<Canvas> DrawnCameraCanvases(Camera targetCamera)
+        internal static List<Canvas> DrawnCameraCanvases(Camera targetCamera)
         {
             var list = s_CameraCanvasesScratch;
             list.Clear();
