@@ -250,7 +250,6 @@ struct IndexedAsset {
     texture: Option<PackedTextureMeta>,
 }
 
-#[derive(Clone)]
 struct DecodedTexture {
     width: u32,
     height: u32,
@@ -264,7 +263,10 @@ struct ExtractedAssetTable {
     by_guid: HashMap<String, IndexedAsset>,
     by_path: HashMap<String, IndexedAsset>,
     resources_by_key: HashMap<String, Vec<IndexedAsset>>,
-    decoded_textures: HashMap<String, DecodedTexture>,
+    /// Cached `(width, height)` of decoded textures so `texture-sprites` resolves full-rect sprites
+    /// without retaining raw RGBA8 CPU buffers in native heap after GPU upload.
+    texture_dimensions: HashMap<String, (u32, u32)>,
+    shaders_by_name: Option<HashMap<String, String>>,
 }
 
 static EXTRACTED_ASSETS: OnceLock<Mutex<ExtractedAssetTable>> = OnceLock::new();
@@ -316,7 +318,8 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
         table.by_guid.clear();
         table.by_path.clear();
         table.resources_by_key.clear();
-        table.decoded_textures.clear();
+        table.texture_dimensions.clear();
+        table.shaders_by_name = None;
         for scene in &manifest.scenes {
             let local = data_dir.join(&scene.pack_path);
             table
@@ -374,6 +377,57 @@ fn locate_android_asset_by_guid(guid: unbound_yaml::Guid) -> Option<PathBuf> {
         .local_file
         .is_file()
         .then(|| indexed.local_file.clone())
+}
+
+/// The name a ShaderLab file declares: `Shader "Group/Name"` (after an optional UTF-8 BOM).
+fn declared_shader_name(text: &str) -> Option<&str> {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .find_map(|l| {
+            l.trim_start_matches('\u{feff}')
+                .trim_start()
+                .strip_prefix("Shader")
+        })
+        .and_then(|rest| rest.split('"').nth(1))
+}
+
+/// Resolves a project shader's GUID by declared ShaderLab name, caching the scan lazily.
+/// Matches Unity 6000.0.71f1: when several files declare the same name, the first by asset path wins.
+fn find_packed_shader_guid(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut table = extracted_assets().lock().ok()?;
+    if table.shaders_by_name.is_none() {
+        let mut first: HashMap<String, (String, String)> = HashMap::new();
+        for asset in table.by_guid.values() {
+            if asset.kind != "shader" && !asset.unity_path.to_ascii_lowercase().ends_with(".shader")
+            {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&asset.local_file) else {
+                continue;
+            };
+            if let Some(declared) = declared_shader_name(&text) {
+                match first.get(declared) {
+                    Some((path, _)) if path.as_str() <= asset.unity_path.as_str() => {}
+                    _ => {
+                        first.insert(
+                            declared.to_string(),
+                            (asset.unity_path.clone(), asset.guid.clone()),
+                        );
+                    }
+                }
+            }
+        }
+        table.shaders_by_name = Some(
+            first
+                .into_iter()
+                .map(|(shader_name, (_, guid))| (shader_name, guid))
+                .collect(),
+        );
+    }
+    table.shaders_by_name.as_ref()?.get(name).cloned()
 }
 
 fn document_loader()
@@ -507,23 +561,18 @@ fn decode_indexed_texture(guid_lower: &str) -> Option<(IndexedAsset, DecodedText
         .lock()
         .ok()
         .and_then(|t| t.by_guid.get(guid_lower).cloned())?;
-    if let Ok(table) = extracted_assets().lock()
-        && let Some(cached) = table.decoded_textures.get(guid_lower)
-    {
-        return Some((indexed, cached.clone()));
-    }
     let file_bytes = std::fs::read(&indexed.local_file).ok()?;
     let (w, h, _, rgba_bottom_up) = decode_image_bytes_bottom_up(&file_bytes)?;
+    if let Ok(mut table) = extracted_assets().lock() {
+        table
+            .texture_dimensions
+            .insert(guid_lower.to_string(), (w, h));
+    }
     let decoded = DecodedTexture {
         width: w,
         height: h,
         rgba_bottom_up,
     };
-    if let Ok(mut table) = extracted_assets().lock() {
-        table
-            .decoded_textures
-            .insert(guid_lower.to_string(), decoded.clone());
-    }
     Some((indexed, decoded))
 }
 
@@ -968,6 +1017,15 @@ pub unsafe extern "C" fn unbound_android_call(
             unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
             0
         }
+        "shader-find" => {
+            let req_json: serde_json::Value =
+                serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
+            let shader_name = req_json.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let guid = find_packed_shader_guid(shader_name).unwrap_or_default();
+            let reply = serde_json::json!(guid).to_string();
+            unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+            0
+        }
         "texture-sprites" => {
             let req_json: serde_json::Value =
                 serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
@@ -982,9 +1040,9 @@ pub unsafe extern "C" fn unbound_android_call(
                 .and_then(|t| {
                     let a = t.by_guid.get(&guid)?;
                     let dims = t
-                        .decoded_textures
+                        .texture_dimensions
                         .get(&guid)
-                        .map(|d| (d.width as f32, d.height as f32));
+                        .map(|&(w, h)| (w as f32, h as f32));
                     let name = a
                         .local_file
                         .file_stem()
@@ -2102,5 +2160,18 @@ mod tests {
         assert_eq!(&pixels[0..4], &[0, 0, 255, 255]);
         assert_eq!(&pixels[8..12], &[255, 0, 0, 255]);
         unsafe { unbound_android_free_buffer(buf) };
+    }
+
+    #[test]
+    fn declared_shader_name_handles_bom_and_comments() {
+        assert_eq!(
+            declared_shader_name("\u{feff}Shader \"Custom/Visibility\"\n{\n}"),
+            Some("Custom/Visibility")
+        );
+        assert_eq!(
+            declared_shader_name("// header\n  Shader \"UI/CustomMask\" {"),
+            Some("UI/CustomMask")
+        );
+        assert_eq!(declared_shader_name("SubShader { Pass {} }"), None);
     }
 }
