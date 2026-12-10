@@ -241,6 +241,7 @@ namespace Unbound.IosHost
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.BeforeSplashScreen);
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.BeforeSceneLoad);
 
+                IosRenderBridge.LoadAssetIndex(s_DataDir);
                 LoadInitialScene(s_DataDir, firstSceneJson, scriptMap);
 
                 Application.Internal_SetFocusState(true);
@@ -303,6 +304,8 @@ namespace Unbound.IosHost
                 Lifecycle.RunLateUpdate();
                 Coroutines.Run(Coroutines.Phase.EndOfFrame);
                 Destruction.FlushEndOfFrame();
+
+                IosRenderBridge.SubmitFrame();
 
                 return PlayerLoopDriver.QuitRequested ? 1 : 0;
             }
@@ -630,8 +633,102 @@ namespace Unbound.IosHost
                         cam.nearClipPlane = nv;
                     if (camEl.TryGetProperty("far_clip", out var far) && far.TryGetSingle(out var farv))
                         cam.farClipPlane = farv;
+                    if (camEl.TryGetProperty("clear_flags", out var cf) && cf.TryGetInt32(out var cfv))
+                        cam.clearFlags = (CameraClearFlags)cfv;
+                    if (camEl.TryGetProperty("depth", out var dp) && dp.TryGetSingle(out var dpv))
+                        cam.depth = dpv;
                     go.m_Components.Add(cam);
                     if (go.activeInHierarchy) activeComponents.Add(cam);
+                }
+            }
+
+            // Pass 3b: Attach Lights.
+            if (root.TryGetProperty("lights", out var lightsEl) && lightsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var lEl in lightsEl.EnumerateArray())
+                {
+                    long goId = lEl.TryGetProperty("game_object_id", out var gid) ? gid.GetInt64() : 0;
+                    if (!gameObjects.TryGetValue(goId, out var go)) continue;
+                    var light = (Light)ComponentFactory.Create(typeof(Light), go, deserializing: true);
+                    light.m_Enabled = !lEl.TryGetProperty("enabled", out var en) || en.GetBoolean();
+                    if (lEl.TryGetProperty("light_type", out var lt) && lt.TryGetInt32(out var ltv))
+                        light.type = (LightType)ltv;
+                    if (lEl.TryGetProperty("color", out var lc))
+                        light.color = ReadColor(lc, Color.white);
+                    if (lEl.TryGetProperty("intensity", out var li) && li.TryGetSingle(out var liv))
+                        light.intensity = liv;
+                    if (lEl.TryGetProperty("range", out var lr) && lr.TryGetSingle(out var lrv))
+                        light.range = lrv;
+                    if (lEl.TryGetProperty("spot_angle", out var sa) && sa.TryGetSingle(out var sav))
+                        light.spotAngle = sav;
+                    go.m_Components.Add(light);
+                    if (go.activeInHierarchy) activeComponents.Add(light);
+                }
+            }
+
+            // Pass 3c: Attach MeshFilters.
+            if (root.TryGetProperty("mesh_filters", out var mfsEl) && mfsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var mfEl in mfsEl.EnumerateArray())
+                {
+                    long goId = mfEl.TryGetProperty("game_object_id", out var gid) ? gid.GetInt64() : 0;
+                    if (!gameObjects.TryGetValue(goId, out var go)) continue;
+                    var mf = (MeshFilter)ComponentFactory.Create(typeof(MeshFilter), go, deserializing: true);
+                    string mguid = mfEl.TryGetProperty("mesh_guid", out var mg) ? mg.GetString() ?? "" : "";
+                    long mfid = mfEl.TryGetProperty("mesh_file_id", out var mfIdEl) ? mfIdEl.GetInt64() : 0;
+                    mf.sharedMesh = IosRenderBridge.ResolveMesh(mguid, mfid);
+                    go.m_Components.Add(mf);
+                    if (go.activeInHierarchy) activeComponents.Add(mf);
+                }
+            }
+
+            // Pass 3d: Attach MeshRenderers.
+            if (root.TryGetProperty("mesh_renderers", out var mrsEl) && mrsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var mrEl in mrsEl.EnumerateArray())
+                {
+                    long goId = mrEl.TryGetProperty("game_object_id", out var gid) ? gid.GetInt64() : 0;
+                    if (!gameObjects.TryGetValue(goId, out var go)) continue;
+                    var mr = (MeshRenderer)ComponentFactory.Create(typeof(MeshRenderer), go, deserializing: true);
+                    mr.m_Enabled = !mrEl.TryGetProperty("enabled", out var en) || en.GetBoolean();
+                    if (mrEl.TryGetProperty("material_guids", out var matsEl) && matsEl.ValueKind == JsonValueKind.Array)
+                    {
+                        var matList = new List<Material>();
+                        foreach (var mg in matsEl.EnumerateArray())
+                        {
+                            string guid = mg.ValueKind == JsonValueKind.String ? mg.GetString() ?? "" : "";
+                            matList.Add(IosRenderBridge.ResolveMaterial(guid));
+                        }
+                        if (matList.Count > 0)
+                            mr.m_Materials = matList.ToArray();
+                    }
+                    go.m_Components.Add(mr);
+                    if (go.activeInHierarchy) activeComponents.Add(mr);
+                }
+            }
+
+            // Pass 3e: Attach SpriteRenderers.
+            if (root.TryGetProperty("sprite_renderers", out var srsEl) && srsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var srEl in srsEl.EnumerateArray())
+                {
+                    long goId = srEl.TryGetProperty("game_object_id", out var gid) ? gid.GetInt64() : 0;
+                    if (!gameObjects.TryGetValue(goId, out var go)) continue;
+                    var sr = (SpriteRenderer)ComponentFactory.Create(typeof(SpriteRenderer), go, deserializing: true);
+                    sr.m_Enabled = !srEl.TryGetProperty("enabled", out var en) || en.GetBoolean();
+                    string sguid = srEl.TryGetProperty("sprite_guid", out var sg) ? sg.GetString() ?? "" : "";
+                    long sfid = srEl.TryGetProperty("sprite_file_id", out var sf) ? sf.GetInt64() : 21300000;
+                    sr.sprite = IosRenderBridge.ResolveSprite(sguid, sfid);
+                    if (srEl.TryGetProperty("color", out var sc))
+                        sr.color = ReadColor(sc, Color.white);
+                    if (srEl.TryGetProperty("flip_x", out var fx) && fx.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        sr.flipX = fx.GetBoolean();
+                    if (srEl.TryGetProperty("flip_y", out var fy) && fy.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        sr.flipY = fy.GetBoolean();
+                    if (srEl.TryGetProperty("sorting_order", out var so) && so.TryGetInt32(out var sov))
+                        sr.sortingOrder = sov;
+                    go.m_Components.Add(sr);
+                    if (go.activeInHierarchy) activeComponents.Add(sr);
                 }
             }
 
