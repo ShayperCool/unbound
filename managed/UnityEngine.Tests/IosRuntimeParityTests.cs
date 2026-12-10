@@ -384,5 +384,125 @@ namespace UnityEngine.Tests
                 try { Directory.Delete(tmpDir, recursive: true); } catch { }
             }
         }
+
+        [Fact]
+        public void PInvokeCallbackPinnerRewritesGenericDelegatesStructTypeOfAndMonoHash()
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), $"unbound-pinvoke-gen-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                string srcPath = Path.Combine(tmpDir, "NativeInteropSample.cs");
+                File.WriteAllText(srcPath, """
+                    using System;
+                    using System.Runtime.InteropServices;
+
+                    public struct NativePayload
+                    {
+                        public int Flags;
+                        public IntPtr Handle;
+                    }
+
+                    public ref struct LocalSpanWrapper
+                    {
+                        public int Length;
+                    }
+
+                    public static class NativeInteropSample
+                    {
+                        [DllImport("__Internal")]
+                        private static extern void _InitLoader(Action<IntPtr, IntPtr> onSuccess, Action<IntPtr> onError);
+
+                        public static void Register(Action<IntPtr, IntPtr> ok, Action<IntPtr> err)
+                        {
+                            _InitLoader(ok, err);
+                        }
+
+                        public static IntPtr GetCallbackPtr(Action<IntPtr> cb)
+                        {
+                            return Marshal.GetFunctionPointerForDelegate(cb);
+                        }
+
+                        public static int PayloadSize()
+                        {
+                            return Marshal.SizeOf(typeof(NativePayload));
+                        }
+
+                        public static int HashKey(string value)
+                        {
+                            return value.GetHashCode();
+                        }
+                    }
+                    """);
+
+                var bclSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    typeof(object).Assembly.Location,
+                    typeof(System.Runtime.InteropServices.DllImportAttribute).Assembly.Location,
+                    typeof(List<>).Assembly.Location,
+                    typeof(Unbound.MonoString).Assembly.Location,
+                };
+                string runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+                string sysRuntime = Path.Combine(runtimeDir, "System.Runtime.dll");
+                if (File.Exists(sysRuntime)) bclSet.Add(sysRuntime);
+
+                var compiler = new Unbound.Compiler.CompilerService();
+                var req = new Unbound.Compiler.CompileRequest
+                {
+                    CacheDir = Path.Combine(tmpDir, "cache"),
+                    LanguageVersion = "11.0",
+                    BclReferences = new List<string>(bclSet),
+                    ProjectPath = tmpDir,
+                    PinPinvokeCallbacks = true,
+                    Assemblies = new List<Unbound.Compiler.AssemblySpec>
+                    {
+                        new Unbound.Compiler.AssemblySpec
+                        {
+                            Name = "TestNativeInteropGen",
+                            Sources = new List<string> { srcPath },
+                            NoEngineReferences = true,
+                        },
+                    },
+                };
+
+                var res = compiler.Compile(req);
+                Assert.Equal(0, res.Failed);
+                string dllPath = res.Assemblies[0].Dll!;
+                Assert.True(File.Exists(dllPath));
+
+                var asm = System.Reflection.Assembly.LoadFrom(dllPath);
+                var sampleType = asm.GetType("NativeInteropSample")!;
+
+                // 1. Synthesized non-generic delegate and wrapper must exist in __UnboundIos.
+                Assert.NotNull(asm.GetType("__UnboundIos.__Del_0"));
+                Assert.NotNull(asm.GetType("__UnboundIos.__Pin")!.GetMethod("__Wrap_0", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static));
+
+                // 2. Original generic-delegate [DllImport] became a managed wrapper forwarding to a non-generic extern.
+                var wrapper = sampleType.GetMethod("_InitLoader", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+                Assert.Equal(0, (int)(wrapper.Attributes & System.Reflection.MethodAttributes.PinvokeImpl));
+                var externMethod = sampleType.GetMethod("__UnboundExtern__InitLoader_0", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                Assert.NotNull(externMethod);
+                Assert.NotEqual(0, (int)(externMethod!.Attributes & System.Reflection.MethodAttributes.PinvokeImpl));
+
+                // 3. Marshal.GetFunctionPointerForDelegate(Action<IntPtr>) succeeds without ArgumentException.
+                var getPtr = sampleType.GetMethod("GetCallbackPtr")!;
+                IntPtr fp = (IntPtr)getPtr.Invoke(null, new object[] { new Action<IntPtr>(_ => { }) })!;
+                Assert.NotEqual(IntPtr.Zero, fp);
+
+                // 4. Marshal.SizeOf(typeof(NativePayload)) succeeds via StructType<NativePayload>().
+                var sizeMethod = sampleType.GetMethod("PayloadSize")!;
+                int sz = (int)sizeMethod.Invoke(null, null)!;
+                Assert.True(sz >= 8);
+
+                // 5. string.GetHashCode() redirected to deterministic Unbound.MonoString.GetHashCode.
+                var hashMethod = sampleType.GetMethod("HashKey")!;
+                int h = (int)hashMethod.Invoke(null, new object[] { "AddressablesCatalogHeader" })!;
+                Assert.Equal(Unbound.MonoString.GetHashCode("AddressablesCatalogHeader"), h);
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, recursive: true); } catch { }
+            }
+        }
     }
 }
