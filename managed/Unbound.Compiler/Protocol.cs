@@ -25,6 +25,10 @@ public sealed class CompileRequest
     /// <summary>The newest C# version the release's compiler knows: what a response file's
     /// <c>-langversion:latest</c> means there; null when not known.</summary>
     public string? LanguageVersionMax { get; set; }
+    /// <summary>When true (iOS NativeAOT), pins managed delegate arguments passed to `[DllImport]`
+    /// / `Marshal.GetFunctionPointerForDelegate` so NativeAOT GC cannot recycle reverse-P/Invoke
+    /// thunks still held by native SDKs.</summary>
+    public bool PinPinvokeCallbacks { get; set; }
     /// <summary>Command-line style options the Editor passes: <c>/nowarn:0169</c>.</summary>
     public List<string> CompilerOptions { get; set; } = new();
     /// <summary>Roslyn analyzers and source generators (paths) applied to every assembly.</summary>
