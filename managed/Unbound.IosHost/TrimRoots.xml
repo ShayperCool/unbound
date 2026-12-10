@@ -18,9 +18,27 @@
     <type fullname="UnityEngine.SpriteRenderer"><method name=".ctor" /></type>
     <type fullname="UnityEngine.Canvas"><method name=".ctor" /></type>
     <type fullname="UnityEngine.CanvasRenderer"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.CanvasGroup"><method name=".ctor" /></type>
     <type fullname="UnityEngine.Mesh"><method name=".ctor" /></type>
     <type fullname="UnityEngine.Material"><method name=".ctor" /></type>
     <type fullname="UnityEngine.Texture2D"><method name=".ctor" /></type>
     <type fullname="UnityEngine.Sprite"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Font"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.TextAsset"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.AudioClip"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Shader"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.AnimationClip"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Animator"><method name=".ctor" /></type>
+    <!-- Preserve all UnityEngine.PlayerLoop phase structs and nested leaf structs
+         discovered by reflection in PlayerLoopDriver.DefaultLoop / MeasuredDefaultLoop. -->
+    <type fullname="UnityEngine.PlayerLoop.*" preserve="all" />
+    <type fullname="UnityEngine.PlayerLoop.TimeUpdate*" preserve="all" />
+    <type fullname="UnityEngine.PlayerLoop.Initialization*" preserve="all" />
+    <type fullname="UnityEngine.PlayerLoop.EarlyUpdate*" preserve="all" />
+    <type fullname="UnityEngine.PlayerLoop.FixedUpdate*" preserve="all" />
+    <type fullname="UnityEngine.PlayerLoop.PreUpdate*" preserve="all" />
+    <type fullname="UnityEngine.PlayerLoop.Update*" preserve="all" />
+    <type fullname="UnityEngine.PlayerLoop.PreLateUpdate*" preserve="all" />
+    <type fullname="UnityEngine.PlayerLoop.PostLateUpdate*" preserve="all" />
   </assembly>
 </linker>

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Threading;
 using UnityEngine;
@@ -446,7 +447,7 @@ namespace Unbound.Runtime
             var root = new PlayerLoopSystem { subSystemList = new PlayerLoopSystem[phases.Length] };
             for (int i = 0; i < phases.Length; i++)
             {
-                var nested = phases[i].GetNestedTypes(BindingFlags.Public);
+                var nested = GetPhaseNestedTypes(phases[i], BindingFlags.Public);
                 var subs = new List<PlayerLoopSystem>();
                 foreach (var t in nested)
                     if (t.GetCustomAttribute<ObsoleteAttribute>() == null)
@@ -454,6 +455,73 @@ namespace Unbound.Runtime
                 root.subSystemList[i] = new PlayerLoopSystem { type = phases[i], subSystemList = subs.ToArray() };
             }
             return root;
+        }
+
+        static Type[] GetPhaseNestedTypes(
+            [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicNestedTypes | DynamicallyAccessedMemberTypes.NonPublicNestedTypes)] Type phase,
+            BindingFlags flags) => phase.GetNestedTypes(flags);
+
+        static Type GetPhaseNestedType(
+            [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicNestedTypes | DynamicallyAccessedMemberTypes.NonPublicNestedTypes)] Type phase,
+            string name) => phase.GetNestedType(name, BindingFlags.Public | BindingFlags.NonPublic);
+
+        /// <summary>Preserves nested PlayerLoop leaf types under AOT trimming and seeds the current
+        /// loop plus canvas systems for standalone mobile hosts that drive frames without desktop
+        /// FrameInput.</summary>
+        internal static void EnsureInitializedForStandalone()
+        {
+            _ = GetPhaseNestedTypes(typeof(PL.TimeUpdate), BindingFlags.Public | BindingFlags.NonPublic);
+            _ = GetPhaseNestedTypes(typeof(PL.Initialization), BindingFlags.Public | BindingFlags.NonPublic);
+            _ = GetPhaseNestedTypes(typeof(PL.EarlyUpdate), BindingFlags.Public | BindingFlags.NonPublic);
+            _ = GetPhaseNestedTypes(typeof(PL.FixedUpdate), BindingFlags.Public | BindingFlags.NonPublic);
+            _ = GetPhaseNestedTypes(typeof(PL.PreUpdate), BindingFlags.Public | BindingFlags.NonPublic);
+            _ = GetPhaseNestedTypes(typeof(PL.Update), BindingFlags.Public | BindingFlags.NonPublic);
+            _ = GetPhaseNestedTypes(typeof(PL.PreLateUpdate), BindingFlags.Public | BindingFlags.NonPublic);
+            _ = GetPhaseNestedTypes(typeof(PL.PostLateUpdate), BindingFlags.Public | BindingFlags.NonPublic);
+            CanvasSystem.EnsureRegistered();
+            _ = CurrentLoop;
+            s_Booted = true;
+        }
+
+        /// <summary>Executes one standalone player-loop frame (including custom script-inserted
+        /// PlayerLoopSystem delegates, fixed steps, coroutines, invokes, canvases, and end-of-frame
+        /// callbacks) without requiring desktop FrameInput.</summary>
+        internal static void StepStandaloneFrame(double deltaTime)
+        {
+            FrameTimings.BeginFrame();
+            Time.BeginFrame(deltaTime);
+            ReflectionProbe.BeginFrame();
+            SceneManagerInternal.PreparePending();
+
+            var loop = CurrentLoop;
+            if (loop.subSystemList != null)
+            {
+                var phases = EnsureCompiledPhases(loop, out int planEngineVersion, out int planKeyVersion);
+                for (int i = 0; i < phases.Length; i++)
+                {
+                    ref readonly var phase = ref phases[i];
+                    if (s_EngineKeyVersion != planKeyVersion)
+                    {
+                        if (phase.IsFixedUpdate) RunFixedSteps(phase.RawPhase);
+                        else RunSystem(phase.RawPhase);
+                    }
+                    else
+                    {
+                        if (phase.IsFixedUpdate) RunFixedStepsCompiled(in phase, planEngineVersion, planKeyVersion);
+                        else RunCompiledNodes(in phase, planEngineVersion, planKeyVersion);
+                    }
+                    Jobs.JobSystem.Flush();
+                }
+            }
+            AfterLoop();
+            if (!s_EnteredPlayMode)
+            {
+                AnimationSystem.EndPlayModeEntry();
+                s_EnteredPlayMode = true;
+            }
+            Safety.EndFrame();
+            Jobs.JobSystem.ReclaimFinishedRecords();
+            FrameTimings.Present();
         }
 
         static string[] s_MeasuredLoopLeaves;
@@ -476,7 +544,7 @@ namespace Unbound.Runtime
                 foreach (string name in s_MeasuredLoopLeaves)
                 {
                     if (!name.StartsWith(prefix, StringComparison.Ordinal)) continue;
-                    var type = phases[i].GetNestedType(name.Substring(prefix.Length), BindingFlags.Public | BindingFlags.NonPublic);
+                    var type = GetPhaseNestedType(phases[i], name.Substring(prefix.Length));
                     if (type == null) throw new InvalidOperationException("The player-loop profile requires " + name + ". Regenerate the compatibility API.");
                     subs.Add(new PlayerLoopSystem { type = type });
                 }
