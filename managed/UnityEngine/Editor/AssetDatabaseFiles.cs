@@ -199,7 +199,9 @@ namespace UnityEditor
 
         /// <summary>The asset database's roots: <c>Assets</c> and each package, and whether the
         /// project holds it (Assets, embedded and local packages) or it is read-only.</summary>
-        static Root[] Roots => s_Roots ??= JsonSerializer.Deserialize<Root[]>(Native.Call("asset-roots", "{}"), s_Json) ?? Array.Empty<Root>();
+        static Root[] Roots => s_Roots ??= Native.IsReady
+            ? (JsonSerializer.Deserialize<Root[]>(Native.Call("asset-roots", "{}"), s_Json) ?? Array.Empty<Root>())
+            : new[] { new Root { Path = "Assets", Editable = true } };
 
         /// <summary>The roots for the managed tests, which have no engine to ask (null: ask it again).</summary>
         internal static void SetRootsForTests(params (string Path, bool Editable)[] roots) =>

@@ -49,9 +49,89 @@ namespace UnityEditor
             get
             {
                 if (s_Entries != null) return s_Entries;
+                if (!Native.IsReady)
+                {
+                    PopulateEntriesFromProjectFiles();
+                    return s_Entries;
+                }
                 List(Native.Call("asset-list", "{}"));
                 return s_Entries;
             }
+        }
+
+        static void PopulateEntriesFromProjectFiles()
+        {
+            var list = new List<Entry>();
+            string root = ProjectInfo.ProjectPath;
+            if (!string.IsNullOrEmpty(root))
+            {
+                string assetsDir = System.IO.Path.Combine(root, "Assets");
+                if (System.IO.Directory.Exists(assetsDir))
+                {
+                    try
+                    {
+                        foreach (string metaPath in System.IO.Directory.EnumerateFiles(assetsDir, "*.meta", System.IO.SearchOption.AllDirectories))
+                        {
+                            string assetFull = metaPath.Substring(0, metaPath.Length - 5);
+                            string rel = System.IO.Path.GetRelativePath(root, assetFull).Replace('\\', '/');
+                            string guid = ReadGuidFromMetaFile(metaPath);
+                            if (string.IsNullOrEmpty(guid)) continue;
+                            bool isDir = System.IO.Directory.Exists(assetFull);
+                            string ext = isDir ? "" : System.IO.Path.GetExtension(assetFull).ToLowerInvariant();
+                            string kind = isDir ? "folder" : ext switch
+                            {
+                                ".cs" => "script",
+                                ".unity" => "scene",
+                                ".prefab" => "prefab",
+                                ".mat" => "material",
+                                ".asset" => "asset",
+                                ".png" or ".jpg" or ".jpeg" or ".tga" or ".psd" or ".exr" => "texture",
+                                ".fbx" or ".obj" => "model",
+                                ".wav" or ".mp3" or ".ogg" => "audio",
+                                ".shader" => "shader",
+                                _ => "other",
+                            };
+                            list.Add(new Entry
+                            {
+                                Guid = guid,
+                                Path = rel,
+                                Kind = kind,
+                                Importer = "",
+                                Labels = Array.Empty<string>(),
+                                Bundle = "",
+                                Variant = "",
+                            });
+                        }
+                    }
+                    catch { }
+                }
+            }
+            s_Entries = list;
+            s_ByGuid = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+            s_ByPath = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var e in s_Entries)
+            {
+                s_ByGuid[e.Guid] = e;
+                s_ByPath[e.Path] = e;
+            }
+        }
+
+        static string ReadGuidFromMetaFile(string metaPath)
+        {
+            try
+            {
+                foreach (string line in System.IO.File.ReadLines(metaPath))
+                {
+                    string t = line.Trim();
+                    if (t.StartsWith("guid:", StringComparison.Ordinal))
+                    {
+                        string g = t.Substring(5).Trim();
+                        if (g.Length == 32) return g.ToLowerInvariant();
+                    }
+                }
+            }
+            catch { }
+            return null;
         }
 
         /// <summary>The listing taken from the engine's answer to <c>asset-list</c>.</summary>
@@ -896,10 +976,41 @@ namespace UnityEditor
         {
             if (!s_ScriptOfAsset.TryGetValue(guid, out var scriptGuid))
             {
-                scriptGuid = JsonDocument.Parse(Native.Call("asset-script", JsonSerializer.Serialize(new { guid }))).RootElement.GetProperty("script").GetString();
+                if (!Native.IsReady)
+                {
+                    scriptGuid = ReadScriptGuidFromAssetFile(guid);
+                }
+                else
+                {
+                    scriptGuid = JsonDocument.Parse(Native.Call("asset-script", JsonSerializer.Serialize(new { guid }))).RootElement.GetProperty("script").GetString();
+                }
                 s_ScriptOfAsset[guid] = scriptGuid;
             }
             return string.IsNullOrEmpty(scriptGuid) ? null : GameDomain.ResolveScript(scriptGuid, 11500000);
+        }
+
+        static string ReadScriptGuidFromAssetFile(string guid)
+        {
+            string path = GUIDToAssetPath(guid);
+            if (string.IsNullOrEmpty(path)) return null;
+            string full = FileOf(path);
+            if (string.IsNullOrEmpty(full) || !System.IO.File.Exists(full)) return null;
+            try
+            {
+                foreach (string line in System.IO.File.ReadLines(full))
+                {
+                    int idx = line.IndexOf("m_Script:", StringComparison.Ordinal);
+                    if (idx < 0) continue;
+                    int gIdx = line.IndexOf("guid:", idx, StringComparison.Ordinal);
+                    if (gIdx < 0) continue;
+                    string rest = line.Substring(gIdx + 5).TrimStart();
+                    int end = 0;
+                    while (end < rest.Length && Uri.IsHexDigit(rest[end])) end++;
+                    if (end == 32) return rest.Substring(0, 32).ToLowerInvariant();
+                }
+            }
+            catch { }
+            return null;
         }
 
         static Entry EntryOf(Object obj)
