@@ -14,8 +14,9 @@ anyhow.workspace = true
 libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
+symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "ogg", "vorbis", "flac", "aiff"] }
 tracing.workspace = true
-unbound-assets = { path = "../unbound-assets", default-features = false, features = ["bundle"] }
+unbound-assets = { path = "../unbound-assets", default-features = false, features = ["bundle", "fsb5"] }
 unbound-compat.workspace = true
 unbound-graphics.workspace = true
 unbound-plugin-api.workspace = true

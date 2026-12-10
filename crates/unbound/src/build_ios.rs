@@ -5767,11 +5767,31 @@ UNITY_INTERFACE_EXPORT Class UnboundGetAppControllerClass(void);
 
 const UNITY_APP_CONTROLLER_MM: &str = r#"#import "UnityAppController.h"
 #import "UnityFramework/UnityFramework.h"
+#import <AVFoundation/AVFoundation.h>
 #import <Metal/Metal.h>
 #import <TargetConditionals.h>
 #import <os/log.h>
 #include <sys/utsname.h>
 #include <stdlib.h>
+
+extern "C" {
+void unbound_ios_audio_set_paused(int32_t paused);
+int32_t unbound_ios_audio_import_clip(uint64_t handle, const uint8_t* guid, int32_t guid_len, void* out_info);
+int32_t unbound_ios_audio_decode_clip(uint64_t handle, const uint8_t* data, int32_t len, int32_t audio_type, int32_t header_only, void* out_info);
+void unbound_ios_audio_create_clip(uint64_t handle, int32_t frames, int32_t channels, int32_t frequency, int32_t stream);
+int32_t unbound_ios_audio_clip_data(uint64_t handle, int32_t offset_frames, float* data, int32_t len, int32_t write);
+void unbound_ios_audio_release_clip(uint64_t handle);
+int32_t unbound_ios_audio_update_source(uint64_t handle, const void* packet);
+int32_t unbound_ios_audio_source_command(uint64_t handle, const void* cmd);
+void unbound_ios_audio_source_state(uint64_t handle, void* out_state);
+void unbound_ios_audio_release_source(uint64_t handle);
+void unbound_ios_audio_update_group(uint64_t handle, float gain, float pitch);
+void unbound_ios_audio_frame(const void* packet, void* out_status);
+double unbound_ios_audio_dsp_time(void);
+void unbound_ios_audio_advance(double real_delta);
+int32_t unbound_ios_audio_output_data(uint64_t handle, int32_t channel, float* data, int32_t len, int32_t window);
+void unbound_ios_audio_set_callback(void* cb);
+}
 
 #if defined(UNBOUND_IOS_HAS_MANAGED) && UNBOUND_IOS_HAS_MANAGED
 extern "C" {
@@ -6049,7 +6069,38 @@ static const void* s_retainedUnityAbiSymbols[] = {
     (const void*)&unbound_ios_gfx_upload_texture_rgba,
     (const void*)&unbound_ios_gfx_load_packed_texture,
     (const void*)&unbound_ios_gfx_submit_frame,
+    (const void*)&unbound_ios_audio_set_paused,
+    (const void*)&unbound_ios_audio_import_clip,
+    (const void*)&unbound_ios_audio_decode_clip,
+    (const void*)&unbound_ios_audio_create_clip,
+    (const void*)&unbound_ios_audio_clip_data,
+    (const void*)&unbound_ios_audio_release_clip,
+    (const void*)&unbound_ios_audio_update_source,
+    (const void*)&unbound_ios_audio_source_command,
+    (const void*)&unbound_ios_audio_source_state,
+    (const void*)&unbound_ios_audio_release_source,
+    (const void*)&unbound_ios_audio_update_group,
+    (const void*)&unbound_ios_audio_frame,
+    (const void*)&unbound_ios_audio_dsp_time,
+    (const void*)&unbound_ios_audio_advance,
+    (const void*)&unbound_ios_audio_output_data,
+    (const void*)&unbound_ios_audio_set_callback,
 };
+
+static void UnboundConfigureAudioSession(BOOL activate) {
+    AVAudioSession* session = [AVAudioSession sharedInstance];
+    NSError* err = nil;
+    if (![session setCategory:AVAudioSessionCategoryAmbient
+                  withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                        error:&err]) {
+        err = nil;
+        [session setCategory:AVAudioSessionCategorySoloAmbient error:&err];
+    }
+    [session setPreferredSampleRate:48000.0 error:nil];
+    if (activate) {
+        [session setActive:YES error:nil];
+    }
+}
 
 extern "C" void UnboundSetAppControllerClass(Class cls) {
     if (cls != nil) {
@@ -6271,6 +6322,12 @@ extern "C" void UnityPause(int pause) {
 #endif
 
     NSString* dataPath = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"Data"];
+    UnboundConfigureAudioSession(YES);
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(unboundAudioSessionInterrupted:)
+               name:AVAudioSessionInterruptionNotification
+             object:[AVAudioSession sharedInstance]];
     unbound_ios_init(dataPath.UTF8String);
     unbound_ios_lifecycle_event(UNBOUND_LIFECYCLE_DID_FINISH_LAUNCHING, NULL);
 
@@ -6378,9 +6435,26 @@ extern "C" void UnityPause(int pause) {
     self.displayLink.paused = paused;
 }
 
+- (void)unboundAudioSessionInterrupted:(NSNotification*)notification {
+    NSNumber* typeValue = notification.userInfo[AVAudioSessionInterruptionTypeKey];
+    if (typeValue == nil) {
+        return;
+    }
+    AVAudioSessionInterruptionType type = (AVAudioSessionInterruptionType)typeValue.unsignedIntegerValue;
+    if (type == AVAudioSessionInterruptionTypeBegan) {
+        unbound_ios_audio_set_paused(1);
+    } else if (type == AVAudioSessionInterruptionTypeEnded) {
+        UnboundConfigureAudioSession(YES);
+        if (!s_unityPaused && !_didResignActive) {
+            unbound_ios_audio_set_paused(0);
+        }
+    }
+}
+
 - (void)applicationDidBecomeActive:(UIApplication*)application {
     (void)application;
     _didResignActive = NO;
+    UnboundConfigureAudioSession(YES);
     unbound_ios_lifecycle_event(UNBOUND_LIFECYCLE_DID_BECOME_ACTIVE, NULL);
     if (!s_unityPaused) {
         unbound_ios_resume();
