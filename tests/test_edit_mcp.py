@@ -1,0 +1,919 @@
+#!/usr/bin/env python3
+"""
+End-to-end test suite for `unbound edit` (Interactive Edit Mode + Rust-hosted MCP server)
+covering all 9 specification areas over both `--mcp-stdio` and `--mcp-http`, plus optional
+real Unity 6000.0.71f1 Editor `-batchmode -quit` round-trip verification.
+
+Usage:
+    python3 tests/test_edit_mcp.py [--unbound target/release/unbound] [--unity-roundtrip]
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+DEFAULT_MAC_UNITY = Path("/Applications/Unity/Hub/Editor/6000.0.71f1/Unity.app/Contents/MacOS/Unity")
+DEFAULT_LINUX_UNITY = Path.home() / "Unity/Hub/Editor/6000.0.71f1/Editor/Unity"
+
+
+class McpStdioClient:
+    """Strict newline-delimited JSON-RPC 2.0 MCP client over stdin/stdout."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]):
+        self.proc = proc
+        self._next_id = 1
+        self.stderr_lines: list[str] = []
+        self.http_url: str | None = None
+        self._http_ready = threading.Event()
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
+
+    def _drain_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        for raw in self.proc.stderr:
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            self.stderr_lines.append(line)
+            m = re.search(r"MCP HTTP listening on (http://\S+)", line)
+            if m:
+                self.http_url = m.group(1)
+                self._http_ready.set()
+
+    def wait_for_http_url(self, timeout: float = 30.0) -> str:
+        if not self._http_ready.wait(timeout):
+            raise RuntimeError(
+                "Timed out waiting for MCP HTTP URL on stderr.\n"
+                + "\n".join(self.stderr_lines[-40:])
+            )
+        assert self.http_url is not None
+        return self.http_url
+
+    def send_raw(self, obj: dict) -> None:
+        assert self.proc.stdin is not None
+        line = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+        self.proc.stdin.write(line)
+        self.proc.stdin.flush()
+
+    def read_response(self, expected_id: int, timeout: float = 60.0) -> dict:
+        assert self.proc.stdout is not None
+        result_box: list[bytes] = []
+        err_box: list[BaseException] = []
+
+        def reader() -> None:
+            try:
+                line = self.proc.stdout.readline()  # type: ignore[union-attr]
+                result_box.append(line)
+            except BaseException as exc:
+                err_box.append(exc)
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            raise TimeoutError(
+                f"Timed out waiting for JSON-RPC response id={expected_id}.\n"
+                + "Recent stderr:\n"
+                + "\n".join(self.stderr_lines[-30:])
+            )
+        if err_box:
+            raise err_box[0]
+        raw = result_box[0]
+        if not raw:
+            raise RuntimeError(
+                f"EOF on stdout waiting for id={expected_id} (returncode={self.proc.poll()}).\n"
+                + "Recent stderr:\n"
+                + "\n".join(self.stderr_lines[-40:])
+            )
+        text = raw.decode("utf-8")
+        try:
+            msg = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(
+                f"Non-JSON line leaked onto MCP stdout: {text!r}"
+            ) from exc
+        if msg.get("id") != expected_id:
+            raise AssertionError(f"Expected response id={expected_id}, got {msg!r}")
+        return msg
+
+    def request(self, method: str, params: dict | None = None, timeout: float = 60.0) -> dict:
+        req_id = self._next_id
+        self._next_id += 1
+        payload: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        self.send_raw(payload)
+        resp = self.read_response(req_id, timeout=timeout)
+        if "error" in resp and resp["error"] is not None:
+            raise RuntimeError(f"JSON-RPC error for {method}: {resp['error']}")
+        return resp["result"]
+
+    def notify(self, method: str, params: dict | None = None) -> None:
+        payload: dict = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        self.send_raw(payload)
+
+    def call_tool(self, name: str, arguments: dict | None = None, expect_error: bool = False, timeout: float = 60.0):
+        res = self.request(
+            "tools/call",
+            {"name": name, "arguments": arguments or {}},
+            timeout=timeout,
+        )
+        is_err = bool(res.get("isError", False))
+        content = res.get("content", [])
+        if expect_error:
+            assert is_err, f"Expected tool '{name}' to return isError=true, got: {res}"
+            text = next((c["text"] for c in content if c.get("type") == "text"), "{}")
+            return json.loads(text)
+        assert not is_err, f"Tool '{name}' failed unexpectedly: {res}"
+        images = [c for c in content if c.get("type") == "image"]
+        texts = [c["text"] for c in content if c.get("type") == "text"]
+        parsed_text = json.loads(texts[0]) if texts else {}
+        if images:
+            return {"image": images[0], "metadata": parsed_text}
+        return parsed_text
+
+
+def http_jsonrpc(url: str, method: str, params: dict | None = None, req_id: int = 1, session_id: str | None = None):
+    payload: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
+    if params is not None:
+        payload["params"] = params
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        sid = resp.headers.get("Mcp-Session-Id")
+        data = json.loads(resp.read().decode("utf-8"))
+        return data, sid
+
+
+def create_test_project(project_dir: Path) -> None:
+    (project_dir / "Assets/Scripts").mkdir(parents=True)
+    (project_dir / "Assets/Editor").mkdir(parents=True)
+    (project_dir / "Assets/Scenes").mkdir(parents=True)
+    (project_dir / "Assets/Tests/Editor").mkdir(parents=True)
+    (project_dir / "Assets/Tests/Runtime").mkdir(parents=True)
+    (project_dir / "Packages").mkdir(parents=True)
+    (project_dir / "ProjectSettings").mkdir(parents=True)
+
+    (project_dir / "ProjectSettings/ProjectVersion.txt").write_text(
+        "m_EditorVersion: 6000.0.71f1\n"
+        "m_EditorVersionWithRevision: 6000.0.71f1 (000000000000)\n",
+        encoding="utf-8",
+    )
+
+    # Seed baseline Unity 6000.0 ProjectSettings assets (TagManager, ProjectSettings, EditorSettings)
+    # from the repo's minimal testrunner fixture so PlayerSettings & TagManager persist cleanly.
+    repo_root = Path(__file__).resolve().parent.parent
+    seed_settings = repo_root / "tests/projects/testrunner/ProjectSettings"
+    if seed_settings.exists():
+        for name in ("TagManager.asset", "ProjectSettings.asset", "EditorSettings.asset", "GraphicsSettings.asset", "QualitySettings.asset"):
+            src = seed_settings / name
+            if src.exists():
+                shutil.copy2(src, project_dir / "ProjectSettings" / name)
+
+    (project_dir / "Packages/manifest.json").write_text(
+        json.dumps(
+            {
+                "dependencies": {
+                    "com.unity.modules.imgui": "1.0.0",
+                    "com.unity.modules.jsonserialize": "1.0.0",
+                    "com.unity.modules.physics": "1.0.0",
+                    "com.unity.test-framework": "1.6.0",
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (project_dir / "Assets/Scripts/McpTestConfig.cs").write_text(
+        """using UnityEngine;
+
+[CreateAssetMenu(menuName = "McpTest/Config")]
+public class McpTestConfig : ScriptableObject
+{
+    public int maxHealth = 100;
+    public string title = "DefaultConfig";
+}
+""",
+        encoding="utf-8",
+    )
+
+    (project_dir / "Assets/Scripts/McpTestActor.cs").write_text(
+        """using System;
+using UnityEngine;
+
+public enum McpActorMode
+{
+    Idle = 0,
+    Patrol = 1,
+    Chase = 2,
+}
+
+[Serializable]
+public struct McpNestedData
+{
+    public int level;
+    public string note;
+}
+
+public class McpTestActor : MonoBehaviour
+{
+    public int count = 5;
+    public float speed = 2.5f;
+    public string label = "Initial";
+    public bool flag = false;
+    public McpActorMode mode = McpActorMode.Idle;
+    public Vector3 offset = Vector3.zero;
+    public Color tint = Color.white;
+    public AnimationCurve curve = AnimationCurve.Linear(0f, 0f, 1f, 1f);
+    public Gradient gradient = new Gradient();
+    public int[] numbers = new int[] { 1, 2, 3 };
+    public McpNestedData nested = new McpNestedData { level = 1, note = "init" };
+    public GameObject linkedObject;
+    public McpTestConfig configAsset;
+
+    private bool _loggedSpace;
+
+    void Update()
+    {
+        if (Input.GetKey(KeyCode.Space) && !_loggedSpace)
+        {
+            _loggedSpace = true;
+            Debug.Log("MCP_SPACE_PRESSED");
+        }
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    (project_dir / "Assets/Editor/McpTestMenu.cs").write_text(
+        """using UnityEditor;
+using UnityEngine;
+
+public static class McpTestMenu
+{
+    [MenuItem("Tools/McpTest/Ping")]
+    public static void Ping()
+    {
+        Debug.Log("MCP_MENU_PING_OK");
+    }
+
+    public static string Echo(string msg, int value)
+    {
+        return $"{msg}:{value}";
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    (project_dir / "Assets/Tests/Editor/McpEditTests.asmdef").write_text(
+        json.dumps(
+            {
+                "name": "McpEditTests",
+                "references": ["UnityEngine.TestRunner", "UnityEditor.TestRunner"],
+                "includePlatforms": ["Editor"],
+                "overrideReferences": True,
+                "precompiledReferences": ["nunit.framework.dll"],
+                "autoReferenced": False,
+                "defineConstraints": ["UNITY_INCLUDE_TESTS"],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (project_dir / "Assets/Tests/Editor/SampleEditModeTests.cs").write_text(
+        """using NUnit.Framework;
+
+public class SampleEditModeTests
+{
+    [Test]
+    public void EditModeMathPasses()
+    {
+        Assert.AreEqual(4, 2 + 2);
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    (project_dir / "Assets/Tests/Runtime/McpPlayTests.asmdef").write_text(
+        json.dumps(
+            {
+                "name": "McpPlayTests",
+                "references": ["UnityEngine.TestRunner", "UnityEditor.TestRunner"],
+                "overrideReferences": True,
+                "precompiledReferences": ["nunit.framework.dll"],
+                "autoReferenced": False,
+                "defineConstraints": ["UNITY_INCLUDE_TESTS"],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    (project_dir / "Assets/Tests/Runtime/SamplePlayModeTests.cs").write_text(
+        """using System.Collections;
+using NUnit.Framework;
+using UnityEngine;
+using UnityEngine.TestTools;
+
+public class SamplePlayModeTests
+{
+    [UnityTest]
+    public IEnumerator PlayModeFrameAdvances()
+    {
+        int start = Time.frameCount;
+        yield return null;
+        Assert.Greater(Time.frameCount, start);
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+
+def verify_png(b64_data: str, expected_w: int, expected_h: int) -> None:
+    raw = base64.b64decode(b64_data)
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n", "Invalid PNG signature"
+    w, h = struct.unpack(">II", raw[16:24])
+    assert (w, h) == (expected_w, expected_h), f"Expected PNG {expected_w}x{expected_h}, got {w}x{h}"
+    assert len(raw) > 500, f"PNG too small ({len(raw)} bytes), likely blank/corrupt"
+
+
+def verify_png_not_all_black(png_path: Path) -> None:
+    """Uses zlib to check decoded PNG scanlines are not uniformly black."""
+    import zlib
+
+    raw = png_path.read_bytes()
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+    pos = 8
+    idat = bytearray()
+    while pos < len(raw):
+        length = struct.unpack(">I", raw[pos : pos + 4])[0]
+        ctype = raw[pos + 4 : pos + 8]
+        cdata = raw[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IDAT":
+            idat.extend(cdata)
+        elif ctype == b"IEND":
+            break
+    pixels = zlib.decompress(bytes(idat))
+    nonzero = sum(1 for b in pixels if b > 5)
+    assert nonzero > 100, f"Screenshot {png_path} appears blank/black (nonzero bytes={nonzero})"
+
+
+def check_no_project_pollution(project_dir: Path) -> None:
+    for root_name in ("Assets", "Packages", "ProjectSettings"):
+        root = project_dir / root_name
+        if not root.exists():
+            continue
+        for p in root.rglob("*"):
+            low = p.name.lower()
+            assert "playsnapshot" not in low and "unbound-save" not in low and "domainreloadsnapshot" not in low, (
+                f"Unexpected temporary file leaked into project tree: {p}"
+            )
+    assert not (project_dir / "Library").exists(), "Unbound must never create Unity's Library/ folder"
+
+
+def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None) -> None:
+    temp_root = Path(tempfile.mkdtemp(prefix="unbound-edit-e2e-"))
+    project_dir = temp_root / "TestProject"
+    scratch_out = temp_root / "out"
+    scratch_out.mkdir(parents=True)
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        create_test_project(project_dir)
+        print(f"[1/10] Launching `unbound edit --headless --mcp-stdio --mcp-http 127.0.0.1:0` on {project_dir}")
+        cmd = [
+            str(unbound_bin),
+            "edit",
+            "-p",
+            str(project_dir),
+            "--headless",
+            "--size",
+            "640x360",
+            "--mcp-stdio",
+            "--mcp-http",
+            "127.0.0.1:0",
+            "--no-watch",
+            "--fixed-fps",
+            "60",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        client = McpStdioClient(proc)
+
+        # ── Handshake & Dual Transport (Stdio + Streamable HTTP) ──
+        init = client.request(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "e2e-test", "version": "1.0"},
+            },
+        )
+        assert init["serverInfo"]["name"] == "unbound-edit"
+        client.notify("notifications/initialized")
+        assert client.request("ping") == {}
+        tools_list = client.request("tools/list")
+        tool_names = {t["name"] for t in tools_list["tools"]}
+        assert len(tool_names) >= 70, f"Expected >=70 tools, got {len(tool_names)}"
+        resources = client.request("resources/list")["resources"]
+        assert any(r["uri"] == "unbound://session/status" for r in resources)
+
+        # Wait until Edit phase is ready (session_status answers immediately even during Starting).
+        http_url = client.wait_for_http_url(timeout=60.0)
+        deadline = time.time() + 90.0
+        status = None
+        while time.time() < deadline:
+            status = client.call_tool("session_status")
+            if status.get("phase") == "edit":
+                break
+            time.sleep(0.2)
+        assert status and status.get("phase") == "edit", f"Did not reach Edit phase: {status}"
+        assert status.get("isPlaying") is False
+
+        # Verify Streamable HTTP endpoint works simultaneously!
+        health_url = http_url.rsplit("/mcp", 1)[0] + "/health"
+        with urllib.request.urlopen(health_url, timeout=10) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+            assert health["ok"] is True
+        http_init, sid = http_jsonrpc(
+            http_url,
+            "initialize",
+            {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "http-test", "version": "1"}},
+            req_id=1,
+        )
+        assert http_init["result"]["serverInfo"]["name"] == "unbound-edit"
+        http_status, _ = http_jsonrpc(
+            http_url,
+            "tools/call",
+            {"name": "session_status", "arguments": {}},
+            req_id=2,
+            session_id=sid,
+        )
+        assert json.loads(http_status["result"]["content"][0]["text"])["phase"] == "edit"
+        print(f"      Dual transport verified (stdio + {http_url}, {len(tool_names)} MCP tools).")
+
+        # ── Section 3: Scenes ──
+        print("[2/10] Testing Section 3 (Scenes CRUD, hierarchy, find)...")
+        main_scene = client.call_tool("scene_new", {"setup": "DefaultGameObjects", "mode": "Single"})
+        saved_main = client.call_tool("scene_save_as", {"path": "Assets/Scenes/Main.unity"})
+        assert saved_main["path"] == "Assets/Scenes/Main.unity"
+        assert saved_main["isDirty"] is False
+
+        extra_scene = client.call_tool("scene_new", {"setup": "EmptyScene", "mode": "Additive"})
+        client.call_tool("scene_save_as", {"scene": f"handle:{extra_scene['handle']}", "path": "Assets/Scenes/Extra.unity"})
+        client.call_tool("scene_set_active", {"scene": "Assets/Scenes/Main.unity"})
+        hier = client.call_tool("scene_hierarchy", {"scene": "Assets/Scenes/Main.unity"})
+        assert len(hier["scenes"][0]["roots"]) >= 2
+        found_cam = client.call_tool("scene_find", {"componentType": "Camera"})
+        assert found_cam["total"] >= 1
+        client.call_tool("scene_close", {"scene": "Assets/Scenes/Extra.unity", "remove": True})
+
+        # ── Section 6a: Assets (create Material + ScriptableObject before wiring ObjectReferences) ──
+        print("[3/10] Testing Section 6 (Assets, Importers & Project Settings)...")
+        client.call_tool("asset_create", {"kind": "folder", "path": "Assets/Materials"})
+        client.call_tool("asset_create", {"kind": "folder", "path": "Assets/Prefabs"})
+        client.call_tool("asset_create", {"kind": "folder", "path": "Assets/Data"})
+
+        mat = client.call_tool("asset_create", {"kind": "material", "path": "Assets/Materials/TestMat.mat", "shader": "Standard"})
+        assert mat["path"] == "Assets/Materials/TestMat.mat"
+
+        cfg = client.call_tool(
+            "asset_create",
+            {"kind": "scriptableObject", "path": "Assets/Data/ActorConfig.asset", "typeName": "McpTestConfig"},
+        )
+        assert cfg["path"] == "Assets/Data/ActorConfig.asset"
+        client.call_tool("asset_property_set", {"path": "Assets/Data/ActorConfig.asset", "propertyPath": "maxHealth", "value": 250})
+        cfg_val = client.call_tool("asset_property_get", {"path": "Assets/Data/ActorConfig.asset", "propertyPath": "maxHealth"})
+        assert cfg_val["value"] == 250
+
+        clip = client.call_tool("asset_create", {"kind": "animationClip", "path": "Assets/Data/Idle.anim"})
+        assert clip["path"] == "Assets/Data/Idle.anim"
+
+        client.call_tool("asset_copy", {"sourcePath": "Assets/Data/ActorConfig.asset", "destPath": "Assets/Data/ActorConfigCopy.asset"})
+        client.call_tool("asset_move", {"sourcePath": "Assets/Data/ActorConfigCopy.asset", "destPath": "Assets/Data/ActorConfigMoved.asset"})
+        info = client.call_tool("asset_info", {"path": "Assets/Data/ActorConfigMoved.asset"})
+        assert info["guid"]
+        listed = client.call_tool("asset_list", {"folder": "Assets/Data", "pattern": "*.asset"})
+        assert listed["total"] >= 2
+        found_assets = client.call_tool("asset_find", {"type": "McpTestConfig", "folder": "Assets/Data"})
+        assert found_assets["total"] >= 2
+        client.call_tool("asset_delete", {"path": "Assets/Data/ActorConfigMoved.asset"})
+
+        imp = client.call_tool("importer_get", {"path": "Assets/Scripts/McpTestActor.cs"})
+        assert "MonoImporter" in imp["importerType"]
+        client.call_tool("asset_reimport", {"path": "Assets/Data/ActorConfig.asset"})
+        client.call_tool("asset_refresh")
+
+        # Project Settings
+        client.call_tool("project_settings_set", {"section": "buildScenes", "values": [{"path": "Assets/Scenes/Main.unity", "enabled": True}]})
+        client.call_tool("project_settings_set", {"section": "tags", "values": {"add": ["McpHero"]}})
+        client.call_tool("project_settings_set", {"section": "layers", "values": {"8": "McpActors"}})
+        client.call_tool(
+            "project_settings_set",
+            {
+                "section": "player",
+                "values": {
+                    "productName": "McpRoundTripGame",
+                    "companyName": "UnboundTest",
+                    "bundleVersion": "1.2.3",
+                    "defaultScreenWidth": 1280,
+                    "defaultScreenHeight": 720,
+                },
+            },
+        )
+        ps = client.call_tool("project_settings_get", {"section": "all"})
+        assert "McpHero" in ps["tags"]
+        assert any(l["name"] == "McpActors" and l["index"] == 8 for l in ps["layers"])
+        assert ps["player"]["productName"] == "McpRoundTripGame"
+        assert ps["buildScenes"][0]["path"] == "Assets/Scenes/Main.unity"
+
+        # ── Section 4: GameObjects, Transforms, Components, SerializedProperties, Validation, Undo/Redo ──
+        print("[4/10] Testing Section 4 (GameObjects, Transforms, Components, Properties, Validation, Undo/Redo)...")
+        cube = client.call_tool(
+            "gameobject_create",
+            {
+                "name": "HeroCube",
+                "primitive": "Cube",
+                "position": [0, 1, 0],
+                "localScale": [1.5, 1.5, 1.5],
+                "tag": "McpHero",
+                "layer": "McpActors",
+            },
+        )
+        cube_id = cube["id"]
+        assert cube["tag"] == "McpHero"
+        assert cube["layer"] == 8
+
+        child = client.call_tool("gameobject_create", {"name": "ChildNode", "parentId": cube_id, "position": [1, 2, 3]})
+        dup = client.call_tool("gameobject_duplicate", {"id": child["id"], "name": "ChildClone"})
+        client.call_tool("gameobject_modify", {"id": dup["id"], "active": False, "siblingIndex": 0, "select": True})
+        client.call_tool("gameobject_delete", {"id": dup["id"]})
+
+        # Confirm stale deleted handle returns structured stale_object_handle error!
+        stale_err = client.call_tool("transform_get", {"id": dup["id"]}, expect_error=True)
+        assert stale_err["code"] == "stale_object_handle", f"Expected stale_object_handle, got {stale_err}"
+
+        client.call_tool("transform_set", {"id": cube_id, "space": "world", "position": [0, 1.25, 0], "eulerAngles": [0, 45, 0]})
+        tr = client.call_tool("transform_get", {"id": cube_id})
+        assert abs(tr["position"][1] - 1.25) < 1e-3
+
+        actor = client.call_tool("component_add", {"gameObjectId": cube_id, "type": "McpTestActor"})
+        actor_id = actor["id"]
+        rb = client.call_tool("component_add", {"gameObjectId": cube_id, "type": "Rigidbody"})
+        client.call_tool("component_set_enabled", {"id": actor_id, "enabled": False})
+        client.call_tool("component_set_enabled", {"id": actor_id, "enabled": True})
+        reordered = client.call_tool("component_reorder", {"id": rb["id"], "direction": "up"})
+        assert reordered["newIndex"] < rb["index"]
+        client.call_tool("component_remove", {"id": rb["id"]})
+
+        # Universal SerializedProperty tests (numbers, string, bool, enum, Vector3, Color, Curve, Gradient, array, struct, ObjectRef)
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "count", "value": 42})
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "speed", "value": 9.5})
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "label", "value": "UpdatedHero"})
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "flag", "value": True})
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "mode", "value": "Chase"})
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "offset", "value": [3, 4, 5]})
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "tint", "value": [0.2, 0.4, 0.8, 1.0]})
+        client.call_tool(
+            "property_set",
+            {
+                "targetId": actor_id,
+                "propertyPath": "curve",
+                "value": {"keys": [{"time": 0, "value": 0}, {"time": 0.5, "value": 2}, {"time": 1, "value": 1}]},
+            },
+        )
+        client.call_tool(
+            "property_set",
+            {
+                "targetId": actor_id,
+                "propertyPath": "gradient",
+                "value": {
+                    "colorKeys": [{"color": [1, 0, 0, 1], "time": 0}, {"color": [0, 0, 1, 1], "time": 1}],
+                    "alphaKeys": [{"alpha": 1, "time": 0}, {"alpha": 0.5, "time": 1}],
+                },
+            },
+        )
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "numbers", "value": [10, 20, 30, 40]})
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "nested", "value": {"level": 7, "note": "deep"}})
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "linkedObject", "value": child["id"]})
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "configAsset", "value": "Assets/Data/ActorConfig.asset"})
+
+        assert client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "count"})["value"] == 42
+        assert client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "mode"})["value"]["name"] == "Chase"
+        assert client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "numbers"})["value"] == [10, 20, 30, 40]
+        assert client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "nested.level"})["value"] == 7
+        assert client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "configAsset"})["value"]["assetPath"] == "Assets/Data/ActorConfig.asset"
+
+        # Validation errors must not corrupt state!
+        bad_path = client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "doesNotExist", "value": 1}, expect_error=True)
+        assert bad_path["code"] == "not_found"
+        bad_type = client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "speed", "value": "not-a-float"}, expect_error=True)
+        assert bad_type["code"] == "type_mismatch"
+        assert abs(client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "speed"})["value"] - 9.5) < 1e-4
+
+        # Undo/Redo grouping
+        grp = client.call_tool("undo_begin_group", {"name": "BatchHeroChange"})
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "count", "value": 99})
+        client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "label", "value": "Grouped"})
+        client.call_tool("undo_end_group", {"groupId": grp["groupId"], "collapse": True})
+        assert client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "count"})["value"] == 99
+        client.call_tool("undo", {"steps": 1})
+        assert client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "count"})["value"] == 42
+        assert client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "label"})["value"] == "UpdatedHero"
+        client.call_tool("redo", {"steps": 1})
+        assert client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "count"})["value"] == 99
+
+        # ── Section 5: Prefabs ──
+        print("[5/10] Testing Section 5 (Prefabs create, instantiate, overrides apply/revert, edit stage, unpack)...")
+        created_prefab = client.call_tool(
+            "prefab_create",
+            {"gameObjectId": cube_id, "assetPath": "Assets/Prefabs/Hero.prefab", "connect": True},
+        )
+        assert created_prefab["assetPath"] == "Assets/Prefabs/Hero.prefab"
+
+        inst = client.call_tool(
+            "prefab_instantiate",
+            {"assetPath": "Assets/Prefabs/Hero.prefab", "position": [4, 1, 0]},
+        )
+        inst_actor_id = next(c["id"] for c in inst["components"] if c["shortType"] == "McpTestActor")
+        client.call_tool("property_set", {"targetId": inst_actor_id, "propertyPath": "count", "value": 123})
+        ovs = client.call_tool("prefab_overrides_get", {"id": inst["id"]})
+        assert ovs["hasOverrides"] is True
+        client.call_tool("prefab_override_revert", {"id": inst["id"], "targetId": inst_actor_id, "propertyPath": "count"})
+        assert client.call_tool("property_get", {"targetId": inst_actor_id, "propertyPath": "count"})["value"] == 99
+
+        client.call_tool("property_set", {"targetId": inst_actor_id, "propertyPath": "count", "value": 321})
+        client.call_tool("prefab_override_apply", {"id": inst["id"]})
+        ovs_after = client.call_tool("prefab_overrides_get", {"id": inst["id"]})
+        assert len(ovs_after["objectOverrides"]) == 0 or ovs_after["hasOverrides"] is False
+
+        # Direct prefab asset edit stage
+        stage = client.call_tool("prefab_edit_open", {"assetPath": "Assets/Prefabs/Hero.prefab"})
+        client.call_tool("gameobject_create", {"name": "StageAddedChild", "parentId": stage["rootId"]})
+        client.call_tool("prefab_edit_save", {"sessionId": stage["sessionId"]})
+        client.call_tool("prefab_edit_close", {"sessionId": stage["sessionId"], "save": False})
+
+        # Unpack instance
+        unpacked = client.call_tool("prefab_unpack", {"id": inst["id"], "mode": "OutermostRoot"})
+        assert unpacked["prefab"]["isPrefabInstance"] is False
+
+        # Save scene cleanly before screenshot & Play tests
+        client.call_tool("scene_save", {"scene": "Assets/Scenes/Main.unity"})
+
+        # ── Section 7: Editor Camera & Non-Black Headless PNG Screenshots ──
+        print("[6/10] Testing Section 7 (Editor Camera, Focus, Headless GPU Screenshots)...")
+        client.call_tool("editor_camera_focus", {"targetId": cube_id, "distance": 6.0, "eulerAngles": [20, -30, 0]})
+        ecam = client.call_tool("editor_camera_get")
+        assert ecam["showGrid"] is True and ecam["showGizmos"] is True
+        client.call_tool("editor_camera_set", {"fov": 55.0, "showGrid": True, "showGizmos": True})
+
+        ed_shot_path = scratch_out / "editor_camera.png"
+        ed_shot = client.call_tool(
+            "screenshot",
+            {"source": "editor_camera", "width": 320, "height": 180, "savePath": str(ed_shot_path)},
+        )
+        verify_png(ed_shot["image"]["data"], 320, 180)
+        verify_png_not_all_black(ed_shot_path)
+
+        gv_shot_path = scratch_out / "game_view.png"
+        gv_shot = client.call_tool(
+            "screenshot",
+            {"source": "game_view", "width": 320, "height": 180, "savePath": str(gv_shot_path)},
+        )
+        verify_png(gv_shot["image"]["data"], 320, 180)
+        verify_png_not_all_black(gv_shot_path)
+        print("      Verified non-black 320x180 PNG screenshots for editor_camera and game_view.")
+
+        # ── Section 2 & 7: Edit -> Unsaved Edit -> Play -> Input + Wait -> Stop -> Exact Restore ──
+        print("[7/10] Testing Section 2 & 7 (Unsaved edit -> Play -> Input/Wait -> Stop -> Exact pre-Play restore)...")
+        marker = client.call_tool(
+            "gameobject_create",
+            {"name": "UnsavedPrePlayMarker", "position": [7.5, 2.5, -1.5]},
+        )
+        marker_edit_id = marker["id"]
+        pre_status = client.call_tool("session_status")
+        assert pre_status["openScenes"][0]["isDirty"] is True, "Scene should be dirty after unsaved edit"
+        check_no_project_pollution(project_dir)
+
+        client.call_tool("console_clear")
+        play_res = client.call_tool("play_enter")
+        assert play_res["isPlaying"] is True
+
+        # Pre-Play handle must now return stale_object_handle!
+        stale_play_err = client.call_tool("transform_get", {"id": marker_edit_id}, expect_error=True)
+        assert stale_play_err["code"] == "stale_object_handle"
+
+        # Verify UnsavedPrePlayMarker is alive inside Play mode!
+        play_found = client.call_tool("scene_find", {"name": "UnsavedPrePlayMarker", "matchMode": "exact"})
+        assert play_found["total"] == 1
+
+        # Inject Space key press & wait for C# MonoBehaviour.Update() log!
+        client.call_tool("input_key", {"action": "press", "key": "Space", "holdFrames": 2})
+        wait_log = client.call_tool(
+            "wait_for",
+            {"kind": "console_log", "pattern": "MCP_SPACE_PRESSED", "timeoutMs": 5000, "maxFrames": 60},
+        )
+        assert wait_log["matched"] is True
+
+        # Test Pause, Step, Resume, WaitFrames, and runtime-only mutation
+        client.call_tool("play_pause")
+        assert client.call_tool("session_status")["isPaused"] is True
+        client.call_tool("play_step", {"frames": 2})
+        client.call_tool("play_resume")
+        client.call_tool("wait_frames", {"frames": 3})
+        client.call_tool("gameobject_create", {"name": "RuntimeOnlyEphemeral"})
+        client.call_tool(
+            "transform_set",
+            {"id": play_found["results"][0]["id"], "space": "world", "position": [99, 99, 99]},
+        )
+
+        # Stop Play mode -> verify exact pre-Play unsaved state & isDirty restored!
+        stop_res = client.call_tool("play_stop")
+        assert stop_res["isPlaying"] is False
+        post_status = client.call_tool("session_status")
+        assert post_status["openScenes"][0]["isDirty"] is True, "isDirty must be preserved across Play/Stop!"
+        assert client.call_tool("scene_find", {"name": "RuntimeOnlyEphemeral", "matchMode": "exact"})["total"] == 0
+        restored_marker = client.call_tool("scene_find", {"name": "UnsavedPrePlayMarker", "matchMode": "exact"})
+        assert restored_marker["total"] == 1
+        restored_tr = client.call_tool("transform_get", {"id": restored_marker["results"][0]["id"]})
+        assert abs(restored_tr["position"][0] - 7.5) < 1e-3, f"Pre-Play position not restored: {restored_tr}"
+        check_no_project_pollution(project_dir)
+
+        # ── Section 8: Console, In-Process Script Compile + Domain Reload, Menus, Invoke, Tests ──
+        print("[8/10] Testing Section 8 (Console, live C# compile + in-process domain reload, menus, invoke, tests)...")
+        logs = client.call_tool("console_read", {"levels": ["log"], "search": "MCP_SPACE_PRESSED"})
+        assert logs["filtered"] >= 1
+
+        menus = client.call_tool("menu_list", {"prefix": "Tools/McpTest"})
+        assert any(m["path"] == "Tools/McpTest/Ping" for m in menus["items"])
+        client.call_tool("menu_execute", {"path": "Tools/McpTest/Ping"})
+        ping_logs = client.call_tool("console_read", {"search": "MCP_MENU_PING_OK"})
+        assert ping_logs["filtered"] >= 1
+
+        invoked = client.call_tool("editor_invoke", {"typeName": "McpTestMenu", "methodName": "Echo", "args": ["hello", 42]})
+        assert invoked["result"] == "hello:42"
+
+        # Live script edit -> compile + in-process domain reload -> MCP stdio MUST STAY ALIVE!
+        actor_cs = project_dir / "Assets/Scripts/McpTestActor.cs"
+        orig_actor_src = actor_cs.read_text(encoding="utf-8")
+        # 1) Test structured compile error without crashing
+        actor_cs.write_text(orig_actor_src + "\npublic class BrokenSyntax { int x = ; }\n", encoding="utf-8")
+        bad_compile = client.call_tool("scripts_compile", {"reload": True})
+        assert bad_compile["errorCount"] > 0 and len(bad_compile["diagnostics"]) > 0
+        assert bad_compile["diagnostics"][0]["line"] > 0
+
+        # 2) Fix and add a new static method + field -> reload in-process!
+        reloaded_src = orig_actor_src.replace(
+            "private bool _loggedSpace;",
+            "public int addedAfterReload = 777;\n    public static int GetReloadedMagic() => 777;\n    private bool _loggedSpace;",
+        )
+        actor_cs.write_text(reloaded_src, encoding="utf-8")
+        good_compile = client.call_tool("scripts_compile", {"reload": True, "force": True})
+        assert good_compile["errorCount"] == 0, f"Compile failed: {good_compile}"
+        assert good_compile["reloaded"] is True, f"Expected in-process reload: {good_compile}"
+        magic = client.call_tool("editor_invoke", {"typeName": "McpTestActor", "methodName": "GetReloadedMagic"})
+        assert magic["result"] == 777, f"Reloaded code did not execute: {magic}"
+
+        # Confirm UnsavedPrePlayMarker survived the in-process domain reload too!
+        assert client.call_tool("scene_find", {"name": "UnsavedPrePlayMarker", "matchMode": "exact"})["total"] == 1
+
+        # Run EditMode & PlayMode tests via `tests_run`
+        edit_tests = client.call_tool("tests_run", {"mode": "EditMode"}, timeout=120.0)
+        assert edit_tests["passed"] >= 1 and edit_tests["failed"] == 0, f"EditMode tests failed: {edit_tests}"
+        play_tests = client.call_tool("tests_run", {"mode": "PlayMode"}, timeout=120.0)
+        assert play_tests["passed"] >= 1 and play_tests["failed"] == 0, f"PlayMode tests failed: {play_tests}"
+        print(f"      tests_run verified (EditMode: {edit_tests['passed']} passed, PlayMode: {play_tests['passed']} passed).")
+
+        # ── Section 2: Safe `session_close` unsaved-changes guard ──
+        print("[9/10] Testing Section 2 (`session_close` unsaved-changes refusal & clean save/exit)...")
+        refused = client.call_tool("session_close", {})
+        assert refused["closed"] is False and refused["refused"] is True
+        assert len(refused["dirtyScenes"]) >= 1
+
+        closed = client.call_tool("session_close", {"save": True})
+        assert closed["closed"] is True and closed["saved"] is True
+        rc = proc.wait(timeout=15)
+        assert rc == 0, f"Expected clean exit code 0 after session_close, got {rc}"
+        proc = None
+        check_no_project_pollution(project_dir)
+
+        # ── Section 9: Real Unity 6000.0.71f1 Editor Round-Trip Verification ──
+        if run_unity_roundtrip:
+            assert unity_bin is not None and unity_bin.exists(), f"Unity binary not found: {unity_bin}"
+            print(f"[10/10] Opening edited project in Unity 6000.0.71f1 Editor ({unity_bin})...")
+            unity_log = scratch_out / "unity_roundtrip.log"
+            u_cmd = [
+                str(unity_bin),
+                "-batchmode",
+                "-nographics",
+                "-quit",
+                "-projectPath",
+                str(project_dir),
+                "-logFile",
+                str(unity_log),
+            ]
+            u_proc = subprocess.run(u_cmd, timeout=240)
+            log_text = unity_log.read_text(encoding="utf-8", errors="replace") if unity_log.exists() else ""
+            if u_proc.returncode != 0:
+                tail = "\n".join(log_text.splitlines()[-80:])
+                raise AssertionError(
+                    f"Unity 6000.0.71f1 Editor exited with code {u_proc.returncode}!\nLog tail:\n{tail}"
+                )
+            forbidden_patterns = [
+                r"error CS\d+:",
+                r"Unable to parse YAML",
+                r"YAML parsing error",
+                r"The referenced script .* is missing",
+                r"Prefab instance .* missing",
+                r"Failed to load scene",
+            ]
+            hits = []
+            for pat in forbidden_patterns:
+                for m in re.finditer(pat, log_text, re.IGNORECASE):
+                    hits.append(m.group(0))
+            assert not hits, f"Unity 6000.0.71f1 round-trip reported errors: {hits}\nLog: {unity_log}"
+            print("       Unity 6000.0.71f1 Editor opened the edited project cleanly with 0 errors!")
+        else:
+            print("[10/10] Skipped Unity Editor round-trip (pass --unity-roundtrip to enable).")
+
+        print("\nALL E2E CHECKS PASSED!")
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="E2E test suite for `unbound edit` MCP mode")
+    parser.add_argument(
+        "--unbound",
+        type=Path,
+        default=Path("target/release/unbound"),
+        help="Path to the compiled `unbound` binary",
+    )
+    parser.add_argument(
+        "--unity-roundtrip",
+        action="store_true",
+        help="Open the resulting edited project in Unity 6000.0.71f1 Editor (-batchmode -quit)",
+    )
+    parser.add_argument(
+        "--unity",
+        type=Path,
+        default=None,
+        help="Explicit path to Unity Editor executable",
+    )
+    args = parser.parse_args()
+
+    unbound_bin = args.unbound.resolve()
+    if not unbound_bin.exists():
+        print(f"Error: unbound binary not found at {unbound_bin}", file=sys.stderr)
+        return 1
+
+    unity_bin = args.unity
+    if args.unity_roundtrip and unity_bin is None:
+        if DEFAULT_MAC_UNITY.exists():
+            unity_bin = DEFAULT_MAC_UNITY
+        elif DEFAULT_LINUX_UNITY.exists():
+            unity_bin = DEFAULT_LINUX_UNITY
+        else:
+            print("Error: --unity-roundtrip requested, but Unity 6000.0.71f1 Editor not found.", file=sys.stderr)
+            return 1
+
+    run_e2e(unbound_bin, args.unity_roundtrip, unity_bin)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
