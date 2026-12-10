@@ -638,7 +638,8 @@ fn launch(run: Arc<Run>, here: bool) {
     if helpers != 0 {
         if let Some(shared) = workers::current_worker_pool() {
             // On a worker of the current pool: its own queue, without the workers' lock.
-            shared.spawn_n(helpers, || {
+            let count = helpers.min(max_helpers_per_launch(shared.num_threads()));
+            shared.spawn_n(count, || {
                 let run = run.clone();
                 Box::new(move || run_participants(&run))
             });
@@ -669,8 +670,22 @@ fn launch(run: Arc<Run>, here: bool) {
     }
 }
 
+/// Caps simultaneous worker wakeups for a single parallel job launch on high-SMT CPUs.
+/// Every woken worker loops in [`run_participants`] until all participants are claimed, so
+/// waking more threads than physical-core headroom only adds futex/mutex thundering herd and
+/// SMT contention against the main and render threads.
+#[inline]
+fn max_helpers_per_launch(pool_threads: usize) -> usize {
+    if pool_threads > 6 {
+        (pool_threads / 2).min(6)
+    } else {
+        pool_threads
+    }
+}
+
 fn spawn_helpers(pool: &workers::JobPool, run: &Arc<Run>, helpers: usize) {
-    pool.spawn_n(helpers, || {
+    let count = helpers.min(max_helpers_per_launch(pool.num_threads()));
+    pool.spawn_n(count, || {
         let run = run.clone();
         Box::new(move || run_participants(&run))
     });

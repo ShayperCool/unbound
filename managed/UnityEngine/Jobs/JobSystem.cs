@@ -438,12 +438,42 @@ namespace Unbound.Runtime.Jobs
             parent.Dependencies.Add(dependency);
         }
 
+        const int PooledRangesMaxJobs = 32;
+        const int PooledRangesMaxCount = 64;
+        static readonly ConcurrentStack<IntPtr> s_RangesPool = new ConcurrentStack<IntPtr>();
+        static int s_RangesPoolCount;
+
+        static JobRanges* RentRanges(int n)
+        {
+            if (n <= PooledRangesMaxJobs && s_RangesPool.TryPop(out IntPtr ptr))
+            {
+                Interlocked.Decrement(ref s_RangesPoolCount);
+                var ranges = (JobRanges*)ptr;
+                *ranges = default;
+                return ranges;
+            }
+            int allocJobs = n <= PooledRangesMaxJobs ? PooledRangesMaxJobs : n;
+            return (JobRanges*)NativeMemory.AllocZeroed((nuint)(sizeof(JobRanges) + 4 * 3 * allocJobs));
+        }
+
+        static void ReturnRanges(JobRanges* ranges)
+        {
+            if (ranges == null) return;
+            if (ranges->NumJobs <= PooledRangesMaxJobs && Interlocked.Increment(ref s_RangesPoolCount) <= PooledRangesMaxCount)
+            {
+                s_RangesPool.Push((IntPtr)ranges);
+                return;
+            }
+            if (ranges->NumJobs <= PooledRangesMaxJobs) Interlocked.Decrement(ref s_RangesPoolCount);
+            NativeMemory.Free(ranges);
+        }
+
         static void CleanupUnregisteredRecord(JobRecord record)
         {
             Safety.JobSynced(record);
             if (record.Data != null) NativeMemory.AlignedFree(record.Data);
             record.Data = null;
-            if (record.Ranges != null) NativeMemory.Free(record.Ranges);
+            ReturnRanges(record.Ranges);
             record.Ranges = null;
             if (record.BufferRangePatchData != IntPtr.Zero) NativeMemory.Free((void*)record.BufferRangePatchData);
             record.BufferRangePatchData = IntPtr.Zero;
@@ -747,7 +777,7 @@ namespace Unbound.Runtime.Jobs
             int n = chunks.Count;
             record.Parallel = kind != Kind.Single;
             record.Participants = n;
-            var ranges = (JobRanges*)NativeMemory.AllocZeroed((nuint)(sizeof(JobRanges) + 4 * 3 * n));
+            var ranges = RentRanges(n);
             int* startEnd = (int*)(ranges + 1);
             int* cursors = startEnd + 2 * n;
             for (int j = 0; j < n; j++)
@@ -1109,7 +1139,7 @@ namespace Unbound.Runtime.Jobs
                 lock (s_RecordsLock) s_Records.Remove(record.Id);
                 if (record.Data != null) NativeMemory.AlignedFree(record.Data);
                 record.Data = null;
-                if (record.Ranges != null) NativeMemory.Free(record.Ranges);
+                ReturnRanges(record.Ranges);
                 record.Ranges = null;
                 if (record.BufferRangePatchData != IntPtr.Zero) NativeMemory.Free((void*)record.BufferRangePatchData);
                 record.BufferRangePatchData = IntPtr.Zero;
