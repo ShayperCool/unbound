@@ -84,6 +84,8 @@ pub struct PackedIosSpriteMeta {
     pub rect: [f32; 4],
     pub pivot: [f32; 2],
     pub pixels_per_unit: f32,
+    #[serde(default)]
+    pub border: [f32; 4],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,12 +155,25 @@ pub struct PackedIosSceneEntry {
     pub doc_path: String,
 }
 
+/// Packed `PlayerSettings.m_PreloadedAssets` entry in `Data/unbound/resources.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackedIosPreloadedAsset {
+    pub guid: String,
+    pub file_id: i64,
+}
+
 /// Offline `Resources.Load*` and GUID asset index written to `Data/unbound/resources.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PackedIosResourcesIndex {
     pub resources: Vec<PackedIosResourceEntry>,
     pub assets: BTreeMap<String, PackedIosAssetEntry>,
     pub scenes: Vec<PackedIosSceneEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preloaded_assets: Vec<PackedIosPreloadedAsset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shader_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shader_guids: BTreeMap<String, String>,
 }
 
 struct ReachableAssetWalk {
@@ -215,10 +230,12 @@ fn is_yaml_doc_asset_ext(ext: &str) -> bool {
 }
 
 fn is_text_asset_ext(ext: &str) -> bool {
-    matches!(
-        ext,
-        "txt" | "json" | "bytes" | "xml" | "csv" | "yaml" | "yml" | "html" | "htm" | "fnt" | "md"
-    )
+    const EXTS: &[&str] = &[
+        "txt", "json", "bytes", "xml", "csv", "yaml", "yml", "html", "htm", "fnt", "md", "crt",
+        "key", "pem", "cer", "der", "csr", "ini", "cfg", "conf", "plist", "tsv", "svg", "uss",
+        "uxml", "cginc", "hlsl", "glsl", "lua",
+    ];
+    EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 fn is_font_asset_ext(ext: &str) -> bool {
@@ -362,6 +379,13 @@ fn collect_reachable_assets(project: &Project) -> ReachableAssetWalk {
     let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
     let mut reachable_guids: BTreeSet<String> = BTreeSet::new();
     let mut queue: Vec<PathBuf> = seeds;
+    for (guid, _) in &project.settings.preloaded_assets {
+        let g = guid.to_string().to_ascii_lowercase();
+        reachable_guids.insert(g.clone());
+        if let Some(target) = guid_to_path.get(&g) {
+            queue.push(target.clone());
+        }
+    }
     let mut found_guids: Vec<String> = Vec::new();
     while let Some(path) = queue.pop() {
         if !visited.insert(path.clone()) {
@@ -432,6 +456,22 @@ fn extract_meta_guid(text: &str) -> Option<String> {
     None
 }
 
+/// Descriptor for a reachable project asset whose `.meta` selects a `ScriptedImporter`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptedIosAssetRequest {
+    pub guid: String,
+    pub path: String,
+    pub file: String,
+    pub importer_guid: String,
+    pub importer_file_id: i64,
+}
+
+/// Callback invoked by `pack_ios_assets_and_shaders` to evaluate `ScriptedImporter` assets in the
+/// Editor managed runtime and return `guid -> (main_file_id, unity_yaml)`.
+pub type ScriptedImporterFn<'a> =
+    &'a mut dyn FnMut(&[ScriptedIosAssetRequest]) -> Result<BTreeMap<String, (i64, String)>>;
+
 /// Scans the Unity project (`Assets/` and resolved `Packages/`) and packs textures
 /// (ASTC-compressed for iOS Metal), meshes (`.obj`/`.fbx`), materials (`.mat`), sprites,
 /// reachable `Resources/**` prefabs/ScriptableObjects/TextAssets/Fonts/AudioClips, binary scene
@@ -440,6 +480,15 @@ pub fn pack_ios_assets_and_shaders(
     project: &Project,
     unbound_data_dir: &Path,
     sdk: IosSdk,
+) -> Result<IosAssetPackSummary> {
+    pack_ios_assets_and_shaders_with_scripted(project, unbound_data_dir, sdk, None)
+}
+
+pub fn pack_ios_assets_and_shaders_with_scripted(
+    project: &Project,
+    unbound_data_dir: &Path,
+    sdk: IosSdk,
+    scripted_importer: Option<ScriptedImporterFn<'_>>,
 ) -> Result<IosAssetPackSummary> {
     let assets_out = unbound_data_dir.join("assets");
     let tex_out = assets_out.join("textures");
@@ -494,6 +543,14 @@ pub fn pack_ios_assets_and_shaders(
     files.sort();
     files.dedup();
 
+    struct PendingScriptedEntry {
+        req: ScriptedIosAssetRequest,
+        resource_path: Option<String>,
+        ext: String,
+        src_path: PathBuf,
+    }
+    let mut pending_scripted: Vec<PendingScriptedEntry> = Vec::new();
+
     for path in &files {
         let rel_str = walk
             .path_to_unity_rel
@@ -532,6 +589,35 @@ pub fn pack_ios_assets_and_shaders(
         let mut packed_kind: Option<&'static str> = None;
         let mut doc_rel = String::new();
         let mut raw_rel = String::new();
+
+        // Check if this asset uses a custom `ScriptedImporter` in its `.meta` (for example custom
+        // certificate/key or data importers producing ScriptableObjects).
+        if !unbound_assets::texture::EXTENSIONS.contains(&ext.as_str())
+            && ext != "obj"
+            && ext != "fbx"
+            && ext != "mat"
+            && ext != "prefab"
+            && !is_yaml_doc_asset_ext(&ext)
+            && !is_font_asset_ext(&ext)
+            && !is_audio_asset_ext(&ext)
+            && let Some(si) = meta_val.get("ScriptedImporter")
+            && let Some(script_ref) = si.get("script").and_then(|v| v.as_ref())
+            && !script_ref.guid.is_zero()
+        {
+            pending_scripted.push(PendingScriptedEntry {
+                req: ScriptedIosAssetRequest {
+                    guid,
+                    path: rel_str,
+                    file: path.to_string_lossy().into_owned(),
+                    importer_guid: script_ref.guid.to_string().to_ascii_lowercase(),
+                    importer_file_id: script_ref.file_id,
+                },
+                resource_path,
+                ext,
+                src_path: path.clone(),
+            });
+            continue;
+        }
 
         if unbound_assets::texture::EXTENSIONS.contains(&ext.as_str()) {
             if let Err(err) =
@@ -643,6 +729,71 @@ pub fn pack_ios_assets_and_shaders(
         }
     }
 
+    if !pending_scripted.is_empty() {
+        let imported_map = if let Some(import_fn) = scripted_importer {
+            let reqs: Vec<ScriptedIosAssetRequest> =
+                pending_scripted.iter().map(|p| p.req.clone()).collect();
+            import_fn(&reqs).unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        let mut extra_guids: Vec<String> = Vec::new();
+        for item in pending_scripted {
+            let guid = item.req.guid;
+            let rel_str = item.req.path;
+            let mut packed_kind: Option<&'static str> = None;
+            let mut doc_rel = String::new();
+            let mut raw_rel = String::new();
+            let mut main_file_id = 0i64;
+
+            if let Some((fid, yaml)) = imported_map.get(&guid)
+                && let Ok(docs) = unbound_yaml::parse_documents(yaml)
+                && !docs.is_empty()
+            {
+                extra_guids.clear();
+                scan_guid_references(yaml.as_bytes(), &mut extra_guids);
+                for eg in &extra_guids {
+                    summary.reachable_guids.insert(eg.clone());
+                }
+                let bin = unbound_scene::encode_documents(&docs);
+                fs::write(docs_out.join(format!("{guid}.udoc")), bin)?;
+                doc_rel = format!("docs/{guid}.udoc");
+                main_file_id = *fid;
+                summary.packed_doc_count += 1;
+                packed_kind = Some("yaml");
+            } else if is_text_asset_ext(&item.ext)
+                && let Ok(bytes) = fs::read(&item.src_path)
+            {
+                fs::write(raw_out.join(format!("{guid}.bin")), bytes)?;
+                raw_rel = format!("raw/{guid}.bin");
+                packed_kind = Some("text");
+            }
+
+            if let Some(kind) = packed_kind {
+                res_index.assets.insert(
+                    guid.clone(),
+                    PackedIosAssetEntry {
+                        guid: guid.clone(),
+                        path: rel_str.clone(),
+                        kind: kind.to_string(),
+                        main_file_id,
+                        doc_path: doc_rel,
+                        raw_path: raw_rel,
+                    },
+                );
+                if let Some(res_path) = item.resource_path {
+                    res_index.resources.push(PackedIosResourceEntry {
+                        resource_path: res_path,
+                        guid,
+                        asset_path: rel_str,
+                        kind: kind.to_string(),
+                    });
+                    summary.resource_count += 1;
+                }
+            }
+        }
+    }
+
     // Pack enabled build scenes into compact `YBinary` `.udoc` files so `Unbound.IosHost` and
     // `SceneManager.LoadScene*` instantiate scenes with full prefab/UI/serialized-field fidelity.
     for (idx, scene) in project
@@ -679,6 +830,16 @@ pub fn pack_ios_assets_and_shaders(
         }
     }
 
+    for (guid, file_id) in &project.settings.preloaded_assets {
+        let g = guid.to_string().to_ascii_lowercase();
+        if !g.is_empty() && *file_id != 0 {
+            res_index.preloaded_assets.push(PackedIosPreloadedAsset {
+                guid: g,
+                file_id: *file_id,
+            });
+        }
+    }
+
     res_index.resources.sort_by(|a, b| {
         a.resource_path
             .cmp(&b.resource_path)
@@ -690,6 +851,62 @@ pub fn pack_ios_assets_and_shaders(
         assets_out.join("index.json"),
         serde_json::to_string_pretty(&index)?,
     )?;
+    // Record declared `Shader "<name>"` names (and `.shader.meta` GUIDs) from project and package
+    // `.shader` files so both `Shader.Find(name)` and serialized material `m_Shader` GUID refs
+    // resolve offline on iOS without a desktop Editor host.
+    let mut shader_names: BTreeSet<String> = BTreeSet::new();
+    let mut shader_guids: BTreeMap<String, String> = BTreeMap::new();
+    let mut shader_roots: Vec<PathBuf> = vec![project.root.join("Assets")];
+    for pkg in &project.packages {
+        if pkg.root.is_dir() {
+            shader_roots.push(pkg.root.clone());
+        }
+    }
+    for root in shader_roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+        {
+            if !entry
+                .path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("shader"))
+            {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(entry.path()) {
+                for line in text.lines().take(32) {
+                    let trimmed = line.trim().trim_start_matches('\u{feff}');
+                    if let Some(rest) = trimmed.strip_prefix("Shader")
+                        && rest.starts_with(|c: char| c.is_whitespace() || c == '"')
+                        && let Some(start) = rest.find('"')
+                        && let Some(end) = rest[start + 1..].find('"')
+                    {
+                        let name = rest[start + 1..start + 1 + end].trim();
+                        if !name.is_empty() {
+                            shader_names.insert(name.to_string());
+                            let meta_path =
+                                PathBuf::from(format!("{}.meta", entry.path().display()));
+                            if let Ok(meta_text) = fs::read_to_string(&meta_path)
+                                && let Some(guid) = extract_meta_guid(&meta_text)
+                            {
+                                shader_guids.insert(guid, name.to_string());
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    res_index.shader_names = shader_names.into_iter().collect();
+    res_index.shader_guids = shader_guids;
+
     fs::write(
         unbound_data_dir.join("resources.json"),
         serde_json::to_string_pretty(&res_index)?,
@@ -870,30 +1087,60 @@ fn pack_single_texture(
     if imported.settings.texture_type == unbound_assets::texture::TextureType::Sprite
         || !imported.sprites.is_empty()
     {
+        let scale_x = width as f32 / imported.original_width.max(1) as f32;
+        let scale_y = height as f32 / imported.original_height.max(1) as f32;
+        let scale_border = |b: [f32; 4]| -> [f32; 4] {
+            [
+                b[0] * scale_x,
+                b[1] * scale_y,
+                b[2] * scale_x,
+                b[3] * scale_y,
+            ]
+        };
         if imported.sprites.is_empty() {
             let ppu = imported.settings.sprite.pixels_per_unit.max(1.0);
+            let pivot = single_sprite_alignment_pivot(
+                imported.settings.sprite.alignment,
+                imported.settings.sprite.pivot,
+            );
             index.sprites.insert(
                 format!("{guid}:21300000"),
                 PackedIosSpriteMeta {
                     name,
                     texture_guid: guid.to_string(),
                     rect: [0.0, 0.0, width as f32, height as f32],
-                    pivot: [0.5, 0.5],
+                    pivot,
                     pixels_per_unit: ppu,
+                    border: scale_border(imported.settings.sprite.border),
                 },
             );
             summary.sprite_count += 1;
         } else {
             for sp in &imported.sprites {
                 let key = format!("{guid}:{}", sp.file_id);
+                let tr = if sp.texture_rect.width > 0.0 && sp.texture_rect.height > 0.0 {
+                    sp.texture_rect
+                } else {
+                    unbound_assets::sprite::Rect {
+                        x: sp.rect.x * scale_x,
+                        y: sp.rect.y * scale_y,
+                        width: sp.rect.width * scale_x,
+                        height: sp.rect.height * scale_y,
+                    }
+                };
+                let rx = tr.x.clamp(0.0, width as f32);
+                let ry = tr.y.clamp(0.0, height as f32);
+                let rw = tr.width.clamp(0.0, (width as f32 - rx).max(0.0));
+                let rh = tr.height.clamp(0.0, (height as f32 - ry).max(0.0));
                 index.sprites.insert(
                     key,
                     PackedIosSpriteMeta {
                         name: sp.name.clone(),
                         texture_guid: guid.to_string(),
-                        rect: [sp.rect.x, sp.rect.y, sp.rect.width, sp.rect.height],
+                        rect: [rx, ry, rw, rh],
                         pivot: sp.pivot,
                         pixels_per_unit: imported.settings.sprite.pixels_per_unit.max(1.0),
+                        border: scale_border(sp.border),
                     },
                 );
                 summary.sprite_count += 1;
@@ -905,6 +1152,21 @@ fn pack_single_texture(
     summary.texture_raw_bytes += raw_bytes;
     summary.texture_packed_bytes += packed_bytes;
     Ok(())
+}
+
+fn single_sprite_alignment_pivot(alignment: i32, custom: [f32; 2]) -> [f32; 2] {
+    match alignment {
+        1 => [0.0, 1.0],
+        2 => [0.5, 1.0],
+        3 => [1.0, 1.0],
+        4 => [0.0, 0.5],
+        5 => [1.0, 0.5],
+        6 => [0.0, 0.0],
+        7 => [0.5, 0.0],
+        8 => [1.0, 0.0],
+        9 => custom,
+        _ => [0.5, 0.5],
+    }
 }
 
 /// Encodes mip payloads into the compact binary `.utex` container.
@@ -1244,10 +1506,11 @@ fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
     let world4 = u_draw.model * vec4<f32>(in.position, 1.0);
     if (u_draw.params.y > 2.5) {
-        // Screen-space UI quad: position.xy in [0..screen_w, 0..screen_h] mapped to NDC.
-        let nx = (world4.x / max(u_frame.screen_params.x, 1.0)) * 2.0 - 1.0;
-        let ny = (world4.y / max(u_frame.screen_params.y, 1.0)) * 2.0 - 1.0;
-        out.clip_pos = vec4<f32>(nx, ny, 0.0, 1.0);
+        // Screen-space UI quad (world4.w == 1) or perspective-projected secondary camera draw
+        // (world4.w == clip_w): preserve homogeneous w for exact perspective division.
+        let nx = (world4.x / max(u_frame.screen_params.x, 1.0)) * 2.0 - world4.w;
+        let ny = (world4.y / max(u_frame.screen_params.y, 1.0)) * 2.0 - world4.w;
+        out.clip_pos = vec4<f32>(nx, ny, 0.0, world4.w);
     } else {
         out.clip_pos = u_frame.view_proj * world4;
     }
@@ -1269,8 +1532,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let texel = textureSample(t_albedo, s_albedo, in.uv);
     if (u_draw.params.w > 0.5) {
         let sd = texel.a;
-        let width = max(fwidth(sd), 0.04);
-        let mask = smoothstep(0.5 - width, 0.5 + width, sd);
+        let threshold = clamp(u_draw.params.x, 0.05, 0.95);
+        let width = max(fwidth(sd), 0.025) + max(u_draw.params.z, 0.0);
+        let mask = smoothstep(threshold - width, threshold + width, sd);
         let sdf_color = u_draw.base_color * in.color;
         let final_a = sdf_color.a * mask;
         if (final_a < 0.004) {
@@ -1395,9 +1659,9 @@ vertex VertexOut vs_main(
     VertexOut out;
     float4 world4 = u_draw.model * float4(in.position, 1.0);
     if (u_draw.params.y > 2.5) {
-        float nx = (world4.x / max(u_frame.screen_params.x, 1.0)) * 2.0 - 1.0;
-        float ny = (world4.y / max(u_frame.screen_params.y, 1.0)) * 2.0 - 1.0;
-        out.clip_pos = float4(nx, ny, 0.0, 1.0);
+        float nx = (world4.x / max(u_frame.screen_params.x, 1.0)) * 2.0 - world4.w;
+        float ny = (world4.y / max(u_frame.screen_params.y, 1.0)) * 2.0 - world4.w;
+        out.clip_pos = float4(nx, ny, 0.0, world4.w);
     } else {
         out.clip_pos = u_frame.view_proj * world4;
     }
@@ -1419,6 +1683,18 @@ fragment float4 fs_main(
     sampler s_albedo [[sampler(0)]])
 {
     float4 texel = t_albedo.sample(s_albedo, in.uv);
+    if (u_draw.params.w > 0.5) {
+        float sd = texel.a;
+        float threshold = clamp(u_draw.params.x, 0.05, 0.95);
+        float width = max(fwidth(sd), 0.025) + max(u_draw.params.z, 0.0);
+        float mask = smoothstep(threshold - width, threshold + width, sd);
+        float4 sdf_color = u_draw.base_color * in.color;
+        float final_a = sdf_color.a * mask;
+        if (final_a < 0.004) {
+            discard_fragment();
+        }
+        return float4(sdf_color.rgb + u_draw.emission_metallic.rgb, final_a);
+    }
     float4 albedo = texel * u_draw.base_color * in.color;
     if (u_draw.params.z > 0.0 && albedo.a < u_draw.params.z) {
         discard_fragment();
@@ -1571,4 +1847,65 @@ pub fn find_pod_executable() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_asset_extensions_include_certificates_and_keys() {
+        for ext in [
+            "txt", "json", "xml", "bytes", "crt", "CRT", "key", "pem", "cer", "csv",
+        ] {
+            assert!(
+                is_text_asset_ext(ext),
+                "expected .{ext} to be treated as a TextAsset extension"
+            );
+        }
+        for ext in ["png", "cs", "shader", "fbx", "mat", "prefab"] {
+            assert!(
+                !is_text_asset_ext(ext),
+                "expected .{ext} NOT to be treated as a TextAsset extension"
+            );
+        }
+    }
+
+    #[test]
+    fn packed_ios_resources_and_sprite_border_roundtrip() {
+        let mut idx = PackedIosResourcesIndex::default();
+        idx.preloaded_assets.push(PackedIosPreloadedAsset {
+            guid: "0123456789abcdef0123456789abcdef".to_string(),
+            file_id: 11400000,
+        });
+        idx.shader_names.push("UI/Additive".to_string());
+        idx.shader_guids.insert(
+            "fedcba9876543210fedcba9876543210".to_string(),
+            "UI/Additive".to_string(),
+        );
+        let json = serde_json::to_string(&idx).unwrap();
+        let decoded: PackedIosResourcesIndex = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.preloaded_assets.len(), 1);
+        assert_eq!(decoded.preloaded_assets[0].file_id, 11400000);
+        assert_eq!(decoded.shader_names, vec!["UI/Additive"]);
+        assert_eq!(
+            decoded
+                .shader_guids
+                .get("fedcba9876543210fedcba9876543210")
+                .map(String::as_str),
+            Some("UI/Additive")
+        );
+
+        let sp = PackedIosSpriteMeta {
+            name: "Button9Slice".to_string(),
+            texture_guid: "0123456789abcdef0123456789abcdef".to_string(),
+            rect: [0.0, 0.0, 128.0, 64.0],
+            pivot: [64.0, 32.0],
+            pixels_per_unit: 100.0,
+            border: [12.0, 10.0, 12.0, 10.0],
+        };
+        let sp_json = serde_json::to_string(&sp).unwrap();
+        let sp_dec: PackedIosSpriteMeta = serde_json::from_str(&sp_json).unwrap();
+        assert_eq!(sp_dec.border, [12.0, 10.0, 12.0, 10.0]);
+    }
 }
