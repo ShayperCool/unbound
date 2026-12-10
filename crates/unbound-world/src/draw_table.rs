@@ -8,8 +8,8 @@
 
 use crate::culling::{self, ShadowSplitCullParams};
 use crate::hierarchy::{
-    self, HIERARCHY_FLAG_HAS_RENDER_LINK, HIERARCHY_FLAG_RELEASED, NODE_FLAG_ALIVE,
-    NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader,
+    self, HIERARCHY_FLAG_HAS_RECT, HIERARCHY_FLAG_HAS_RENDER_LINK, HIERARCHY_FLAG_RELEASED,
+    NODE_FLAG_ALIVE, NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader,
 };
 use crate::render_world::{
     RENDERER_FLAG_ALIVE, RENDERER_FLAG_BOUNDS_DIRTY, RENDERER_FLAG_MOTION_OBJECT, RenderWorld,
@@ -450,7 +450,9 @@ impl DrawTable {
         // the renderer's transform exists; released headers keep `HIERARCHY_FLAG_RELEASED` set.
         unsafe {
             let header = &mut *meta.model_header;
-            if (header.flags & HIERARCHY_FLAG_RELEASED) != 0 || meta.model_slot >= header.count {
+            if (header.flags & (HIERARCHY_FLAG_RELEASED | HIERARCHY_FLAG_HAS_RECT)) != 0
+                || meta.model_slot >= header.count
+            {
                 return false;
             }
             let tslot = meta.model_slot as usize;
@@ -1668,5 +1670,59 @@ mod tests {
         assert_eq!(size_of::<NativeShadowEmitResult>(), 128);
         assert_eq!(offset_of!(NativeShadowEmitResult, next_sequence), 48);
         assert_eq!(offset_of!(NativeShadowEmitResult, stream_bytes_ptr), 56);
+    }
+
+    #[test]
+    fn refresh_rejects_rect_hierarchy_and_compaction_scrubs_cached_slots() {
+        let header = crate::world::create_root(false, 100, 4);
+        unsafe {
+            let child = crate::hierarchy::append_node(
+                &mut *header,
+                0,
+                [1.0, 2.0, 3.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                1,
+                1,
+                0,
+                101,
+            );
+            assert_eq!(child, 1);
+            crate::hierarchy::ensure_world(&mut *header, 1, true);
+
+            let mut dt = DrawTable::default();
+            let entry = make_entry(10, 20, 2000, 1, 0, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
+            let mut seq = 0i64;
+            dt.set_slot(
+                0,
+                1,
+                DRAW_SLOT_NATIVE,
+                header,
+                1,
+                1,
+                &[entry],
+                false,
+                0,
+                5000,
+                true,
+                0x8000_0000,
+                &mut seq,
+            );
+            assert_eq!(dt.slots[0].kind, DRAW_SLOT_NATIVE);
+            assert!(dt.refresh_slot_transform(0, true));
+
+            // Converting a hierarchy to contain a RectTransform must force re-population.
+            (*header).flags |= HIERARCHY_FLAG_HAS_RECT;
+            assert!(!dt.refresh_slot_transform(0, true));
+            (*header).flags &= !HIERARCHY_FLAG_HAS_RECT;
+            assert!(dt.refresh_slot_transform(0, true));
+
+            // Compaction/rebuild scrub must invalidate cached slots referencing `header`.
+            dt.scrub_transform_header(header);
+            assert_eq!(dt.slots[0].kind, DRAW_SLOT_UNCACHED);
+            assert!(dt.slots[0].model_header.is_null());
+
+            crate::world::destroy_hierarchy(header);
+        }
     }
 }

@@ -2318,11 +2318,13 @@ namespace Unbound.Runtime
         readonly Dictionary<UnityEngine.Renderer, int> m_Index = new Dictionary<UnityEngine.Renderer, int>();
         int m_Holes;
         int m_Generation;
+        int m_SlotLayoutEpoch;
         int m_NativeSlotCount;
         bool m_NativeDesynced;
 
         internal int Count => m_Index.Count;
         internal int Generation => m_Generation;
+        internal int SlotLayoutEpoch => m_SlotLayoutEpoch;
         internal int SlotCapacity => m_Items.Count;
 
         internal UnityEngine.Renderer SlotAt(int slot) =>
@@ -2330,6 +2332,7 @@ namespace Unbound.Runtime
 
         internal void MarkNativeDesynced()
         {
+            m_SlotLayoutEpoch++;
             m_NativeSlotCount = 0;
             if (m_Items.Count > 0) m_NativeDesynced = true;
             for (int i = 0; i < m_Items.Count; i++)
@@ -2368,6 +2371,7 @@ namespace Unbound.Runtime
             }
             m_NativeSlotCount = m_Items.Count;
             m_NativeDesynced = false;
+            m_SlotLayoutEpoch++;
             UnityEngine.Renderer.s_AnyStateVersion++;
             return true;
         }
@@ -2431,6 +2435,12 @@ namespace Unbound.Runtime
             }
             m_Items.RemoveRange(to, m_Items.Count - to);
             m_Holes = 0;
+            m_SlotLayoutEpoch++;
+        }
+
+        internal void CompactNowForTests()
+        {
+            if (m_Enumerating == 0) Compact();
         }
 
         void Compact()

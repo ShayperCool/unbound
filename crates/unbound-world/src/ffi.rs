@@ -370,7 +370,12 @@ extern "C" fn compact_and_reserve(
         return;
     }
     // SAFETY: caller holds exclusive access to `header` and sized `out_slot_map`.
-    unsafe { hierarchy::compact_and_reserve(&mut *header, new_capacity, out_slot_map) };
+    unsafe {
+        if ((*header).flags & crate::hierarchy::HIERARCHY_FLAG_HAS_RENDER_LINK) != 0 {
+            render_world::scrub_draw_tables_for_transform_header(header);
+        }
+        hierarchy::compact_and_reserve(&mut *header, new_capacity, out_slot_map);
+    }
 }
 
 extern "C" fn reset_for_rebuild(header: *mut TransformHierarchyHeader, capacity: u32) {
@@ -378,7 +383,12 @@ extern "C" fn reset_for_rebuild(header: *mut TransformHierarchyHeader, capacity:
         return;
     }
     // SAFETY: caller holds exclusive access to `header`.
-    unsafe { hierarchy::reset_for_rebuild(&mut *header, capacity) };
+    unsafe {
+        if ((*header).flags & crate::hierarchy::HIERARCHY_FLAG_HAS_RENDER_LINK) != 0 {
+            render_world::scrub_draw_tables_for_transform_header(header);
+        }
+        hierarchy::reset_for_rebuild(&mut *header, capacity);
+    }
 }
 
 extern "C" fn mark_subtree_dirty(
@@ -600,7 +610,10 @@ extern "C" fn rw_renderer_set_transform(
     header: *mut TransformHierarchyHeader,
     transform_slot: u32,
 ) {
-    render_world::with_render_world(|rw| rw.renderers.set_transform(slot, header, transform_slot));
+    render_world::with_render_world(|rw| {
+        rw.renderers.set_transform(slot, header, transform_slot);
+        rw.invalidate_draw_slot_all(slot as usize);
+    });
 }
 
 extern "C" fn rw_renderer_mark_bounds_dirty(slot: u32) {

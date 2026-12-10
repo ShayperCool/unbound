@@ -229,6 +229,21 @@ pub fn scrub_transform_header(header: *mut TransformHierarchyHeader) {
     }
 }
 
+/// Invalidates cached `DrawTable` entries referencing `header` when a live hierarchy is compacted
+/// or reset so slots re-resolve their updated transform slot indices.
+pub fn scrub_draw_tables_for_transform_header(header: *mut TransformHierarchyHeader) {
+    if header.is_null() {
+        return;
+    }
+    let mut guard = RENDER_WORLD.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(rw) = guard.as_mut() else {
+        return;
+    };
+    for dt in &mut rw.draw_tables {
+        dt.scrub_transform_header(header);
+    }
+}
+
 /// Scrubs all transform header pointers during `TransformWorld::reset_all`.
 pub fn scrub_all_transform_headers() {
     let mut guard = RENDER_WORLD.lock().unwrap_or_else(PoisonError::into_inner);

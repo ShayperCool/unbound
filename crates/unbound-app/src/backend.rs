@@ -224,6 +224,7 @@ impl<R> RenderQueue<R> {
             }
         }
         if q.closed {
+            recycle_raw_command_buffer(bytes);
             return false;
         }
         q.in_flight_frames += end_frames;
@@ -710,6 +711,10 @@ impl<R: Rendering> Backend<R> {
         let mut owned = acquire_raw_command_buffer(bytes.len());
         owned.extend_from_slice(bytes);
         if !worker.queue.push_raw_commands(owned, end_frames) {
+            if end_frames > 0 {
+                self.submitted_gpu_frames
+                    .fetch_sub(end_frames as u64, std::sync::atomic::Ordering::Release);
+            }
             return false;
         }
         true

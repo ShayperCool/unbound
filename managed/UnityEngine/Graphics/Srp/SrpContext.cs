@@ -1404,6 +1404,7 @@ namespace Unbound.Runtime
         internal readonly List<Renderer> Visible = new List<Renderer>();
         internal uint[] VisibleSlots = Array.Empty<uint>();
         internal int VisibleSlotCount;
+        internal int VisibleSlotsLayoutEpoch = -1;
         /// <summary>The Graphics.DrawMesh / RenderMesh draws queued for the camera (or every
         /// camera) that its mask lets through, as <see cref="Renderers"/>, and the ones of them
         /// inside the culling planes, as <see cref="Visible"/>.</summary>
@@ -1542,6 +1543,7 @@ namespace Unbound.Runtime
             m_Renderers.Clear();
             Visible.Clear();
             VisibleSlotCount = 0;
+            VisibleSlotsLayoutEpoch = -1;
             Queued.Clear();
             QueuedVisible.Clear();
             ShadowListsMade.Clear();
@@ -1923,6 +1925,7 @@ namespace Unbound.Runtime
                     data.VisibleSlots = new uint[Math.Max(visCount, Math.Max(64, data.VisibleSlots.Length * 2))];
                 if (visCount > 0) Array.Copy(visBuf, 0, data.VisibleSlots, 0, visCount);
                 data.VisibleSlotCount = visCount;
+                data.VisibleSlotsLayoutEpoch = RenderRegistry.Renderers.SlotLayoutEpoch;
                 for (int i = 0; i < visCount; i++)
                 {
                     var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
@@ -1993,6 +1996,7 @@ namespace Unbound.Runtime
                             data.VisibleSlots = new uint[Math.Max(visCount, Math.Max(64, data.VisibleSlots.Length * 2))];
                         if (visCount > 0) Array.Copy(visBuf, 0, data.VisibleSlots, 0, visCount);
                         data.VisibleSlotCount = visCount;
+                        data.VisibleSlotsLayoutEpoch = RenderRegistry.Renderers.SlotLayoutEpoch;
                         for (int i = 0; i < visCount; i++)
                         {
                             var r = RenderRegistry.Renderers.SlotAt((int)visBuf[i]);
