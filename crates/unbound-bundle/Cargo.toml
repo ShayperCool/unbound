@@ -1,0 +1,14 @@
+[package]
+name = "unbound-bundle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust UnityFS AssetBundle and binary SerializedFile reader/writer shared by desktop and mobile runtimes"
+
+[dependencies]
+anyhow.workspace = true
+crc32fast = "1"
+lz4_flex = "0.14"
+lzma-rs = "0.3"
+texture2ddecoder = "0.1"
+unbound-yaml.workspace = true

@@ -16,7 +16,7 @@
 pub mod audio;
 pub mod audio_download;
 pub mod builtin_shaders;
-pub mod bundle;
+pub use unbound_bundle::bundle;
 pub mod bundle_cache;
 pub mod cache;
 pub mod color;
@@ -37,7 +37,7 @@ pub mod meta;
 pub mod model;
 pub mod new_meta;
 pub mod png_writer;
-pub mod serialized;
+pub use unbound_bundle::serialized;
 pub mod serialized_mesh;
 pub mod serialized_texture;
 pub mod serialized_writer;
