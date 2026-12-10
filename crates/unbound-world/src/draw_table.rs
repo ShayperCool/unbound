@@ -1622,4 +1622,51 @@ mod tests {
         assert_eq!(dt.segments[0].first_material, 501); // s_near sorted before s_far!
         assert_eq!(dt.segments[0].last_material, 500);
     }
+
+    #[test]
+    fn draw_table_ffi_struct_layouts() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<NativeDrawEntry>(), 168);
+        assert_eq!(offset_of!(NativeDrawEntry, state_mat), 32);
+        assert_eq!(offset_of!(NativeDrawEntry, queue_key), 40);
+        assert_eq!(offset_of!(NativeDrawEntry, shader_id_key), 44);
+        assert_eq!(offset_of!(NativeDrawEntry, submesh_or_index_start), 48);
+        assert_eq!(offset_of!(NativeDrawEntry, triangles), 80);
+        assert_eq!(offset_of!(NativeDrawEntry, model), 104);
+
+        assert_eq!(size_of::<NativeSortKey>(), 64);
+        assert_eq!(offset_of!(NativeSortKey, queue_dist), 8);
+        assert_eq!(offset_of!(NativeSortKey, shader_id), 40);
+        assert_eq!(offset_of!(NativeSortKey, index), 48);
+        assert_eq!(offset_of!(NativeSortKey, sequence), 56);
+
+        assert_eq!(size_of::<NativeShadowEmitParams>(), 40);
+        assert_eq!(
+            offset_of!(NativeShadowEmitParams, default_rendering_layer_mask),
+            20
+        );
+        assert_eq!(
+            offset_of!(NativeShadowEmitParams, rendering_layer_str_id),
+            24
+        );
+        assert_eq!(offset_of!(NativeShadowEmitParams, sequence_start), 32);
+
+        assert_eq!(size_of::<NativeVisibleEmitParams>(), 72);
+        assert_eq!(offset_of!(NativeVisibleEmitParams, distance_axis_mode), 27);
+        assert_eq!(offset_of!(NativeVisibleEmitParams, cam_pos), 32);
+        assert_eq!(offset_of!(NativeVisibleEmitParams, cam_axis), 44);
+        assert_eq!(
+            offset_of!(NativeVisibleEmitParams, default_rendering_layer_mask),
+            56
+        );
+        assert_eq!(offset_of!(NativeVisibleEmitParams, sequence_start), 64);
+
+        assert_eq!(size_of::<NativeEmitSegment>(), 88);
+        assert_eq!(offset_of!(NativeEmitSegment, first_material), 48);
+        assert_eq!(offset_of!(NativeEmitSegment, first_srp_key), 64);
+
+        assert_eq!(size_of::<NativeShadowEmitResult>(), 128);
+        assert_eq!(offset_of!(NativeShadowEmitResult, next_sequence), 48);
+        assert_eq!(offset_of!(NativeShadowEmitResult, stream_bytes_ptr), 56);
+    }
 }

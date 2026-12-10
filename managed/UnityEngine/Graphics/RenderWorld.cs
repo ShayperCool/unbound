@@ -224,8 +224,8 @@ namespace Unbound.Runtime
         internal ulong VariantKey;
         internal ulong HighKey;
         internal ulong StateMat;
-        internal uint ShaderIdKey;
         internal uint QueueKey;
+        internal uint ShaderIdKey;
         internal uint SubmeshOrIndexStart;
         internal int Submesh;
         internal uint SbIndexStart;
