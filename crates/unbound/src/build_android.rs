@@ -42,6 +42,7 @@ pub struct AndroidBuildArgs {
     pub aab: bool,
     pub run_build_callbacks: bool,
     pub no_build_callbacks: bool,
+    pub texture_compression: String,
     pub keystore: Option<PathBuf>,
     pub keystore_pass: Option<String>,
     pub key_alias: Option<String>,
@@ -499,6 +500,13 @@ struct PackManifest {
     preloaded_plugins: Vec<String>,
     assets: Vec<String>,
     asset_index: Vec<PackedAssetEntry>,
+    preloaded_assets: Vec<PackedPreloadedAsset>,
+}
+
+#[derive(Debug, Serialize)]
+struct PackedPreloadedAsset {
+    guid: String,
+    file_id: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -769,6 +777,27 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         bake_scripted_importer_assets(rt, &project.root, &unbound_assets, &mut asset_index)?;
     }
 
+    // 4a2. Import reachable `.fbx`/`.obj` models on host into compact `.umesh` blobs
+    //      (binary-encoded Unity documents + LZ4-compressed mesh geometry) so the Android player
+    //      renders 3D/skinned model meshes and loads embedded clips/avatars without shipping ufbx.
+    bake_android_models(
+        &project,
+        &unbound_assets,
+        &mut packed_assets,
+        &mut asset_index,
+    )?;
+
+    // 4a3. Compress eligible packed textures on host into GPU-ready `.utex` (ETC2 / ASTC 4×4)
+    //      blocks so the Android GPU uploads compressed textures directly (4×–8× smaller VRAM).
+    let tex_mode = AndroidTextureCompression::parse(&args.texture_compression)?;
+    compress_android_textures(
+        &project,
+        &unbound_assets,
+        &mut packed_assets,
+        &mut asset_index,
+        tex_mode,
+    )?;
+
     // 4b. Stage prebuilt Addressables bundles (`Library/com.unity.addressables/aa/Android` or
     //     `Assets/StreamingAssets/aa`) into `assets/unbound/assets/Assets/StreamingAssets/aa/`
     //     (so `Application.streamingAssetsPath + "/aa/settings.json"` resolves cleanly on Android)
@@ -812,6 +841,14 @@ pub fn build_android(args: &AndroidBuildArgs) -> Result<()> {
         preloaded_plugins: plugins.preloaded_native_libs.iter().cloned().collect(),
         assets: packed_assets,
         asset_index,
+        preloaded_assets: settings
+            .preloaded_assets
+            .iter()
+            .map(|(guid, file_id)| PackedPreloadedAsset {
+                guid: guid.to_string(),
+                file_id: *file_id,
+            })
+            .collect(),
     };
     fs::write(
         unbound_assets.join("manifest.json"),
@@ -2138,6 +2175,23 @@ fn pack_reachable_scenes_and_assets(
                     queue.push(p.clone());
                 }
             }
+        } else if asset_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("fbx") || e.eq_ignore_ascii_case("obj"))
+        {
+            let meta_path = PathBuf::from(format!("{}.meta", asset_path.display()));
+            if let Ok(meta_text) = fs::read_to_string(&meta_path) {
+                let mut sub_guids = BTreeSet::new();
+                collect_guids_from_yaml(&meta_text, &mut sub_guids);
+                for g in sub_guids {
+                    if let Some(p) = guid_map.get(&g)
+                        && !packed_set.contains(p)
+                    {
+                        queue.push(p.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -2155,6 +2209,413 @@ fn is_excluded_player_assembly(name: &str) -> bool {
         || lower == "unityeditor.testrunner"
         || lower.ends_with(".editor")
         || lower.starts_with("unityeditor")
+}
+
+/// Imports reachable `.fbx`/`.obj` models on the host into compact `.umesh` binary blobs
+/// (binary-encoded Unity documents + LZ4-compressed mesh JSON) cached by content hash under
+/// `LibraryUnbound/android-model-cache/`. Replaces the raw model files in `unbound_assets` so
+/// the Android runtime loads models cleanly without shipping `ufbx`.
+fn bake_android_models(
+    project: &Project,
+    unbound_assets: &Path,
+    packed_assets: &mut Vec<String>,
+    asset_index: &mut [PackedAssetEntry],
+) -> Result<()> {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use unbound_assets::Importer as _;
+
+    const ANDROID_UMESH_CACHE_VERSION: u32 = 1;
+
+    struct ModelJob {
+        index: usize,
+        guid: Guid,
+        unity_path: String,
+        old_pack_path: String,
+        source_path: PathBuf,
+    }
+
+    let mut jobs = Vec::new();
+    for (idx, entry) in asset_index.iter().enumerate() {
+        if entry.kind != "model" || entry.unity_path.starts_with("Assets/StreamingAssets/") {
+            continue;
+        }
+        let ext = Path::new(&entry.unity_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "fbx" | "obj") {
+            continue;
+        }
+        let Some(guid) = Guid::parse(&entry.guid) else {
+            continue;
+        };
+        let source_path = resolve_unity_source_path(project, &entry.unity_path);
+        if !source_path.is_file() {
+            continue;
+        }
+        jobs.push(ModelJob {
+            index: idx,
+            guid,
+            unity_path: entry.unity_path.clone(),
+            old_pack_path: entry.pack_path.clone(),
+            source_path,
+        });
+    }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let cache_dir = project.unbound_dir().join("android-model-cache");
+    fs::create_dir_all(&cache_dir)?;
+    let db = project.asset_db();
+    let project_version = project.version.to_string();
+    let db_fingerprint = {
+        let mut entries: Vec<(&str, String)> = db
+            .iter()
+            .filter(|a| !a.is_folder)
+            .map(|a| (a.path.as_str(), a.guid.to_string()))
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut h = blake3::Hasher::new();
+        for (p, g) in entries {
+            h.update(p.as_bytes());
+            h.update(b"\0");
+            h.update(g.as_bytes());
+            h.update(b"\0");
+        }
+        *h.finalize().as_bytes()
+    };
+    let importer = unbound_assets::ModelImporter::for_release(&project.version);
+    let cached_hits = AtomicUsize::new(0);
+
+    let results: Vec<Result<(usize, String, String, Vec<u8>)>> = jobs
+        .into_par_iter()
+        .map(|job| {
+            let source_bytes = fs::read(&job.source_path)
+                .with_context(|| format!("reading model {}", job.source_path.display()))?;
+            let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
+            let meta_bytes = fs::read(&meta_path).unwrap_or_default();
+
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&ANDROID_UMESH_CACHE_VERSION.to_le_bytes());
+            hasher.update(&unbound_assets::ModelImporter::VERSION.to_le_bytes());
+            hasher.update(&unbound_bundle::umesh::UMESH_FORMAT_VERSION.to_le_bytes());
+            hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+            hasher.update(project_version.as_bytes());
+            hasher.update(&db_fingerprint);
+            hasher.update(job.unity_path.as_bytes());
+            hasher.update(job.guid.to_string().as_bytes());
+            hasher.update(&source_bytes);
+            hasher.update(&meta_bytes);
+            let cache_file = cache_dir.join(format!("{}.umesh", hasher.finalize().to_hex()));
+
+            let umesh_bytes = if let Ok(hit) = fs::read(&cache_file)
+                && unbound_bundle::umesh::read_docs_blob(&hit).is_ok()
+            {
+                cached_hits.fetch_add(1, Ordering::Relaxed);
+                hit
+            } else {
+                let meta_val = std::str::from_utf8(&meta_bytes)
+                    .ok()
+                    .and_then(|s| unbound_yaml::parse_value(s).ok())
+                    .unwrap_or(unbound_yaml::Value::Null);
+                let imported = importer
+                    .import(&job.source_path, &source_bytes, &meta_val)
+                    .with_context(|| format!("importing model {}", job.unity_path))?;
+                let docs =
+                    unbound_runtime::models::documents(job.guid, &job.unity_path, &imported, &db);
+                let main_file_id = docs
+                    .iter()
+                    .find(|d| d.class_id == 1)
+                    .or_else(|| docs.first())
+                    .map(|d| d.file_id)
+                    .unwrap_or(919132149155446097);
+                let docs_blob = unbound_scene::encode_documents(&docs);
+                let mut mesh_jsons = Vec::with_capacity(imported.meshes.len());
+                for mesh in &imported.meshes {
+                    let mut j = unbound_runtime::models::mesh_json(mesh);
+                    j["readable"] = serde_json::Value::Bool(imported.settings.is_readable);
+                    mesh_jsons.push(serde_json::to_vec(&j)?);
+                }
+                let encoded = unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_jsons)?;
+                let tmp = PathBuf::from(format!(
+                    "{}.{}.{}.tmp",
+                    cache_file.display(),
+                    std::process::id(),
+                    job.index
+                ));
+                if fs::write(&tmp, &encoded).is_ok() {
+                    let _ = fs::rename(&tmp, &cache_file);
+                }
+                encoded
+            };
+            let new_pack_path = format!("{}.umesh", job.old_pack_path);
+            Ok((job.index, job.old_pack_path, new_pack_path, umesh_bytes))
+        })
+        .collect();
+
+    let mut replaced: BTreeMap<String, String> = BTreeMap::new();
+    let mut baked = 0usize;
+    for res in results {
+        match res {
+            Ok((idx, old_pack, new_pack, bytes)) => {
+                let old_file = unbound_assets.join(&old_pack);
+                let new_file = unbound_assets.join(&new_pack);
+                if let Some(parent) = new_file.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&new_file, &bytes)?;
+                let _ = fs::remove_file(&old_file);
+                asset_index[idx].pack_path = new_pack.clone();
+                replaced.insert(old_pack, new_pack);
+                baked += 1;
+            }
+            Err(err) => {
+                tracing::warn!("Android model bake skipped: {err:#}");
+            }
+        }
+    }
+    if !replaced.is_empty() {
+        for p in packed_assets.iter_mut() {
+            if let Some(new_p) = replaced.get(p) {
+                *p = new_p.clone();
+            }
+        }
+        packed_assets.sort();
+        packed_assets.dedup();
+    }
+    if baked > 0 {
+        println!(
+            "Baked {baked} model(s) into Android .umesh blobs ({} cached)",
+            cached_hits.load(Ordering::Relaxed)
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AndroidTextureCompression {
+    Etc2,
+    Astc4x4,
+    None,
+}
+
+impl AndroidTextureCompression {
+    fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "etc2" | "etc" => Ok(Self::Etc2),
+            "astc" | "astc4x4" | "astc_4x4" => Ok(Self::Astc4x4),
+            "none" | "off" | "rgba" => Ok(Self::None),
+            other => bail!(
+                "unsupported Android texture compression '{other}' (expected etc2, astc, or none)"
+            ),
+        }
+    }
+
+    fn cache_tag(self) -> &'static str {
+        match self {
+            Self::Etc2 => "etc2",
+            Self::Astc4x4 => "astc4x4",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Returns true if `<asset>.meta` explicitly disables texture compression or selects an
+/// uncompressed format on Android (or the default platform settings), delegating to the shared
+/// `TextureImporter` `.meta` parser in `unbound_assets::texture::TextureSettings`.
+fn texture_meta_requests_uncompressed(source_path: &Path) -> bool {
+    let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
+    let Ok(text) = fs::read_to_string(&meta_path) else {
+        return false;
+    };
+    let Ok(val) = unbound_yaml::parse_value(&text) else {
+        return false;
+    };
+    unbound_assets::texture::TextureSettings::read(&val, "Android").uncompressed
+}
+
+/// Host-compresses eligible packed Android textures (4×4-aligned, >= 16×16, non-StreamingAssets,
+/// not marked uncompressed in `.meta`) into `.utex` ETC2 or ASTC 4×4 containers cached by content
+/// hash under `LibraryUnbound/android-tex-cache/`.
+fn compress_android_textures(
+    project: &Project,
+    unbound_assets: &Path,
+    packed_assets: &mut Vec<String>,
+    asset_index: &mut [PackedAssetEntry],
+    mode: AndroidTextureCompression,
+) -> Result<()> {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexFormat};
+
+    if mode == AndroidTextureCompression::None {
+        return Ok(());
+    }
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 1;
+
+    struct TexJob {
+        index: usize,
+        old_pack_path: String,
+        source_path: PathBuf,
+        srgb: bool,
+    }
+
+    let mut jobs = Vec::new();
+    for (idx, entry) in asset_index.iter().enumerate() {
+        if entry.kind != "texture" || entry.unity_path.starts_with("Assets/StreamingAssets/") {
+            continue;
+        }
+        let ext = Path::new(&entry.unity_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif") {
+            continue;
+        }
+        let source_path = resolve_unity_source_path(project, &entry.unity_path);
+        if !source_path.is_file() || texture_meta_requests_uncompressed(&source_path) {
+            continue;
+        }
+        let srgb = entry.texture.as_ref().map(|t| t.srgb).unwrap_or(true);
+        jobs.push(TexJob {
+            index: idx,
+            old_pack_path: entry.pack_path.clone(),
+            source_path,
+            srgb,
+        });
+    }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let cache_dir = project.unbound_dir().join("android-tex-cache");
+    fs::create_dir_all(&cache_dir)?;
+    let cached_hits = AtomicUsize::new(0);
+    let total_rgba_bytes = AtomicUsize::new(0);
+    let total_compressed_bytes = AtomicUsize::new(0);
+
+    let results: Vec<Option<(usize, String, String, Vec<u8>)>> = jobs
+        .into_par_iter()
+        .map(|job| {
+            let source_bytes = fs::read(&job.source_path).ok()?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&ANDROID_UTEX_CACHE_VERSION.to_le_bytes());
+            hasher.update(&UTEX_FORMAT_VERSION.to_le_bytes());
+            hasher.update(mode.cache_tag().as_bytes());
+            hasher.update(&[u8::from(job.srgb)]);
+            hasher.update(&source_bytes);
+            let cache_file = cache_dir.join(format!("{}.utex", hasher.finalize().to_hex()));
+
+            let utex_bytes = if let Ok(hit) = fs::read(&cache_file)
+                && unbound_bundle::utex::is_utex(&hit)
+                && let Ok(parsed) = unbound_bundle::utex::decode(&hit)
+            {
+                cached_hits.fetch_add(1, Ordering::Relaxed);
+                total_rgba_bytes.fetch_add(
+                    (parsed.width as usize) * (parsed.height as usize) * 4,
+                    Ordering::Relaxed,
+                );
+                total_compressed_bytes.fetch_add(parsed.blocks.len(), Ordering::Relaxed);
+                hit
+            } else {
+                let decoded = unbound_assets::image_io::decode(&source_bytes).ok()?;
+                let (w, h) = (decoded.width, decoded.height);
+                // wgpu block-compressed textures require dimensions to be multiples of 4×4 blocks;
+                // skip tiny or non-4×4-aligned textures so UV coordinates stay pixel-exact.
+                if w < 16 || h < 16 || w % 4 != 0 || h % 4 != 0 {
+                    return None;
+                }
+                let opaque = decoded.jpeg || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
+                let (fmt, blocks) = match mode {
+                    AndroidTextureCompression::Etc2 => {
+                        if opaque {
+                            (
+                                UtexFormat::Etc2Rgb8,
+                                unbound_assets::texture::compress_etc2_rgb8(&decoded.rgba, w, h),
+                            )
+                        } else {
+                            (
+                                UtexFormat::Etc2Rgba8,
+                                unbound_assets::texture::compress_etc2_rgba8(&decoded.rgba, w, h),
+                            )
+                        }
+                    }
+                    AndroidTextureCompression::Astc4x4 => (
+                        UtexFormat::Astc4x4,
+                        unbound_assets::texture::compress_astc_4x4(&decoded.rgba, w, h),
+                    ),
+                    AndroidTextureCompression::None => return None,
+                };
+                total_rgba_bytes.fetch_add((w as usize) * (h as usize) * 4, Ordering::Relaxed);
+                total_compressed_bytes.fetch_add(blocks.len(), Ordering::Relaxed);
+                let encoded = unbound_bundle::utex::encode(fmt, job.srgb, w, h, &blocks).ok()?;
+                let tmp = PathBuf::from(format!(
+                    "{}.{}.{}.tmp",
+                    cache_file.display(),
+                    std::process::id(),
+                    job.index
+                ));
+                if fs::write(&tmp, &encoded).is_ok() {
+                    let _ = fs::rename(&tmp, &cache_file);
+                }
+                encoded
+            };
+            let new_pack_path = format!("{}.utex", job.old_pack_path);
+            Some((job.index, job.old_pack_path, new_pack_path, utex_bytes))
+        })
+        .collect();
+
+    let mut replaced: BTreeMap<String, String> = BTreeMap::new();
+    let mut compressed_count = 0usize;
+    for res in results.into_iter().flatten() {
+        let (idx, old_pack, new_pack, bytes) = res;
+        let old_file = unbound_assets.join(&old_pack);
+        let new_file = unbound_assets.join(&new_pack);
+        if let Some(parent) = new_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&new_file, &bytes)?;
+        let _ = fs::remove_file(&old_file);
+        asset_index[idx].pack_path = new_pack.clone();
+        replaced.insert(old_pack, new_pack);
+        compressed_count += 1;
+    }
+    if !replaced.is_empty() {
+        for p in packed_assets.iter_mut() {
+            if let Some(new_p) = replaced.get(p) {
+                *p = new_p.clone();
+            }
+        }
+        packed_assets.sort();
+        packed_assets.dedup();
+    }
+    if compressed_count > 0 {
+        let rgba_mb = total_rgba_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let gpu_mb = total_compressed_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        println!(
+            "Compressed {compressed_count} Android texture(s) to {} ({:.1} MB GPU vs {:.1} MB RGBA8, {} cached)",
+            mode.cache_tag(),
+            gpu_mb,
+            rgba_mb,
+            cached_hits.load(Ordering::Relaxed),
+        );
+    }
+    Ok(())
+}
+
+/// Resolves a Unity asset path (`Assets/...` or `Packages/<name>/...`) to its source file on disk.
+fn resolve_unity_source_path(project: &Project, unity_path: &str) -> PathBuf {
+    if let Some(rest) = unity_path.strip_prefix("Packages/")
+        && let Some((pkg_name, rel)) = rest.split_once('/')
+        && let Some(pkg) = project.packages.iter().find(|p| p.name == pkg_name)
+    {
+        return pkg.root.join(rel);
+    }
+    project.root.join(unity_path)
 }
 
 /// Stages prebuilt Addressables data (`Library/com.unity.addressables/aa/Android`,
@@ -3163,6 +3624,40 @@ mod tests {
                 .is_file()
         );
         assert!(packed_assets.contains(&"assets/Assets/StreamingAssets/aa/settings.json".into()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn texture_meta_uncompressed_reads_real_unity_platform_settings() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound_android_tex_meta_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p_default_uncompressed = dir.join("a.png");
+        fs::write(
+            format!("{}.meta", p_default_uncompressed.display()),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000001\nTextureImporter:\n  serializedVersion: 12\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    textureCompression: 0\n",
+        )
+        .unwrap();
+        assert!(texture_meta_requests_uncompressed(&p_default_uncompressed));
+
+        let p_android_rgba32 = dir.join("b.png");
+        fs::write(
+            format!("{}.meta", p_android_rgba32.display()),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000002\nTextureImporter:\n  serializedVersion: 12\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    textureCompression: 1\n  - serializedVersion: 3\n    buildTarget: Android\n    overridden: 1\n    textureFormat: 4\n    textureCompression: 1\n",
+        )
+        .unwrap();
+        assert!(texture_meta_requests_uncompressed(&p_android_rgba32));
+
+        let p_android_compressed = dir.join("c.png");
+        fs::write(
+            format!("{}.meta", p_android_compressed.display()),
+            "fileFormatVersion: 2\nguid: 00000000000000000000000000000003\nTextureImporter:\n  serializedVersion: 12\n  platformSettings:\n  - serializedVersion: 3\n    buildTarget: DefaultTexturePlatform\n    textureCompression: 1\n  - serializedVersion: 3\n    buildTarget: Android\n    overridden: 1\n    textureFormat: 47\n    textureCompression: 1\n",
+        )
+        .unwrap();
+        assert!(!texture_meta_requests_uncompressed(&p_android_compressed));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
