@@ -62,148 +62,115 @@ namespace Unbound.Runtime
             int nextSub = stripped.IndexOf("SubShader", 9, StringComparison.OrdinalIgnoreCase);
             if (nextSub > 0) stripped = stripped.Substring(0, nextSub);
 
-            var lines = stripped.Split(new[] { '\r', '\n', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            // Tokenize with braces isolated so single-line commands like
+            // `SubShader { Blend Off Lighting Off Cull Off Pass {} }` parse accurately.
+            var tokens = stripped
+                .Replace("{", " { ")
+                .Replace("}", " } ")
+                .Replace(",", " ")
+                .Replace(";", " ")
+                .Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+
             bool inStencil = false;
             int stencilDepth = 0;
-            for (int i = 0; i < lines.Length; i++)
+            for (int i = 0; i < tokens.Length; i++)
             {
-                string line = lines[i].Trim();
-                if (line.Length == 0) continue;
-
+                string tok = tokens[i];
                 if (inStencil)
                 {
-                    if (line.Contains('{')) stencilDepth++;
-                    ParseStencilLine(line, ref st);
-                    if (line.Contains('}'))
+                    if (tok == "{") { stencilDepth++; continue; }
+                    if (tok == "}")
                     {
                         stencilDepth--;
                         if (stencilDepth <= 0) inStencil = false;
+                        continue;
+                    }
+                    if (i + 1 < tokens.Length)
+                    {
+                        string val = tokens[i + 1];
+                        if (tok.Equals("Ref", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (val.StartsWith("[", StringComparison.Ordinal)) st.StencilRefFromProp = true;
+                            else if (byte.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte r)) st.StencilRef = r;
+                            i++;
+                        }
+                        else if (tok.Equals("Comp", StringComparison.OrdinalIgnoreCase) || tok.Equals("CompFront", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (val.StartsWith("[", StringComparison.Ordinal)) st.StencilCompFromProp = true;
+                            else st.StencilComp = ParseCompareFunction(val);
+                            i++;
+                        }
+                        else if (tok.Equals("Pass", StringComparison.OrdinalIgnoreCase) || tok.Equals("PassFront", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (val.StartsWith("[", StringComparison.Ordinal)) st.StencilOpFromProp = true;
+                            else st.StencilOp = ParseStencilOp(val);
+                            i++;
+                        }
                     }
                     continue;
                 }
 
-                if (line.StartsWith("Stencil", StringComparison.OrdinalIgnoreCase)
-                    && (line.Length == 7 || !char.IsLetterOrDigit(line[7])))
+                if (tok.Equals("Stencil", StringComparison.OrdinalIgnoreCase))
                 {
                     st.HasStencil = true;
                     inStencil = true;
-                    stencilDepth = line.Contains('{') ? 1 : 0;
-                    if (line.Contains('}'))
-                    {
-                        ParseStencilLine(line, ref st);
-                        inStencil = false;
-                    }
-                    continue;
+                    stencilDepth = 0;
                 }
-
-                if (line.StartsWith("ZWrite", StringComparison.OrdinalIgnoreCase)
-                    && line.Length > 6 && char.IsWhiteSpace(line[6]))
+                else if (tok.Equals("ZWrite", StringComparison.OrdinalIgnoreCase) && i + 1 < tokens.Length)
                 {
-                    string arg = FirstToken(line, 6);
+                    string arg = tokens[++i];
                     st.HasZWrite = true;
                     if (arg.StartsWith("[", StringComparison.Ordinal)) st.ZWriteFromProp = true;
                     else st.ZWrite = arg.Equals("On", StringComparison.OrdinalIgnoreCase) || arg == "1";
                 }
-                else if (line.StartsWith("ZTest", StringComparison.OrdinalIgnoreCase)
-                    && line.Length > 5 && char.IsWhiteSpace(line[5]))
+                else if (tok.Equals("ZTest", StringComparison.OrdinalIgnoreCase) && i + 1 < tokens.Length)
                 {
-                    string arg = FirstToken(line, 5);
+                    string arg = tokens[++i];
                     if (arg.StartsWith("[", StringComparison.Ordinal)) st.ZTestFromProp = true;
                     else st.ZTest = ParseCompareFunction(arg);
                 }
-                else if (line.StartsWith("ColorMask", StringComparison.OrdinalIgnoreCase)
-                    && line.Length > 9 && char.IsWhiteSpace(line[9]))
+                else if (tok.Equals("ColorMask", StringComparison.OrdinalIgnoreCase) && i + 1 < tokens.Length)
                 {
-                    string arg = FirstToken(line, 9);
+                    string arg = tokens[++i];
                     if (arg.StartsWith("[", StringComparison.Ordinal)) st.ColorMaskFromProp = true;
                     else st.ColorMaskZero = arg == "0";
                 }
-                else if (line.StartsWith("Lighting", StringComparison.OrdinalIgnoreCase)
-                    && line.Length > 8 && char.IsWhiteSpace(line[8]))
+                else if (tok.Equals("Lighting", StringComparison.OrdinalIgnoreCase) && i + 1 < tokens.Length)
                 {
-                    string arg = FirstToken(line, 8);
+                    string arg = tokens[++i];
                     if (arg.Equals("Off", StringComparison.OrdinalIgnoreCase)) st.LightingOff = true;
                 }
-                else if (line.StartsWith("Blend", StringComparison.OrdinalIgnoreCase)
-                    && line.Length > 5 && char.IsWhiteSpace(line[5]))
+                else if (tok.Equals("Blend", StringComparison.OrdinalIgnoreCase) && i + 1 < tokens.Length)
                 {
-                    ParseBlendLine(line.Substring(5).Trim(), ref st);
+                    st.HasBlend = true;
+                    string src = tokens[++i];
+                    if (src.Equals("Off", StringComparison.OrdinalIgnoreCase))
+                    {
+                        st.BlendMode = 1; // Opaque
+                    }
+                    else if (i + 1 < tokens.Length)
+                    {
+                        string dst = tokens[++i];
+                        if (src.StartsWith("[", StringComparison.Ordinal) || dst.StartsWith("[", StringComparison.Ordinal))
+                            st.BlendFromProps = true;
+                        else if (src.Equals("One", StringComparison.OrdinalIgnoreCase) && dst.Equals("OneMinusSrcAlpha", StringComparison.OrdinalIgnoreCase))
+                            st.BlendMode = 2; // PremulAlpha
+                        else if (src.Equals("SrcAlpha", StringComparison.OrdinalIgnoreCase) && dst.Equals("One", StringComparison.OrdinalIgnoreCase))
+                            st.BlendMode = 3; // Additive
+                        else if (src.Equals("One", StringComparison.OrdinalIgnoreCase) && dst.Equals("One", StringComparison.OrdinalIgnoreCase))
+                            st.BlendMode = 4; // PremulAdditive
+                        else if (src.Equals("DstColor", StringComparison.OrdinalIgnoreCase) && dst.Equals("Zero", StringComparison.OrdinalIgnoreCase))
+                            st.BlendMode = 5; // Multiply
+                        else if (src.Equals("OneMinusDstColor", StringComparison.OrdinalIgnoreCase) && dst.Equals("One", StringComparison.OrdinalIgnoreCase))
+                            st.BlendMode = 6; // Screen
+                        else if (src.Equals("One", StringComparison.OrdinalIgnoreCase) && dst.Equals("Zero", StringComparison.OrdinalIgnoreCase))
+                            st.BlendMode = 1; // Opaque
+                        else
+                            st.BlendMode = 0; // AlphaBlend
+                    }
                 }
             }
             return st;
-        }
-
-        static string FirstToken(string line, int start)
-        {
-            int i = start;
-            while (i < line.Length && char.IsWhiteSpace(line[i])) i++;
-            int j = i;
-            while (j < line.Length && !char.IsWhiteSpace(line[j]) && line[j] != '{' && line[j] != '}') j++;
-            return j > i ? line.Substring(i, j - i) : "";
-        }
-
-        static void ParseBlendLine(string rest, ref ShaderPassState st)
-        {
-            var parts = rest.Split(new[] { ' ', '\t', ',' }, StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length == 0) return;
-            st.HasBlend = true;
-            if (parts[0].Equals("Off", StringComparison.OrdinalIgnoreCase))
-            {
-                st.BlendMode = 1; // Opaque
-                return;
-            }
-            if (parts.Length >= 2)
-            {
-                if (parts[0].StartsWith("[", StringComparison.Ordinal) || parts[1].StartsWith("[", StringComparison.Ordinal))
-                {
-                    st.BlendFromProps = true;
-                    return;
-                }
-                string src = parts[0];
-                string dst = parts[1];
-                if (src.Equals("One", StringComparison.OrdinalIgnoreCase) && dst.Equals("OneMinusSrcAlpha", StringComparison.OrdinalIgnoreCase))
-                    st.BlendMode = 2; // PremulAlpha
-                else if (src.Equals("SrcAlpha", StringComparison.OrdinalIgnoreCase) && dst.Equals("One", StringComparison.OrdinalIgnoreCase))
-                    st.BlendMode = 3; // Additive
-                else if (src.Equals("One", StringComparison.OrdinalIgnoreCase) && dst.Equals("One", StringComparison.OrdinalIgnoreCase))
-                    st.BlendMode = 4; // PremulAdditive
-                else if (src.Equals("DstColor", StringComparison.OrdinalIgnoreCase) && dst.Equals("Zero", StringComparison.OrdinalIgnoreCase))
-                    st.BlendMode = 5; // Multiply
-                else if (src.Equals("OneMinusDstColor", StringComparison.OrdinalIgnoreCase) && dst.Equals("One", StringComparison.OrdinalIgnoreCase))
-                    st.BlendMode = 6; // Screen
-                else if (src.Equals("One", StringComparison.OrdinalIgnoreCase) && dst.Equals("Zero", StringComparison.OrdinalIgnoreCase))
-                    st.BlendMode = 1; // Opaque
-                else
-                    st.BlendMode = 0; // AlphaBlend
-            }
-        }
-
-        static void ParseStencilLine(string line, ref ShaderPassState st)
-        {
-            var tokens = line.Replace("{", " ").Replace("}", " ").Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-            for (int i = 0; i + 1 < tokens.Length; i++)
-            {
-                string key = tokens[i];
-                string val = tokens[i + 1];
-                if (key.Equals("Ref", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (val.StartsWith("[", StringComparison.Ordinal)) st.StencilRefFromProp = true;
-                    else if (byte.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out byte r)) st.StencilRef = r;
-                    i++;
-                }
-                else if (key.Equals("Comp", StringComparison.OrdinalIgnoreCase) || key.Equals("CompFront", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (val.StartsWith("[", StringComparison.Ordinal)) st.StencilCompFromProp = true;
-                    else st.StencilComp = ParseCompareFunction(val);
-                    i++;
-                }
-                else if (key.Equals("Pass", StringComparison.OrdinalIgnoreCase) || key.Equals("PassFront", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (val.StartsWith("[", StringComparison.Ordinal)) st.StencilOpFromProp = true;
-                    else st.StencilOp = ParseStencilOp(val);
-                    i++;
-                }
-            }
         }
 
         static byte ParseCompareFunction(string name)

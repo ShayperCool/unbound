@@ -191,13 +191,25 @@ const DEFAULT_DSP_BUFFER_SIZE: u32 = 1024;
 const MAX_ONE_SHOTS_PER_SOURCE: usize = 16;
 const OUTPUT_RING_FRAMES: usize = 4096;
 
+const INV_I16_SCALE: f32 = 1.0 / 32767.0;
+
+#[inline]
+fn f32_to_i16(s: f32) -> i16 {
+    (s.clamp(-1.0, 1.0) * 32767.0).round() as i16
+}
+
+#[inline]
+fn i16_to_f32(s: i16) -> f32 {
+    f32::from(s) * INV_I16_SCALE
+}
+
 #[derive(Debug, Clone)]
 struct ClipData {
     frames: usize,
     channels: usize,
     frequency: u32,
-    /// Interleaved float samples (`frames * channels`).
-    samples: Vec<f32>,
+    /// Interleaved 16-bit PCM samples (`frames * channels`, half the RAM of f32).
+    samples: Vec<i16>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -576,9 +588,13 @@ fn mix_clip_voice(
             };
             let base0 = idx0 * ch;
             let base1 = idx1 * ch;
-            let sl = samples[base0] + (samples[base1] - samples[base0]) * frac;
+            let l0 = i16_to_f32(samples[base0]);
+            let l1 = i16_to_f32(samples[base1]);
+            let sl = l0 + (l1 - l0) * frac;
             let sr = if ch >= 2 {
-                samples[base0 + 1] + (samples[base1 + 1] - samples[base0 + 1]) * frac
+                let r0 = i16_to_f32(samples[base0 + 1]);
+                let r1 = i16_to_f32(samples[base1 + 1]);
+                r0 + (r1 - r0) * frac
             } else {
                 sl
             };
@@ -827,7 +843,7 @@ mod aaudio {
 
     const AAUDIO_OK: AAudioResult = 0;
     const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
-    const AAUDIO_SHARING_MODE_SHARED: i32 = 0;
+    const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
     const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
     const AAUDIO_USAGE_GAME: i32 = 14;
@@ -1076,8 +1092,8 @@ fn decode_with_symphonia(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<ClipD
         .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
         .map_err(|e| anyhow!("creating audio decoder: {e}"))?;
 
-    let mut samples = Vec::new();
-    let mut chunk = Vec::new();
+    let mut samples: Vec<i16> = Vec::new();
+    let mut chunk: Vec<f32> = Vec::new();
     loop {
         let packet = match format.next_packet() {
             Ok(Some(p)) => p,
@@ -1105,7 +1121,10 @@ fn decode_with_symphonia(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<ClipD
         channels.get_or_insert(spec.channels().count());
         sample_rate.get_or_insert(spec.rate());
         decoded.copy_to_vec_interleaved(&mut chunk);
-        samples.extend_from_slice(&chunk);
+        samples.reserve(chunk.len());
+        for &s in &chunk {
+            samples.push(f32_to_i16(s));
+        }
     }
     let (Some(channels), Some(sample_rate)) = (channels, sample_rate) else {
         bail!("decoded audio clip missing channels or sample rate");
@@ -1150,8 +1169,9 @@ fn decode_bundle_clip(key: &str) -> Result<ClipData> {
     let fsb_bytes = crate::bundles::read_stream_slice(bundle_id, stream_name, offset, size)?;
     let decoded = unbound_bundle::fsb5::decode(&fsb_bytes, subsound)
         .with_context(|| format!("decoding FSB5 clip from {stream_name}@{offset}+{size}"))?;
+    let samples: Vec<i16> = decoded.samples.into_iter().map(f32_to_i16).collect();
     let frames = if decoded.channels > 0 {
-        decoded.samples.len() / decoded.channels
+        samples.len() / decoded.channels
     } else {
         0
     };
@@ -1159,7 +1179,7 @@ fn decode_bundle_clip(key: &str) -> Result<ClipData> {
         frames,
         channels: decoded.channels,
         frequency: decoded.rate,
-        samples: decoded.samples,
+        samples,
     })
 }
 
@@ -1368,7 +1388,7 @@ pub unsafe extern "C" fn unbound_android_audio_create_clip(
         frames: f,
         channels: c,
         frequency: frequency as u32,
-        samples: vec![0.0; f.saturating_mul(c)],
+        samples: vec![0i16; f.saturating_mul(c)],
     };
     if let Ok(mut m) = engine().mixer.lock() {
         m.clips.insert(handle, Arc::new(clip));
@@ -1402,11 +1422,11 @@ pub unsafe extern "C" fn unbound_android_audio_clip_data(
     if write != 0 {
         let clip = Arc::make_mut(clip_arc);
         for (i, &v) in slice.iter().enumerate() {
-            clip.samples[(start + i) % total] = v;
+            clip.samples[(start + i) % total] = f32_to_i16(v);
         }
     } else {
         for (i, out) in slice.iter_mut().enumerate() {
-            *out = clip_arc.samples[(start + i) % total];
+            *out = i16_to_f32(clip_arc.samples[(start + i) % total]);
         }
     }
     1
@@ -1745,13 +1765,13 @@ mod tests {
             frames: 4,
             channels: 1,
             frequency: 48_000,
-            samples: vec![0.5, 0.5, 0.5, 0.5],
+            samples: vec![f32_to_i16(0.5); 4],
         });
         let clip_b = Arc::new(ClipData {
             frames: 2,
             channels: 1,
             frequency: 48_000,
-            samples: vec![0.25, 0.25],
+            samples: vec![f32_to_i16(0.25); 2],
         });
         mixer.clips.insert(1, clip_a);
         mixer.clips.insert(2, clip_b);
@@ -1776,12 +1796,12 @@ mod tests {
         mixer.render_interleaved(&mut out, 2, &dsp);
 
         // First 2 frames: main (0.5) + one-shot (0.25) = 0.75 on both L and R.
-        assert!((out[0] - 0.75).abs() < 1e-5);
-        assert!((out[1] - 0.75).abs() < 1e-5);
-        assert!((out[2] - 0.75).abs() < 1e-5);
+        assert!((out[0] - 0.75).abs() < 1e-3);
+        assert!((out[1] - 0.75).abs() < 1e-3);
+        assert!((out[2] - 0.75).abs() < 1e-3);
         // Frames 2..8: one-shot ended, looping main voice continues at 0.5.
-        assert!((out[4] - 0.5).abs() < 1e-5);
-        assert!((out[14] - 0.5).abs() < 1e-5);
+        assert!((out[4] - 0.5).abs() < 1e-3);
+        assert!((out[14] - 0.5).abs() < 1e-3);
         assert_eq!(dsp.load(Ordering::Relaxed), 8);
         assert_eq!(mixer.sources[&10].one_shot_count, 0);
         assert_eq!(mixer.sources[&10].main_state, voice_state::PLAYING);
@@ -1797,7 +1817,7 @@ mod tests {
                 frames: 8,
                 channels: 1,
                 frequency: 48_000,
-                samples: vec![0.4; 8],
+                samples: vec![f32_to_i16(0.4); 8],
             }),
         );
         let mut s1 = SourceEntry::default();
@@ -1813,7 +1833,7 @@ mod tests {
         // Now mark IGNORE_LISTENER_PAUSE: voice plays while listener is paused.
         mixer.sources.get_mut(&1).unwrap().params.flags = source_flags::IGNORE_LISTENER_PAUSE;
         mixer.render_interleaved(&mut out, 2, &dsp);
-        assert!((out[0] - 0.4).abs() < 1e-5);
+        assert!((out[0] - 0.4).abs() < 1e-3);
     }
 
     #[test]
@@ -1841,7 +1861,7 @@ mod tests {
         assert_eq!(decoded.channels, 1);
         assert_eq!(decoded.frequency, 44100);
         assert_eq!(decoded.frames, 4);
-        assert!((decoded.samples[1] - 0.5).abs() < 1e-3);
-        assert!((decoded.samples[2] + 0.5).abs() < 1e-3);
+        assert!((i16_to_f32(decoded.samples[1]) - 0.5).abs() < 1e-3);
+        assert!((i16_to_f32(decoded.samples[2]) + 0.5).abs() < 1e-3);
     }
 }

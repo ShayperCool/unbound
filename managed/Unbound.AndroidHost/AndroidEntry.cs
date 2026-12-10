@@ -44,6 +44,14 @@ internal sealed class AndroidBootConfig
     public int ColorSpace { get; set; }
     public int TransparencySortMode { get; set; }
     public float[] TransparencySortAxis { get; set; } = new[] { 0f, 0f, 1f };
+    public Dictionary<string, Dictionary<string, AndroidBuiltinEntry>> Builtins { get; set; } = new();
+}
+
+internal sealed class AndroidBuiltinEntry
+{
+    public int Class { get; set; }
+    public string Name { get; set; } = "";
+    public string Path { get; set; } = "";
 }
 
 internal sealed class AndroidSortingLayerEntry
@@ -138,18 +146,17 @@ public static unsafe class AndroidEntry
     static uint[] s_IndexScratch = new uint[512];
     static readonly byte[] s_EmptyKeys = new byte[64];
     static readonly List<Camera> s_CameraScratch = new(8);
+    static Camera[] s_CameraArrayScratch = new Camera[8];
     static readonly List<Canvas> s_CanvasScratch = new(16);
     static readonly List<Renderer> s_ActiveRenderers = new(128);
     static readonly List<AndroidDrawEntry> s_OpaqueDraws = new(64);
     static readonly List<AndroidDrawEntry> s_TransparentDraws = new(256);
-    static readonly List<Mesh> s_BakedMeshPool = new(32);
-    static int s_BakedMeshUsed;
-    static readonly List<SortGroupLevel[]> s_GroupChainPool = new(32);
     static readonly List<SortingGroup> s_GroupWalkScratch = new(8);
     static readonly Dictionary<int, ActiveTouch> s_ActiveTouches = new(10);
     static readonly List<int> s_TouchRemoveScratch = new(10);
     static readonly Touch[] s_TouchOutScratch = new Touch[16];
     static readonly AndroidTouchEvent[] s_RawTouchScratch = new AndroidTouchEvent[32];
+    static readonly Comparison<Camera> s_CompareCameras = CompareCameras;
     static readonly Comparison<AndroidDrawEntry> s_CompareOpaque = CompareOpaqueDraws;
     static readonly Comparison<AndroidDrawEntry> s_CompareTransparent = CompareTransparentDraws;
     static readonly Comparison<Canvas> s_CompareCanvases = CompareCanvases;
@@ -172,7 +179,8 @@ public static unsafe class AndroidEntry
     {
         MeshSubmesh,
         Sprite,
-        BakedMesh,
+        ParticleGeometry,
+        LineStrip,
         Canvas,
     }
 
@@ -188,6 +196,8 @@ public static unsafe class AndroidEntry
     {
         public DrawEntryKind Kind;
         public Mesh? Mesh;
+        public ParticleSystemRenderer.Geometry? ParticleGeom;
+        public LineStrip? Strip;
         public int Submesh;
         public SpriteRenderer? Sprite;
         public Canvas? Canvas;
@@ -590,7 +600,7 @@ public static unsafe class AndroidEntry
 
             Screen.SetInitialSize(Math.Max(cfg.ScreenWidth, 1), Math.Max(cfg.ScreenHeight, 1));
             SeedDefaultInputAxes();
-            SeedBuiltinResources();
+            SeedBuiltinResources(cfg.Builtins);
 
             ProjectInfo.BuildScenes.Clear();
             foreach (var s in cfg.BuildScenes)
@@ -1027,67 +1037,73 @@ public static unsafe class AndroidEntry
         });
     }
 
-    static void SeedBuiltinResources()
+    static void SeedBuiltinResources(Dictionary<string, Dictionary<string, AndroidBuiltinEntry>> builtins)
     {
         const int meshClassId = 43;
         const int shaderClassId = 48;
-        BuiltinObjects.DefaultClasses[10202] = meshClassId;
-        BuiltinObjects.DefaultClasses[10206] = meshClassId;
-        BuiltinObjects.DefaultClasses[10207] = meshClassId;
-        BuiltinObjects.DefaultClasses[10208] = meshClassId;
-        BuiltinObjects.DefaultClasses[10209] = meshClassId;
-        BuiltinObjects.DefaultClasses[10210] = meshClassId;
-        BuiltinResources.DefaultPaths[("Cube.fbx", meshClassId)] = 10202;
-        BuiltinResources.DefaultPaths[("Cylinder.fbx", meshClassId)] = 10206;
-        BuiltinResources.DefaultPaths[("Sphere.fbx", meshClassId)] = 10207;
-        BuiltinResources.DefaultPaths[("Capsule.fbx", meshClassId)] = 10208;
-        BuiltinResources.DefaultPaths[("Plane.fbx", meshClassId)] = 10209;
-        BuiltinResources.DefaultPaths[("Quad.fbx", meshClassId)] = 10210;
-
-        // Standard Unity built-in uGUI sprites & materials in unity_builtin_extra.
-        const int spriteClassId = 213;
         const int materialClassId = 21;
-        foreach (long spriteId in new long[] { 10901, 10905, 10907, 10911, 10913, 10915, 10917 })
-            BuiltinObjects.ExtraClasses[spriteId] = spriteClassId;
-        BuiltinObjects.ExtraClasses[10754] = materialClassId; // Sprites-Default
-        BuiltinObjects.ExtraClasses[10758] = materialClassId; // Sprites-Mask
-        BuiltinObjects.ExtraClasses[10303] = materialClassId; // Default-Material
+        const int spriteClassId = 213;
 
-        // Canonical unity_builtin_extra shader fileIDs so materials serialized against built-in
-        // shaders (e.g. fileID 10770 = UI/Default, 10753 = Sprites/Default, 46 = Standard) resolve
-        // to the exact built-in shader name and render queue.
-        var canonicalShaders = new (long FileId, string Name)[]
+        // Load the full release-profile built-in resource tables (`unity_builtin_extra` and
+        // `unity default resources`) matching desktop `Unbound.Host` so every built-in shader,
+        // material (`10754` = `Sprites-Default`, `10720` = `Mobile/Particles/Additive`, etc.),
+        // mesh, and uGUI sprite resolves with its exact name and class ID.
+        if (builtins != null && builtins.Count > 0)
         {
-            (46, "Standard"),
-            (10753, "Sprites/Default"),
-            (10757, "Sprites/Mask"),
-            (10770, "UI/Default"),
-            (10771, "UI/DefaultETC1"),
-            (10772, "UI/Default Font"),
-            (200, "Particles/Standard Unlit"),
-            (201, "Particles/Standard Surface"),
-            (10700, "Unlit/Color"),
-            (10701, "Unlit/Texture"),
-            (10702, "Unlit/Transparent"),
-            (10703, "Unlit/Transparent Cutout"),
-            (10704, "Mobile/Particles/Alpha Blended"),
-            (10705, "Mobile/Particles/Additive"),
-            (10706, "Legacy Shaders/Particles/Alpha Blended"),
-            (10707, "Legacy Shaders/Particles/Additive"),
-            (10708, "Legacy Shaders/Transparent/Diffuse"),
-            (10709, "TextMeshPro/Mobile/Distance Field"),
-            (10710, "TextMeshPro/Distance Field"),
-            (10711, "TextMeshPro/Sprite"),
-            (10712, "Spine/Skeleton"),
-            (10713, "Spine/SkeletonGraphic"),
-            (10714, "Hidden/InternalErrorShader"),
-        };
-        for (int i = 0; i < canonicalShaders.Length; i++)
+            foreach (var (kind, table) in builtins)
+            {
+                var names = kind == "extra" ? BuiltinShaders.ExtraNames : BuiltinShaders.DefaultNames;
+                var classes = kind == "extra" ? BuiltinObjects.ExtraClasses : BuiltinObjects.DefaultClasses;
+                var paths = kind == "extra" ? BuiltinResources.ExtraPaths : BuiltinResources.DefaultPaths;
+                foreach (var (idStr, entry) in table)
+                {
+                    if (!long.TryParse(idStr, out var fileId)) continue;
+                    names[fileId] = entry.Name;
+                    classes[fileId] = entry.Class;
+                    if (entry.Path.Length > 0) paths[(entry.Path, entry.Class)] = fileId;
+                }
+            }
+        }
+        else
         {
-            var (fid, sname) = canonicalShaders[i];
-            BuiltinShaders.ExtraNames[fid] = sname;
-            BuiltinObjects.ExtraClasses[fid] = shaderClassId;
-            Shader.Register(BuiltinShaders.Internal(sname));
+            BuiltinObjects.DefaultClasses[10202] = meshClassId;
+            BuiltinObjects.DefaultClasses[10206] = meshClassId;
+            BuiltinObjects.DefaultClasses[10207] = meshClassId;
+            BuiltinObjects.DefaultClasses[10208] = meshClassId;
+            BuiltinObjects.DefaultClasses[10209] = meshClassId;
+            BuiltinObjects.DefaultClasses[10210] = meshClassId;
+            BuiltinResources.DefaultPaths[("Cube.fbx", meshClassId)] = 10202;
+            BuiltinResources.DefaultPaths[("Cylinder.fbx", meshClassId)] = 10206;
+            BuiltinResources.DefaultPaths[("Sphere.fbx", meshClassId)] = 10207;
+            BuiltinResources.DefaultPaths[("Capsule.fbx", meshClassId)] = 10208;
+            BuiltinResources.DefaultPaths[("Plane.fbx", meshClassId)] = 10209;
+            BuiltinResources.DefaultPaths[("Quad.fbx", meshClassId)] = 10210;
+            foreach (long spriteId in new long[] { 10901, 10905, 10907, 10911, 10913, 10915, 10917 })
+                BuiltinObjects.ExtraClasses[spriteId] = spriteClassId;
+            BuiltinShaders.ExtraNames[10754] = "Sprites-Default";
+            BuiltinObjects.ExtraClasses[10754] = materialClassId;
+            BuiltinShaders.ExtraNames[10758] = "Sprites-Mask";
+            BuiltinObjects.ExtraClasses[10758] = materialClassId;
+            BuiltinShaders.ExtraNames[10303] = "Default-Material";
+            BuiltinObjects.ExtraClasses[10303] = materialClassId;
+            BuiltinShaders.ExtraNames[46] = "Standard";
+            BuiltinObjects.ExtraClasses[46] = shaderClassId;
+            BuiltinShaders.ExtraNames[10753] = "Sprites/Default";
+            BuiltinObjects.ExtraClasses[10753] = shaderClassId;
+            BuiltinShaders.ExtraNames[10770] = "UI/Default";
+            BuiltinObjects.ExtraClasses[10770] = shaderClassId;
+        }
+
+        // Pre-register built-in shaders so `Shader.Find` succeeds immediately without host RPC.
+        foreach (var pair in BuiltinShaders.ExtraNames)
+        {
+            if (BuiltinObjects.ExtraClasses.TryGetValue(pair.Key, out int cls) && cls == shaderClassId && !string.IsNullOrEmpty(pair.Value))
+                Shader.Register(BuiltinShaders.ByName(pair.Value));
+        }
+        foreach (var pair in BuiltinShaders.DefaultNames)
+        {
+            if (BuiltinObjects.DefaultClasses.TryGetValue(pair.Key, out int cls) && cls == shaderClassId && !string.IsNullOrEmpty(pair.Value))
+                Shader.Register(BuiltinShaders.ByName(pair.Value));
         }
     }
 
@@ -1095,33 +1111,27 @@ public static unsafe class AndroidEntry
     // Unified 3D + 2D Sprite + Spine + Particles + Trails + Lines + uGUI Bridge
     // -------------------------------------------------------------------------
 
-    static Mesh AcquireBakedMesh()
-    {
-        if (s_BakedMeshUsed < s_BakedMeshPool.Count)
-            return s_BakedMeshPool[s_BakedMeshUsed++];
-        var m = new Mesh { name = "AndroidBakedScratch" };
-        s_BakedMeshPool.Add(m);
-        s_BakedMeshUsed++;
-        return m;
-    }
+    static int CompareCameras(Camera a, Camera b) => a.depth.CompareTo(b.depth);
 
     static void SubmitSceneForRender(int width, int height)
     {
         NativeBeginFrame();
-        s_BakedMeshUsed = 0;
         float aspect = (float)width / Math.Max(height, 1);
 
-        // Collect enabled active cameras targeting the screen, sorted by depth ascending.
+        // Collect enabled active cameras targeting the screen, sorted by depth ascending (zero-alloc).
         s_CameraScratch.Clear();
-        var allCameras = Camera.allCameras;
-        for (int i = 0; i < allCameras.Length; i++)
+        int camCount = Camera.allCamerasCount;
+        if (camCount > s_CameraArrayScratch.Length)
+            s_CameraArrayScratch = new Camera[Math.Max(camCount, s_CameraArrayScratch.Length * 2)];
+        int filled = Camera.GetAllCameras(s_CameraArrayScratch);
+        for (int i = 0; i < filled; i++)
         {
-            var c = allCameras[i];
+            var c = s_CameraArrayScratch[i];
             if (c != null && c.enabled && c.gameObject.activeInHierarchy && c.targetTexture == null)
                 s_CameraScratch.Add(c);
         }
         if (s_CameraScratch.Count > 1)
-            s_CameraScratch.Sort((a, b) => a.depth.CompareTo(b.depth));
+            s_CameraScratch.Sort(s_CompareCameras);
 
         // Gather active renderers once per frame.
         s_ActiveRenderers.Clear();
@@ -1268,7 +1278,7 @@ public static unsafe class AndroidEntry
                 if (mesh == null) continue;
                 if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
                 if (mesh.m_Vertices == null || mesh.m_Vertices.Length == 0) continue;
-                EnqueueMeshRendererDraws(mr, mesh, mr.sharedMaterials, mr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                EnqueueMeshRendererDraws(mr, mesh, mr.m_Materials, mr.GetSharedMaterial(), cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
             }
             else if (r is SkinnedMeshRenderer smr)
             {
@@ -1276,25 +1286,23 @@ public static unsafe class AndroidEntry
                 if (mesh == null) continue;
                 if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
                 if (mesh.m_Vertices == null || mesh.m_Vertices.Length == 0) continue;
-                EnqueueMeshRendererDraws(smr, mesh, smr.sharedMaterials, smr.sharedMaterial, cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
+                EnqueueMeshRendererDraws(smr, mesh, smr.m_Materials, smr.GetSharedMaterial(), cam, camPos, camForward, sortMode, sortAxis, sortingLayer, sortingOrder, ref seq);
             }
             else if (r is ParticleSystemRenderer psr)
             {
-                var mat = psr.sharedMaterial;
-                var scratch = AcquireBakedMesh();
-                if (psr.BuildDirectMesh(cam, scratch, out var spriteTex, out var center))
+                var mat = psr.GetSharedMaterial();
+                if (psr.BuildDirectGeometry(cam, out var geom))
                 {
                     int queue = mat != null ? mat.renderQueue : 3000;
-                    float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, center);
+                    float dist = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, geom.Center);
                     if (psr.sortingFudge != 0f)
                         dist += cam.orthographic ? psr.sortingFudge : psr.sortingFudge * psr.sortingFudge;
                     var entry = new AndroidDrawEntry
                     {
-                        Kind = DrawEntryKind.BakedMesh,
-                        Mesh = scratch,
-                        Submesh = 0,
+                        Kind = DrawEntryKind.ParticleGeometry,
+                        ParticleGeom = geom,
                         Material = mat,
-                        OverrideTexture = spriteTex,
+                        OverrideTexture = geom.Texture,
                         Model = Matrix4x4.identity,
                         Color = Color.white,
                         Queue = queue,
@@ -1307,22 +1315,20 @@ public static unsafe class AndroidEntry
                     AddSortedEntry(in entry);
                 }
                 var trailMat = psr.trailMaterial ?? mat;
-                var trailScratch = AcquireBakedMesh();
-                if (psr.BuildDirectTrailsMesh(cam, trailScratch, out var trailCenter))
+                if (psr.BuildDirectTrailsGeometry(cam, out var trailGeom))
                 {
                     int queue = trailMat != null ? trailMat.renderQueue : 3000;
                     var entry = new AndroidDrawEntry
                     {
-                        Kind = DrawEntryKind.BakedMesh,
-                        Mesh = trailScratch,
-                        Submesh = 0,
+                        Kind = DrawEntryKind.ParticleGeometry,
+                        ParticleGeom = trailGeom,
                         Material = trailMat,
                         Model = Matrix4x4.identity,
                         Color = Color.white,
                         Queue = queue,
                         SortingLayer = sortingLayer,
                         SortingOrder = sortingOrder,
-                        Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, trailCenter),
+                        Distance = ComputeCameraDistance(cam, camPos, camForward, sortMode, sortAxis, trailGeom.Center),
                         Sequence = seq++,
                     };
                     PopulateSortingGroups(psr, cam, camPos, camForward, sortMode, sortAxis, ref entry);
@@ -1331,16 +1337,14 @@ public static unsafe class AndroidEntry
             }
             else if (r is LineRenderer lr)
             {
-                var scratch = AcquireBakedMesh();
-                if (lr.BuildDirectMesh(cam, scratch))
+                if (lr.BuildDirectStrip(cam, out var strip))
                 {
-                    var mat = lr.sharedMaterial;
+                    var mat = lr.GetSharedMaterial();
                     int queue = mat != null ? mat.renderQueue : 3000;
                     var entry = new AndroidDrawEntry
                     {
-                        Kind = DrawEntryKind.BakedMesh,
-                        Mesh = scratch,
-                        Submesh = 0,
+                        Kind = DrawEntryKind.LineStrip,
+                        Strip = strip,
                         Material = mat,
                         Model = Matrix4x4.identity,
                         Color = Color.white,
@@ -1356,16 +1360,14 @@ public static unsafe class AndroidEntry
             }
             else if (r is TrailRenderer tr)
             {
-                var scratch = AcquireBakedMesh();
-                if (tr.StepAndBuildDirectMesh(cam, scratch))
+                if (tr.StepAndBuildDirectStrip(cam, out var strip))
                 {
-                    var mat = tr.sharedMaterial;
+                    var mat = tr.GetSharedMaterial();
                     int queue = mat != null ? mat.renderQueue : 3000;
                     var entry = new AndroidDrawEntry
                     {
-                        Kind = DrawEntryKind.BakedMesh,
-                        Mesh = scratch,
-                        Submesh = 0,
+                        Kind = DrawEntryKind.LineStrip,
+                        Strip = strip,
                         Material = mat,
                         Model = Matrix4x4.identity,
                         Color = Color.white,
@@ -1552,11 +1554,90 @@ public static unsafe class AndroidEntry
                 break;
 
             case DrawEntryKind.MeshSubmesh:
-            case DrawEntryKind.BakedMesh:
                 if (entry.Mesh != null)
                     SubmitSingleMeshSubmesh(entry, modelBuf, colorBuf, outlineBuf, sdfBuf);
                 break;
+
+            case DrawEntryKind.ParticleGeometry:
+                if (entry.ParticleGeom != null)
+                    SubmitParticleGeometry(entry, modelBuf, colorBuf, outlineBuf, sdfBuf);
+                break;
+
+            case DrawEntryKind.LineStrip:
+                if (entry.Strip != null)
+                    SubmitLineStrip(entry, modelBuf, colorBuf, outlineBuf, sdfBuf);
+                break;
         }
+    }
+
+    static void SubmitParticleGeometry(
+        in AndroidDrawEntry entry,
+        float* modelBuf,
+        float* colorBuf,
+        float* outlineBuf,
+        float* sdfBuf)
+    {
+        var geom = entry.ParticleGeom!;
+        if (geom.VertexCount == 0 || geom.IndexCount < 3) return;
+        ResolveMaterialAndState(
+            entry.Material,
+            entry.OverrideTexture,
+            entry.Color,
+            isOverlay: false,
+            isCanvas: false,
+            defaultQueue: 3000,
+            out ulong texId,
+            out uint mode,
+            out ulong stateFlags,
+            out Color tint,
+            out Color outlineCol,
+            out Vector4 sdfParams);
+        if (mode == DrawModeLit3D) mode = DrawModeUnlit2D;
+
+        WriteMatrixColumnMajor(in entry.Model, modelBuf);
+        colorBuf[0] = tint.r; colorBuf[1] = tint.g; colorBuf[2] = tint.b; colorBuf[3] = tint.a;
+        outlineBuf[0] = outlineCol.r; outlineBuf[1] = outlineCol.g; outlineBuf[2] = outlineCol.b; outlineBuf[3] = outlineCol.a;
+        sdfBuf[0] = sdfParams.x; sdfBuf[1] = sdfParams.y; sdfBuf[2] = sdfParams.z; sdfBuf[3] = sdfParams.w;
+
+        PackParticleGeometry(geom, out uint vCount, out uint iCount);
+        fixed (float* vPtr = s_VertexScratch)
+        fixed (uint* iPtr = s_IndexScratch)
+            NativeSubmitDraw(0, texId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+    }
+
+    static void SubmitLineStrip(
+        in AndroidDrawEntry entry,
+        float* modelBuf,
+        float* colorBuf,
+        float* outlineBuf,
+        float* sdfBuf)
+    {
+        var strip = entry.Strip!;
+        if (strip.VertexCount == 0 || strip.IndexCount < 3) return;
+        ResolveMaterialAndState(
+            entry.Material,
+            entry.OverrideTexture,
+            entry.Color,
+            isOverlay: false,
+            isCanvas: false,
+            defaultQueue: 3000,
+            out ulong texId,
+            out uint mode,
+            out ulong stateFlags,
+            out Color tint,
+            out Color outlineCol,
+            out Vector4 sdfParams);
+        if (mode == DrawModeLit3D) mode = DrawModeUnlit2D;
+
+        WriteMatrixColumnMajor(in entry.Model, modelBuf);
+        colorBuf[0] = tint.r; colorBuf[1] = tint.g; colorBuf[2] = tint.b; colorBuf[3] = tint.a;
+        outlineBuf[0] = outlineCol.r; outlineBuf[1] = outlineCol.g; outlineBuf[2] = outlineCol.b; outlineBuf[3] = outlineCol.a;
+        sdfBuf[0] = sdfParams.x; sdfBuf[1] = sdfParams.y; sdfBuf[2] = sdfParams.z; sdfBuf[3] = sdfParams.w;
+
+        PackLineStrip(strip, out uint vCount, out uint iCount);
+        fixed (float* vPtr = s_VertexScratch)
+        fixed (uint* iPtr = s_IndexScratch)
+            NativeSubmitDraw(0, texId, mode, stateFlags, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
     }
 
     static void SubmitSingleMeshSubmesh(
@@ -1577,6 +1658,7 @@ public static unsafe class AndroidEntry
             entry.Color,
             isOverlay: false,
             isCanvas: false,
+            defaultQueue: 2000,
             out ulong texId,
             out uint mode,
             out ulong stateFlags,
@@ -1668,11 +1750,12 @@ public static unsafe class AndroidEntry
         s_IndexScratch[3] = 0; s_IndexScratch[4] = 2; s_IndexScratch[5] = 3;
 
         ResolveMaterialAndState(
-            sr.sharedMaterial,
+            sr.GetSharedMaterial(),
             tex,
             col,
             isOverlay: false,
             isCanvas: false,
+            defaultQueue: 3000,
             out ulong texId,
             out uint mode,
             out ulong stateFlags,
@@ -1896,6 +1979,7 @@ public static unsafe class AndroidEntry
                 baseCol,
                 isOverlay,
                 isCanvas: true,
+                defaultQueue: 3000,
                 out ulong texId,
                 out uint mode,
                 out ulong stateFlags,
@@ -1943,6 +2027,7 @@ public static unsafe class AndroidEntry
         Color baseTint,
         bool isOverlay,
         bool isCanvas,
+        int defaultQueue,
         out ulong texId,
         out uint mode,
         out ulong stateFlags,
@@ -1958,7 +2043,7 @@ public static unsafe class AndroidEntry
         var shader = mat?.shader;
         string shaderName = shader?.name ?? "";
         var ps = shader != null ? shader.m_PassState : default;
-        int queue = mat != null ? mat.renderQueue : (isCanvas ? 3000 : 2000);
+        int queue = mat != null ? mat.renderQueue : defaultQueue;
         bool isOpaqueQueue = queue <= 2500;
 
         // 1. Resolve albedo texture.
@@ -2011,10 +2096,13 @@ public static unsafe class AndroidEntry
         }
 
         // 3. Resolve shader draw mode and material tint.
-        bool isTmp = mat != null && (
-            shaderName.Contains("TextMeshPro", StringComparison.OrdinalIgnoreCase)
-            || shaderName.Contains("Distance Field", StringComparison.OrdinalIgnoreCase)
-            || mat.HasProperty("_FaceDilate"));
+        // Exclude TextMeshPro/Sprite (inline full-color sprite icons) and Bitmap shaders from SDF mode.
+        bool isTmp = mat != null
+            && !shaderName.Contains("Sprite", StringComparison.OrdinalIgnoreCase)
+            && !shaderName.Contains("Bitmap", StringComparison.OrdinalIgnoreCase)
+            && (shaderName.Contains("TextMeshPro", StringComparison.OrdinalIgnoreCase)
+                || shaderName.Contains("Distance Field", StringComparison.OrdinalIgnoreCase)
+                || mat.HasProperty("_FaceDilate"));
         bool isPackedUi = isCanvas && (
             ps.UsesPackedUv
             || shaderName.Contains("UIShiny", StringComparison.OrdinalIgnoreCase)
@@ -2056,11 +2144,18 @@ public static unsafe class AndroidEntry
                 Color mc = mat.GetColor("_Color");
                 tint = new Color(tint.r * mc.r, tint.g * mc.g, tint.b * mc.b, tint.a * mc.a);
             }
-            bool straightAlphaInput = mat != null
+            // Spine PMA shaders (without _StraightAlphaInput) and explicit Premultiply shaders
+            // sample pre-multiplied textures. All other shaders with Blend One One / One OneMinusSrcAlpha
+            // (such as UI/Additive and Sprites/Default) sample straight-alpha textures and multiply
+            // rgb *= a in the fragment stage.
+            bool explicitStraight = mat != null
                 && ((mat.HasProperty("_StraightAlphaInput") && mat.GetFloat("_StraightAlphaInput") > 0.5f)
                     || mat.IsKeywordEnabled("_STRAIGHT_ALPHA_INPUT")
                     || mat.IsKeywordEnabled("_STRAIGHT_ALPHA_TEXTURE"));
-            sdfParams = new Vector4(straightAlphaInput ? 1f : 0f, 0f, 0f, 0f);
+            bool textureAlreadyPremul = !explicitStraight
+                && (shaderName.StartsWith("Spine/", StringComparison.OrdinalIgnoreCase)
+                    || shaderName.Contains("Premultiply", StringComparison.OrdinalIgnoreCase));
+            sdfParams = new Vector4(textureAlreadyPremul ? 0f : 1f, 0f, 0f, 0f);
         }
         else
         {
@@ -2273,6 +2368,104 @@ public static unsafe class AndroidEntry
         }
 
         int iLen = indices.Length;
+        EnsureIndexScratch(iLen);
+        for (int i = 0; i < iLen; i++)
+            s_IndexScratch[i] = (uint)indices[i];
+
+        vertCount = (uint)vLen;
+        idxCount = (uint)iLen;
+    }
+
+    static void PackParticleGeometry(ParticleSystemRenderer.Geometry geom, out uint vertCount, out uint idxCount)
+    {
+        int vLen = geom.VertexCount;
+        int iLen = geom.IndexCount;
+        var verts = geom.Positions;
+        var normals = geom.Normals;
+        var uvs = geom.Uvs;
+        var colors = geom.Colors;
+        var indices = geom.Indices;
+
+        EnsureVertexScratch(vLen);
+        for (int i = 0; i < vLen; i++)
+        {
+            int o = i * VertexFloats;
+            var v = verts[i];
+            s_VertexScratch[o] = v.x;
+            s_VertexScratch[o + 1] = v.y;
+            s_VertexScratch[o + 2] = v.z;
+            if (normals != null && i < normals.Length)
+            {
+                var n = normals[i];
+                s_VertexScratch[o + 3] = n.x;
+                s_VertexScratch[o + 4] = n.y;
+                s_VertexScratch[o + 5] = n.z;
+            }
+            else
+            {
+                s_VertexScratch[o + 3] = 0f;
+                s_VertexScratch[o + 4] = 0f;
+                s_VertexScratch[o + 5] = 1f;
+            }
+            var uv = uvs[i];
+            s_VertexScratch[o + 6] = uv.x;
+            s_VertexScratch[o + 7] = uv.y;
+            var c = colors[i];
+            s_VertexScratch[o + 8] = c.r * (1f / 255f);
+            s_VertexScratch[o + 9] = c.g * (1f / 255f);
+            s_VertexScratch[o + 10] = c.b * (1f / 255f);
+            s_VertexScratch[o + 11] = c.a * (1f / 255f);
+        }
+
+        EnsureIndexScratch(iLen);
+        for (int i = 0; i < iLen; i++)
+            s_IndexScratch[i] = (uint)indices[i];
+
+        vertCount = (uint)vLen;
+        idxCount = (uint)iLen;
+    }
+
+    static void PackLineStrip(LineStrip strip, out uint vertCount, out uint idxCount)
+    {
+        int vLen = strip.VertexCount;
+        int iLen = strip.IndexCount;
+        var verts = strip.Positions;
+        var normals = strip.Normals;
+        var uvs = strip.Uvs;
+        var colors = strip.Colors;
+        var indices = strip.Indices;
+
+        EnsureVertexScratch(vLen);
+        for (int i = 0; i < vLen; i++)
+        {
+            int o = i * VertexFloats;
+            var v = verts[i];
+            s_VertexScratch[o] = v.x;
+            s_VertexScratch[o + 1] = v.y;
+            s_VertexScratch[o + 2] = v.z;
+            if (strip.Lighting && normals != null && i < normals.Length)
+            {
+                var n = normals[i];
+                s_VertexScratch[o + 3] = n.x;
+                s_VertexScratch[o + 4] = n.y;
+                s_VertexScratch[o + 5] = n.z;
+            }
+            else
+            {
+                s_VertexScratch[o + 3] = 0f;
+                s_VertexScratch[o + 4] = 0f;
+                s_VertexScratch[o + 5] = 1f;
+            }
+            var uv = uvs[i];
+            s_VertexScratch[o + 6] = uv.x;
+            s_VertexScratch[o + 7] = uv.y;
+            var c = colors[i];
+            s_VertexScratch[o + 8] = c.r * (1f / 255f);
+            s_VertexScratch[o + 9] = c.g * (1f / 255f);
+            s_VertexScratch[o + 10] = c.b * (1f / 255f);
+            s_VertexScratch[o + 11] = c.a * (1f / 255f);
+        }
+
         EnsureIndexScratch(iLen);
         for (int i = 0; i < iLen; i++)
             s_IndexScratch[i] = (uint)indices[i];
