@@ -1,16 +1,17 @@
-//! iOS `wgpu` Metal surface & 3D/2D scene renderer attached directly to `CAMetalLayer`.
+//! iOS `wgpu` Metal surface & multi-pass 3D/2D/UI/VFX scene renderer attached directly to
+//! `CAMetalLayer`.
 //!
-//! Supports lit/unlit 3D meshes, ASTC/RGBA textures with mipmaps, directional/point/spot lights,
-//! 2D alpha-blended sprites, screen-space UI overlays, and live `IUnityGraphicsMetal*` callbacks.
+//! Supports `Depth24PlusStencil8` (Metal `Depth32Float_Stencil8`), dynamic pipeline caching across
+//! all Unity blend modes, depth masks (`ColorMask 0`), full 8-bit stencil masking, ASTC/RGBA
+//! textures with mipmaps, lit 3D meshes, 2D sprites, Spine PMA, TMP SDF + inline sprites,
+//! particles/trails/lines, packed-UV UI effects, and live `IUnityGraphicsMetal*` callbacks.
 #![cfg(target_os = "ios")]
 
 use crate::gfx::{
-    self, DRAW_FLAG_BLEND_ADDITIVE, DRAW_FLAG_BLEND_PREMULTIPLIED, DRAW_FLAG_CLIP_RECT,
-    DRAW_FLAG_DOUBLE_SIDED, DRAW_FLAG_TMP_SDF, IosDrawItem, IosLightData, IosVertex,
-    PendingMeshUpload, PendingTextureUpload, SHADER_KIND_SPRITE_TRANSPARENT,
-    SHADER_KIND_UI_OVERLAY, SubmittedFrame, UTEX_FMT_ASTC_4X4_SRGB, UTEX_FMT_ASTC_4X4_UNORM,
+    self, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, IosLightData, IosVertex, PendingMeshUpload,
+    PendingTextureUpload, SubmittedFrame, UTEX_FMT_ASTC_4X4_SRGB, UTEX_FMT_ASTC_4X4_UNORM,
     UTEX_FMT_ASTC_6X6_SRGB, UTEX_FMT_ASTC_6X6_UNORM, UTEX_FMT_ASTC_8X8_SRGB,
-    UTEX_FMT_ASTC_8X8_UNORM, UTEX_FMT_RGBA8_SRGB, UTEX_FMT_RGBA8_UNORM,
+    UTEX_FMT_ASTC_8X8_UNORM, UTEX_FMT_RGBA8_SRGB, UTEX_FMT_RGBA8_UNORM, draw_state,
 };
 use crate::manifest::IosPackManifest;
 use crate::{metal_plugin, plugins};
@@ -19,8 +20,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const INITIAL_DRAW_CAPACITY: usize = 64;
+const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
+const INITIAL_PASS_CAPACITY: usize = 8;
+const INITIAL_DRAW_CAPACITY: usize = 128;
 
 /// Polls a `wgpu` future to completion without pulling in an async runtime crate.
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
@@ -64,9 +66,10 @@ struct FrameUniforms {
 struct DrawUniforms {
     model: [f32; 16],
     base_color: [f32; 4],
-    emission_metallic: [f32; 4],
+    outline_or_emission: [f32; 4],
     uv_st: [f32; 4],
     params: [f32; 4],
+    clip_rect: [f32; 4],
 }
 
 fn pod_bytes<T>(value: &T) -> &[u8] {
@@ -102,8 +105,15 @@ pub struct IosMetalRenderer {
     fallback_clear_color: wgpu::Color,
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: HashMap<u64, wgpu::RenderPipeline>,
+    frame_bind_group_layout: wgpu::BindGroupLayout,
+    frame_stride: usize,
+    frame_capacity: usize,
     frame_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
+    frame_staging: Vec<u8>,
     draw_bind_group_layout: wgpu::BindGroupLayout,
     draw_stride: usize,
     draw_capacity: usize,
@@ -113,20 +123,11 @@ pub struct IosMetalRenderer {
     texture_bind_group_layout: wgpu::BindGroupLayout,
     samplers: [wgpu::Sampler; 4],
     white_texture: GpuTexture,
-    opaque_cull_back: wgpu::RenderPipeline,
-    opaque_cull_none: wgpu::RenderPipeline,
-    transparent_sprite: wgpu::RenderPipeline,
-    transparent_pma: wgpu::RenderPipeline,
-    transparent_additive: wgpu::RenderPipeline,
-    ui_overlay: wgpu::RenderPipeline,
-    ui_overlay_pma: wgpu::RenderPipeline,
-    ui_overlay_additive: wgpu::RenderPipeline,
     meshes: HashMap<u32, GpuMesh>,
     textures: HashMap<u32, GpuTexture>,
     pending_meshes: Vec<PendingMeshUpload>,
     pending_textures: Vec<PendingTextureUpload>,
     submitted_frame: SubmittedFrame,
-    sorted_indices: Vec<usize>,
     frame_index: u64,
     logged_first_draw: bool,
 }
@@ -136,8 +137,8 @@ pub struct IosMetalRenderer {
 unsafe impl Send for IosMetalRenderer {}
 
 impl IosMetalRenderer {
-    /// Creates a Metal `wgpu` surface and 3D/2D scene pipelines from a `CAMetalLayer*` owned by
-    /// `UnityAppController`'s view.
+    /// Creates a Metal `wgpu` surface and dynamic pipeline-cached renderer from a `CAMetalLayer*`
+    /// owned by `UnityAppController`'s view.
     ///
     /// # Safety
     /// `ca_metal_layer` must be a valid `CAMetalLayer*` that outlives the renderer.
@@ -225,7 +226,8 @@ impl IosMetalRenderer {
             );
         }
 
-        let (depth_texture, depth_view) = create_depth_target(&device, config.width, config.height);
+        let (depth_texture, depth_view) =
+            create_depth_stencil_target(&device, config.width, config.height);
 
         let data_dir = gfx::bundle_data_dir();
         let (wgsl_src, from_pack) = gfx::load_mobile_uber_wgsl(&data_dir);
@@ -238,7 +240,9 @@ impl IosMetalRenderer {
             source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
         });
 
-        // Bind group 0: FrameUniforms
+        let min_align = device.limits().min_uniform_buffer_offset_alignment.max(256) as usize;
+
+        // Bind group 0: Per-pass dynamic FrameUniforms
         let frame_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("unbound-ios-frame-bgl"),
@@ -247,28 +251,24 @@ impl IosMetalRenderer {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
+                        has_dynamic_offset: true,
                         min_binding_size: wgpu::BufferSize::new(size_of::<FrameUniforms>() as u64),
                     },
                     count: None,
                 }],
             });
-        let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("unbound-ios-frame-ubo"),
-            size: size_of::<FrameUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("unbound-ios-frame-bg"),
-            layout: &frame_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: frame_buffer.as_entire_binding(),
-            }],
-        });
+        let frame_stride = size_of::<FrameUniforms>().next_multiple_of(min_align);
+        let frame_capacity = INITIAL_PASS_CAPACITY;
+        let (frame_buffer, frame_bind_group) = create_dynamic_uniform_buffer(
+            &device,
+            &frame_bind_group_layout,
+            size_of::<FrameUniforms>(),
+            frame_stride,
+            frame_capacity,
+            "unbound-ios-frame",
+        );
 
-        // Bind group 1: Dynamic DrawUniforms
+        // Bind group 1: Per-draw dynamic DrawUniforms
         let draw_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("unbound-ios-draw-bgl"),
@@ -283,14 +283,15 @@ impl IosMetalRenderer {
                     count: None,
                 }],
             });
-        let min_align = device.limits().min_uniform_buffer_offset_alignment.max(256) as usize;
         let draw_stride = size_of::<DrawUniforms>().next_multiple_of(min_align);
         let draw_capacity = INITIAL_DRAW_CAPACITY;
-        let (draw_buffer, draw_bind_group) = create_draw_uniform_buffer(
+        let (draw_buffer, draw_bind_group) = create_dynamic_uniform_buffer(
             &device,
             &draw_bind_group_layout,
+            size_of::<DrawUniforms>(),
             draw_stride,
             draw_capacity,
+            "unbound-ios-draw",
         );
 
         // Bind group 2: Albedo texture + sampler
@@ -340,7 +341,7 @@ impl IosMetalRenderer {
             &device,
             &queue,
             &texture_bind_group_layout,
-            &samplers[1],
+            &samplers[3],
             1,
             1,
             wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -358,107 +359,6 @@ impl IosMetalRenderer {
             immediate_size: 0,
         });
 
-        let additive_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-        };
-        let opaque_cull_back = create_pipeline(
-            &device,
-            &pipeline_layout,
-            &shader,
-            config.format,
-            Some(wgpu::Face::Back),
-            wgpu::BlendState::REPLACE,
-            true,
-            wgpu::CompareFunction::LessEqual,
-            "unbound-ios-opaque-back",
-        );
-        let opaque_cull_none = create_pipeline(
-            &device,
-            &pipeline_layout,
-            &shader,
-            config.format,
-            None,
-            wgpu::BlendState::REPLACE,
-            true,
-            wgpu::CompareFunction::LessEqual,
-            "unbound-ios-opaque-none",
-        );
-        let transparent_sprite = create_pipeline(
-            &device,
-            &pipeline_layout,
-            &shader,
-            config.format,
-            None,
-            wgpu::BlendState::ALPHA_BLENDING,
-            false,
-            wgpu::CompareFunction::LessEqual,
-            "unbound-ios-transparent-sprite",
-        );
-        let transparent_pma = create_pipeline(
-            &device,
-            &pipeline_layout,
-            &shader,
-            config.format,
-            None,
-            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-            false,
-            wgpu::CompareFunction::LessEqual,
-            "unbound-ios-transparent-pma",
-        );
-        let transparent_additive = create_pipeline(
-            &device,
-            &pipeline_layout,
-            &shader,
-            config.format,
-            None,
-            additive_blend,
-            false,
-            wgpu::CompareFunction::LessEqual,
-            "unbound-ios-transparent-additive",
-        );
-        let ui_overlay = create_pipeline(
-            &device,
-            &pipeline_layout,
-            &shader,
-            config.format,
-            None,
-            wgpu::BlendState::ALPHA_BLENDING,
-            false,
-            wgpu::CompareFunction::Always,
-            "unbound-ios-ui-overlay",
-        );
-        let ui_overlay_pma = create_pipeline(
-            &device,
-            &pipeline_layout,
-            &shader,
-            config.format,
-            None,
-            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-            false,
-            wgpu::CompareFunction::Always,
-            "unbound-ios-ui-overlay-pma",
-        );
-        let ui_overlay_additive = create_pipeline(
-            &device,
-            &pipeline_layout,
-            &shader,
-            config.format,
-            None,
-            additive_blend,
-            false,
-            wgpu::CompareFunction::Always,
-            "unbound-ios-ui-overlay-additive",
-        );
-
         let [r, g, b, a] = manifest.clear_color;
         Ok(Self {
             _instance: instance,
@@ -469,15 +369,22 @@ impl IosMetalRenderer {
             config,
             astc_supported,
             fallback_clear_color: wgpu::Color {
-                r: f64::from(r),
-                g: f64::from(g),
-                b: f64::from(b),
+                r: srgb_to_linear(f64::from(r)),
+                g: srgb_to_linear(f64::from(g)),
+                b: srgb_to_linear(f64::from(b)),
                 a: f64::from(a),
             },
             depth_texture,
             depth_view,
+            shader,
+            pipeline_layout,
+            pipelines: HashMap::with_capacity(24),
+            frame_bind_group_layout,
+            frame_stride,
+            frame_capacity,
             frame_buffer,
             frame_bind_group,
+            frame_staging: vec![0u8; frame_stride * frame_capacity],
             draw_bind_group_layout,
             draw_stride,
             draw_capacity,
@@ -487,20 +394,11 @@ impl IosMetalRenderer {
             texture_bind_group_layout,
             samplers,
             white_texture,
-            opaque_cull_back,
-            opaque_cull_none,
-            transparent_sprite,
-            transparent_pma,
-            transparent_additive,
-            ui_overlay,
-            ui_overlay_pma,
-            ui_overlay_additive,
             meshes: HashMap::new(),
             textures: HashMap::new(),
             pending_meshes: Vec::new(),
             pending_textures: Vec::new(),
             submitted_frame: SubmittedFrame::default(),
-            sorted_indices: Vec::new(),
             frame_index: 0,
             logged_first_draw: false,
         })
@@ -516,7 +414,7 @@ impl IosMetalRenderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        let (dt, dv) = create_depth_target(&self.device, width, height);
+        let (dt, dv) = create_depth_stencil_target(&self.device, width, height);
         self.depth_texture = dt;
         self.depth_view = dv;
     }
@@ -647,9 +545,6 @@ impl IosMetalRenderer {
             base_h
         };
 
-        // Determine how many mip levels satisfy wgpu's physical extent validation for block-compressed
-        // formats (when non-block-multiple dimensions are padded to `aligned_w` x `aligned_h`, lower
-        // mips can occasionally differ by 1 block from `(aligned >> level)`).
         let max_mips = (32 - aligned_w.max(aligned_h).leading_zeros()) as usize;
         let mut valid_mips: usize = 0;
         for (level, (mw, mh, data)) in tex.mips.iter().take(max_mips).enumerate() {
@@ -756,16 +651,37 @@ impl IosMetalRenderer {
         })
     }
 
+    fn ensure_frame_capacity(&mut self, needed: usize) {
+        if needed <= self.frame_capacity {
+            return;
+        }
+        let new_cap = needed.next_power_of_two().max(INITIAL_PASS_CAPACITY);
+        let (buf, bg) = create_dynamic_uniform_buffer(
+            &self.device,
+            &self.frame_bind_group_layout,
+            size_of::<FrameUniforms>(),
+            self.frame_stride,
+            new_cap,
+            "unbound-ios-frame",
+        );
+        self.frame_buffer = buf;
+        self.frame_bind_group = bg;
+        self.frame_capacity = new_cap;
+        self.frame_staging.resize(self.frame_stride * new_cap, 0);
+    }
+
     fn ensure_draw_capacity(&mut self, needed: usize) {
         if needed <= self.draw_capacity {
             return;
         }
         let new_cap = needed.next_power_of_two().max(INITIAL_DRAW_CAPACITY);
-        let (buf, bg) = create_draw_uniform_buffer(
+        let (buf, bg) = create_dynamic_uniform_buffer(
             &self.device,
             &self.draw_bind_group_layout,
+            size_of::<DrawUniforms>(),
             self.draw_stride,
             new_cap,
+            "unbound-ios-draw",
         );
         self.draw_buffer = buf;
         self.draw_bind_group = bg;
@@ -794,82 +710,85 @@ impl IosMetalRenderer {
             other => anyhow::bail!("failed to acquire iOS Metal drawable: {other:?}"),
         };
 
-        let clear_color = if self.submitted_frame.has_camera {
-            let [r, g, b, a] = self.submitted_frame.camera.clear_color;
-            // Convert Unity sRGB camera background color to linear for sRGB Metal surface target.
-            wgpu::Color {
-                r: srgb_to_linear(f64::from(r)),
-                g: srgb_to_linear(f64::from(g)),
-                b: srgb_to_linear(f64::from(b)),
-                a: f64::from(a),
-            }
-        } else {
-            self.fallback_clear_color
-        };
+        let pass_count = self.submitted_frame.passes.len();
+        let total_draws: usize = self
+            .submitted_frame
+            .passes
+            .iter()
+            .map(|p| p.draws.len())
+            .sum();
 
-        let draw_count = self.submitted_frame.draws.len();
-        self.sorted_indices.clear();
-        if draw_count > 0 {
-            self.ensure_draw_capacity(draw_count);
-            for i in 0..draw_count {
-                self.sorted_indices.push(i);
-            }
-            let draws = &self.submitted_frame.draws;
-            self.sorted_indices.sort_by(|&a, &b| {
-                let da = &draws[a];
-                let db = &draws[b];
-                let bucket = |d: &IosDrawItem| -> u8 {
-                    match d.shader_kind {
-                        SHADER_KIND_UI_OVERLAY => 2,
-                        SHADER_KIND_SPRITE_TRANSPARENT => 1,
-                        _ => 0,
-                    }
-                };
-                bucket(da)
-                    .cmp(&bucket(db))
-                    .then_with(|| da.sorting_order.cmp(&db.sorting_order))
-            });
-
-            let frame_ubo = FrameUniforms {
-                view_proj: self.submitted_frame.camera.view_proj,
-                camera_pos: self.submitted_frame.camera.camera_pos,
-                ambient_color: self.submitted_frame.ambient_color,
-                screen_params: [
-                    self.config.width as f32,
-                    self.config.height as f32,
-                    self.submitted_frame.light_count as f32,
-                    (self.frame_index as f32) / 60.0,
-                ],
-                lights: self.submitted_frame.lights,
-            };
-            self.queue
-                .write_buffer(&self.frame_buffer, 0, pod_bytes(&frame_ubo));
-
-            let draw_size = size_of::<DrawUniforms>();
-            for (slot, &idx) in self.sorted_indices.iter().enumerate() {
-                let d = &self.submitted_frame.draws[idx];
-                let ubo = DrawUniforms {
-                    model: d.model,
-                    base_color: d.base_color,
-                    emission_metallic: d.emission_metallic,
-                    uv_st: d.uv_st,
-                    params: [
-                        d.smoothness,
-                        d.shader_kind as f32,
-                        d.alpha_cutoff,
-                        if (d.flags & DRAW_FLAG_TMP_SDF) != 0 {
-                            1.0
-                        } else {
-                            0.0
-                        },
+        if pass_count > 0 {
+            self.ensure_frame_capacity(pass_count);
+            let frame_size = size_of::<FrameUniforms>();
+            for (pi, pass_cmd) in self.submitted_frame.passes.iter().enumerate() {
+                let frame_ubo = FrameUniforms {
+                    view_proj: pass_cmd.view_proj,
+                    camera_pos: pass_cmd.camera_pos,
+                    ambient_color: self.submitted_frame.ambient_color,
+                    screen_params: [
+                        self.config.width as f32,
+                        self.config.height as f32,
+                        self.submitted_frame.light_count as f32,
+                        (self.frame_index as f32) / 60.0,
                     ],
+                    lights: self.submitted_frame.lights,
                 };
-                let start = slot * self.draw_stride;
-                self.draw_staging[start..start + draw_size].copy_from_slice(pod_bytes(&ubo));
+                let start = pi * self.frame_stride;
+                self.frame_staging[start..start + frame_size]
+                    .copy_from_slice(pod_bytes(&frame_ubo));
             }
-            let total_bytes = self.sorted_indices.len() * self.draw_stride;
-            self.queue
-                .write_buffer(&self.draw_buffer, 0, &self.draw_staging[..total_bytes]);
+            self.queue.write_buffer(
+                &self.frame_buffer,
+                0,
+                &self.frame_staging[..pass_count * self.frame_stride],
+            );
+        }
+
+        if total_draws > 0 {
+            self.ensure_draw_capacity(total_draws);
+            let draw_size = size_of::<DrawUniforms>();
+            let mut slot = 0usize;
+            for pass_cmd in &self.submitted_frame.passes {
+                for d in &pass_cmd.draws {
+                    let ubo = DrawUniforms {
+                        model: d.model,
+                        base_color: d.base_color,
+                        outline_or_emission: d.outline_or_emission,
+                        uv_st: d.uv_st,
+                        params: d.params,
+                        clip_rect: d.clip_rect,
+                    };
+                    let start = slot * self.draw_stride;
+                    self.draw_staging[start..start + draw_size].copy_from_slice(pod_bytes(&ubo));
+                    slot += 1;
+                }
+            }
+            self.queue.write_buffer(
+                &self.draw_buffer,
+                0,
+                &self.draw_staging[..total_draws * self.draw_stride],
+            );
+
+            // Populate any missing pipeline variants before starting render passes.
+            for pass_cmd in &self.submitted_frame.passes {
+                for d in &pass_cmd.draws {
+                    let mut flags = d.state_flags;
+                    if (flags & draw_state::DOUBLE_SIDED) == 0 && model_has_negative_det(&d.model) {
+                        flags |= draw_state::DOUBLE_SIDED;
+                    }
+                    let key = draw_state::pipeline_key(flags);
+                    self.pipelines.entry(key).or_insert_with(|| {
+                        create_pipeline_for_state(
+                            &self.device,
+                            &self.pipeline_layout,
+                            &self.shader,
+                            self.config.format,
+                            key,
+                        )
+                    });
+                }
+            }
         }
 
         let view = output
@@ -880,15 +799,16 @@ impl IosMetalRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("unbound-ios-frame"),
             });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("unbound-ios-main-pass"),
+
+        if pass_count == 0 {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("unbound-ios-fallback-clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load: wgpu::LoadOp::Clear(self.fallback_clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -896,85 +816,128 @@ impl IosMetalRenderer {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        store: wgpu::StoreOp::Store,
                     }),
-                    stencil_ops: None,
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Store,
+                    }),
                 }),
                 occlusion_query_set: None,
                 timestamp_writes: None,
                 multiview_mask: None,
             });
-
-            if !self.sorted_indices.is_empty() {
-                pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                let surf_w = self.config.width.max(1);
-                let surf_h = self.config.height.max(1);
-                let mut scissor_active = false;
-                for (slot, &idx) in self.sorted_indices.iter().enumerate() {
-                    let d = &self.submitted_frame.draws[idx];
-                    let Some(mesh) = self.meshes.get(&d.mesh_id) else {
-                        continue;
-                    };
-                    if (d.flags & DRAW_FLAG_CLIP_RECT) != 0 {
-                        let [rx, ry, rw, rh] = d.clip_rect;
-                        let x0 = (rx.floor() as i64).clamp(0, surf_w as i64) as u32;
-                        let x1 = ((rx + rw).ceil() as i64).clamp(0, surf_w as i64) as u32;
-                        // Flip Unity bottom-left Y into Metal top-left scissor coordinates.
-                        let top_y = (surf_h as f32 - (ry + rh)).floor() as i64;
-                        let bot_y = (surf_h as f32 - ry).ceil() as i64;
-                        let y0 = top_y.clamp(0, surf_h as i64) as u32;
-                        let y1 = bot_y.clamp(0, surf_h as i64) as u32;
-                        if x1 <= x0 || y1 <= y0 {
-                            continue;
-                        }
-                        pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                        scissor_active = true;
-                    } else if scissor_active {
-                        pass.set_scissor_rect(0, 0, surf_w, surf_h);
-                        scissor_active = false;
+        } else {
+            let mut slot = 0usize;
+            for (pi, pass_cmd) in self.submitted_frame.passes.iter().enumerate() {
+                let clear_color = {
+                    let [r, g, b, a] = pass_cmd.clear_color;
+                    wgpu::Color {
+                        r: srgb_to_linear(f64::from(r)),
+                        g: srgb_to_linear(f64::from(g)),
+                        b: srgb_to_linear(f64::from(b)),
+                        a: f64::from(a),
                     }
-                    let pipeline = match d.shader_kind {
-                        SHADER_KIND_UI_OVERLAY => {
-                            if (d.flags & DRAW_FLAG_BLEND_ADDITIVE) != 0 {
-                                &self.ui_overlay_additive
-                            } else if (d.flags & DRAW_FLAG_BLEND_PREMULTIPLIED) != 0 {
-                                &self.ui_overlay_pma
-                            } else {
-                                &self.ui_overlay
-                            }
-                        }
-                        SHADER_KIND_SPRITE_TRANSPARENT => {
-                            if (d.flags & DRAW_FLAG_BLEND_ADDITIVE) != 0 {
-                                &self.transparent_additive
-                            } else if (d.flags & DRAW_FLAG_BLEND_PREMULTIPLIED) != 0 {
-                                &self.transparent_pma
-                            } else {
-                                &self.transparent_sprite
-                            }
-                        }
-                        _ if (d.flags & DRAW_FLAG_DOUBLE_SIDED) != 0
-                            || model_has_negative_det(&d.model) =>
-                        {
-                            &self.opaque_cull_none
-                        }
-                        _ => &self.opaque_cull_back,
-                    };
-                    let tex_bg = self
-                        .textures
-                        .get(&d.texture_id)
-                        .map(|t| &t.bind_group)
-                        .unwrap_or(&self.white_texture.bind_group);
-                    let dyn_offset = (slot * self.draw_stride) as u32;
+                };
+                let color_load = if pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH {
+                    wgpu::LoadOp::Clear(clear_color)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                let clear_ds = pass_cmd.clear_flags == CLEAR_COLOR_AND_DEPTH
+                    || pass_cmd.clear_flags == CLEAR_DEPTH_ONLY;
+                let depth_load = if clear_ds {
+                    wgpu::LoadOp::Clear(1.0)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                let stencil_load = if clear_ds {
+                    wgpu::LoadOp::Clear(0)
+                } else {
+                    wgpu::LoadOp::Load
+                };
 
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(1, &self.draw_bind_group, &[dyn_offset]);
-                    pass.set_bind_group(2, tex_bg, &[]);
-                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("unbound-ios-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: color_load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: depth_load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: Some(wgpu::Operations {
+                            load: stencil_load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                    }),
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+
+                if !pass_cmd.draws.is_empty() {
+                    let frame_offset = (pi * self.frame_stride) as u32;
+                    pass.set_bind_group(0, &self.frame_bind_group, &[frame_offset]);
+                    let mut last_key = u64::MAX;
+                    let mut last_stencil_ref = u32::MAX;
+
+                    for d in &pass_cmd.draws {
+                        let draw_slot = slot;
+                        slot += 1;
+                        let Some(mesh) = self.meshes.get(&d.mesh_id) else {
+                            continue;
+                        };
+                        let mut flags = d.state_flags;
+                        if (flags & draw_state::DOUBLE_SIDED) == 0
+                            && model_has_negative_det(&d.model)
+                        {
+                            flags |= draw_state::DOUBLE_SIDED;
+                        }
+                        let key = draw_state::pipeline_key(flags);
+                        if key != last_key {
+                            if let Some(pipeline) = self.pipelines.get(&key) {
+                                pass.set_pipeline(pipeline);
+                                last_key = key;
+                            } else {
+                                continue;
+                            }
+                        }
+                        if draw_state::has_stencil(flags) {
+                            let sref = draw_state::stencil_ref(flags);
+                            if sref != last_stencil_ref {
+                                pass.set_stencil_reference(sref);
+                                last_stencil_ref = sref;
+                            }
+                        }
+                        let tex_bg = self
+                            .textures
+                            .get(&d.texture_id)
+                            .map(|t| &t.bind_group)
+                            .unwrap_or(&self.white_texture.bind_group);
+                        let dyn_offset = (draw_slot * self.draw_stride) as u32;
+
+                        pass.set_bind_group(1, &self.draw_bind_group, &[dyn_offset]);
+                        pass.set_bind_group(2, tex_bg, &[]);
+                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            mesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
                 }
             }
         }
+
         self.queue.submit(std::iter::once(encoder.finish()));
 
         // Execute queued native rendering plugin callbacks with live Metal handles over the frame.
@@ -984,12 +947,14 @@ impl IosMetalRenderer {
 
         self.queue.present(output);
         self.frame_index += 1;
-        if !self.logged_first_draw && !self.sorted_indices.is_empty() {
+        if !self.logged_first_draw && total_draws > 0 {
             self.logged_first_draw = true;
             crate::ios_log_info(&format!(
-                "Rendered 3D/2D Metal scene (frame #{}): draws={} meshes={} textures={} lights={}",
+                "Rendered multi-pass Metal scene (frame #{}): passes={} draws={} pipelines={} meshes={} textures={} lights={}",
                 self.frame_index,
-                self.sorted_indices.len(),
+                pass_count,
+                total_draws,
+                self.pipelines.len(),
                 self.meshes.len(),
                 self.textures.len(),
                 self.submitted_frame.light_count
@@ -1020,13 +985,210 @@ fn model_has_negative_det(m: &[f32; 16]) -> bool {
     det < 0.0
 }
 
-fn create_depth_target(
+fn unity_compare_to_wgpu(code: u64, default: wgpu::CompareFunction) -> wgpu::CompareFunction {
+    match code {
+        1 => wgpu::CompareFunction::Never,
+        2 => wgpu::CompareFunction::Less,
+        3 => wgpu::CompareFunction::Equal,
+        4 => wgpu::CompareFunction::LessEqual,
+        5 => wgpu::CompareFunction::Greater,
+        6 => wgpu::CompareFunction::NotEqual,
+        7 => wgpu::CompareFunction::GreaterEqual,
+        8 => wgpu::CompareFunction::Always,
+        _ => default,
+    }
+}
+
+fn unity_stencil_op_to_wgpu(code: u64) -> wgpu::StencilOperation {
+    match code {
+        1 => wgpu::StencilOperation::Zero,
+        2 => wgpu::StencilOperation::Replace,
+        3 => wgpu::StencilOperation::IncrementClamp,
+        4 => wgpu::StencilOperation::DecrementClamp,
+        5 => wgpu::StencilOperation::Invert,
+        6 => wgpu::StencilOperation::IncrementWrap,
+        7 => wgpu::StencilOperation::DecrementWrap,
+        _ => wgpu::StencilOperation::Keep,
+    }
+}
+
+fn blend_state_from_mode(mode: u64) -> Option<wgpu::BlendState> {
+    match mode {
+        draw_state::BLEND_OPAQUE => None,
+        draw_state::BLEND_PREMUL => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        draw_state::BLEND_ADDITIVE => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        draw_state::BLEND_PREMUL_ADDITIVE => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        draw_state::BLEND_MULTIPLY => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::Zero,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        }),
+        draw_state::BLEND_SCREEN => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDst,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        }),
+        _ => Some(wgpu::BlendState::ALPHA_BLENDING),
+    }
+}
+
+fn create_pipeline_for_state(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    color_format: wgpu::TextureFormat,
+    key: u64,
+) -> wgpu::RenderPipeline {
+    let blend_mode = key & draw_state::BLEND_MASK;
+    let depth_write = (key & draw_state::DEPTH_WRITE) != 0;
+    let depth_compare = unity_compare_to_wgpu(
+        (key >> draw_state::DEPTH_COMP_SHIFT) & 0xF,
+        wgpu::CompareFunction::LessEqual,
+    );
+    let color_write_off = (key & draw_state::COLOR_WRITE_OFF) != 0;
+    let double_sided = (key & draw_state::DOUBLE_SIDED) != 0;
+    let cull_mode = if double_sided {
+        None
+    } else {
+        Some(wgpu::Face::Back)
+    };
+    let stencil_comp = unity_compare_to_wgpu(
+        (key >> draw_state::STENCIL_COMP_SHIFT) & 0xF,
+        wgpu::CompareFunction::Always,
+    );
+    let stencil_pass_op = unity_stencil_op_to_wgpu((key >> draw_state::STENCIL_OP_SHIFT) & 0xF);
+    let (read_mask, write_mask) = if (key & draw_state::HAS_STENCIL_MASKS) != 0 {
+        (
+            ((key >> draw_state::STENCIL_READ_SHIFT) & 0xFF) as u32,
+            ((key >> draw_state::STENCIL_WRITE_SHIFT) & 0xFF) as u32,
+        )
+    } else {
+        (0xFF, 0xFF)
+    };
+    let stencil_face = wgpu::StencilFaceState {
+        compare: stencil_comp,
+        fail_op: wgpu::StencilOperation::Keep,
+        depth_fail_op: wgpu::StencilOperation::Keep,
+        pass_op: stencil_pass_op,
+    };
+    let stencil = if draw_state::has_stencil(key) {
+        wgpu::StencilState {
+            front: stencil_face,
+            back: stencil_face,
+            read_mask,
+            write_mask,
+        }
+    } else {
+        wgpu::StencilState::default()
+    };
+
+    let vertex_attrs = [
+        wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 0,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 12,
+            shader_location: 1,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 24,
+            shader_location: 2,
+            format: wgpu::VertexFormat::Float32x2,
+        },
+        wgpu::VertexAttribute {
+            offset: 32,
+            shader_location: 3,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+    ];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("unbound-ios-cached-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<IosVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &vertex_attrs,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: blend_state_from_mode(blend_mode),
+                write_mask: if color_write_off {
+                    wgpu::ColorWrites::empty()
+                } else {
+                    wgpu::ColorWrites::ALL
+                },
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            // Unity's meshes wind clockwise as seen from outside the front face.
+            front_face: wgpu::FrontFace::Cw,
+            cull_mode,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_STENCIL_FORMAT,
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(depth_compare),
+            stencil,
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_depth_stencil_target(
     device: &wgpu::Device,
     width: u32,
     height: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("unbound-ios-depth"),
+        label: Some("unbound-ios-depth-stencil"),
         size: wgpu::Extent3d {
             width: width.max(1),
             height: height.max(1),
@@ -1035,7 +1197,7 @@ fn create_depth_target(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: DEPTH_FORMAT,
+        format: DEPTH_STENCIL_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -1043,27 +1205,29 @@ fn create_depth_target(
     (tex, view)
 }
 
-fn create_draw_uniform_buffer(
+fn create_dynamic_uniform_buffer(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
+    element_size: usize,
     stride: usize,
     capacity: usize,
+    label: &str,
 ) -> (wgpu::Buffer, wgpu::BindGroup) {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("unbound-ios-draw-ubo"),
+        label: Some(label),
         size: (stride * capacity) as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("unbound-ios-draw-bg"),
+        label: Some(label),
         layout,
         entries: &[wgpu::BindGroupEntry {
             binding: 0,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: &buffer,
                 offset: 0,
-                size: wgpu::BufferSize::new(size_of::<DrawUniforms>() as u64),
+                size: wgpu::BufferSize::new(element_size as u64),
             }),
         }],
     });
@@ -1155,85 +1319,4 @@ fn create_rgba_texture(
         _view: view,
         bind_group,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn create_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    color_format: wgpu::TextureFormat,
-    cull_mode: Option<wgpu::Face>,
-    blend_state: wgpu::BlendState,
-    depth_write: bool,
-    depth_compare: wgpu::CompareFunction,
-    label: &str,
-) -> wgpu::RenderPipeline {
-    let blend = Some(blend_state);
-    let vertex_attrs = [
-        wgpu::VertexAttribute {
-            offset: 0,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32x3,
-        },
-        wgpu::VertexAttribute {
-            offset: 12,
-            shader_location: 1,
-            format: wgpu::VertexFormat::Float32x3,
-        },
-        wgpu::VertexAttribute {
-            offset: 24,
-            shader_location: 2,
-            format: wgpu::VertexFormat::Float32x2,
-        },
-        wgpu::VertexAttribute {
-            offset: 32,
-            shader_location: 3,
-            format: wgpu::VertexFormat::Float32x4,
-        },
-    ];
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: size_of::<IosVertex>() as wgpu::BufferAddress,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &vertex_attrs,
-            })],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            strip_index_format: None,
-            // Unity's meshes wind clockwise as seen from outside the front face.
-            front_face: wgpu::FrontFace::Cw,
-            cull_mode,
-            unclipped_depth: false,
-            polygon_mode: wgpu::PolygonMode::Fill,
-            conservative: false,
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(depth_write),
-            depth_compare: Some(depth_compare),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
 }

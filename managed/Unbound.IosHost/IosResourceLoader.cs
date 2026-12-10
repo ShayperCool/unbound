@@ -74,7 +74,11 @@ namespace Unbound.IosHost
         static readonly List<Object> s_PreloadedObjects = new();
         static readonly HashSet<string> s_ProjectShaderNames = new(StringComparer.Ordinal);
         static readonly Dictionary<string, string> s_ShaderNameByGuid = new(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, string> s_ShaderHeaders = new(StringComparer.Ordinal);
         static readonly Dictionary<string, Shader> s_ProjectShaders = new(StringComparer.Ordinal);
+        static Texture2D s_BuiltinWhiteTex;
+        static Texture2D s_BuiltinParticleTex;
+        static Sprite s_BuiltinUiSprite;
         static Dictionary<string, (string Assembly, string FullName, int ExecutionOrder)> s_ScriptMap = new(StringComparer.OrdinalIgnoreCase);
         static Dictionary<string, string> s_PluginDllByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, Dictionary<long, Type>> s_PluginScriptCache = new(StringComparer.OrdinalIgnoreCase);
@@ -95,8 +99,12 @@ namespace Unbound.IosHost
             s_PreloadedObjects.Clear();
             s_ProjectShaderNames.Clear();
             s_ShaderNameByGuid.Clear();
+            s_ShaderHeaders.Clear();
             s_ProjectShaders.Clear();
             s_BuiltinMaterials.Clear();
+            s_BuiltinWhiteTex = null;
+            s_BuiltinParticleTex = null;
+            s_BuiltinUiSprite = null;
             s_PluginScriptCache.Clear();
             s_ScriptMap = scriptMap ?? new Dictionary<string, (string, string, int)>(StringComparer.OrdinalIgnoreCase);
             s_PluginDllByGuid = pluginDllByGuid ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -161,9 +169,11 @@ namespace Unbound.IosHost
             BuiltinShaders.DefaultNames[10210] = "Quad";
             BuiltinObjects.DefaultClasses[10210] = 43;
 
-            // Provide offline built-in materials (`Sprites-Default`, `Default-Material`, etc.) and
-            // project shader lookup (`UI/Additive`, `TextMeshPro/*`, `Spine/*`, custom shaders)
+            // Provide offline built-in textures, sprites, materials (`Sprites-Default`,
+            // `Default-Particle`, `Default-Line`, `UI-Default`, etc.) and project shader lookup
             // without requiring a desktop Editor host.
+            BuiltinSpriteData.TextureOverride = ResolveBuiltinTexture;
+            BuiltinSpriteData.SpriteOverride = ResolveBuiltinSprite;
             BuiltinSpriteData.MaterialOverride = ResolveBuiltinMaterial;
             ProjectShaders.FindOverride = ResolveProjectShader;
 
@@ -208,9 +218,98 @@ namespace Unbound.IosHost
                 || name == "Standard";
             if (!known) return null;
             var shader = Shader.Create(name, BuiltinShaders.DefaultQueue(name));
+            ApplyShaderHeaderState(shader, name);
             shader.IsPersistentAsset = true;
             s_ProjectShaders[name] = shader;
             return shader;
+        }
+
+        internal static void ApplyShaderHeaderState(Shader shader, string name)
+        {
+            if (shader == null || string.IsNullOrEmpty(name)) return;
+            if (s_ShaderHeaders.TryGetValue(name, out var header) && !string.IsNullOrEmpty(header))
+            {
+                int q = ShaderLab.Queue(header);
+                if (q > 0) shader.m_RenderQueue = q;
+                shader.m_PassState = ShaderLab.ParsePassState(header);
+            }
+        }
+
+        static Texture2D GetBuiltinWhiteTexture(string name)
+        {
+            if (s_BuiltinWhiteTex != null) return s_BuiltinWhiteTex;
+            var tex = new Texture2D(4, 4, TextureFormat.RGBA32, false)
+            {
+                name = string.IsNullOrEmpty(name) ? "UnityWhite" : name,
+                IsPersistentAsset = true,
+            };
+            var px = new Color32[16];
+            for (int i = 0; i < px.Length; i++) px[i] = new Color32(255, 255, 255, 255);
+            tex.SetPixels32(px);
+            tex.Apply(false, false);
+            s_BuiltinWhiteTex = tex;
+            return tex;
+        }
+
+        static Texture2D GetBuiltinParticleTexture()
+        {
+            if (s_BuiltinParticleTex != null) return s_BuiltinParticleTex;
+            const int size = 64;
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                name = "Default-Particle",
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear,
+                IsPersistentAsset = true,
+            };
+            var pixels = new Color32[size * size];
+            float half = (size - 1) * 0.5f;
+            float invHalf = 1f / half;
+            for (int y = 0; y < size; y++)
+            {
+                float dy = (y - half) * invHalf;
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = (x - half) * invHalf;
+                    float r = Mathf.Sqrt(dx * dx + dy * dy);
+                    float t = Mathf.Clamp01(1f - r);
+                    float a = t * t * (3f - 2f * t);
+                    pixels[y * size + x] = new Color32(255, 255, 255, (byte)Mathf.RoundToInt(a * 255f));
+                }
+            }
+            tex.SetPixels32(pixels);
+            tex.Apply(false, false);
+            s_BuiltinParticleTex = tex;
+            return tex;
+        }
+
+        static Texture2D ResolveBuiltinTexture(string guid, long fileId, string name)
+        {
+            if (name == "Default-Particle" || name == "Default-ParticleSystem")
+                return GetBuiltinParticleTexture();
+            return GetBuiltinWhiteTexture(name);
+        }
+
+        static Sprite ResolveBuiltinSprite(string guid, long fileId, string name)
+        {
+            if (s_BuiltinUiSprite != null) return s_BuiltinUiSprite;
+            var tex = GetBuiltinWhiteTexture("UISprite");
+            var sp = Sprite.FromImport(
+                tex,
+                string.IsNullOrEmpty(name) ? "UISprite" : name,
+                new Rect(0f, 0f, tex.width, tex.height),
+                new Vector2(0.5f, 0.5f),
+                Vector4.zero,
+                100f,
+                0,
+                null,
+                null,
+                null,
+                null,
+                null);
+            sp.IsPersistentAsset = true;
+            s_BuiltinUiSprite = sp;
+            return sp;
         }
 
         static readonly Dictionary<(string Guid, long FileId), Material> s_BuiltinMaterials = new();
@@ -220,20 +319,26 @@ namespace Unbound.IosHost
             var key = (guid ?? "", fileId);
             if (s_BuiltinMaterials.TryGetValue(key, out var cached) && cached != null)
                 return cached;
+            bool isDefaultParticle = name == "Default-Particle" || name == "Default-ParticleSystem";
             string shaderName = name switch
             {
-                "Sprites-Default" => "Sprites/Default",
+                "Sprites-Default" or "Default-Line" => "Sprites/Default",
                 "Sprites-Mask" => "Sprites/Mask",
-                "Default-Line" => "Sprites/Default",
-                "Default-Particle" or "Default-ParticleSystem" => "Particles/Standard Unlit",
+                "Default-Particle" or "Default-ParticleSystem" => "Mobile/Particles/Alpha Blended",
                 "Default-Diffuse" => "Legacy Shaders/Diffuse",
-                "Default-UI-Material" => "UI/Default",
+                "Default-UI-Material" or "UI-Default" => "UI/Default",
                 _ => fileId == 10754 ? "Sprites/Default" : "Standard",
             };
-            var shader = Shader.Find(shaderName) ?? Shader.Find("Sprites/Default") ?? Shader.Find("Standard");
+            var shader = Shader.Find(shaderName)
+                ?? (isDefaultParticle ? Shader.Find("Particles/Standard Unlit") ?? Shader.Find("Sprites/Default") : null)
+                ?? Shader.Find("Sprites/Default")
+                ?? Shader.Find("Standard");
             var mat = shader != null ? new Material(shader) : new Material();
             mat.name = string.IsNullOrEmpty(name) ? $"Builtin-{fileId}" : name;
             mat.SetColor("_Color", Color.white);
+            if (isDefaultParticle)
+                mat.mainTexture = GetBuiltinParticleTexture();
+            mat.IsPersistentAsset = true;
             s_BuiltinMaterials[key] = mat;
             return mat;
         }
@@ -342,10 +447,76 @@ namespace Unbound.IosHost
                         }
                     }
                 }
+                if (root.TryGetProperty("shader_headers", out var shaderHdrObj) && shaderHdrObj.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in shaderHdrObj.EnumerateObject())
+                    {
+                        string hdr = prop.Value.GetString() ?? "";
+                        if (!string.IsNullOrEmpty(prop.Name) && !string.IsNullOrEmpty(hdr))
+                        {
+                            s_ShaderHeaders[prop.Name] = hdr;
+                            s_ProjectShaderNames.Add(prop.Name);
+                            var existing = Shader.Find(prop.Name);
+                            if (existing != null)
+                                ApplyShaderHeaderState(existing, prop.Name);
+                        }
+                    }
+                }
+                if (root.TryGetProperty("project_settings", out var psObj) && psObj.ValueKind == JsonValueKind.Object)
+                {
+                    ApplyPackedProjectSettings(psObj);
+                }
             }
             catch (Exception e)
             {
                 Debug.LogWarning($"Unbound iOS: failed loading resources index: {e.Message}");
+            }
+        }
+
+        static void ApplyPackedProjectSettings(JsonElement ps)
+        {
+            if (ps.TryGetProperty("tags", out var tagsEl) && tagsEl.ValueKind == JsonValueKind.Array)
+            {
+                var tags = new List<string>();
+                foreach (var t in tagsEl.EnumerateArray())
+                    if (t.ValueKind == JsonValueKind.String) tags.Add(t.GetString() ?? "");
+                if (tags.Count > 0) TagManager.SetProjectTags(tags);
+            }
+            if (ps.TryGetProperty("layers", out var layersEl) && layersEl.ValueKind == JsonValueKind.Array)
+            {
+                var layers = new List<string>();
+                foreach (var l in layersEl.EnumerateArray())
+                    if (l.ValueKind == JsonValueKind.String) layers.Add(l.GetString() ?? "");
+                if (layers.Count > 0) TagManager.SetProjectLayers(layers);
+            }
+            if (ps.TryGetProperty("sorting_layers", out var slEl) && slEl.ValueKind == JsonValueKind.Array)
+            {
+                int added = 0;
+                foreach (var sl in slEl.EnumerateArray())
+                {
+                    if (sl.ValueKind != JsonValueKind.Object) continue;
+                    if (added == 0) SortingLayer.s_Layers.Clear();
+                    string slName = sl.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                    int slId = sl.TryGetProperty("id", out var id) && id.TryGetInt32(out var iv) ? iv : 0;
+                    bool slLocked = sl.TryGetProperty("locked", out var lk) && lk.ValueKind == JsonValueKind.True;
+                    SortingLayer.AddProjectLayer(slName, slId, slLocked);
+                    added++;
+                }
+            }
+            if (ps.TryGetProperty("fixed_delta_time", out var fdt) && fdt.TryGetSingle(out var fdtv) && fdtv > 0f)
+                Time.SetFixedDeltaTime(fdtv);
+            if (ps.TryGetProperty("maximum_delta_time", out var mdt) && mdt.TryGetSingle(out var mdtv) && mdtv > 0f)
+                Time.s_MaximumDeltaTime = mdtv;
+            if (ps.TryGetProperty("time_scale", out var ts) && ts.TryGetSingle(out var tsv) && tsv >= 0f)
+                Time.s_TimeScale = tsv;
+            if (ps.TryGetProperty("color_space", out var cs) && cs.TryGetInt32(out var csv))
+                QualitySettings.s_ColorSpace = csv == 1 ? ColorSpace.Linear : ColorSpace.Gamma;
+            if (ps.TryGetProperty("transparency_sort_mode", out var tsm) && tsm.TryGetInt32(out var tsmv))
+                UnityEngine.Rendering.GraphicsSettings.transparencySortMode = (TransparencySortMode)tsmv;
+            if (ps.TryGetProperty("transparency_sort_axis", out var tsa) && tsa.ValueKind == JsonValueKind.Array && tsa.GetArrayLength() == 3)
+            {
+                UnityEngine.Rendering.GraphicsSettings.transparencySortAxis = new Vector3(
+                    tsa[0].GetSingle(), tsa[1].GetSingle(), tsa[2].GetSingle());
             }
         }
 

@@ -5743,7 +5743,10 @@ void unbound_ios_gfx_upload_mesh(uint32_t mesh_id, const void* vertices, uint32_
 int32_t unbound_ios_gfx_load_packed_mesh(uint32_t mesh_id, const char* rel_path_utf8);
 void unbound_ios_gfx_upload_texture_rgba(uint32_t tex_id, uint32_t width, uint32_t height, int32_t srgb, uint32_t wrap_mode, uint32_t filter_mode, const uint8_t* pixels, uint32_t byte_len);
 int32_t unbound_ios_gfx_load_packed_texture(uint32_t tex_id, const char* rel_path_utf8);
-void unbound_ios_gfx_submit_frame(const void* camera, const void* lights, uint32_t light_count, const float* ambient_rgba, const void* draws, uint32_t draw_count);
+void unbound_ios_gfx_begin_frame(const void* lights, uint32_t light_count, const float* ambient_rgba);
+void unbound_ios_gfx_begin_pass(uint32_t clear_flags, const float* clear_rgba, const float* view_proj_16, const float* camera_pos_4);
+void unbound_ios_gfx_submit_pass_draws(const void* draws, uint32_t draw_count);
+void unbound_ios_gfx_finish_frame(void);
 int32_t unbound_ios_decode_image(const uint8_t* data, int32_t data_len, int32_t* out_width, int32_t* out_height, int32_t* out_is_jpeg, uint8_t** out_pixels, int32_t* out_pixels_len);
 void unbound_ios_free_bytes(uint8_t* ptr);
 
@@ -6068,7 +6071,10 @@ static const void* s_retainedUnityAbiSymbols[] = {
     (const void*)&unbound_ios_gfx_load_packed_mesh,
     (const void*)&unbound_ios_gfx_upload_texture_rgba,
     (const void*)&unbound_ios_gfx_load_packed_texture,
-    (const void*)&unbound_ios_gfx_submit_frame,
+    (const void*)&unbound_ios_gfx_begin_frame,
+    (const void*)&unbound_ios_gfx_begin_pass,
+    (const void*)&unbound_ios_gfx_submit_pass_draws,
+    (const void*)&unbound_ios_gfx_finish_frame,
     (const void*)&unbound_ios_audio_set_paused,
     (const void*)&unbound_ios_audio_import_clip,
     (const void*)&unbound_ios_audio_decode_clip,
