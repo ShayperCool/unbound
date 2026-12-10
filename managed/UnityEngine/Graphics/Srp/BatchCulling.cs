@@ -559,8 +559,8 @@ namespace Unbound.Runtime
         /// meshes and materials are skipped.
         /// </summary>
         internal static void Collect(FrameBuilder.CameraContext camera, CullingData data, FilteringSettings filtering, int mainLight, List<string> lightModes,
-            List<FrameBuilder.DrawItem> into, ref long sequence) =>
-            Collect(camera, data, filtering, mainLight, -1, lightModes, into, ref sequence);
+            List<FrameBuilder.DrawItem> into, ref long sequence, bool motionOnly = false) =>
+            Collect(camera, data, filtering, mainLight, -1, lightModes, into, ref sequence, motionOnly: motionOnly);
 
         /// <summary>The draw commands a light's shadow caster list for split <paramref name="split"/>
         /// draws: those of the light's culling outputs whose ranges cast shadows (On, TwoSided,
@@ -590,7 +590,7 @@ namespace Unbound.Runtime
         const int MaxSplits = 6;
 
         static void Collect(FrameBuilder.CameraContext camera, CullingData data, FilteringSettings filtering, int mainLight, int shadowLight, List<string> lightModes,
-            List<FrameBuilder.DrawItem> into, ref long sequence, ushort splitBit = 0, ShadowObjectsFilter objectsFilter = ShadowObjectsFilter.AllObjects)
+            List<FrameBuilder.DrawItem> into, ref long sequence, ushort splitBit = 0, ShadowObjectsFilter objectsFilter = ShadowObjectsFilter.AllObjects, bool motionOnly = false)
         {
             if (data.Batches.Count == 0) return;
             s_ListLightModes = lightModes;
@@ -607,7 +607,7 @@ namespace Unbound.Runtime
             s_LastDotsOkLodEpoch = -1;
             try
             {
-                CollectCore(camera, data, filtering, mainLight, shadowLight, into, ref sequence, splitBit, objectsFilter);
+                CollectCore(camera, data, filtering, mainLight, shadowLight, into, ref sequence, splitBit, objectsFilter, motionOnly);
             }
             finally
             {
@@ -620,8 +620,9 @@ namespace Unbound.Runtime
         }
 
         static void CollectCore(FrameBuilder.CameraContext camera, CullingData data, FilteringSettings filtering, int mainLight, int shadowLight,
-            List<FrameBuilder.DrawItem> into, ref long sequence, ushort splitBit, ShadowObjectsFilter objectsFilter)
+            List<FrameBuilder.DrawItem> into, ref long sequence, ushort splitBit, ShadowObjectsFilter objectsFilter, bool motionOnly)
         {
+            if (motionOnly && !Compat.RenderingMeasured) return;
             var main = mainLight >= 0 && mainLight < data.Lights.Length ? data.Lights[mainLight].light : null;
             bool shadows = shadowLight >= 0;
             foreach (var output in data.Batches)
@@ -647,6 +648,7 @@ namespace Unbound.Runtime
                     // masks leave out still cast shadows).
                     if (!shadows && (output.LayerMask & (1u << filter.layer)) == 0) continue;
                     if (shadows ? filter.shadowCastingMode == ShadowCastingMode.Off : filter.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
+                    if (motionOnly && filter.motionMode == MotionVectorGenerationMode.Camera) continue;
                     if (Compat.RenderingMeasured)
                     {
                         if ((filtering.batchLayerMask & (1u << (filter.batchLayer & 31))) == 0) continue;
@@ -663,27 +665,51 @@ namespace Unbound.Runtime
                     switch (range.drawCommandsType)
                     {
                         case BatchDrawCommandType.Direct:
-                            CollectDirect(camera, output, ref d, range, r, filter, main, splitBit, into, ref sequence);
+                            CollectDirect(camera, output, ref d, range, r, filter, main, splitBit, motionOnly, into, ref sequence);
                             break;
                         case BatchDrawCommandType.Indirect:
-                            CollectIndirect(camera, output, ref d, range, filter, main, splitBit, into, ref sequence);
+                            CollectIndirect(camera, output, ref d, range, filter, main, splitBit, motionOnly, into, ref sequence);
                             break;
                         case BatchDrawCommandType.Procedural:
-                            CollectProcedural(camera, output, ref d, range, r, filter, main, splitBit, into, ref sequence);
+                            CollectProcedural(camera, output, ref d, range, r, filter, main, splitBit, motionOnly, into, ref sequence);
                             break;
                         case BatchDrawCommandType.ProceduralIndirect:
-                            CollectProceduralIndirect(camera, output, ref d, range, r, filter, main, splitBit, into, ref sequence);
+                            CollectProceduralIndirect(camera, output, ref d, range, r, filter, main, splitBit, motionOnly, into, ref sequence);
                             break;
                     }
                 }
             }
         }
 
+        /// <summary>Evaluates whether <paramref name="material"/> matches <see cref="s_ListLightModes"/>
+        /// for pre-filtering in <see cref="CollectDirect"/> and <see cref="CollectIndirect"/>.</summary>
+        static void EvalMaterialListFilter(Material material, out bool hasPass, out bool lodHidden, out bool preFiltered)
+        {
+            if (s_ListLightModes == null)
+            {
+                hasPass = true;
+                lodHidden = false;
+                preFiltered = false;
+                return;
+            }
+            var sh = material.shader;
+            lodHidden = sh != null && sh.IsLodHidden;
+            var info = ShaderPassInfo.Of(sh);
+            if (info == null)
+            {
+                hasPass = true;
+                preFiltered = !lodHidden;
+                return;
+            }
+            hasPass = info.HasPassFor(s_ListLightModes);
+            preFiltered = hasPass && !lodHidden && !material.HasDisabledPasses;
+        }
+
         /// <summary>A range's direct commands: each draws its mesh's submesh for its visible
         /// instances. A shadow split's list (<paramref name="splitBit"/> set) draws the commands
         /// visible in the split.</summary>
         static void CollectDirect(FrameBuilder.CameraContext camera, Output output, ref BatchCullingOutputDrawCommands d, in BatchDrawRange range, int r, in BatchFilterSettings filter,
-            Light main, ushort splitBit, List<FrameBuilder.DrawItem> into, ref long sequence)
+            Light main, ushort splitBit, bool motionOnly, List<FrameBuilder.DrawItem> into, ref long sequence)
         {
             long end = Math.Min((long)range.drawCommandsBegin + range.drawCommandsCount, d.drawCommandCount);
             var group = output.Group;
@@ -692,11 +718,15 @@ namespace Unbound.Runtime
             uint lastMatId = 0;
             Material lastMat = null;
             int lastMatQueue = 0;
+            bool lastMatHasPass = true;
+            bool lastMatLodHidden = false;
+            bool lastMatPreFiltered = false;
             int lowQ = s_ListQueues.lowerBound;
             int highQ = s_ListQueues.upperBound;
             for (long c = range.drawCommandsBegin; c < end; c++)
             {
                 var command = d.drawCommands[c];
+                if (motionOnly && (command.flags & BatchDrawCommandFlags.HasMotion) == 0) continue;
                 BatchRendererGroup.Batch batch;
                 if (command.batchID.value == lastBatchId && lastBatch != null)
                 {
@@ -721,8 +751,20 @@ namespace Unbound.Runtime
                     material = group.GetRegisteredMaterial(command.materialID);
                     lastMatId = command.materialID.value;
                     lastMat = material;
-                    queue = material != null ? material.renderQueue : 0;
-                    lastMatQueue = queue;
+                    if (material != null)
+                    {
+                        queue = material.renderQueue;
+                        lastMatQueue = queue;
+                        EvalMaterialListFilter(material, out lastMatHasPass, out lastMatLodHidden, out lastMatPreFiltered);
+                    }
+                    else
+                    {
+                        queue = 0;
+                        lastMatQueue = 0;
+                        lastMatHasPass = true;
+                        lastMatLodHidden = false;
+                        lastMatPreFiltered = false;
+                    }
                 }
                 if (batch == null || mesh == null || material == null)
                 {
@@ -733,8 +775,10 @@ namespace Unbound.Runtime
                 if (splitBit != 0 && (command.splitVisibilityMask & splitBit) == 0) continue;
                 if ((long)command.visibleOffset + command.visibleCount > d.visibleInstanceCount) continue;
                 if (queue < lowQ || queue > highQ) continue;
+                if (!lastMatHasPass) continue;
                 LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, mesh, command.meshID, command.batchID);
-                var item = Item(output, (int)c, CommandKind.Direct, mesh, command.submeshIndex, mesh.bounds, material, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
+                if (lastMatLodHidden) continue;
+                var item = Item(output, (int)c, CommandKind.Direct, mesh, command.submeshIndex, mesh.bounds, material, queue, lastMatPreFiltered, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
                 AddSorted(camera, ref d, item, command.flags, command.sortingPosition, command.visibleCount, into, ref sequence);
             }
         }
@@ -770,7 +814,7 @@ namespace Unbound.Runtime
         /// vertex is not a first vertex: its ids start at 0 (measured: tests/projects/brg
         /// procedural.c1, as procedural.c0).</summary>
         static void CollectProcedural(FrameBuilder.CameraContext camera, Output output, ref BatchCullingOutputDrawCommands d, in BatchDrawRange range, int r, in BatchFilterSettings filter,
-            Light main, ushort splitBit, List<FrameBuilder.DrawItem> into, ref long sequence)
+            Light main, ushort splitBit, bool motionOnly, List<FrameBuilder.DrawItem> into, ref long sequence)
         {
             if (range.drawCommandsCount > 0 && d.proceduralDrawCommands == null)
             {
@@ -781,6 +825,7 @@ namespace Unbound.Runtime
             for (long c = range.drawCommandsBegin; c < end; c++)
             {
                 var command = d.proceduralDrawCommands[c];
+                if (motionOnly && (command.flags & BatchDrawCommandFlags.HasMotion) == 0) continue;
                 var group = output.Group;
                 var batch = group.GetBatch(command.batchID);
                 var material = group.GetRegisteredMaterial(command.materialID);
@@ -790,7 +835,7 @@ namespace Unbound.Runtime
                 if ((long)command.visibleOffset + command.visibleCount > d.visibleInstanceCount) continue;
                 LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, null, default, command.batchID);
                 if (!ProceduralShape(command.topology, command.indexBufferHandle, command.indexOffsetBytes, command.elementCount, false, out var mesh, out _)) continue;
-                var item = Item(output, (int)c, CommandKind.Procedural, mesh, 0, default, material, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
+                var item = Item(output, (int)c, CommandKind.Procedural, mesh, 0, default, material, material.renderQueue, false, command.flags, command.lightmapIndex, batch.Properties, filter, main, ref sequence);
                 AddSorted(camera, ref d, item, command.flags, command.sortingPosition, command.visibleCount, into, ref sequence);
             }
         }
@@ -914,7 +959,7 @@ namespace Unbound.Runtime
         /// instances' batch indices read from its visible instance buffer as an indirect
         /// command's.</summary>
         static void CollectProceduralIndirect(FrameBuilder.CameraContext camera, Output output, ref BatchCullingOutputDrawCommands d, in BatchDrawRange range, int r, in BatchFilterSettings filter,
-            Light main, ushort splitBit, List<FrameBuilder.DrawItem> into, ref long sequence)
+            Light main, ushort splitBit, bool motionOnly, List<FrameBuilder.DrawItem> into, ref long sequence)
         {
             if (range.drawCommandsCount > 0 && d.proceduralIndirectDrawCommands == null)
             {
@@ -925,6 +970,7 @@ namespace Unbound.Runtime
             for (long c = range.drawCommandsBegin; c < end; c++)
             {
                 var command = d.proceduralIndirectDrawCommands[c];
+                if (motionOnly && (command.flags & BatchDrawCommandFlags.HasMotion) == 0) continue;
                 var group = output.Group;
                 var batch = group.GetBatch(command.batchID);
                 var material = group.GetRegisteredMaterial(command.materialID);
@@ -934,7 +980,7 @@ namespace Unbound.Runtime
                 if (RefusedWindow(command.visibleInstancesBufferWindowOffset, command.visibleInstancesBufferWindowSizeBytes)) continue;
                 if (!PackedVisibleOffset(command.visibleOffset, command.visibleInstancesBufferWindowOffset, out _)) continue;
                 if (!ProceduralShape(command.topology, command.indexBufferHandle, 0, 0, true, out var mesh, out _)) continue;
-                var item = Item(output, (int)c, CommandKind.ProceduralIndirect, mesh, 0, default, material, command.flags, command.lightmapIndex,
+                var item = Item(output, (int)c, CommandKind.ProceduralIndirect, mesh, 0, default, material, material.renderQueue, false, command.flags, command.lightmapIndex,
                     batch.WithVisibility(command.visibleInstancesBufferHandle), filter, main, ref sequence);
                 item.Distance = IndirectDistance(camera, ref d, command.flags, command.sortingPosition);
                 into.Add(item);
@@ -947,7 +993,7 @@ namespace Unbound.Runtime
         /// counts its arguments buffer holds at its offset (IndirectDrawIndexedArgs), the instances'
         /// batch indices read from its visible instance buffer from its visible offset on.</summary>
         static void CollectIndirect(FrameBuilder.CameraContext camera, Output output, ref BatchCullingOutputDrawCommands d, in BatchDrawRange range, in BatchFilterSettings filter, Light main,
-            ushort splitBit, List<FrameBuilder.DrawItem> into, ref long sequence)
+            ushort splitBit, bool motionOnly, List<FrameBuilder.DrawItem> into, ref long sequence)
         {
             if (range.drawCommandsCount > 0 && d.indirectDrawCommands == null)
             {
@@ -961,6 +1007,9 @@ namespace Unbound.Runtime
             uint lastMatId = 0;
             Material lastMat = null;
             int lastMatQueue = 0;
+            bool lastMatHasPass = true;
+            bool lastMatLodHidden = false;
+            bool lastMatPreFiltered = false;
             uint lastVisBuf = 0;
             Dictionary<int, object> lastVisProps = null;
             int lowQ = s_ListQueues.lowerBound;
@@ -968,6 +1017,7 @@ namespace Unbound.Runtime
             for (long c = range.drawCommandsBegin; c < end; c++)
             {
                 var command = d.indirectDrawCommands[c];
+                if (motionOnly && (command.flags & BatchDrawCommandFlags.HasMotion) == 0) continue;
                 BatchRendererGroup.Batch batch;
                 if (command.batchID.value == lastBatchId && lastBatch != null)
                 {
@@ -993,13 +1043,26 @@ namespace Unbound.Runtime
                     material = group.GetRegisteredMaterial(command.materialID);
                     lastMatId = command.materialID.value;
                     lastMat = material;
-                    queue = material != null ? material.renderQueue : 0;
-                    lastMatQueue = queue;
+                    if (material != null)
+                    {
+                        queue = material.renderQueue;
+                        lastMatQueue = queue;
+                        EvalMaterialListFilter(material, out lastMatHasPass, out lastMatLodHidden, out lastMatPreFiltered);
+                    }
+                    else
+                    {
+                        queue = 0;
+                        lastMatQueue = 0;
+                        lastMatHasPass = true;
+                        lastMatLodHidden = false;
+                        lastMatPreFiltered = false;
+                    }
                 }
                 if (batch == null || mesh == null || material == null) continue;
                 // A shadow split's list (splitBit set) draws the commands visible in the split.
                 if (splitBit != 0 && (command.splitVisibilityMask & splitBit) == 0) continue;
-                LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, mesh, command.meshID, command.batchID);
+                if (lastMatHasPass)
+                    LogMissingDotsPasses(s_ListLightModes, s_ListQueues, material, command.materialID, mesh, command.meshID, command.batchID);
                 if (IndirectTopology(command.topology) is null)
                 {
                     WarnOnce(UnsupportedIndirectTopology);
@@ -1008,6 +1071,7 @@ namespace Unbound.Runtime
                 if (RefusedWindow(command.visibleInstancesBufferWindowOffset, command.visibleInstancesBufferWindowSizeBytes)) continue;
                 if (!PackedVisibleOffset(command.visibleOffset, command.visibleInstancesBufferWindowOffset, out _)) continue;
                 if (queue < lowQ || queue > highQ) continue;
+                if (!lastMatHasPass || lastMatLodHidden) continue;
                 Dictionary<int, object> props;
                 if (lastVisProps != null && command.visibleInstancesBufferHandle.value == lastVisBuf)
                 {
@@ -1021,7 +1085,7 @@ namespace Unbound.Runtime
                 }
                 // The arguments give the indices (the first one and the count): the mesh's whole
                 // index buffer is read.
-                var item = Item(output, (int)c, CommandKind.Indirect, mesh, 0, mesh.bounds, material, command.flags, command.lightmapIndex,
+                var item = Item(output, (int)c, CommandKind.Indirect, mesh, 0, mesh.bounds, material, queue, lastMatPreFiltered, command.flags, command.lightmapIndex,
                     props, filter, main, ref sequence);
                 item.Distance = IndirectDistance(camera, ref d, command.flags, command.sortingPosition);
                 into.Add(item);
@@ -1068,7 +1132,7 @@ namespace Unbound.Runtime
         /// <summary>A command's draw item: its mesh (a procedural command's stand-in), submesh and
         /// material at the default sorting layer, its batch's properties and its header, whose
         /// mesh bounds are <paramref name="bounds"/> (a procedural command's: none).</summary>
-        static FrameBuilder.DrawItem Item(Output output, int command, CommandKind kind, Mesh mesh, int submesh, in Bounds bounds, Material material, BatchDrawCommandFlags commandFlags,
+        static FrameBuilder.DrawItem Item(Output output, int command, CommandKind kind, Mesh mesh, int submesh, in Bounds bounds, Material material, int queue, bool preFiltered, BatchDrawCommandFlags commandFlags,
             ushort lightmapIndex, Dictionary<int, object> properties, in BatchFilterSettings filter, Light main, ref long sequence)
         {
             uint motion = filter.motionMode switch
@@ -1112,7 +1176,7 @@ namespace Unbound.Runtime
                 Material = material,
                 Model = Matrix4x4.identity,
                 Color = Color.white,
-                Queue = material.renderQueue,
+                Queue = queue,
                 Sequence = sequence++,
                 Properties = properties,
                 Lighting = LightingOf(filter, lightmap),
@@ -1121,6 +1185,7 @@ namespace Unbound.Runtime
                 Layer = filter.layer,
                 RendererPriority = filter.rendererPriority,
                 MotionVectorMode = filter.motionMode,
+                PreFiltered = preFiltered,
                 Dots = new DrawRef
                 {
                     Output = output,

@@ -1983,8 +1983,9 @@ namespace Unbound.Runtime
                 // The list's LightModes pick the passes a command's material draws (none with an
                 // override material or shader, which draws instead).
                 var commandPasses = drawing.overrideMaterial == null && drawing.overrideShader == null ? passTags : null;
+                bool motionOnlyBrg = !shadows.HasValue && (drawing.perObjectData & PerObjectData.MotionVectors) != 0 && !filtering.forceAllMotionVectorObjects;
                 if (shadows.HasValue) BatchCulling.CollectShadows(data, filtering, shadowLight, shadowSplit, commandPasses, listItems, ref s_Sequence, shadows.Value);
-                else if (defaultSortingLayer) BatchCulling.Collect(context, data, filtering, drawing.mainLightIndex, commandPasses, listItems, ref s_Sequence);
+                else if (defaultSortingLayer) BatchCulling.Collect(context, data, filtering, drawing.mainLightIndex, commandPasses, listItems, ref s_Sequence, motionOnly: motionOnlyBrg);
                 if (includeDefaultBatchLayer)
                 {
                     foreach (var source in Sources)
@@ -2092,6 +2093,7 @@ namespace Unbound.Runtime
                 Material lastPassCountMat = null;
                 int lastPassCount = 1;
                 int lastSrpPassIndex = -1;
+                bool lastHasDisabledTagPass = false;
                 bool hasOverride = overrideMaterial != null || overrideShader != null;
                 bool profileDraw = overrideMaterial == null;
                 bool isTaggedPass = pass == GfxStream.TaggedPasses;
@@ -2112,7 +2114,41 @@ namespace Unbound.Runtime
                     {
                         ref readonly var item = ref emitItems[order[i]];
                         var effectiveDrawMat = overrideMaterial ?? item.Material;
-                        if (!hasOverride && HasDisabledTagPass(item.Material, passTags) && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo info)
+                        int drawnPasses;
+                        int srpPassIndex;
+                        bool hasDisabledTagPass;
+                        if (isTaggedPass)
+                        {
+                            if (ReferenceEquals(item.Material, lastPassCountMat))
+                            {
+                                drawnPasses = lastPassCount;
+                                srpPassIndex = lastSrpPassIndex;
+                                hasDisabledTagPass = lastHasDisabledTagPass;
+                            }
+                            else
+                            {
+                                lastPassCountMat = item.Material;
+                                hasDisabledTagPass = lastHasDisabledTagPass = !hasOverride && HasDisabledTagPass(item.Material, passTags);
+                                if (item.Material.shader?.PassInfo is { Found: true } listed)
+                                {
+                                    var pm = MatchListPasses(listed, scratch);
+                                    drawnPasses = lastPassCount = pm.Count;
+                                    srpPassIndex = lastSrpPassIndex = pm.HasAny ? pm.FirstPass : -1;
+                                }
+                                else
+                                {
+                                    drawnPasses = lastPassCount = 1;
+                                    srpPassIndex = lastSrpPassIndex = -1;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            drawnPasses = 1;
+                            srpPassIndex = pass >= 0 ? pass : -1;
+                            hasDisabledTagPass = !hasOverride && HasDisabledTagPass(item.Material, passTags);
+                        }
+                        if (hasDisabledTagPass && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo info)
                         {
                             bool moving = motion && MovingObject(item);
                             foreach (var p in TaggedPasses(item.Material, info, passTags, includeDisabled: moving))
@@ -2144,39 +2180,10 @@ namespace Unbound.Runtime
                             SelectTaggedState(tagged, drawn ?? ReplacementMaterial(item.Material, overrideShader), drawnPass, ref block);
                         }
                         if (motion) NextDrawMotion(item);
-                        int drawnPasses;
-                        int srpPassIndex;
-                        if (isTaggedPass)
-                        {
-                            if (ReferenceEquals(item.Material, lastPassCountMat))
-                            {
-                                drawnPasses = lastPassCount;
-                                srpPassIndex = lastSrpPassIndex;
-                            }
-                            else
-                            {
-                                lastPassCountMat = item.Material;
-                                if (item.Material.shader?.PassInfo is { Found: true } listed)
-                                {
-                                    var pm = MatchListPasses(listed, scratch);
-                                    drawnPasses = lastPassCount = pm.Count;
-                                    srpPassIndex = lastSrpPassIndex = pm.HasAny ? pm.FirstPass : -1;
-                                }
-                                else
-                                {
-                                    drawnPasses = lastPassCount = 1;
-                                    srpPassIndex = lastSrpPassIndex = -1;
-                                }
-                            }
-                        }
-                        else
-                        {
-                            drawnPasses = 1;
-                            srpPassIndex = pass >= 0 ? pass : -1;
-                        }
                         // Path 1: Coalesce consecutive static-batched draws with contiguous index ranges
                         // in the combined mesh into a single DrawIndexRange + Draw call.
-                        if (allowCoalescing && item.StaticBatchIndexCount > 0 && i + 1 < count
+                        bool notDots = !item.Dots.HasValue;
+                        if (notDots && allowCoalescing && item.StaticBatchIndexCount > 0 && i + 1 < count
                             && CanCoalesceStaticBatch(in item, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags,
                                 out var headSbMr, out bool headSbLm, out var headSbWind, out bool headSbWindDrawn, out bool headSbWindMotion))
                         {
@@ -2228,7 +2235,7 @@ namespace Unbound.Runtime
                         }
                         // Path 2: Coalesce consecutive instanced Terrain patches sharing the same
                         // edge-fold mesh, terrain renderer, and material into one GPU instanced batch.
-                        if (allowCoalescing && item.Setup.HasValue && i + 1 < count
+                        if (notDots && allowCoalescing && item.Setup.HasValue && i + 1 < count
                             && IsInstancedTerrainPatch(in item, effectiveDrawMat, hasOverride, passTags, out var headTr, out var headTp))
                         {
                             ulong headMatHandle = materialHandles[i];
@@ -2266,7 +2273,7 @@ namespace Unbound.Runtime
                             }
                         }
                         // Path 3: Coalesce consecutive compatible MeshRenderer draws into one hardware GPU instanced batch.
-                        if (allowAutoInstancing && i + 1 < count)
+                        if (notDots && allowAutoInstancing && i + 1 < count)
                         {
                             var effectiveMat = effectiveDrawMat;
                             if (CanAutoInstance(in item, effectiveMat, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags,
@@ -4050,7 +4057,20 @@ namespace Unbound.Runtime
             bool needLighting = lightmaps || probes || checkReflectionProbes || checkWindTrees || s_ShadowmaskLight != null;
             var renderer = item.Renderer;
             uint rlm = renderer != null ? renderer.renderingLayerMask : (item.RenderingLayerMask ?? DefaultRenderingLayerMask);
-            bool needPool = needLighting || rlm != DefaultRenderingLayerMask || renderer is TreeRenderer;
+            bool needPool;
+            if (renderer != null)
+            {
+                needPool = needLighting || rlm != DefaultRenderingLayerMask || renderer is TreeRenderer;
+            }
+            else
+            {
+                var lighting = item.Lighting;
+                needPool = rlm != DefaultRenderingLayerMask
+                    || (lighting != null
+                        && ((lightmaps && lighting.LightmapIndex >= 0)
+                            || (probes && lighting.Probes == LightProbeUsage.BlendProbes)
+                            || (checkReflectionProbes && lighting.Reflections != ReflectionProbeUsage.Off)));
+            }
             var pooled = needPool ? DrawPropertyPool.Begin() : default;
             try
             {
@@ -4897,7 +4917,7 @@ namespace Unbound.Runtime
                         int rawLm = (!isShadows && it.Renderer != null) ? it.Renderer.lightmapIndex : -1;
                         int lm = (rawLm >= 0 && rawLm < 0xFFFE) ? rawLm : -1;
                         uint modeBit = it.Dots.HasValue ? 2u : 0u;
-                        bool mirrored = it.StaticBatchIndexCount > 0 && it.Renderer is MeshRenderer sbMr && sbMr.m_StaticBatchRoot == null
+                        bool mirrored = (it.Dots.HasValue || (it.StaticBatchIndexCount > 0 && it.Renderer is MeshRenderer sbMr && sbMr.m_StaticBatchRoot == null))
                             ? false : IsMirrored(in it.Model);
                         uint stateBits = (mirrored ? 1u : 0u) | modeBit | ((uint)(ushort)(lm + 1) << 2);
                         var effMat = overrideMaterial ?? it.Material;

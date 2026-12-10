@@ -1176,6 +1176,9 @@ struct UniformCaches {
     /// keyed by `(program_id, binding_index, props_start, props_len) -> byte offset`.
     shared_dots_metadata: HashMap<(u32, u8, u32, u32), u32>,
     last_dots_metadata: Option<((u32, u8, u32, u32), u32)>,
+    /// 1-entry cache remembering `(program_id, props_start, props_len)` when scanning `overrides`
+    /// matched zero declared uniform overrides (typical of DOTS batches with metadata-only props).
+    last_empty_override: Option<(u32, u32, u32)>,
 }
 
 /// Optional per-draw hints for DOTS instancing uniform packing.
@@ -1222,6 +1225,7 @@ impl UniformCaches {
         self.max_tail_pad = 0;
         self.shared_dots_metadata.clear();
         self.last_dots_metadata = None;
+        self.last_empty_override = None;
     }
 }
 
@@ -4039,31 +4043,48 @@ fn push_program_uniforms_with_hints(
         values.instance.is_none() && !values.instance_empty && values.element.is_none();
     let mut any_non_tex_derived = false;
     if block.is_some() && !values.overrides.is_empty() {
-        let hidden = values.hidden;
-        for (idx, (property, value)) in values.overrides.iter().enumerate() {
-            if hidden == Some(*property) {
-                continue;
-            }
-            let bidx = (property.id() as usize) & 511;
-            if (layout.override_bits[bidx >> 6] >> (bidx & 63)) & 1 == 0 {
-                continue;
-            }
-            if let Some(target) = layout.find_override(*property) {
-                override_mask |= target.binding_mask;
-                array_override_mask |= target.array_binding_mask;
-                if !matches!(
-                    value,
-                    PropertyValue::Float(_)
-                        | PropertyValue::Int(_)
-                        | PropertyValue::Vector(_)
-                        | PropertyValue::Matrix(_)
-                ) {
-                    simple_overrides = false;
+        let empty_key = if values.hidden.is_none()
+            && let Some(hint) = dots_hint
+            && let Some((p_start, p_len)) = hint.props_range
+        {
+            Some((program_id, p_start, p_len))
+        } else {
+            None
+        };
+        if empty_key.is_none() || caches.last_empty_override != empty_key {
+            let hidden = values.hidden;
+            for (idx, (property, value)) in values.overrides.iter().enumerate() {
+                if hidden == Some(*property) {
+                    continue;
                 }
-                if target.is_tex_derived_base() && !matches!(value, PropertyValue::Texture { .. }) {
-                    any_non_tex_derived = true;
+                let bidx = (property.id() as usize) & 511;
+                if (layout.override_bits[bidx >> 6] >> (bidx & 63)) & 1 == 0 {
+                    continue;
                 }
-                caches.override_scratch.push((idx as u32, target));
+                if let Some(target) = layout.find_override(*property) {
+                    override_mask |= target.binding_mask;
+                    array_override_mask |= target.array_binding_mask;
+                    if !matches!(
+                        value,
+                        PropertyValue::Float(_)
+                            | PropertyValue::Int(_)
+                            | PropertyValue::Vector(_)
+                            | PropertyValue::Matrix(_)
+                    ) {
+                        simple_overrides = false;
+                    }
+                    if target.is_tex_derived_base()
+                        && !matches!(value, PropertyValue::Texture { .. })
+                    {
+                        any_non_tex_derived = true;
+                    }
+                    caches.override_scratch.push((idx as u32, target));
+                }
+            }
+            if let Some(k) = empty_key
+                && caches.override_scratch.is_empty()
+            {
+                caches.last_empty_override = Some(k);
             }
         }
     }
