@@ -399,6 +399,111 @@ namespace UnityEngine
             hasPass = true;
         }
 
+        /// <summary>Multi-tag equivalent of <see cref="GetSingleTagDrawInfo"/> for renderer lists
+        /// with one or more LightMode tags (matches <c>FrameBuilder.MatchListPasses</c> and
+        /// <c>FrameBuilder.HasDisabledTagPass</c>).</summary>
+        internal void GetTagListDrawInfo(List<string> tags, out int queue, out int firstPass, out int passCount,
+            out ulong variantKey, out int shaderId, out bool hasDisabled, out bool hasPass)
+        {
+            if (tags.Count == 1)
+            {
+                GetSingleTagDrawInfo(tags[0], out queue, out firstPass, out passCount, out variantKey, out shaderId, out hasDisabled, out hasPass);
+                return;
+            }
+            var s = m_State;
+            if (s.m_Parent != null) Inherit();
+            if (PendingEditorValidation != PendingValidation.None) ValidateDeferredEditorForDraw();
+            var sh = s.m_Shader;
+            queue = renderQueue;
+            if (sh == null || sh.m_Destroyed)
+            {
+                firstPass = -1;
+                passCount = 1;
+                variantKey = 0UL;
+                shaderId = 0;
+                hasDisabled = false;
+                hasPass = true;
+                return;
+            }
+            if (sh.IsLodHidden)
+            {
+                firstPass = -1;
+                passCount = 0;
+                variantKey = 0UL;
+                shaderId = sh.GetInstanceID();
+                hasDisabled = false;
+                hasPass = false;
+                return;
+            }
+            var passInfo = sh.PassInfo;
+            bool matchedAny;
+            if (passInfo != null)
+            {
+                firstPass = -1;
+                passCount = 0;
+                ulong matchedMask = 0UL;
+                List<int> matchedOverflow = null;
+                int totalPasses = passInfo.Passes.Count;
+                for (int m = 0; m < tags.Count; m++)
+                {
+                    var mode = tags[m];
+                    for (int p = 0; p < totalPasses; p++)
+                    {
+                        if (!passInfo.CanDraw(p) || passInfo.LightMode(p) != mode) continue;
+                        bool seen;
+                        if (p < 64)
+                        {
+                            ulong bit = 1UL << p;
+                            seen = (matchedMask & bit) != 0UL;
+                            matchedMask |= bit;
+                        }
+                        else
+                        {
+                            matchedOverflow ??= new List<int>();
+                            seen = matchedOverflow.Contains(p);
+                            if (!seen) matchedOverflow.Add(p);
+                        }
+                        if (!seen)
+                        {
+                            if (firstPass < 0) firstPass = p;
+                            passCount++;
+                        }
+                        break;
+                    }
+                }
+                matchedAny = passCount > 0;
+                bool anyDisabled = false;
+                if (HasDisabledPasses)
+                {
+                    for (int m = 0; m < tags.Count; m++)
+                    {
+                        if (PassDisabled(tags[m])) { anyDisabled = true; break; }
+                    }
+                }
+                hasDisabled = anyDisabled;
+            }
+            else
+            {
+                firstPass = -1;
+                passCount = 1;
+                matchedAny = true;
+                hasDisabled = false;
+            }
+            hasPass = matchedAny;
+            int srpPass = passInfo is { Found: true } && matchedAny ? firstPass : -1;
+            if (matchedAny)
+            {
+                variantKey = SrpVariantKeyForPass(srpPass, out shaderId);
+            }
+            else
+            {
+                variantKey = 0UL;
+                shaderId = sh.GetInstanceID();
+            }
+            firstPass = srpPass;
+            passCount = passInfo is { Found: true } ? passCount : 1;
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal ulong SyncFast()
         {
