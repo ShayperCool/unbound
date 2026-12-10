@@ -1,0 +1,38 @@
+{"k":"lower.found","v":true}
+{"k":"lower.name","v":"Probe/LowerCase"}
+{"k":"lower.queue","v":3000}
+{"k":"lower.propCount","v":6}
+{"k":"lower.prop.0","v":"_Tint:Color"}
+{"k":"lower.prop.1","v":"_Scale:Float"}
+{"k":"lower.prop.2","v":"_Factor:Range"}
+{"k":"lower.prop.3","v":"_Count:Int"}
+{"k":"lower.prop.4","v":"_Offset:Vector"}
+{"k":"lower.prop.5","v":"_MainTex:Texture"}
+{"k":"lower.passName","v":"MAIN"}
+{"k":"lower.draw.default","v":"32 64 96 255"}
+{"k":"lower.draw.override","v":"127 64 32 255"}
+{"k":"upper.found","v":true}
+{"k":"upper.name","v":"Probe/FallbackTarget"}
+{"k":"upper.draw","v":"32 64 127 255"}
+{"k":"s1d.found","v":true}
+{"k":"s1d.default.white","v":"255 255 255 255"}
+{"k":"s1d.default.black","v":"0 0 0 0"}
+{"k":"s1d.four.point.0","v":"0 0 64 255"}
+{"k":"s1d.four.point.1","v":"0 0 128 255"}
+{"k":"s1d.four.point.2","v":"0 0 192 255"}
+{"k":"s1d.four.point.3","v":"0 0 255 255"}
+{"k":"s1d.four.bilinear.0","v":"0 32 32 255"}
+{"k":"s1d.four.bilinear.mid","v":"0 80 80 255"}
+{"k":"s1d.ramp.point.0","v":"40 20 10 255"}
+{"k":"s1d.ramp.point.1","v":"100 80 40 255"}
+{"k":"s1d.ramp.point.2","v":"180 160 100 255"}
+{"k":"s1d.ramp.point.3","v":"250 240 200 255"}
+{"k":"s1d.ramp.bilinear.mid","v":"140 120 70 255"}
+{"k":"s1d.op.tex1D","v":"180 160 100 255"}
+{"k":"s1d.op.tex1Dlod","v":"180 160 100 255"}
+{"k":"s1d.op.tex1Dbias","v":"180 160 100 255"}
+{"k":"s1d.op.tex1Dgrad","v":"180 160 100 255"}
+{"k":"s1d.op.tex1D_dxdy","v":"180 160 100 255"}
+{"k":"s1d.op.tex1Dproj4","v":"180 160 100 255"}
+{"k":"s1d.op.vertTex1Dlod","v":"180 160 100 255"}
+{"k":"complete","v":true}

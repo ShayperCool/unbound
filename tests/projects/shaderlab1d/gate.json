@@ -1,0 +1,12 @@
+{
+  "commands": ["python3 tests/projects/shaderlab1d/run.py gate"],
+  "summary": "shaderlab1d: .*",
+  "engine_paths": [
+    "crates/unbound-app/src/shaderlab.rs",
+    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-shaders/src/fit.rs",
+    "crates/unbound-shaders/src/lib.rs",
+    "managed/UnityEngine/Graphics/ShaderLab.cs",
+    "managed/UnityEngine/Editor/AssetDependencies.cs"
+  ]
+}
