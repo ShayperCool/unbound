@@ -5,11 +5,11 @@
 #![cfg(target_os = "ios")]
 
 use crate::gfx::{
-    self, DRAW_FLAG_DOUBLE_SIDED, IosDrawItem, IosLightData, IosVertex, PendingMeshUpload,
-    PendingTextureUpload, SHADER_KIND_SPRITE_TRANSPARENT, SHADER_KIND_UI_OVERLAY, SubmittedFrame,
-    UTEX_FMT_ASTC_4X4_SRGB, UTEX_FMT_ASTC_4X4_UNORM, UTEX_FMT_ASTC_6X6_SRGB,
-    UTEX_FMT_ASTC_6X6_UNORM, UTEX_FMT_ASTC_8X8_SRGB, UTEX_FMT_ASTC_8X8_UNORM, UTEX_FMT_RGBA8_SRGB,
-    UTEX_FMT_RGBA8_UNORM,
+    self, DRAW_FLAG_DOUBLE_SIDED, DRAW_FLAG_TMP_SDF, IosDrawItem, IosLightData, IosVertex,
+    PendingMeshUpload, PendingTextureUpload, SHADER_KIND_SPRITE_TRANSPARENT,
+    SHADER_KIND_UI_OVERLAY, SubmittedFrame, UTEX_FMT_ASTC_4X4_SRGB, UTEX_FMT_ASTC_4X4_UNORM,
+    UTEX_FMT_ASTC_6X6_SRGB, UTEX_FMT_ASTC_6X6_UNORM, UTEX_FMT_ASTC_8X8_SRGB,
+    UTEX_FMT_ASTC_8X8_UNORM, UTEX_FMT_RGBA8_SRGB, UTEX_FMT_RGBA8_UNORM,
 };
 use crate::manifest::IosPackManifest;
 use crate::{metal_plugin, plugins};
@@ -717,7 +717,16 @@ impl IosMetalRenderer {
                     base_color: d.base_color,
                     emission_metallic: d.emission_metallic,
                     uv_st: d.uv_st,
-                    params: [d.smoothness, d.shader_kind as f32, d.alpha_cutoff, 0.0],
+                    params: [
+                        d.smoothness,
+                        d.shader_kind as f32,
+                        d.alpha_cutoff,
+                        if (d.flags & DRAW_FLAG_TMP_SDF) != 0 {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                    ],
                 };
                 let start = slot * self.draw_stride;
                 self.draw_staging[start..start + draw_size].copy_from_slice(pod_bytes(&ubo));

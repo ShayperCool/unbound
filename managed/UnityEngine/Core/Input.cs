@@ -1152,10 +1152,44 @@ namespace UnityEngine
             s_Touches.Clear();
             for (int i = 0; i < touches.Length; i++)
                 s_Touches.Add(touches[i]);
-            if (simulateMouseWithTouches && touches.Length > 0)
+
+            const int mouse0 = (int)KeyCode.Mouse0;
+            bool wasDown = s_Keys[mouse0];
+            s_KeysDown[mouse0] = false;
+            s_KeysUp[mouse0] = false;
+            s_MouseDelta = Vector3.zero;
+
+            if (!simulateMouseWithTouches)
+                return;
+
+            if (touches.Length > 0)
             {
-                var p = touches[0].position;
-                s_MousePosition = new Vector3(p.x, p.y, 0f);
+                var primary = touches[0];
+                var nextPos = new Vector3(primary.position.x, primary.position.y, 0f);
+                if (primary.phase == TouchPhase.Began)
+                {
+                    s_MousePosition = nextPos;
+                    s_Keys[mouse0] = true;
+                    s_KeysDown[mouse0] = !wasDown;
+                }
+                else if (primary.phase == TouchPhase.Moved || primary.phase == TouchPhase.Stationary)
+                {
+                    s_MouseDelta = new Vector3(primary.deltaPosition.x, primary.deltaPosition.y, 0f);
+                    s_MousePosition = nextPos;
+                    s_Keys[mouse0] = true;
+                    s_KeysDown[mouse0] = !wasDown;
+                }
+                else if (primary.phase == TouchPhase.Ended || primary.phase == TouchPhase.Canceled)
+                {
+                    s_MousePosition = nextPos;
+                    s_Keys[mouse0] = false;
+                    s_KeysUp[mouse0] = wasDown;
+                }
+            }
+            else if (wasDown)
+            {
+                s_Keys[mouse0] = false;
+                s_KeysUp[mouse0] = true;
             }
         }
 

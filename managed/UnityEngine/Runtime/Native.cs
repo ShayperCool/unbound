@@ -732,8 +732,17 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Decodes image file bytes (PNG, JPG, TGA, ...) to RGBA8, rows bottom first.</summary>
+        internal delegate bool DecodeImageHandler(ReadOnlySpan<byte> bytes, out int width, out int height, out bool jpeg, out Color32[] pixels);
+
+        /// <summary>Optional offline image decoder installed by standalone/mobile hosts (e.g.
+        /// UIKit/CoreGraphics on iOS) so Texture2D.LoadImage works without a desktop native bridge.</summary>
+        internal static DecodeImageHandler DecodeImageOverride;
+
         internal static bool DecodeImage(ReadOnlySpan<byte> bytes, out int width, out int height, out bool jpeg, out Color32[] pixels)
         {
+            var decoder = DecodeImageOverride;
+            if (decoder != null)
+                return decoder(bytes, out width, out height, out jpeg, out pixels);
             width = height = 0;
             jpeg = false;
             pixels = null;

@@ -152,6 +152,47 @@ namespace Unbound.IosHost
         [DllImport("__Internal")]
         static extern void unbound_ios_managed_log(int level, byte* utf8, int length);
 
+        [DllImport("__Internal")]
+        static extern int unbound_ios_decode_image(
+            byte* data,
+            int dataLen,
+            int* outWidth,
+            int* outHeight,
+            int* outIsJpeg,
+            byte** outPixels,
+            int* outPixelsLen);
+
+        [DllImport("__Internal")]
+        static extern void unbound_ios_free_bytes(byte* ptr);
+
+        static bool DecodeIosImage(ReadOnlySpan<byte> bytes, out int width, out int height, out bool jpeg, out Color32[] pixels)
+        {
+            width = height = 0;
+            jpeg = false;
+            pixels = null;
+            if (bytes.Length == 0) return false;
+            byte* raw = null;
+            int w = 0, h = 0, j = 0, len = 0;
+            int ok;
+            fixed (byte* src = bytes)
+                ok = unbound_ios_decode_image(src, bytes.Length, &w, &h, &j, &raw, &len);
+            try
+            {
+                if (ok == 0 || raw == null || w <= 0 || h <= 0 || len != w * h * 4)
+                    return false;
+                pixels = new Color32[w * h];
+                new ReadOnlySpan<byte>(raw, len).CopyTo(MemoryMarshal.AsBytes(pixels.AsSpan()));
+                width = w;
+                height = h;
+                jpeg = j != 0;
+                return true;
+            }
+            finally
+            {
+                if (raw != null) unbound_ios_free_bytes(raw);
+            }
+        }
+
         static bool s_Booted;
         static string s_DataDir = "";
 
@@ -187,6 +228,7 @@ namespace Unbound.IosHost
                 PlayerLoopDriver.s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
                 SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
                 Native.SetLogCallback(&ForwardLog);
+                Native.DecodeImageOverride = DecodeIosImage;
                 EditorSession.IsPlaying = true;
                 Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
                 Application.SetStackTraceLogType(LogType.Warning, StackTraceLogType.None);

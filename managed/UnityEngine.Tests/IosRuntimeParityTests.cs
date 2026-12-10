@@ -170,5 +170,56 @@ namespace UnityEngine.Tests
                 try { Directory.Delete(tmpDir, recursive: true); } catch { }
             }
         }
+
+        [Fact]
+        public void IosTouchesDriveInputTouchesAndSimulatedMouseButtons()
+        {
+            bool prevSim = Input.simulateMouseWithTouches;
+            try
+            {
+                Input.simulateMouseWithTouches = true;
+                Input.SetIosTouches(ReadOnlySpan<Touch>.Empty);
+
+                var began = new[]
+                {
+                    new Touch { fingerId = 1, position = new Vector2(120f, 340f), phase = TouchPhase.Began },
+                };
+                Input.SetIosTouches(began);
+                Assert.Equal(1, Input.touchCount);
+                Assert.Equal(new Vector2(120f, 340f), Input.GetTouch(0).position);
+                Assert.Equal(new Vector3(120f, 340f, 0f), Input.mousePosition);
+                Assert.True(Input.GetMouseButton(0));
+                Assert.True(Input.GetMouseButtonDown(0));
+                Assert.False(Input.GetMouseButtonUp(0));
+
+                var moved = new[]
+                {
+                    new Touch { fingerId = 1, position = new Vector2(150f, 360f), deltaPosition = new Vector2(30f, 20f), phase = TouchPhase.Moved },
+                };
+                Input.SetIosTouches(moved);
+                Assert.True(Input.GetMouseButton(0));
+                Assert.False(Input.GetMouseButtonDown(0));
+                Assert.Equal(new Vector3(150f, 360f, 0f), Input.mousePosition);
+
+                var ended = new[]
+                {
+                    new Touch { fingerId = 1, position = new Vector2(150f, 360f), phase = TouchPhase.Ended },
+                };
+                Input.SetIosTouches(ended);
+                Assert.False(Input.GetMouseButton(0));
+                Assert.False(Input.GetMouseButtonDown(0));
+                Assert.True(Input.GetMouseButtonUp(0));
+
+                Input.SetIosTouches(ReadOnlySpan<Touch>.Empty);
+                Assert.Equal(0, Input.touchCount);
+                Assert.False(Input.GetMouseButton(0));
+                Assert.False(Input.GetMouseButtonUp(0));
+            }
+            finally
+            {
+                Input.SetIosTouches(ReadOnlySpan<Touch>.Empty);
+                Input.simulateMouseWithTouches = prevSim;
+            }
+        }
     }
 }

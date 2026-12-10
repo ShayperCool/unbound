@@ -6,7 +6,8 @@ namespace UnityEngine
     public sealed partial class CanvasRenderer
     {
         Mesh m_PreparedMesh;
-        int m_MeshVersion, m_PreparedVersion = -1, m_TransparentVersion = -1;
+        internal int m_MeshVersion;
+        int m_PreparedVersion = -1, m_TransparentVersion = -1;
         bool m_MeshAllTransparent;
         Color m_PreparedTint;
         bool m_PreparedLinear;
