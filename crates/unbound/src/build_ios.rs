@@ -1042,7 +1042,10 @@ pub fn generate_merged_info_plist(
         "MinimumOSVersion".into(),
         format!("<string>{}</string>", xml_escape(deployment_target)),
     );
-    entries.insert("UILaunchScreen".into(), "<dict/>".into());
+    entries.insert(
+        "UILaunchStoryboardName".into(),
+        "<string>LaunchScreen</string>".into(),
+    );
     entries.insert(
         "UIRequiredDeviceCapabilities".into(),
         "<array>\n\t\t<string>arm64</string>\n\t\t<string>metal</string>\n\t</array>".into(),
@@ -1463,6 +1466,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         xcode_dir.join("LaunchScreen.storyboard"),
         LAUNCH_SCREEN_STORYBOARD,
     )?;
+    generate_ios_app_icon_catalog(&project_root, &xcode_dir)?;
 
     if let Some(gs_src) = &google_service_plist {
         fs::copy(gs_src, xcode_dir.join("GoogleService-Info.plist"))?;
@@ -3631,6 +3635,9 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     let app_ctrl_mm_build = pbx_id("PBXBuildFile:Classes/UnityAppController.mm");
     let info_plist_ref = pbx_id("PBXFileReference:Info.plist");
     let launch_sb_ref = pbx_id("PBXFileReference:LaunchScreen.storyboard");
+    let launch_sb_build = pbx_id("PBXBuildFile:LaunchScreen.storyboard");
+    let xcassets_ref = pbx_id("PBXFileReference:Images.xcassets");
+    let xcassets_build = pbx_id("PBXBuildFile:Images.xcassets");
     let data_dir_ref = pbx_id("PBXFileReference:Data");
     let data_dir_build = pbx_id("PBXBuildFile:Data");
     let lib_unbound_ref = pbx_id("PBXFileReference:Libraries/libunbound_ios.a");
@@ -3708,12 +3715,17 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     let mut file_refs_section = String::new();
     let mut sources_phase_files = vec![main_mm_build.clone(), app_ctrl_mm_build.clone()];
     let mut frameworks_phase_files = vec![lib_unbound_build.clone()];
-    let mut resources_phase_files = vec![data_dir_build.clone()];
+    let mut resources_phase_files = vec![
+        data_dir_build.clone(),
+        launch_sb_build.clone(),
+        xcassets_build.clone(),
+    ];
     let mut embed_phase_files: Vec<String> = Vec::new();
     let mut libs_group_children = vec![lib_unbound_ref.clone()];
     let mut resources_group_children = vec![
         info_plist_ref.clone(),
         launch_sb_ref.clone(),
+        xcassets_ref.clone(),
         data_dir_ref.clone(),
     ];
     let mut frameworks_group_children: Vec<String> = Vec::new();
@@ -3727,6 +3739,12 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     ));
     build_files_section.push_str(&format!(
         "\t\t{data_dir_build} /* Data in Resources */ = {{isa = PBXBuildFile; fileRef = {data_dir_ref}; }};\n"
+    ));
+    build_files_section.push_str(&format!(
+        "\t\t{launch_sb_build} /* LaunchScreen.storyboard in Resources */ = {{isa = PBXBuildFile; fileRef = {launch_sb_ref}; }};\n"
+    ));
+    build_files_section.push_str(&format!(
+        "\t\t{xcassets_build} /* Images.xcassets in Resources */ = {{isa = PBXBuildFile; fileRef = {xcassets_ref}; }};\n"
     ));
     build_files_section.push_str(&format!(
         "\t\t{lib_unbound_build} /* libunbound_ios.a in Frameworks */ = {{isa = PBXBuildFile; fileRef = {lib_unbound_ref}; }};\n"
@@ -3751,6 +3769,9 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     ));
     file_refs_section.push_str(&format!(
         "\t\t{launch_sb_ref} /* LaunchScreen.storyboard */ = {{isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = \"<group>\"; }};\n"
+    ));
+    file_refs_section.push_str(&format!(
+        "\t\t{xcassets_ref} /* Images.xcassets */ = {{isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Images.xcassets; sourceTree = \"<group>\"; }};\n"
     ));
     file_refs_section.push_str(&format!(
         "\t\t{data_dir_ref} /* Data */ = {{isa = PBXFileReference; lastKnownFileType = folder; path = Data; sourceTree = \"<group>\"; }};\n"
@@ -4123,6 +4144,7 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 		{target_debug_cfg_id} /* Debug */ = {{
 			isa = XCBuildConfiguration;
 			buildSettings = {{
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CURRENT_PROJECT_VERSION = {build_number_q};
 {team_setting}{managed_preproc_setting}				FRAMEWORK_SEARCH_PATHS = {fw_paths_pbx};
 				GCC_PRECOMPILE_PREFIX_HEADER = YES;
@@ -4144,6 +4166,7 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 		{target_release_cfg_id} /* Release */ = {{
 			isa = XCBuildConfiguration;
 			buildSettings = {{
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CURRENT_PROJECT_VERSION = {build_number_q};
 				DEAD_CODE_STRIPPING = YES;
 {team_setting}{managed_preproc_setting}				FRAMEWORK_SEARCH_PATHS = {fw_paths_pbx};
@@ -4236,6 +4259,215 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
 // =============================================================================
 // Generated Objective-C++ Runtime Host & Unity Native Plugin Headers
 // =============================================================================
+
+fn generate_ios_app_icon_catalog(project_root: &Path, xcode_dir: &Path) -> Result<()> {
+    let xcassets = xcode_dir.join("Images.xcassets");
+    let appiconset = xcassets.join("AppIcon.appiconset");
+    fs::create_dir_all(&appiconset)?;
+
+    fs::write(
+        xcassets.join("Contents.json"),
+        "{\n  \"info\" : {\n    \"author\" : \"xcode\",\n    \"version\" : 1\n  }\n}\n",
+    )?;
+
+    fs::write(
+        appiconset.join("Contents.json"),
+        r#"{
+  "images" : [
+    {
+      "filename" : "Icon-1024.png",
+      "idiom" : "universal",
+      "platform" : "ios",
+      "size" : "1024x1024"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+"#,
+    )?;
+
+    let icon_dst = appiconset.join("Icon-1024.png");
+    if let Some(src_icon) = find_project_ios_icon(project_root) {
+        let converted = Command::new("/usr/bin/sips")
+            .args(["-z", "1024", "1024", "-s", "format", "png"])
+            .arg(&src_icon)
+            .arg("--out")
+            .arg(&icon_dst)
+            .output()
+            .is_ok_and(|o| o.status.success() && icon_dst.is_file());
+        if converted {
+            return Ok(());
+        }
+    }
+
+    // Clean fallback solid/gradient 1024x1024 opaque RGB PNG when no PlayerSettings icon is set.
+    write_fallback_app_icon_png(&icon_dst, 1024, 1024)?;
+    Ok(())
+}
+
+fn find_project_ios_icon(project_root: &Path) -> Option<PathBuf> {
+    let ps_path = project_root.join("ProjectSettings/ProjectSettings.asset");
+    let text = fs::read_to_string(&ps_path).ok()?;
+    let docs = unbound_yaml::parse_documents(&text).ok()?;
+    let mut best_iphone: Option<(i64, String)> = None;
+    let mut best_default: Option<(i64, String)> = None;
+
+    for doc in &docs {
+        let Some(targets) = doc.body.get("m_BuildTargetIcons").and_then(|v| v.as_seq()) else {
+            continue;
+        };
+        for target_entry in targets {
+            let bt = target_entry
+                .get("m_BuildTarget")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let is_iphone = bt.eq_ignore_ascii_case("iPhone") || bt.eq_ignore_ascii_case("iOS");
+            let is_default = bt.is_empty();
+            if !is_iphone && !is_default {
+                continue;
+            }
+            let Some(icons) = target_entry.get("m_Icons").and_then(|v| v.as_seq()) else {
+                continue;
+            };
+            for icon in icons {
+                let width = icon.get("m_Width").and_then(|v| v.as_i64()).unwrap_or(0);
+                let Some(guid) = icon
+                    .get("m_Icon")
+                    .and_then(|m| m.get("guid"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|g| g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+                else {
+                    continue;
+                };
+                let slot = if is_iphone {
+                    &mut best_iphone
+                } else {
+                    &mut best_default
+                };
+                if slot.as_ref().is_none_or(|(w, _)| width > *w) {
+                    *slot = Some((width, guid.to_ascii_lowercase()));
+                }
+            }
+        }
+    }
+
+    let chosen_guid = best_iphone.or(best_default)?.1;
+    let assets_dir = project_root.join("Assets");
+    if !assets_dir.is_dir() {
+        return None;
+    }
+    for entry in WalkDir::new(&assets_dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
+        {
+            continue;
+        }
+        let Ok(meta_text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let has_guid = meta_text.lines().any(|l| {
+            l.trim()
+                .strip_prefix("guid:")
+                .is_some_and(|g| g.trim().eq_ignore_ascii_case(&chosen_guid))
+        });
+        if has_guid {
+            let asset_path = path.with_extension("");
+            if asset_path.is_file() {
+                return Some(asset_path);
+            }
+        }
+    }
+    None
+}
+
+fn write_fallback_app_icon_png(path: &Path, width: u32, height: u32) -> Result<()> {
+    // Minimal valid uncompressed-DEFLATE RGB8 PNG (opaque, App Store compliant).
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            }
+        }
+        !crc
+    }
+    fn adler32(bytes: &[u8]) -> u32 {
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in bytes {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        (s2 << 16) | s1
+    }
+    fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        let c = crc32(&out[start..]);
+        out.extend_from_slice(&c.to_be_bytes());
+    }
+
+    let row_len = 1 + (width as usize) * 3;
+    let mut raw = Vec::with_capacity(row_len * (height as usize));
+    for y in 0..height {
+        raw.push(0); // filter type None
+        let t = y as f32 / height.max(1) as f32;
+        let r = (24.0 + t * 28.0) as u8;
+        let g = (48.0 + t * 64.0) as u8;
+        let b = (96.0 + t * 92.0) as u8;
+        for _ in 0..width {
+            raw.push(r);
+            raw.push(g);
+            raw.push(b);
+        }
+    }
+
+    // Wrap raw scanlines in valid zlib stored blocks (max 65535 bytes per block).
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let end = (offset + 65535).min(raw.len());
+        let block = &raw[offset..end];
+        let is_final = end == raw.len();
+        zlib.push(u8::from(is_final));
+        let len = block.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+        offset = end;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // color type RGB (no alpha)
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    fs::write(path, png)?;
+    Ok(())
+}
 
 fn write_unity_ios_runtime_sources(xcode_dir: &Path) -> Result<()> {
     let classes_dir = xcode_dir.join("Classes");
@@ -6139,6 +6371,62 @@ SpriteRenderer:
             "public class ServiceHelper {}",
             &attrs
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generates_app_icon_asset_catalog_and_launch_screen_in_xcode_project() {
+        let dir = std::env::temp_dir().join(format!("unbound-ios-icon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let proj_dir = dir.join("Project");
+        let xcode_dir = dir.join("Xcode");
+        fs::create_dir_all(proj_dir.join("Assets")).unwrap();
+        fs::create_dir_all(&xcode_dir).unwrap();
+
+        generate_ios_app_icon_catalog(&proj_dir, &xcode_dir).unwrap();
+        assert!(xcode_dir.join("Images.xcassets/Contents.json").is_file());
+        let appicon_json =
+            fs::read_to_string(xcode_dir.join("Images.xcassets/AppIcon.appiconset/Contents.json"))
+                .unwrap();
+        assert!(appicon_json.contains("Icon-1024.png"));
+        let png_bytes =
+            fs::read(xcode_dir.join("Images.xcassets/AppIcon.appiconset/Icon-1024.png")).unwrap();
+        assert_eq!(&png_bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        generate_xcode_project(
+            &xcode_dir,
+            &XcodeProjectSpec {
+                product_name: "IconSample",
+                bundle_id: "com.example.iconsample",
+                version_name: "1.0.0",
+                build_number: "1",
+                deployment_target: "15.0",
+                team_id: None,
+                has_google_service_plist: false,
+                has_managed_aot: false,
+                staged_plugins: &[],
+            },
+        )
+        .unwrap();
+
+        let pbx =
+            fs::read_to_string(xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj")).unwrap();
+        assert!(pbx.contains("Images.xcassets in Resources"));
+        assert!(pbx.contains("LaunchScreen.storyboard in Resources"));
+        assert!(pbx.contains("ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;"));
+
+        let plist = generate_merged_info_plist(
+            &proj_dir,
+            "IconSample",
+            "com.example.iconsample",
+            "1.0.0",
+            "1",
+            "15.0",
+            &["UIInterfaceOrientationPortrait"],
+        );
+        assert!(plist.contains("<key>UILaunchStoryboardName</key>"));
+        assert!(plist.contains("<string>LaunchScreen</string>"));
 
         let _ = fs::remove_dir_all(&dir);
     }

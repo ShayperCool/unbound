@@ -103,8 +103,9 @@ namespace UnityEditor
             foreach (var request in list)
                 if (!AssetPaths.Hidden(request.Path) && Exists(request.Path) && !File.Exists(FileOf(request.Path) + ".meta"))
                     AssetModificationProcessorInternal.OnWillCreateAsset(request.Path + ".meta");
-            var json = JsonSerializer.Serialize(new { paths = list }, s_Json);
-            var assets = JsonSerializer.Deserialize<ImportResult>(Native.Call("asset-import", json), s_Json)?.Assets ?? Array.Empty<Imported>();
+            var assets = Native.IsReady
+                ? (JsonSerializer.Deserialize<ImportResult>(Native.Call("asset-import", JsonSerializer.Serialize(new { paths = list }, s_Json)), s_Json)?.Assets ?? Array.Empty<Imported>())
+                : ImportOffline(list);
             var guids = new string[list.Count];
             // A large batch is listed again from the engine when next asked (cheaper than each edit).
             bool relist = list.Count <= RelistLimit;
@@ -128,6 +129,89 @@ namespace UnityEditor
             if (list.Count > 0) UnityEditor.Presets.Preset.ResetDefaultsCache();
             WriteOwnSections(assets);
             return guids;
+        }
+
+        static Imported[] ImportOffline(List<ImportRequest> requests)
+        {
+            var results = new Imported[requests.Count];
+            for (int i = 0; i < requests.Count; i++)
+            {
+                var req = requests[i];
+                string path = req.Path ?? "";
+                string full = FileOf(path);
+                if (string.IsNullOrEmpty(full))
+                {
+                    results[i] = new Imported { Path = path, Guid = "" };
+                    continue;
+                }
+                string metaPath = full + ".meta";
+                bool isDir = Directory.Exists(full);
+                bool isFile = !isDir && File.Exists(full);
+                if (!isDir && !isFile)
+                {
+                    string removedGuid = "";
+                    if (s_ByPath != null && s_ByPath.TryGetValue(path, out var prev))
+                        removedGuid = prev.Guid ?? "";
+                    else if (File.Exists(metaPath))
+                        removedGuid = ReadGuidFromMetaFile(metaPath) ?? "";
+                    try { if (File.Exists(metaPath)) File.Delete(metaPath); } catch { }
+                    results[i] = new Imported
+                    {
+                        Path = path,
+                        Guid = "",
+                        Removed = removedGuid,
+                    };
+                    continue;
+                }
+
+                bool newMeta = false;
+                string guid = File.Exists(metaPath) ? ReadGuidFromMetaFile(metaPath) : null;
+                if (string.IsNullOrEmpty(guid))
+                {
+                    guid = Guid.NewGuid().ToString("N");
+                    newMeta = true;
+                    try
+                    {
+                        string ext = isDir ? "" : Path.GetExtension(full).ToLowerInvariant();
+                        long mainId = req.Main ?? 0;
+                        string metaBody = isDir
+                            ? $"fileFormatVersion: 2\nguid: {guid}\nfolderAsset: yes\nDefaultImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n"
+                            : (ext == ".asset" || ext == ".mat" || ext == ".prefab" || ext == ".anim" || ext == ".controller")
+                                ? $"fileFormatVersion: 2\nguid: {guid}\nNativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: {mainId}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n"
+                                : $"fileFormatVersion: 2\nguid: {guid}\nDefaultImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n";
+                        File.WriteAllText(metaPath, metaBody);
+                    }
+                    catch { }
+                }
+
+                string kind = isDir ? "folder" : Path.GetExtension(full).ToLowerInvariant() switch
+                {
+                    ".cs" => "script",
+                    ".unity" => "scene",
+                    ".prefab" => "prefab",
+                    ".mat" => "material",
+                    ".asset" => "yaml",
+                    ".png" or ".jpg" or ".jpeg" or ".tga" or ".psd" or ".exr" => "texture",
+                    ".fbx" or ".obj" => "model",
+                    ".wav" or ".mp3" or ".ogg" => "audio",
+                    ".shader" => "shader",
+                    ".txt" or ".json" or ".bytes" or ".xml" => "text",
+                    _ => "other",
+                };
+
+                results[i] = new Imported
+                {
+                    Path = path,
+                    Guid = guid,
+                    Kind = kind,
+                    Importer = "",
+                    Labels = Array.Empty<string>(),
+                    Bundle = "",
+                    Variant = "",
+                    NewMeta = newMeta,
+                };
+            }
+            return results;
         }
 
         /// <summary>The most paths whose listing entries are edited in place; more are listed again
@@ -316,6 +400,11 @@ namespace UnityEditor
                 return;
             }
             using var write = SessionImports.Write();
+            if (!Native.IsReady)
+            {
+                Invalidate();
+                return;
+            }
             ApplyRefresh(Native.Call("asset-refresh", "{}"));
             ReimportChanged(ProjectImports.ChangedSinceSeen());
         }
@@ -1027,20 +1116,26 @@ namespace UnityEditor
         /// platform settings ("" for one that has them, and for a release family whose files are
         /// not measured).</summary>
         static string PluginMetaSection(string path) =>
-            JsonDocument.Parse(Native.Call("plugin-meta-section", JsonSerializer.Serialize(new { path }))).RootElement.GetProperty("section").GetString() ?? "";
+            Native.IsReady
+                ? (JsonDocument.Parse(Native.Call("plugin-meta-section", JsonSerializer.Serialize(new { path }))).RootElement.GetProperty("section").GetString() ?? "")
+                : "";
 
         /// <summary>The section the Editor writes into a .meta that holds the GUID alone: a new
         /// asset's, or the texture and audio importers' oldest settings ("" where it is not
         /// measured).</summary>
         internal static string LabelMetaSection(string path) =>
-            JsonDocument.Parse(Native.Call("label-meta-section", JsonSerializer.Serialize(new { path }))).RootElement.GetProperty("section").GetString() ?? "";
+            Native.IsReady
+                ? (JsonDocument.Parse(Native.Call("label-meta-section", JsonSerializer.Serialize(new { path }))).RootElement.GetProperty("section").GetString() ?? "")
+                : "";
 
         static string s_ScriptMetaSection;
 
         /// <summary>The MonoImporter section a script's .meta gets when it is written again
         /// (empty for a release family whose files are not measured).</summary>
         static string ScriptMetaSection => s_ScriptMetaSection ??=
-            JsonDocument.Parse(Native.Call("script-meta-section", "{}")).RootElement.GetProperty("section").GetString() ?? "";
+            Native.IsReady
+                ? (JsonDocument.Parse(Native.Call("script-meta-section", "{}")).RootElement.GetProperty("section").GetString() ?? "")
+                : "";
     }
 }
 

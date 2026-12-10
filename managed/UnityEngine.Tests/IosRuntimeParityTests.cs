@@ -221,5 +221,37 @@ namespace UnityEngine.Tests
                 Input.simulateMouseWithTouches = prevSim;
             }
         }
+
+        [Fact]
+        public void HeadlessAssetDatabaseImportAndRefreshWorkWithoutNativeConnection()
+        {
+            string prevProject = ProjectInfo.ProjectPath;
+            string tmpProj = Path.Combine(Path.GetTempPath(), $"unbound-headless-adb-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(Path.Combine(tmpProj, "Assets"));
+            try
+            {
+                ProjectInfo.ProjectPath = tmpProj;
+                UnityEditor.AssetDatabase.Invalidate();
+
+                var mat = new Material(Shader.Find("Standard") ?? Shader.Create("Standard", 2000));
+                UnityEditor.AssetDatabase.CreateAsset(mat, "Assets/HeadlessMat.mat");
+
+                Assert.True(File.Exists(Path.Combine(tmpProj, "Assets", "HeadlessMat.mat")));
+                Assert.True(File.Exists(Path.Combine(tmpProj, "Assets", "HeadlessMat.mat.meta")));
+
+                string guid = UnityEditor.AssetDatabase.AssetPathToGUID("Assets/HeadlessMat.mat");
+                Assert.Equal(32, guid.Length);
+
+                // Refresh must succeed cleanly without Native.IsReady.
+                UnityEditor.AssetDatabase.Refresh();
+                Assert.Equal("Assets/HeadlessMat.mat", UnityEditor.AssetDatabase.GUIDToAssetPath(guid));
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = prevProject;
+                UnityEditor.AssetDatabase.Invalidate();
+                try { Directory.Delete(tmpProj, recursive: true); } catch { }
+            }
+        }
     }
 }

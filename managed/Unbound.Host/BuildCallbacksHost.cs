@@ -75,6 +75,16 @@ internal static class BuildCallbacksHost
             if (result.Dll == null) continue;
             var spec = setup.Compilation.Assemblies.First(a => a.Name == result.Name);
             var assembly = new GameAssembly { Name = result.Name, Dll = result.Dll, Pdb = result.Pdb };
+            foreach (var srcFile in spec.Sources)
+            {
+                string metaPath = srcFile + ".meta";
+                if (!File.Exists(metaPath)) continue;
+                string? guid = ReadMetaGuid(metaPath);
+                if (string.IsNullOrEmpty(guid)) continue;
+                string stem = Path.GetFileNameWithoutExtension(srcFile);
+                if (!string.IsNullOrEmpty(stem))
+                    assembly.Scripts.Add((stem, guid, "", stem));
+            }
             assemblies.Add(assembly);
             added.Add(assembly.Name);
             foreach (var plugin in spec.Plugins)
@@ -84,6 +94,7 @@ internal static class BuildCallbacksHost
             }
         }
         GameDomain.Load(assemblies, setup.FacadeDir);
+        ConfigureHeadlessAssetBridge();
 
         var discovered = BuildCallbackPipeline.Discover(GameDomain.Assemblies());
         return new BuildCallbacksPrepareResponse
@@ -142,5 +153,159 @@ internal static class BuildCallbacksHost
         };
 
         return new RunBuildCallbacksResponse { Invoked = invoked };
+    }
+
+    static string? ReadMetaGuid(string metaPath)
+    {
+        try
+        {
+            foreach (string line in File.ReadLines(metaPath))
+            {
+                string t = line.Trim();
+                if (t.StartsWith("guid:", StringComparison.Ordinal))
+                {
+                    string g = t.Substring(5).Trim();
+                    if (g.Length == 32) return g.ToLowerInvariant();
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    static void ConfigureHeadlessAssetBridge()
+    {
+        if (Native.IsReady) return;
+
+        Resources.PackedFinder = (query, folder) =>
+        {
+            var found = new List<(string Guid, string Path)>();
+            string q = (query ?? "").Replace('\\', '/').Trim('/');
+            string prefix = string.IsNullOrEmpty(q) ? "" : q + "/";
+            foreach (var assetPath in AssetDatabase.GetAllAssetPaths())
+            {
+                string norm = assetPath.Replace('\\', '/');
+                int resIdx = norm.LastIndexOf("/Resources/", StringComparison.OrdinalIgnoreCase);
+                if (resIdx < 0) continue;
+                string tail = norm.Substring(resIdx + "/Resources/".Length);
+                string ext = Path.GetExtension(tail);
+                string resPath = string.IsNullOrEmpty(ext) ? tail : tail.Substring(0, tail.Length - ext.Length);
+                bool match = !folder
+                    ? string.Equals(resPath, q, StringComparison.OrdinalIgnoreCase)
+                    : (string.IsNullOrEmpty(q)
+                        || string.Equals(resPath, q, StringComparison.OrdinalIgnoreCase)
+                        || resPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+                if (match)
+                {
+                    string guid = AssetDatabase.AssetPathToGUID(assetPath);
+                    if (!string.IsNullOrEmpty(guid))
+                        found.Add((guid, assetPath));
+                }
+            }
+            return found;
+        };
+
+        AssetDatabaseRuntime.InfoOverride = guid =>
+        {
+            string relPath = AssetDatabase.GUIDToAssetPath(guid);
+            if (string.IsNullOrEmpty(relPath))
+                throw new InvalidOperationException($"headless asset '{guid}' not found");
+            string fullPath = Path.Combine(ProjectInfo.ProjectPath ?? "", relPath);
+            string ext = Path.GetExtension(fullPath).ToLowerInvariant();
+            string kind = Directory.Exists(fullPath) ? "folder" : ext switch
+            {
+                ".prefab" => "prefab",
+                ".asset" or ".mat" or ".anim" or ".controller" or ".overridecontroller" or ".guiskin" or ".fontsettings" => "yaml",
+                ".txt" or ".json" or ".bytes" or ".xml" or ".csv" or ".yaml" or ".yml" => "text",
+                ".png" or ".jpg" or ".jpeg" or ".tga" or ".psd" or ".exr" => "texture",
+                ".wav" or ".mp3" or ".ogg" => "audio",
+                ".ttf" or ".otf" => "font",
+                _ => "other",
+            };
+            return new AssetDatabaseRuntime.AssetInfo
+            {
+                Guid = guid,
+                Path = relPath,
+                File = fullPath,
+                Kind = kind,
+            };
+        };
+
+        Native.DocumentLoaderOverride = key =>
+        {
+            if (string.IsNullOrEmpty(key)) return null;
+            string clean = key.StartsWith("raw:", StringComparison.Ordinal) ? key.Substring(4) : key;
+            string relPath = clean.Contains('/') ? clean : AssetDatabase.GUIDToAssetPath(clean);
+            if (string.IsNullOrEmpty(relPath)) return null;
+            string fullPath = Path.Combine(ProjectInfo.ProjectPath ?? "", relPath);
+            if (!File.Exists(fullPath)) return null;
+            return ParseUnityYamlDocumentsOffline(fullPath);
+        };
+
+        AssetDatabaseRuntime.Importers["text"] = info =>
+        {
+            string name = Path.GetFileNameWithoutExtension(info.Path);
+            long size = File.Exists(info.File) ? new FileInfo(info.File).Length : 0;
+            var asset = File.Exists(info.File)
+                ? new TextAsset(info.File, name, size)
+                : new TextAsset("") { name = name };
+            asset.IsPersistentAsset = true;
+            var lf = new LoadedFile { MainObject = asset };
+            lf.Objects[4900000] = asset;
+            return lf;
+        };
+    }
+
+    static List<YDocument> ParseUnityYamlDocumentsOffline(string filePath)
+    {
+        var docs = new List<YDocument>();
+        string text;
+        try { text = File.ReadAllText(filePath); }
+        catch { return docs; }
+
+        int pos = 0;
+        int len = text.Length;
+        while (pos < len)
+        {
+            int hdr = text.IndexOf("--- !u!", pos, StringComparison.Ordinal);
+            if (hdr < 0) break;
+            int lineEnd = text.IndexOf('\n', hdr);
+            if (lineEnd < 0) lineEnd = len;
+            string headerLine = text.Substring(hdr + 7, lineEnd - (hdr + 7)).Trim();
+            int nextHdr = text.IndexOf("\n--- !u!", lineEnd, StringComparison.Ordinal);
+            int bodyEnd = nextHdr < 0 ? len : nextHdr + 1;
+            string bodyText = text.Substring(lineEnd, bodyEnd - lineEnd).TrimStart('\r', '\n');
+            pos = bodyEnd;
+
+            int amp = headerLine.IndexOf('&');
+            if (amp < 0) continue;
+            if (!int.TryParse(headerLine.Substring(0, amp).Trim(), out int classId)) continue;
+            string fidStr = headerLine.Substring(amp + 1).Trim();
+            bool stripped = fidStr.EndsWith("stripped", StringComparison.Ordinal);
+            if (stripped) fidStr = fidStr.Substring(0, fidStr.Length - "stripped".Length).Trim();
+            if (!long.TryParse(fidStr, out long fileId)) continue;
+
+            try
+            {
+                var parsed = UnityYamlText.ParseTopLevel(bodyText);
+                var node = parsed.ToNode();
+                if (node != null && node.Kind == YKind.Map && node.Keys != null && node.Keys.Length > 0)
+                {
+                    docs.Add(new YDocument
+                    {
+                        ClassId = classId,
+                        FileId = fileId,
+                        Stripped = stripped,
+                        TypeName = node.Keys[0],
+                        Body = node.Values[0],
+                    });
+                }
+            }
+            catch
+            {
+                // Skip non-YAML or binary documents gracefully.
+            }
+        }
+        return docs;
     }
 }
