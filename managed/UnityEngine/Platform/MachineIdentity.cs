@@ -51,12 +51,42 @@ namespace Unbound.Runtime
             }
         }
 
+        static Gpu s_AndroidGpu;
+        static string s_AndroidOperatingSystem;
+        static string s_AndroidDeviceModel;
+
+        /// <summary>Sets the live Android GPU identity read from `wgpu::Adapter::get_info()`.</summary>
+        internal static void SetAndroidGpu(string name, string vendor, string version, int vendorId, int deviceId)
+        {
+            if (string.IsNullOrEmpty(name)) return;
+            s_AndroidGpu = new Gpu
+            {
+                Name = name,
+                Vendor = string.IsNullOrEmpty(vendor) ? "Unknown" : vendor,
+                Version = string.IsNullOrEmpty(version) ? "OpenGL ES 3.0" : version,
+                VendorId = vendorId,
+                DeviceId = deviceId,
+                MemoryMb = 1024,
+            };
+        }
+
+        /// <summary>Sets the Android OS and device model strings read from Android system properties.</summary>
+        internal static void SetAndroidOs(string operatingSystem, string deviceModel)
+        {
+            if (!string.IsNullOrEmpty(operatingSystem)) s_AndroidOperatingSystem = operatingSystem;
+            if (!string.IsNullOrEmpty(deviceModel)) s_AndroidDeviceModel = deviceModel;
+        }
+
+        internal static string AndroidOperatingSystem => s_AndroidOperatingSystem;
+        internal static string AndroidDeviceModel => s_AndroidDeviceModel;
+
         /// <summary>The GPU's identity as the run's graphics device reads it, null when it could
         /// not be read.</summary>
         internal static Gpu Graphics
         {
             get
             {
+                if (s_AndroidGpu != null) return s_AndroidGpu;
                 if (Compat.MacSystemInfoMeasured && s_MacHostCallForTests != null)
                     return MacHost?.Metal;
                 if (OperatingSystem.IsLinux() || (OperatingSystem.IsMacOS() && GraphicsDeviceProfile.Current.Type == UnityEngine.Rendering.GraphicsDeviceType.Metal))
@@ -546,6 +576,7 @@ namespace Unbound.Runtime
         /// <summary>The OpenGL Core device's identity (read once, by its profile).</summary>
         internal static unsafe Gpu ReadOpenGl()
         {
+            if (s_AndroidGpu != null) return s_AndroidGpu;
             try
             {
                 var queryDevices = (delegate* unmanaged[Cdecl]<int, IntPtr*, int*, uint>)Proc("eglQueryDevicesEXT");

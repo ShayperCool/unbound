@@ -749,6 +749,7 @@ namespace UnityEngine
         internal bool ReplaceImage(int width, int height, TextureFormat format, bool hasMipMap)
         {
             MainThreadCheck.Check("Reinitialize");
+            ClearExternalTexture();
             return ReinitializeImage(width, height, format, hasMipMap, m_Linear);
         }
 

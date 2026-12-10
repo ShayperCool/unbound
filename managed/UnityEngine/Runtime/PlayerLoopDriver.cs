@@ -577,10 +577,10 @@ namespace Unbound.Runtime
             s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
             LoadNativePlugins();
             SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
+            AssetImporters.EnsureRegistered();
             if (!ProjectInfo.IsAndroidPlayer)
             {
                 FrameBuilder.EnsureRegistered();
-                AssetImporters.EnsureRegistered();
             }
             CanvasSystem.EnsureRegistered();
             // UnityGUI draws after the overlay canvases.
