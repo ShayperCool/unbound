@@ -3362,6 +3362,12 @@ fn compile_ios_scripts(
         "SerializableAttribute".to_string(),
         "System.Serializable".to_string(),
         "System.SerializableAttribute".to_string(),
+        // Common Unity DI attributes (Zenject/Extenject, VContainer, Reflex) that derive from
+        // PreserveAttribute in precompiled assemblies and rely on reflection instantiation.
+        "Inject".to_string(),
+        "InjectAttribute".to_string(),
+        "InjectLocal".to_string(),
+        "InjectOptional".to_string(),
     ]
     .into_iter()
     .collect();
