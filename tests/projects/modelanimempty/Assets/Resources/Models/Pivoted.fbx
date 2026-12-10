@@ -25,7 +25,7 @@ GlobalSettings:  {
 }
 Definitions:  {
 	Version: 100
-	Count: 20
+	Count: 24
 	ObjectType: "AnimationStack" {
 		Count: 1
 	}
@@ -33,16 +33,16 @@ Definitions:  {
 		Count: 1
 	}
 	ObjectType: "Model" {
-		Count: 5
+		Count: 6
 	}
 	ObjectType: "NodeAttribute" {
-		Count: 5
+		Count: 6
 	}
 	ObjectType: "AnimationCurveNode" {
-		Count: 4
+		Count: 5
 	}
 	ObjectType: "AnimationCurve" {
-		Count: 4
+		Count: 5
 	}
 }
 Objects:  {
@@ -232,6 +232,47 @@ Objects:  {
 	NodeAttribute: 1019, "NodeAttribute::", "LimbNode" {
 		TypeFlags: "Skeleton"
 	}
+	Model: 1020, "Model::ScalePivotPartial", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",10,20,30
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",2,3,4
+			P: "DefaultAttributeIndex", "int", "Integer", "",0
+			P: "ScalingPivot", "Vector3D", "Vector", "",50,40,30
+		}
+		Shading: Y
+		Culling: "CullingOff"
+	}
+	NodeAttribute: 1021, "NodeAttribute::", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	AnimationCurveNode: 1022, "AnimCurveNode::Lcl Scaling", "" {
+		Properties70:  {
+			P: "d|X", "Number", "", "A",2
+			P: "d|Y", "Number", "", "A",50
+			P: "d|Z", "Number", "", "A",60
+		}
+	}
+	AnimationCurve: 1023, "AnimCurve::", "" {
+		Default: 2
+		KeyVer: 4009
+		KeyTime: *2 {
+			a: 0,46186158000
+		}
+		KeyValueFloat: *2 {
+			a: 2,4
+		}
+		KeyAttrFlags: *1 {
+			a: 8456
+		}
+		KeyAttrDataFloat: *4 {
+			a: 0,0,218434821,0
+		}
+		KeyAttrRefCount: *1 {
+			a: 2
+		}
+	}
 }
 Connections:  {
 	C: "OO",1001,1000
@@ -257,6 +298,11 @@ Connections:  {
 	C: "OP",1017,1016, "d|Y"
 	C: "OO",1018,1002
 	C: "OO",1019,1018
+	C: "OO",1020,1002
+	C: "OO",1021,1020
+	C: "OO",1022,1001
+	C: "OP",1022,1020, "Lcl Scaling"
+	C: "OP",1023,1022, "d|X"
 }
 Takes:  {
 	Current: "Take 001"

@@ -146,6 +146,15 @@ public class EmptyCurveProbe : MonoBehaviour
                     Record("clip." + name + "." + clip.name, ClipRecord(clip, isHuman));
             }
 
+            // Instantiated prefab rest poses for models with empty/partial curve nodes.
+            foreach (var restName in new[] { "ChannelsGenericOff", "AllEmptyTake" })
+            {
+                var prefab = Resources.Load<GameObject>("Models/" + restName);
+                var inst = Object.Instantiate(prefab);
+                Record("rest." + restName, Pose(inst));
+                Object.Destroy(inst);
+            }
+
             // Runtime control: play imported clips on TargetRig (different bone rest offsets).
             var targetPrefab = Resources.Load<GameObject>("Models/TargetRig");
             var rest = Object.Instantiate(targetPrefab);
