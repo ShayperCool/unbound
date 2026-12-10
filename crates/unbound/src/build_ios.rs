@@ -2109,8 +2109,13 @@ pub fn generate_nativeaot_trim_descriptor(
         } else {
             for (ty, mode) in &rule.types {
                 // Unity link.xml uses `/` for nested types (e.g. `Outer/Inner`), whereas .NET
-                // ILLink/NativeAOT trimmer descriptors use `+` (`Outer+Inner`).
+                // ILLink/NativeAOT trimmer descriptors use `+` (`Outer+Inner`). Skip leading
+                // wildcard nested patterns (`*/Foo*` -> `*+Foo*`) which trigger unbounded generic
+                // expansion in NativeAOT ILC.
                 let il_ty = ty.replace('/', "+");
+                if il_ty.starts_with("*+") {
+                    continue;
+                }
                 xml.push_str(&format!(
                     "    <type fullname=\"{}\" preserve=\"{}\" />\n",
                     xml_escape(&il_ty),
@@ -2163,8 +2168,11 @@ fn extract_preserve_derived_attribute_names(source: &str) -> Vec<String> {
     names
 }
 
-/// Extracts simple base class/interface names declared after `:` on `class <class_name>` lines.
-fn extract_class_base_names(source: &str, class_name: &str) -> Vec<String> {
+/// Extracts simple base class/interface names declared after `:` on concrete, non-generic
+/// `class <class_name>` lines (skipping abstract/generic class definitions that cannot be
+/// instantiated directly via `AddComponent<T>` or `ScriptableObject.CreateInstance<T>`).
+fn extract_class_base_names(source: &str, class_name: &str) -> (bool, Vec<String>) {
+    let mut is_instantiable = false;
     let mut bases = Vec::new();
     let needle = format!("class {class_name}");
     for line in source.lines() {
@@ -2175,6 +2183,7 @@ fn extract_class_base_names(source: &str, class_name: &str) -> Vec<String> {
         let Some(pos) = trimmed.find(&needle) else {
             continue;
         };
+        let prefix = &trimmed[..pos];
         let rest = &trimmed[pos + needle.len()..];
         if rest
             .as_bytes()
@@ -2182,6 +2191,13 @@ fn extract_class_base_names(source: &str, class_name: &str) -> Vec<String> {
             .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
         {
             continue;
+        }
+        let is_generic = rest.trim_start().starts_with('<');
+        let is_abstract = prefix
+            .split_whitespace()
+            .any(|tok| tok == "abstract" || tok == "static");
+        if !is_generic && !is_abstract {
+            is_instantiable = true;
         }
         let Some((_, base_part)) = rest.split_once(':') else {
             continue;
@@ -2200,7 +2216,7 @@ fn extract_class_base_names(source: &str, class_name: &str) -> Vec<String> {
             }
         }
     }
-    bases
+    (is_instantiable, bases)
 }
 
 fn source_uses_preserve_attribute(source: &str, attr_names: &BTreeSet<String>) -> bool {
@@ -3365,7 +3381,7 @@ fn compile_ios_scripts(
     }
 
     // Build script GUID -> (assembly, namespace, class_name, execution_order) table from sources + .meta.
-    let mut player_class_bases: Vec<(String, String, String, Vec<String>)> = Vec::new();
+    let mut player_class_bases: Vec<(String, String, String, bool, Vec<String>)> = Vec::new();
     for (ai, si, source_text) in source_cache {
         let asm = &graph.assemblies[ai];
         let src = &asm.sources[si];
@@ -3414,12 +3430,13 @@ fn compile_ios_scripts(
                             .or_default()
                             .insert(full_name.clone());
                     }
-                    let bases = extract_class_base_names(text, &class_name);
+                    let (instantiable, bases) = extract_class_base_names(text, &class_name);
                     if !bases.is_empty() {
                         player_class_bases.push((
                             asm.name.clone(),
                             full_name.clone(),
                             class_name.clone(),
+                            instantiable,
                             bases,
                         ));
                     }
@@ -3456,12 +3473,14 @@ fn compile_ios_scripts(
     .collect();
     loop {
         let mut changed = false;
-        for (asm_name, full_name, simple_name, bases) in &player_class_bases {
+        for (asm_name, full_name, simple_name, instantiable, bases) in &player_class_bases {
             if bases.iter().any(|b| unity_object_bases.contains(b)) {
-                preserved_types
-                    .entry(asm_name.clone())
-                    .or_default()
-                    .insert(full_name.clone());
+                if *instantiable {
+                    preserved_types
+                        .entry(asm_name.clone())
+                        .or_default()
+                        .insert(full_name.clone());
+                }
                 if unity_object_bases.insert(simple_name.clone()) {
                     changed = true;
                 }
@@ -6701,7 +6720,17 @@ SpriteRenderer:
                 "public class DerivedKernel : BaseKernel, IDisposable {}",
                 "DerivedKernel"
             ),
-            vec!["BaseKernel".to_string(), "IDisposable".to_string()]
+            (
+                true,
+                vec!["BaseKernel".to_string(), "IDisposable".to_string()]
+            )
+        );
+        assert_eq!(
+            extract_class_base_names(
+                "public abstract class BaseKernel<T> : MonoBehaviour {}",
+                "BaseKernel"
+            ),
+            (false, vec!["MonoBehaviour".to_string()])
         );
 
         let _ = fs::remove_dir_all(&dir);
