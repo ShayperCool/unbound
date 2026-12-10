@@ -64,6 +64,7 @@ namespace UnityEngine.Audio
             get => m_OutputGroup;
             set
             {
+                if (value == null) value = null;
                 value?.RefuseRouting();
                 m_OutputGroup = value;
             }

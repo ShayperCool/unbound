@@ -83,6 +83,7 @@ namespace UnityEngine.Audio
             get => m_AudioClip;
             set
             {
+                if (value == null) value = null;
                 if (ReferenceEquals(m_AudioClip, value)) return;
                 m_AudioClip = value;
                 UnityEditor.EditorUtility.MarkObjectDirty(this);

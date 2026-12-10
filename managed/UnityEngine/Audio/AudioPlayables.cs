@@ -235,7 +235,7 @@ namespace UnityEngine.Audio
 
         public AudioSource GetTarget() => State.Target;
 
-        public void SetTarget(AudioSource value) => State.Target = value;
+        public void SetTarget(AudioSource value) => State.Target = value == null ? null : value;
 
         public bool GetEvaluateOnSeek() => State.EvaluateOnSeek;
 
@@ -274,6 +274,7 @@ namespace UnityEngine.Audio
 
         public static AudioClipPlayable Create(PlayableGraph graph, AudioClip clip, bool looping)
         {
+            if (clip == null) clip = null;
             var g = PlayableGraphData.Get(graph) ?? throw new InvalidOperationException("The PlayableGraph is invalid.");
             var n = g.CreateNode(typeof(AudioClipPlayable));
             n.Kind = new AudioClipKind { Clip = clip, Looped = looping };
@@ -304,6 +305,7 @@ namespace UnityEngine.Audio
 
         public void SetClip(AudioClip value)
         {
+            if (value == null) value = null;
             var k = Kind;
             k.StopVoice(release: false);
             k.Clip = value;

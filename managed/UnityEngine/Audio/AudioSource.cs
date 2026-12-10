@@ -237,6 +237,7 @@ namespace UnityEngine
 
         void SetResource(AudioResource value)
         {
+            if (value == null) value = null;
             if (value != null && value is not AudioClip && (value is not AudioRandomContainer || !Compat.AudioRandomContainerMeasured))
             {
                 Debug.LogWarning($"Unbound: AudioSource.resource: {value.GetType().Name} is not supported; only AudioClips play.", this);
@@ -257,7 +258,7 @@ namespace UnityEngine
                         AudioBackend.Current.Command(m_Handle, new AudioSourceCommand { Kind = AudioCommandKind.StopMain });
                 }
             }
-            if (ReferenceEquals(m_Clip?.m_StreamBufferOwner, this) && m_Clip.m_StreamBufferMain)
+            if (m_Clip != null && ReferenceEquals(m_Clip.m_StreamBufferOwner, this) && m_Clip.m_StreamBufferMain)
                 m_Clip.ReleaseStreamBuffer();
             if (m_ContainerRuntime != null)
             {
@@ -278,6 +279,7 @@ namespace UnityEngine
             set
             {
                 MainThreadCheck.Check("set_outputAudioMixerGroup");
+                if (value == null) value = null;
                 value?.RefuseRouting();
                 m_OutputGroup = value;
                 m_Dirty = true;
@@ -698,11 +700,12 @@ namespace UnityEngine
                 if (Trace.AudioOn) Trace.Audio($"{api} container '{container.m_Name}' on '{m_GameObject.m_Name}' delay {delay:F3}");
                 return;
             }
-            if (m_Clip != null && (m_Clip.channels == 0 || m_Clip.samples == 0)) return;
+            var clip = m_Clip != null ? m_Clip : null;
+            if (clip != null && (clip.channels == 0 || clip.samples == 0)) return;
             m_Paused = false;
             // Playing a clip makes the next bypass change reconnect the filter chain; after a
             // Stop, Play restores the components' activation from bypassEffects.
-            m_ReconnectOnChange = m_Clip != null;
+            m_ReconnectOnChange = clip != null;
             if (m_EffectsStopped)
             {
                 m_EffectsStopped = false;
@@ -710,20 +713,20 @@ namespace UnityEngine
                 m_LastComponentActive = false;
             }
             ResetPlaybackHistoryIfIdle();
-            m_Clip?.EnsureLoaded();
-            AudioBackend.ValidateMultichannelClip(m_Clip);
+            clip?.EnsureLoaded();
+            AudioBackend.ValidateMultichannelClip(clip);
             PreparePlaybackMotion();
             // Play can start a clipless OnAudioFilterRead generator before the first
             // audio update. Submit its callback identity with the Play command.
             bool hasFilter = AudioFilters.Update(Handle, m_GameObject);
             if (m_HasFilter != hasFilter) { m_HasFilter = hasFilter; m_Dirty = true; }
-            if (m_Clip != null && m_Pitch < 0f && Compat.StreamingClipBufferLifetimeMeasured && m_Clip.DisallowsNegativePitch)
+            if (clip != null && m_Pitch < 0f && Compat.StreamingClipBufferLifetimeMeasured && clip.DisallowsNegativePitch)
                 LogNegativePitchIgnored();
             Flush();
-            int streamToken = m_Clip != null && m_Clip.TracksStreamBuffer ? AudioClip.AllocateStreamToken() : 0;
+            int streamToken = clip != null && clip.TracksStreamBuffer ? AudioClip.AllocateStreamToken() : 0;
             if (Command(new AudioSourceCommand { Kind = AudioCommandKind.Play, Time = time, StreamToken = streamToken }))
-                m_Clip?.ClaimStreamBuffer(this, main: true, streamToken);
-            if (Trace.AudioOn) Trace.Audio($"{api} '{m_Clip?.m_Name}' ({m_Clip?.length:F2}s) on '{m_GameObject.m_Name}' at {time:F3}, loop {m_Loop}, volume {m_Volume}, group '{m_OutputGroup?.m_Name}'");
+                clip?.ClaimStreamBuffer(this, main: true, streamToken);
+            if (Trace.AudioOn) Trace.Audio($"{api} '{clip?.m_Name}' ({clip?.length:F2}s) on '{m_GameObject.m_Name}' at {time:F3}, loop {m_Loop}, volume {m_Volume}, group '{(m_OutputGroup != null ? m_OutputGroup.m_Name : null)}'");
         }
 
         internal bool HasRetainedVoices
