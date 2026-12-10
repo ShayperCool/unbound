@@ -161,7 +161,17 @@ fn parse_content_length_header(line: &str) -> Option<usize> {
     }
 }
 
+const MAX_LSP_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 fn read_lsp_framed_body<R: BufRead>(reader: &mut R, content_length: usize) -> io::Result<String> {
+    if content_length > MAX_LSP_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Content-Length {content_length} exceeds maximum allowed size ({MAX_LSP_BODY_BYTES} bytes)"
+            ),
+        ));
+    }
     let mut header_line = String::new();
     loop {
         header_line.clear();

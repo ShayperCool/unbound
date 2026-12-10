@@ -37,6 +37,7 @@ class McpStdioClient:
     def __init__(self, proc: subprocess.Popen[bytes]):
         self.proc = proc
         self._next_id = 1
+        self.tool_schemas: dict[str, dict] = {}
         self.stderr_lines: list[str] = []
         self.http_url: str | None = None
         self._http_ready = threading.Event()
@@ -127,10 +128,28 @@ class McpStdioClient:
             payload["params"] = params
         self.send_raw(payload)
 
+    def _validate_against_schema(self, name: str, arguments: dict) -> None:
+        schema = self.tool_schemas.get(name)
+        if not schema:
+            return
+        props = schema.get("properties", {})
+        for req_key in schema.get("required", []):
+            assert req_key in arguments, f"Tool '{name}' missing schema-required key '{req_key}'"
+        if schema.get("additionalProperties") is False:
+            unknown = set(arguments.keys()) - set(props.keys())
+            assert not unknown, f"Tool '{name}' passed keys not in tools/list schema: {unknown}"
+        for k, v in arguments.items():
+            ps = props.get(k)
+            if ps and "enum" in ps and v is not None:
+                assert v in ps["enum"], f"Tool '{name}' param '{k}'={v!r} not in schema enum {ps['enum']}"
+
     def call_tool(self, name: str, arguments: dict | None = None, expect_error: bool = False, timeout: float = 60.0):
+        args = arguments or {}
+        if not expect_error:
+            self._validate_against_schema(name, args)
         res = self.request(
             "tools/call",
-            {"name": name, "arguments": arguments or {}},
+            {"name": name, "arguments": args},
             timeout=timeout,
         )
         is_err = bool(res.get("isError", False))
@@ -444,8 +463,9 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         client.notify("notifications/initialized")
         assert client.request("ping") == {}
         tools_list = client.request("tools/list")
-        tool_names = {t["name"] for t in tools_list["tools"]}
-        assert len(tool_names) >= 70, f"Expected >=70 tools, got {len(tool_names)}"
+        client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
+        tool_names = set(client.tool_schemas.keys())
+        assert len(tool_names) == 72, f"Expected 72 tools, got {len(tool_names)}"
         resources = client.request("resources/list")["resources"]
         assert any(r["uri"] == "unbound://session/status" for r in resources)
 
@@ -534,6 +554,15 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert "MonoImporter" in imp["importerType"]
         client.call_tool("asset_reimport", {"path": "Assets/Data/ActorConfig.asset"})
         client.call_tool("asset_refresh")
+
+        # Security check: path traversal outside project root must be refused cleanly.
+        trav_err = client.call_tool(
+            "asset_create",
+            {"kind": "text", "path": "Assets/../../escaped_file.txt", "contents": "nope"},
+            expect_error=True,
+        )
+        assert trav_err["code"] == "invalid_argument", f"Expected invalid_argument on traversal, got {trav_err}"
+        assert not (project_dir.parent / "escaped_file.txt").exists()
 
         # Project Settings
         client.call_tool("project_settings_set", {"section": "buildScenes", "values": [{"path": "Assets/Scenes/Main.unity", "enabled": True}]})
@@ -635,7 +664,15 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         assert client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "nested.level"})["value"] == 7
         assert client.call_tool("property_get", {"targetId": actor_id, "propertyPath": "configAsset"})["value"]["assetPath"] == "Assets/Data/ActorConfig.asset"
 
-        # Validation errors must not corrupt state!
+        # Validation errors in gameobject_create must not leave orphaned objects in the scene!
+        before_count = client.call_tool("scene_find", {"name": "OrphanCandidate"})["total"]
+        bad_go = client.call_tool(
+            "gameobject_create",
+            {"name": "OrphanCandidate", "tag": "NonExistentTag12345"},
+            expect_error=True,
+        )
+        assert bad_go["code"] == "not_found"
+        assert client.call_tool("scene_find", {"name": "OrphanCandidate"})["total"] == before_count
         bad_path = client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "doesNotExist", "value": 1}, expect_error=True)
         assert bad_path["code"] == "not_found"
         bad_type = client.call_tool("property_set", {"targetId": actor_id, "propertyPath": "speed", "value": "not-a-float"}, expect_error=True)

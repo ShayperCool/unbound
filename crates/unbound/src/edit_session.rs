@@ -104,7 +104,10 @@ impl EditSession {
 
         while !self.should_quit && !self.mcp.shared().is_shutdown_requested() {
             if self.pending.is_none() {
-                let is_playing = self.mcp.shared().snapshot().is_playing;
+                let is_playing = matches!(
+                    self.mcp.shared().phase(),
+                    SessionPhase::Play | SessionPhase::Paused
+                );
                 if is_playing {
                     self.drain_commands();
                 } else {
@@ -172,7 +175,10 @@ impl EditSession {
         if self.pending.is_some() || self.should_quit {
             return;
         }
-        let is_playing = self.mcp.shared().snapshot().is_playing;
+        let is_playing = matches!(
+            self.mcp.shared().phase(),
+            SessionPhase::Play | SessionPhase::Paused
+        );
         let (compile_req, reload_req) = self.game.take_pending_compile_request();
         let watched = if self.watch {
             self.game.poll_watcher_changes()
@@ -737,10 +743,6 @@ impl EditSession {
         let result = self.game.edit_compile_and_reload(reload, force);
         match result {
             Ok(val) => {
-                let status_str = val
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("succeeded");
                 let error_count =
                     val.get("errorCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let warning_count = val
@@ -770,11 +772,7 @@ impl EditSession {
                 if self.mcp.shared().phase().is_busy() {
                     self.mcp.shared().set_phase(prev_phase);
                 }
-                if status_str == "compile-errors" {
-                    ToolOutput::Json(val)
-                } else {
-                    ToolOutput::Json(val)
-                }
+                ToolOutput::Json(val)
             }
             Err(e) => {
                 self.mcp.shared().update_snapshot(|snap| {
@@ -964,6 +962,7 @@ impl EditSession {
             SessionPhase::Edit
         };
 
+        self.mcp.shared().set_phase(next_phase);
         self.mcp.shared().update_snapshot(|snap| {
             snap.phase = next_phase;
             snap.mode = match next_phase {
@@ -978,7 +977,6 @@ impl EditSession {
             snap.undo = undo;
             snap.editor_camera = editor_camera;
         });
-        self.mcp.shared().set_phase(next_phase);
     }
 
     fn error_out(&self, code: &str, message: &str) -> ToolOutput {
@@ -1053,6 +1051,12 @@ fn run_tests_subprocess(
     let xml_path = results_dir.join(format!("mcp-{platform}-{stamp}.xml"));
 
     let mut cmd = Command::new(&exe);
+    cmd.arg("--project-data").arg(unbound_dir);
+    if let Ok(unity) = std::env::var("UNBOUND_UNITY") {
+        if !unity.is_empty() {
+            cmd.arg("--unity").arg(unity);
+        }
+    }
     cmd.arg("test")
         .arg("-p")
         .arg(project_root)

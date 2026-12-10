@@ -1095,6 +1095,8 @@ namespace Unbound.Runtime
         internal static void BeginCameraRendering() => s_CameraRenderings++;
         internal static void EndCameraRendering() => s_CameraRenderings--;
 
+        static readonly List<Camera> s_EditSingleCamera = new List<Camera>(1);
+
         /// <summary>Renders a single Edit-mode frame to the live screen using the Editor Scene Camera
         /// (plus optional world-space grid and gizmos), without running Play-mode gameplay loops.</summary>
         internal static void RenderEditView(Camera editCamera)
@@ -1112,16 +1114,18 @@ namespace Unbound.Runtime
             EmitFrameGlobals();
             ReflectionProbe.UpdateRealtime();
 
-            var single = new List<Camera>(1) { editCamera };
-            bool srp = RenderPipelineCameras(single);
+            s_EditSingleCamera.Clear();
+            s_EditSingleCamera.Add(editCamera);
+            bool srp = RenderPipelineCameras(s_EditSingleCamera);
             if (srp) s_CameraCount += 1;
             else
             {
-                PlanScreenStacks(single);
+                PlanScreenStacks(s_EditSingleCamera);
                 RenderCamera(editCamera, true);
                 s_StackNeeds.Clear();
                 s_SingleSampleStacks.Clear();
             }
+            s_EditSingleCamera.Clear();
             EndScreenStack();
             EndFrameMotion();
             GraphicsFences.MarkSubmitted(synchronous: false);

@@ -1730,9 +1730,10 @@ namespace Unbound.Runtime
             {
                 UnityEngine.U2D.SpriteAtlasPacking.PackV1ForPlayMode();
                 LeaveEditModeForPlay();
-                EditorInitialization.EnterPlayModeMethodsKeepingTheDomain();
                 if (reloadDomain)
                 {
+                    EditMcpBridge.CloseAllPrefabEditSessions(save: false);
+                    AssemblyReloadEvents.RaiseBefore();
                     foreach (var scene in SceneRegistry.Loaded.ToArray())
                     {
                         if (scene == null || SceneRegistry.IsDontDestroyOnLoad(scene)) continue;
@@ -1740,10 +1741,13 @@ namespace Unbound.Runtime
                     }
                     SceneRegistry.ClearPlayModeScenes();
                     EditStartupDomainReload.ReloadInProcess(collectible: true);
+                    EditorInitialization.LoadEditorDomain(enteringPlayMode: true);
                 }
-                else if (!reloadScene)
+                else
                 {
-                    StopOpenScenesForPlay();
+                    EditorInitialization.EnterPlayModeMethodsKeepingTheDomain();
+                    if (!reloadScene)
+                        StopOpenScenesForPlay();
                 }
             }
             finally { EndEnteringPlayMode(); }

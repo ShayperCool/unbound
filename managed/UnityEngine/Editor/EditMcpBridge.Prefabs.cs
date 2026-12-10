@@ -334,7 +334,11 @@ namespace Unbound.Runtime
             PrefabUtility.UnloadPrefabContents(session.Root);
             s_PrefabEditSessions.Remove(session.SessionId);
             if (s_LatestPrefabEditSessionId == session.SessionId)
+            {
                 s_LatestPrefabEditSessionId = null;
+                foreach (var remainingKey in s_PrefabEditSessions.Keys)
+                    s_LatestPrefabEditSessionId = remainingKey;
+            }
 
             return new JsonObject
             {

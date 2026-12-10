@@ -438,10 +438,15 @@ impl Router {
             .get("wait")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let default_timeout = if name == "tests_run" {
+            180_000
+        } else {
+            DEFAULT_COMMAND_TIMEOUT_MS
+        };
         let timeout_ms = arguments
             .get("timeoutMs")
             .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_COMMAND_TIMEOUT_MS);
+            .unwrap_or(default_timeout);
         let total_timeout = Duration::from_millis(timeout_ms);
         let started = Instant::now();
 
@@ -486,6 +491,13 @@ impl Router {
         }
 
         let remaining = total_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return ToolOutput::error(
+                "timeout",
+                format!("Timed out after {timeout_ms}ms before dispatching tool '{name}'"),
+                self.shared.phase(),
+            );
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let cmd = McpCommand {
             tool: name.to_string(),
