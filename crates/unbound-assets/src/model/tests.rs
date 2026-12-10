@@ -2665,3 +2665,357 @@ fn fbx_cameras_lights_and_animated_user_properties_import_as_measured() {
     assert!((weight.keys[1].time - 0.5).abs() < 1e-4);
     assert!((weight.keys[1].value - 0.5).abs() < 1e-4);
 }
+
+#[test]
+fn fbx_empty_animation_curve_nodes_and_remove_constant_scale_curves() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/projects/modelanimempty/Assets/Resources/Models");
+    let import_model = |name: &str| {
+        let fbx = std::fs::read(dir.join(format!("{name}.fbx"))).expect("read fbx");
+        let m = meta(
+            &std::fs::read_to_string(dir.join(format!("{name}.fbx.meta"))).expect("read meta"),
+        );
+        ModelImporter::default()
+            .import(&dir.join(format!("{name}.fbx")), &fbx, &m)
+            .expect("import model")
+    };
+    let channel_summary = |clip: &ModelClip| -> Vec<(String, [bool; 3])> {
+        clip.curves
+            .iter()
+            .map(|c| {
+                (
+                    c.path.clone(),
+                    [
+                        !c.positions.is_empty(),
+                        !c.rotations.is_empty(),
+                        !c.scales.is_empty(),
+                    ],
+                )
+            })
+            .collect()
+    };
+
+    fn non_preview(model: &ImportedModel) -> Vec<&ModelClip> {
+        model.clips.iter().filter(|c| !c.preview).collect()
+    }
+
+    // Single-layer Generic (Off, KeyframeReduction, Optimal) and Legacy (Off, Optimal):
+    // empty curve nodes (matching or differing defaults), 0-key curves, and out-of-span curves
+    // emit nothing; single-axis and constant keyed curves are preserved.
+    let expected_channels = vec![
+        ("ConstDiffer".to_string(), [true, true, true]),
+        ("ConstMatch".to_string(), [true, true, true]),
+        ("Driver".to_string(), [true, false, false]),
+        ("SingleAxisConst".to_string(), [true, false, false]),
+        ("SingleAxisScale".to_string(), [false, false, true]),
+        ("SingleAxisVary".to_string(), [false, true, false]),
+    ];
+    for name in [
+        "ChannelsGenericOff",
+        "ChannelsGenericReduced",
+        "ChannelsGenericOptimal",
+        "ChannelsLegacyOff",
+        "ChannelsLegacyOptimal",
+    ] {
+        let model = import_model(name);
+        let clips = non_preview(&model);
+        assert_eq!(clips.len(), 1, "{name}: clip count");
+        assert_eq!(
+            channel_summary(clips[0]),
+            expected_channels,
+            "{name}: emitted channels"
+        );
+    }
+
+    // Unkeyed translation axes on a single-layer stack use the node's rest Lcl property rather
+    // than the curve node's d|X/Y/Z default, whereas unkeyed rotation axes keep the curve node's
+    // d|X/Y/Z default (measured: tests/projects/modelanimempty).
+    let generic_off = import_model("ChannelsGenericOff");
+    let single_const = non_preview(&generic_off)[0]
+        .curves
+        .iter()
+        .find(|c| c.path == "SingleAxisConst")
+        .expect("SingleAxisConst");
+    // Rest Lcl Translation = (10, 20, 30) cm -> (-0.1, 0.2, 0.3) m; curve node had d|Y=999.
+    let p = single_const.positions[0].value;
+    assert!((p[0] - -0.1).abs() < 1e-4, "keyed X: {p:?}");
+    assert!((p[1] - 0.2).abs() < 1e-4, "rest Y: {p:?}");
+    assert!((p[2] - 0.3).abs() < 1e-4, "rest Z: {p:?}");
+
+    let single_vary = non_preview(&generic_off)[0]
+        .curves
+        .iter()
+        .find(|c| c.path == "SingleAxisVary")
+        .expect("SingleAxisVary");
+    // Lcl Rotation: rest X=10 deg, curve node d|X=85 deg (unkeyed), Y keyed 0->45 deg.
+    // At t=0, Euler(85, 0, 0) in FBX -> Unity quaternion x=sin(42.5°), w=cos(42.5°).
+    let r = single_vary.rotations[0].value;
+    let half_85 = 42.5_f32.to_radians();
+    assert!(
+        (r[0].abs() - half_85.sin()).abs() < 1e-3,
+        "rot default X: {r:?}"
+    );
+    assert!(
+        (r[3].abs() - half_85.cos()).abs() < 1e-3,
+        "rot default W: {r:?}"
+    );
+
+    // removeConstantScaleCurves: 1 drops ConstMatch's scale curve while keeping ConstDiffer's
+    // scale curve, SingleAxisScale, and ConstMatch's translation/rotation on Generic and Legacy.
+    let expected_no_const_scale = vec![
+        ("ConstDiffer".to_string(), [true, true, true]),
+        ("ConstMatch".to_string(), [true, true, false]),
+        ("Driver".to_string(), [true, false, false]),
+        ("SingleAxisConst".to_string(), [true, false, false]),
+        ("SingleAxisScale".to_string(), [false, false, true]),
+        ("SingleAxisVary".to_string(), [false, true, false]),
+    ];
+    for name in [
+        "ChannelsGenericRemoveConstScale",
+        "ChannelsLegacyRemoveConstScale",
+    ] {
+        let model = import_model(name);
+        let clips = non_preview(&model);
+        assert_eq!(clips.len(), 1, "{name}: clip count");
+        assert_eq!(
+            channel_summary(clips[0]),
+            expected_no_const_scale,
+            "{name}: removeConstantScaleCurves"
+        );
+    }
+
+    // Non-dyadic decimal rest scale (0.1) is recognized as constant rest scale in f32, and
+    // unkeyed Lcl Scaling axes use rest Lcl Scaling rather than the curve node's d|Y/Z defaults.
+    let decimal_scale_fbx = b"; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+    FBXHeaderVersion: 1003
+    FBXVersion: 7400
+}
+GlobalSettings:  {
+    Version: 1000
+    Properties70:  {
+        P: \"UpAxis\", \"int\", \"Integer\", \"\",1
+        P: \"UpAxisSign\", \"int\", \"Integer\", \"\",1
+        P: \"FrontAxis\", \"int\", \"Integer\", \"\",2
+        P: \"FrontAxisSign\", \"int\", \"Integer\", \"\",1
+        P: \"CoordAxis\", \"int\", \"Integer\", \"\",0
+        P: \"CoordAxisSign\", \"int\", \"Integer\", \"\",1
+        P: \"UnitScaleFactor\", \"double\", \"Number\", \"\",100
+        P: \"TimeMode\", \"enum\", \"\", \"\",6
+    }
+}
+Objects:  {
+    Model: 10, \"Model::Root\", \"Null\" {
+        Version: 232
+        Properties70:  {
+            P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",0.1,0.1,0.1
+        }
+    }
+    Model: 11, \"Model::Child\", \"Null\" {
+        Version: 232
+        Properties70:  {
+            P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",0.1,0.1,0.1
+        }
+    }
+    Model: 12, \"Model::PartialScale\", \"Null\" {
+        Version: 232
+        Properties70:  {
+            P: \"Lcl Scaling\", \"Lcl Scaling\", \"\", \"A\",2,3,4
+        }
+    }
+    AnimationStack: 20, \"AnimStack::Take 001\", \"\" {
+        Properties70:  {
+            P: \"LocalStart\", \"KTime\", \"Time\", \"\",0
+            P: \"LocalStop\", \"KTime\", \"Time\", \"\",46186158000
+        }
+    }
+    AnimationLayer: 21, \"AnimLayer::BaseLayer\", \"\" {
+    }
+    AnimationCurveNode: 30, \"AnimCurveNode::S\", \"\" {
+        Properties70:  {
+            P: \"d|X\", \"Number\", \"\", \"A\",0.1
+            P: \"d|Y\", \"Number\", \"\", \"A\",0.1
+            P: \"d|Z\", \"Number\", \"\", \"A\",0.1
+        }
+    }
+    AnimationCurve: 31, \"AnimCurve::\", \"\" {
+        Default: 0.1
+        KeyVer: 4008
+        KeyTime: *2 { a: 0,46186158000 }
+        KeyValueFloat: *2 { a: 0.1,0.1 }
+        KeyAttrFlags: *1 { a: 24836 }
+        KeyAttrDataFloat: *4 { a: 0,0,0,0 }
+        KeyAttrRefCount: *1 { a: 2 }
+    }
+    AnimationCurveNode: 40, \"AnimCurveNode::T\", \"\" {
+        Properties70:  {
+            P: \"d|X\", \"Number\", \"\", \"A\",0
+            P: \"d|Y\", \"Number\", \"\", \"A\",0
+            P: \"d|Z\", \"Number\", \"\", \"A\",0
+        }
+    }
+    AnimationCurve: 41, \"AnimCurve::\", \"\" {
+        Default: 0
+        KeyVer: 4008
+        KeyTime: *2 { a: 0,46186158000 }
+        KeyValueFloat: *2 { a: 0,1 }
+        KeyAttrFlags: *1 { a: 24836 }
+        KeyAttrDataFloat: *4 { a: 0,0,0,0 }
+        KeyAttrRefCount: *1 { a: 2 }
+    }
+    AnimationCurveNode: 50, \"AnimCurveNode::S\", \"\" {
+        Properties70:  {
+            P: \"d|X\", \"Number\", \"\", \"A\",2
+            P: \"d|Y\", \"Number\", \"\", \"A\",50
+            P: \"d|Z\", \"Number\", \"\", \"A\",0
+        }
+    }
+    AnimationCurve: 51, \"AnimCurve::\", \"\" {
+        Default: 2.5
+        KeyVer: 4008
+        KeyTime: *2 { a: 0,46186158000 }
+        KeyValueFloat: *2 { a: 2.5,2.5 }
+        KeyAttrFlags: *1 { a: 24836 }
+        KeyAttrDataFloat: *4 { a: 0,0,0,0 }
+        KeyAttrRefCount: *1 { a: 2 }
+    }
+}
+Connections:  {
+    C: \"OO\",10,0
+    C: \"OO\",11,10
+    C: \"OO\",12,10
+    C: \"OO\",21,20
+    C: \"OO\",30,21
+    C: \"OP\",30,11,\"Lcl Scaling\"
+    C: \"OP\",31,30,\"d|X\"
+    C: \"OO\",40,21
+    C: \"OP\",40,11,\"Lcl Translation\"
+    C: \"OP\",41,40,\"d|X\"
+    C: \"OO\",50,21
+    C: \"OP\",50,12,\"Lcl Scaling\"
+    C: \"OP\",51,50,\"d|X\"
+}
+";
+    let remove_scale_meta = meta(
+        "ModelImporter:\n  serializedVersion: 22200\n  importAnimation: 1\n  animationType: 2\n  animations:\n    removeConstantScaleCurves: 1\n",
+    );
+    let dec = ModelImporter::default()
+        .import(
+            Path::new("Assets/Models/DecimalScale.fbx"),
+            decimal_scale_fbx,
+            &remove_scale_meta,
+        )
+        .expect("import DecimalScale.fbx");
+    let dec_clip = non_preview(&dec)[0];
+    assert_eq!(
+        channel_summary(dec_clip),
+        vec![
+            ("Child".to_string(), [true, false, false]),
+            ("PartialScale".to_string(), [false, false, true]),
+        ]
+    );
+    let partial_s = dec_clip
+        .curves
+        .iter()
+        .find(|c| c.path == "PartialScale")
+        .expect("PartialScale")
+        .scales[0]
+        .value;
+    assert!(
+        (partial_s[0] - 2.5).abs() < 1e-4,
+        "keyed X scale: {partial_s:?}"
+    );
+    assert!(
+        (partial_s[1] - 3.0).abs() < 1e-4,
+        "rest Y scale: {partial_s:?}"
+    );
+    assert!(
+        (partial_s[2] - 4.0).abs() < 1e-4,
+        "rest Z scale (zero default): {partial_s:?}"
+    );
+
+    // Multi-layer AnimStack: layers are baked so all curve-node bones emit position curves,
+    // and a 0-key custom user property curve on layer 0 does not shadow layer 1's keyed curve.
+    let multi = import_model("MultiLayer");
+    let multi_clip = non_preview(&multi)[0];
+    assert_eq!(
+        channel_summary(multi_clip),
+        vec![
+            ("Driver".to_string(), [true, false, false]),
+            ("EmptyBothLayers".to_string(), [true, false, false]),
+            ("EmptyThenKeyed".to_string(), [true, false, false]),
+            ("KeyedThenEmpty".to_string(), [true, false, false]),
+            ("ZeroKeyThenKeyed".to_string(), [true, false, false]),
+        ]
+    );
+    assert_eq!(
+        multi_clip
+            .parameters
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["CustomVal"]
+    );
+
+    // Pivoted nodes: unreferenced or empty curve node emits nothing; keyed rotation emits T/R/S.
+    let pivoted = import_model("Pivoted");
+    assert_eq!(
+        channel_summary(non_preview(&pivoted)[0]),
+        vec![
+            ("Driver".to_string(), [true, false, false]),
+            ("PivotKeyedRot".to_string(), [true, true, true]),
+        ]
+    );
+
+    // Blendshapes and custom user properties: empty and 0-key curves are dropped; keyed stay.
+    let extras = import_model("Extras");
+    let extras_clip = non_preview(&extras)[0];
+    assert_eq!(
+        extras_clip
+            .floats
+            .iter()
+            .map(|f| f.attribute.as_str())
+            .collect::<Vec<_>>(),
+        vec!["blendShape.ShapeKeyed"]
+    );
+    assert_eq!(
+        extras_clip
+            .parameters
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["UserKeyed"]
+    );
+
+    // Humanoid: MaskNone keeps no extra transforms; MaskModel keeps only ExtraKeyed's animated
+    // position (not ExtraEmpty, and not ExtraKeyed's unkeyed rotation/scale).
+    let human_none = import_model("HumanMaskNone");
+    let human_none_clip = non_preview(&human_none)[0];
+    assert_eq!(human_none_clip.human_transforms.as_deref(), Some(&[][..]));
+    assert!(
+        human_none_clip
+            .curves
+            .iter()
+            .all(|c| c.path != "Hips/Spine/ExtraEmpty")
+    );
+    let human_model = import_model("HumanMaskModel");
+    let human_model_clip = non_preview(&human_model)[0];
+    let extra_keyed = human_model_clip
+        .curves
+        .iter()
+        .find(|c| c.path == "Hips/Spine/ExtraKeyed")
+        .expect("Hips/Spine/ExtraKeyed");
+    assert!(!extra_keyed.positions.is_empty());
+    assert!(extra_keyed.rotations.is_empty());
+    assert!(extra_keyed.scales.is_empty());
+    assert!(
+        human_model_clip
+            .curves
+            .iter()
+            .all(|c| c.path != "Hips/Spine/ExtraEmpty")
+    );
+
+    // Take with only empty AnimationCurveNodes imports no clips.
+    let all_empty = import_model("AllEmptyTake");
+    assert!(all_empty.clips.is_empty());
+}

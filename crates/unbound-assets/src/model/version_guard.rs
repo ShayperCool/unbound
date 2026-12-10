@@ -42,6 +42,7 @@ const PROJECTS: &[&str] = &[
     "humanoid",
     "lightmapuvs",
     "meshreadable",
+    "modelanimempty",
     "modelaxis",
     "modelclips",
     "modelfileids",
