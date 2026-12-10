@@ -29,7 +29,7 @@ mod font_features;
 mod font_freetype;
 mod font_legacy;
 mod font_textcore;
-pub mod fsb5;
+pub use unbound_bundle::fsb5;
 pub mod image_io;
 pub mod lighting;
 pub mod lighting_data;

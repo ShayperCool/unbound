@@ -1,0 +1,34 @@
+//! Compiles libvorbis and libogg (`native/vorbis`) plus `native/unbound_vorbis.c` so both desktop
+//! (`unbound-assets`) and mobile (`unbound-android`) runtimes share the same FSB5 Vorbis decoder.
+use std::path::{Path, PathBuf};
+
+fn main() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/vorbis");
+    let mut sources: Vec<PathBuf> = Vec::new();
+    for dir in ["lib", "ogg/src"] {
+        for entry in std::fs::read_dir(root.join(dir))
+            .unwrap_or_else(|e| panic!("reading native/vorbis/{dir}: {e}"))
+        {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "c") {
+                sources.push(path);
+            }
+        }
+    }
+    sources.sort();
+    sources.push(root.join("../unbound_vorbis.c"));
+    println!("cargo:rerun-if-changed={}", root.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("../unbound_vorbis.c").display()
+    );
+    cc::Build::new()
+        .files(&sources)
+        .include(root.join("include"))
+        .include(root.join("lib"))
+        .include(root.join("ogg/include"))
+        .define("NDEBUG", None)
+        .opt_level(2)
+        .warnings(false)
+        .compile("unbound_vorbis");
+}
