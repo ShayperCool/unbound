@@ -2,6 +2,7 @@
 mod build_android;
 mod build_android_gradle;
 mod build_ios;
+mod build_ios_assets;
 mod commands;
 mod declarations;
 mod doctor;
@@ -409,9 +410,12 @@ enum BuildCommand {
         /// Generate the Xcode project and Podfile without invoking `xcodebuild`.
         #[arg(long)]
         no_xcodebuild: bool,
-        /// Run `pod install` when EDM4U `<iosPods>` generated a `Podfile`.
-        #[arg(long)]
+        /// Run `pod install` when a `Podfile` is present (also auto-detected when `pod` is installed).
+        #[arg(long, conflicts_with = "no_pod_install")]
         pod_install: bool,
+        /// Skip running `pod install` even when a `Podfile` and `pod` CLI are present.
+        #[arg(long, conflicts_with = "pod_install")]
+        no_pod_install: bool,
         /// Discover and run Editor iOS build callbacks (`IPreprocessBuildWithReport`, `IPostprocessBuildWithReport`, `[PostProcessBuild]`).
         #[arg(long, conflicts_with = "no_build_callbacks")]
         run_build_callbacks: bool,
@@ -653,6 +657,7 @@ fn main() -> anyhow::Result<()> {
                 skip_scripts,
                 no_xcodebuild,
                 pod_install,
+                no_pod_install,
                 run_build_callbacks,
                 no_build_callbacks,
             } => build_ios::build_ios(&build_ios::IosBuildArgs {
@@ -668,6 +673,7 @@ fn main() -> anyhow::Result<()> {
                 skip_scripts,
                 no_xcodebuild,
                 pod_install,
+                no_pod_install,
                 run_build_callbacks,
                 no_build_callbacks,
             }),

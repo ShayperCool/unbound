@@ -1996,6 +1996,32 @@ impl Importer for TextureImporter {
     }
 }
 
+/// Encodes an RGBA8 2D image into LDR ASTC blocks (`block_side` in `{4, 5, 6, 8, 10, 12}`),
+/// clamping partial edge blocks when dimensions are not multiples of `block_side`.
+/// Used by standalone mobile player packers (`unbound build ios`) on the host.
+pub fn compress_astc_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    block_side: u32,
+    quality: i32,
+) -> Option<Vec<u8>> {
+    let format = match block_side {
+        4 => BlockFormat::Astc4x4,
+        5 => BlockFormat::Astc5x5,
+        6 => BlockFormat::Astc6x6,
+        8 => BlockFormat::Astc8x8,
+        10 => BlockFormat::Astc10x10,
+        12 => BlockFormat::Astc12x12,
+        _ => return None,
+    };
+    let expected = width.max(1) as usize * height.max(1) as usize * 4;
+    if rgba.len() < expected {
+        return None;
+    }
+    Some(astc::Encoder::new(format, quality.clamp(0, 100), 0).compress(rgba, width, height))
+}
+
 /// The mips of a 2D RGBA8 texture whose size is divisible by 4, compressed to BC7 (levels below 4
 /// pixels padded with their edge, as the GPU's 4x4 blocks need); `None` for any other texture.
 /// Arrays and volumes stay RGBA8 even with a single slice: the renderer binds them through
