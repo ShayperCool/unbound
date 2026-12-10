@@ -131,6 +131,14 @@ public static unsafe class Entry
                 var cbRun = JsonSerializer.Deserialize<RunBuildCallbacksRequest>(body, Json)
                     ?? throw new ArgumentException("empty run-build-callbacks request");
                 return JsonSerializer.Serialize(BuildCallbacksHost.Run(cbRun), Json);
+            case "import-scripted-assets":
+                var siReq = JsonSerializer.Deserialize<ImportScriptedAssetsRequest>(body, Json)
+                    ?? throw new ArgumentException("empty import-scripted-assets request");
+                return JsonSerializer.Serialize(BuildCallbacksHost.ImportScriptedAssets(siReq), Json);
+            case "scan-plugin-types":
+                var spReq = JsonSerializer.Deserialize<ScanPluginTypesRequest>(body, Json)
+                    ?? throw new ArgumentException("empty scan-plugin-types request");
+                return JsonSerializer.Serialize(BuildCallbacksHost.ScanPluginTypes(spReq), Json);
             case "realtime-gi-contributors":
                 using (var lighting = JsonDocument.Parse(body.ToArray()))
                     return JsonSerializer.Serialize(UnityEngine.BakedLighting.RealtimeContributors(lighting.RootElement), Json);

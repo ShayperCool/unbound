@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using Unbound.Compiler;
 using Unbound.Runtime;
 using UnityEditor;
@@ -43,6 +46,48 @@ internal sealed class RunBuildCallbacksRequest
 internal sealed class RunBuildCallbacksResponse
 {
     public List<string> Invoked { get; set; } = new();
+}
+
+internal sealed class ImportScriptedAssetItem
+{
+    public string Guid { get; set; } = "";
+    public string Path { get; set; } = "";
+    public string File { get; set; } = "";
+    public string ImporterGuid { get; set; } = "";
+    public long ImporterFileId { get; set; } = 11500000;
+}
+
+internal sealed class ImportScriptedAssetsRequest
+{
+    public List<ImportScriptedAssetItem> Assets { get; set; } = new();
+}
+
+internal sealed class ImportedScriptedAssetResult
+{
+    public string Guid { get; set; } = "";
+    public long MainFileId { get; set; }
+    public string Yaml { get; set; } = "";
+}
+
+internal sealed class ImportScriptedAssetsResponse
+{
+    public List<ImportedScriptedAssetResult> Assets { get; set; } = new();
+}
+
+internal sealed class ScanPluginTypesRequest
+{
+    public List<string> DllPaths { get; set; } = new();
+}
+
+internal sealed class ScannedPluginType
+{
+    public string Assembly { get; set; } = "";
+    public string FullName { get; set; } = "";
+}
+
+internal sealed class ScanPluginTypesResponse
+{
+    public List<ScannedPluginType> Types { get; set; } = new();
 }
 
 internal static class BuildCallbacksHost
@@ -168,6 +213,191 @@ internal static class BuildCallbacksHost
         {
             if (changedCwd) Environment.CurrentDirectory = prevCwd;
         }
+    }
+
+    internal static ImportScriptedAssetsResponse ImportScriptedAssets(ImportScriptedAssetsRequest request)
+    {
+        var response = new ImportScriptedAssetsResponse();
+        if (request?.Assets == null || request.Assets.Count == 0)
+            return response;
+
+        string prevCwd = Environment.CurrentDirectory;
+        bool changedCwd = !string.IsNullOrEmpty(ProjectInfo.ProjectPath) && Directory.Exists(ProjectInfo.ProjectPath);
+        if (changedCwd) Environment.CurrentDirectory = ProjectInfo.ProjectPath;
+        try
+        {
+            foreach (var item in request.Assets)
+            {
+                if (string.IsNullOrEmpty(item.Guid) || string.IsNullOrEmpty(item.File) || !File.Exists(item.File))
+                    continue;
+                try
+                {
+                    string assetPath = !string.IsNullOrEmpty(item.Path) && File.Exists(item.Path)
+                        ? item.Path
+                        : item.File;
+                    var info = new AssetDatabaseRuntime.AssetInfo
+                    {
+                        Guid = item.Guid,
+                        Path = assetPath,
+                        File = item.File,
+                        Kind = "scripted",
+                        Importer = item.ImporterGuid,
+                        ImporterFileId = item.ImporterFileId != 0 ? item.ImporterFileId : 11500000,
+                    };
+                    var loaded = ScriptedImports.Import(info);
+                    if (loaded == null || loaded.Objects.Count == 0)
+                        continue;
+
+                    var ordered = new List<UnityEngine.Object>(loaded.Objects.Count);
+                    var ids = new Dictionary<UnityEngine.Object, long>(ReferenceEqualityComparer.Instance);
+                    long mainFileId = 0;
+                    foreach (var pair in loaded.Objects)
+                    {
+                        if (pair.Value == null) continue;
+                        if (pair.Value is not ScriptableObject && pair.Value is not TextAsset)
+                            continue;
+                        if (ids.TryAdd(pair.Value, pair.Key))
+                        {
+                            ordered.Add(pair.Value);
+                            if (ReferenceEquals(pair.Value, loaded.MainObject) || mainFileId == 0)
+                                mainFileId = pair.Key;
+                        }
+                    }
+                    if (ordered.Count == 0) continue;
+
+                    string yaml = UnityYamlWriter.Write(ordered.ToArray(), ids);
+                    if (!string.IsNullOrWhiteSpace(yaml))
+                    {
+                        response.Assets.Add(new ImportedScriptedAssetResult
+                        {
+                            Guid = item.Guid,
+                            MainFileId = mainFileId,
+                            Yaml = yaml,
+                        });
+                    }
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound iOS: ScriptedImporter for '{item.Path}' ({item.Guid}) skipped: {e.Message}");
+                }
+            }
+        }
+        finally
+        {
+            if (changedCwd) Environment.CurrentDirectory = prevCwd;
+        }
+        return response;
+    }
+
+    /// <summary>
+    /// Inspects precompiled managed plugin DLLs via <see cref="MetadataReader"/> (without loading
+    /// them) to discover concrete <see cref="MonoBehaviour"/> / <see cref="ScriptableObject"/> /
+    /// <see cref="Component"/> subclasses so NativeAOT preserves their constructors and lifecycle
+    /// methods for runtime <c>AddComponent&lt;T&gt;()</c> and <c>CreateInstance&lt;T&gt;()</c>.
+    /// </summary>
+    public static ScanPluginTypesResponse ScanPluginTypes(ScanPluginTypesRequest request)
+    {
+        var response = new ScanPluginTypesResponse();
+        var entries = new List<(string Assembly, string FullName, string SimpleName, bool Concrete, string? BaseFull, string? BaseSimple)>();
+        var knownBases = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "UnityEngine.MonoBehaviour",
+            "UnityEngine.ScriptableObject",
+            "UnityEngine.StateMachineBehaviour",
+            "UnityEngine.Component",
+            "UnityEngine.EventSystems.UIBehaviour",
+            "UnityEngine.UI.Graphic",
+            "UnityEngine.UI.MaskableGraphic",
+            "UnityEngine.UI.Selectable",
+            "TMPro.TMP_Text",
+            "MonoBehaviour",
+            "ScriptableObject",
+            "StateMachineBehaviour",
+            "UIBehaviour",
+        };
+
+        foreach (string dllPath in request.DllPaths)
+        {
+            if (string.IsNullOrWhiteSpace(dllPath) || !File.Exists(dllPath))
+                continue;
+            try
+            {
+                using var fs = File.OpenRead(dllPath);
+                using var pe = new PEReader(fs);
+                if (!pe.HasMetadata) continue;
+                var reader = pe.GetMetadataReader();
+                string asmName = reader.IsAssembly
+                    ? reader.GetString(reader.GetAssemblyDefinition().Name)
+                    : Path.GetFileNameWithoutExtension(dllPath);
+
+                foreach (var handle in reader.TypeDefinitions)
+                {
+                    var td = reader.GetTypeDefinition(handle);
+                    if (td.BaseType.IsNil) continue;
+                    string fullName = GetFullTypeName(reader, handle);
+                    if (string.IsNullOrEmpty(fullName) || fullName.Contains('`') || fullName.Contains('<'))
+                        continue;
+                    string simpleName = reader.GetString(td.Name);
+                    bool isAbstract = (td.Attributes & TypeAttributes.Abstract) != 0
+                        || (td.Attributes & TypeAttributes.Interface) != 0;
+                    string? baseFull = null;
+                    string? baseSimple = null;
+                    if (td.BaseType.Kind == HandleKind.TypeReference)
+                    {
+                        var tr = reader.GetTypeReference((TypeReferenceHandle)td.BaseType);
+                        string bNs = reader.GetString(tr.Namespace);
+                        baseSimple = reader.GetString(tr.Name);
+                        baseFull = string.IsNullOrEmpty(bNs) ? baseSimple : $"{bNs}.{baseSimple}";
+                    }
+                    else if (td.BaseType.Kind == HandleKind.TypeDefinition)
+                    {
+                        var bHandle = (TypeDefinitionHandle)td.BaseType;
+                        baseFull = GetFullTypeName(reader, bHandle);
+                        baseSimple = reader.GetString(reader.GetTypeDefinition(bHandle).Name);
+                    }
+                    if (!string.IsNullOrEmpty(baseFull))
+                        entries.Add((asmName, fullName, simpleName, !isAbstract, baseFull, baseSimple));
+                }
+            }
+            catch
+            {
+                // Skip native or non-CLI DLLs cleanly.
+            }
+        }
+
+        var matched = new HashSet<(string Assembly, string FullName)>();
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var e in entries)
+            {
+                bool inherits = (e.BaseFull != null && knownBases.Contains(e.BaseFull))
+                    || (e.BaseSimple != null && knownBases.Contains(e.BaseSimple));
+                if (!inherits) continue;
+                if (knownBases.Add(e.FullName)) changed = true;
+                if (e.Concrete && matched.Add((e.Assembly, e.FullName)))
+                {
+                    response.Types.Add(new ScannedPluginType
+                    {
+                        Assembly = e.Assembly,
+                        FullName = e.FullName,
+                    });
+                }
+            }
+        }
+        return response;
+    }
+
+    static string GetFullTypeName(MetadataReader reader, TypeDefinitionHandle handle)
+    {
+        var td = reader.GetTypeDefinition(handle);
+        string name = reader.GetString(td.Name);
+        var declaring = td.GetDeclaringType();
+        if (!declaring.IsNil)
+            return $"{GetFullTypeName(reader, declaring)}/{name}";
+        string ns = reader.GetString(td.Namespace);
+        return string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
     }
 
     static string? ReadMetaGuid(string metaPath)

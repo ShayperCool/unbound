@@ -18,6 +18,8 @@
     <OptimizationPreference>Size</OptimizationPreference>
     <StackTraceSupport Condition="'$(Configuration)' == 'Release'">false</StackTraceSupport>
     <IlcGenerateStackTraceData Condition="'$(Configuration)' == 'Release'">false</IlcGenerateStackTraceData>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
     <NativeDebugSymbols Condition="'$(Configuration)' == 'Release'">false</NativeDebugSymbols>
     <EventSourceSupport>false</EventSourceSupport>
     <UseSystemResourceKeys>true</UseSystemResourceKeys>

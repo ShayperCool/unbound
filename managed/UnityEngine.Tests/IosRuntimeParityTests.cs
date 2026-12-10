@@ -264,5 +264,125 @@ namespace UnityEngine.Tests
             Assert.True(Unbound.Runtime.Jobs.JobSystem.ProcessorCount >= 1);
             Assert.True(Unbound.Runtime.Jobs.JobSystem.MaximumWorkers >= 1);
         }
+
+        [Fact]
+        public void OfflineBuiltinMaterialAndProjectShaderOverridesWorkWithoutNativeConnection()
+        {
+            var prevMatOverride = Unbound.Runtime.BuiltinSpriteData.MaterialOverride;
+            var prevShaderOverride = Unbound.Runtime.ProjectShaders.FindOverride;
+            try
+            {
+                Shader customShader = null;
+                Unbound.Runtime.ProjectShaders.FindOverride = name =>
+                {
+                    if (name == "Custom/TestIosOfflineShader")
+                    {
+                        customShader ??= Shader.Create(name, 3000);
+                        return customShader;
+                    }
+                    return null;
+                };
+                var found = Shader.Find("Custom/TestIosOfflineShader");
+                Assert.NotNull(found);
+                Assert.Same(customShader, found);
+
+                Material fallbackMat = null;
+                Unbound.Runtime.BuiltinSpriteData.MaterialOverride = (guid, fileId, name) =>
+                {
+                    fallbackMat = new Material(found) { name = name };
+                    return fallbackMat;
+                };
+                var loaded = Unbound.Runtime.BuiltinSpriteData.LoadMaterial("0000000000000000f000000000000000", 10754, "Sprites-Default");
+                Assert.NotNull(loaded);
+                Assert.Same(fallbackMat, loaded);
+                Assert.Equal("Sprites-Default", loaded.name);
+            }
+            finally
+            {
+                Unbound.Runtime.BuiltinSpriteData.MaterialOverride = prevMatOverride;
+                Unbound.Runtime.ProjectShaders.FindOverride = prevShaderOverride;
+            }
+        }
+
+        [Fact]
+        public void PInvokeCallbackPinnerEmitsPinHelperOnlyWhenEnabled()
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), $"unbound-pinvoke-pin-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                string srcPath = Path.Combine(tmpDir, "NativePluginBridge.cs");
+                File.WriteAllText(srcPath, """
+                    using System.Runtime.InteropServices;
+
+                    public static class NativePluginBridge
+                    {
+                        private delegate void Callback(string payload);
+
+                        [DllImport("__Internal")]
+                        private static extern void _RegisterCallback(Callback cb);
+
+                        static NativePluginBridge()
+                        {
+                            _RegisterCallback(OnNativeEvent);
+                            System.Delegate boxed = (Callback)OnNativeEvent;
+                            _ = Marshal.GetFunctionPointerForDelegate(boxed);
+                        }
+
+                        private static void OnNativeEvent(string payload) { }
+                    }
+                    """);
+
+                var bclSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    typeof(object).Assembly.Location,
+                    typeof(System.Runtime.InteropServices.DllImportAttribute).Assembly.Location,
+                    typeof(System.Collections.Generic.List<>).Assembly.Location,
+                };
+                string runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+                string sysRuntime = Path.Combine(runtimeDir, "System.Runtime.dll");
+                if (File.Exists(sysRuntime)) bclSet.Add(sysRuntime);
+                var bclRefs = new List<string>(bclSet);
+
+                var compiler = new Unbound.Compiler.CompilerService();
+                var baseReq = new Unbound.Compiler.CompileRequest
+                {
+                    CacheDir = Path.Combine(tmpDir, "cache"),
+                    LanguageVersion = "11.0",
+                    BclReferences = bclRefs,
+                    ProjectPath = tmpDir,
+                    Assemblies = new List<Unbound.Compiler.AssemblySpec>
+                    {
+                        new Unbound.Compiler.AssemblySpec
+                        {
+                            Name = "TestNativeBridge",
+                            Sources = new List<string> { srcPath },
+                            NoEngineReferences = true,
+                        },
+                    },
+                };
+
+                baseReq.PinPinvokeCallbacks = false;
+                var unpinned = compiler.Compile(baseReq);
+                Assert.Equal(0, unpinned.Failed);
+                string unpinnedDll = unpinned.Assemblies[0].Dll!;
+                Assert.True(File.Exists(unpinnedDll));
+                byte[] unpinnedBytes = File.ReadAllBytes(unpinnedDll);
+                Assert.DoesNotContain("__UnboundIos", System.Text.Encoding.ASCII.GetString(unpinnedBytes));
+
+                baseReq.PinPinvokeCallbacks = true;
+                var pinned = compiler.Compile(baseReq);
+                Assert.Equal(0, pinned.Failed);
+                string pinnedDll = pinned.Assemblies[0].Dll!;
+                Assert.True(File.Exists(pinnedDll));
+                Assert.NotEqual(unpinnedDll, pinnedDll);
+                byte[] pinnedBytes = File.ReadAllBytes(pinnedDll);
+                Assert.Contains("__UnboundIos", System.Text.Encoding.ASCII.GetString(pinnedBytes));
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, recursive: true); } catch { }
+            }
+        }
     }
 }

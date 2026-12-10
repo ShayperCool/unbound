@@ -813,11 +813,32 @@ fn generate_sim_skipped_archive_stubs(
     fs::create_dir_all(&plugins_dir)?;
     let stub_path = plugins_dir.join("UnboundSimSkippedStubs.c");
     let mut src = String::from(
-        "// Auto-generated weak Simulator stubs for device-only .a plugins without arm64-simulator slices.\n#include <stdint.h>\n\n",
+        "// Auto-generated weak Simulator stubs for device-only .a plugins without arm64-simulator slices.\n\
+         #include <stdint.h>\n\
+         #include <string.h>\n\n\
+         static uintptr_t s_unbound_sim_stub_sentinel[16] = {0};\n\n",
     );
     for sym in &stub_syms {
+        // SWIG / C P/Invoke string getters are marshaled as heap-allocated C strings (freed by
+        // the .NET marshaler via CoTaskMemFree/free), so returning `strdup(...)` avoids both
+        // ArgumentNullException on dictionary keys and invalid free() on string literals.
+        let body = if sym.ends_with("_DefaultName_get") || sym.ends_with("_NameInternal_get") {
+            "return (intptr_t)strdup(\"[DEFAULT]\");"
+        } else if sym.ends_with("_error_message")
+            || sym.ends_with("_version_string")
+            || sym.ends_with("_kEventPurchase_get")
+        {
+            "return (intptr_t)strdup(\"\");"
+        } else if sym.contains("_CreateInternal")
+            || sym.contains("_GetInstanceInternal")
+            || sym.contains("_GetInstallationsInternal")
+        {
+            "return (intptr_t)&s_unbound_sim_stub_sentinel;"
+        } else {
+            "return 0;"
+        };
         src.push_str(&format!(
-            "__attribute__((weak)) intptr_t {sym}(void) {{ return 0; }}\n"
+            "__attribute__((weak)) intptr_t {sym}(void) {{ {body} }}\n"
         ));
     }
     fs::write(&stub_path, src)?;
@@ -1356,24 +1377,73 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
     let raw_dst = data_dir.join("Raw");
     if streaming_src.is_dir() {
         copy_dir_skip_meta(&streaming_src, &raw_dst)?;
-    }
-    // Pack Addressables iOS catalog/bundles if built under Library/com.unity.addressables/aa/iOS.
-    let aa_candidates = [
-        project_root.join("Library/com.unity.addressables/aa/iOS"),
-        project_root.join("Library/com.unity.addressables/aa/iOS/iOS"),
-    ];
-    for aa_src in aa_candidates {
-        if aa_src.is_dir() {
-            let aa_dst = raw_dst.join("aa/iOS");
-            if !aa_dst.exists() {
-                copy_dir_skip_meta(&aa_src, &aa_dst)?;
-                println!("Packed Addressables iOS payload from {}", aa_src.display());
-            }
-            break;
+        let streaming_aa_ios = streaming_src.join("aa/iOS");
+        if streaming_aa_ios.is_dir() {
+            println!(
+                "Packed Addressables iOS payload from {}",
+                streaming_aa_ios.display()
+            );
         }
     }
-    let asset_summary =
-        crate::build_ios_assets::pack_ios_assets_and_shaders(&project, &unbound_data_dir, sdk)?;
+    // Pack Addressables iOS catalog/bundles if built under Library/com.unity.addressables/aa/iOS.
+    // Unity's Addressables build root (`Library/com.unity.addressables/aa/iOS`) may either hold
+    // `settings.json`/`catalog.*` alongside an `iOS/` bundle folder (maps to `Data/Raw/aa/`),
+    // or directly hold `.bundle` files (maps to `Data/Raw/aa/iOS/`).
+    let aa_lib_root = project_root.join("Library/com.unity.addressables/aa/iOS");
+    if aa_lib_root.is_dir() {
+        if aa_lib_root.join("settings.json").is_file() {
+            let aa_dst = raw_dst.join("aa");
+            if !aa_dst.join("settings.json").is_file() {
+                copy_dir_skip_meta(&aa_lib_root, &aa_dst)?;
+                println!(
+                    "Packed Addressables iOS payload from {}",
+                    aa_lib_root.display()
+                );
+            }
+        } else {
+            let aa_dst = raw_dst.join("aa/iOS");
+            if !aa_dst.exists() {
+                copy_dir_skip_meta(&aa_lib_root, &aa_dst)?;
+                println!(
+                    "Packed Addressables iOS payload from {}",
+                    aa_lib_root.display()
+                );
+            }
+        }
+    }
+    let asset_summary = if let Some(ref runtime) = managed_runtime {
+        let mut import_scripted = |reqs: &[crate::build_ios_assets::ScriptedIosAssetRequest]| -> Result<BTreeMap<String, (i64, String)>> {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ImportedItem {
+                guid: String,
+                main_file_id: i64,
+                yaml: String,
+            }
+            #[derive(Deserialize)]
+            struct Resp {
+                #[serde(default)]
+                assets: Vec<ImportedItem>,
+            }
+            let resp: Resp = runtime.call("import-scripted-assets", &json!({ "assets": reqs }))?;
+            let mut out = BTreeMap::new();
+            for item in resp.assets {
+                out.insert(item.guid.to_ascii_lowercase(), (item.main_file_id, item.yaml));
+            }
+            if !out.is_empty() {
+                println!("Imported {} ScriptedImporter asset(s) for iOS", out.len());
+            }
+            Ok(out)
+        };
+        crate::build_ios_assets::pack_ios_assets_and_shaders_with_scripted(
+            &project,
+            &unbound_data_dir,
+            sdk,
+            Some(&mut import_scripted),
+        )?
+    } else {
+        crate::build_ios_assets::pack_ios_assets_and_shaders(&project, &unbound_data_dir, sdk)?
+    };
     println!(
         "Packed iOS assets: textures={} (ASTC={}, {:.1} KiB -> {:.1} KiB), meshes={}, materials={}, sprites={}, resources={}, docs={}, shaders={} (metallib={})",
         asset_summary.texture_count,
@@ -2287,6 +2357,167 @@ fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String>
     out
 }
 
+/// Extracts all concrete, non-generic `class` / `struct` simple+full names declared in a C#
+/// source file so DI and JSON deserialization references resolve helper classes declared in
+/// multi-type files as well as the primary file-stem type.
+fn extract_declared_concrete_types(source: &str, namespace: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        let code = trimmed.split("//").next().unwrap_or(trimmed);
+        let kw = if code.contains("class ") {
+            "class "
+        } else if code.contains("struct ") {
+            "struct "
+        } else {
+            continue;
+        };
+        let Some((prefix, after)) = code.split_once(kw) else {
+            continue;
+        };
+        if prefix
+            .split_whitespace()
+            .any(|tok| tok == "abstract" || tok == "static")
+        {
+            continue;
+        }
+        let name_tok = after
+            .split([':', '{', ';', ' ', '\t', '('])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if name_tok.is_empty()
+            || name_tok.contains('<')
+            || !name_tok
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        let full = if namespace.is_empty() {
+            name_tok.to_string()
+        } else {
+            format!("{namespace}.{name_tok}")
+        };
+        out.push((name_tok.to_string(), full));
+    }
+    out
+}
+
+/// Extracts type names referenced as DI container binding or JSON deserialization targets
+/// (Zenject/Extenject, VContainer, Reflex, MS.Extensions.DI, Newtonsoft.Json, JsonUtility,
+/// System.Text.Json) so NativeAOT preserves their constructors and fields even when declared in
+/// non-root assemblies.
+fn extract_di_bound_type_names(source: &str) -> Vec<String> {
+    const GENERIC_DI_METHODS: &[&str] = &[
+        ".Bind<",
+        ".BindInterfacesAndSelfTo<",
+        ".BindInterfacesTo<",
+        ".BindFactory<",
+        ".BindIFactory<",
+        ".BindMemoryPool<",
+        ".BindSignal<",
+        ".DeclareSignal<",
+        ".To<",
+        ".FromFactory<",
+        ".FromIFactory<",
+        ".FromSubContainerResolveAll<",
+        ".Install<",
+        ".Instantiate<",
+        ".Register<",
+        ".RegisterEntryPoint<",
+        ".RegisterFactory<",
+        ".AddSingleton<",
+        ".AddTransient<",
+        ".AddScoped<",
+        ".DeserializeObject<",
+        ".Deserialize<",
+        ".FromJson<",
+        ".FromJsonOverwrite<",
+        ".DeserializeAnonymousType<",
+    ];
+
+    fn push_type_expr(expr: &str, out: &mut Vec<String>) {
+        let mut token = String::new();
+        for ch in expr.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+                token.push(ch);
+            } else if !token.is_empty() {
+                let trimmed = token.trim_matches('.');
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                token.clear();
+            }
+        }
+        let trimmed = token.trim_matches('.');
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+
+    let mut out = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        // Strip trailing single-line comments.
+        let code = trimmed.split("//").next().unwrap_or(trimmed);
+        for pat in GENERIC_DI_METHODS {
+            let mut search_from = 0usize;
+            while let Some(rel) = code[search_from..].find(pat) {
+                let open = search_from + rel + pat.len() - 1;
+                let mut depth = 0i32;
+                let mut end = None;
+                for (i, ch) in code[open..].char_indices() {
+                    match ch {
+                        '<' => depth += 1,
+                        '>' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(open + i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(close) = end {
+                    push_type_expr(&code[open + 1..close], &mut out);
+                    search_from = close + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if code.contains("typeof(")
+            && (code.contains("Bind")
+                || code.contains(".To(")
+                || code.contains("Install")
+                || code.contains("Instantiate")
+                || code.contains("Register")
+                || code.contains("Deserialize")
+                || code.contains("FromJson"))
+        {
+            let mut search_from = 0usize;
+            while let Some(rel) = code[search_from..].find("typeof(") {
+                let start = search_from + rel + "typeof(".len();
+                if let Some(end_rel) = code[start..].find(')') {
+                    push_type_expr(&code[start..start + end_rel], &mut out);
+                    search_from = start + end_rel + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn source_uses_preserve_attribute(source: &str, attr_names: &BTreeSet<String>) -> bool {
     for attr in attr_names {
         let bracketed = format!("[{attr}");
@@ -2435,12 +2666,10 @@ fn build_managed_ios_aot(
             let full_set = compiled.root_types.get(asm);
             if let Some(types) = full_set {
                 for ty in types {
-                    let esc = xml_escape(ty);
+                    let norm = ty.replace('+', "/");
+                    let esc = xml_escape(&norm);
                     roots_xml.push_str(&format!(
                         "    <type fullname=\"{esc}\" preserve=\"all\" />\n"
-                    ));
-                    roots_xml.push_str(&format!(
-                        "    <type fullname=\"{esc}+*\" preserve=\"fields\"><method name=\".ctor\" /></type>\n"
                     ));
                 }
             }
@@ -2449,7 +2678,8 @@ fn build_managed_ios_aot(
                     if full_set.is_some_and(|s| s.contains(ty)) {
                         continue;
                     }
-                    let esc = xml_escape(ty);
+                    let norm = ty.replace('+', "/");
+                    let esc = xml_escape(&norm);
                     roots_xml.push_str(&format!(
                         "    <type fullname=\"{esc}\" preserve=\"fields\"><method name=\".ctor\" /></type>\n"
                     ));
@@ -3473,29 +3703,11 @@ fn compile_ios_scripts(
 
     // Build script GUID -> (assembly, namespace, class_name, execution_order) table from sources + .meta.
     let mut player_class_bases: Vec<(String, String, String, bool, Vec<String>)> = Vec::new();
+    let mut all_player_types_by_simple: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut di_bound_type_refs: BTreeSet<String> = BTreeSet::new();
     for (ai, si, source_text) in source_cache {
         let asm = &graph.assemblies[ai];
         let src = &asm.sources[si];
-        let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
-        let Ok(meta_text) = fs::read_to_string(&meta_path) else {
-            continue;
-        };
-        let Ok(meta_val) = unbound_yaml::parse_value(&meta_text) else {
-            continue;
-        };
-        let Some(guid) = meta_val
-            .get("guid")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let execution_order = meta_val
-            .get("MonoImporter")
-            .and_then(|m| m.get("executionOrder"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0) as i32;
         let stem = src.file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let (namespace, class_name) = source_text
             .as_deref()
@@ -3508,7 +3720,30 @@ fn compile_ios_scripts(
                 format!("{namespace}.{class_name}")
             };
             if !is_test_or_editor_assembly(&asm.name) {
+                all_player_types_by_simple
+                    .entry(class_name.clone())
+                    .or_default()
+                    .push((asm.name.clone(), full_name.clone()));
                 if let Some(text) = source_text.as_deref() {
+                    for (decl_simple, decl_full) in
+                        extract_declared_concrete_types(text, &namespace)
+                    {
+                        let entry = all_player_types_by_simple
+                            .entry(decl_simple.clone())
+                            .or_default();
+                        let pair = (asm.name.clone(), decl_full);
+                        if !entry.contains(&pair) {
+                            entry.push(pair);
+                        }
+                        // Also register as a nested type inside the primary file class so nested
+                        // DTOs (e.g. `Outer/InnerConfig`) are preserved when referenced by simple name.
+                        if decl_simple != class_name {
+                            let nested = (asm.name.clone(), format!("{full_name}/{decl_simple}"));
+                            if !entry.contains(&nested) {
+                                entry.push(nested);
+                            }
+                        }
+                    }
                     if text.contains("RuntimeInitializeOnLoadMethod") {
                         initializer_types
                             .entry(asm.name.clone())
@@ -3521,13 +3756,29 @@ fn compile_ios_scripts(
                             .or_default()
                             .insert(full_name.clone());
                     }
-                    if text.contains("Serializable") {
+                    if text.contains("Serializable")
+                        || text.contains("JsonProperty")
+                        || text.contains("JsonConstructor")
+                        || text.contains("JsonObject")
+                        || text.contains("DataContract")
+                    {
+                        // Include the primary class so nested `[Serializable]`/`[JsonProperty]`
+                        // structs/classes declared inside it (e.g. `Outer/Settings`) are preserved.
+                        serializable_types
+                            .entry(asm.name.clone())
+                            .or_default()
+                            .insert(full_name.clone());
                         for ser_ty in extract_serializable_type_names(text, &namespace) {
-                            serializable_types
-                                .entry(asm.name.clone())
-                                .or_default()
-                                .insert(ser_ty);
+                            let simple = ser_ty.rsplit('.').next().unwrap_or(&ser_ty).to_string();
+                            let entry = serializable_types.entry(asm.name.clone()).or_default();
+                            entry.insert(ser_ty);
+                            if !simple.is_empty() && simple != class_name {
+                                entry.insert(format!("{full_name}/{simple}"));
+                            }
                         }
+                    }
+                    for di_ref in extract_di_bound_type_names(text) {
+                        di_bound_type_refs.insert(di_ref);
                     }
                     let (instantiable, bases) = extract_class_base_names(text, &class_name);
                     if !bases.is_empty() {
@@ -3541,15 +3792,65 @@ fn compile_ios_scripts(
                     }
                 }
             }
-            result.script_map.insert(
-                guid.to_ascii_lowercase(),
-                IosScriptEntry {
-                    assembly: asm.name.clone(),
-                    namespace,
-                    class_name,
-                    execution_order,
-                },
-            );
+            let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
+            if let Ok(meta_text) = fs::read_to_string(&meta_path)
+                && let Ok(meta_val) = unbound_yaml::parse_value(&meta_text)
+                && let Some(guid) = meta_val
+                    .get("guid")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let execution_order = meta_val
+                    .get("MonoImporter")
+                    .and_then(|m| m.get("executionOrder"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32;
+                result.script_map.insert(
+                    guid.to_ascii_lowercase(),
+                    IosScriptEntry {
+                        assembly: asm.name.clone(),
+                        namespace,
+                        class_name,
+                        execution_order,
+                    },
+                );
+            }
+        }
+    }
+
+    // Preserve constructors & fields on concrete player types referenced in DI container
+    // bindings (e.g. `Container.BindInterfacesAndSelfTo<T>()`, `.To<T>()`, `Register<T>()`) so
+    // reflection-based DI instantiation works under NativeAOT trimming.
+    for di_ref in &di_bound_type_refs {
+        let simple = di_ref.rsplit('.').next().unwrap_or(di_ref);
+        let Some(candidates) = all_player_types_by_simple.get(simple) else {
+            continue;
+        };
+        let suffix = if di_ref.contains('.') {
+            Some(format!(".{di_ref}"))
+        } else {
+            None
+        };
+        let mut matched_qualified = false;
+        if let Some(ref suf) = suffix {
+            for (asm_name, full_name) in candidates {
+                if full_name == di_ref || full_name.ends_with(suf) {
+                    serializable_types
+                        .entry(asm_name.clone())
+                        .or_default()
+                        .insert(full_name.clone());
+                    matched_qualified = true;
+                }
+            }
+        }
+        if !matched_qualified {
+            for (asm_name, full_name) in candidates {
+                serializable_types
+                    .entry(asm_name.clone())
+                    .or_default()
+                    .insert(full_name.clone());
+            }
         }
     }
 
@@ -3573,7 +3874,11 @@ fn compile_ios_scripts(
     loop {
         let mut changed = false;
         for (asm_name, full_name, simple_name, instantiable, bases) in &player_class_bases {
-            if bases.iter().any(|b| unity_object_bases.contains(b)) {
+            if bases.iter().any(|b| {
+                unity_object_bases.contains(b)
+                    || b.ends_with("MonoBehaviour")
+                    || b.ends_with("ScriptableObject")
+            }) {
                 if *instantiable {
                     preserved_types
                         .entry(asm_name.clone())
@@ -3590,12 +3895,16 @@ fn compile_ios_scripts(
         }
     }
 
-    let request = project.compile_request(
+    let mut request = project.compile_request(
         &graph,
         CompileMode::Player,
         false,
         unbound_project::CodeOptimization::Release,
     );
+    // Pin delegate arguments passed to `[DllImport]` / `Marshal.GetFunctionPointerForDelegate`
+    // (including inside static constructors) so NativeAOT GC never collects reverse-P/Invoke
+    // thunks retained by native iOS SDKs, while preserving the Unity profile's language version.
+    request.pin_pinvoke_callbacks = true;
 
     let mut compiled_assemblies: Vec<String> = Vec::new();
     if !request.assemblies.is_empty() {
@@ -3658,6 +3967,7 @@ fn compile_ios_scripts(
 
     // Copy runtime-compatible managed plugin DLLs as NativeAOT `<Reference>`s (trimmed unless
     // reachable from game code), excluding analyzers, Editor-folder DLLs, and test frameworks.
+    let mut plugin_dll_paths: Vec<PathBuf> = Vec::new();
     for plugin in &plugins {
         if plugin.analyzer || !plugin.compatible_with("iOS") || !plugin.file.is_file() {
             continue;
@@ -3674,13 +3984,14 @@ fn compile_ios_scripts(
         if file_name.is_empty() || is_test_or_editor_assembly(simple) {
             continue;
         }
-        if !out_dir.join(file_name).exists() {
+        let dest = out_dir.join(file_name);
+        if !dest.exists() {
             fs::create_dir_all(out_dir)?;
-            let dest = out_dir.join(file_name);
             fs::copy(&plugin.file, &dest)?;
             result.packed_paths.push(format!("managed/{file_name}"));
-            result.dll_paths.push(dest);
+            result.dll_paths.push(dest.clone());
         }
+        plugin_dll_paths.push(dest);
         let meta_path = PathBuf::from(format!("{}.meta", plugin.file.display()));
         if let Ok(meta_text) = fs::read_to_string(&meta_path)
             && let Ok(meta_val) = unbound_yaml::parse_value(&meta_text)
@@ -3693,6 +4004,40 @@ fn compile_ios_scripts(
             result
                 .plugin_dll_guids
                 .insert(guid.to_ascii_lowercase(), simple.to_string());
+        }
+    }
+
+    // Scan precompiled managed plugin DLLs for concrete MonoBehaviour / ScriptableObject /
+    // Component subclasses so runtime `AddComponent<T>()` / `CreateInstance<T>()` work under
+    // NativeAOT without trimming their constructors or lifecycle callbacks.
+    if !plugin_dll_paths.is_empty()
+        && let Ok(runtime) = ensure_managed_runtime(runtime_slot)
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ScannedPluginType {
+            assembly: String,
+            full_name: String,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ScanPluginTypesResponse {
+            #[serde(default)]
+            types: Vec<ScannedPluginType>,
+        }
+        let req = json!({
+            "dllPaths": plugin_dll_paths.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+        });
+        if let Ok(resp) = runtime.call::<_, ScanPluginTypesResponse>("scan-plugin-types", &req) {
+            for ty in resp.types {
+                if !ty.assembly.is_empty() && !ty.full_name.is_empty() {
+                    result
+                        .root_types
+                        .entry(ty.assembly)
+                        .or_default()
+                        .insert(ty.full_name);
+                }
+            }
         }
     }
 
@@ -3784,6 +4129,57 @@ fn compile_ios_scripts(
                     .entry(asm_name)
                     .or_default()
                     .extend(types);
+            }
+        }
+        // Propagate constructor/field preservation up the base-class chain of every rooted,
+        // DI-bound, or primary-assembly class so reflection frameworks that walk `Type.BaseType`
+        // (e.g. Zenject `TypeAnalyzer.TryGetInfo`) do not fail on trimmed base constructors.
+        let mut active_simple_names: BTreeSet<String> = BTreeSet::new();
+        for (asm_name, full_name, simple_name, _, _) in &player_class_bases {
+            let is_active = primary_game_asms.contains(asm_name)
+                || result
+                    .root_types
+                    .get(asm_name)
+                    .is_some_and(|s| s.contains(full_name))
+                || result
+                    .serializable_types
+                    .get(asm_name)
+                    .is_some_and(|s| s.contains(full_name));
+            if is_active {
+                active_simple_names.insert(simple_name.clone());
+            }
+        }
+        loop {
+            let mut changed = false;
+            for (_, _, simple_name, _, bases) in &player_class_bases {
+                if !active_simple_names.contains(simple_name) {
+                    continue;
+                }
+                for base in bases {
+                    if let Some(candidates) = all_player_types_by_simple.get(base) {
+                        for (base_asm, base_full) in candidates {
+                            if compiled_set.contains(base_asm.as_str())
+                                && !result.root_assembly_names.contains(base_asm)
+                                && !result
+                                    .root_types
+                                    .get(base_asm)
+                                    .is_some_and(|s| s.contains(base_full))
+                            {
+                                result
+                                    .serializable_types
+                                    .entry(base_asm.clone())
+                                    .or_default()
+                                    .insert(base_full.clone());
+                            }
+                        }
+                        if active_simple_names.insert(base.clone()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
             }
         }
         if result.root_assembly_names.is_empty() && result.root_types.is_empty() {
@@ -6982,5 +7378,46 @@ SpriteRenderer:
         assert!(plist_fallback.contains("<string>AppIcon60x60</string>"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_di_and_json_dto_types_and_declared_concrete_types() {
+        let src = r#"
+            namespace SampleGame.Config {
+                public class OuterService {
+                    public class NestedPriceConfig {
+                        [JsonProperty("price")] public int Price;
+                    }
+                    public void Install(DiContainer c) {
+                        c.BindInterfacesAndSelfTo<ScoreTracker>().AsSingle();
+                        c.Bind<IShopService>().To<ShopServiceImpl>().AsSingle();
+                        var cfg = JsonConvert.DeserializeObject<NestedPriceConfig>(json);
+                        var save = JsonUtility.FromJson<PlayerSaveData>(raw);
+                    }
+                }
+                public struct BonusEntry { public float Value; }
+                public abstract class IgnoredBase {}
+            }
+        "#;
+        let di = extract_di_bound_type_names(src);
+        assert!(di.contains(&"ScoreTracker".to_string()));
+        assert!(di.contains(&"ShopServiceImpl".to_string()));
+        assert!(di.contains(&"NestedPriceConfig".to_string()));
+        assert!(di.contains(&"PlayerSaveData".to_string()));
+
+        let declared = extract_declared_concrete_types(src, "SampleGame.Config");
+        assert!(declared.contains(&(
+            "OuterService".to_string(),
+            "SampleGame.Config.OuterService".to_string()
+        )));
+        assert!(declared.contains(&(
+            "NestedPriceConfig".to_string(),
+            "SampleGame.Config.NestedPriceConfig".to_string()
+        )));
+        assert!(declared.contains(&(
+            "BonusEntry".to_string(),
+            "SampleGame.Config.BonusEntry".to_string()
+        )));
+        assert!(!declared.iter().any(|(s, _)| s == "IgnoredBase"));
     }
 }
