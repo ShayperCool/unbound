@@ -51,6 +51,7 @@
     <type fullname="UnityEngine.Rendering.SortingGroup" preserve="all" />
     <type fullname="UnityEngine.U2D.SpriteAtlas" preserve="all" />
     <type fullname="UnityEngine.RenderSettings" preserve="all" />
+    <type fullname="UnityEngine.Events.*" preserve="all" />
     <!-- Preserve all UnityEngine.PlayerLoop phase structs and nested leaf structs
          discovered by reflection in PlayerLoopDriver.DefaultLoop / MeasuredDefaultLoop. -->
     <type fullname="UnityEngine.PlayerLoop.*" preserve="all" />

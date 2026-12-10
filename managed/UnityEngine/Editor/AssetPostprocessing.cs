@@ -93,9 +93,11 @@ namespace UnityEditor
         {
             if (!s_Hooks.TryGetValue(name, out var hooks))
             {
-                hooks = name == "OnPreprocessAsset" && parameters.Length == 0
-                    ? AssetPostprocessorHooks.Find(name, parameters, typeof(UnityEditor.Presets.PresetManagerPostProcessor))
-                    : AssetPostprocessorHooks.Find(name, parameters);
+                hooks = !Application.isEditor
+                    ? new List<(int Order, Type Type, MethodInfo Method)>()
+                    : name == "OnPreprocessAsset" && parameters.Length == 0
+                        ? AssetPostprocessorHooks.Find(name, parameters, typeof(UnityEditor.Presets.PresetManagerPostProcessor))
+                        : AssetPostprocessorHooks.Find(name, parameters);
                 s_Hooks[name] = hooks;
             }
             return hooks;

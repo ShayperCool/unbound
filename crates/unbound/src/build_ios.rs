@@ -2300,9 +2300,12 @@ fn build_managed_ios_aot(
         for (asm, types) in &compiled.root_types {
             roots_xml.push_str(&format!("  <assembly fullname=\"{}\">\n", xml_escape(asm)));
             for ty in types {
+                let esc = xml_escape(ty);
                 roots_xml.push_str(&format!(
-                    "    <type fullname=\"{}\" preserve=\"all\" />\n",
-                    xml_escape(ty)
+                    "    <type fullname=\"{esc}\" preserve=\"all\" />\n"
+                ));
+                roots_xml.push_str(&format!(
+                    "    <type fullname=\"{esc}+*\" preserve=\"all\" />\n"
                 ));
             }
             roots_xml.push_str("  </assembly>\n");
@@ -3296,6 +3299,10 @@ fn compile_ios_scripts(
         "PreserveAttribute".to_string(),
         "UnityEngine.Scripting.Preserve".to_string(),
         "UnityEngine.Scripting.PreserveAttribute".to_string(),
+        "Serializable".to_string(),
+        "SerializableAttribute".to_string(),
+        "System.Serializable".to_string(),
+        "System.SerializableAttribute".to_string(),
     ]
     .into_iter()
     .collect();
