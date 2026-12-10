@@ -40,7 +40,8 @@ pub(crate) const MAX_SCAN_DEPTH: usize = 5;
 pub(crate) fn prefetch_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 6));
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().saturating_sub(2).clamp(2, 12));
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .thread_name(|i| format!("unbound-prefetch-{i}"))

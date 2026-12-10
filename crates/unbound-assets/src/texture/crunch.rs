@@ -250,4 +250,55 @@ mod tests {
             assert!(transcode(&corrupt).is_err());
         }
     }
+
+    #[test]
+    fn concurrent_encodes_match_sequential_archives_bit_for_bit() {
+        let cases: Vec<_> = [
+            CrunchFormat::Dxt1,
+            CrunchFormat::Dxt5,
+            CrunchFormat::Etc1,
+            CrunchFormat::Etc2Rgba8,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(seed, format)| {
+            let mips: Vec<_> = [(32, 32), (16, 16), (8, 8), (4, 4), (2, 2), (1, 1)]
+                .into_iter()
+                .map(|(width, height)| MipLevel {
+                    width,
+                    height,
+                    data: (0..width * height)
+                        .flat_map(|i| {
+                            let v = i.wrapping_mul(37 + seed as u32);
+                            [
+                                (v & 0xff) as u8,
+                                ((v >> 3) & 0xff) as u8,
+                                ((v >> 7) & 0xff) as u8,
+                                if i % 3 == 0 { 64 } else { 255 },
+                            ]
+                        })
+                        .collect(),
+                })
+                .collect();
+            let expected = encode(&mips, format, 50, true).unwrap();
+            (format, mips, expected)
+        })
+        .collect();
+
+        // Run all 4 formats simultaneously across 8 worker threads and confirm bit-for-bit parity.
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|worker| {
+                    let (format, mips, expected) = &cases[worker % cases.len()];
+                    scope.spawn(move || {
+                        let actual = encode(mips, *format, 50, true).unwrap();
+                        assert_eq!(actual, *expected, "worker {worker} ({format:?}) diverged");
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+    }
 }

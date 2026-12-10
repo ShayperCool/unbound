@@ -9,7 +9,7 @@ import pinned_source  # noqa: E402
 REVISION = '8708900eca8ec609d279270e72936258f81ddfb7'
 SHA256 = '93068c7a541532b5ce4568ccac945e7cf43c2ac5a01d6a98b8c64ae53175cebf'
 URL = f'https://codeload.github.com/Unity-Technologies/crunch/tar.gz/{REVISION}'
-PATCH_VERSION = 1
+PATCH_VERSION = 2
 
 
 def patch(root, name, replacements):
@@ -38,6 +38,10 @@ def adjust(root):
     patch(root, 'crn_console.h', [
         ('#include <conio.h>\n#endif\nnamespace crnlib {',
          '#include <conio.h>\n#elif defined(__GNUC__)\n#include <termios.h>\n#include <unistd.h>\n#endif\nnamespace crnlib {'),
+    ])
+    patch(root, 'crn_console.cpp', [
+        ('void console::vprintf(eConsoleMessageType type, const char* p, va_list args) {\n  init();',
+         'void console::vprintf(eConsoleMessageType type, const char* p, va_list args) {\n  if (m_output_disabled && !m_output_funcs.size() && !m_pLog_stream)\n    return;\n\n  init();'),
     ])
     patch(root, 'crn_timer.cpp', [('#include <sys/timex.h>', '#include <sys/time.h>')])
     patch(root, 'crn_jpge.cpp', [

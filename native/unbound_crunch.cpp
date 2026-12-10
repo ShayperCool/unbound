@@ -7,6 +7,7 @@
 #include <mutex>
 #include "crn_core.h"
 #include "crn_console.h"
+#include "crn_timer.h"
 #include "crnlib.h"
 #include "crn_defs.h"
 
@@ -79,10 +80,15 @@ int unbound_crunch_encode(const uint32_t* pixels, size_t count, unsigned width, 
         || height > cCRNMaxLevelResolution || !levels || levels > cCRNMaxLevels
         || codec_format(format) == cCRNFmtInvalid) return 0;
     try {
-        // The codec has shared initialization and output state. Imports serialize these calls.
-        static std::mutex mutex;
-        std::lock_guard<std::mutex> guard(mutex);
-        crnlib::console::disable_output();
+        // Initialize shared console and timer state once before concurrent encodes.
+        // With m_num_helper_threads = 0 and console output disabled, crn_compress uses only
+        // per-call state and read-only startup tables, so imports can encode in parallel.
+        static std::once_flag init_once;
+        std::call_once(init_once, [] {
+            crnlib::console::init();
+            crnlib::console::disable_output();
+            crnlib::timer::init();
+        });
         crn_comp_params params;
         params.m_width = width;
         params.m_height = height;
