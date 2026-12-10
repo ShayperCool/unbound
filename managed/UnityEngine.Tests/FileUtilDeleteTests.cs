@@ -105,6 +105,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(Path.Combine("/p", "Library", "Unbound"), ProjectInfo.UnboundDirectory("/p/"));
                 // The project view is in the directory.
                 Assert.Equal(Path.Combine("/p", "Library", "Unbound"), ProjectInfo.UnboundDirectory("/p/Library/Unbound/ProjectView"));
+                Assert.Equal(Path.Combine("/p", "Library", "Unbound"), ProjectInfo.UnboundDirectory("/p/Library/Unbound/ProjectView/"));
                 // Controls: only <project>/Library/Unbound/ProjectView is recognized as the default view.
                 Assert.Equal(Path.Combine("/p/Other/Unbound/ProjectView", "Library", "Unbound"), ProjectInfo.UnboundDirectory("/p/Other/Unbound/ProjectView"));
                 Assert.Equal(Path.Combine("/p/LibraryUnbound/ProjectView", "Library", "Unbound"), ProjectInfo.UnboundDirectory("/p/LibraryUnbound/ProjectView"));
