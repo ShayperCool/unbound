@@ -209,7 +209,10 @@ struct ClipData {
     channels: usize,
     frequency: u32,
     /// Interleaved 16-bit PCM samples (`frames * channels`, half the RAM of f32).
+    /// Empty while deferred until first play or `GetData`.
     samples: Vec<i16>,
+    /// Original bundle/asset key for on-demand decoding and unload/reload.
+    lazy_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -791,6 +794,7 @@ pub fn pause_device() {
             && let Some(stream) = slot.as_mut()
         {
             stream.pause();
+            crate::android_log_info("Unbound: AAudio output stream paused");
         }
     }
 }
@@ -811,6 +815,7 @@ pub fn resume_device() {
         if let Ok(mut slot) = eng.aaudio.lock() {
             if let Some(stream) = slot.as_mut() {
                 stream.resume();
+                crate::android_log_info("Unbound: AAudio output stream resumed");
             } else {
                 drop(slot);
                 init_device();
@@ -1139,11 +1144,11 @@ fn decode_with_symphonia(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<ClipD
         channels,
         frequency: sample_rate,
         samples,
+        lazy_source: None,
     })
 }
 
-/// Parses a bundle clip key: `bundle:<id>/<stream>:<offset>:<size>:<subsound>[#ambisonic]`.
-fn decode_bundle_clip(key: &str) -> Result<ClipData> {
+fn parse_bundle_clip_key(key: &str) -> Result<(u64, &str, usize, usize, usize)> {
     let stripped = key
         .strip_prefix("bundle:")
         .context("not a bundle audio clip key")?;
@@ -1165,7 +1170,27 @@ fn decode_bundle_clip(key: &str) -> Result<ClipData> {
     let offset: usize = offset_str.parse().context("invalid stream offset")?;
     let size: usize = size_str.parse().context("invalid stream size")?;
     let subsound: usize = subsound_str.parse().context("invalid subsound index")?;
+    Ok((bundle_id, stream_name, offset, size, subsound))
+}
 
+/// Header-only probe for a bundle FSB5 clip (`frames`, `channels`, `frequency` with zero PCM RAM).
+fn probe_bundle_clip(key: &str) -> Result<ClipData> {
+    let (bundle_id, stream_name, offset, size, subsound) = parse_bundle_clip_key(key)?;
+    let fsb_bytes = crate::bundles::read_stream_slice(bundle_id, stream_name, offset, size)?;
+    let sound = unbound_bundle::fsb5::parse(&fsb_bytes, subsound)
+        .with_context(|| format!("probing FSB5 clip from {stream_name}@{offset}+{size}"))?;
+    Ok(ClipData {
+        frames: sound.frames,
+        channels: sound.channels,
+        frequency: sound.rate,
+        samples: Vec::new(),
+        lazy_source: Some(key.to_string()),
+    })
+}
+
+/// Parses a bundle clip key: `bundle:<id>/<stream>:<offset>:<size>:<subsound>[#ambisonic]`.
+fn decode_bundle_clip(key: &str) -> Result<ClipData> {
+    let (bundle_id, stream_name, offset, size, subsound) = parse_bundle_clip_key(key)?;
     let fsb_bytes = crate::bundles::read_stream_slice(bundle_id, stream_name, offset, size)?;
     let decoded = unbound_bundle::fsb5::decode(&fsb_bytes, subsound)
         .with_context(|| format!("decoding FSB5 clip from {stream_name}@{offset}+{size}"))?;
@@ -1180,7 +1205,51 @@ fn decode_bundle_clip(key: &str) -> Result<ClipData> {
         channels: decoded.channels,
         frequency: decoded.rate,
         samples,
+        lazy_source: Some(key.to_string()),
     })
+}
+
+/// Decodes a lazily probed clip on the main thread (outside the mixer lock) before first playback.
+fn ensure_clip_decoded(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    let key = {
+        let Ok(m) = engine().mixer.lock() else {
+            return;
+        };
+        match m.clips.get(&handle) {
+            Some(c) if c.samples.is_empty() => c.lazy_source.clone(),
+            _ => return,
+        }
+    };
+    let Some(key) = key else {
+        return;
+    };
+    let decoded = if key.starts_with("bundle:") {
+        decode_bundle_clip(&key)
+    } else {
+        decode_project_clip_by_guid(&key.to_ascii_lowercase())
+    };
+    match decoded {
+        Ok(mut clip) => {
+            clip.lazy_source = Some(key);
+            if let Ok(mut m) = engine().mixer.lock() {
+                m.clips.insert(handle, Arc::new(clip));
+            }
+        }
+        Err(err) => {
+            crate::android_log_warn(&format!(
+                "Unbound: lazy audio decode '{key}' failed: {err:#}"
+            ));
+            // Clear lazy_source so we do not retry a failing clip on every play call.
+            if let Ok(mut m) = engine().mixer.lock()
+                && let Some(c) = m.clips.get_mut(&handle)
+            {
+                Arc::make_mut(c).lazy_source = None;
+            }
+        }
+    }
 }
 
 fn decode_project_clip_by_guid(guid: &str) -> Result<ClipData> {
@@ -1202,8 +1271,29 @@ fn decode_project_clip_by_guid(guid: &str) -> Result<ClipData> {
 pub fn handle_audio_call(method: &str, request: &str) -> Option<Result<String>> {
     match method {
         "audio-settings" => Some(Ok(audio_settings_json())),
-        "audio-load-clip" => Some(Ok(r#"{"ok":true}"#.to_string())),
-        "audio-unload-clip" => Some(Ok(r#"{"unloaded":false}"#.to_string())),
+        "audio-load-clip" => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(request)
+                && let Some(h) = v.get("handle").and_then(|x| x.as_u64())
+            {
+                ensure_clip_decoded(h);
+            }
+            Some(Ok(r#"{"ok":true}"#.to_string()))
+        }
+        "audio-unload-clip" => {
+            let mut unloaded = false;
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(request)
+                && let Some(h) = v.get("handle").and_then(|x| x.as_u64())
+                && let Ok(mut m) = engine().mixer.lock()
+                && let Some(clip) = m.clips.get_mut(&h)
+                && clip.lazy_source.is_some()
+            {
+                let c = Arc::make_mut(clip);
+                c.samples.clear();
+                c.samples.shrink_to_fit();
+                unloaded = true;
+            }
+            Some(Ok(format!(r#"{{"unloaded":{unloaded}}}"#)))
+        }
         "audio-reset" => Some(Ok(handle_audio_reset(request))),
         "audio-mixer-group" => Some(Ok("{}".to_string())),
         _ => None,
@@ -1292,9 +1382,9 @@ pub unsafe extern "C" fn unbound_android_audio_import_clip(
     }
     let slice = unsafe { std::slice::from_raw_parts(guid, guid_len as usize) };
     let key = String::from_utf8_lossy(slice);
-    // Decode outside the mixer lock so the real-time AAudio thread is never blocked.
+    // Probe bundle FSB5 headers without allocating PCM until first play; decode loose project files.
     let decoded = if key.starts_with("bundle:") {
-        decode_bundle_clip(&key)
+        probe_bundle_clip(&key)
     } else {
         decode_project_clip_by_guid(&key.to_ascii_lowercase())
     };
@@ -1389,6 +1479,7 @@ pub unsafe extern "C" fn unbound_android_audio_create_clip(
         channels: c,
         frequency: frequency as u32,
         samples: vec![0i16; f.saturating_mul(c)],
+        lazy_source: None,
     };
     if let Ok(mut m) = engine().mixer.lock() {
         m.clips.insert(handle, Arc::new(clip));
@@ -1406,6 +1497,7 @@ pub unsafe extern "C" fn unbound_android_audio_clip_data(
     if handle == 0 || data.is_null() || len <= 0 || offset_frames < 0 {
         return 0;
     }
+    ensure_clip_decoded(handle);
     let slice = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     let Ok(mut m) = engine().mixer.lock() else {
         return 0;
@@ -1478,6 +1570,30 @@ pub unsafe extern "C" fn unbound_android_audio_source_command(
         return 0;
     }
     let c = unsafe { &*cmd };
+    // Decode lazy FSB5 clips on the main thread outside the mixer lock before starting playback.
+    match c.kind {
+        command::PLAY | command::SET_SCHEDULED_START => {
+            let clip_to_decode = if c.clip != 0 {
+                c.clip
+            } else {
+                engine()
+                    .mixer
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.sources.get(&handle).map(|s| s.params.clip))
+                    .unwrap_or(0)
+            };
+            if clip_to_decode != 0 {
+                ensure_clip_decoded(clip_to_decode);
+            }
+        }
+        command::PLAY_ONE_SHOT => {
+            if c.clip != 0 {
+                ensure_clip_decoded(c.clip);
+            }
+        }
+        _ => {}
+    }
     let now = engine().dsp_time();
     let Ok(mut m) = engine().mixer.lock() else {
         return 0;
@@ -1766,12 +1882,14 @@ mod tests {
             channels: 1,
             frequency: 48_000,
             samples: vec![f32_to_i16(0.5); 4],
+            lazy_source: None,
         });
         let clip_b = Arc::new(ClipData {
             frames: 2,
             channels: 1,
             frequency: 48_000,
             samples: vec![f32_to_i16(0.25); 2],
+            lazy_source: None,
         });
         mixer.clips.insert(1, clip_a);
         mixer.clips.insert(2, clip_b);
@@ -1818,6 +1936,7 @@ mod tests {
                 channels: 1,
                 frequency: 48_000,
                 samples: vec![f32_to_i16(0.4); 8],
+                lazy_source: None,
             }),
         );
         let mut s1 = SourceEntry::default();

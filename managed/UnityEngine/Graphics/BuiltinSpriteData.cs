@@ -145,19 +145,61 @@ namespace Unbound.Runtime
         /// Material.rawRenderQueue, 6000.0). Null, with an error naming the material, when the
         /// record cannot be read: another name or class, no built-in shader, no 32-bit integer
         /// queue (none is guessed), malformed data, or no host.</summary>
+        static Texture2D s_AndroidDefaultParticleTexture;
+
+        static Texture2D AndroidDefaultParticleTexture()
+        {
+            if (s_AndroidDefaultParticleTexture != null) return s_AndroidDefaultParticleTexture;
+            const int size = 64;
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                name = "Default-Particle",
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear,
+                IsPersistentAsset = true,
+            };
+            var pixels = new Color32[size * size];
+            float half = (size - 1) * 0.5f;
+            float invHalf = 1f / half;
+            for (int y = 0; y < size; y++)
+            {
+                float dy = (y - half) * invHalf;
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = (x - half) * invHalf;
+                    float r = Mathf.Sqrt(dx * dx + dy * dy);
+                    float t = Mathf.Clamp01(1f - r);
+                    // Smooth radial falloff matching Unity's soft round Default-Particle disk.
+                    float a = t * t * (3f - 2f * t);
+                    pixels[y * size + x] = new Color32(255, 255, 255, (byte)Mathf.RoundToInt(a * 255f));
+                }
+            }
+            tex.SetPixels32(pixels);
+            tex.Apply(false, false);
+            s_AndroidDefaultParticleTexture = tex;
+            return tex;
+        }
+
         internal static Material LoadMaterial(string guid, long fileId, string name)
         {
             if (ProjectInfo.IsAndroidPlayer)
             {
+                bool isDefaultParticle = name == "Default-Particle" || name == "Default-ParticleSystem";
                 string shaderName = name switch
                 {
-                    "Sprites-Default" => "Sprites/Default",
+                    "Sprites-Default" or "Default-Line" => "Sprites/Default",
                     "Sprites-Mask" => "Sprites/Mask",
+                    "Default-Particle" or "Default-ParticleSystem" => "Mobile/Particles/Alpha Blended",
                     "Default-UI-Material" or "UI-Default" => "UI/Default",
                     _ => "Standard",
                 };
-                var shader = Shader.Find(shaderName) ?? Shader.Find("UI/Default") ?? Shader.Find("Standard");
+                var shader = Shader.Find(shaderName)
+                    ?? (isDefaultParticle ? Shader.Find("Particles/Standard Unlit") ?? Shader.Find("Sprites/Default") : null)
+                    ?? Shader.Find("UI/Default")
+                    ?? Shader.Find("Standard");
                 var mat = shader != null ? new Material(shader) { name = name } : new Material { name = name };
+                if (isDefaultParticle)
+                    mat.mainTexture = AndroidDefaultParticleTexture();
                 mat.IsPersistentAsset = true;
                 return mat;
             }
