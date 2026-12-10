@@ -660,6 +660,7 @@ namespace UnityEngine
                 for (int k = 0; k < 27; k++)
                     set.Probes[i][k / 9, k % 9] = coefficients[27 * i + k] + (baked != null ? baked[i][k / 9, k % 9] : 0f);
             set.Realtime = true;
+            set.Version++;
         }
 
         /// <summary>Realtime GI stops lighting the set: it has its baked lighting alone again
@@ -673,6 +674,7 @@ namespace UnityEngine
             if (set.BakedAlone == null) return;
             set.Probes = set.BakedAlone;
             set.BakedAlone = null;
+            set.Version++;
         }
 
         static IEnumerable<ProbeSet> LitProbeSets()

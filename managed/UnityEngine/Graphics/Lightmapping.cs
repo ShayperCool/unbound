@@ -36,6 +36,7 @@ namespace UnityEngine
     {
         static LightmapData[] s_Lightmaps = Array.Empty<LightmapData>();
         static LightmapsMode s_Mode = LightmapsMode.CombinedDirectional;
+        internal static int s_Version;
         static LightProbes s_LightProbes;
         static bool s_LightProbesOwnedByScene;
         static readonly Dictionary<int, LightProbes> s_SceneOverrides = new Dictionary<int, LightProbes>();
@@ -43,7 +44,11 @@ namespace UnityEngine
         public static LightmapData[] lightmaps
         {
             get => Array.ConvertAll(s_Lightmaps, l => l?.Copy());
-            set => s_Lightmaps = value == null ? Array.Empty<LightmapData>() : Array.ConvertAll(value, l => l?.Copy());
+            set
+            {
+                s_Lightmaps = value == null ? Array.Empty<LightmapData>() : Array.ConvertAll(value, l => l?.Copy());
+                s_Version++;
+            }
         }
 
         internal static bool HasAnyLightmap => s_Lightmaps.Length > 0;
@@ -51,7 +56,16 @@ namespace UnityEngine
         internal static LightmapData GetLightmapNoAlloc(int index) =>
             (uint)index < (uint)s_Lightmaps.Length ? s_Lightmaps[index] : null;
 
-        public static LightmapsMode lightmapsMode { get => s_Mode; set => s_Mode = value; }
+        public static LightmapsMode lightmapsMode
+        {
+            get => s_Mode;
+            set
+            {
+                if (s_Mode == value) return;
+                s_Mode = value;
+                s_Version++;
+            }
+        }
 
         public static LightProbes lightProbes
         {
@@ -98,6 +112,8 @@ namespace UnityEngine
         {
             s_Lightmaps = Array.Empty<LightmapData>();
             s_Mode = LightmapsMode.CombinedDirectional;
+            s_Version++;
+            BakedLighting.ClearSharedStaticLightmaps();
             s_LightProbes = null;
             s_LightProbesOwnedByScene = false;
             s_SceneOverrides.Clear();
@@ -124,6 +140,7 @@ namespace UnityEngine
             s_Lightmaps.CopyTo(all, 0);
             maps.CopyTo(all, s_Lightmaps.Length);
             s_Lightmaps = all;
+            s_Version++;
         }
     }
 
@@ -586,18 +603,61 @@ namespace UnityEngine
                 && renderer.lightmapIndex >= 0 && renderer.lightmapIndex < 0xFFFE;
             if ((map != null && map.m_Light != null) || terrainLightmapped)
             {
-                properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
                 bool bakedStaticSt = renderer.m_StaticBatchBakedLightmapST
                     && renderer is MeshRenderer sbMr && sbMr.UsesCombinedStaticMesh(out _);
-                properties[s_LightmapST] = DrawPropertyPool.Vector4Box(
-                    bakedStaticSt ? new Vector4(1f, 1f, 0f, 0f) : renderer.lightmapScaleOffset);
+                var st = bakedStaticSt ? s_IdentityLightmapSt : renderer.lightmapScaleOffset;
+                bool isSrp = GraphicsSettings.currentRenderPipeline != null;
+                if (properties == null && !realtime && !terrainLightmapped && map != null && map.m_Light != null)
+                {
+                    var decode = LightmapSettings.DecodeValues;
+                    if (bakedStaticSt)
+                    {
+                        var shared = GetOrBuildSharedStaticLightmap(renderer.lightmapIndex, map, directional, isSrp, decode);
+                        keywordBits |= shared.KeywordBits;
+                        return shared.Standalone;
+                    }
+                    var lmCache = renderer.m_LightmapCache;
+                    if (lmCache != null
+                        && lmCache.SettingsVersion == LightmapSettings.s_Version
+                        && lmCache.Directional == directional
+                        && lmCache.IsSrp == isSrp
+                        && ReferenceEquals(lmCache.DecodeValues, decode)
+                        && ReferenceEquals(lmCache.Light, map.m_Light)
+                        && ReferenceEquals(lmCache.Dir, map.m_Dir)
+                        && ReferenceEquals(lmCache.ShadowMask, map.m_ShadowMask)
+                        && FloatBits.Same(lmCache.St, st))
+                    {
+                        keywordBits |= lmCache.KeywordBits;
+                        return lmCache.Standalone;
+                    }
+                    lmCache ??= renderer.m_LightmapCache = new RendererLightmapCache();
+                    var dict = new Dictionary<int, object>(isSrp ? 13 : 6);
+                    uint lmBits = 0;
+                    dict[s_LightmapST] = st;
+                    BindLightmap(map, false, directional, false, dict, ref lmBits);
+                    if (isSrp) SetZeroProbe(dict);
+                    lmCache.SettingsVersion = LightmapSettings.s_Version;
+                    lmCache.Directional = directional;
+                    lmCache.IsSrp = isSrp;
+                    lmCache.DecodeValues = decode;
+                    lmCache.Light = map.m_Light;
+                    lmCache.Dir = map.m_Dir;
+                    lmCache.ShadowMask = map.m_ShadowMask;
+                    lmCache.St = st;
+                    lmCache.KeywordBits = lmBits;
+                    lmCache.Standalone = dict;
+                    keywordBits |= lmBits;
+                    return dict;
+                }
+                properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
+                properties[s_LightmapST] = DrawPropertyPool.Vector4Box(st);
                 BindLightmap(map, terrainLightmapped, directional, realtimeDirectional, properties, ref keywordBits);
                 // Its light is in the lightmap: a render pipeline's draw gets no probe (zero SH;
                 // measured: tests/projects/urp per-object-constants.jsonl, the lightmapped
                 // renderers); the built-in pipeline's keeps the ambient probe whatever its probe
                 // usage (measured: tests/projects/reflectionprobes sh.*, with and without light
                 // probes in the scene).
-                if (GraphicsSettings.currentRenderPipeline != null) SetZeroProbe(properties);
+                if (isSrp) SetZeroProbe(properties);
                 return properties;
             }
             if (realtime)
@@ -643,13 +703,126 @@ namespace UnityEngine
                 || (probeUsage != LightProbeUsage.BlendProbes && probeUsage != LightProbeUsage.UseProxyVolume))
                 return properties;
             var position = ProbeInterpolationPosition(renderer);
-            if (Compat.RenderingMeasured && renderSet.UseAmbientOutsideBounds(position)) return properties;
+            bool isSrpProbe = GraphicsSettings.currentRenderPipeline != null;
+            var outsideStrategy = GraphicsSettings.lightProbeOutsideHullStrategy;
+            var pCache = renderer.m_ProbeLightingCache;
+            if (pCache != null
+                && ReferenceEquals(pCache.RenderSet, renderSet)
+                && pCache.SetVersion == renderSet.Version
+                && pCache.IsSrp == isSrpProbe
+                && pCache.OutsideStrategy == outsideStrategy
+                && FloatBits.Same(pCache.Position, position))
+            {
+                if (!pCache.HasResult) return properties;
+                KeepOcclusion(renderer, pCache.Occlusion, position);
+                if (properties == null) return pCache.Standalone;
+                properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
+                for (int i = 0; i < 7; i++) properties[s_ShIds[i]] = pCache.Values[i];
+                return WithOcclusion(renderer, pCache.Occlusion, properties);
+            }
+            pCache ??= renderer.m_ProbeLightingCache = new RendererProbeLightingCache();
+            pCache.RenderSet = renderSet;
+            pCache.SetVersion = renderSet.Version;
+            pCache.IsSrp = isSrpProbe;
+            pCache.OutsideStrategy = outsideStrategy;
+            pCache.Position = position;
+            if (Compat.RenderingMeasured && renderSet.UseAmbientOutsideBounds(position))
+            {
+                pCache.HasResult = false;
+                return properties;
+            }
             int cell = renderer.m_ProbeCell;
-            if (!renderSet.Interpolate(position, ref cell, out var sh, out var occlusion)) return properties;
+            if (!renderSet.Interpolate(position, ref cell, out var sh, out var occlusion))
+            {
+                pCache.HasResult = false;
+                return properties;
+            }
             renderer.m_ProbeCell = cell;
             KeepOcclusion(renderer, occlusion, position);
-            properties = WithProbe(sh, properties, ref owned, owner: renderer);
+            sh.ShaderConstants(out var ar, out var ag, out var ab, out var br, out var bg, out var bb, out var c);
+            var probeBoxes = renderer.m_ProbeBoxes ??= new BoxedVectors(s_ShIds.Length);
+            pCache.Values[0] = probeBoxes.Box(0, ar);
+            pCache.Values[1] = probeBoxes.Box(1, ag);
+            pCache.Values[2] = probeBoxes.Box(2, ab);
+            pCache.Values[3] = probeBoxes.Box(3, br);
+            pCache.Values[4] = probeBoxes.Box(4, bg);
+            pCache.Values[5] = probeBoxes.Box(5, bb);
+            pCache.Values[6] = probeBoxes.Box(6, c);
+            pCache.Occlusion = occlusion;
+            pCache.HasResult = true;
+            var standalone = pCache.Standalone ??= new Dictionary<int, object>(8);
+            standalone.Clear();
+            for (int i = 0; i < 7; i++) standalone[s_ShIds[i]] = pCache.Values[i];
+            if (!isSrpProbe && occlusion != Vector4.one)
+                standalone[s_ProbesOcclusion] = BoxedVectors.Of(renderer.m_OcclusionBox ??= new BoxedVectors(1), 0, occlusion);
+            if (properties == null) return standalone;
+            properties = DrawPropertyPool.EnsureMutable(properties, ref owned);
+            for (int i = 0; i < 7; i++) properties[s_ShIds[i]] = pCache.Values[i];
             return WithOcclusion(renderer, occlusion, properties);
+        }
+
+        static readonly Vector4 s_IdentityLightmapSt = new Vector4(1f, 1f, 0f, 0f);
+        static readonly object s_IdentityLightmapStBox = s_IdentityLightmapSt;
+
+        internal sealed class RendererLightmapCache
+        {
+            internal int SettingsVersion;
+            internal bool Directional;
+            internal bool IsSrp;
+            internal object DecodeValues;
+            internal Texture2D Light;
+            internal Texture2D Dir;
+            internal Texture2D ShadowMask;
+            internal Vector4 St;
+            internal uint KeywordBits;
+            internal Dictionary<int, object> Standalone;
+        }
+
+        internal sealed class RendererProbeLightingCache
+        {
+            internal ProbeSet RenderSet;
+            internal int SetVersion;
+            internal bool IsSrp;
+            internal LightProbeOutsideHullStrategy OutsideStrategy;
+            internal Vector3 Position;
+            internal bool HasResult;
+            internal Vector4 Occlusion;
+            internal readonly object[] Values = new object[7];
+            internal Dictionary<int, object> Standalone;
+        }
+
+        static readonly Dictionary<(int Index, bool Directional, bool IsSrp), RendererLightmapCache> s_SharedStaticLightmaps = new();
+
+        internal static void ClearSharedStaticLightmaps() => s_SharedStaticLightmaps.Clear();
+
+        static RendererLightmapCache GetOrBuildSharedStaticLightmap(int index, LightmapData map, bool directional, bool isSrp, object decode)
+        {
+            var key = (index, directional, isSrp);
+            if (s_SharedStaticLightmaps.TryGetValue(key, out var cached)
+                && cached.SettingsVersion == LightmapSettings.s_Version
+                && ReferenceEquals(cached.DecodeValues, decode)
+                && ReferenceEquals(cached.Light, map.m_Light)
+                && ReferenceEquals(cached.Dir, map.m_Dir)
+                && ReferenceEquals(cached.ShadowMask, map.m_ShadowMask))
+                return cached;
+            var dict = new Dictionary<int, object>(isSrp ? 13 : 6);
+            uint lmBits = 0;
+            dict[s_LightmapST] = s_IdentityLightmapStBox;
+            BindLightmap(map, false, directional, false, dict, ref lmBits);
+            if (isSrp) SetZeroProbe(dict);
+            cached ??= new RendererLightmapCache();
+            cached.SettingsVersion = LightmapSettings.s_Version;
+            cached.Directional = directional;
+            cached.IsSrp = isSrp;
+            cached.DecodeValues = decode;
+            cached.Light = map.m_Light;
+            cached.Dir = map.m_Dir;
+            cached.ShadowMask = map.m_ShadowMask;
+            cached.St = s_IdentityLightmapSt;
+            cached.KeywordBits = lmBits;
+            cached.Standalone = dict;
+            s_SharedStaticLightmaps[key] = cached;
+            return cached;
         }
 
         static Vector3 ProbeInterpolationPosition(Renderer renderer)

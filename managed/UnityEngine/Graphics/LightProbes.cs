@@ -85,6 +85,7 @@ namespace UnityEngine
             && OutsideBounds(p);
 
         internal static readonly ProbeSet Empty = new ProbeSet();
+        internal int Version;
 
         /// <summary>Gives the probes baked coefficients (LightProbes.bakedProbes): what
         /// interpolation reads is these plus the lighting realtime GI gives the probes, at once
@@ -117,6 +118,7 @@ namespace UnityEngine
             }
             Probes = lit;
             Baked = true;
+            Version++;
         }
 
         /// <summary>A copy whose coefficients do not change with the original's: what

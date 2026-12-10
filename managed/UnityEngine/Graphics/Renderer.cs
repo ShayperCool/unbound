@@ -348,6 +348,8 @@ namespace UnityEngine
         /// <summary>The reflection probe vectors its draws were last given, boxed.</summary>
         internal BoxedVectors m_ReflectionBoxes;
         internal ReflectionProbe.RendererProbeCache m_ReflectionCache;
+        internal BakedLighting.RendererLightmapCache m_LightmapCache;
+        internal BakedLighting.RendererProbeLightingCache m_ProbeLightingCache;
         GameObject m_LightProbeProxyVolumeOverride;
         public GameObject lightProbeProxyVolumeOverride
         {
