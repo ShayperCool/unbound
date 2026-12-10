@@ -577,3 +577,50 @@ fn wait_runs_later_jobs_while_an_earlier_one_runs_elsewhere() {
         }
     });
 }
+
+#[test]
+fn parallel_for_visits_each_index_once_and_handles_edge_cases() {
+    run(|| {
+        // Empty and single-item cases.
+        let zero_called = AtomicU32::new(0);
+        parallel_for(0, |_| {
+            zero_called.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(zero_called.load(Ordering::Relaxed), 0);
+
+        let one_called = AtomicU32::new(0);
+        parallel_for(1, |i| {
+            assert_eq!(i, 0);
+            one_called.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(one_called.load(Ordering::Relaxed), 1);
+
+        // Multi-item case across active workers.
+        const N: usize = 64;
+        let counts: [AtomicU32; N] = std::array::from_fn(|_| AtomicU32::new(0));
+        parallel_for(N, |i| {
+            counts[i].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(counts.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+
+        // Zero workers falls back inline.
+        set_worker_count(0);
+        let counts_zero: [AtomicU32; 16] = std::array::from_fn(|_| AtomicU32::new(0));
+        parallel_for(16, |i| {
+            assert_eq!(thread_index(), 0);
+            counts_zero[i].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(counts_zero.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+
+        // Panic on a worker or caller propagates cleanly after all helpers finish.
+        set_worker_count(max_workers());
+        let panicked = catch_unwind(|| {
+            parallel_for(16, |i| {
+                if i == 7 {
+                    panic!("parallel_for test panic");
+                }
+            });
+        });
+        assert!(panicked.is_err());
+    });
+}

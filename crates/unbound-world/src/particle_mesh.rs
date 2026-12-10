@@ -10,7 +10,6 @@ use crate::particles::{
     clamp, clamp01, evaluate_curve, inverse_lerp, quat_from_euler_rad, quat_mul_vec3, vec3_add,
     vec3_mag, vec3_normalize, vec3_scale, vec3_scale_scalar, vec3_sqr_mag, vec3_sub,
 };
-use rayon::prelude::*;
 use std::cell::RefCell;
 
 /// Version of [`ParticleMeshApi`]; both Rust and managed sides verify this before installing.
@@ -4103,29 +4102,39 @@ extern "C" fn ffi_build_quads(
             let sync_out = SyncOutputs(*out);
             let order_slice = order.as_slice();
             let chunks = drawn.div_ceil(QUAD_CHUNK_SIZE);
-            let (mn, mx) = unbound_jobs::run_on_pool(|| {
-                (0..chunks)
-                    .into_par_iter()
-                    .map(|chunk_idx| {
-                        let start = chunk_idx * QUAD_CHUNK_SIZE;
-                        let end = (start + QUAD_CHUNK_SIZE).min(drawn);
-                        let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
-                        let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
-                        for draw_idx in start..end {
-                            let pi = order_slice[draw_idx] as usize;
-                            let (pmin, pmax) = unsafe {
-                                emit_quad_particle(&ctx, &p_slice[pi], pi, draw_idx, sync_out.get())
-                            };
-                            cmin = vec3_min(cmin, pmin);
-                            cmax = vec3_max(cmax, pmax);
-                        }
-                        (cmin, cmax)
-                    })
-                    .reduce(
-                        || ([f32::MAX; 3], [-f32::MAX; 3]),
-                        |a, b| (vec3_min(a.0, b.0), vec3_max(a.1, b.1)),
-                    )
+            let mut chunk_bounds = vec![([f32::MAX; 3], [-f32::MAX; 3]); chunks];
+            #[derive(Clone, Copy)]
+            struct MutBoundsPtr(*mut ([f32; 3], [f32; 3]));
+            impl MutBoundsPtr {
+                #[inline(always)]
+                fn get(self) -> *mut ([f32; 3], [f32; 3]) {
+                    self.0
+                }
+            }
+            unsafe impl Send for MutBoundsPtr {}
+            unsafe impl Sync for MutBoundsPtr {}
+            let bounds_ptr = MutBoundsPtr(chunk_bounds.as_mut_ptr());
+            unbound_jobs::parallel_for(chunks, |chunk_idx| {
+                let start = chunk_idx * QUAD_CHUNK_SIZE;
+                let end = (start + QUAD_CHUNK_SIZE).min(drawn);
+                let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
+                let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
+                for draw_idx in start..end {
+                    let pi = order_slice[draw_idx] as usize;
+                    let (pmin, pmax) = unsafe {
+                        emit_quad_particle(&ctx, &p_slice[pi], pi, draw_idx, sync_out.get())
+                    };
+                    cmin = vec3_min(cmin, pmin);
+                    cmax = vec3_max(cmax, pmax);
+                }
+                unsafe { *bounds_ptr.get().add(chunk_idx) = (cmin, cmax) };
             });
+            let mut mn = [f32::MAX; 3];
+            let mut mx = [-f32::MAX; 3];
+            for (cmin, cmax) in chunk_bounds {
+                mn = vec3_min(mn, cmin);
+                mx = vec3_max(mx, cmax);
+            }
             (mn, mx)
         } else {
             let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
@@ -4343,40 +4352,51 @@ extern "C" fn ffi_build_meshes(
             let io_slice = mesh_idx_offsets.as_slice();
             let picks_slice = mesh_picks.as_slice();
             let chunks = drawn.div_ceil(MESH_PARTICLE_CHUNK_SIZE);
-            unbound_jobs::run_on_pool(|| {
-                (0..chunks)
-                    .into_par_iter()
-                    .map(|chunk_idx| {
-                        let start = chunk_idx * MESH_PARTICLE_CHUNK_SIZE;
-                        let end = (start + MESH_PARTICLE_CHUNK_SIZE).min(drawn);
-                        let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
-                        let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
-                        for draw_idx in start..end {
-                            let pi = order_slice[draw_idx] as usize;
-                            let pick = picks_slice[draw_idx] as usize;
-                            let sm = unsafe { &*sync_meshes.get().add(pick) };
-                            let (pmin, pmax) = unsafe {
-                                emit_mesh_particle(
-                                    &ctx,
-                                    &p_slice[pi],
-                                    pi,
-                                    draw_idx,
-                                    sm,
-                                    vo_slice[draw_idx] as usize,
-                                    io_slice[draw_idx] as usize,
-                                    sync_out.get(),
-                                )
-                            };
-                            cmin = vec3_min(cmin, pmin);
-                            cmax = vec3_max(cmax, pmax);
-                        }
-                        (cmin, cmax)
-                    })
-                    .reduce(
-                        || ([f32::MAX; 3], [-f32::MAX; 3]),
-                        |a, b| (vec3_min(a.0, b.0), vec3_max(a.1, b.1)),
-                    )
-            })
+            let mut chunk_bounds = vec![([f32::MAX; 3], [-f32::MAX; 3]); chunks];
+            #[derive(Clone, Copy)]
+            struct MutBoundsPtr(*mut ([f32; 3], [f32; 3]));
+            impl MutBoundsPtr {
+                #[inline(always)]
+                fn get(self) -> *mut ([f32; 3], [f32; 3]) {
+                    self.0
+                }
+            }
+            unsafe impl Send for MutBoundsPtr {}
+            unsafe impl Sync for MutBoundsPtr {}
+            let bounds_ptr = MutBoundsPtr(chunk_bounds.as_mut_ptr());
+            unbound_jobs::parallel_for(chunks, |chunk_idx| {
+                let start = chunk_idx * MESH_PARTICLE_CHUNK_SIZE;
+                let end = (start + MESH_PARTICLE_CHUNK_SIZE).min(drawn);
+                let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
+                let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
+                for draw_idx in start..end {
+                    let pi = order_slice[draw_idx] as usize;
+                    let pick = picks_slice[draw_idx] as usize;
+                    let sm = unsafe { &*sync_meshes.get().add(pick) };
+                    let (pmin, pmax) = unsafe {
+                        emit_mesh_particle(
+                            &ctx,
+                            &p_slice[pi],
+                            pi,
+                            draw_idx,
+                            sm,
+                            vo_slice[draw_idx] as usize,
+                            io_slice[draw_idx] as usize,
+                            sync_out.get(),
+                        )
+                    };
+                    cmin = vec3_min(cmin, pmin);
+                    cmax = vec3_max(cmax, pmax);
+                }
+                unsafe { *bounds_ptr.get().add(chunk_idx) = (cmin, cmax) };
+            });
+            let mut mn = [f32::MAX; 3];
+            let mut mx = [-f32::MAX; 3];
+            for (cmin, cmax) in chunk_bounds {
+                mn = vec3_min(mn, cmin);
+                mx = vec3_max(mx, cmax);
+            }
+            (mn, mx)
         } else {
             let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
             let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];

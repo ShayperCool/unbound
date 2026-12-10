@@ -5,7 +5,6 @@
 //! with 4-lane-aligned parallel batching over `unbound-jobs`.
 
 use crate::particle_mesh::{self, ParticleMeshApi};
-use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -1952,63 +1951,48 @@ pub fn step_particles_slice(
     let result_bits = AtomicU32::new(0);
     let force_samples_ref = force_samples_guard.as_ref().map(|g| g.0.as_slice());
 
-    unbound_jobs::run_on_pool(|| match slot_points {
-        Some(pts) => {
-            particles
-                .par_chunks_mut(chunk_size)
-                .zip(marks.par_chunks_mut(chunk_size))
-                .zip(pts.par_chunks_mut(chunk_size))
-                .enumerate()
-                .for_each(|(chunk_idx, ((p_chunk, m_chunk), pt_chunk))| {
-                    let (dead, carrier) = step_chunk(
-                        chunk_idx * chunk_size,
-                        p_chunk,
-                        m_chunk,
-                        Some(pt_chunk),
-                        force_samples_ref,
-                        None,
-                        cfg,
-                        curves,
-                        keys,
-                    );
-                    let bits = (if dead { STEP_RESULT_ANY_DEAD } else { 0 })
-                        | (if carrier {
-                            STEP_RESULT_ANY_TRAIL_CARRIER
-                        } else {
-                            0
-                        });
-                    if bits != 0 {
-                        result_bits.fetch_or(bits, Ordering::Relaxed);
-                    }
-                });
+    let num_chunks = count.div_ceil(chunk_size);
+    #[derive(Clone, Copy)]
+    struct MutPtr<T>(*mut T);
+    impl<T> MutPtr<T> {
+        #[inline(always)]
+        fn get(self) -> *mut T {
+            self.0
         }
-        None => {
-            particles
-                .par_chunks_mut(chunk_size)
-                .zip(marks.par_chunks_mut(chunk_size))
-                .enumerate()
-                .for_each(|(chunk_idx, (p_chunk, m_chunk))| {
-                    let (dead, carrier) = step_chunk(
-                        chunk_idx * chunk_size,
-                        p_chunk,
-                        m_chunk,
-                        None,
-                        force_samples_ref,
-                        None,
-                        cfg,
-                        curves,
-                        keys,
-                    );
-                    let bits = (if dead { STEP_RESULT_ANY_DEAD } else { 0 })
-                        | (if carrier {
-                            STEP_RESULT_ANY_TRAIL_CARRIER
-                        } else {
-                            0
-                        });
-                    if bits != 0 {
-                        result_bits.fetch_or(bits, Ordering::Relaxed);
-                    }
-                });
+    }
+    unsafe impl<T> Send for MutPtr<T> {}
+    unsafe impl<T> Sync for MutPtr<T> {}
+    let p_ptr = MutPtr(particles.as_mut_ptr());
+    let m_ptr = MutPtr(marks.as_mut_ptr());
+    let pt_ptr = slot_points.map(|pts| MutPtr(pts.as_mut_ptr()));
+
+    unbound_jobs::parallel_for(num_chunks, |chunk_idx| {
+        let start = chunk_idx * chunk_size;
+        let len = (count - start).min(chunk_size);
+        // SAFETY: each `chunk_idx` operates on a disjoint `[start..start+len)` range.
+        let p_chunk = unsafe { std::slice::from_raw_parts_mut(p_ptr.get().add(start), len) };
+        let m_chunk = unsafe { std::slice::from_raw_parts_mut(m_ptr.get().add(start), len) };
+        let pt_chunk =
+            pt_ptr.map(|ptr| unsafe { std::slice::from_raw_parts_mut(ptr.get().add(start), len) });
+        let (dead, carrier) = step_chunk(
+            start,
+            p_chunk,
+            m_chunk,
+            pt_chunk,
+            force_samples_ref,
+            None,
+            cfg,
+            curves,
+            keys,
+        );
+        let bits = (if dead { STEP_RESULT_ANY_DEAD } else { 0 })
+            | (if carrier {
+                STEP_RESULT_ANY_TRAIL_CARRIER
+            } else {
+                0
+            });
+        if bits != 0 {
+            result_bits.fetch_or(bits, Ordering::Relaxed);
         }
     });
 

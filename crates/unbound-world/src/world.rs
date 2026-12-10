@@ -6,7 +6,6 @@ use crate::hierarchy::{
     TransformHierarchyHeader,
 };
 use crate::render_world;
-use rayon::prelude::*;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Wrapper allowing raw header pointers to be stored in `TransformWorld` and propagated in
@@ -99,7 +98,7 @@ pub fn hierarchy_count() -> usize {
 /// Propagates all dirty non-rect hierarchies registered in `TransformWorld`.
 ///
 /// When multiple dirty hierarchies are present (at least 4 dirty hierarchies and 64 total dirty
-/// nodes), propagates them in parallel on the `unbound-jobs` Rayon worker pool.
+/// nodes), propagates them in parallel on the `unbound-jobs` worker pool.
 pub fn propagate_all(measured: bool, include_rect: bool) -> u32 {
     let mut w = world();
     let TransformWorld {
@@ -108,6 +107,7 @@ pub fn propagate_all(measured: bool, include_rect: bool) -> u32 {
     } = &mut *w;
     dirty_scratch.clear();
     let mut total_nodes = 0u64;
+    let mut any_render_link = false;
     for &HeaderPtr(ptr) in headers.iter() {
         // SAFETY: all pointers in `headers` are live while `w` is held.
         let h = unsafe { &*ptr };
@@ -118,6 +118,9 @@ pub fn propagate_all(measured: bool, include_rect: bool) -> u32 {
             continue;
         }
         total_nodes += u64::from(h.live_count);
+        if (h.flags & HIERARCHY_FLAG_HAS_RENDER_LINK) != 0 {
+            any_render_link = true;
+        }
         dirty_scratch.push(HeaderPtr(ptr));
     }
 
@@ -128,11 +131,10 @@ pub fn propagate_all(measured: bool, include_rect: bool) -> u32 {
 
     if count >= 4 && total_nodes >= 64 {
         let slice = dirty_scratch.as_slice();
-        unbound_jobs::run_on_pool(|| {
-            slice.par_iter().for_each(|&HeaderPtr(ptr)| {
-                // SAFETY: every pointer in `dirty_scratch` is distinct and live while `w` is locked.
-                unsafe { hierarchy::propagate_hierarchy(&mut *ptr, measured) };
-            });
+        unbound_jobs::parallel_for(slice.len(), |i| {
+            let HeaderPtr(ptr) = slice[i];
+            // SAFETY: every pointer in `dirty_scratch` is distinct and live while `w` is locked.
+            unsafe { hierarchy::propagate_hierarchy(&mut *ptr, measured) };
         });
     } else {
         for &HeaderPtr(ptr) in dirty_scratch.iter() {
@@ -141,6 +143,8 @@ pub fn propagate_all(measured: bool, include_rect: bool) -> u32 {
         }
     }
 
-    render_world::bump_transform_epoch();
+    if any_render_link {
+        render_world::bump_transform_epoch();
+    }
     count as u32
 }

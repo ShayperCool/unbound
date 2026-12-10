@@ -1,4 +1,4 @@
-//! Unbound's job system: Unity's job semantics on the job workers' rayon pool ([`workers`]).
+//! Unbound's job system: Unity's job semantics on the condvar-parked job worker pool ([`workers`]).
 //!
 //! A scheduled job waits in the batch until it is flushed (`JobHandle.ScheduleBatchedJobs`,
 //! `IsCompleted`, `Complete`) and its dependencies are done; then its participants (one, or a
@@ -19,21 +19,130 @@ mod tests;
 
 pub use workers::{max_workers, processor_count, thread_index, worker_count};
 
-/// Runs `f` inside the job workers' Rayon pool, or inline on the calling thread when no workers
-/// are active or the caller is already on a current worker.
-pub fn run_on_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    if workers::on_current_worker() {
-        return f();
+/// Runs `f(i)` for every `i` in `0..len` across the calling thread and at most
+/// `min(len - 1, worker_count)` job workers, waking only the needed idle workers with zero
+/// busy-spinning. Runs inline when `len <= 1`, when no workers are active, or when already on a
+/// job worker thread.
+pub fn parallel_for<F: Fn(usize) + Sync>(len: usize, f: F) {
+    if len == 0 {
+        return;
     }
-    if let Some(pool) = workers::pool() {
-        pool.install(f)
-    } else {
-        f()
+    if len == 1 || workers::on_current_worker() {
+        for i in 0..len {
+            f(i);
+        }
+        return;
+    }
+    let Some(pool) = workers::pool() else {
+        for i in 0..len {
+            f(i);
+        }
+        return;
+    };
+    let helpers = (len - 1).min(pool.num_threads());
+    if helpers == 0 {
+        for i in 0..len {
+            f(i);
+        }
+        return;
+    }
+
+    struct Barrier {
+        remaining: Mutex<usize>,
+        done: Condvar,
+    }
+
+    struct JoinGuard<'a>(&'a Barrier);
+    impl Drop for JoinGuard<'_> {
+        fn drop(&mut self) {
+            let mut rem = self
+                .0
+                .remaining
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while *rem > 0 {
+                rem = self
+                    .0
+                    .done
+                    .wait(rem)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    struct Shared<'a, F> {
+        len: usize,
+        next: AtomicUsize,
+        f: &'a F,
+        panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+        barrier: Barrier,
+    }
+
+    let shared = Shared {
+        len,
+        next: AtomicUsize::new(0),
+        f: &f,
+        panic: Mutex::new(None),
+        barrier: Barrier {
+            remaining: Mutex::new(helpers),
+            done: Condvar::new(),
+        },
+    };
+    let shared_ptr = (&raw const shared) as usize;
+    let guard = JoinGuard(&shared.barrier);
+    pool.spawn_n(helpers, || {
+        Box::new(move || {
+            // SAFETY: `guard` on the caller's stack blocks in `Drop` until `remaining == 0`,
+            // guaranteeing `shared` outlives every helper even if any thread unwinds.
+            let s = unsafe { &*(shared_ptr as *const Shared<'_, F>) };
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                loop {
+                    let i = s.next.fetch_add(1, Ordering::Relaxed);
+                    if i >= s.len {
+                        break;
+                    }
+                    (s.f)(i);
+                }
+            }));
+            if let Err(payload) = res {
+                let mut slot = s.panic.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(payload);
+                }
+            }
+            let mut rem = s
+                .barrier
+                .remaining
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *rem -= 1;
+            if *rem == 0 {
+                s.barrier.done.notify_one();
+            }
+        })
+    });
+
+    loop {
+        let i = shared.next.fetch_add(1, Ordering::Relaxed);
+        if i >= len {
+            break;
+        }
+        f(i);
+    }
+
+    drop(guard);
+    if let Some(payload) = shared
+        .panic
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    {
+        std::panic::resume_unwind(payload);
     }
 }
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 /// The functions a job's `user` value is passed to. They may unwind (Rust callers' panics are
@@ -527,12 +636,12 @@ fn launch(run: Arc<Run>, here: bool) {
     run.participants.store(participants, Ordering::Release);
     let helpers = (participants - u32::from(here)) as usize;
     if helpers != 0 {
-        if workers::on_current_worker() {
+        if let Some(shared) = workers::current_worker_pool() {
             // On a worker of the current pool: its own queue, without the workers' lock.
-            for _ in 0..helpers.min(rayon::current_num_threads()) {
+            shared.spawn_n(helpers, || {
                 let run = run.clone();
-                rayon::spawn(move || run_participants(&run));
-            }
+                Box::new(move || run_participants(&run))
+            });
         } else if let Some(pool) = workers::pool() {
             spawn_helpers(&pool, &run, helpers);
         } else {
@@ -560,11 +669,11 @@ fn launch(run: Arc<Run>, here: bool) {
     }
 }
 
-fn spawn_helpers(pool: &rayon::ThreadPool, run: &Arc<Run>, helpers: usize) {
-    for _ in 0..helpers.min(pool.current_num_threads()) {
+fn spawn_helpers(pool: &workers::JobPool, run: &Arc<Run>, helpers: usize) {
+    pool.spawn_n(helpers, || {
         let run = run.clone();
-        pool.spawn(move || run_participants(&run));
-    }
+        Box::new(move || run_participants(&run))
+    });
 }
 
 /// Sets `JobsUtility.JobWorkerCount` ([`workers::set_worker_count`]); the participants left of
