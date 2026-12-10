@@ -1677,3 +1677,351 @@ fn try_load_with_deps_off_main_bails_without_placeholders_and_succeeds_when_cach
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn prefab_instance_avoids_file_id_collisions_with_scene_objects_and_other_instances() {
+    let prefab_a_guid = Guid::parse("0000000000000000000000000000c001").unwrap();
+    let prefab_b_guid = Guid::parse("0000000000000000000000000000c002").unwrap();
+    // Instance ID and prefab object IDs share high bits, so `p ^ s` lands on small scene IDs
+    // (308, 309) and 0 (`p ^ p`).
+    let p_a: i64 = 6_966_201_273_671_299_470;
+    let s_root_go: i64 = p_a ^ 741;
+    let s_root_t: i64 = p_a ^ 3066;
+    let s_mb: i64 = p_a ^ 4703;
+    let s_container_go: i64 = p_a ^ 308; // collides with scene MonoBehaviour &308
+    let s_container_t: i64 = p_a ^ 2635;
+    let s_zero_go: i64 = p_a; // p_a ^ s_zero_go == 0
+    let s_zero_t: i64 = p_a ^ 2636;
+    let s_dangling: i64 = p_a ^ 309; // not in prefab; p_a ^ s_dangling == 309 (scene doc)
+
+    let prefab_a = format!(
+        "%YAML 1.1
+--- !u!1 &{s_root_go}
+GameObject:
+  m_Component:
+  - component: {{fileID: {s_root_t}}}
+  - component: {{fileID: {s_mb}}}
+  m_Name: Panel
+--- !u!4 &{s_root_t}
+Transform:
+  m_GameObject: {{fileID: {s_root_go}}}
+  m_Children:
+  - {{fileID: {s_container_t}}}
+  - {{fileID: {s_zero_t}}}
+  m_Father: {{fileID: 0}}
+--- !u!114 &{s_mb}
+MonoBehaviour:
+  m_GameObject: {{fileID: {s_root_go}}}
+  container: {{fileID: {s_container_go}}}
+  zeroXorContainer: {{fileID: {s_zero_go}}}
+  danglingRef: {{fileID: {s_dangling}}}
+--- !u!1 &{s_container_go}
+GameObject:
+  m_Component:
+  - component: {{fileID: {s_container_t}}}
+  m_Name: Container
+--- !u!4 &{s_container_t}
+Transform:
+  m_GameObject: {{fileID: {s_container_go}}}
+  m_Children: []
+  m_Father: {{fileID: {s_root_t}}}
+--- !u!1 &{s_zero_go}
+GameObject:
+  m_Component:
+  - component: {{fileID: {s_zero_t}}}
+  m_Name: ZeroXor
+--- !u!4 &{s_zero_t}
+Transform:
+  m_GameObject: {{fileID: {s_zero_go}}}
+  m_Children: []
+  m_Father: {{fileID: {s_root_t}}}
+"
+    );
+
+    // Second instance whose `(p_b ^ s_b)` equals `p_a ^ s_root_go == 741` (cross-instance collision).
+    let p_b: i64 = 6_966_201_273_671_299_471;
+    let s_b_go: i64 = p_b ^ 741;
+    let s_b_t: i64 = p_b ^ 742;
+    let prefab_b = format!(
+        "%YAML 1.1
+--- !u!1 &{s_b_go}
+GameObject:
+  m_Component:
+  - component: {{fileID: {s_b_t}}}
+  m_Name: PeerPrefab
+--- !u!4 &{s_b_t}
+Transform:
+  m_GameObject: {{fileID: {s_b_go}}}
+  m_Children: []
+  m_Father: {{fileID: 0}}
+"
+    );
+
+    let scene = format!(
+        "%YAML 1.1
+--- !u!1 &292
+GameObject:
+  m_Component:
+  - component: {{fileID: 293}}
+  - component: {{fileID: 308}}
+  - component: {{fileID: 309}}
+  m_Name: SceneOwner
+--- !u!4 &293
+Transform:
+  m_GameObject: {{fileID: 292}}
+  m_Children: []
+  m_Father: {{fileID: 0}}
+--- !u!114 &308
+MonoBehaviour:
+  m_GameObject: {{fileID: 292}}
+  marker: scene308
+--- !u!114 &309
+MonoBehaviour:
+  m_GameObject: {{fileID: 292}}
+  marker: scene309
+--- !u!4 &3066 stripped
+Transform:
+  m_CorrespondingSourceObject: {{fileID: {s_root_t}, guid: {prefab_a_guid}, type: 3}}
+  m_PrefabInstance: {{fileID: {p_a}}}
+--- !u!1001 &{p_a}
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 293}}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {prefab_a_guid}, type: 3}}
+--- !u!1001 &{p_b}
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 293}}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {prefab_b_guid}, type: 3}}
+"
+    );
+
+    let fixture = Fixture(
+        [
+            (prefab_a_guid, parse_documents(&prefab_a).unwrap()),
+            (prefab_b_guid, parse_documents(&prefab_b).unwrap()),
+        ]
+        .into(),
+    );
+    let docs = flatten(&parse_documents(&scene).unwrap(), &fixture, &mut Vec::new()).unwrap();
+
+    // Every flattened document must have a unique, non-zero fileID.
+    let mut seen = HashSet::new();
+    for d in &docs {
+        assert_ne!(d.file_id, 0, "document {} got fileID 0", d.type_name);
+        assert!(
+            seen.insert(d.file_id),
+            "duplicate flattened fileID {} on {}",
+            d.file_id,
+            d.type_name
+        );
+    }
+
+    let by_id = |id: i64| docs.iter().find(|d| d.file_id == id).unwrap();
+
+    // Scene's own MonoBehaviour &308 is preserved untouched.
+    let scene_mb = by_id(308);
+    assert_eq!(scene_mb.class_id, 114);
+    assert_eq!(
+        scene_mb.body.get("marker").and_then(Value::as_str),
+        Some("scene308")
+    );
+
+    // Stripped root transform keeps its explicit stripped ID 3066.
+    let root_t = by_id(3066);
+    assert_eq!(root_t.class_id, 4);
+
+    // Prefab MonoBehaviour's GameObject refs resolve to the real remapped GameObjects, not 308 or 0.
+    let mb = by_id(p_a ^ s_mb);
+    let container_id = mb.body.path("container.fileID").unwrap().as_i64().unwrap();
+    assert_ne!(container_id, 0);
+    assert_ne!(container_id, 308);
+    let container_go = by_id(container_id);
+    assert_eq!(container_go.class_id, 1);
+    assert_eq!(
+        container_go.body.get("m_Name").and_then(Value::as_str),
+        Some("Container")
+    );
+    let container_t = by_id(p_a ^ s_container_t);
+    assert_eq!(
+        container_t
+            .body
+            .path("m_GameObject.fileID")
+            .unwrap()
+            .as_i64(),
+        Some(container_id)
+    );
+
+    let zero_id = mb
+        .body
+        .path("zeroXorContainer.fileID")
+        .unwrap()
+        .as_i64()
+        .unwrap();
+    assert_ne!(zero_id, 0);
+    let zero_go = by_id(zero_id);
+    assert_eq!(zero_go.class_id, 1);
+    assert_eq!(
+        zero_go.body.get("m_Name").and_then(Value::as_str),
+        Some("ZeroXor")
+    );
+
+    // Dangling local reference inside the prefab clears to 0 rather than aliasing scene doc 309.
+    assert_eq!(
+        mb.body.path("danglingRef.fileID").unwrap().as_i64(),
+        Some(0)
+    );
+
+    // Cross-instance collision: both Panel (741) and PeerPrefab exist with distinct fileIDs.
+    let panel_go = by_id(741);
+    assert_eq!(
+        panel_go.body.get("m_Name").and_then(Value::as_str),
+        Some("Panel")
+    );
+    let peer_go = docs
+        .iter()
+        .find(|d| {
+            d.class_id == 1 && d.body.get("m_Name").and_then(Value::as_str) == Some("PeerPrefab")
+        })
+        .expect("PeerPrefab GameObject must survive cross-instance collision");
+    assert_ne!(peer_go.file_id, 741);
+}
+
+#[test]
+fn prefab_instance_collision_control_override_null_and_remap() {
+    let prefab_guid = Guid::parse("0000000000000000000000000000c003").unwrap();
+    let p_null: i64 = 6_966_201_273_671_299_470;
+    let p_remap: i64 = 6_966_201_273_671_299_472;
+    let s_root_go: i64 = p_null ^ 741;
+    let s_root_t: i64 = p_null ^ 3066;
+    let s_mb: i64 = p_null ^ 4703;
+    let s_container_go: i64 = p_null ^ 308; // collides with scene doc &308 in p_null
+    let s_container_t: i64 = p_null ^ 2635;
+
+    let prefab = format!(
+        "%YAML 1.1
+--- !u!1 &{s_root_go}
+GameObject:
+  m_Component:
+  - component: {{fileID: {s_root_t}}}
+  - component: {{fileID: {s_mb}}}
+  m_Name: Panel
+--- !u!4 &{s_root_t}
+Transform:
+  m_GameObject: {{fileID: {s_root_go}}}
+  m_Children:
+  - {{fileID: {s_container_t}}}
+  m_Father: {{fileID: 0}}
+--- !u!114 &{s_mb}
+MonoBehaviour:
+  m_GameObject: {{fileID: {s_root_go}}}
+  container: {{fileID: {s_container_go}}}
+--- !u!1 &{s_container_go}
+GameObject:
+  m_Component:
+  - component: {{fileID: {s_container_t}}}
+  m_Name: Container
+--- !u!4 &{s_container_t}
+Transform:
+  m_GameObject: {{fileID: {s_container_go}}}
+  m_Children: []
+  m_Father: {{fileID: {s_root_t}}}
+"
+    );
+
+    let scene = format!(
+        "%YAML 1.1
+--- !u!1 &900
+GameObject:
+  m_Component:
+  - component: {{fileID: 901}}
+  - component: {{fileID: 308}}
+  m_Name: OverrideTarget
+--- !u!4 &901
+Transform:
+  m_GameObject: {{fileID: 900}}
+  m_Children: []
+  m_Father: {{fileID: 0}}
+--- !u!114 &308
+MonoBehaviour:
+  m_GameObject: {{fileID: 900}}
+  m_Name: SceneComp308
+--- !u!1001 &{p_null}
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications:
+    - target: {{fileID: {s_mb}, guid: {prefab_guid}, type: 3}}
+      propertyPath: container
+      value: 
+      objectReference: {{fileID: 0}}
+    - target: {{fileID: {s_container_go}, guid: {prefab_guid}, type: 3}}
+      propertyPath: m_Name
+      value: RenamedContainer
+      objectReference: {{fileID: 0}}
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {prefab_guid}, type: 3}}
+--- !u!1001 &{p_remap}
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications:
+    - target: {{fileID: {s_mb}, guid: {prefab_guid}, type: 3}}
+      propertyPath: container
+      value: 
+      objectReference: {{fileID: 900}}
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {prefab_guid}, type: 3}}
+"
+    );
+
+    let fixture = Fixture([(prefab_guid, parse_documents(&prefab).unwrap())].into());
+    let docs = flatten(&parse_documents(&scene).unwrap(), &fixture, &mut Vec::new()).unwrap();
+    let by_id = |id: i64| docs.iter().find(|d| d.file_id == id).unwrap();
+
+    // Control 1: explicit override to {fileID: 0} clears container to null.
+    let mb_null = by_id(p_null ^ s_mb);
+    assert_eq!(
+        mb_null.body.path("container.fileID").unwrap().as_i64(),
+        Some(0)
+    );
+
+    // Modification targeting the collision-remapped child GameObject renames that GameObject,
+    // not the scene's own MonoBehaviour &308.
+    let scene_comp = by_id(308);
+    assert_eq!(
+        scene_comp.body.get("m_Name").and_then(Value::as_str),
+        Some("SceneComp308")
+    );
+    let renamed = docs
+        .iter()
+        .find(|d| {
+            d.class_id == 1
+                && d.body.get("m_Name").and_then(Value::as_str) == Some("RenamedContainer")
+        })
+        .expect("collision-remapped child GameObject must receive m_Modifications");
+    assert_ne!(renamed.file_id, 308);
+
+    // Control 2: explicit override to scene GameObject {fileID: 900} remaps container to 900.
+    let mb_remap = by_id(p_remap ^ s_mb);
+    assert_eq!(
+        mb_remap.body.path("container.fileID").unwrap().as_i64(),
+        Some(900)
+    );
+}

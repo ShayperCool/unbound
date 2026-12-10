@@ -16,8 +16,13 @@ use unbound_yaml::{Document, Guid, Map, Value};
 const PREFAB_INSTANCE: i32 = 1001;
 const TRANSFORM: i32 = 4;
 const RECT_TRANSFORM: i32 = 224;
-/// File ids of a prefab instance's objects: `(instance id ^ source id) & ID_MASK`.
+/// File ids of a prefab instance's objects: `(instance id ^ source id) & ID_MASK` when
+/// nonzero and unused, otherwise a deterministic SplitMix64 fallback avoiding collisions.
 const ID_MASK: i64 = 0x7fff_ffff_ffff_ffff;
+/// SplitMix64 constants (Steele, Lea, Flood, OOPSLA 2014) for collision-avoiding fallback file IDs.
+const SPLITMIX64_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+const SPLITMIX64_MUL1: u64 = 0xbf58_476d_1ce4_e5b9;
+const SPLITMIX64_MUL2: u64 = 0x94d0_49bb_1331_11eb;
 
 /// The error of a prefab the project does not have (no asset has its GUID), or of a variant whose
 /// parent is such a prefab: its instances are the Editor's missing-prefab instances. Any other
@@ -93,11 +98,36 @@ fn object_ref(file_id: i64) -> Value {
     )]))
 }
 
+/// Picks the flattened file ID for `source_id` inside `instance_id`: `(instance_id ^ source_id) &
+/// ID_MASK` when nonzero and unused, otherwise a deterministic SplitMix64 fallback so expanded
+/// prefab objects never collide with scene-owned documents, stripped stand-ins, or other instances.
+fn alloc_instance_id(instance_id: i64, source_id: i64, used: &mut HashSet<i64>) -> i64 {
+    let preferred = (instance_id ^ source_id) & ID_MASK;
+    if preferred != 0 && used.insert(preferred) {
+        return preferred;
+    }
+    let mut state = (instance_id as u64).wrapping_mul(SPLITMIX64_GAMMA)
+        ^ (source_id as u64).wrapping_mul(SPLITMIX64_MUL1);
+    loop {
+        state = state.wrapping_add(SPLITMIX64_GAMMA);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(SPLITMIX64_MUL1);
+        z = (z ^ (z >> 27)).wrapping_mul(SPLITMIX64_MUL2);
+        z ^= z >> 31;
+        let candidate = (z as i64) & ID_MASK;
+        if candidate != 0 && used.insert(candidate) {
+            return candidate;
+        }
+    }
+}
+
 /// Rewrites references local to the source prefab (no guid, or the source's own guid) to the
 /// ids its objects get in the instance. A reference with the source's guid to an object that is
-/// not one of its documents (`objects`) stays as it is: an asset of the source's import (a
-/// ScriptedImporter's meshes and materials), loaded from the asset itself.
-fn remap_refs<F: Fn(i64) -> i64>(value: &mut Value, source: Guid, objects: &HashSet<i64>, map: &F) {
+/// not one of its documents (`id_map`) stays as it is: an asset of the source's import (a
+/// ScriptedImporter's meshes and materials), loaded from the asset itself. A dangling local
+/// reference (no guid, target absent from `id_map`) clears to 0 so it cannot alias an unrelated
+/// document in the outer file.
+fn remap_refs(value: &mut Value, source: Guid, id_map: &HashMap<i64, i64>) {
     match value {
         Value::Map(m) => {
             if m.len() <= 3
@@ -105,22 +135,28 @@ fn remap_refs<F: Fn(i64) -> i64>(value: &mut Value, source: Guid, objects: &Hash
                 && file != 0
             {
                 let guid = m.get("guid").and_then(Value::as_guid).unwrap_or_default();
-                if guid.is_zero() || (guid == source && objects.contains(&file)) {
-                    m.insert("fileID", Value::Scalar(map(file).to_string()));
+                if let Some(&mapped) = id_map.get(&file)
+                    && (guid.is_zero() || guid == source)
+                {
+                    m.insert("fileID", Value::Scalar(mapped.to_string()));
                     if m.len() > 1 {
                         m.remove("guid");
                         m.remove("type");
                     }
                     return;
                 }
+                if guid.is_zero() {
+                    m.insert("fileID", Value::Scalar("0".into()));
+                    return;
+                }
             }
             for (_, v) in m.0.iter_mut() {
-                remap_refs(v, source, objects, map);
+                remap_refs(v, source, id_map);
             }
         }
         Value::Seq(items) => {
             for v in items.iter_mut() {
-                remap_refs(v, source, objects, map);
+                remap_refs(v, source, id_map);
             }
         }
         _ => {}
@@ -149,6 +185,7 @@ pub fn flatten_owned(
     // Ids the file gave instance objects it references (legacy files keep explicit ones),
     // grouped by PrefabInstance id so instances without stripped entries avoid hashing per ref.
     let mut stripped: HashMap<i64, HashMap<i64, i64>> = HashMap::new();
+    let mut has_prefab_instance = false;
     for d in docs {
         if d.stripped {
             let instance = file_id(d.body.get("m_PrefabInstance"));
@@ -161,14 +198,29 @@ pub fn flatten_owned(
             }
             stripped_docs.push(d);
         } else {
+            if d.class_id == PREFAB_INSTANCE {
+                has_prefab_instance = true;
+            }
             out.push(d);
         }
     }
 
+    if !has_prefab_instance {
+        link_children(&mut out);
+        return Ok(out);
+    }
+
     let initial_len = out.len();
+    let mut used_ids: HashSet<i64> = HashSet::with_capacity(out.len() + stripped_docs.len());
+    for d in &out {
+        used_ids.insert(d.file_id);
+    }
+    for d in &stripped_docs {
+        used_ids.insert(d.file_id);
+    }
     // Built at the first instance whose source does not load.
     let mut index: Option<PlaceholderIndex<'_>> = None;
-    let mut source_id_sets: HashMap<Guid, HashSet<i64>> = HashMap::new();
+    let mut id_map: HashMap<i64, i64> = HashMap::new();
     for idx in 0..initial_len {
         if out[idx].class_id != PREFAB_INSTANCE {
             continue;
@@ -205,7 +257,8 @@ pub fn flatten_owned(
                         .map(String::from)
                         .unwrap_or_else(|| format!("Unloaded Prefab with guid: {source_guid}"))
                 };
-                let placeholders = missing_prefab_placeholder(&out[idx], index, source_guid, &name);
+                let placeholders =
+                    missing_prefab_placeholder(&out[idx], index, source_guid, &name, &mut used_ids);
                 if missing
                     && let Some(map) = index
                         .instances
@@ -220,14 +273,18 @@ pub fn flatten_owned(
             }
         };
         let instance_stripped = stripped.get(&p);
-        let map_id = |s: i64| {
-            instance_stripped
-                .and_then(|m| m.get(&s).copied())
-                .unwrap_or((p ^ s) & ID_MASK)
-        };
-        let source_ids = source_id_sets
-            .entry(source_guid)
-            .or_insert_with(|| source.iter().map(|d| d.file_id).collect());
+        id_map.clear();
+        id_map.reserve(source.len());
+        for d in source.iter().filter(|d| d.class_id != PREFAB_INSTANCE) {
+            let s = d.file_id;
+            id_map.entry(s).or_insert_with(|| {
+                instance_stripped
+                    .and_then(|m| m.get(&s).copied())
+                    .filter(|&sid| sid != 0)
+                    .unwrap_or_else(|| alloc_instance_id(p, s, &mut used_ids))
+            });
+        }
+        let map_id = |s: i64| id_map.get(&s).copied().unwrap_or(0);
         let source_guid_str = source_guid.to_string();
         let instance_str = p.to_string();
         let mut objects: Vec<Document> = Vec::with_capacity(source.len());
@@ -235,7 +292,7 @@ pub fn flatten_owned(
             let mut d = d.clone();
             let source_id = d.file_id;
             d.file_id = map_id(source_id);
-            remap_refs(&mut d.body, source_guid, source_ids, &map_id);
+            remap_refs(&mut d.body, source_guid, &id_map);
             link_to_source(&mut d.body, source_id, &source_guid_str, &instance_str);
             objects.push(d);
         }
@@ -399,6 +456,7 @@ fn missing_prefab_placeholder(
     index: &PlaceholderIndex,
     source: Guid,
     name: &str,
+    used: &mut HashSet<i64>,
 ) -> Vec<Document> {
     let p = instance.file_id;
     let body = &instance.body;
@@ -425,10 +483,13 @@ fn missing_prefab_placeholder(
     };
     let root_go = find(root_go_source, &|c| c == 1);
     let root_t = find(root_t_source, &is_transform);
-    let mut next_id = 0;
-    let mut new_id = || {
-        next_id += 1;
-        (p ^ (PLACEHOLDER_ID_SALT + next_id)) & ID_MASK
+    let mut next_id: i64 = 0;
+    let mut new_id = || loop {
+        next_id = next_id.wrapping_add(1);
+        let candidate = (p ^ PLACEHOLDER_ID_SALT.wrapping_add(next_id)) & ID_MASK;
+        if candidate != 0 && used.insert(candidate) {
+            return candidate;
+        }
     };
     let go_id = root_go.map_or_else(&mut new_id, |d| d.file_id);
     let transform_id = root_t.map_or_else(&mut new_id, |d| d.file_id);
@@ -717,7 +778,10 @@ fn apply_instance<F: Fn(i64) -> i64>(
         .and_then(Value::as_seq)
         .unwrap_or_default()
     {
-        removed.insert(map_id(file_id(Some(r))));
+        let id = map_id(file_id(Some(r)));
+        if id != 0 {
+            removed.insert(id);
+        }
     }
     let removed_gos = modification
         .get("m_RemovedGameObjects")
@@ -726,14 +790,19 @@ fn apply_instance<F: Fn(i64) -> i64>(
     if !removed_gos.is_empty() {
         if objects.is_empty() {
             for r in removed_gos {
-                removed.insert(map_id(file_id(Some(r))));
+                let id = map_id(file_id(Some(r)));
+                if id != 0 {
+                    removed.insert(id);
+                }
             }
         } else {
             let subtree_index = SubtreeIndex::new(objects);
             let mut visited_gos: HashSet<i64> = HashSet::new();
             for r in removed_gos {
                 let go = map_id(file_id(Some(r)));
-                subtree_index.collect_subtree(objects, go, &mut visited_gos, &mut removed);
+                if go != 0 {
+                    subtree_index.collect_subtree(objects, go, &mut visited_gos, &mut removed);
+                }
             }
         }
     }

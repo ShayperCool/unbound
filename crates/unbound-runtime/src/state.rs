@@ -3237,8 +3237,8 @@ fn load_binary_asset_documents(cache: &AssetCache, file: &Path) -> Result<Vec<u8
 /// Cache kind for pre-flattened YAML scenes, prefabs, and large `.asset` documents encoded as
 /// `YBinary`.
 const YAML_DOCS_CACHE_KIND: &str = "yaml-docs";
-/// Bump whenever [`CachedYamlDocs`] layout or invalidation rules change.
-const YAML_DOCS_FORMAT_VERSION: u32 = 1;
+/// Bump whenever [`CachedYamlDocs`] layout, flattening output, or invalidation rules change.
+const YAML_DOCS_FORMAT_VERSION: u32 = 2;
 /// Minimum source file size (in bytes) for caching non-scene YAML files on disk.
 const YAML_DOCS_MIN_CACHE_BYTES: u64 = 16 * 1024;
 

@@ -144,29 +144,71 @@ namespace Unbound.Runtime
             return true;
         }
 
+        /// <summary>Matches <c>alloc_instance_id</c> in <c>unbound-scene/src/flatten.rs</c>:
+        /// uses <c>(instanceId ^ sourceId) &amp; long.MaxValue</c> when nonzero and unused, else a
+        /// deterministic SplitMix64 (Steele, Lea, Flood, OOPSLA 2014) fallback avoiding collisions.</summary>
+        internal static long AllocInstanceId(long instanceId, long sourceId, HashSet<long> used)
+        {
+            long preferred = (instanceId ^ sourceId) & long.MaxValue;
+            if (preferred != 0 && used.Add(preferred)) return preferred;
+            const ulong gamma = 0x9e37_79b9_7f4a_7c15UL;
+            const ulong mul1 = 0xbf58_476d_1ce4_e5b9UL;
+            const ulong mul2 = 0x94d0_49bb_1331_11ebUL;
+            ulong state = unchecked((ulong)instanceId * gamma) ^ unchecked((ulong)sourceId * mul1);
+            while (true)
+            {
+                state = unchecked(state + gamma);
+                ulong z = state;
+                z = unchecked((z ^ (z >> 30)) * mul1);
+                z = unchecked((z ^ (z >> 27)) * mul2);
+                z ^= z >> 31;
+                long candidate = unchecked((long)z) & long.MaxValue;
+                if (candidate != 0 && used.Add(candidate)) return candidate;
+            }
+        }
+
         /// <summary>When a saved prefab holds PrefabInstances whose objects were linked with newly
         /// assigned instance file IDs (e.g. overwriting a regular prefab with a variant or adding a
         /// nested instance), ensures <paramref name="file"/>'s Objects map matches the flattened file
         /// IDs the engine produces on reload: emitted stripped stand-in ID if any, else
-        /// <c>(instanceFileId ^ sourceFileId) &amp; long.MaxValue</c>. Records every evicted file ID
-        /// in <paramref name="removed"/> and surviving object remappings in
-        /// <paramref name="remappedIds"/>.</summary>
+        /// <c>(instanceFileId ^ sourceFileId) &amp; long.MaxValue</c> (with collision-avoiding
+        /// fallback). Records every evicted file ID in <paramref name="removed"/> and surviving
+        /// object remappings in <paramref name="remappedIds"/>.</summary>
         static void SyncNewInstanceFileIds(LoadedFile file, GameObject root, Dictionary<Object, long> writtenStrippedIds,
             List<long> removed, Dictionary<long, long> remappedIds)
         {
             var allObjects = HierarchyObjects(root);
             var existingByObj = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
+            var usedIds = new HashSet<long>();
             foreach (var pair in file.Objects)
-                if (pair.Value is not null) existingByObj[pair.Value] = pair.Key;
+            {
+                if (pair.Value is null) continue;
+                existingByObj[pair.Value] = pair.Key;
+                var objLink = PrefabLinks.Of(pair.Value);
+                if (objLink?.Instance == null || objLink.Instance.FileId == 0 || objLink.SourceFileId == 0)
+                    usedIds.Add(pair.Key);
+            }
+            if (writtenStrippedIds != null)
+            {
+                foreach (var sid in writtenStrippedIds.Values)
+                    if (sid != 0) usedIds.Add(sid);
+            }
+            foreach (var o in allObjects)
+            {
+                if (o == null || o.m_Destroyed) continue;
+                var link = PrefabLinks.Of(o);
+                if (link?.Instance != null && link.Instance.FileId != 0)
+                    usedIds.Add(link.Instance.FileId);
+            }
             bool changed = false;
             foreach (var o in allObjects)
             {
                 if (o == null || o.m_Destroyed) continue;
                 var link = PrefabLinks.Of(o);
                 if (link?.Instance == null || link.Instance.FileId == 0 || link.SourceFileId == 0) continue;
-                long expected = writtenStrippedIds != null && writtenStrippedIds.TryGetValue(o, out var sid)
+                long expected = writtenStrippedIds != null && writtenStrippedIds.TryGetValue(o, out var sid) && sid != 0
                     ? sid
-                    : (link.Instance.FileId ^ link.SourceFileId) & long.MaxValue;
+                    : AllocInstanceId(link.Instance.FileId, link.SourceFileId, usedIds);
                 if (existingByObj.TryGetValue(o, out var current) && current == expected) continue;
                 if (existingByObj.TryGetValue(o, out current))
                 {
