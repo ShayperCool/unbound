@@ -2535,7 +2535,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static uint BeginNativeDrawTablePass(NativeDrawTableState table, bool isShadows, bool useSortLayer, bool anyTextMesh, List<string> passTags)
+        static unsafe uint BeginNativeDrawTablePass(NativeDrawTableState table, bool isShadows, bool useSortLayer, bool anyTextMesh, List<string> passTags)
         {
             int lodEpoch = Shader.s_LodEpoch;
             int passGen = ShaderPassInfo.s_Generation;
