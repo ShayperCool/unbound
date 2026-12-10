@@ -206,6 +206,22 @@ namespace UnityEditor
         /// new asset ("" where not measured): native <c>extension-importer</c>.</summary>
         internal static (string Importer, string Section) ExtensionImporter(string path)
         {
+            if (!Native.IsReady)
+            {
+                string ext = System.IO.Path.GetExtension(path ?? "").ToLowerInvariant();
+                string imp = ext switch
+                {
+                    ".cs" => "MonoImporter",
+                    ".png" or ".jpg" or ".jpeg" or ".tga" or ".psd" or ".exr" => "TextureImporter",
+                    ".fbx" or ".obj" => "ModelImporter",
+                    ".wav" or ".mp3" or ".ogg" => "AudioImporter",
+                    ".shader" => "ShaderImporter",
+                    ".dll" or ".a" or ".so" or ".dylib" or ".m" or ".mm" or ".swift" or ".jar" or ".aar" or ".framework" or ".xcframework" => "PluginImporter",
+                    ".prefab" or ".mat" or ".asset" or ".unity" or ".anim" or ".controller" => "NativeFormatImporter",
+                    _ => "DefaultImporter",
+                };
+                return (imp, "");
+            }
             using var reply = System.Text.Json.JsonDocument.Parse(Native.Call("extension-importer", System.Text.Json.JsonSerializer.Serialize(new { path })));
             return (reply.RootElement.GetProperty("importer").GetString() ?? "", reply.RootElement.GetProperty("section").GetString() ?? "");
         }

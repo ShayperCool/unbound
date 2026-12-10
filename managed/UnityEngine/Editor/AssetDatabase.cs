@@ -59,53 +59,118 @@ namespace UnityEditor
             }
         }
 
+        static Dictionary<string, string> s_OfflinePackageRoots;
+
+        internal static string ResolveOfflinePackageFile(string assetPath)
+        {
+            if (string.IsNullOrEmpty(assetPath) || s_OfflinePackageRoots == null) return null;
+            string norm = assetPath.Replace('\\', '/');
+            if (!norm.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase)) return null;
+            int slash = norm.IndexOf('/', 9);
+            string pkgName = slash < 0 ? norm.Substring(9) : norm.Substring(9, slash - 9);
+            if (!s_OfflinePackageRoots.TryGetValue(pkgName, out var pkgRoot)) return null;
+            string tail = slash < 0 ? "" : norm.Substring(slash + 1);
+            return string.IsNullOrEmpty(tail) ? pkgRoot : System.IO.Path.Combine(pkgRoot, tail);
+        }
+
         static void PopulateEntriesFromProjectFiles()
         {
             var list = new List<Entry>();
+            var pkgRoots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string root = ProjectInfo.ProjectPath;
+
+            void ScanTree(string dir, string unityPrefix)
+            {
+                if (!System.IO.Directory.Exists(dir)) return;
+                try
+                {
+                    foreach (string metaPath in System.IO.Directory.EnumerateFiles(dir, "*.meta", System.IO.SearchOption.AllDirectories))
+                    {
+                        string assetFull = metaPath.Substring(0, metaPath.Length - 5);
+                        string tail = System.IO.Path.GetRelativePath(dir, assetFull).Replace('\\', '/');
+                        string rel = string.IsNullOrEmpty(tail) || tail == "." ? unityPrefix : $"{unityPrefix}/{tail}";
+                        string guid = ReadGuidFromMetaFile(metaPath);
+                        if (string.IsNullOrEmpty(guid)) continue;
+                        bool isDir = System.IO.Directory.Exists(assetFull);
+                        string ext = isDir ? "" : System.IO.Path.GetExtension(assetFull).ToLowerInvariant();
+                        string kind = isDir ? "folder" : ext switch
+                        {
+                            ".cs" => "script",
+                            ".unity" => "scene",
+                            ".prefab" => "prefab",
+                            ".mat" => "material",
+                            ".asset" => "asset",
+                            ".png" or ".jpg" or ".jpeg" or ".tga" or ".psd" or ".exr" => "texture",
+                            ".fbx" or ".obj" => "model",
+                            ".wav" or ".mp3" or ".ogg" => "audio",
+                            ".shader" => "shader",
+                            ".dll" or ".a" or ".so" or ".dylib" or ".m" or ".mm" or ".swift" or ".jar" or ".aar" or ".framework" or ".xcframework" => "plugin",
+                            ".txt" or ".json" or ".bytes" or ".xml" => "text",
+                            _ => "other",
+                        };
+                        string importer = kind switch
+                        {
+                            "script" => "MonoImporter",
+                            "texture" => "TextureImporter",
+                            "model" => "ModelImporter",
+                            "audio" => "AudioImporter",
+                            "shader" => "ShaderImporter",
+                            "plugin" => "PluginImporter",
+                            "prefab" or "material" or "asset" or "scene" => "NativeFormatImporter",
+                            _ => "DefaultImporter",
+                        };
+                        list.Add(new Entry
+                        {
+                            Guid = guid,
+                            Path = rel,
+                            Kind = kind,
+                            Importer = importer,
+                            Labels = Array.Empty<string>(),
+                            Bundle = "",
+                            Variant = "",
+                        });
+                    }
+                }
+                catch { }
+            }
+
             if (!string.IsNullOrEmpty(root))
             {
-                string assetsDir = System.IO.Path.Combine(root, "Assets");
-                if (System.IO.Directory.Exists(assetsDir))
+                ScanTree(System.IO.Path.Combine(root, "Assets"), "Assets");
+
+                string pkgCache = System.IO.Path.Combine(root, "Library", "PackageCache");
+                if (System.IO.Directory.Exists(pkgCache))
                 {
                     try
                     {
-                        foreach (string metaPath in System.IO.Directory.EnumerateFiles(assetsDir, "*.meta", System.IO.SearchOption.AllDirectories))
+                        foreach (string dir in System.IO.Directory.EnumerateDirectories(pkgCache))
                         {
-                            string assetFull = metaPath.Substring(0, metaPath.Length - 5);
-                            string rel = System.IO.Path.GetRelativePath(root, assetFull).Replace('\\', '/');
-                            string guid = ReadGuidFromMetaFile(metaPath);
-                            if (string.IsNullOrEmpty(guid)) continue;
-                            bool isDir = System.IO.Directory.Exists(assetFull);
-                            string ext = isDir ? "" : System.IO.Path.GetExtension(assetFull).ToLowerInvariant();
-                            string kind = isDir ? "folder" : ext switch
-                            {
-                                ".cs" => "script",
-                                ".unity" => "scene",
-                                ".prefab" => "prefab",
-                                ".mat" => "material",
-                                ".asset" => "asset",
-                                ".png" or ".jpg" or ".jpeg" or ".tga" or ".psd" or ".exr" => "texture",
-                                ".fbx" or ".obj" => "model",
-                                ".wav" or ".mp3" or ".ogg" => "audio",
-                                ".shader" => "shader",
-                                _ => "other",
-                            };
-                            list.Add(new Entry
-                            {
-                                Guid = guid,
-                                Path = rel,
-                                Kind = kind,
-                                Importer = "",
-                                Labels = Array.Empty<string>(),
-                                Bundle = "",
-                                Variant = "",
-                            });
+                            string folder = System.IO.Path.GetFileName(dir);
+                            int at = folder.IndexOf('@');
+                            string pkgName = at > 0 ? folder.Substring(0, at) : folder;
+                            if (!string.IsNullOrEmpty(pkgName) && pkgRoots.TryAdd(pkgName, dir))
+                                ScanTree(dir, "Packages/" + pkgName);
+                        }
+                    }
+                    catch { }
+                }
+
+                string packagesDir = System.IO.Path.Combine(root, "Packages");
+                if (System.IO.Directory.Exists(packagesDir))
+                {
+                    try
+                    {
+                        foreach (string dir in System.IO.Directory.EnumerateDirectories(packagesDir))
+                        {
+                            string pkgName = System.IO.Path.GetFileName(dir);
+                            if (!string.IsNullOrEmpty(pkgName) && pkgRoots.TryAdd(pkgName, dir))
+                                ScanTree(dir, "Packages/" + pkgName);
                         }
                     }
                     catch { }
                 }
             }
+            s_OfflinePackageRoots = pkgRoots;
             s_Entries = list;
             s_ByGuid = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
             s_ByPath = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);

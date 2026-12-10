@@ -282,14 +282,17 @@ namespace Unbound.Runtime
                 AssetPostprocessing.ForgetPreprocessed(path);
                 return;
             }
-            try
+            if (Native.IsReady)
             {
-                Native.Call("import-settings", "{\"guid\":" + System.Text.Json.JsonSerializer.Serialize(guid) + ",\"importer\":"
-                    + System.Text.Json.JsonSerializer.Serialize(importer.m_SettingsType) + ",\"settings\":" + MetaSettings.ToJson(importer.m_Settings) + "}");
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"Unbound: {path} imports with its .meta's settings: {e.Message}");
+                try
+                {
+                    Native.Call("import-settings", "{\"guid\":" + System.Text.Json.JsonSerializer.Serialize(guid) + ",\"importer\":"
+                        + System.Text.Json.JsonSerializer.Serialize(importer.m_SettingsType) + ",\"settings\":" + MetaSettings.ToJson(importer.m_Settings) + "}");
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound: {path} imports with its .meta's settings: {e.Message}");
+                }
             }
             AssetDatabase.InvalidateDependencyHash(guid, path);
             AssetPostprocessing.ForgetPreprocessed(path);

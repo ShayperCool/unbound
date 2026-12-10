@@ -1002,6 +1002,7 @@ pub fn generate_merged_info_plist(
     build_number: &str,
     deployment_target: &str,
     orientations: &[&str],
+    use_launch_storyboard: bool,
 ) -> String {
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
     entries.insert(
@@ -1042,10 +1043,14 @@ pub fn generate_merged_info_plist(
         "MinimumOSVersion".into(),
         format!("<string>{}</string>", xml_escape(deployment_target)),
     );
-    entries.insert(
-        "UILaunchStoryboardName".into(),
-        "<string>LaunchScreen</string>".into(),
-    );
+    if use_launch_storyboard {
+        entries.insert(
+            "UILaunchStoryboardName".into(),
+            "<string>LaunchScreen</string>".into(),
+        );
+    } else {
+        entries.insert("UILaunchScreen".into(), "<dict/>".into());
+    }
     entries.insert(
         "UIRequiredDeviceCapabilities".into(),
         "<array>\n\t\t<string>arm64</string>\n\t\t<string>metal</string>\n\t</array>".into(),
@@ -1452,6 +1457,16 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         project.settings.default_orientation,
         project.settings.autorotate,
     );
+    let launch_storyboard_path = xcode_dir.join("LaunchScreen.storyboard");
+    fs::write(&launch_storyboard_path, LAUNCH_SCREEN_STORYBOARD)?;
+    let compile_launch_storyboard =
+        can_compile_launch_storyboard(&launch_storyboard_path, &deployment_target);
+    if !compile_launch_storyboard {
+        tracing::warn!(
+            "ibtool cannot compile LaunchScreen.storyboard with the installed Xcode SDK runtime; \
+             falling back to UILaunchScreen dictionary in Info.plist"
+        );
+    }
     let info_plist = generate_merged_info_plist(
         &project_root,
         &product_name,
@@ -1460,12 +1475,9 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
         &build_number,
         &deployment_target,
         &orientations,
+        compile_launch_storyboard,
     );
     fs::write(xcode_dir.join("Info.plist"), &info_plist)?;
-    fs::write(
-        xcode_dir.join("LaunchScreen.storyboard"),
-        LAUNCH_SCREEN_STORYBOARD,
-    )?;
     generate_ios_app_icon_catalog(&project_root, &xcode_dir)?;
 
     if let Some(gs_src) = &google_service_plist {
@@ -1502,6 +1514,7 @@ pub fn build_ios(args: &IosBuildArgs) -> Result<()> {
             team_id: team_id.as_deref(),
             has_google_service_plist: google_service_plist.is_some(),
             has_managed_aot,
+            compile_launch_storyboard,
             staged_plugins: &staged_plugins,
         },
     )?;
@@ -3577,7 +3590,51 @@ struct XcodeProjectSpec<'a> {
     team_id: Option<&'a str>,
     has_google_service_plist: bool,
     has_managed_aot: bool,
+    compile_launch_storyboard: bool,
     staged_plugins: &'a [StagedPlugin],
+}
+
+/// Probes whether `xcrun ibtool` can compile `LaunchScreen.storyboard` with the active Xcode
+/// installation. Xcode requires the matching iOS platform runtime to run Interface Builder; when
+/// only an older simulator runtime is installed, `ibtool` fails with "Platform Not Installed"
+/// while `actool` and `UILaunchScreen` continue to work normally.
+fn can_compile_launch_storyboard(storyboard_path: &Path, deployment_target: &str) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (storyboard_path, deployment_target);
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let probe_dir = std::env::temp_dir().join(format!(
+            "unbound-ibtool-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        if fs::create_dir_all(&probe_dir).is_err() {
+            return true;
+        }
+        let ok = Command::new("/usr/bin/xcrun")
+            .args([
+                "ibtool",
+                "--errors",
+                "--minimum-deployment-target",
+                deployment_target,
+                "--target-device",
+                "iphone",
+                "--compilation-directory",
+            ])
+            .arg(&probe_dir)
+            .arg(storyboard_path)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let _ = fs::remove_dir_all(&probe_dir);
+        ok
+    }
 }
 
 fn pbx_id(label: &str) -> String {
@@ -3715,11 +3772,10 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     let mut file_refs_section = String::new();
     let mut sources_phase_files = vec![main_mm_build.clone(), app_ctrl_mm_build.clone()];
     let mut frameworks_phase_files = vec![lib_unbound_build.clone()];
-    let mut resources_phase_files = vec![
-        data_dir_build.clone(),
-        launch_sb_build.clone(),
-        xcassets_build.clone(),
-    ];
+    let mut resources_phase_files = vec![data_dir_build.clone(), xcassets_build.clone()];
+    if spec.compile_launch_storyboard {
+        resources_phase_files.insert(1, launch_sb_build.clone());
+    }
     let mut embed_phase_files: Vec<String> = Vec::new();
     let mut libs_group_children = vec![lib_unbound_ref.clone()];
     let mut resources_group_children = vec![
@@ -3740,9 +3796,11 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
     build_files_section.push_str(&format!(
         "\t\t{data_dir_build} /* Data in Resources */ = {{isa = PBXBuildFile; fileRef = {data_dir_ref}; }};\n"
     ));
-    build_files_section.push_str(&format!(
-        "\t\t{launch_sb_build} /* LaunchScreen.storyboard in Resources */ = {{isa = PBXBuildFile; fileRef = {launch_sb_ref}; }};\n"
-    ));
+    if spec.compile_launch_storyboard {
+        build_files_section.push_str(&format!(
+            "\t\t{launch_sb_build} /* LaunchScreen.storyboard in Resources */ = {{isa = PBXBuildFile; fileRef = {launch_sb_ref}; }};\n"
+        ));
+    }
     build_files_section.push_str(&format!(
         "\t\t{xcassets_build} /* Images.xcassets in Resources */ = {{isa = PBXBuildFile; fileRef = {xcassets_ref}; }};\n"
     ));
@@ -4474,10 +4532,14 @@ fn write_unity_ios_runtime_sources(xcode_dir: &Path) -> Result<()> {
     let plugin_base_dir = classes_dir.join("PluginBase");
     let unity_headers_dir = plugin_base_dir.join("Unity");
     let unity_fw_headers_dir = classes_dir.join("UnityFramework");
+    let ui_dir = classes_dir.join("UI");
     fs::create_dir_all(&unity_headers_dir)?;
     fs::create_dir_all(&unity_fw_headers_dir)?;
+    fs::create_dir_all(&ui_dir)?;
 
     fs::write(classes_dir.join("Prefix.pch"), PREFIX_PCH)?;
+    fs::write(classes_dir.join("Preprocessor.h"), PREPROCESSOR_H)?;
+    fs::write(ui_dir.join("Keyboard.mm"), KEYBOARD_MM)?;
     fs::write(
         plugin_base_dir.join("AppDelegateListener.h"),
         APP_DELEGATE_LISTENER_H,
@@ -4533,6 +4595,22 @@ typedef id<MTLTexture> MTLTextureObject;
 #endif
 
 #endif
+"#;
+
+const PREPROCESSOR_H: &str = r#"#pragma once
+
+#define UNITY_USES_REMOTE_NOTIFICATIONS 0
+#define UNITY_USES_WEBCAM 0
+#define UNITY_USES_MICROPHONE 0
+#define UNITY_USES_REPLAY_KIT 0
+#define UNITY_USES_LOCATION 0
+#define UNITY_USES_IAD 0
+#define UNITY_SNAPSHOT_VIEW_ON_APPLICATION_PAUSE 0
+#define UNITY_DEVELOPER_BUILD 0
+"#;
+
+const KEYBOARD_MM: &str = r#"// Standard Unity iOS keyboard configuration file patched by TMP/UI postprocessors.
+#define FILTER_EMOJIS_IOS_KEYBOARD 1
 "#;
 
 const APP_DELEGATE_LISTENER_H: &str = r#"#pragma once
@@ -5953,6 +6031,7 @@ mod tests {
             "7",
             "15.0",
             &["UIInterfaceOrientationPortrait"],
+            true,
         );
         let _ = fs::remove_dir_all(&dir);
 
@@ -6103,6 +6182,7 @@ MonoBehaviour:
                 team_id: None,
                 has_google_service_plist: false,
                 has_managed_aot: true,
+                compile_launch_storyboard: true,
                 staged_plugins: &[],
             },
         )
@@ -6256,6 +6336,8 @@ SpriteRenderer:
         write_unity_ios_runtime_sources(&dir).unwrap();
 
         assert!(dir.join("Classes/Prefix.pch").is_file());
+        assert!(dir.join("Classes/Preprocessor.h").is_file());
+        assert!(dir.join("Classes/UI/Keyboard.mm").is_file());
         assert!(
             dir.join("Classes/PluginBase/AppDelegateListener.h")
                 .is_file()
@@ -6405,6 +6487,7 @@ SpriteRenderer:
                 team_id: None,
                 has_google_service_plist: false,
                 has_managed_aot: false,
+                compile_launch_storyboard: true,
                 staged_plugins: &[],
             },
         )
@@ -6424,9 +6507,47 @@ SpriteRenderer:
             "1",
             "15.0",
             &["UIInterfaceOrientationPortrait"],
+            true,
         );
         assert!(plist.contains("<key>UILaunchStoryboardName</key>"));
         assert!(plist.contains("<string>LaunchScreen</string>"));
+
+        // Verify fallback when ibtool cannot compile storyboards: AppIcon catalog remains wired,
+        // LaunchScreen.storyboard stays in the project file tree but is omitted from the build
+        // phase, and Info.plist uses UILaunchScreen.
+        generate_xcode_project(
+            &xcode_dir,
+            &XcodeProjectSpec {
+                product_name: "IconSample",
+                bundle_id: "com.example.iconsample",
+                version_name: "1.0.0",
+                build_number: "1",
+                deployment_target: "15.0",
+                team_id: None,
+                has_google_service_plist: false,
+                has_managed_aot: false,
+                compile_launch_storyboard: false,
+                staged_plugins: &[],
+            },
+        )
+        .unwrap();
+        let pbx_fallback =
+            fs::read_to_string(xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj")).unwrap();
+        assert!(pbx_fallback.contains("Images.xcassets in Resources"));
+        assert!(!pbx_fallback.contains("LaunchScreen.storyboard in Resources"));
+        assert!(pbx_fallback.contains("LaunchScreen.storyboard"));
+        let plist_fallback = generate_merged_info_plist(
+            &proj_dir,
+            "IconSample",
+            "com.example.iconsample",
+            "1.0.0",
+            "1",
+            "15.0",
+            &["UIInterfaceOrientationPortrait"],
+            false,
+        );
+        assert!(plist_fallback.contains("<key>UILaunchScreen</key>"));
+        assert!(!plist_fallback.contains("<key>UILaunchStoryboardName</key>"));
 
         let _ = fs::remove_dir_all(&dir);
     }
