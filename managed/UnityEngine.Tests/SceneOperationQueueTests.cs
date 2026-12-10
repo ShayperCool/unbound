@@ -679,5 +679,84 @@ namespace Unbound.Tests
                 Assert.Equal(new[] { "prepare", "integrate" }, m_Events);
             }
         }
+
+        [Fact]
+        public void BackgroundPrepareAndStepPreloadReachExactReadyProgressWithHeldActivation()
+        {
+            var bg = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int preloadCalls = 0;
+            var op = new AsyncOperation();
+            m_Queue.Enqueue(op, null, () => m_Events.Add("integrate"), SceneOperationQueue.Kind.Load, async: true, frame: 0,
+                prepare: () => m_Events.Add("prepare"),
+                startBackgroundPrepare: () => bg.Task,
+                stepPreload: (_, _) =>
+                {
+                    preloadCalls++;
+                    return preloadCalls < 3 ? 0.3f * preloadCalls : (float?)null;
+                });
+            op.allowSceneActivation = false;
+
+            // While background prefetch runs, progress climbs up to the 0.85 cap and stays below 0.9.
+            for (int f = 1; f <= 20; f++)
+            {
+                m_Queue.Prepare(f);
+                m_Queue.Process(f);
+                Assert.InRange(op.progress, 0.1f, 0.85f);
+                Assert.False(op.isDone);
+            }
+            Assert.Equal(0.85f, op.progress);
+            Assert.Equal(0, preloadCalls);
+
+            // Once background prefetch finishes, time-sliced preload advances and hits exact 0.9f.
+            bg.SetResult();
+            int frame = 21;
+            while (op.progress < 0.9f && frame < 30)
+            {
+                m_Queue.Prepare(frame);
+                m_Queue.Process(frame);
+                frame++;
+            }
+            Assert.Equal(3, preloadCalls);
+            Assert.Equal(0.9f, op.progress);
+            Assert.False(op.isDone);
+            Assert.Equal(new[] { "prepare" }, m_Events);
+
+            // Control: activation stays held across extra frames until allowSceneActivation = true.
+            for (int hold = 0; hold < 3; hold++, frame++)
+            {
+                m_Queue.Prepare(frame);
+                m_Queue.Process(frame);
+                Assert.Equal(0.9f, op.progress);
+                Assert.False(op.isDone);
+            }
+            op.allowSceneActivation = true;
+            m_Queue.Prepare(frame);
+            m_Queue.Process(frame);
+            Assert.True(op.isDone);
+            Assert.Equal(1f, op.progress);
+            Assert.Equal(new[] { "prepare", "integrate" }, m_Events);
+
+            // Control: unmeasured release one-pass path also holds at exact 0.9f until released.
+            using (UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured))
+            {
+                m_Events.Clear();
+                var unmeasured = new AsyncOperation();
+                m_Queue.Enqueue(unmeasured, null, () => m_Events.Add("unmeasured.integrate"),
+                    SceneOperationQueue.Kind.Load, async: true, frame: frame,
+                    prepare: () => m_Events.Add("unmeasured.prepare"));
+                unmeasured.allowSceneActivation = false;
+                m_Queue.Prepare(frame + 1);
+                m_Queue.Process(frame + 1);
+                Assert.Equal(0.9f, unmeasured.progress);
+                Assert.False(unmeasured.isDone);
+                Assert.Empty(m_Events);
+
+                unmeasured.allowSceneActivation = true;
+                m_Queue.Process(frame + 2);
+                Assert.True(unmeasured.isDone);
+                Assert.Equal(1f, unmeasured.progress);
+                Assert.Equal(new[] { "unmeasured.prepare", "unmeasured.integrate" }, m_Events);
+            }
+        }
     }
 }
