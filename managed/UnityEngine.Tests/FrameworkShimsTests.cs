@@ -132,5 +132,365 @@ namespace UnityEngine.Tests
                 Assert.True((bool)plugin.GetType("Probe").GetMethod("Run").Invoke(null, null));
             });
         }
+
+        [Fact]
+        public void AppDomainAssemblyResolveGuardsSameNameVersionStripAndCycleReentrancy()
+        {
+            var image = Compile("""
+                using System;
+                using System.Reflection;
+
+                public static class Probe
+                {
+                    public static int SameNameCalls;
+                    public static int VersionStripCalls;
+                    public static int CycleACalls;
+                    public static int CycleBCalls;
+
+                    static Assembly OnSameName(object sender, ResolveEventArgs args)
+                    {
+                        if (!args.Name.StartsWith("MissingSameNameProbe", StringComparison.Ordinal))
+                            return null;
+                        SameNameCalls++;
+                        try { return Assembly.Load(new AssemblyName(args.Name)); }
+                        catch { return null; }
+                    }
+
+                    static Assembly OnVersionStrip(object sender, ResolveEventArgs args)
+                    {
+                        if (!args.Name.StartsWith("MissingVersionStripProbe", StringComparison.Ordinal))
+                            return null;
+                        VersionStripCalls++;
+                        var name = args.Name;
+                        int comma = name.IndexOf(',');
+                        if (comma >= 0) name = name.Substring(0, comma);
+                        try { return Assembly.Load(name); }
+                        catch { return null; }
+                    }
+
+                    static Assembly OnCycle(object sender, ResolveEventArgs args)
+                    {
+                        if (args.Name.StartsWith("MissingCycleA", StringComparison.Ordinal))
+                        {
+                            CycleACalls++;
+                            try { return Assembly.Load("MissingCycleB"); }
+                            catch { return null; }
+                        }
+                        if (args.Name.StartsWith("MissingCycleB", StringComparison.Ordinal))
+                        {
+                            CycleBCalls++;
+                            try { return Assembly.Load("MissingCycleA"); }
+                            catch { return null; }
+                        }
+                        return null;
+                    }
+
+                    public static (int SameName, int VersionStrip, int CycleA, int CycleB) Run()
+                    {
+                        AppDomain.CurrentDomain.AssemblyResolve += OnSameName;
+                        AppDomain.CurrentDomain.AssemblyResolve += OnVersionStrip;
+                        AppDomain.CurrentDomain.AssemblyResolve += OnCycle;
+                        try
+                        {
+                            _ = Type.GetType("Ns.Missing, MissingSameNameProbe");
+                            _ = Type.GetType("Ns.Missing, MissingVersionStripProbe, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null");
+                            _ = Type.GetType("Ns.Missing, MissingCycleA");
+                            return (SameNameCalls, VersionStripCalls, CycleACalls, CycleBCalls);
+                        }
+                        finally
+                        {
+                            AppDomain.CurrentDomain.AssemblyResolve -= OnSameName;
+                            AppDomain.CurrentDomain.AssemblyResolve -= OnVersionStrip;
+                            AppDomain.CurrentDomain.AssemblyResolve -= OnCycle;
+                        }
+                    }
+                }
+                """);
+
+            var redirected = FrameworkShims.Redirect(image);
+            Assert.NotSame(image, redirected);
+
+            using (var ms = new MemoryStream(redirected))
+            using (var module = ModuleDefinition.ReadModule(ms))
+            {
+                var run = module.GetType("Probe").Methods.Single(m => m.Name == "Run");
+                var refs = run.Body.Instructions
+                    .Select(i => i.Operand as MethodReference)
+                    .Where(m => m != null && m.DeclaringType.FullName == typeof(Unbound.MonoAppDomain).FullName)
+                    .Select(m => m.Name)
+                    .ToList();
+                Assert.Equal(3, refs.Count(n => n == nameof(Unbound.MonoAppDomain.add_AssemblyResolve)));
+                Assert.Equal(3, refs.Count(n => n == nameof(Unbound.MonoAppDomain.remove_AssemblyResolve)));
+            }
+
+            // Control without the shim: raw CoreCLR AppDomain.AssemblyResolve re-enters recursively
+            // until the handler itself stops it (otherwise overflowing the stack).
+            int unguardedCalls = 0;
+            ResolveEventHandler unguarded = (_, args) =>
+            {
+                if (!args.Name.StartsWith("MissingUnguardedControl", StringComparison.Ordinal))
+                    return null;
+                unguardedCalls++;
+                if (unguardedCalls >= 5) return null;
+                try { return Assembly.Load(args.Name); }
+                catch { return null; }
+            };
+            AppDomain.CurrentDomain.AssemblyResolve += unguarded;
+            try
+            {
+                _ = Type.GetType("Ns.Missing, MissingUnguardedControl");
+            }
+            finally
+            {
+                AppDomain.CurrentDomain.AssemblyResolve -= unguarded;
+            }
+            Assert.Equal(5, unguardedCalls);
+
+            int registeredBefore = Unbound.MonoAppDomain.RegisteredCount;
+            CollectibleContexts.Use(nameof(AppDomainAssemblyResolveGuardsSameNameVersionStripAndCycleReentrancy), context =>
+            {
+                var plugin = context.LoadFromStream(new MemoryStream(redirected));
+                var result = ((int SameName, int VersionStrip, int CycleA, int CycleB))
+                    plugin.GetType("Probe").GetMethod("Run").Invoke(null, null);
+                Assert.Equal(1, result.SameName);
+                // Once for the versioned name, once for the stripped short name; the recursive
+                // third lookup of the stripped name is short-circuited.
+                Assert.Equal(2, result.VersionStrip);
+                Assert.Equal(1, result.CycleA);
+                Assert.Equal(1, result.CycleB);
+            });
+            Assert.Equal(registeredBefore, Unbound.MonoAppDomain.RegisteredCount);
+        }
+
+        [Fact]
+        public void AppDomainAssemblyResolvePreservesLegitimateNestedAndMultiHandlerResolution()
+        {
+            var suffix = Guid.NewGuid().ToString("N").Substring(0, 8);
+            var targetName = "ResolveTarget_" + suffix;
+            var depName = "ResolveInnerDep_" + suffix;
+            var outerName = "ResolveOuter_" + suffix;
+
+            var targetBytes = WideFloatsTests.Emit(WideFloatsTests.Compilation(
+                "public static class TargetMarker { public const int Value = 42; }",
+                OptimizationLevel.Release, targetName)).Image;
+            var depBytes = WideFloatsTests.Emit(WideFloatsTests.Compilation(
+                "public static class InnerDepMarker { public const int Value = 7; }",
+                OptimizationLevel.Release, depName)).Image;
+            var outerBytes = WideFloatsTests.Emit(WideFloatsTests.Compilation(
+                "public static class OuterMarker { public const int Value = 99; }",
+                OptimizationLevel.Release, outerName)).Image;
+
+            var probeSource = $$"""
+                using System;
+                using System.IO;
+                using System.Reflection;
+                using System.Runtime.Loader;
+
+                public static class Probe
+                {
+                    public static (int TargetValue, int OuterValue, int DepValue) Run(byte[] targetBytes, byte[] depBytes, byte[] outerBytes)
+                    {
+                        var ctx = AssemblyLoadContext.GetLoadContext(typeof(Probe).Assembly);
+                        Assembly loadedTarget = null;
+                        Assembly loadedDep = null;
+                        Assembly loadedOuter = null;
+
+                        // First handler strips versions and re-issues Assembly.Load(shortName),
+                        // falling through to the second handler once re-entry on shortName is blocked.
+                        ResolveEventHandler versionStripper = (_, args) =>
+                        {
+                            if (!args.Name.StartsWith("{{targetName}}", StringComparison.Ordinal))
+                                return null;
+                            var name = args.Name;
+                            int comma = name.IndexOf(',');
+                            if (comma >= 0) name = name.Substring(0, comma);
+                            try { return Assembly.Load(name); }
+                            catch { return null; }
+                        };
+
+                        // Second handler resolves the stripped target and resolves outer by
+                        // performing a legitimate nested Assembly.Load of a distinct dependency.
+                        ResolveEventHandler loader = (_, args) =>
+                        {
+                            var shortName = new AssemblyName(args.Name).Name;
+                            if (shortName == "{{targetName}}")
+                                return loadedTarget ??= ctx.LoadFromStream(new MemoryStream(targetBytes));
+                            if (shortName == "{{depName}}")
+                                return loadedDep ??= ctx.LoadFromStream(new MemoryStream(depBytes));
+                            if (shortName == "{{outerName}}")
+                            {
+                                var dep = Assembly.Load("{{depName}}");
+                                if (dep == null) return null;
+                                return loadedOuter ??= ctx.LoadFromStream(new MemoryStream(outerBytes));
+                            }
+                            return null;
+                        };
+
+                        AppDomain.CurrentDomain.AssemblyResolve += versionStripper;
+                        AppDomain.CurrentDomain.AssemblyResolve += loader;
+                        try
+                        {
+                            var targetType = Type.GetType("TargetMarker, {{targetName}}, Version=1.2.3.4, Culture=neutral, PublicKeyToken=null");
+                            var outerAsm = Assembly.Load("{{outerName}}");
+                            var targetValue = (int)targetType.GetField("Value").GetRawConstantValue();
+                            var outerValue = (int)outerAsm.GetType("OuterMarker").GetField("Value").GetRawConstantValue();
+                            var depValue = (int)loadedDep.GetType("InnerDepMarker").GetField("Value").GetRawConstantValue();
+                            return (targetValue, outerValue, depValue);
+                        }
+                        finally
+                        {
+                            AppDomain.CurrentDomain.AssemblyResolve -= loader;
+                            AppDomain.CurrentDomain.AssemblyResolve -= versionStripper;
+                        }
+                    }
+                }
+                """;
+
+            var redirected = FrameworkShims.Redirect(Compile(probeSource));
+            int registeredBefore = Unbound.MonoAppDomain.RegisteredCount;
+            // CoreCLR forbids AppDomain.AssemblyResolve from returning a collectible assembly, so
+            // this positive resolution control runs in a non-collectible context (like Play Mode).
+            var context = new System.Runtime.Loader.AssemblyLoadContext(
+                nameof(AppDomainAssemblyResolvePreservesLegitimateNestedAndMultiHandlerResolution) + "_" + suffix,
+                isCollectible: false);
+            var plugin = context.LoadFromStream(new MemoryStream(redirected));
+            var result = ((int TargetValue, int OuterValue, int DepValue))
+                plugin.GetType("Probe").GetMethod("Run").Invoke(null, new object[] { targetBytes, depBytes, outerBytes });
+            Assert.Equal(42, result.TargetValue);
+            Assert.Equal(99, result.OuterValue);
+            Assert.Equal(7, result.DepValue);
+            Assert.Equal(registeredBefore, Unbound.MonoAppDomain.RegisteredCount);
+        }
+
+        [Fact]
+        public void AppDomainAssemblyResolveSupportsMulticastExceptionCleanupAndDomainUnload()
+        {
+            var probeSource = """
+                using System;
+                using System.Reflection;
+
+                public static class Probe
+                {
+                    public static int H1Calls;
+                    public static int H2Calls;
+
+                    static Assembly H1(object s, ResolveEventArgs e)
+                    {
+                        if (e.Name.StartsWith("MulticastProbeMissing", StringComparison.Ordinal)) H1Calls++;
+                        return null;
+                    }
+
+                    static Assembly H2(object s, ResolveEventArgs e)
+                    {
+                        if (e.Name.StartsWith("MulticastProbeMissing", StringComparison.Ordinal)) H2Calls++;
+                        return null;
+                    }
+
+                    public static bool RunMulticastAndNullChecks()
+                    {
+                        // Null handler add/remove are no-ops; null domain throws NullReferenceException.
+                        AppDomain.CurrentDomain.AssemblyResolve += null;
+                        AppDomain.CurrentDomain.AssemblyResolve -= null;
+                        bool threwOnNullAdd = false;
+                        try
+                        {
+                            AppDomain none = null;
+                            none.AssemblyResolve += H1;
+                        }
+                        catch (NullReferenceException)
+                        {
+                            threwOnNullAdd = true;
+                        }
+                        bool threwOnNullRemove = false;
+                        try
+                        {
+                            AppDomain none = null;
+                            none.AssemblyResolve -= H1;
+                        }
+                        catch (NullReferenceException)
+                        {
+                            threwOnNullRemove = true;
+                        }
+
+                        // Multicast subscribe, partial remove, duplicate subscribe, subsequence remove.
+                        ResolveEventHandler combined = (ResolveEventHandler)Delegate.Combine((ResolveEventHandler)H1, (ResolveEventHandler)H2);
+                        AppDomain.CurrentDomain.AssemblyResolve += combined;
+                        AppDomain.CurrentDomain.AssemblyResolve -= H1;
+                        _ = Type.GetType("Ns.T, MulticastProbeMissing");
+                        bool afterPartialRemove = H1Calls == 0 && H2Calls == 1;
+
+                        AppDomain.CurrentDomain.AssemblyResolve += H1;
+                        AppDomain.CurrentDomain.AssemblyResolve += H2;
+                        AppDomain.CurrentDomain.AssemblyResolve -= combined;
+                        _ = Type.GetType("Ns.T, MulticastProbeMissing");
+                        bool afterSubsequenceRemove = H1Calls == 0 && H2Calls == 2;
+                        AppDomain.CurrentDomain.AssemblyResolve -= H2;
+
+                        return threwOnNullAdd && threwOnNullRemove && afterPartialRemove && afterSubsequenceRemove;
+                    }
+
+                    public static void SubscribeWithoutUnsubscribing()
+                    {
+                        AppDomain.CurrentDomain.AssemblyResolve += H1;
+                    }
+                }
+                """;
+
+            var redirected = FrameworkShims.Redirect(Compile(probeSource));
+            int registeredBefore = Unbound.MonoAppDomain.RegisteredCount;
+
+            // A throwing handler must still clear its per-thread re-entrancy entry so subsequent
+            // lookups of the same assembly name invoke the handler again. Runs in the default ALC
+            // because CoreCLR's binder retains a collectible ALC whose resolve handler throws.
+            int throwingCalls = 0;
+            ResolveEventHandler throwing = (_, e) =>
+            {
+                if (e.Name.StartsWith("ThrowProbeMissing", StringComparison.Ordinal))
+                {
+                    throwingCalls++;
+                    throw new InvalidOperationException("boom");
+                }
+                return null;
+            };
+            Unbound.MonoAppDomain.add_AssemblyResolve(AppDomain.CurrentDomain, throwing);
+            try
+            {
+                var ex1 = Assert.Throws<FileLoadException>(() => Assembly.Load("ThrowProbeMissing"));
+                Assert.IsType<InvalidOperationException>(ex1.InnerException);
+                var ex2 = Assert.Throws<FileLoadException>(() => Assembly.Load("ThrowProbeMissing"));
+                Assert.IsType<InvalidOperationException>(ex2.InnerException);
+            }
+            finally
+            {
+                Unbound.MonoAppDomain.remove_AssemblyResolve(AppDomain.CurrentDomain, throwing);
+            }
+            Assert.Equal(2, throwingCalls);
+            Assert.Equal(registeredBefore, Unbound.MonoAppDomain.RegisteredCount);
+
+            // Keep a host handler registered across domain reload stripping to confirm only the
+            // unloading context's handlers are removed.
+            ResolveEventHandler hostHandler = (_, _) => null;
+            Unbound.MonoAppDomain.add_AssemblyResolve(AppDomain.CurrentDomain, hostHandler);
+            try
+            {
+                CollectibleContexts.Use(nameof(AppDomainAssemblyResolveSupportsMulticastExceptionCleanupAndDomainUnload), context =>
+                {
+                    var plugin = context.LoadFromStream(new MemoryStream(redirected));
+                    Assert.True((bool)plugin.GetType("Probe").GetMethod("RunMulticastAndNullChecks").Invoke(null, null));
+
+                    // Leave a handler subscribed from this collectible context and verify domain
+                    // delegate stripping removes only it so the context unloads cleanly.
+                    plugin.GetType("Probe").GetMethod("SubscribeWithoutUnsubscribing").Invoke(null, null);
+                    Assert.Equal(registeredBefore + 2, Unbound.MonoAppDomain.RegisteredCount);
+                    UnityEditor.EditStartupDomainReload.StripAllDomainDelegates(context);
+                    Assert.Equal(registeredBefore + 1, Unbound.MonoAppDomain.RegisteredCount);
+                });
+            }
+            finally
+            {
+                Unbound.MonoAppDomain.remove_AssemblyResolve(AppDomain.CurrentDomain, hostHandler);
+            }
+            Assert.Equal(registeredBefore, Unbound.MonoAppDomain.RegisteredCount);
+        }
     }
 }

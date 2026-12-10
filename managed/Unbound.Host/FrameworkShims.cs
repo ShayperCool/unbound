@@ -68,13 +68,18 @@ static class FrameworkShims
     };
 
     /// <summary>Members .NET has, with parameters, that must answer as the Editor's Mono does: the
-    /// replacement takes the same parameters (a generic method's the same type arguments).</summary>
+    /// replacement takes the same parameters (an instance member's takes the instance first, and a
+    /// generic method's takes the same type arguments).</summary>
     static readonly Dictionary<(string Type, string Name), System.Reflection.MethodInfo[]> s_ReplacedWithArguments = new()
     {
         [("System.Runtime.InteropServices.Marshal", "GetFunctionPointerForDelegate")] =
             typeof(Unbound.MonoMarshal).GetMethods().Where(m => m.Name == nameof(Unbound.MonoMarshal.GetFunctionPointerForDelegate)).ToArray(),
         [("System.Runtime.InteropServices.GCHandle", "Alloc")] =
             typeof(Unbound.MonoGCHandle).GetMethods().Where(m => m.Name == nameof(Unbound.MonoGCHandle.Alloc)).ToArray(),
+        [("System.AppDomain", "add_AssemblyResolve")] =
+            new[] { typeof(Unbound.MonoAppDomain).GetMethod(nameof(Unbound.MonoAppDomain.add_AssemblyResolve))! },
+        [("System.AppDomain", "remove_AssemblyResolve")] =
+            new[] { typeof(Unbound.MonoAppDomain).GetMethod(nameof(Unbound.MonoAppDomain.remove_AssemblyResolve))! },
     };
 
     /// <summary>Keep field loads and escaping readonly references on stable shared storage.</summary>
@@ -116,6 +121,7 @@ static class FrameworkShims
                         continue;
                     }
                     if (instruction.OpCode == OpCodes.Ldftn && instruction.Operand is MethodReference group
+                        && !group.HasThis
                         && ReplacedWithArguments(module, group) is MethodReference groupReplacement)
                     {
                         // A delegate made of a member with parameters
@@ -157,20 +163,45 @@ static class FrameworkShims
     }
 
     /// <summary>The replacement of a call to a member in <see cref="s_ReplacedWithArguments"/>: the
-    /// shim of the same generic arity and parameter count, made generic with the call's type
-    /// arguments; null for other members.</summary>
+    /// shim of the same generic arity and parameter signature (including the receiver for instance
+    /// methods), made generic with the call's type arguments; null for other members.</summary>
     static MethodReference? ReplacedWithArguments(Mono.Cecil.ModuleDefinition module, MethodReference target)
     {
         var element = target is GenericInstanceMethod instance ? instance.ElementMethod : target;
         if (!s_ReplacedWithArguments.TryGetValue((element.DeclaringType.FullName, element.Name), out var shims)) return null;
         int arity = target is GenericInstanceMethod generic ? generic.GenericArguments.Count : 0;
-        var shim = shims.FirstOrDefault(m => m.GetGenericArguments().Length == arity && m.GetParameters().Length == target.Parameters.Count);
+        var shim = shims.FirstOrDefault(m => m.GetGenericArguments().Length == arity && MatchesParameters(m, element));
         if (shim == null) return null;
         var imported = module.ImportReference(shim);
         if (target is not GenericInstanceMethod call) return imported;
         var replacement = new GenericInstanceMethod(imported);
         foreach (var argument in call.GenericArguments) replacement.GenericArguments.Add(argument);
         return replacement;
+    }
+
+    static bool MatchesParameters(System.Reflection.MethodInfo shim, MethodReference element)
+    {
+        int offset = element.HasThis ? 1 : 0;
+        var parameters = shim.GetParameters();
+        if (parameters.Length != element.Parameters.Count + offset) return false;
+        if (element.HasThis && parameters[0].ParameterType.FullName != element.DeclaringType.FullName) return false;
+        for (int i = 0; i < element.Parameters.Count; i++)
+        {
+            var shimParam = parameters[i + offset].ParameterType;
+            var targetParam = element.Parameters[i].ParameterType;
+            if (shimParam.IsGenericMethodParameter)
+            {
+                if (targetParam is not Mono.Cecil.GenericParameter gp
+                    || gp.Type != Mono.Cecil.GenericParameterType.Method
+                    || gp.Position != shimParam.GenericParameterPosition)
+                    return false;
+            }
+            else if (shimParam.FullName != targetParam.FullName)
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     static bool ReferencesShimmedNames(byte[] image)

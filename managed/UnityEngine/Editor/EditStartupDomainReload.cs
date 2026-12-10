@@ -530,6 +530,7 @@ namespace UnityEditor
             UnityEngine.TextCore.Text.TextEventManager.RemoveDomainDelegates(oldContext);
             UnityEngine.TerrainTools.PaintContext.RemoveDomainDelegates(oldContext);
             StripInstanceDelegates(CloudProjectSettingsEventManager.instance, oldContext);
+            Unbound.MonoAppDomain.RemoveDomainHandlers(oldContext);
             StripInstanceDelegates(AppDomain.CurrentDomain, oldContext);
             StripInstanceDelegates(AssemblyLoadContext.Default, oldContext);
             DragAndDrop.ClearDropHandlers();

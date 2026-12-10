@@ -283,6 +283,139 @@ namespace Unbound
     }
 
     /// <summary>
+    /// <c>AppDomain.AssemblyResolve</c> with Mono's per-thread re-entrancy guard: subscribing
+    /// through game or plugin assemblies wraps each handler so a recursive <c>Assembly.Load</c>
+    /// or <c>Type.GetType</c> for an assembly name already being resolved on the current thread
+    /// returns <c>null</c> instead of overflowing the stack on CoreCLR. Non-recursive resolution
+    /// (including nested loads of distinct assembly names) and multicast add/remove semantics are
+    /// preserved, and domain reload strips handlers belonging to unloading contexts. Game
+    /// assemblies' <c>AppDomain.add_AssemblyResolve</c> and <c>remove_AssemblyResolve</c> calls
+    /// are redirected here when they load (Unbound.Host.FrameworkShims).
+    /// </summary>
+    public static class MonoAppDomain
+    {
+        sealed class GuardedHandler
+        {
+            internal readonly AppDomain Domain;
+            internal readonly ResolveEventHandler Original;
+            internal readonly ResolveEventHandler Wrapper;
+
+            internal GuardedHandler(AppDomain domain, ResolveEventHandler original)
+            {
+                Domain = domain;
+                Original = original;
+                Wrapper = Invoke;
+            }
+
+            Assembly Invoke(object sender, ResolveEventArgs args)
+            {
+                var name = args?.Name;
+                if (name == null)
+                    return Original(sender, args);
+
+                var inProgress = s_InProgress ??= new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
+                if (!inProgress.Add(name))
+                    return null;
+                try
+                {
+                    return Original(sender, args);
+                }
+                finally
+                {
+                    inProgress.Remove(name);
+                }
+            }
+        }
+
+        [ThreadStatic]
+        static System.Collections.Generic.HashSet<string> s_InProgress;
+
+        static readonly object s_Lock = new object();
+        static readonly System.Collections.Generic.List<GuardedHandler> s_Registered = new();
+
+        internal static int RegisteredCount
+        {
+            get { lock (s_Lock) return s_Registered.Count; }
+        }
+
+        public static void add_AssemblyResolve(AppDomain domain, ResolveEventHandler value)
+        {
+            if (domain is null) throw new NullReferenceException();
+            if (value is null) return;
+            var list = value.GetInvocationList();
+            lock (s_Lock)
+            {
+                for (int i = 0; i < list.Length; i++)
+                {
+                    var entry = new GuardedHandler(domain, (ResolveEventHandler)list[i]);
+                    s_Registered.Add(entry);
+                    domain.AssemblyResolve += entry.Wrapper;
+                }
+            }
+        }
+
+        public static void remove_AssemblyResolve(AppDomain domain, ResolveEventHandler value)
+        {
+            if (domain is null) throw new NullReferenceException();
+            if (value is null) return;
+            var list = value.GetInvocationList();
+            lock (s_Lock)
+            {
+                int matchStart = FindLastSubsequence(domain, list);
+                if (matchStart >= 0)
+                {
+                    for (int i = matchStart + list.Length - 1; i >= matchStart; i--)
+                    {
+                        var entry = s_Registered[i];
+                        s_Registered.RemoveAt(i);
+                        domain.AssemblyResolve -= entry.Wrapper;
+                    }
+                    return;
+                }
+            }
+            domain.AssemblyResolve -= value;
+        }
+
+        static int FindLastSubsequence(AppDomain domain, Delegate[] pattern)
+        {
+            int len = pattern.Length;
+            if (len == 0 || len > s_Registered.Count) return -1;
+            for (int i = s_Registered.Count - len; i >= 0; i--)
+            {
+                bool match = true;
+                for (int j = 0; j < len; j++)
+                {
+                    var entry = s_Registered[i + j];
+                    if (!ReferenceEquals(entry.Domain, domain) || !entry.Original.Equals(pattern[j]))
+                    {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) return i;
+            }
+            return -1;
+        }
+
+        internal static void RemoveDomainHandlers(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            lock (s_Lock)
+            {
+                for (int i = s_Registered.Count - 1; i >= 0; i--)
+                {
+                    var entry = s_Registered[i];
+                    if (Unbound.Runtime.GameDomain.BelongsTo(entry.Original, oldContext))
+                    {
+                        entry.Domain.AssemblyResolve -= entry.Wrapper;
+                        s_Registered.RemoveAt(i);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// <c>Assembly.Location</c> and <c>Assembly.CodeBase</c> as the Editor answers them for the
     /// game's assemblies: a precompiled plugin's own file in the project, which Editor code walks
     /// from to find its package's other files, and a script assembly's
