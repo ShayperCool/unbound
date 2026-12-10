@@ -639,7 +639,7 @@ struct TargetFormatKey {
 }
 
 /// Number of per-material SRP cache slots (covers shadow, depth/normals, forward, lightmap, and mirrored passes).
-const SRP_CACHE_SLOTS: usize = 12;
+const SRP_CACHE_SLOTS: usize = 24;
 
 #[inline]
 fn pack_state_flags(overlay: bool, invert_culling: bool, wireframe: bool, point_mode: bool) -> u8 {
@@ -697,11 +697,15 @@ struct SrpMaterialCache {
     target_generation: u64,
     any_render_target: bool,
     any_global_texture: bool,
+    has_exact_global_textures: bool,
+    has_exact_global_buffers: bool,
     can_cross_batch: bool,
     pending_batch: u64,
     last_frame: u64,
     bound_texture_handles: Box<[u64]>,
     bound_buffer_handles: Box<[u64]>,
+    global_texture_bindings: Box<[(PropName, u64)]>,
+    global_buffer_bindings: Box<[(PropName, u64)]>,
     color_space: i32,
     main_texture: u64,
     texture_override_hash: u64,
@@ -6947,14 +6951,13 @@ impl UnityRenderer {
                         // Taken first: a draw's indices and shape never pass to a later draw.
                         let indices = self.state.draw_indices.take();
                         let raw_shape = self.state.draw_shape.take();
-                        // Direct zero-Vec fast path for simple SRP draws (majority of shadow and
-                        // 3D draws, including the first draw of a pass when `!open`): avoids
+                        // Direct zero-Vec fast path for simple, DOTS, and GPU-instanced SRP draws
+                        // (including the first draw of a pass when `!open`): avoids
                         // `planned_scratch` and falls back to `plan_draw` on cache miss.
                         if !self.framebuffer_dirty
                             && self.pending_packed.is_empty()
                             && mesh_instance.is_none()
-                            && dots.is_none()
-                            && instanced_batch.is_none()
+                            && dots.as_ref().is_none_or(|d| d.indirect == 0)
                             && indices.is_none()
                             && self.state.draw_setup.is_none()
                             && raw_shape.is_none()
@@ -6965,6 +6968,10 @@ impl UnityRenderer {
                             && trace_uniforms().is_none()
                         {
                             let overrides = batch.properties(draw.properties);
+                            let dots_ref = dots.as_ref().map(|d| (d, dots_visible.as_slice()));
+                            let inst_ref = instanced_batch
+                                .as_ref()
+                                .map(|b| (b, instanced_floats.as_slice()));
                             if open
                                 && let Some(Op::Pass(pass)) = passes.last_mut()
                                 && self
@@ -6978,9 +6985,43 @@ impl UnityRenderer {
                                     overrides,
                                     &pass.target,
                                     time,
+                                    dots_ref,
+                                    inst_ref,
                                     index_range,
                                 ) {
                                     SimpleSrpResult::Hit(mut d) => {
+                                        if instanced_batch.is_some() {
+                                            self.state.instanced_floats = instanced_floats;
+                                        }
+                                        if dots.is_some() {
+                                            let vis_len = dots_visible.len();
+                                            self.state.dots_visible = dots_visible;
+                                            if vis_len == 0 {
+                                                continue;
+                                            }
+                                            d.instances = vis_len as u32;
+                                        }
+                                        if let Some(copy) = d.window.take() {
+                                            if !pass.writes_buffers {
+                                                pass.windows.push(copy);
+                                            } else {
+                                                let target = pass.target.clone();
+                                                let mut next_pass = self.new_pass(target);
+                                                next_pass.windows.push(copy);
+                                                self.draw_from_first_vertex(&mut d);
+                                                draws += 1;
+                                                let need_depth = next_pass.target.depth.is_some();
+                                                next_pass.msaa_marked = true;
+                                                next_pass.depth_marked = need_depth;
+                                                next_pass.items.push(PassItem::Draw(d));
+                                                self.mark_msaa_written_if_needed(&next_pass.target);
+                                                if need_depth {
+                                                    self.mark_current_depth_dirty();
+                                                }
+                                                passes.push(Op::Pass(next_pass));
+                                                continue;
+                                            }
+                                        }
                                         self.draw_from_first_vertex(&mut d);
                                         draws += 1;
                                         let need_msaa = !pass.msaa_marked;
@@ -7001,7 +7042,15 @@ impl UnityRenderer {
                                         }
                                         continue;
                                     }
-                                    SimpleSrpResult::Skip => continue,
+                                    SimpleSrpResult::Skip => {
+                                        if instanced_batch.is_some() {
+                                            self.state.instanced_floats = instanced_floats;
+                                        }
+                                        if dots.is_some() {
+                                            self.state.dots_visible = dots_visible;
+                                        }
+                                        continue;
+                                    }
                                     SimpleSrpResult::Miss => {}
                                 }
                             } else if !open && let Some(target) = self.state.target.clone() {
@@ -7010,11 +7059,27 @@ impl UnityRenderer {
                                     overrides,
                                     &target,
                                     time,
+                                    dots_ref,
+                                    inst_ref,
                                     index_range,
                                 ) {
                                     SimpleSrpResult::Hit(mut d) => {
+                                        if instanced_batch.is_some() {
+                                            self.state.instanced_floats = instanced_floats;
+                                        }
+                                        if dots.is_some() {
+                                            let vis_len = dots_visible.len();
+                                            self.state.dots_visible = dots_visible;
+                                            if vis_len == 0 {
+                                                continue;
+                                            }
+                                            d.instances = vis_len as u32;
+                                        }
                                         self.sync_msaa_targets(Some(&target), &mut passes);
                                         let mut pass = self.new_pass(target);
+                                        if let Some(copy) = d.window.take() {
+                                            pass.windows.push(copy);
+                                        }
                                         self.draw_from_first_vertex(&mut d);
                                         draws += 1;
                                         let need_depth = pass.target.depth.is_some();
@@ -7029,7 +7094,15 @@ impl UnityRenderer {
                                         open = true;
                                         continue;
                                     }
-                                    SimpleSrpResult::Skip => continue,
+                                    SimpleSrpResult::Skip => {
+                                        if instanced_batch.is_some() {
+                                            self.state.instanced_floats = instanced_floats;
+                                        }
+                                        if dots.is_some() {
+                                            self.state.dots_visible = dots_visible;
+                                        }
+                                        continue;
+                                    }
                                     SimpleSrpResult::Miss => {}
                                 }
                             }
@@ -7938,11 +8011,26 @@ impl UnityRenderer {
             0
         };
 
+        if self.globals_index_revision != self.globals_revision {
+            self.globals_index.refresh(&self.globals);
+            self.globals_index_revision = self.globals_revision;
+        }
+        let globals = &self.globals;
+        let globals_index = &self.globals_index;
+        let global_buffers = &self.global_buffers;
+        let textures = &self.textures;
+        let target_handles = self.target_handles;
+        let global_textures_revision = self.global_textures_revision;
+        let global_buffers_revision = self.global_buffers_revision;
+        let target_generation = self.target_generation;
+
         let mat = self.materials.get_mut(&draw.material)?;
         let mut found = None;
         for (i, slot) in mat.srp_cache.iter().enumerate() {
-            if let Some(cached) = slot.as_deref()
-                && cached.pass == draw.pass
+            let Some(cached) = slot.as_deref() else {
+                continue;
+            };
+            if !(cached.pass == draw.pass
                 && (draw.pass != -3 || cached.pass_tags_id == self.pass_tags_id)
                 && cached.keyword_set == self.keyword_set
                 && cached.instancing_mode == draw_instancing_mode
@@ -7954,12 +8042,7 @@ impl UnityRenderer {
                 && cached.state_override == self.state.state_override
                 && cached.texture_group_epoch == self.texture_group_epoch
                 && cached.buffer_group_epoch == self.buffer_group_epoch
-                && (!cached.any_global_texture
-                    || cached.global_textures_revision == self.global_textures_revision)
-                && (cached.bindings.buffers.is_none()
-                    || cached.global_buffers_revision == self.global_buffers_revision)
                 && cached.target_format_key == target_format_key
-                && (!cached.any_render_target || cached.target_generation == self.target_generation)
                 && (cached.can_cross_batch || cached.pending_batch == self.batch_id)
                 && cached.color_space == space
                 && cached.main_texture == draw.main_texture
@@ -7969,17 +8052,87 @@ impl UnityRenderer {
                 && (has_texture_override || cached.texture_overrides.is_empty())
                 && cached.topology == sub.topology
                 && cached.index16 == shape.index16
-                && cached.winding_flip == winding_flip
+                && cached.winding_flip == winding_flip)
             {
-                found = Some(i);
-                break;
+                continue;
             }
+            if cached.any_global_texture
+                && cached.global_textures_revision != global_textures_revision
+            {
+                if !cached.has_exact_global_textures {
+                    continue;
+                }
+                let ok = cached
+                    .global_texture_bindings
+                    .iter()
+                    .all(|&(prop, expected)| {
+                        let cur = match globals_index.find(globals, prop) {
+                            Some(owned::PropertyValue::Texture { handle, .. }) => *handle,
+                            _ => 0,
+                        };
+                        cur == expected
+                    });
+                if !ok {
+                    continue;
+                }
+            }
+            if cached.bindings.buffers.is_some()
+                && cached.global_buffers_revision != global_buffers_revision
+            {
+                if !cached.has_exact_global_buffers {
+                    continue;
+                }
+                let ok = cached
+                    .global_buffer_bindings
+                    .iter()
+                    .all(|&(prop, expected)| {
+                        global_buffers.get(&prop).copied().unwrap_or(0) == expected
+                    });
+                if !ok {
+                    continue;
+                }
+            }
+            if cached.any_render_target && cached.target_generation != target_generation {
+                if !cached.can_cross_batch {
+                    continue;
+                }
+                let ok = cached.bound_texture_handles.iter().all(|&h| {
+                    let Some(t) = textures.get(&h) else {
+                        return false;
+                    };
+                    if t.depth_copy_dirty || t.native_depth.is_some() {
+                        return false;
+                    }
+                    if t.depth_only && target_handles.0 == h {
+                        return false;
+                    }
+                    if target
+                        .texture
+                        .as_ref()
+                        .is_some_and(|(x, ..)| *x == t.texture)
+                    {
+                        return false;
+                    }
+                    !target
+                        .extra
+                        .iter()
+                        .any(|e| e.texture.as_ref().is_some_and(|(x, ..)| *x == t.texture))
+                });
+                if !ok {
+                    continue;
+                }
+            }
+            found = Some(i);
+            break;
         }
         let idx = found?;
         if idx > 0 {
             mat.srp_cache[0..=idx].rotate_right(1);
         }
         let cached = mat.srp_cache[0].as_deref_mut().expect("srp cache hit");
+        cached.global_textures_revision = global_textures_revision;
+        cached.global_buffers_revision = global_buffers_revision;
+        cached.target_generation = target_generation;
         let id = cached.id;
         if let Some((inst, _)) = instanced_batch
             && !self.compiled.gpu_instanced(id, inst.flags, inst.count)
@@ -8217,15 +8370,18 @@ impl UnityRenderer {
         })
     }
 
-    /// Direct SRP cache-hit planner for simple open-pass draws (no instanced batch, DOTS,
-    /// indirect setup, custom shape/indices, or UAVs). Borrows `&Target` from the open `Pass`
-    /// without cloning `Arc<Target>` or touching `planned_scratch`.
+    /// Direct SRP cache-hit planner for simple, DOTS, and GPU-instanced draws (no indirect
+    /// setup, custom shape/indices, mesh-instance replay, or UAVs). Borrows `&Target` without
+    /// cloning `Arc<Target>` (on open passes) or touching `planned_scratch`.
+    #[allow(clippy::too_many_arguments)]
     fn try_plan_simple_srp_draw(
         &mut self,
         draw: &commands::Draw,
         overrides: &[(PropName, owned::PropertyValue)],
         target: &Target,
         time: f32,
+        dots: Option<(&commands::DotsDraw, &[u32])>,
+        instanced_batch: Option<(&commands::InstancedBatch, &[f32])>,
         index_range: Option<(u32, u32, i32)>,
     ) -> SimpleSrpResult {
         let (tw, th) = (target.width, target.height);
@@ -8241,9 +8397,26 @@ impl UnityRenderer {
             return SimpleSrpResult::Skip;
         }
         let prop_summary = scan_draw_properties(overrides);
-        if prop_summary.has_buffer_override || prop_summary.has_mesh_batch_limits {
+        let draw_instancing_mode = if dots.is_some() {
+            InstancingMode::Dots
+        } else if instanced_batch.is_some() {
+            InstancingMode::GpuBatch
+        } else {
+            InstancingMode::None
+        };
+        let buffers_ok = if draw_instancing_mode == InstancingMode::Dots {
+            !prop_summary.has_other_buffer_override
+        } else {
+            !prop_summary.has_buffer_override
+        };
+        if !buffers_ok || prop_summary.has_mesh_batch_limits {
             return SimpleSrpResult::Miss;
         }
+        let dots_data_buf = if draw_instancing_mode == InstancingMode::Dots {
+            prop_summary.dots_data_buffer
+        } else {
+            0
+        };
         let Some(mesh) = self.meshes.get(&draw.mesh) else {
             return SimpleSrpResult::Miss;
         };
@@ -8268,7 +8441,7 @@ impl UnityRenderer {
             }
         } else {
             let Some(sub) = mesh.submeshes.get(draw.submesh.max(0) as usize) else {
-                return SimpleSrpResult::Miss;
+                return SimpleSrpResult::Skip;
             };
             if sub.count == 0 {
                 return SimpleSrpResult::Skip;
@@ -8292,10 +8465,10 @@ impl UnityRenderer {
             &sub,
             viewport,
             scissor,
-            InstancingMode::None,
-            None,
-            None,
-            0,
+            draw_instancing_mode,
+            dots,
+            instanced_batch,
+            dots_data_buf,
             0,
             false,
             DrawShape::default(),
@@ -9279,14 +9452,16 @@ impl UnityRenderer {
                     && mat_main_tex_handle == 0
                     && !mat_declares_main_tex
                     && !override_has_main_tex;
-                let (plan_any_global, fast_tex_info) = self
+                if self.globals_index_revision != self.globals_revision {
+                    self.globals_index.refresh(&self.globals);
+                    self.globals_index_revision = self.globals_revision;
+                }
+                let (plan_any_global, fast_tex_info, tex_plan_arc) = self
                     .materials
                     .get(&draw.material)
                     .map(|m| {
-                        let any_global = m
-                            .texture_plans
-                            .get(&id)
-                            .map_or(true, |p| p.any_global_texture);
+                        let plan = m.texture_plans.get(&id).cloned();
+                        let any_global = plan.as_ref().map_or(true, |p| p.any_global_texture);
                         let fast = m
                             .fast_texture_bgs
                             .get(&(id, override_hash))
@@ -9305,9 +9480,9 @@ impl UnityRenderer {
                                     && f.pending_batch == self.batch_id
                             })
                             .map(|f| (f.any_render_target, f.bound_handles.clone()));
-                        (any_global, fast)
+                        (any_global, fast, plan)
                     })
-                    .unwrap_or((true, None));
+                    .unwrap_or((true, None, None));
                 let tex_override_hash = if has_tex_ov { override_hash } else { 0 };
                 let texture_overrides: Box<[(PropName, u64)]> = if has_tex_ov {
                     overrides
@@ -9322,6 +9497,56 @@ impl UnityRenderer {
                     Box::new([])
                 };
                 let any_global_texture = plan_any_global || main_reads_global;
+                let (has_exact_global_textures, global_texture_bindings) = if !any_global_texture {
+                    (true, Box::new([]) as Box<[(PropName, u64)]>)
+                } else if let Some(plan) = tex_plan_arc.as_ref() {
+                    let mut gtex: Vec<(PropName, u64)> = Vec::new();
+                    for slot in &plan.slots {
+                        if slot.material_handle == 0
+                            && !slot.declares
+                            && !(slot.is_main_2d && draw.main_texture != 0)
+                            && !texture_overrides.iter().any(|(n, _)| *n == slot.name)
+                            && !gtex.iter().any(|(n, _)| *n == slot.name)
+                        {
+                            let h = match self.globals_index.find(&self.globals, slot.name) {
+                                Some(owned::PropertyValue::Texture { handle, .. }) => *handle,
+                                _ => 0,
+                            };
+                            gtex.push((slot.name, h));
+                        }
+                    }
+                    if main_reads_global && !gtex.iter().any(|(n, _)| *n == main_tex_prop) {
+                        let h = match self.globals_index.find(&self.globals, main_tex_prop) {
+                            Some(owned::PropertyValue::Texture { handle, .. }) => *handle,
+                            _ => 0,
+                        };
+                        gtex.push((main_tex_prop, h));
+                    }
+                    (true, gtex.into_boxed_slice())
+                } else {
+                    (false, Box::new([]) as Box<[(PropName, u64)]>)
+                };
+                let (has_exact_global_buffers, global_buffer_bindings) = if buffers_bg.is_none() {
+                    (true, Box::new([]) as Box<[(PropName, u64)]>)
+                } else if !mat_has_buffer_props {
+                    let dots_data_prop = self.known_props.dots_instance_data;
+                    let dots_ind_vis_prop = dots_indirect_vis_prop();
+                    let mut gbuf: Vec<(PropName, u64)> = Vec::new();
+                    for &name in self.compiled.buffer_names(id) {
+                        if draw_instancing_mode == InstancingMode::Dots
+                            && (name == dots_data_prop || name == dots_ind_vis_prop)
+                        {
+                            continue;
+                        }
+                        if !gbuf.iter().any(|(n, _)| *n == name) {
+                            let h = self.global_buffers.get(&name).copied().unwrap_or(0);
+                            gbuf.push((name, h));
+                        }
+                    }
+                    (true, gbuf.into_boxed_slice())
+                } else {
+                    (false, Box::new([]) as Box<[(PropName, u64)]>)
+                };
                 let main_plain = if texture_bg.is_some() {
                     handle::split(main_handle).0
                 } else {
@@ -9407,11 +9632,15 @@ impl UnityRenderer {
                     target_generation: self.target_generation,
                     any_render_target,
                     any_global_texture,
+                    has_exact_global_textures,
+                    has_exact_global_buffers,
                     can_cross_batch,
                     pending_batch: self.batch_id,
                     last_frame: self.frame_number,
                     bound_texture_handles,
                     bound_buffer_handles,
+                    global_texture_bindings,
+                    global_buffer_bindings,
                     color_space: space,
                     main_texture: draw.main_texture,
                     texture_override_hash: tex_override_hash,
