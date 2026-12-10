@@ -904,58 +904,43 @@ pub struct CompiledUpload {
     pub has_fallback: bool,
 }
 
-/// Byte sink over one binding's range inside either a CPU `Vec<u8>` or an [`ActiveMappedChunk`].
-enum UniformRange<'a> {
-    Slice(&'a mut [u8]),
-    Mapped(wgpu::WriteOnly<'a, [u8]>),
-}
-
-impl ByteWriter for UniformRange<'_> {
-    #[inline]
-    fn byte_len(&self) -> usize {
-        match self {
-            UniformRange::Slice(s) => s.len(),
-            UniformRange::Mapped(m) => m.len(),
-        }
-    }
-
-    #[inline]
-    fn write_at(&mut self, offset: usize, bytes: &[u8]) {
-        match self {
-            UniformRange::Slice(s) => s.write_at(offset, bytes),
-            UniformRange::Mapped(m) => m.write_at(offset, bytes),
-        }
-    }
-
-    #[inline]
-    fn fill_zero(&mut self, offset: usize, len: usize) {
-        match self {
-            UniformRange::Slice(s) => s.fill_zero(offset, len),
-            UniformRange::Mapped(m) => m.fill_zero(offset, len),
-        }
-    }
-}
-
-/// Write cursor over either direct mapped GPU staging memory or fallback CPU `Vec<u8>`.
+/// Write cursor over a per-draw L1-cached staging buffer (flushed once via a single sequential
+/// copy into mapped write-combined GPU staging memory on drop) or directly over the fallback CPU
+/// `Vec<u8>`.
 struct UniformSink<'a> {
     mapped: Option<&'a mut ActiveMappedChunk>,
+    scratch: &'a mut Vec<u8>,
+    scratch_base: u64,
     data: &'a mut Vec<u8>,
     fallback_dst_offset: u64,
 }
 
 impl<'a> UniformSink<'a> {
     #[inline]
+    fn new(
+        mapped: Option<&'a mut ActiveMappedChunk>,
+        scratch: &'a mut Vec<u8>,
+        data: &'a mut Vec<u8>,
+        fallback_dst_offset: u64,
+    ) -> Self {
+        scratch.clear();
+        let scratch_base = mapped
+            .as_ref()
+            .map_or(0, |active| active.dst_offset + active.written as u64);
+        Self {
+            mapped,
+            scratch,
+            scratch_base,
+            data,
+            fallback_dst_offset,
+        }
+    }
+
+    #[inline]
     fn append_zeroes(&mut self, alloc: usize) -> u32 {
-        if let Some(active) = self.mapped.as_mut() {
-            let at = active.dst_offset + active.written as u64;
-            let start = active.written;
-            active
-                .view
-                .as_mut()
-                .expect("active mapped view")
-                .slice(start..start + alloc)
-                .fill(0);
-            active.written += alloc;
+        if self.mapped.is_some() {
+            let at = self.scratch_base + self.scratch.len() as u64;
+            self.scratch.resize(self.scratch.len() + alloc, 0);
             return at as u32;
         }
         let at = self.fallback_dst_offset + self.data.len() as u64;
@@ -965,16 +950,9 @@ impl<'a> UniformSink<'a> {
 
     #[inline]
     fn append_slice(&mut self, src: &[u8]) -> u32 {
-        if let Some(active) = self.mapped.as_mut() {
-            let at = active.dst_offset + active.written as u64;
-            let start = active.written;
-            active
-                .view
-                .as_mut()
-                .expect("active mapped view")
-                .slice(start..start + src.len())
-                .copy_from_slice(src);
-            active.written += src.len();
+        if self.mapped.is_some() {
+            let at = self.scratch_base + self.scratch.len() as u64;
+            self.scratch.extend_from_slice(src);
             return at as u32;
         }
         let at = self.fallback_dst_offset + self.data.len() as u64;
@@ -984,15 +962,13 @@ impl<'a> UniformSink<'a> {
 
     #[inline]
     fn append_slice_padded(&mut self, src: &[u8], alloc: usize) -> u32 {
-        if let Some(active) = self.mapped.as_mut() {
-            let at = active.dst_offset + active.written as u64;
-            let start = active.written;
-            let view = active.view.as_mut().expect("active mapped view");
-            view.slice(start..start + src.len()).copy_from_slice(src);
+        if self.mapped.is_some() {
+            let at = self.scratch_base + self.scratch.len() as u64;
+            let start = self.scratch.len();
+            self.scratch.extend_from_slice(src);
             if alloc > src.len() {
-                view.slice(start + src.len()..start + alloc).fill(0);
+                self.scratch.resize(start + alloc, 0);
             }
-            active.written += alloc;
             return at as u32;
         }
         let at = self.fallback_dst_offset + self.data.len() as u64;
@@ -1005,14 +981,32 @@ impl<'a> UniformSink<'a> {
     }
 
     #[inline]
-    fn binding_mut(&mut self, global_offset: u32, len: usize) -> UniformRange<'_> {
-        if let Some(active) = self.mapped.as_mut() {
-            let local = (u64::from(global_offset) - active.dst_offset) as usize;
-            let view = active.view.as_mut().expect("active mapped view");
-            UniformRange::Mapped(view.slice(local..local + len))
+    fn binding_mut(&mut self, global_offset: u32, len: usize) -> &mut [u8] {
+        if self.mapped.is_some() {
+            let local = (u64::from(global_offset) - self.scratch_base) as usize;
+            &mut self.scratch[local..local + len]
         } else {
             let local = (u64::from(global_offset) - self.fallback_dst_offset) as usize;
-            UniformRange::Slice(&mut self.data[local..local + len])
+            &mut self.data[local..local + len]
+        }
+    }
+}
+
+impl Drop for UniformSink<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(active) = self.mapped.as_mut()
+            && !self.scratch.is_empty()
+        {
+            let start = active.written;
+            let len = self.scratch.len();
+            active
+                .view
+                .as_mut()
+                .expect("active mapped view")
+                .slice(start..start + len)
+                .copy_from_slice(self.scratch);
+            active.written += len;
         }
     }
 }
@@ -1033,6 +1027,9 @@ const TEMPLATE_ARENA_SHRINK_CAP: usize = 1024 * 1024;
 struct UniformCaches {
     /// Fallback/test CPU uniform bytes for the current submission.
     data: Vec<u8>,
+    /// Reusable L1-cached staging buffer for one draw's uniforms before a single sequential copy
+    /// into write-combined mapped GPU staging memory.
+    draw_scratch: Vec<u8>,
     /// Active mapped GPU staging chunk when streaming uniforms directly to staging memory.
     mapped_active: Option<ActiveMappedChunk>,
     /// Completed mapped staging chunks from rollovers in the current submission.
@@ -3865,11 +3862,12 @@ fn push_program_uniforms_with_hints(
     use std::hash::{Hash, Hasher};
 
     let mut offsets = [0u32; MAX_UNIFORM_BINDINGS];
-    let mut sink = UniformSink {
-        mapped: caches.mapped_active.as_mut(),
-        data: &mut caches.data,
-        fallback_dst_offset: caches.fallback_dst_offset,
-    };
+    let mut sink = UniformSink::new(
+        caches.mapped_active.as_mut(),
+        &mut caches.draw_scratch,
+        &mut caches.data,
+        caches.fallback_dst_offset,
+    );
     if layout.bindings.is_empty() {
         let slot = *caches
             .empty_slot
@@ -4235,7 +4233,7 @@ fn push_program_uniforms_with_hints(
         if (shared_mask | templated_mask) & bit != 0 || bp.arrays.is_empty() {
             continue;
         }
-        let mut out = sink.binding_mut(offsets[k], bp.size as usize);
+        let out = sink.binding_mut(offsets[k], bp.size as usize);
         for &i in &bp.arrays {
             let u = &program.uniforms[i as usize];
             let u_name = layout.uniform_names[i as usize];
@@ -4252,7 +4250,7 @@ fn push_program_uniforms_with_hints(
                     layout.uniform_local_offset[i as usize] as usize,
                     *components,
                     data,
-                    &mut out,
+                    out,
                 );
             }
         }
@@ -4272,27 +4270,18 @@ fn push_program_uniforms_with_hints(
                 if shared_mask & bit != 0 {
                     continue;
                 }
-                let mut out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
+                let out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                 if templated_mask & bit == 0 {
                     let shared_dyn = &block.binding_shared_dynamic[k];
                     if !shared_dyn.is_empty() {
                         write_dynamic_list(
-                            program, plan, layout, shared_dyn, values, true, cam, &mut out,
+                            program, plan, layout, shared_dyn, values, true, cam, out,
                         );
                     }
                 }
                 let per_draw_dyn = &block.binding_per_draw_dynamic[k];
                 if !per_draw_dyn.is_empty() {
-                    write_dynamic_list(
-                        program,
-                        plan,
-                        layout,
-                        per_draw_dyn,
-                        values,
-                        true,
-                        cam,
-                        &mut out,
-                    );
+                    write_dynamic_list(program, plan, layout, per_draw_dyn, values, true, cam, out);
                     if templated_mask & bit != 0 && cb_present_mask & bit != 0 {
                         templated_cb_dirty |= bit;
                     }
@@ -4313,8 +4302,7 @@ fn push_program_uniforms_with_hints(
                     };
                     if shared_mask & bit == 0 {
                         let local = layout.uniform_local_offset[i as usize] as usize;
-                        let mut out =
-                            sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
+                        let out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                         write_uniform_at(
                             program,
                             plan,
@@ -4324,7 +4312,7 @@ fn push_program_uniforms_with_hints(
                             i as usize,
                             local,
                             values,
-                            &mut out,
+                            out,
                         );
                         return bit;
                     }
@@ -4362,8 +4350,8 @@ fn push_program_uniforms_with_hints(
                     {
                         continue;
                     }
-                    let mut out = sink.binding_mut(offsets[k], bp.size as usize);
-                    write_binding_blocks(program, &layout.block_names, bp, values, &mut out);
+                    let out = sink.binding_mut(offsets[k], bp.size as usize);
+                    write_binding_blocks(program, &layout.block_names, bp, values, out);
                 }
             }
             if !caches.override_scratch.is_empty() {
@@ -4382,8 +4370,7 @@ fn push_program_uniforms_with_hints(
                         }
                         let u = &program.uniforms[i];
                         let local = layout.uniform_local_offset[i] as usize;
-                        let mut out =
-                            sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
+                        let out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                         let value = &values.overrides[idx as usize].1;
                         let direct = match (plan[i], value) {
                             (Source::Named, PropertyValue::Float(f)) => {
@@ -4418,7 +4405,7 @@ fn push_program_uniforms_with_hints(
                             _ => None,
                         };
                         if let Some(val) = direct {
-                            write_value_at(u, local, &val, &mut out);
+                            write_value_at(u, local, &val, out);
                         } else {
                             write_uniform_at(
                                 program,
@@ -4429,7 +4416,7 @@ fn push_program_uniforms_with_hints(
                                 i,
                                 local,
                                 values,
-                                &mut out,
+                                out,
                             );
                         }
                     }
@@ -4440,7 +4427,7 @@ fn push_program_uniforms_with_hints(
                             let k = layout.uniform_binding[i] as usize;
                             if shared_mask & (1 << k) == 0 {
                                 let local = layout.uniform_local_offset[i] as usize;
-                                let mut out =
+                                let out =
                                     sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                                 write_uniform_at(
                                     program,
@@ -4451,7 +4438,7 @@ fn push_program_uniforms_with_hints(
                                     i,
                                     local,
                                     values,
-                                    &mut out,
+                                    out,
                                 );
                             }
                         }
@@ -4475,7 +4462,7 @@ fn push_program_uniforms_with_hints(
                     continue;
                 }
                 let local = layout.uniform_local_offset[i] as usize;
-                let mut out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
+                let out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                 write_uniform_at(
                     program,
                     plan,
@@ -4485,7 +4472,7 @@ fn push_program_uniforms_with_hints(
                     i,
                     local,
                     values,
-                    &mut out,
+                    out,
                 );
             }
             if has_constant_buffers {
@@ -4493,8 +4480,8 @@ fn push_program_uniforms_with_hints(
                     if shared_mask & (1 << k) != 0 {
                         continue;
                     }
-                    let mut out = sink.binding_mut(offsets[k], bp.size as usize);
-                    write_binding_blocks(program, &layout.block_names, bp, values, &mut out);
+                    let out = sink.binding_mut(offsets[k], bp.size as usize);
+                    write_binding_blocks(program, &layout.block_names, bp, values, out);
                 }
             }
         }
