@@ -5,6 +5,7 @@
 //! - Thread-safe `UnitySendMessage` queue and `UIApplicationDelegate` lifecycle bridge
 //!   (`didFinishLaunchingWithOptions`, `didBecomeActive`, `willResignActive`, `openURL`,
 //!   `continueUserActivity`)
+pub mod managed;
 pub mod manifest;
 pub mod messages;
 #[cfg(target_os = "ios")]
@@ -16,12 +17,14 @@ pub mod renderer;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 pub(crate) fn ios_log_info(msg: &str) {
     #[cfg(target_os = "ios")]
     {
         use std::io::Write;
         let _ = writeln!(std::io::stderr(), "[Unbound] {msg}");
+        managed::emit_native_log(3, &format!("[Unbound] {msg}"));
     }
     #[cfg(not(target_os = "ios"))]
     tracing::info!("{msg}");
@@ -32,6 +35,7 @@ pub(crate) fn ios_log_error(msg: &str) {
     {
         use std::io::Write;
         let _ = writeln!(std::io::stderr(), "[Unbound][ERROR] {msg}");
+        managed::emit_native_log(0, &format!("[Unbound][ERROR] {msg}"));
     }
     #[cfg(not(target_os = "ios"))]
     tracing::error!("{msg}");
@@ -43,6 +47,7 @@ struct IosEngineState {
     renderer: Option<renderer::IosMetalRenderer>,
     paused: bool,
     frame_count: u64,
+    last_frame_at: Option<Instant>,
     initialized: bool,
 }
 
@@ -54,6 +59,7 @@ impl Default for IosEngineState {
             renderer: None,
             paused: false,
             frame_count: 0,
+            last_frame_at: None,
             initialized: false,
         }
     }
@@ -164,13 +170,37 @@ pub extern "C" fn unbound_ios_resize(width: u32, height: u32) {
 }
 
 /// Renders one frame on the `CADisplayLink` tick, draining queued `UnitySendMessage` items,
-/// lifecycle events, and native rendering plugin events. Returns `0` on success.
+/// lifecycle events, ticking the AOT managed player loop, and running native rendering plugins.
+/// Returns `0` on success.
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_ios_render_frame() -> i32 {
     let dispatched = messages::dispatch_pending_unity_messages();
     for ev in messages::drain_lifecycle_events() {
         ios_log_info(&format!("lifecycle {ev:?}"));
+        let (code, payload) = ev.to_code_and_payload();
+        managed::dispatch_lifecycle(code, payload);
     }
+
+    let (paused, delta_time) = {
+        let mut state = engine()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        let dt = state
+            .last_frame_at
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(1.0 / 240.0, 0.25);
+        state.last_frame_at = Some(now);
+        (state.paused, dt)
+    };
+    if paused {
+        return 0;
+    }
+
+    // Tick the NativeAOT managed runtime outside the engine lock so scripts can safely call back
+    // into UnitySendMessage / GL.IssuePluginEvent / native plugins without deadlocking.
+    let _ = managed::tick_managed(delta_time);
 
     let mut state = engine()
         .lock()
@@ -222,9 +252,10 @@ pub extern "C" fn unbound_ios_resume() {
     }
 }
 
-/// Shuts down plugins and releases Metal resources (`applicationWillTerminate`).
+/// Shuts down managed runtime, plugins, and Metal resources (`applicationWillTerminate`).
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_ios_shutdown() {
+    managed::shutdown_managed();
     plugins::shutdown_plugins();
     let mut state = engine()
         .lock()
@@ -327,4 +358,116 @@ pub extern "C" fn unbound_ios_issue_plugin_event_and_data(
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_ios_set_message_callback(sink: Option<messages::MessageCallback>) {
     messages::set_message_sink(sink);
+}
+
+/// Registers an iOS `os_log`/`NSLog` sink for native & C# `Debug.Log` output.
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_set_native_log_sink(sink: Option<managed::NativeLogSinkFn>) {
+    managed::set_native_log_sink(sink);
+}
+
+/// Registers the NativeAOT managed runtime entry points (`Unbound.IosHost`).
+///
+/// # Safety
+/// `hooks`, if non-null, must point to a valid `IosManagedHooks` struct.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_register_managed_hooks(
+    hooks: *const managed::IosManagedHooks,
+) {
+    if !hooks.is_null() {
+        managed::register_hooks(unsafe { *hooks });
+    }
+}
+
+/// Boots the NativeAOT managed runtime, loading the packed scene and running `Awake`/`OnEnable`.
+///
+/// # Safety
+/// Non-null string pointers must be valid NUL-terminated UTF-8 strings and `metrics` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_boot_managed(
+    data_dir: *const c_char,
+    docs_dir: *const c_char,
+    cache_dir: *const c_char,
+    metrics: *const managed::IosDeviceMetrics,
+) -> i32 {
+    let rc = unsafe { managed::boot_managed(data_dir, docs_dir, cache_dir, metrics) };
+    if rc == 0 && managed::is_booted() {
+        ios_log_info("NativeAOT managed runtime booted and initial scene activated");
+    } else if rc != 0 {
+        ios_log_error(&format!("NativeAOT managed runtime boot failed (rc={rc})"));
+    }
+    rc
+}
+
+/// Updates live iOS display metrics (`Screen.width/height/dpi/safeArea/orientation`, low-power).
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_update_display_metrics(
+    width: i32,
+    height: i32,
+    dpi: f32,
+    safe_x: f32,
+    safe_y: f32,
+    safe_w: f32,
+    safe_h: f32,
+    orientation: i32,
+    low_power_mode: i32,
+) {
+    managed::update_display_metrics(
+        width,
+        height,
+        dpi,
+        safe_x,
+        safe_y,
+        safe_w,
+        safe_h,
+        orientation,
+        low_power_mode,
+    );
+}
+
+/// Updates the active iOS touch snapshot from `UnityMetalView`.
+///
+/// # Safety
+/// When `count > 0`, `touches` must point to `count` valid `IosTouchPoint` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_set_touches(
+    touches: *const managed::IosTouchPoint,
+    count: i32,
+) {
+    if touches.is_null() || count <= 0 {
+        managed::set_touches(&[]);
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(touches, count as usize) };
+    managed::set_touches(slice);
+}
+
+/// Receives C# `Debug.Log` / `LogWarning` / `LogError` / `LogException` lines via `__Internal` P/Invoke
+/// and routes them to `os_log`/`NSLog` and `stderr`.
+///
+/// # Safety
+/// When `length > 0`, `utf8` must point to `length` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_managed_log(level: i32, utf8: *const u8, length: i32) {
+    if utf8.is_null() || length <= 0 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(utf8, length as usize) };
+    let text = String::from_utf8_lossy(bytes);
+    let tag = match level {
+        0 => "ERROR",
+        1 => "ASSERT",
+        2 => "WARN",
+        4 => "EXCEPTION",
+        _ => "LOG",
+    };
+    let formatted = format!("[Unbound][C#][{tag}] {text}");
+    #[cfg(target_os = "ios")]
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{formatted}");
+        managed::emit_native_log(level, &formatted);
+    }
+    #[cfg(not(target_os = "ios"))]
+    tracing::info!("{formatted}");
 }

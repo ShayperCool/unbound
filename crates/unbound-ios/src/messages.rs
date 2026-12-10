@@ -58,6 +58,22 @@ impl IosLifecycleEvent {
             _ => None,
         }
     }
+
+    pub fn to_code_and_payload(&self) -> (i32, Option<&str>) {
+        match self {
+            Self::DidFinishLaunching => (lifecycle_code::DID_FINISH_LAUNCHING, None),
+            Self::DidBecomeActive => (lifecycle_code::DID_BECOME_ACTIVE, None),
+            Self::WillResignActive => (lifecycle_code::WILL_RESIGN_ACTIVE, None),
+            Self::DidEnterBackground => (lifecycle_code::DID_ENTER_BACKGROUND, None),
+            Self::WillEnterForeground => (lifecycle_code::WILL_ENTER_FOREGROUND, None),
+            Self::WillTerminate => (lifecycle_code::WILL_TERMINATE, None),
+            Self::OpenUrl(url) => (lifecycle_code::OPEN_URL, Some(url.as_str())),
+            Self::ContinueUserActivity(url) => {
+                (lifecycle_code::CONTINUE_USER_ACTIVITY, Some(url.as_str()))
+            }
+            Self::MemoryWarning => (lifecycle_code::MEMORY_WARNING, None),
+        }
+    }
 }
 
 static MESSAGE_QUEUE: OnceLock<Mutex<VecDeque<UnityMessage>>> = OnceLock::new();
@@ -137,6 +153,7 @@ pub fn dispatch_pending_unity_messages() -> usize {
             "[UnitySendMessage] {}.{}({})",
             msg.game_object, msg.method, msg.message
         ));
+        let _ = crate::managed::dispatch_send_message(&msg.game_object, &msg.method, &msg.message);
         if let Some(callback) = sink
             && let (Ok(c_obj), Ok(c_method), Ok(c_msg)) = (
                 CString::new(msg.game_object),
