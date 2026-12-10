@@ -24,7 +24,7 @@ Key guarantees:
 - **Connection survives Play mode & domain reloads**: the MCP server lives in Rust (`crates/unbound-mcp`), outside CoreCLR. Entering/exiting Play mode, recompiling C# scripts, and performing in-process collectible `AssemblyLoadContext` domain reloads never drop `--mcp-stdio` or `--mcp-http` connections.
 - **Strict stdout purity in `--mcp-stdio`**: before the project, GPU, or CoreCLR start, OS file descriptor `1` is duplicated into a private handle for MCP responses and `fd 1` is redirected to `stderr`. Tracing, CoreCLR `Console.WriteLine`, and native plugins cannot corrupt JSON-RPC frames.
 - **Ordered, race-free execution**: mutating and scene commands execute sequentially on the engine's main frame loop. `session_status`, `console_read`, and `console_clear` answer immediately from Rust state—even during `Starting`, `EnteringPlay`, `ExitingPlay`, `Compiling`, or `ReloadingDomain`.
-- **Zero project pollution**: Play-mode scene snapshots and domain-reload snapshots are stored strictly under `<project>/LibraryUnbound/EditSession/` (or `--project-data`), never inside `Assets/`, `Packages/`, `ProjectSettings/`, or `Library/`.
+- **Zero project pollution**: Play-mode scene snapshots and domain-reload snapshots are stored strictly under `<project>/Library/Unbound/EditSession/` (or `--project-data`), never touching `Assets/`, `Packages/`, `ProjectSettings/`, or Unity's own `Library/` files.
 - **Generation-checked object handles**: scene GameObject and Component handles carry the session generation (`go:<gen>:<id>`, `comp:<gen>:<id>`). Handles from destroyed objects, closed scenes, previous Play sessions, or pre-domain-reload phases return a structured `stale_object_handle` error rather than mutating the wrong object.
 
 ## CLI Usage
@@ -55,7 +55,7 @@ unbound edit -p <project> --scene Assets/Scenes/Main.unity --size 1280x720 --fix
 | `--mcp-http [ADDR:PORT]` | Serve Streamable HTTP MCP JSON-RPC (default `127.0.0.1:7842`; supports `127.0.0.1:0`) |
 | `--watch` / `--no-watch` | Auto-recompile scripts and refresh assets on disk changes (default: on) |
 | `--fixed-fps <FPS>` | Fixed frame delta (`1/FPS`) for deterministic Play-mode stepping |
-| `--project-data <DIR>` | Override `<project>/LibraryUnbound` location |
+| `--project-data <DIR>` | Override `<project>/Library/Unbound` location |
 | `--player-prefs <FILE>` / `--persistent-data-path <DIR>` | Isolate runtime saves and PlayerPrefs |
 | `--force-vulkan` / `--force-glcore` / `--force-gfx-mt` | Graphics device and threading overrides |
 
@@ -99,7 +99,7 @@ All main-thread tools also accept optional `wait` (boolean, default `true`) and 
 ### Session & Play Mode
 - `session_status` — Phase (`starting`, `edit`, `entering_play`, `play`, `paused`, `exiting_play`, `compiling`, `reloading_domain`, `shutting_down`), compile diagnostics summary, console counts, open scenes, undo/redo availability, editor camera state.
 - `session_close` — Safe exit policy: refuses with a list of dirty scenes unless `save: true` or `discard: true` is passed.
-- `play_enter` — Snapshots all open scenes (including unsaved edits and `isDirty` flags) into private `LibraryUnbound/EditSession/PlaySnapshots/`, honors `EditorSettings.enterPlayModeOptions` (with optional `disableDomainReload` / `disableSceneReload` overrides), and enters Play mode.
+- `play_enter` — Snapshots all open scenes (including unsaved edits and `isDirty` flags) into private `Library/Unbound/EditSession/PlaySnapshots/`, honors `EditorSettings.enterPlayModeOptions` (with optional `disableDomainReload` / `disableSceneReload` overrides), and enters Play mode.
 - `play_stop` — Destroys runtime objects and restores every pre-Play scene with its exact unsaved edits and `isDirty` state.
 - `play_pause`, `play_resume`, `play_step` (`frames`)
 
