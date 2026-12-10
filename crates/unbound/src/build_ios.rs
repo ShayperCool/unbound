@@ -1832,15 +1832,288 @@ fn find_unbound_repo_root() -> Result<PathBuf> {
 // Scene Packing, Script Compilation, and Build Callbacks
 // =============================================================================
 
+/// Parsed `<assembly>` rule from one or more Unity `link.xml` files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnityLinkAssemblyRule {
+    pub preserve_all: bool,
+    /// `type_fullname` -> preserve mode (`"all"`, `"fields"`, `"methods"`, `"nothing"`).
+    pub types: BTreeMap<String, String>,
+}
+
+/// Aggregated Unity `link.xml` preservation rules scanned from `Assets/` and `Packages/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnityLinkRules {
+    /// Keyed by lowercase simple assembly name (version/culture/token stripped).
+    pub assemblies: BTreeMap<String, UnityLinkAssemblyRule>,
+    pub source_files: Vec<PathBuf>,
+}
+
+fn normalize_link_assembly_name(raw: &str) -> String {
+    let simple = raw.split(',').next().unwrap_or(raw).trim();
+    simple
+        .strip_suffix(".dll")
+        .or_else(|| simple.strip_suffix(".DLL"))
+        .unwrap_or(simple)
+        .trim()
+        .to_string()
+}
+
+fn normalize_link_preserve_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("nothing") => "nothing",
+        Some("fields") => "fields",
+        Some("methods") => "methods",
+        _ => "all",
+    }
+}
+
+fn merge_preserve_mode(existing: Option<&str>, incoming: &'static str) -> String {
+    match (existing, incoming) {
+        (Some("all"), _) | (_, "all") => "all".to_string(),
+        (Some("fields"), "methods") | (Some("methods"), "fields") => "all".to_string(),
+        (Some("nothing"), other) => other.to_string(),
+        (Some(cur), "nothing") => cur.to_string(),
+        (Some(cur), _) => cur.to_string(),
+        (None, inc) => inc.to_string(),
+    }
+}
+
+/// Parses one Unity `link.xml` document into `out`.
+pub fn parse_unity_link_xml_into(xml: &str, out: &mut UnityLinkRules) {
+    let clean = strip_xml_comments(xml);
+    for asm_el in extract_xml_elements(&clean, "assembly") {
+        let header = opening_tag_slice(&asm_el);
+        let Some(raw_name) = extract_xml_attr(header, "fullname") else {
+            continue;
+        };
+        let simple_name = normalize_link_assembly_name(&raw_name);
+        if simple_name.is_empty() {
+            continue;
+        }
+        let key = simple_name.to_ascii_lowercase();
+        let asm_preserve_attr = extract_xml_attr(header, "preserve");
+        let type_els = extract_xml_elements(&asm_el, "type");
+        let ns_els = extract_xml_elements(&asm_el, "namespace");
+
+        let rule = out.assemblies.entry(key).or_default();
+        if let Some(ref p) = asm_preserve_attr {
+            let mode = normalize_link_preserve_mode(Some(p));
+            if mode == "all" {
+                rule.preserve_all = true;
+            }
+        } else if type_els.is_empty() && ns_els.is_empty() {
+            // Self-closing `<assembly fullname="Foo" />` without children preserves the assembly.
+            rule.preserve_all = true;
+        }
+
+        for type_el in type_els {
+            let th = opening_tag_slice(&type_el);
+            let Some(ty_name) = extract_xml_attr(th, "fullname")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let mode = normalize_link_preserve_mode(extract_xml_attr(th, "preserve").as_deref());
+            let merged = merge_preserve_mode(rule.types.get(&ty_name).map(String::as_str), mode);
+            rule.types.insert(ty_name, merged);
+        }
+
+        for ns_el in ns_els {
+            let nh = opening_tag_slice(&ns_el);
+            let Some(ns_name) = extract_xml_attr(nh, "fullname")
+                .map(|s| s.trim().trim_end_matches('.').to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let mode = normalize_link_preserve_mode(extract_xml_attr(nh, "preserve").as_deref());
+            if mode == "nothing" {
+                continue;
+            }
+            let wildcard = format!("{ns_name}.*");
+            let merged = merge_preserve_mode(rule.types.get(&wildcard).map(String::as_str), mode);
+            rule.types.insert(wildcard, merged);
+        }
+    }
+}
+
+/// Scans `Assets/` and resolved UPM packages for Unity `link.xml` files (excluding `Editor/`,
+/// `Tests/`, and hidden directories).
+pub fn scan_unity_link_xml(
+    project_root: &Path,
+    packages: &[unbound_project::packages::Package],
+) -> Result<UnityLinkRules> {
+    let mut rules = UnityLinkRules::default();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    let mut scan_root = |root: &Path| {
+        if !root.is_dir() {
+            return;
+        }
+        for entry in WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                if e.file_type().is_dir()
+                    && (name.starts_with('.')
+                        || name.ends_with('~')
+                        || name.eq_ignore_ascii_case("Editor")
+                        || name.eq_ignore_ascii_case("Tests")
+                        || name.eq_ignore_ascii_case("Test"))
+                {
+                    return false;
+                }
+                true
+            })
+            .filter_map(|e| e.ok())
+        {
+            if entry.file_type().is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("link.xml"))
+            {
+                candidates.push(entry.into_path());
+            }
+        }
+    };
+
+    scan_root(&project_root.join("Assets"));
+    let mut visited_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    for pkg in packages {
+        if visited_roots.insert(pkg.root.clone()) {
+            scan_root(&pkg.root);
+        }
+    }
+    let packages_dir = project_root.join("Packages");
+    if packages_dir.is_dir() {
+        for entry in fs::read_dir(&packages_dir).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_dir() && visited_roots.insert(p.clone()) {
+                scan_root(&p);
+            }
+        }
+    }
+
+    candidates.sort();
+    candidates.dedup();
+    for path in candidates {
+        if let Ok(xml) = fs::read_to_string(&path) {
+            parse_unity_link_xml_into(&xml, &mut rules);
+            rules.source_files.push(path);
+        }
+    }
+    Ok(rules)
+}
+
+/// Converts aggregated Unity `link.xml` rules into a .NET NativeAOT `<TrimmerRootDescriptor>`
+/// XML document, filtering to assemblies present in `available_assemblies` (lowercase -> canonical
+/// simple assembly name) so platform-excluded or legacy BCL assemblies never break ILC.
+pub fn generate_nativeaot_trim_descriptor(
+    rules: &UnityLinkRules,
+    available_assemblies: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut xml = String::from("<linker>\n");
+    let mut emitted_assemblies = 0usize;
+
+    for (lower_asm, rule) in &rules.assemblies {
+        let Some(canonical_asm) = available_assemblies.get(lower_asm) else {
+            continue;
+        };
+        if !rule.preserve_all && rule.types.is_empty() {
+            continue;
+        }
+        xml.push_str(&format!(
+            "  <assembly fullname=\"{}\">\n",
+            xml_escape(canonical_asm)
+        ));
+        if rule.preserve_all {
+            xml.push_str("    <type fullname=\"*\" preserve=\"all\" />\n");
+        } else {
+            for (ty, mode) in &rule.types {
+                xml.push_str(&format!(
+                    "    <type fullname=\"{}\" preserve=\"{}\" />\n",
+                    xml_escape(ty),
+                    xml_escape(mode)
+                ));
+            }
+        }
+        xml.push_str("  </assembly>\n");
+        emitted_assemblies += 1;
+    }
+
+    if emitted_assemblies == 0 {
+        None
+    } else {
+        xml.push_str("</linker>\n");
+        Some(xml)
+    }
+}
+
+fn extract_preserve_derived_attribute_names(source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains("PreserveAttribute") || !trimmed.contains("class ") {
+            continue;
+        }
+        let Some(after_class) = trimmed.split("class ").nth(1) else {
+            continue;
+        };
+        let Some((cls_part, base_part)) = after_class.split_once(':') else {
+            continue;
+        };
+        if !base_part
+            .split([',', '{', ' ', '\t'])
+            .any(|tok| tok == "PreserveAttribute" || tok.ends_with(".PreserveAttribute"))
+        {
+            continue;
+        }
+        let cls_name = cls_part.split(['<', ' ', '\t']).next().unwrap_or("").trim();
+        if cls_name.is_empty() {
+            continue;
+        }
+        names.push(cls_name.to_string());
+        if let Some(short) = cls_name.strip_suffix("Attribute")
+            && !short.is_empty()
+        {
+            names.push(short.to_string());
+        }
+    }
+    names
+}
+
+fn source_uses_preserve_attribute(source: &str, attr_names: &BTreeSet<String>) -> bool {
+    for attr in attr_names {
+        let bracketed = format!("[{attr}");
+        if let Some(pos) = source.find(&bracketed) {
+            let next = source.as_bytes().get(pos + bracketed.len()).copied();
+            if matches!(
+                next,
+                Some(b']' | b'(' | b',' | b' ' | b'\t' | b'\r' | b'\n') | None
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Default)]
 struct IosCompiledManaged {
     packed_paths: Vec<String>,
     dll_paths: Vec<PathBuf>,
     root_assembly_names: Vec<String>,
     /// Specific `(assembly, full_type_name)` entries to preserve in `GameTrimRoots.xml`
-    /// (scene/Resources `MonoBehaviour`s and `[RuntimeInitializeOnLoadMethod]` types) without
-    /// rooting entire third-party/package assemblies.
+    /// (scene/Resources `MonoBehaviour`s, `[RuntimeInitializeOnLoadMethod]`, and `[Preserve]`
+    /// types) without rooting entire third-party/package assemblies.
     root_types: BTreeMap<String, BTreeSet<String>>,
+    /// Aggregated Unity `link.xml` rules converted into `LinkXmlTrimRoots.xml`.
+    link_rules: UnityLinkRules,
     /// Assemblies to scan for `[RuntimeInitializeOnLoadMethod]` at runtime.
     initializer_assemblies: Vec<String>,
     facade_dir: Option<PathBuf>,
@@ -1965,6 +2238,29 @@ fn build_managed_ios_aot(
         props.push_str(&format!(
             "    <TrimmerRootDescriptor Include=\"{}\" />\n",
             xml_escape(&roots_path.to_string_lossy())
+        ));
+    }
+
+    // Convert project & UPM `link.xml` files into a NativeAOT `<TrimmerRootDescriptor>` filtered
+    // to assemblies actually linked into this iOS build.
+    let mut available_assemblies: BTreeMap<String, String> = BTreeMap::new();
+    available_assemblies.insert(
+        "unityengine.coremodule".to_string(),
+        "UnityEngine.CoreModule".to_string(),
+    );
+    for dll in &compiled.dll_paths {
+        if let Some(stem) = dll.file_stem().and_then(|s| s.to_str()) {
+            available_assemblies.insert(stem.to_ascii_lowercase(), stem.to_string());
+        }
+    }
+    if let Some(link_xml) =
+        generate_nativeaot_trim_descriptor(&compiled.link_rules, &available_assemblies)
+    {
+        let link_roots_path = aot_work_dir.join("LinkXmlTrimRoots.xml");
+        fs::write(&link_roots_path, &link_xml)?;
+        props.push_str(&format!(
+            "    <TrimmerRootDescriptor Include=\"{}\" />\n",
+            xml_escape(&link_roots_path.to_string_lossy())
         ));
     }
     props.push_str("  </ItemGroup>\n</Project>\n");
@@ -2905,63 +3201,107 @@ fn compile_ios_scripts(
     let plugins = unbound_runtime::prepare_plugins(project);
     let graph = project.script_graph_with_plugins(CompileMode::Player, "iOS", &plugins)?;
     let mut result = IosCompiledManaged::default();
+    result.link_rules = scan_unity_link_xml(&project.root, &project.packages)?;
+    if !result.link_rules.source_files.is_empty() {
+        println!(
+            "Scanned {} Unity link.xml file(s) ({} assembly rule(s)) for NativeAOT trimmer roots",
+            result.link_rules.source_files.len(),
+            result.link_rules.assemblies.len()
+        );
+    }
+
     let mut initializer_types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut preserved_types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    // Discover custom attributes derived from `UnityEngine.Scripting.PreserveAttribute` so
+    // types attributed with them are rooted under NativeAOT just like UnityLinker does.
+    let mut preserve_attr_names: BTreeSet<String> = [
+        "Preserve".to_string(),
+        "PreserveAttribute".to_string(),
+        "UnityEngine.Scripting.Preserve".to_string(),
+        "UnityEngine.Scripting.PreserveAttribute".to_string(),
+    ]
+    .into_iter()
+    .collect();
+    let mut source_cache: Vec<(usize, usize, Option<String>)> = Vec::new();
+    for (ai, asm) in graph.assemblies.iter().enumerate() {
+        for (si, src) in asm.sources.iter().enumerate() {
+            let text = fs::read_to_string(&src.file).ok();
+            if let Some(ref t) = text
+                && t.contains("PreserveAttribute")
+            {
+                for derived in extract_preserve_derived_attribute_names(t) {
+                    preserve_attr_names.insert(derived);
+                }
+            }
+            source_cache.push((ai, si, text));
+        }
+    }
 
     // Build script GUID -> (assembly, namespace, class_name, execution_order) table from sources + .meta.
-    for asm in &graph.assemblies {
-        for src in &asm.sources {
-            let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
-            let Ok(meta_text) = fs::read_to_string(&meta_path) else {
-                continue;
+    for (ai, si, source_text) in source_cache {
+        let asm = &graph.assemblies[ai];
+        let src = &asm.sources[si];
+        let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
+        let Ok(meta_text) = fs::read_to_string(&meta_path) else {
+            continue;
+        };
+        let Ok(meta_val) = unbound_yaml::parse_value(&meta_text) else {
+            continue;
+        };
+        let Some(guid) = meta_val
+            .get("guid")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let execution_order = meta_val
+            .get("MonoImporter")
+            .and_then(|m| m.get("executionOrder"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let stem = src.file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let (namespace, class_name) = source_text
+            .as_deref()
+            .and_then(|text| unbound_project::script_class::script_class(text, stem))
+            .unwrap_or_else(|| (String::new(), stem.to_string()));
+        if !class_name.is_empty() {
+            let full_name = if namespace.is_empty() {
+                class_name.clone()
+            } else {
+                format!("{namespace}.{class_name}")
             };
-            let Ok(meta_val) = unbound_yaml::parse_value(&meta_text) else {
-                continue;
-            };
-            let Some(guid) = meta_val
-                .get("guid")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let execution_order = meta_val
-                .get("MonoImporter")
-                .and_then(|m| m.get("executionOrder"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0) as i32;
-            let stem = src.file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let source_text = fs::read_to_string(&src.file).ok();
-            let (namespace, class_name) = source_text
-                .as_deref()
-                .and_then(|text| unbound_project::script_class::script_class(text, stem))
-                .unwrap_or_else(|| (String::new(), stem.to_string()));
-            if !class_name.is_empty() {
+            if !is_test_or_editor_assembly(&asm.name) {
                 if source_text
                     .as_deref()
                     .is_some_and(|t| t.contains("RuntimeInitializeOnLoadMethod"))
-                    && !is_test_or_editor_assembly(&asm.name)
                 {
-                    let full_name = if namespace.is_empty() {
-                        class_name.clone()
-                    } else {
-                        format!("{namespace}.{class_name}")
-                    };
                     initializer_types
+                        .entry(asm.name.clone())
+                        .or_default()
+                        .insert(full_name.clone());
+                }
+                if source_text
+                    .as_deref()
+                    .is_some_and(|t| source_uses_preserve_attribute(t, &preserve_attr_names))
+                {
+                    preserved_types
                         .entry(asm.name.clone())
                         .or_default()
                         .insert(full_name);
                 }
-                result.script_map.insert(
-                    guid.to_ascii_lowercase(),
-                    IosScriptEntry {
-                        assembly: asm.name.clone(),
-                        namespace,
-                        class_name,
-                        execution_order,
-                    },
-                );
             }
+            result.script_map.insert(
+                guid.to_ascii_lowercase(),
+                IosScriptEntry {
+                    assembly: asm.name.clone(),
+                    namespace,
+                    class_name,
+                    execution_order,
+                },
+            );
         }
     }
 
@@ -3100,6 +3440,13 @@ fn compile_ios_scripts(
                 if !result.root_assembly_names.contains(&asm_name) {
                     result.root_types.entry(asm_name).or_default().extend(types);
                 }
+            }
+        }
+        for (asm_name, types) in preserved_types {
+            if compiled_set.contains(asm_name.as_str())
+                && !result.root_assembly_names.contains(&asm_name)
+            {
+                result.root_types.entry(asm_name).or_default().extend(types);
             }
         }
         if result.root_assembly_names.is_empty() && result.root_types.is_empty() {
@@ -5574,6 +5921,100 @@ SpriteRenderer:
         assert!(is_test_or_editor_assembly("nunit.framework"));
         assert!(is_test_or_editor_assembly("Example.Editor"));
         assert!(!is_test_or_editor_assembly("Assembly-CSharp"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unity_link_xml_parses_and_converts_to_nativeaot_trim_descriptor() {
+        let dir = std::env::temp_dir().join(format!("unbound-ios-linkxml-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Runtime")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Editor")).unwrap();
+        let pkg_root = dir.join("Library/PackageCache/com.example.di@1.0.0");
+        fs::create_dir_all(pkg_root.join("Runtime")).unwrap();
+
+        fs::write(
+            dir.join("Assets/link.xml"),
+            r#"<linker>
+  <!-- Strip comments and normalize Version=... suffixes -->
+  <assembly fullname="Example.Runtime, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null">
+    <type fullname="Example.Runtime.Bootstrap" preserve="all" />
+    <namespace fullname="Example.Runtime.Models" preserve="fields" />
+  </assembly>
+  <assembly fullname="Example.FullKeep" preserve="all" />
+  <assembly fullname="Missing.WinRT.Assembly" preserve="all" />
+  <assembly fullname="mscorlib">
+    <namespace fullname="System.Globalization" preserve="all" />
+  </assembly>
+</linker>"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Editor/link.xml"),
+            r#"<linker><assembly fullname="Ignored.EditorOnly" preserve="all" /></linker>"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("Runtime/link.xml"),
+            r#"<linker>
+  <assembly fullname="example.di">
+    <type fullname="Example.DI.Container" preserve="all" />
+    <type fullname="Example.DI.Factory*" preserve="methods" />
+  </assembly>
+</linker>"#,
+        )
+        .unwrap();
+
+        let pkg = unbound_project::packages::Package {
+            name: "com.example.di".into(),
+            version: "1.0.0".into(),
+            source: unbound_project::packages::PackageSource::Registry,
+            root: pkg_root,
+            testable: false,
+        };
+
+        let rules = scan_unity_link_xml(&dir, std::slice::from_ref(&pkg)).unwrap();
+        assert_eq!(rules.source_files.len(), 2);
+        assert!(!rules.assemblies.contains_key("ignored.editoronly"));
+        assert!(rules.assemblies["example.fullkeep"].preserve_all);
+        assert_eq!(
+            rules.assemblies["example.runtime"]
+                .types
+                .get("Example.Runtime.Models.*")
+                .map(String::as_str),
+            Some("fields")
+        );
+
+        let mut available = BTreeMap::new();
+        available.insert("example.runtime".into(), "Example.Runtime".into());
+        available.insert("example.fullkeep".into(), "Example.FullKeep".into());
+        available.insert("example.di".into(), "Example.DI".into());
+
+        let xml = generate_nativeaot_trim_descriptor(&rules, &available).unwrap();
+        assert!(xml.contains(r#"<assembly fullname="Example.DI">"#));
+        assert!(xml.contains(r#"<type fullname="Example.DI.Container" preserve="all" />"#));
+        assert!(xml.contains(r#"<type fullname="Example.DI.Factory*" preserve="methods" />"#));
+        assert!(xml.contains(r#"<assembly fullname="Example.FullKeep">"#));
+        assert!(xml.contains(r#"<type fullname="*" preserve="all" />"#));
+        assert!(xml.contains(r#"<type fullname="Example.Runtime.Models.*" preserve="fields" />"#));
+        assert!(!xml.contains("Missing.WinRT.Assembly"));
+        assert!(!xml.contains("mscorlib"));
+
+        let derived = extract_preserve_derived_attribute_names(
+            "public sealed class ServiceAttribute : PreserveAttribute {}",
+        );
+        assert!(derived.contains(&"Service".to_string()));
+        assert!(derived.contains(&"ServiceAttribute".to_string()));
+        let attrs: BTreeSet<String> = derived.into_iter().collect();
+        assert!(source_uses_preserve_attribute(
+            "[Service(typeof(IFoo))]\npublic class Foo {}",
+            &attrs
+        ));
+        assert!(!source_uses_preserve_attribute(
+            "public class ServiceHelper {}",
+            &attrs
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
