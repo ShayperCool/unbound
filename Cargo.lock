@@ -4823,6 +4823,7 @@ dependencies = [
  "ndk",
  "serde",
  "serde_json",
+ "symphonia",
  "texture2ddecoder",
  "tracing",
  "unbound-bundle",
@@ -4919,9 +4920,11 @@ name = "unbound-bundle"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "cc",
  "crc32fast",
  "lz4_flex",
  "lzma-rs",
+ "serde_json",
  "texture2ddecoder",
  "unbound-yaml",
 ]
