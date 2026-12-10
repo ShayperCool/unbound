@@ -762,7 +762,9 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "farClip": { "type": "number", "exclusiveMinimum": 0 },
                 "backgroundColor": color_schema(),
                 "showGrid": { "type": "boolean" },
-                "showGizmos": { "type": "boolean" }
+                "showGizmos": { "type": "boolean" },
+                "tool": { "type": "string", "enum": ["view", "move", "rotate", "scale"] },
+                "pivotSpace": { "type": "string", "enum": ["local", "global"] }
             }),
             &[],
         ),
@@ -774,6 +776,38 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "point": vec3_schema(),
                 "distance": { "type": "number", "exclusiveMinimum": 0 },
                 "eulerAngles": vec3_schema()
+            }),
+            &[],
+        ),
+        main_tool(
+            "editor_selection_get",
+            "Returns the currently selected GameObject handles and active selection in the Edit viewport.",
+            json!({}),
+            &[],
+        ),
+        main_tool(
+            "editor_selection_set",
+            "Sets or clears the active Edit-viewport GameObject selection (shared live with the interactive viewport).",
+            json!({
+                "id": { "type": "string", "description": "Single GameObject handle to select." },
+                "ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "List of GameObject handles to select."
+                },
+                "activeId": { "type": "string", "description": "Optional GameObject handle to mark as activeGameObject." },
+                "clear": { "type": "boolean", "default": false, "description": "Clears the selection when true." }
+            }),
+            &[],
+        ),
+        main_tool(
+            "editor_tool_set",
+            "Sets the active Edit-viewport transform tool ('view', 'move', 'rotate', 'scale'), pivot orientation ('local', 'global'), and grid/gizmo visibility.",
+            json!({
+                "tool": { "type": "string", "enum": ["view", "move", "rotate", "scale"] },
+                "pivotSpace": { "type": "string", "enum": ["local", "global"] },
+                "showGrid": { "type": "boolean" },
+                "showGizmos": { "type": "boolean" }
             }),
             &[],
         ),
@@ -952,9 +986,9 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn tool_catalog_has_72_unique_valid_schemas() {
+    fn tool_catalog_has_75_unique_valid_schemas() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 72, "expected 72 MCP tools");
+        assert_eq!(tools.len(), 75, "expected 75 MCP tools");
 
         let mut seen = HashSet::new();
         for tool in tools {

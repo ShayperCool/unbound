@@ -1,0 +1,355 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using System.Text.Json;
+using Unbound.Runtime;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using Xunit;
+using Object = UnityEngine.Object;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Frames")]
+    public sealed class EditViewportTests
+    {
+        static JsonDocument Exec(string tool, object arguments = null)
+        {
+            var payload = JsonSerializer.Serialize(new { tool, arguments = arguments ?? new { } });
+            var raw = EditMcpBridge.Execute(Encoding.UTF8.GetBytes(payload));
+            return JsonDocument.Parse(raw);
+        }
+
+        [Fact]
+        public void RaycastTriangleAndExactReadableMeshPickingHandleHollowAndDegenerateGeometry()
+        {
+            // Degenerate zero-area triangle and NaN rays must safely return false.
+            var ray = new Ray(new Vector3(0f, 0f, -5f), Vector3.forward);
+            Assert.False(EditModeView.RaycastTriangle(ray, Vector3.zero, Vector3.zero, Vector3.right, out _));
+            Assert.False(EditModeView.RaycastTriangle(new Ray(new Vector3(float.NaN, 0f, -5f), Vector3.forward),
+                new Vector3(-1f, -1f, 0f), new Vector3(1f, -1f, 0f), new Vector3(0f, 1f, 0f), out _));
+
+            // L-shaped readable mesh: bottom-left triangle occupies x in [-1, 0], y in [-1, 1];
+            // top-right quadrant (0.7, 0.7, 0) is inside the AABB but outside every triangle!
+            var mesh = new Mesh();
+            mesh.vertices = new[]
+            {
+                new Vector3(-1f, -1f, 0f),
+                new Vector3(0f, -1f, 0f),
+                new Vector3(-1f, 1f, 0f),
+                new Vector3(1f, -1f, 0f),
+                new Vector3(1f, -0.5f, 0f),
+                new Vector3(0f, -0.5f, 0f),
+            };
+            mesh.triangles = new[] { 0, 1, 2, 1, 3, 4, 1, 4, 5 };
+            mesh.RecalculateBounds();
+
+            try
+            {
+                // Hit on solid triangle.
+                Assert.True(EditModeView.TryRaycastMeshLocal(new Ray(new Vector3(-0.7f, -0.5f, -3f), Vector3.forward), mesh, out float hitT));
+                Assert.Equal(3f, hitT, 3);
+
+                // Miss in empty corner of the AABB.
+                Assert.True(mesh.bounds.IntersectRay(new Ray(new Vector3(0.7f, 0.7f, -3f), Vector3.forward)));
+                Assert.False(EditModeView.TryRaycastMeshLocal(new Ray(new Vector3(0.7f, 0.7f, -3f), Vector3.forward), mesh, out _));
+            }
+            finally
+            {
+                Object.DestroyImmediate(mesh);
+            }
+        }
+
+        [Fact]
+        public void PickAndSelectCyclesOverlappingHitsTogglesMultiSelectAndClearsOnEmpty()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            try
+            {
+                using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                Screen.Update(800, 600);
+                var cam = EditModeView.EnsureCamera();
+                cam.orthographic = false;
+                cam.fieldOfView = 60f;
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+                cam.transform.rotation = Quaternion.identity;
+                EditModeView.SyncFromCameraTransform();
+
+                var front = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                front.name = "FrontCube";
+                front.transform.position = new Vector3(0f, 0f, 0f);
+
+                var back = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                back.name = "BackCube";
+                back.transform.position = new Vector3(0f, 0f, 4f);
+
+                var sideColliderOnly = new GameObject("TriggerVolume");
+                sideColliderOnly.AddComponent<BoxCollider>();
+                sideColliderOnly.transform.position = new Vector3(3.5f, 0f, 0f);
+
+                // PickAll returns front before back.
+                var centerHits = new List<EditModeView.PickHit>();
+                var centerRay = cam.ScreenPointToRay(new Vector3(400f, 300f, 0f));
+                int count = EditModeView.PickAll(centerRay, centerHits);
+                Assert.True(count == 2,
+                    $"Expected 2 hits for ray {centerRay.origin}->{centerRay.direction}, got {count}: " +
+                    string.Join(", ", centerHits.ConvertAll(h => $"{h.GameObject?.name}@{h.Distance:F2}(exact={h.ExactMeshHit})")));
+                Assert.Same(front, centerHits[0].GameObject);
+                Assert.Same(back, centerHits[1].GameObject);
+                Assert.True(centerHits[0].ExactMeshHit);
+
+                // First click selects front; second click at same pixel cycles to back; third wraps to front.
+                var first = EditModeView.PickAndSelect(cam, new Vector2(400f, 300f), toggleMultiSelect: false);
+                Assert.Same(front, first);
+                Assert.Same(front, Selection.activeGameObject);
+
+                var second = EditModeView.PickAndSelect(cam, new Vector2(400f, 300f), toggleMultiSelect: false);
+                Assert.Same(back, second);
+                Assert.Same(back, Selection.activeGameObject);
+
+                var third = EditModeView.PickAndSelect(cam, new Vector2(400f, 300f), toggleMultiSelect: false);
+                Assert.Same(front, third);
+
+                // Collider-only object can be picked and Shift-added to multi-selection.
+                Vector3 triggerScreen = cam.WorldToScreenPoint(sideColliderOnly.transform.position);
+                EditModeView.PickAndSelect(cam, new Vector2(triggerScreen.x, triggerScreen.y), toggleMultiSelect: true);
+                Assert.Equal(2, Selection.gameObjects.Length);
+                Assert.Contains(front, Selection.gameObjects);
+                Assert.Contains(sideColliderOnly, Selection.gameObjects);
+
+                // Toggle same object again removes it from multi-selection.
+                EditModeView.PickAndSelect(cam, new Vector2(triggerScreen.x, triggerScreen.y), toggleMultiSelect: true);
+                Assert.Single(Selection.gameObjects);
+                Assert.Same(front, Selection.activeGameObject);
+
+                // Clicking empty sky clears selection.
+                var empty = EditModeView.PickAndSelect(cam, new Vector2(20f, 580f), toggleMultiSelect: false);
+                Assert.Null(empty);
+                Assert.Empty(Selection.gameObjects);
+            }
+            finally
+            {
+                Selection.objects = Array.Empty<Object>();
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
+
+        [Fact]
+        public void CameraFlyOrbitPanAndDollyMathBehaveDeterministically()
+        {
+            // Fly step with forward + up + boost, pitch clamped to [-89, 89].
+            EditModeView.ComputeFlyStep(
+                position: Vector3.zero,
+                yaw: 0f,
+                pitch: 0f,
+                mouseDelta: new Vector2(40f, -1000f), // extreme down drag clamps pitch to +89
+                moveAxes: new Vector3(0f, 0f, 1f),
+                boost: true,
+                dt: 0.5f,
+                pivotDistance: 10f,
+                out var flyPos,
+                out float flyYaw,
+                out float flyPitch,
+                out var flyRot);
+            Assert.Equal(10f, flyYaw, 3);
+            Assert.Equal(89f, flyPitch, 3);
+            Assert.True((flyPos - Vector3.zero).magnitude > 8f); // boosted movement
+            Assert.True(Vector3.Dot(flyPos.normalized, flyRot * Vector3.forward) > 0.99f);
+
+            // Orbit preserves distance from pivot.
+            var pivot = new Vector3(2f, 1f, -3f);
+            EditModeView.ComputeOrbitStep(
+                pivot: pivot,
+                distance: 10f,
+                yaw: 0f,
+                pitch: 20f,
+                mouseDelta: new Vector2(100f, 50f),
+                out var orbitPos,
+                out float orbitYaw,
+                out float orbitPitch,
+                out var orbitRot);
+            Assert.Equal(10f, Vector3.Distance(orbitPos, pivot), 3);
+            Assert.Equal(30f, orbitYaw, 3);
+            Assert.Equal(5f, orbitPitch, 3);
+            Vector3 toPivot = (pivot - orbitPos).normalized;
+            Assert.True(Vector3.Dot(orbitRot * Vector3.forward, toPivot) > 0.999f);
+
+            // Pan scales proportionally with pivot distance (perspective) and ortho size (orthographic).
+            var cam = EditModeView.EnsureCamera();
+            cam.orthographic = false;
+            cam.fieldOfView = 60f;
+            cam.transform.position = new Vector3(0f, 0f, -10f);
+            cam.transform.rotation = Quaternion.identity;
+
+            var panNear = EditModeView.ComputePanDelta(cam, new Vector2(100f, 0f), pivotDistance: 5f, viewportHeight: 500f);
+            var panFar = EditModeView.ComputePanDelta(cam, new Vector2(100f, 0f), pivotDistance: 10f, viewportHeight: 500f);
+            Assert.True(panNear.x < 0f); // dragging right pans camera left
+            Assert.Equal(panNear.x * 2f, panFar.x, 3);
+
+            // Perspective dolly zoom moves closer on positive scroll.
+            EditModeView.ComputeDollyZoom(cam, Vector3.zero, 10f, scrollY: 2f, out var zoomPos, out float zoomDist, out _);
+            Assert.True(zoomDist < 10f);
+            Assert.Equal(zoomDist, Vector3.Distance(zoomPos, Vector3.zero), 3);
+
+            // Orthographic scroll changes orthographicSize.
+            cam.orthographic = true;
+            cam.orthographicSize = 5f;
+            EditModeView.ComputeDollyZoom(cam, Vector3.zero, 10f, scrollY: 1f, out _, out _, out float newOrtho);
+            Assert.Equal(4.5f, newOrtho, 3);
+            cam.orthographic = false;
+        }
+
+        [Fact]
+        public void GizmoAxisPlaneRotateScaleMathAndGroupedUndoWork()
+        {
+            // Axis projection math: ray from (0, 0, -10) aimed at (3, 0, 0) projects to t = 3 on +X axis.
+            var aimRay = new Ray(new Vector3(0f, 0f, -10f), new Vector3(3f, 0f, 10f).normalized);
+            Assert.True(EditModeView.ComputeAxisRayParam(aimRay, Vector3.zero, Vector3.right, out float paramX));
+            Assert.Equal(3f, paramX, 3);
+
+            // Parallel ray safely rejected.
+            Assert.False(EditModeView.ComputeAxisRayParam(new Ray(Vector3.zero, Vector3.right), Vector3.zero, Vector3.right, out _));
+
+            // Plane intersection math on XZ plane (normal +Y).
+            var downRay = new Ray(new Vector3(2f, 5f, -3f), new Vector3(0f, -1f, 0f));
+            Assert.True(EditModeView.IntersectRayPlane(downRay, Vector3.zero, Vector3.up, out var planeHit));
+            Assert.Equal(2f, planeHit.x, 3);
+            Assert.Equal(0f, planeHit.y, 3);
+            Assert.Equal(-3f, planeHit.z, 3);
+
+            // Rotation angle math around +Z from +X to +Y is +90 degrees.
+            var rotRay = new Ray(new Vector3(0f, 2f, -5f), Vector3.forward);
+            Assert.True(EditModeView.ComputeRotateDeltaAngle(rotRay, Vector3.zero, Vector3.forward, Vector3.right, out float angle));
+            Assert.Equal(90f, angle, 2);
+
+            // Scale math handles positive, negative, and zero start scale.
+            Assert.Equal(3f, EditModeView.ComputeScaleComponent(2f, 0.5f), 3);
+            Assert.Equal(-3f, EditModeView.ComputeScaleComponent(-2f, 0.5f), 3);
+            Assert.Equal(0.5f, EditModeView.ComputeScaleComponent(0f, 0.5f), 3);
+
+            // Full gizmo drag lifecycle produces ONE grouped Undo operation and marks scene dirty.
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            Tool prevTool = Tools.current;
+            PivotRotation prevPivotRot = Tools.pivotRotation;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            try
+            {
+                using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                Screen.Update(800, 600);
+                var cam = EditModeView.EnsureCamera();
+                cam.orthographic = false;
+                cam.fieldOfView = 60f;
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+                cam.transform.rotation = Quaternion.identity;
+                EditModeView.SyncFromCameraTransform();
+
+                var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                cube.transform.position = Vector3.zero;
+                Selection.activeGameObject = cube;
+                Tools.current = Tool.Move;
+                Tools.pivotRotation = PivotRotation.Global;
+                Undo.ClearAll();
+                SceneRegistry.Active.IsDirty = false;
+
+                // Click & release without moving does not dirty scene or add undo.
+                Vector3 tipSp = cam.WorldToScreenPoint(new Vector3(0.5f, 0f, 0f));
+                Assert.True(EditModeView.BeginGizmoDrag(cam, new Vector2(tipSp.x, tipSp.y), EditModeView.GizmoHandle.AxisX));
+                EditModeView.EndGizmoDrag();
+                Assert.False(Undo.HasUndo());
+                Assert.False(SceneRegistry.Active.IsDirty);
+
+                // Multi-step drag along +X, then end -> single Undo group reverts whole drag.
+                Assert.True(EditModeView.BeginGizmoDrag(cam, new Vector2(tipSp.x, tipSp.y), EditModeView.GizmoHandle.AxisX));
+                Vector3 midSp = cam.WorldToScreenPoint(new Vector3(1.5f, 0f, 0f));
+                Vector3 endSp = cam.WorldToScreenPoint(new Vector3(2.5f, 0f, 0f));
+                EditModeView.UpdateGizmoDrag(cam, new Vector2(midSp.x, midSp.y));
+                EditModeView.UpdateGizmoDrag(cam, new Vector2(endSp.x, endSp.y));
+                EditModeView.EndGizmoDrag();
+
+                Assert.Equal(2f, cube.transform.position.x, 2);
+                Assert.Equal(0f, cube.transform.position.y, 2);
+                Assert.True(SceneRegistry.Active.IsDirty);
+                Assert.True(Undo.HasUndo());
+
+                // One single Undo reverts the entire multi-step drag back to (0, 0, 0).
+                Undo.PerformUndo();
+                Assert.Equal(0f, cube.transform.position.x, 3);
+                Assert.False(Undo.HasUndo());
+
+                // Redo restores the dragged position in one step.
+                Undo.PerformRedo();
+                Assert.Equal(2f, cube.transform.position.x, 2);
+            }
+            finally
+            {
+                EditModeView.CancelInteraction();
+                Selection.objects = Array.Empty<Object>();
+                Tools.current = prevTool;
+                Tools.pivotRotation = prevPivotRot;
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
+
+        [Fact]
+        public void McpSelectionAndToolApisSyncWithUnityEditorToolsAndStatus()
+        {
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            Tool prevTool = Tools.current;
+            PivotRotation prevPivotRot = Tools.pivotRotation;
+            EditorSession.IsPlaying = false;
+            EditorSession.InteractiveEditMode = true;
+            try
+            {
+                using var _ = Exec("scene_new", new { setup = "EmptyScene", mode = "Single" });
+                using var g1 = Exec("gameobject_create", new { name = "Alpha", primitive = "Cube" });
+                using var g2 = Exec("gameobject_create", new { name = "Beta", primitive = "Sphere" });
+                string id1 = g1.RootElement.GetProperty("result").GetProperty("id").GetString();
+                string id2 = g2.RootElement.GetProperty("result").GetProperty("id").GetString();
+
+                using var setSel = Exec("editor_selection_set", new { ids = new[] { id1, id2 }, activeId = id1 });
+                Assert.True(setSel.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(id1, setSel.RootElement.GetProperty("result").GetProperty("activeId").GetString());
+                Assert.Equal(2, setSel.RootElement.GetProperty("result").GetProperty("count").GetInt32());
+
+                using var getSel = Exec("editor_selection_get");
+                Assert.Equal(2, getSel.RootElement.GetProperty("result").GetProperty("selectedIds").GetArrayLength());
+
+                using var setTool = Exec("editor_tool_set", new { tool = "rotate", pivotSpace = "global" });
+                Assert.True(setTool.RootElement.GetProperty("ok").GetBoolean());
+                Assert.Equal(Tool.Rotate, Tools.current);
+                Assert.Equal(PivotRotation.Global, Tools.pivotRotation);
+
+                // Status node includes selectedIds, activeSelectionId, editorTool, pivotSpace.
+                var status = EditMcpBridge.BuildStatusNode();
+                Assert.Equal(id1, status["activeSelectionId"]?.GetValue<string>());
+                Assert.Equal(2, status["selectedIds"]?.AsArray().Count);
+                Assert.Equal("rotate", status["editorTool"]?.GetValue<string>());
+                Assert.Equal("global", status["pivotSpace"]?.GetValue<string>());
+
+                using var clearSel = Exec("editor_selection_set", new { clear = true });
+                Assert.Equal(0, clearSel.RootElement.GetProperty("result").GetProperty("count").GetInt32());
+                Assert.Empty(Selection.gameObjects);
+            }
+            finally
+            {
+                Selection.objects = Array.Empty<Object>();
+                Tools.current = prevTool;
+                Tools.pivotRotation = prevPivotRot;
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                Undo.ClearAll();
+            }
+        }
+    }
+}

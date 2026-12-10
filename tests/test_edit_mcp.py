@@ -465,7 +465,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         tools_list = client.request("tools/list")
         client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
         tool_names = set(client.tool_schemas.keys())
-        assert len(tool_names) == 72, f"Expected 72 tools, got {len(tool_names)}"
+        assert len(tool_names) == 75, f"Expected 75 tools, got {len(tool_names)}"
         resources = client.request("resources/list")["resources"]
         assert any(r["uri"] == "unbound://session/status" for r in resources)
 
@@ -728,11 +728,20 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         # Save scene cleanly before screenshot & Play tests
         client.call_tool("scene_save", {"scene": "Assets/Scenes/Main.unity"})
 
-        # ── Section 7: Editor Camera & Non-Black Headless PNG Screenshots ──
-        print("[6/10] Testing Section 7 (Editor Camera, Focus, Headless GPU Screenshots)...")
-        client.call_tool("editor_camera_focus", {"targetId": cube_id, "distance": 6.0, "eulerAngles": [20, -30, 0]})
+        # ── Section 7: Editor Camera, Selection, Tool Hotkeys, Picking & Gizmo Screenshot ──
+        print("[6/10] Testing Section 7 (Editor Camera, Selection, Picking, 3D Gizmos, Headless Screenshots)...")
+        client.call_tool("editor_selection_set", {"id": cube_id})
+        sel = client.call_tool("editor_selection_get")
+        assert sel["activeId"] == cube_id and cube_id in sel["selectedIds"]
+        st_sel = client.call_tool("session_status")
+        assert st_sel["activeSelectionId"] == cube_id and cube_id in st_sel["selectedIds"]
+
+        tool_res = client.call_tool("editor_tool_set", {"tool": "move", "pivotSpace": "global", "showGizmos": True})
+        assert tool_res["tool"] == "move" and tool_res["pivotSpace"] == "global"
+
+        client.call_tool("editor_camera_focus", {"targetId": cube_id, "distance": 5.0, "eulerAngles": [20, -30, 0]})
         ecam = client.call_tool("editor_camera_get")
-        assert ecam["showGrid"] is True and ecam["showGizmos"] is True
+        assert ecam["showGrid"] is True and ecam["showGizmos"] is True and ecam["tool"] == "move"
         client.call_tool("editor_camera_set", {"fov": 55.0, "showGrid": True, "showGizmos": True})
 
         ed_shot_path = scratch_out / "editor_camera.png"
@@ -743,6 +752,60 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         verify_png(ed_shot["image"]["data"], 320, 180)
         verify_png_not_all_black(ed_shot_path)
 
+        # Verify 3D Transform Gizmo renders visibly on top of the selected object when showGizmos=true
+        # by comparing against showGizmos=false from the exact same camera viewpoint.
+        client.call_tool("editor_camera_set", {"showGrid": False, "showGizmos": False})
+        no_gizmo_path = scratch_out / "editor_no_gizmo.png"
+        no_gizmo_shot = client.call_tool(
+            "screenshot",
+            {"source": "editor_camera", "width": 320, "height": 180, "savePath": str(no_gizmo_path)},
+        )
+        verify_png(no_gizmo_shot["image"]["data"], 320, 180)
+
+        client.call_tool("editor_camera_set", {"showGrid": False, "showGizmos": True})
+        with_gizmo_path = scratch_out / "editor_with_gizmo.png"
+        with_gizmo_shot = client.call_tool(
+            "screenshot",
+            {"source": "editor_camera", "width": 320, "height": 180, "savePath": str(with_gizmo_path)},
+        )
+        verify_png(with_gizmo_shot["image"]["data"], 320, 180)
+        assert with_gizmo_shot["image"]["data"] != no_gizmo_shot["image"]["data"], (
+            "Expected visible 3D transform gizmo difference between showGizmos=true and showGizmos=false"
+        )
+        client.call_tool("editor_camera_set", {"showGrid": True, "showGizmos": True})
+
+        # Interactive viewport hotkeys & scene object picking via input_key / input_mouse in Edit mode
+        client.call_tool("input_key", {"action": "press", "key": "E", "holdFrames": 1})
+        assert client.call_tool("session_status")["editorTool"] == "rotate"
+        client.call_tool("input_key", {"action": "press", "key": "R", "holdFrames": 1})
+        assert client.call_tool("session_status")["editorTool"] == "scale"
+        client.call_tool("input_key", {"action": "press", "key": "W", "holdFrames": 1})
+        assert client.call_tool("session_status")["editorTool"] == "move"
+        client.call_tool("input_key", {"action": "press", "key": "X", "holdFrames": 1})
+        assert client.call_tool("session_status")["pivotSpace"] == "local"
+
+        # Clear selection, focus straight onto cube_id, and click viewport center (320, 180) to pick it!
+        client.call_tool("editor_selection_set", {"clear": True})
+        assert client.call_tool("editor_selection_get")["count"] == 0
+        client.call_tool("editor_camera_focus", {"targetId": cube_id, "distance": 5.0, "eulerAngles": [0, 0, 0]})
+        client.call_tool("input_mouse", {"action": "click", "x": 320, "y": 180, "button": 0})
+        picked_sel = client.call_tool("editor_selection_get")
+        assert picked_sel["activeId"] == cube_id, f"Expected LMB click to pick cube_id {cube_id}, got {picked_sel}"
+
+        # Interactive Move gizmo drag along +X (global): X arrow extends right from screen center (320, 180).
+        client.call_tool("editor_tool_set", {"tool": "move", "pivotSpace": "global", "showGizmos": True})
+        before_drag = client.call_tool("transform_get", {"id": cube_id})["position"]
+        client.call_tool("input_mouse", {"action": "drag", "x": 355, "y": 180, "toX": 420, "toY": 180, "button": 0, "steps": 4})
+        after_drag = client.call_tool("transform_get", {"id": cube_id})["position"]
+        assert after_drag[0] > before_drag[0] + 0.3, f"Expected Move gizmo +X drag to increase X: {before_drag} -> {after_drag}"
+        assert abs(after_drag[1] - before_drag[1]) < 0.05 and abs(after_drag[2] - before_drag[2]) < 0.05
+
+        # Single grouped Undo reverts the entire multi-step gizmo drag in one step!
+        client.call_tool("undo", {"steps": 1})
+        undone_drag = client.call_tool("transform_get", {"id": cube_id})["position"]
+        assert abs(undone_drag[0] - before_drag[0]) < 1e-3, f"Expected single Undo to revert gizmo drag: {before_drag} vs {undone_drag}"
+        client.call_tool("scene_save", {"scene": "Assets/Scenes/Main.unity"})
+
         gv_shot_path = scratch_out / "game_view.png"
         gv_shot = client.call_tool(
             "screenshot",
@@ -750,7 +813,7 @@ def run_e2e(unbound_bin: Path, run_unity_roundtrip: bool, unity_bin: Path | None
         )
         verify_png(gv_shot["image"]["data"], 320, 180)
         verify_png_not_all_black(gv_shot_path)
-        print("      Verified non-black 320x180 PNG screenshots for editor_camera and game_view.")
+        print("      Verified non-black 320x180 PNG screenshots, visible 3D gizmos, picking, hotkeys, and gizmo drag+undo.")
 
         # ── Section 2 & 7: Edit -> Unsaved Edit -> Play -> Input + Wait -> Stop -> Exact Restore ──
         print("[7/10] Testing Section 2 & 7 (Unsaved edit -> Play -> Input/Wait -> Stop -> Exact pre-Play restore)...")

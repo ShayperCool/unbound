@@ -9,6 +9,7 @@ using Xunit;
 
 namespace UnityEngine.Tests
 {
+    [Collection("Frames")]
     public sealed class EditMcpBridgeTests
     {
         static JsonDocument Exec(string tool, object arguments = null)

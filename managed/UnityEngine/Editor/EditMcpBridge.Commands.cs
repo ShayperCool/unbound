@@ -24,6 +24,7 @@ namespace Unbound.Runtime
                 ["position"] = ToJson(t.position),
                 ["rotation"] = ToJson(t.rotation),
                 ["eulerAngles"] = ToJson(t.eulerAngles),
+                ["pivot"] = ToJson(EditModeView.Pivot),
                 ["fov"] = cam.fieldOfView,
                 ["orthographic"] = cam.orthographic,
                 ["orthographicSize"] = cam.orthographicSize,
@@ -32,6 +33,8 @@ namespace Unbound.Runtime
                 ["backgroundColor"] = ToJson(cam.backgroundColor),
                 ["showGrid"] = EditModeView.ShowGrid,
                 ["showGizmos"] = EditModeView.ShowGizmos,
+                ["tool"] = EditModeView.CurrentToolName(),
+                ["pivotSpace"] = EditModeView.CurrentPivotSpaceName(),
             };
         }
 
@@ -41,9 +44,11 @@ namespace Unbound.Runtime
         {
             var cam = EditModeView.EnsureCamera();
             var t = cam.transform;
-            if (GetVector3(args, "position") is Vector3 pos) t.position = pos;
-            if (GetQuaternion(args, "rotation") is Quaternion rot) t.rotation = rot;
-            else if (GetVector3(args, "eulerAngles") is Vector3 euler) t.eulerAngles = euler;
+            bool movedTransform = false;
+            if (GetVector3(args, "position") is Vector3 pos) { t.position = pos; movedTransform = true; }
+            if (GetQuaternion(args, "rotation") is Quaternion rot) { t.rotation = rot; movedTransform = true; }
+            else if (GetVector3(args, "eulerAngles") is Vector3 euler) { t.eulerAngles = euler; movedTransform = true; }
+            if (movedTransform) EditModeView.SyncFromCameraTransform();
             if (GetFloat(args, "fov") is float fov) cam.fieldOfView = Mathf.Clamp(fov, 1f, 179f);
             if (GetBool(args, "orthographic") is bool ortho) cam.orthographic = ortho;
             if (GetFloat(args, "orthographicSize") is float orthoSize && orthoSize > 0f) cam.orthographicSize = orthoSize;
@@ -56,6 +61,16 @@ namespace Unbound.Runtime
             }
             if (GetBool(args, "showGrid") is bool grid) EditModeView.ShowGrid = grid;
             if (GetBool(args, "showGizmos") is bool gizmos) EditModeView.ShowGizmos = gizmos;
+            if (GetString(args, "tool") is string toolName && !string.IsNullOrEmpty(toolName))
+            {
+                if (!EditModeView.SetToolByName(toolName))
+                    throw new McpError("invalid_argument", $"Unknown editor tool '{toolName}'. Expected 'view', 'move', 'rotate', or 'scale'.");
+            }
+            if (GetString(args, "pivotSpace") is string spaceName && !string.IsNullOrEmpty(spaceName))
+            {
+                if (!EditModeView.SetPivotSpaceByName(spaceName))
+                    throw new McpError("invalid_argument", $"Unknown pivotSpace '{spaceName}'. Expected 'local' or 'global'.");
+            }
             return BuildEditorCameraNode();
         }
 
@@ -69,6 +84,131 @@ namespace Unbound.Runtime
             Vector3? euler = GetVector3(args, "eulerAngles");
             EditModeView.Focus(target, point, distance, euler);
             return BuildEditorCameraNode();
+        }
+
+        static JsonObject BuildEditorSelectionNode()
+        {
+            var selectedIds = new JsonArray();
+            var items = new JsonArray();
+            var rawIds = Selection.CurrentIdsSpan;
+            for (int i = 0; i < rawIds.Length; i++)
+            {
+                if (ObjectRegistry.FindById(rawIds[i]) is GameObject go && !go.m_Destroyed)
+                {
+                    var handle = MakeHandle(go);
+                    selectedIds.Add(handle);
+                    items.Add(new JsonObject
+                    {
+                        ["id"] = handle,
+                        ["name"] = go.name ?? "",
+                        ["path"] = HierarchyPath(go.transform),
+                        ["instanceId"] = go.GetInstanceID(),
+                    });
+                }
+            }
+            var active = Selection.activeGameObject;
+            bool hasActive = active != null && !active.m_Destroyed;
+            return new JsonObject
+            {
+                ["activeId"] = hasActive ? MakeHandle(active) : null,
+                ["activeName"] = hasActive ? (active.name ?? "") : null,
+                ["selectedIds"] = selectedIds,
+                ["count"] = selectedIds.Count,
+                ["items"] = items,
+            };
+        }
+
+        static JsonNode HandleEditorSelectionGet(JsonElement args) => BuildEditorSelectionNode();
+
+        static JsonNode HandleEditorSelectionSet(JsonElement args)
+        {
+            bool clear = GetBool(args, "clear") ?? false;
+            if (clear)
+            {
+                Selection.objects = Array.Empty<Object>();
+                return BuildEditorSelectionNode();
+            }
+
+            var resolved = new List<Object>();
+            var seen = new HashSet<int>();
+
+            if (TryProp(args, "ids", out var idsEl) && idsEl.ValueKind != JsonValueKind.Null)
+            {
+                if (idsEl.ValueKind != JsonValueKind.Array)
+                    throw new McpError("type_mismatch", "Parameter 'ids' must be an array of GameObject handles.");
+                foreach (var item in idsEl.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.String)
+                        throw new McpError("type_mismatch", "Each element of 'ids' must be a string GameObject handle.");
+                    var go = RequireGameObject(item.GetString(), "ids");
+                    if (seen.Add(go.GetInstanceID()))
+                        resolved.Add(go);
+                }
+            }
+
+            if (GetString(args, "id") is string singleId && !string.IsNullOrEmpty(singleId))
+            {
+                var go = RequireGameObject(singleId, "id");
+                if (seen.Add(go.GetInstanceID()))
+                    resolved.Add(go);
+            }
+
+            GameObject activeGo = null;
+            if (GetString(args, "activeId") is string activeId && !string.IsNullOrEmpty(activeId))
+            {
+                activeGo = RequireGameObject(activeId, "activeId");
+                if (seen.Add(activeGo.GetInstanceID()))
+                    resolved.Add(activeGo);
+            }
+
+            if (resolved.Count == 0)
+            {
+                Selection.objects = Array.Empty<Object>();
+            }
+            else if (resolved.Count == 1)
+            {
+                Selection.activeGameObject = (GameObject)resolved[0];
+            }
+            else
+            {
+                // Selection.objects marks index 0 as activeObject while preserving the full set.
+                if (activeGo != null)
+                {
+                    int idx = resolved.IndexOf(activeGo);
+                    if (idx > 0)
+                    {
+                        resolved.RemoveAt(idx);
+                        resolved.Insert(0, activeGo);
+                    }
+                }
+                Selection.objects = resolved.ToArray();
+            }
+
+            EditModeView.UpdatePivotFromSelection();
+            return BuildEditorSelectionNode();
+        }
+
+        static JsonNode HandleEditorToolSet(JsonElement args)
+        {
+            if (GetString(args, "tool") is string toolName && !string.IsNullOrEmpty(toolName))
+            {
+                if (!EditModeView.SetToolByName(toolName))
+                    throw new McpError("invalid_argument", $"Unknown editor tool '{toolName}'. Expected 'view', 'move', 'rotate', or 'scale'.");
+            }
+            if (GetString(args, "pivotSpace") is string spaceName && !string.IsNullOrEmpty(spaceName))
+            {
+                if (!EditModeView.SetPivotSpaceByName(spaceName))
+                    throw new McpError("invalid_argument", $"Unknown pivotSpace '{spaceName}'. Expected 'local' or 'global'.");
+            }
+            if (GetBool(args, "showGrid") is bool grid) EditModeView.ShowGrid = grid;
+            if (GetBool(args, "showGizmos") is bool gizmos) EditModeView.ShowGizmos = gizmos;
+            return new JsonObject
+            {
+                ["tool"] = EditModeView.CurrentToolName(),
+                ["pivotSpace"] = EditModeView.CurrentPivotSpaceName(),
+                ["showGrid"] = EditModeView.ShowGrid,
+                ["showGizmos"] = EditModeView.ShowGizmos,
+            };
         }
 
         static string HandleScreenshotResponse(JsonElement args)
