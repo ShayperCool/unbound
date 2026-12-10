@@ -204,6 +204,15 @@ fn i16_to_f32(s: i16) -> f32 {
 }
 
 #[derive(Debug, Clone)]
+enum LazyClipSource {
+    /// Compressed FSB5 bank slice + subsound index kept in memory so lazy decode still succeeds
+    /// even after `AssetBundle.Unload(false)` closes the source bundle.
+    Fsb5 { bytes: Vec<u8>, subsound: usize },
+    /// Project asset GUID (packed file remains on disk).
+    AssetGuid(String),
+}
+
+#[derive(Debug, Clone)]
 struct ClipData {
     frames: usize,
     channels: usize,
@@ -211,8 +220,8 @@ struct ClipData {
     /// Interleaved 16-bit PCM samples (`frames * channels`, half the RAM of f32).
     /// Empty while deferred until first play or `GetData`.
     samples: Vec<i16>,
-    /// Original bundle/asset key for on-demand decoding and unload/reload.
-    lazy_source: Option<String>,
+    /// Compact compressed source for on-demand decoding and unload/reload.
+    lazy_source: Option<LazyClipSource>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -272,6 +281,7 @@ struct SourceEntry {
     params: SourceParams,
     main_state: i32,
     main_pos: f64,
+    pending_seek: Option<f64>,
     scheduled_start: f64,
     scheduled_end: f64,
     has_scheduled_end: bool,
@@ -285,6 +295,7 @@ impl Default for SourceEntry {
             params: SourceParams::default(),
             main_state: voice_state::NONE,
             main_pos: 0.0,
+            pending_seek: None,
             scheduled_start: 0.0,
             scheduled_end: 0.0,
             has_scheduled_end: false,
@@ -328,6 +339,9 @@ struct MixerState {
     output_ring_r: Vec<f32>,
     output_ring_pos: usize,
     virtual_remainder_frames: f64,
+    /// Pre-allocated float mix scratch for `PCM_I16` AAudio fallback (zero-alloc on callback).
+    #[cfg(target_os = "android")]
+    pcm16_mix_scratch: Vec<f32>,
 }
 
 impl MixerState {
@@ -359,6 +373,8 @@ impl MixerState {
             output_ring_r: vec![0.0; OUTPUT_RING_FRAMES],
             output_ring_pos: 0,
             virtual_remainder_frames: 0.0,
+            #[cfg(target_os = "android")]
+            pcm16_mix_scratch: vec![0.0; OUTPUT_RING_FRAMES * 2],
         }
     }
 
@@ -718,6 +734,10 @@ struct AudioEngine {
     mixer: Mutex<MixerState>,
     dsp_frames: AtomicU64,
     sample_rate: AtomicU32,
+    #[cfg(target_os = "android")]
+    stream_channels: AtomicU32,
+    #[cfg(target_os = "android")]
+    stream_format: AtomicU32,
     has_device: AtomicBool,
     device_disconnected: AtomicBool,
     #[cfg(target_os = "android")]
@@ -730,6 +750,10 @@ impl AudioEngine {
             mixer: Mutex::new(MixerState::new()),
             dsp_frames: AtomicU64::new(0),
             sample_rate: AtomicU32::new(DEFAULT_SAMPLE_RATE),
+            #[cfg(target_os = "android")]
+            stream_channels: AtomicU32::new(2),
+            #[cfg(target_os = "android")]
+            stream_format: AtomicU32::new(2), // AAUDIO_FORMAT_PCM_FLOAT
             has_device: AtomicBool::new(false),
             device_disconnected: AtomicBool::new(false),
             #[cfg(target_os = "android")]
@@ -757,22 +781,30 @@ pub fn init_device() {
         if slot.is_some() {
             return;
         }
-        match aaudio::AAudioStreamHandle::open(DEFAULT_SAMPLE_RATE) {
-            Ok(stream) => {
-                let rate = stream.sample_rate;
-                let burst = stream.frames_per_burst;
+        match aaudio::AAudioStreamHandle::open_and_start(
+            DEFAULT_SAMPLE_RATE,
+            |rate, ch, fmt, burst| {
+                // Configure mixer & stream atomics BEFORE `request_start` so the very first
+                // real-time callback sees exact hardware channels, format, and sample rate.
                 eng.sample_rate.store(rate, Ordering::Release);
+                eng.stream_channels.store(ch, Ordering::Release);
+                eng.stream_format.store(fmt as u32, Ordering::Release);
                 if let Ok(mut m) = eng.mixer.lock() {
                     m.sample_rate = rate;
                     if burst > 0 {
                         m.dsp_buffer_size = burst;
                     }
                 }
+            },
+        ) {
+            Ok(stream) => {
+                let rate = stream.sample_rate;
+                let burst = stream.frames_per_burst;
                 eng.has_device.store(true, Ordering::Release);
                 eng.device_disconnected.store(false, Ordering::Release);
                 crate::android_log_info(&format!(
-                    "Unbound: AAudio output stream started ({rate} Hz, {} ch, burst={burst} frames)",
-                    stream.channels
+                    "Unbound: AAudio output stream started ({rate} Hz, {} ch, fmt={}, burst={burst} frames)",
+                    stream.channels, stream.format
                 ));
                 *slot = Some(stream);
             }
@@ -814,8 +846,14 @@ pub fn resume_device() {
         }
         if let Ok(mut slot) = eng.aaudio.lock() {
             if let Some(stream) = slot.as_mut() {
-                stream.resume();
-                crate::android_log_info("Unbound: AAudio output stream resumed");
+                if stream.resume() {
+                    crate::android_log_info("Unbound: AAudio output stream resumed");
+                } else {
+                    *slot = None;
+                    eng.has_device.store(false, Ordering::Release);
+                    drop(slot);
+                    init_device();
+                }
             } else {
                 drop(slot);
                 init_device();
@@ -849,10 +887,12 @@ mod aaudio {
     const AAUDIO_OK: AAudioResult = 0;
     const AAUDIO_DIRECTION_OUTPUT: i32 = 0;
     const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
+    const AAUDIO_FORMAT_PCM_I16: i32 = 1;
     const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
     const AAUDIO_USAGE_GAME: i32 = 14;
     const AAUDIO_CALLBACK_RESULT_CONTINUE: AAudioDataCallbackResult = 0;
+    const AAUDIO_CALLBACK_RESULT_STOP: AAudioDataCallbackResult = 1;
 
     type DataCallbackFn = unsafe extern "C" fn(
         stream: *mut AAudioStream,
@@ -890,6 +930,7 @@ mod aaudio {
         close_stream: unsafe extern "C" fn(*mut AAudioStream) -> AAudioResult,
         get_sample_rate: unsafe extern "C" fn(*mut AAudioStream) -> i32,
         get_channel_count: unsafe extern "C" fn(*mut AAudioStream) -> i32,
+        get_format: unsafe extern "C" fn(*mut AAudioStream) -> i32,
         get_frames_per_burst: unsafe extern "C" fn(*mut AAudioStream) -> i32,
     }
 
@@ -931,6 +972,7 @@ mod aaudio {
                 close_stream: sym!(b"AAudioStream_close\0"),
                 get_sample_rate: sym!(b"AAudioStream_getSampleRate\0"),
                 get_channel_count: sym!(b"AAudioStream_getChannelCount\0"),
+                get_format: sym!(b"AAudioStream_getFormat\0"),
                 get_frames_per_burst: sym!(b"AAudioStream_getFramesPerBurst\0"),
                 _lib: lib,
             })
@@ -943,27 +985,57 @@ mod aaudio {
 
     unsafe extern "C" fn data_callback(
         _stream: *mut AAudioStream,
-        user_data: *mut c_void,
+        _user_data: *mut c_void,
         audio_data: *mut c_void,
         num_frames: i32,
     ) -> AAudioDataCallbackResult {
         if audio_data.is_null() || num_frames <= 0 {
             return AAUDIO_CALLBACK_RESULT_CONTINUE;
         }
-        let channels = (user_data as usize).max(1);
-        let total_samples = (num_frames as usize).saturating_mul(channels);
-        let out =
-            unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), total_samples) };
         let eng = engine();
-        // Real-time thread: never block on lock contention; output silence if briefly locked.
-        if let Ok(mut mixer) = eng.mixer.try_lock() {
-            mixer.render_interleaved(out, channels, &eng.dsp_frames);
+        let channels = (eng.stream_channels.load(Ordering::Acquire) as usize).max(1);
+        let format = eng.stream_format.load(Ordering::Acquire) as i32;
+        let frames = num_frames as usize;
+        let total_samples = frames.saturating_mul(channels);
+
+        if format == AAUDIO_FORMAT_PCM_FLOAT {
+            let out =
+                unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<f32>(), total_samples) };
+            // Real-time thread: never block on lock contention; output silence if briefly locked.
+            if let Ok(mut mixer) = eng.mixer.try_lock() {
+                mixer.render_interleaved(out, channels, &eng.dsp_frames);
+            } else {
+                out.fill(0.0);
+                eng.dsp_frames.fetch_add(frames as u64, Ordering::Release);
+            }
+            AAUDIO_CALLBACK_RESULT_CONTINUE
+        } else if format == AAUDIO_FORMAT_PCM_I16 {
+            let out_i16 =
+                unsafe { std::slice::from_raw_parts_mut(audio_data.cast::<i16>(), total_samples) };
+            if let Ok(mut mixer) = eng.mixer.try_lock() {
+                if total_samples <= mixer.pcm16_mix_scratch.len() {
+                    let mut scratch = std::mem::take(&mut mixer.pcm16_mix_scratch);
+                    mixer.render_interleaved(
+                        &mut scratch[..total_samples],
+                        channels,
+                        &eng.dsp_frames,
+                    );
+                    for (dst, &src) in out_i16.iter_mut().zip(&scratch[..total_samples]) {
+                        *dst = f32_to_i16(src);
+                    }
+                    mixer.pcm16_mix_scratch = scratch;
+                } else {
+                    out_i16.fill(0);
+                    eng.dsp_frames.fetch_add(frames as u64, Ordering::Release);
+                }
+            } else {
+                out_i16.fill(0);
+                eng.dsp_frames.fetch_add(frames as u64, Ordering::Release);
+            }
+            AAUDIO_CALLBACK_RESULT_CONTINUE
         } else {
-            out.fill(0.0);
-            eng.dsp_frames
-                .fetch_add(num_frames as u64, Ordering::Release);
+            AAUDIO_CALLBACK_RESULT_STOP
         }
-        AAUDIO_CALLBACK_RESULT_CONTINUE
     }
 
     unsafe extern "C" fn error_callback(
@@ -979,13 +1051,17 @@ mod aaudio {
         stream: *mut AAudioStream,
         pub sample_rate: u32,
         pub channels: u32,
+        pub format: i32,
         pub frames_per_burst: u32,
     }
 
     unsafe impl Send for AAudioStreamHandle {}
 
     impl AAudioStreamHandle {
-        pub fn open(requested_rate: u32) -> Result<Self> {
+        pub fn open_and_start<F>(requested_rate: u32, before_start: F) -> Result<Self>
+        where
+            F: FnOnce(u32, u32, i32, u32),
+        {
             let fns = load_aaudio_fns()?;
             let mut builder: *mut AAudioStreamBuilder = std::ptr::null_mut();
             let rc = unsafe { (fns.create_builder)(&mut builder) };
@@ -1003,7 +1079,7 @@ mod aaudio {
                 if let Some(set_usage) = fns.set_usage {
                     set_usage(builder, AAUDIO_USAGE_GAME);
                 }
-                (fns.set_data_callback)(builder, data_callback, channels as usize as *mut c_void);
+                (fns.set_data_callback)(builder, data_callback, std::ptr::null_mut());
                 (fns.set_error_callback)(builder, error_callback, std::ptr::null_mut());
             }
             let mut stream: *mut AAudioStream = std::ptr::null_mut();
@@ -1016,7 +1092,15 @@ mod aaudio {
             }
             let actual_rate = unsafe { (fns.get_sample_rate)(stream) }.max(8000) as u32;
             let actual_channels = unsafe { (fns.get_channel_count)(stream) }.max(1) as u32;
+            let actual_format = unsafe { (fns.get_format)(stream) };
             let burst = unsafe { (fns.get_frames_per_burst)(stream) }.max(0) as u32;
+            if actual_format != AAUDIO_FORMAT_PCM_FLOAT && actual_format != AAUDIO_FORMAT_PCM_I16 {
+                unsafe {
+                    (fns.close_stream)(stream);
+                }
+                bail!("unsupported AAudio stream format {actual_format}");
+            }
+            before_start(actual_rate, actual_channels, actual_format, burst);
             let start_rc = unsafe { (fns.request_start)(stream) };
             if start_rc != AAUDIO_OK {
                 unsafe {
@@ -1029,6 +1113,7 @@ mod aaudio {
                 stream,
                 sample_rate: actual_rate,
                 channels: actual_channels,
+                format: actual_format,
                 frames_per_burst: burst,
             })
         }
@@ -1041,12 +1126,11 @@ mod aaudio {
             }
         }
 
-        pub fn resume(&mut self) {
-            if !self.stream.is_null() {
-                unsafe {
-                    (self.fns.request_start)(self.stream);
-                }
+        pub fn resume(&mut self) -> bool {
+            if self.stream.is_null() {
+                return false;
             }
+            unsafe { (self.fns.request_start)(self.stream) == AAUDIO_OK }
         }
     }
 
@@ -1174,6 +1258,7 @@ fn parse_bundle_clip_key(key: &str) -> Result<(u64, &str, usize, usize, usize)> 
 }
 
 /// Header-only probe for a bundle FSB5 clip (`frames`, `channels`, `frequency` with zero PCM RAM).
+/// Keeps the compact compressed FSB5 slice so lazy decoding still succeeds after `AssetBundle.Unload(false)`.
 fn probe_bundle_clip(key: &str) -> Result<ClipData> {
     let (bundle_id, stream_name, offset, size, subsound) = parse_bundle_clip_key(key)?;
     let fsb_bytes = crate::bundles::read_stream_slice(bundle_id, stream_name, offset, size)?;
@@ -1184,16 +1269,16 @@ fn probe_bundle_clip(key: &str) -> Result<ClipData> {
         channels: sound.channels,
         frequency: sound.rate,
         samples: Vec::new(),
-        lazy_source: Some(key.to_string()),
+        lazy_source: Some(LazyClipSource::Fsb5 {
+            bytes: fsb_bytes,
+            subsound,
+        }),
     })
 }
 
-/// Parses a bundle clip key: `bundle:<id>/<stream>:<offset>:<size>:<subsound>[#ambisonic]`.
-fn decode_bundle_clip(key: &str) -> Result<ClipData> {
-    let (bundle_id, stream_name, offset, size, subsound) = parse_bundle_clip_key(key)?;
-    let fsb_bytes = crate::bundles::read_stream_slice(bundle_id, stream_name, offset, size)?;
-    let decoded = unbound_bundle::fsb5::decode(&fsb_bytes, subsound)
-        .with_context(|| format!("decoding FSB5 clip from {stream_name}@{offset}+{size}"))?;
+fn decode_fsb5_bytes(fsb_bytes: &[u8], subsound: usize) -> Result<ClipData> {
+    let decoded = unbound_bundle::fsb5::decode(fsb_bytes, subsound)
+        .with_context(|| format!("decoding FSB5 subsound {subsound}"))?;
     let samples: Vec<i16> = decoded.samples.into_iter().map(f32_to_i16).collect();
     let frames = if decoded.channels > 0 {
         samples.len() / decoded.channels
@@ -1205,7 +1290,7 @@ fn decode_bundle_clip(key: &str) -> Result<ClipData> {
         channels: decoded.channels,
         frequency: decoded.rate,
         samples,
-        lazy_source: Some(key.to_string()),
+        lazy_source: None,
     })
 }
 
@@ -1214,7 +1299,7 @@ fn ensure_clip_decoded(handle: u64) {
     if handle == 0 {
         return;
     }
-    let key = {
+    let source = {
         let Ok(m) = engine().mixer.lock() else {
             return;
         };
@@ -1223,24 +1308,23 @@ fn ensure_clip_decoded(handle: u64) {
             _ => return,
         }
     };
-    let Some(key) = key else {
+    let Some(source) = source else {
         return;
     };
-    let decoded = if key.starts_with("bundle:") {
-        decode_bundle_clip(&key)
-    } else {
-        decode_project_clip_by_guid(&key.to_ascii_lowercase())
+    let decoded = match &source {
+        LazyClipSource::Fsb5 { bytes, subsound } => decode_fsb5_bytes(bytes, *subsound),
+        LazyClipSource::AssetGuid(guid) => decode_project_clip_by_guid(guid),
     };
     match decoded {
         Ok(mut clip) => {
-            clip.lazy_source = Some(key);
+            clip.lazy_source = Some(source);
             if let Ok(mut m) = engine().mixer.lock() {
                 m.clips.insert(handle, Arc::new(clip));
             }
         }
         Err(err) => {
             crate::android_log_warn(&format!(
-                "Unbound: lazy audio decode '{key}' failed: {err:#}"
+                "Unbound: lazy audio decode for clip {handle} failed: {err:#}"
             ));
             // Clear lazy_source so we do not retry a failing clip on every play call.
             if let Ok(mut m) = engine().mixer.lock()
@@ -1261,7 +1345,9 @@ fn decode_project_clip_by_guid(guid: &str) -> Result<ClipData> {
         .map(|s| s.to_ascii_lowercase());
     let bytes = std::fs::read(&path)
         .with_context(|| format!("reading packed audio file {}", path.display()))?;
-    decode_with_symphonia(bytes, ext.as_deref())
+    let mut clip = decode_with_symphonia(bytes, ext.as_deref())?;
+    clip.lazy_source = Some(LazyClipSource::AssetGuid(guid.to_string()));
+    Ok(clip)
 }
 
 // ============================================================================
@@ -1598,18 +1684,35 @@ pub unsafe extern "C" fn unbound_android_audio_source_command(
     let Ok(mut m) = engine().mixer.lock() else {
         return 0;
     };
+    let clip_frames = m
+        .sources
+        .get(&handle)
+        .and_then(|s| m.clips.get(&s.params.clip).map(|c| c.frames))
+        .unwrap_or(0);
     let entry = m.sources.entry(handle).or_default();
     match c.kind {
         command::PLAY => {
-            if c.time > now + 1e-4 {
-                entry.main_state = voice_state::SCHEDULED;
-                entry.scheduled_start = c.time;
-            } else {
+            if entry.main_state == voice_state::PAUSED {
                 entry.main_state = voice_state::PLAYING;
-                if c.time < 0.0 {
+            } else {
+                // Restart from pending seek, else 0 (or clip end for reverse playback), and clear any stale scheduled end.
+                entry.has_scheduled_end = false;
+                if let Some(seek_pos) = entry.pending_seek.take() {
+                    entry.main_pos = seek_pos;
+                } else if entry.params.pitch < 0.0 && clip_frames > 0 {
+                    entry.main_pos = (clip_frames - 1) as f64;
+                } else {
+                    entry.main_pos = 0.0;
+                }
+                if c.time > now + 1e-4 {
+                    entry.main_state = voice_state::SCHEDULED;
+                    entry.scheduled_start = c.time;
+                } else if c.time < 0.0 {
                     // PlayDelayed passes negative delay in seconds relative to now.
                     entry.main_state = voice_state::SCHEDULED;
                     entry.scheduled_start = now - c.time;
+                } else {
+                    entry.main_state = voice_state::PLAYING;
                 }
             }
             1
@@ -1617,6 +1720,7 @@ pub unsafe extern "C" fn unbound_android_audio_source_command(
         command::STOP => {
             entry.main_state = voice_state::NONE;
             entry.main_pos = 0.0;
+            entry.pending_seek = None;
             entry.has_scheduled_end = false;
             for os in &mut entry.one_shots {
                 os.active = false;
@@ -1627,6 +1731,7 @@ pub unsafe extern "C" fn unbound_android_audio_source_command(
         command::STOP_MAIN => {
             entry.main_state = voice_state::NONE;
             entry.main_pos = 0.0;
+            entry.pending_seek = None;
             entry.has_scheduled_end = false;
             1
         }
@@ -1671,7 +1776,11 @@ pub unsafe extern "C" fn unbound_android_audio_source_command(
             1
         }
         command::SEEK => {
-            entry.main_pos = c.time.max(0.0);
+            let target = c.time.max(0.0);
+            entry.main_pos = target;
+            if entry.main_state == voice_state::NONE {
+                entry.pending_seek = Some(target);
+            }
             1
         }
         command::SET_SCHEDULED_START => {
@@ -1982,5 +2091,93 @@ mod tests {
         assert_eq!(decoded.frames, 4);
         assert!((i16_to_f32(decoded.samples[1]) - 0.5).abs() < 1e-3);
         assert!((i16_to_f32(decoded.samples[2]) + 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn play_command_restarts_active_source_and_preserves_paused_position() {
+        let clip_handle = 990_001;
+        let src_handle = 990_002;
+        unsafe {
+            unbound_android_audio_create_clip(clip_handle, 100, 1, 48_000, 0);
+            let pkt = AudioSourcePacket {
+                clip: clip_handle,
+                group: 0,
+                position: Vec3::default(),
+                velocity: Vec3::default(),
+                volume: 1.0,
+                pitch: 1.0,
+                pan_stereo: 0.0,
+                spatial_blend: 0.0,
+                spread: 0.0,
+                doppler_level: 0.0,
+                min_distance: 1.0,
+                max_distance: 500.0,
+                reverb_zone_mix: 1.0,
+                rolloff_mode: 0,
+                priority: 128,
+                flags: 0,
+                curve_length: 0,
+                _pad: 0,
+                rolloff_curve: std::ptr::null(),
+                spatial_blend_curve: std::ptr::null(),
+                spread_curve: std::ptr::null(),
+                filter_count: 0,
+                _pad2: 0,
+                filters: std::ptr::null(),
+                listener_position: Vec3::default(),
+                listener_forward: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 1.0,
+                },
+                listener_up: Vec3 {
+                    x: 0.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                doppler_listener_position: Vec3::default(),
+                source_matrix: [0.0; 16],
+            };
+            unbound_android_audio_update_source(src_handle, &pkt);
+            let play = AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            };
+            let seek = AudioSourceCommand {
+                kind: command::SEEK,
+                time: 42.0,
+                ..Default::default()
+            };
+            let pause = AudioSourceCommand {
+                kind: command::PAUSE,
+                ..Default::default()
+            };
+            let sched_end = AudioSourceCommand {
+                kind: command::SET_SCHEDULED_END,
+                time: 5.0,
+                ..Default::default()
+            };
+
+            // Playing + seeking + re-triggering Play must reset main_pos to 0 and clear scheduled_end.
+            unbound_android_audio_source_command(src_handle, &play);
+            unbound_android_audio_source_command(src_handle, &seek);
+            unbound_android_audio_source_command(src_handle, &sched_end);
+            unbound_android_audio_source_command(src_handle, &play);
+            let mut st = AudioSourceState::default();
+            unbound_android_audio_source_state(src_handle, &mut st);
+            assert_eq!(st.main, voice_state::PLAYING);
+            assert_eq!(st.position, 0.0);
+
+            // Seeking while playing, pausing, then calling Play must resume at 42.0.
+            unbound_android_audio_source_command(src_handle, &seek);
+            unbound_android_audio_source_command(src_handle, &pause);
+            unbound_android_audio_source_command(src_handle, &play);
+            unbound_android_audio_source_state(src_handle, &mut st);
+            assert_eq!(st.main, voice_state::PLAYING);
+            assert_eq!(st.position, 42.0);
+
+            unbound_android_audio_release_source(src_handle);
+            unbound_android_audio_release_clip(clip_handle);
+        }
     }
 }

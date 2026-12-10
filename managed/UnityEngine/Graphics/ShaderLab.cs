@@ -54,12 +54,17 @@ namespace Unbound.Runtime
             st.UsesPackedUv = source.IndexOf("UnpackToVec2", StringComparison.Ordinal) >= 0;
             st.HasSurfaceOrLit = source.IndexOf("#pragma surface", StringComparison.OrdinalIgnoreCase) >= 0;
 
-            // Strip comments and CG/HLSL program bodies so we only inspect ShaderLab commands.
-            string stripped = s_Comments.Replace(s_ProgramBlock.Replace(source, " "), " ");
+            // Strip comments BEFORE program blocks so a commented-out `// CGPROGRAM` cannot swallow
+            // subsequent ShaderLab commands, then inspect only the first SubShader up to the end of
+            // its first Pass (so secondary passes like ShadowCaster cannot overwrite Pass 0 state).
+            string noComments = s_Comments.Replace(source, " ");
+            string stripped = s_ProgramBlock.Replace(noComments, " ");
             int subIdx = stripped.IndexOf("SubShader", StringComparison.OrdinalIgnoreCase);
-            if (subIdx >= 0) stripped = stripped.Substring(subIdx);
-            // Only scan up to the second SubShader (first SubShader holds the primary pass state).
-            int nextSub = stripped.IndexOf("SubShader", 9, StringComparison.OrdinalIgnoreCase);
+            if (subIdx < 0) return st;
+            stripped = stripped.Substring(subIdx);
+            int nextSub = stripped.Length > 9
+                ? stripped.IndexOf("SubShader", 9, StringComparison.OrdinalIgnoreCase)
+                : -1;
             if (nextSub > 0) stripped = stripped.Substring(0, nextSub);
 
             // Tokenize with braces isolated so single-line commands like
@@ -73,15 +78,22 @@ namespace Unbound.Runtime
 
             bool inStencil = false;
             int stencilDepth = 0;
+            bool inFirstPass = false;
+            int passBraceDepth = 0;
+            bool passOpenSeen = false;
+            int subBraceDepth = 0;
+            bool subOpenSeen = false;
             for (int i = 0; i < tokens.Length; i++)
             {
                 string tok = tokens[i];
                 if (inStencil)
                 {
-                    if (tok == "{") { stencilDepth++; continue; }
+                    if (tok == "{") { stencilDepth++; subBraceDepth++; if (inFirstPass) passBraceDepth++; continue; }
                     if (tok == "}")
                     {
                         stencilDepth--;
+                        subBraceDepth--;
+                        if (inFirstPass) passBraceDepth--;
                         if (stencilDepth <= 0) inStencil = false;
                         continue;
                     }
@@ -107,6 +119,37 @@ namespace Unbound.Runtime
                             i++;
                         }
                     }
+                    continue;
+                }
+
+                if (tok == "{")
+                {
+                    subBraceDepth++;
+                    subOpenSeen = true;
+                    if (inFirstPass)
+                    {
+                        passBraceDepth++;
+                        passOpenSeen = true;
+                    }
+                    continue;
+                }
+                if (tok == "}")
+                {
+                    subBraceDepth--;
+                    if (inFirstPass)
+                    {
+                        passBraceDepth--;
+                        if (passOpenSeen && passBraceDepth <= 0) break;
+                    }
+                    if (subOpenSeen && subBraceDepth <= 0) break;
+                    continue;
+                }
+
+                if (!inFirstPass && subOpenSeen && subBraceDepth == 1 && tok.Equals("Pass", StringComparison.OrdinalIgnoreCase))
+                {
+                    inFirstPass = true;
+                    passBraceDepth = 0;
+                    passOpenSeen = false;
                     continue;
                 }
 
