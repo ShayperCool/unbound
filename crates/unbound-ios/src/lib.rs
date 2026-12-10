@@ -5,6 +5,7 @@
 //! - Thread-safe `UnitySendMessage` queue and `UIApplicationDelegate` lifecycle bridge
 //!   (`didFinishLaunchingWithOptions`, `didBecomeActive`, `willResignActive`, `openURL`,
 //!   `continueUserActivity`)
+pub mod gfx;
 pub mod managed;
 pub mod manifest;
 pub mod messages;
@@ -82,7 +83,9 @@ pub unsafe extern "C" fn unbound_ios_init(bundle_data_dir: *const c_char) -> i32
         manifest::IosPackManifest::default()
     } else {
         let dir_str = unsafe { CStr::from_ptr(bundle_data_dir) }.to_string_lossy();
-        manifest::load_from_data_dir(Path::new(dir_str.as_ref()))
+        let data_path = Path::new(dir_str.as_ref());
+        gfx::set_bundle_data_dir(data_path.to_path_buf());
+        manifest::load_from_data_dir(data_path)
     };
 
     plugins::init_graphics_interface();
@@ -470,4 +473,149 @@ pub unsafe extern "C" fn unbound_ios_managed_log(level: i32, utf8: *const u8, le
     }
     #[cfg(not(target_os = "ios"))]
     tracing::info!("{formatted}");
+}
+
+/// Uploads interleaved 48-byte vertices and `u32` indices for a mesh from managed code.
+///
+/// # Safety
+/// `vertices` must point to `vertex_count` valid `IosVertex` items and `indices` to `index_count`
+/// valid `u32` items.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_gfx_upload_mesh(
+    mesh_id: u32,
+    vertices: *const gfx::IosVertex,
+    vertex_count: u32,
+    indices: *const u32,
+    index_count: u32,
+) {
+    if mesh_id == 0
+        || vertices.is_null()
+        || indices.is_null()
+        || vertex_count == 0
+        || index_count == 0
+    {
+        return;
+    }
+    let v = unsafe { std::slice::from_raw_parts(vertices, vertex_count as usize) };
+    let i = unsafe { std::slice::from_raw_parts(indices, index_count as usize) };
+    gfx::queue_mesh_upload(mesh_id, v, i);
+}
+
+/// Loads a host-packed binary `.umesh` directly from `Data/unbound/<rel_path>` into the GPU mesh
+/// cache. Returns `0` on success.
+///
+/// # Safety
+/// `rel_path_utf8` must be a valid NUL-terminated UTF-8 path string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_gfx_load_packed_mesh(
+    mesh_id: u32,
+    rel_path_utf8: *const c_char,
+) -> i32 {
+    if mesh_id == 0 || rel_path_utf8.is_null() {
+        return -1;
+    }
+    let rel = unsafe { CStr::from_ptr(rel_path_utf8) }.to_string_lossy();
+    match gfx::queue_packed_mesh(mesh_id, rel.as_ref()) {
+        Ok(()) => 0,
+        Err(err) => {
+            ios_log_error(&format!("failed to load packed mesh '{}': {err:#}", rel));
+            -1
+        }
+    }
+}
+
+/// Uploads an uncompressed RGBA8 2D texture from managed code (`Texture2D`).
+///
+/// # Safety
+/// `pixels` must point to at least `byte_len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_gfx_upload_texture_rgba(
+    tex_id: u32,
+    width: u32,
+    height: u32,
+    srgb: i32,
+    wrap_mode: u32,
+    filter_mode: u32,
+    pixels: *const u8,
+    byte_len: u32,
+) {
+    if tex_id == 0 || pixels.is_null() || byte_len == 0 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(pixels, byte_len as usize) };
+    gfx::queue_texture_rgba(
+        tex_id,
+        width,
+        height,
+        srgb != 0,
+        wrap_mode,
+        filter_mode,
+        bytes,
+    );
+}
+
+/// Loads a host-packed `.utex` (ASTC or RGBA8 with mipmaps) directly from
+/// `Data/unbound/<rel_path>` into the Metal GPU texture cache. Returns `0` on success.
+///
+/// # Safety
+/// `rel_path_utf8` must be a valid NUL-terminated UTF-8 path string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_gfx_load_packed_texture(
+    tex_id: u32,
+    rel_path_utf8: *const c_char,
+) -> i32 {
+    if tex_id == 0 || rel_path_utf8.is_null() {
+        return -1;
+    }
+    let rel = unsafe { CStr::from_ptr(rel_path_utf8) }.to_string_lossy();
+    match gfx::queue_packed_texture(tex_id, rel.as_ref()) {
+        Ok((w, h, fmt)) => {
+            ios_log_info(&format!(
+                "Loaded packed iOS texture id={tex_id} '{rel}' ({w}x{h}, fmt={fmt})"
+            ));
+            0
+        }
+        Err(err) => {
+            ios_log_error(&format!("failed to load packed texture '{}': {err:#}", rel));
+            -1
+        }
+    }
+}
+
+/// Submits the current frame's camera, lights, ambient color, and 3D/2D draw list from managed
+/// code to the Metal renderer.
+///
+/// # Safety
+/// Non-null pointers must reference valid arrays of the specified counts for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_gfx_submit_frame(
+    camera: *const gfx::IosCameraData,
+    lights: *const gfx::IosLightData,
+    light_count: u32,
+    ambient_rgba: *const f32,
+    draws: *const gfx::IosDrawItem,
+    draw_count: u32,
+) {
+    let cam = if camera.is_null() {
+        None
+    } else {
+        Some(unsafe { *camera })
+    };
+    let light_slice = if lights.is_null() || light_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(lights, (light_count as usize).min(8)) }
+    };
+    let ambient = if ambient_rgba.is_null() {
+        [0.22, 0.25, 0.30, 1.0]
+    } else {
+        let a = unsafe { std::slice::from_raw_parts(ambient_rgba, 4) };
+        [a[0], a[1], a[2], a[3]]
+    };
+    let draw_slice = if draws.is_null() || draw_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(draws, draw_count as usize) }
+    };
+    gfx::submit_frame(cam, light_slice, ambient, draw_slice);
 }
