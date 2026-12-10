@@ -769,6 +769,8 @@ namespace Unbound.Runtime
             EditorSession.BeginEditModeFrame();
             Time.HostFrameOutsidePlay(input->FixedStep);
             UpdateInput();
+            if (EditorSession.InteractiveEditMode)
+                EditModeView.ProcessInput(input);
             MainThreadContext.Instance.RunPending();
             EditorSession.RunQueuedEditModeUpdate();
             UnityEditor.EditorApplication.RunEditorCallbacksNow();

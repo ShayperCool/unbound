@@ -128,7 +128,13 @@ namespace UnityEngine
             finally { GfxStream.RestoreCamera(previous); }
         }
 
-        internal static void DrawEditorWireMesh(Mesh mesh, Matrix4x4 model, Color color)
+        internal static void DrawEditorWireMesh(Mesh mesh, Matrix4x4 model, Color color) =>
+            DrawEditorMesh(mesh, model, color, wire: true);
+
+        internal static void DrawEditorSolidMesh(Mesh mesh, Matrix4x4 model, Color color, bool lit = true) =>
+            DrawEditorMesh(mesh, model, color, wire: !lit);
+
+        static void DrawEditorMesh(Mesh mesh, Matrix4x4 model, Color color, bool wire)
         {
             bool wasDrawing = s_Drawing;
             var prevMatrix = s_Matrix;
@@ -137,7 +143,7 @@ namespace UnityEngine
             s_Matrix = Matrix4x4.identity;
             color = new Color(Mathf.Clamp01(color.r), Mathf.Clamp01(color.g), Mathf.Clamp01(color.b), Mathf.Clamp01(color.a));
             s_Color = new Color32(Channel(color.r), Channel(color.g), Channel(color.b), Channel(color.a));
-            try { Draw(mesh, model, wire: true); }
+            try { Draw(mesh, model, wire: wire); }
             finally
             {
                 s_Drawing = wasDrawing;

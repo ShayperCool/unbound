@@ -1708,6 +1708,7 @@ namespace Unbound.Runtime
 
         static void EnterInteractivePlayMode()
         {
+            EditModeView.CancelInteraction();
             s_DirectPlayPreparedReload = null;
             s_DirectPlayPreparedFirstScene = null;
             var options = PlayModeOptionsOverride ?? (EditorSettings.enterPlayModeOptionsEnabled
@@ -1793,6 +1794,7 @@ namespace Unbound.Runtime
         {
             if (InteractiveEditMode)
             {
+                EditModeView.CancelInteraction();
                 BeginLeavingPlayMode();
                 EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingPlayMode);
                 Lifecycle.Broadcast(m => m.OnApplicationQuit, null);

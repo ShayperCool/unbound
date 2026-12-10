@@ -148,6 +148,8 @@ namespace UnityEditor
             return s_Ids;
         }
 
+        internal static ReadOnlySpan<int> CurrentIdsSpan => CurrentIds();
+
         static void SetSelection(int[] ids, int active, int context, DataMode dataModeHint = DataMode.Disabled,
             bool allowComponentActive = false, bool schedulePostMeta = true, bool recordUndo = true)
         {
