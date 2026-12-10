@@ -508,21 +508,47 @@ namespace UnityEngine
             return sun != null && !sun.m_Destroyed ? sun : null;
         }
 
-        static (byte[] Serialized, byte[] Extra) SnapshotDigests(object[] saved = null)
+        struct Digest128
         {
-            static void FeedInt(System.Security.Cryptography.IncrementalHash h, int v) => h.AppendData(BitConverter.GetBytes(v));
-            static void FeedFloat(System.Security.Cryptography.IncrementalHash h, float v) => FeedInt(h, BitConverter.SingleToInt32Bits(v));
-            static void FeedColor(System.Security.Cryptography.IncrementalHash h, Color c)
+            ulong m_A;
+            ulong m_B;
+
+            internal static Digest128 Create() => new Digest128 { m_A = 14695981039346656037UL, m_B = 0x9e3779b97f4a7c15UL };
+
+            internal void FeedInt(int v)
             {
-                FeedFloat(h, c.r); FeedFloat(h, c.g); FeedFloat(h, c.b); FeedFloat(h, c.a);
-            }
-            static void FeedObj(System.Security.Cryptography.IncrementalHash h, Object o)
-            {
-                if (o is null) { FeedInt(h, 0); return; }
-                FeedInt(h, o.m_Destroyed ? 1 : 2);
-                FeedInt(h, o.m_InstanceID);
+                ulong u = unchecked((uint)v);
+                m_A = (m_A ^ u) * 1099511628211UL;
+                m_B = (m_B ^ (u + 0x9e3779b97f4a7c15UL + (m_A << 6) + (m_A >> 2))) * 0x100000001b3UL;
             }
 
+            internal void FeedFloat(float v) => FeedInt(BitConverter.SingleToInt32Bits(v));
+
+            internal void FeedColor(Color c)
+            {
+                FeedFloat(c.r); FeedFloat(c.g); FeedFloat(c.b); FeedFloat(c.a);
+            }
+
+            internal void FeedObj(Object o)
+            {
+                if (o is null) { FeedInt(0); return; }
+                FeedInt(o.m_Destroyed ? 1 : 2);
+                FeedInt(o.m_InstanceID);
+            }
+
+            internal byte[] Finish()
+            {
+                var bytes = new byte[16];
+                BitConverter.TryWriteBytes(bytes.AsSpan(0, 8), m_A);
+                BitConverter.TryWriteBytes(bytes.AsSpan(8, 8), m_B);
+                return bytes;
+            }
+        }
+
+        static bool DigestsEqual(byte[] a, byte[] b) => a.AsSpan().SequenceEqual(b);
+
+        static (byte[] Serialized, byte[] Extra) SnapshotDigests(object[] saved = null)
+        {
             bool fog = saved != null ? (bool)saved[s_IdxFog] : s_Fog;
             Color fogColor = saved != null ? (Color)saved[s_IdxFogColor] : s_FogColor;
             FogMode fogMode = saved != null ? (FogMode)saved[s_IdxFogMode] : s_FogMode;
@@ -546,29 +572,29 @@ namespace UnityEngine
             float reflIntensity = saved != null ? (float)saved[s_IdxReflectionIntensity] : s_ReflectionIntensity;
             Texture customRefl = saved != null ? (Texture)saved[s_IdxCustomReflection] : s_CustomReflection;
 
-            using var ser = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
-            FeedInt(ser, fog ? 1 : 0);
-            FeedColor(ser, fogColor);
-            FeedInt(ser, (int)fogMode);
-            FeedFloat(ser, fogDensity);
-            FeedFloat(ser, fogStart);
-            FeedFloat(ser, fogEnd);
-            FeedColor(ser, ambientSky);
-            FeedColor(ser, ambientEquator);
-            FeedColor(ser, ambientGround);
-            FeedFloat(ser, ambientIntensity);
-            FeedInt(ser, (int)ambientMode);
-            FeedColor(ser, subtractive);
-            FeedObj(ser, skybox);
-            FeedFloat(ser, haloStrength);
-            FeedFloat(ser, flareStrength);
-            FeedFloat(ser, flareFadeSpeed);
-            FeedObj(ser, haloTexture);
-            FeedInt(ser, (int)defReflMode);
-            FeedInt(ser, defReflRes);
-            FeedInt(ser, reflBounces);
-            FeedFloat(ser, reflIntensity);
-            FeedObj(ser, customRefl);
+            var ser = Digest128.Create();
+            ser.FeedInt(fog ? 1 : 0);
+            ser.FeedColor(fogColor);
+            ser.FeedInt((int)fogMode);
+            ser.FeedFloat(fogDensity);
+            ser.FeedFloat(fogStart);
+            ser.FeedFloat(fogEnd);
+            ser.FeedColor(ambientSky);
+            ser.FeedColor(ambientEquator);
+            ser.FeedColor(ambientGround);
+            ser.FeedFloat(ambientIntensity);
+            ser.FeedInt((int)ambientMode);
+            ser.FeedColor(subtractive);
+            ser.FeedObj(skybox);
+            ser.FeedFloat(haloStrength);
+            ser.FeedFloat(flareStrength);
+            ser.FeedFloat(flareFadeSpeed);
+            ser.FeedObj(haloTexture);
+            ser.FeedInt((int)defReflMode);
+            ser.FeedInt(defReflRes);
+            ser.FeedInt(reflBounces);
+            ser.FeedFloat(reflIntensity);
+            ser.FeedObj(customRefl);
 
             var customProbe = saved != null ? (SphericalHarmonicsL2?)saved[s_IdxCustomProbe] : s_CustomProbe;
             var envProbe = saved != null ? (SphericalHarmonicsL2?)saved[s_IdxEnvironmentProbe] : s_EnvironmentProbe;
@@ -577,17 +603,17 @@ namespace UnityEngine
                 saved != null ? (Light)saved[s_IdxSun] : s_Sun,
                 saved != null ? ((ObjectRef, IReferenceResolver)?)saved[s_IdxPendingSun] : s_PendingSun);
 
-            using var extra = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
-            FeedInt(extra, customProbe.HasValue ? 1 : 0);
+            var extra = Digest128.Create();
+            extra.FeedInt(customProbe.HasValue ? 1 : 0);
             if (customProbe is { } sh)
-                for (int k = 0; k < SphericalHarmonicsL2.CoefficientCount; k++) FeedFloat(extra, sh[k / 9, k % 9]);
-            FeedInt(extra, envProbe.HasValue ? 1 : 0);
+                for (int k = 0; k < SphericalHarmonicsL2.CoefficientCount; k++) extra.FeedFloat(sh[k / 9, k % 9]);
+            extra.FeedInt(envProbe.HasValue ? 1 : 0);
             if (envProbe is { } esh)
-                for (int k = 0; k < SphericalHarmonicsL2.CoefficientCount; k++) FeedFloat(extra, esh[k / 9, k % 9]);
-            FeedInt(extra, ambientSkybox != (skybox != null) ? 1 : 0);
-            FeedObj(extra, sun);
+                for (int k = 0; k < SphericalHarmonicsL2.CoefficientCount; k++) extra.FeedFloat(esh[k / 9, k % 9]);
+            extra.FeedInt(ambientSkybox != (skybox != null) ? 1 : 0);
+            extra.FeedObj(sun);
 
-            return (ser.GetHashAndReset(), extra.GetHashAndReset());
+            return (ser.Finish(), extra.Finish());
         }
 
         /// <summary>The settings in effect when a scene without RenderSettings of its own (loaded
@@ -633,8 +659,8 @@ namespace UnityEngine
             if (scene == null || s_SceneSettings.ContainsKey(scene)) return false;
             if (!s_UnownedBaselines.TryGetValue(scene, out var baseline)) return true;
             var (serialized, extra) = SnapshotDigests();
-            return !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(baseline.Serialized, serialized)
-                || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(baseline.Extra, extra);
+            return !DigestsEqual(baseline.Serialized, serialized)
+                || !DigestsEqual(baseline.Extra, extra);
         }
 
         static bool FloatBitEqual(float a, float b) => BitConverter.SingleToInt32Bits(a) == BitConverter.SingleToInt32Bits(b);
@@ -705,8 +731,8 @@ namespace UnityEngine
             if (s_SettingsScene == scene) current = SnapshotDigests();
             else if (entry.Saved != null) current = SnapshotDigests(entry.Saved);
             else return false;
-            return !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(entry.BaselineSerialized, current.ser)
-                || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(entry.BaselineExtra, current.extra);
+            return !DigestsEqual(entry.BaselineSerialized, current.ser)
+                || !DigestsEqual(entry.BaselineExtra, current.extra);
         }
 
         /// <summary>Whether the settings in effect are the scene's (its RenderSettings document then

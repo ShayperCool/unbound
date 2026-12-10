@@ -58,6 +58,7 @@ namespace Unbound.Tests
             Assert.Same(GraphicsDeviceProfile.Metal, GraphicsDeviceProfile.Named("Metal"));
             Assert.Same(GraphicsDeviceProfile.OpenGLCore, GraphicsDeviceProfile.Named(""));
             Assert.Same(GraphicsDeviceProfile.OpenGLCore, GraphicsDeviceProfile.Named("OpenGLCore"));
+            Assert.Same(GraphicsDeviceProfile.OpenGLES3, GraphicsDeviceProfile.Named("OpenGLES3"));
             Assert.Throws<System.ArgumentException>(() => GraphicsDeviceProfile.Named("Direct3D11"));
         }
     }

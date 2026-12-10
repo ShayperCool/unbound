@@ -1259,9 +1259,7 @@ namespace Unbound.Runtime
             BeforeRunForTests?.Invoke(loadType);
             foreach (var assembly in GameDomain.Assemblies())
             {
-                Type[] types;
-                try { types = assembly.GetTypes(); }
-                catch (ReflectionTypeLoadException e) { types = Array.FindAll(e.Types, t => t != null); }
+                var types = GameDomain.SafeTypes(assembly);
                 foreach (var type in types)
                 {
                     MethodInfo[] methods;
