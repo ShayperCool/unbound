@@ -2102,7 +2102,7 @@ namespace Unbound.Runtime
                 bool checkWindTrees = SpeedTreeWindSystem.HasWindTrees;
                 bool measureDotsCrossFade = Compat.RenderingMeasured;
                 bool allowCoalescing = !motion && overrideShader == null;
-                bool allowAutoInstancing = allowCoalescing && drawing.enableInstancing;
+                bool allowAutoInstancing = overrideShader == null && drawing.enableInstancing;
                 bool hasBakedProbes = probes && LightProbes.CurrentRenderSet.Positions.Length > 0;
                 bool srpBatcherSetPass = GraphicsSettings.useScriptableRenderPipelineBatching
                     && GraphicsSettings.currentRenderPipeline != null
@@ -2179,7 +2179,6 @@ namespace Unbound.Runtime
                             var drawn = overrideMaterial ?? (overrideShader != null ? null : item.Material);
                             SelectTaggedState(tagged, drawn ?? ReplacementMaterial(item.Material, overrideShader), drawnPass, ref block);
                         }
-                        if (motion) NextDrawMotion(item);
                         // Path 1: Coalesce consecutive static-batched draws with contiguous index ranges
                         // in the combined mesh into a single DrawIndexRange + Draw call.
                         bool notDots = !item.Dots.HasValue;
@@ -2273,64 +2272,87 @@ namespace Unbound.Runtime
                             }
                         }
                         // Path 3: Coalesce consecutive compatible MeshRenderer draws into one hardware GPU instanced batch.
+                        // In per-object motion vector passes (`motion == true`), still MeshRenderers
+                        // (m_PreviousModel == item.Model, or ForceNoMotion) can share one GPU-instanced
+                        // batch because UNITY_PREV_MATRIX_M resolves to unity_PrevObjectToWorldArray
+                        // (= each instance's current model matrix) under INSTANCING_ON.
                         if (notDots && allowAutoInstancing && i + 1 < count)
                         {
                             var effectiveMat = effectiveDrawMat;
                             if (CanAutoInstance(in item, effectiveMat, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags,
                                 out var headMr, out bool headLightmapped, out var headWind, out bool headWindDrawn, out bool headWindMotion))
                             {
-                                bool headMirrored = IsMirrored(in item.Model);
-                                uint headRlm = headMr.renderingLayerMask;
-                                int headLmIdx = headLightmapped ? headMr.lightmapIndex : -1;
-                                ulong headMatHandle = materialHandles[i];
-                                int maxEnd = Math.Min(count, i + GfxStream.MaxGpuInstancesPerBatch);
-                                int batchLen = 1;
-                                for (int j = i + 1; j < maxEnd; j++)
+                                var headMotionMode = headMr.motionVectorGenerationMode;
+                                bool headMotionOk = !motion
+                                    || headMotionMode == MotionVectorGenerationMode.ForceNoMotion
+                                    || (headMotionMode == MotionVectorGenerationMode.Object
+                                        && headMr.m_HasPreviousModel && headMr.m_PreviousModel == item.Model);
+                                if (headMotionOk)
                                 {
-                                    if (materialHandles[j] != headMatHandle) break;
-                                    ref readonly var next = ref emitItems[order[j]];
-                                    if (next.Mesh != item.Mesh || next.Submesh != item.Submesh) break;
-                                    if (!CanAutoInstance(in next, overrideMaterial ?? next.Material, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags,
-                                        out var nextMr, out bool nextLightmapped, out var nextWind, out bool nextWindDrawn, out bool nextWindMotion))
-                                        break;
-                                    if (IsMirrored(in next.Model) != headMirrored) break;
-                                    if (nextMr.renderingLayerMask != headRlm) break;
-                                    if (headLightmapped != nextLightmapped) break;
-                                    if (headLightmapped && nextMr.lightmapIndex != headLmIdx) break;
-                                    if (probes && !headLightmapped && nextMr.lightProbeUsage != headMr.lightProbeUsage) break;
-                                    if (checkWindTrees && (!ReferenceEquals(nextWind, headWind) || nextWindDrawn != headWindDrawn || nextWindMotion != headWindMotion)) break;
-                                    if (checkReflectionProbes && !ReflectionProbe.SameProbeBlend(headMr, nextMr, srp: true)) break;
-                                    if (!SameDrawProperties(item.Properties, next.Properties)) break;
-                                    batchLen++;
-                                }
-                                if (batchLen >= 2)
-                                {
-                                    var models = scratch.InstancedModels;
-                                    var lmSts = scratch.InstancedLightmapSts;
-                                    long totalTris = 0;
-                                    long totalVerts = 0;
-                                    bool markWind = headWind != null && SpeedTreeWindSystem.AnyWind;
-                                    for (int k = 0; k < batchLen; k++)
+                                    bool headMirrored = IsMirrored(in item.Model);
+                                    uint headRlm = headMr.renderingLayerMask;
+                                    int headLmIdx = headLightmapped ? headMr.lightmapIndex : -1;
+                                    ulong headMatHandle = materialHandles[i];
+                                    int maxEnd = Math.Min(count, i + GfxStream.MaxGpuInstancesPerBatch);
+                                    int batchLen = 1;
+                                    for (int j = i + 1; j < maxEnd; j++)
                                     {
-                                        ref readonly var member = ref emitItems[order[i + k]];
-                                        if (markWind) SpeedTreeWindSystem.MarkDrawnWithWind(member.Renderer);
-                                        models[k] = member.Model;
-                                        if (headLightmapped) lmSts[k] = member.Renderer.lightmapScaleOffset;
-                                        totalTris += member.Triangles;
-                                        totalVerts += member.Vertices;
+                                        if (materialHandles[j] != headMatHandle) break;
+                                        ref readonly var next = ref emitItems[order[j]];
+                                        if (next.Mesh != item.Mesh || next.Submesh != item.Submesh) break;
+                                        if (!CanAutoInstance(in next, overrideMaterial ?? next.Material, lightmaps, probes, hasBakedProbes, checkWindTrees, hasOverride, passTags,
+                                            out var nextMr, out bool nextLightmapped, out var nextWind, out bool nextWindDrawn, out bool nextWindMotion))
+                                            break;
+                                        if (motion)
+                                        {
+                                            var nextMotionMode = nextMr.motionVectorGenerationMode;
+                                            if (nextMotionMode != headMotionMode) break;
+                                            if (nextMotionMode == MotionVectorGenerationMode.Object
+                                                && (!nextMr.m_HasPreviousModel || nextMr.m_PreviousModel != next.Model))
+                                                break;
+                                        }
+                                        if (IsMirrored(in next.Model) != headMirrored) break;
+                                        if (nextMr.renderingLayerMask != headRlm) break;
+                                        if (headLightmapped != nextLightmapped) break;
+                                        if (headLightmapped && nextMr.lightmapIndex != headLmIdx) break;
+                                        if (probes && !headLightmapped && nextMr.lightProbeUsage != headMr.lightProbeUsage) break;
+                                        if (checkWindTrees && (!ReferenceEquals(nextWind, headWind) || nextWindDrawn != headWindDrawn || nextWindMotion != headWindMotion)) break;
+                                        if (checkReflectionProbes && !ReflectionProbe.SameProbeBlend(headMr, nextMr, srp: true)) break;
+                                        if (!SameDrawProperties(item.Properties, next.Properties)) break;
+                                        batchLen++;
                                     }
-                                    EmitRendererListInstancedBatch(in item, effectiveMat, headMatHandle, pass,
-                                        models.AsSpan(0, batchLen),
-                                        headLightmapped ? lmSts.AsSpan(0, batchLen) : ReadOnlySpan<Vector4>.Empty,
-                                        ReadOnlySpan<Vector4>.Empty,
-                                        totalTris, totalVerts,
-                                        lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                                        drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords);
-                                    i += batchLen - 1;
-                                    continue;
+                                    if (batchLen >= 2)
+                                    {
+                                        var models = scratch.InstancedModels;
+                                        var lmSts = scratch.InstancedLightmapSts;
+                                        long totalTris = 0;
+                                        long totalVerts = 0;
+                                        bool markWind = headWind != null && SpeedTreeWindSystem.AnyWind;
+                                        for (int k = 0; k < batchLen; k++)
+                                        {
+                                            ref readonly var member = ref emitItems[order[i + k]];
+                                            if (markWind) SpeedTreeWindSystem.MarkDrawnWithWind(member.Renderer);
+                                            models[k] = member.Model;
+                                            if (headLightmapped) lmSts[k] = member.Renderer.lightmapScaleOffset;
+                                            totalTris += member.Triangles;
+                                            totalVerts += member.Vertices;
+                                        }
+                                        if (motion)
+                                            GfxStream.NextDrawMotion(item.Model, new Vector4(0f, headMotionMode == MotionVectorGenerationMode.ForceNoMotion ? 0f : 1f, 0f, 0f));
+                                        EmitRendererListInstancedBatch(in item, effectiveMat, headMatHandle, pass,
+                                            models.AsSpan(0, batchLen),
+                                            headLightmapped ? lmSts.AsSpan(0, batchLen) : ReadOnlySpan<Vector4>.Empty,
+                                            ReadOnlySpan<Vector4>.Empty,
+                                            totalTris, totalVerts,
+                                            lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
+                                            drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords);
+                                        i += batchLen - 1;
+                                        continue;
+                                    }
                                 }
                             }
                         }
+                        if (motion) NextDrawMotion(item);
                         EmitRendererListDraw(in item, effectiveDrawMat, materialHandles[i], pass, lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
                             measureDotsCrossFade, drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords);
                     }

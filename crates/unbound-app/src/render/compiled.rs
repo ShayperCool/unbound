@@ -586,6 +586,14 @@ impl GpuInstancingLayout {
                 layout.instance_count_offset = Some(u.offset);
                 continue;
             }
+            // A motion-vector shader that reads scalar `unity_MatrixPreviousM(I)` instead of
+            // instanced `unity_PrevObjectToWorldArray` cannot safely share a GPU-instanced batch.
+            if (u.name == "unity_MatrixPreviousM" || u.name == "unity_MatrixPreviousMI")
+                && (u.count <= 1 || u.stride == 0)
+            {
+                layout.has_unsupported_field = true;
+                continue;
+            }
             if u.count <= 1 || u.stride == 0 {
                 continue;
             }
@@ -2138,6 +2146,7 @@ impl CompiledPrograms {
             key,
             vertex_stream_mask,
             super::pipelines::fragment_outputs(wgsl),
+            super::pipelines::can_omit_fragment_for_depth_only(wgsl),
             self.pipeline_cache.as_deref(),
         );
         gpu.pipelines.insert(key, pipeline.clone());
@@ -2633,7 +2642,7 @@ fn transpose(m: &Mat) -> Mat {
     t
 }
 
-fn inverse(m: &Mat) -> Mat {
+pub(crate) fn inverse(m: &Mat) -> Mat {
     // Fast exact 3D affine inverse for standard transform matrices whose bottom row is [0, 0, 0, 1].
     if m[3] == 0.0 && m[7] == 0.0 && m[11] == 0.0 && m[15] == 1.0 {
         let c0 = m[5] * m[10] - m[9] * m[6];
@@ -3553,6 +3562,25 @@ fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
     let tp_start = lod_start + if has_lod { count * 2 } else { 0 };
     let names = instanced_builtin_names();
 
+    const MAX_STACK_INV: usize = 64;
+    let cache_inv = count <= MAX_STACK_INV
+        && layout
+            .fields
+            .iter()
+            .any(|f| matches!(f.kind, GpuInstancingFieldKind::WorldToObject))
+        && layout
+            .fields
+            .iter()
+            .any(|f| matches!(f.kind, GpuInstancingFieldKind::PrevWorldToObject));
+    let mut cached_inv = [[0.0f32; 16]; MAX_STACK_INV];
+    if cache_inv {
+        for (i, slot) in cached_inv.iter_mut().take(count).enumerate() {
+            let mut m = [0.0f32; 16];
+            m.copy_from_slice(&floats[i * 16..(i + 1) * 16]);
+            *slot = inverse(&m);
+        }
+    }
+
     for field in &layout.fields {
         let n = count.min(field.count as usize);
         if n == 0 {
@@ -3570,11 +3598,17 @@ fn write_instanced_batch_to<W: ByteWriter + ?Sized>(
                 }
             }
             GpuInstancingFieldKind::WorldToObject | GpuInstancingFieldKind::PrevWorldToObject => {
-                for i in 0..n {
-                    let mut m = [0.0f32; 16];
-                    m.copy_from_slice(&floats[i * 16..(i + 1) * 16]);
-                    let inv = inverse(&m);
-                    write_checked(out, base_dst + i * stride, bytemuck::cast_slice(&inv));
+                if cache_inv {
+                    for (i, inv) in cached_inv.iter().take(n).enumerate() {
+                        write_checked(out, base_dst + i * stride, bytemuck::cast_slice(inv));
+                    }
+                } else {
+                    for i in 0..n {
+                        let mut m = [0.0f32; 16];
+                        m.copy_from_slice(&floats[i * 16..(i + 1) * 16]);
+                        let inv = inverse(&m);
+                        write_checked(out, base_dst + i * stride, bytemuck::cast_slice(&inv));
+                    }
                 }
             }
             GpuInstancingFieldKind::LightmapST => {
