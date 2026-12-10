@@ -5,6 +5,7 @@
 //! - Thread-safe `UnitySendMessage` queue and `UIApplicationDelegate` lifecycle bridge
 //!   (`didFinishLaunchingWithOptions`, `didBecomeActive`, `willResignActive`, `openURL`,
 //!   `continueUserActivity`)
+pub mod audio;
 pub mod bundles;
 pub mod gfx;
 pub mod managed;
@@ -90,6 +91,7 @@ pub unsafe extern "C" fn unbound_ios_init(bundle_data_dir: *const c_char) -> i32
     };
 
     plugins::init_graphics_interface();
+    audio::init_device();
     ios_log_info(&format!(
         "unbound_ios_init '{}' ({}) v{} ({}) scenes={} managed={} plugins={}",
         manifest.product_name,
@@ -239,6 +241,7 @@ pub extern "C" fn unbound_ios_pause() {
     if !state.paused {
         state.paused = true;
         drop(state);
+        audio::pause_device();
         plugins::notify_before_reset();
     }
 }
@@ -252,6 +255,7 @@ pub extern "C" fn unbound_ios_resume() {
     if state.paused {
         state.paused = false;
         drop(state);
+        audio::resume_device();
         plugins::notify_after_reset();
     }
 }
@@ -260,6 +264,7 @@ pub extern "C" fn unbound_ios_resume() {
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_ios_shutdown() {
     managed::shutdown_managed();
+    audio::shutdown_device();
     plugins::shutdown_plugins();
     let mut state = engine()
         .lock()

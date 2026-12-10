@@ -481,7 +481,9 @@ namespace Unbound.IosHost
 
         internal static string HandleIosNativeCall(string method, string request)
         {
-            if (method != "bundle-open" && method != "bundle-close" && method != "bundle-cache-form")
+            if (method != "bundle-open" && method != "bundle-close" && method != "bundle-cache-form"
+                && method != "audio-settings" && method != "audio-load-clip" && method != "audio-unload-clip"
+                && method != "audio-reset" && method != "audio-mixer-group")
                 return null;
 
             byte[] mBytes = Encoding.UTF8.GetBytes(method);
@@ -694,11 +696,25 @@ namespace Unbound.IosHost
         {
             string name = Path.GetFileNameWithoutExtension(info.Path);
             if (string.IsNullOrEmpty(name)) name = info.Guid;
-            AudioClip clip;
-            using (ObjectRegistry.AsAssets())
+            AudioClip clip = null;
+            if (Native.HasAudio && !string.IsNullOrEmpty(info.Guid))
             {
-                clip = AudioClip.Create(name, 1, 1, 44100, stream: false);
-                clip.IsPersistentAsset = true;
+                try
+                {
+                    clip = AudioClip.FromImport(info.Guid, name);
+                }
+                catch
+                {
+                    clip = null;
+                }
+            }
+            if (clip == null)
+            {
+                using (ObjectRegistry.AsAssets())
+                {
+                    clip = AudioClip.Create(name, 1, 1, 44100, stream: false);
+                    clip.IsPersistentAsset = true;
+                }
             }
             var file = new LoadedFile { MainObject = clip };
             file.Objects[8300000] = clip;

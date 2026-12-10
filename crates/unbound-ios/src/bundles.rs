@@ -18,8 +18,12 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Dispatches an iOS native control call (`bundle-open`, `bundle-close`, `bundle-cache-form`).
+/// Dispatches an iOS native control call (`bundle-open`, `bundle-close`, `bundle-cache-form`,
+/// and `audio-*` control calls).
 pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
+    if let Some(audio_res) = crate::audio::handle_audio_call(method, request) {
+        return audio_res;
+    }
     match method {
         "bundle-open" => open_bundle_request(request),
         "bundle-close" => close_bundle_request(request),
@@ -61,6 +65,41 @@ pub fn close(id: u64) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(&id);
+}
+
+/// Reads a byte slice from a raw resource stream (e.g. `.resS` / `.resource` FSB5 bank) inside
+/// an open AssetBundle.
+pub fn read_stream_slice(
+    bundle_id: u64,
+    stream_name: &str,
+    offset: usize,
+    size: usize,
+) -> Result<Vec<u8>> {
+    let bundle = bundles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&bundle_id)
+        .cloned()
+        .with_context(|| format!("AssetBundle {bundle_id} is not open"))?;
+    let entry = bundle
+        .files
+        .iter()
+        .find(|f| {
+            f.path == stream_name
+                || f.path
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|base| base == stream_name)
+        })
+        .with_context(|| format!("stream '{stream_name}' not found in AssetBundle {bundle_id}"))?;
+    let end = offset
+        .checked_add(size)
+        .context("AssetBundle stream slice overflow")?;
+    let slice = entry
+        .data
+        .get(offset..end)
+        .with_context(|| format!("stream '{stream_name}' slice {offset}..{end} out of bounds"))?;
+    Ok(slice.to_vec())
 }
 
 /// Decodes a serialized file inside a loaded AssetBundle into `YBinary` encoded documents.

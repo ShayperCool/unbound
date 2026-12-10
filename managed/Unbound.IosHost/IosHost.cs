@@ -283,6 +283,7 @@ namespace Unbound.IosHost
 
                 IosRenderBridge.LoadAssetIndex(s_DataDir);
                 IosResourceLoader.Initialize(s_DataDir, scriptMap, pluginDllMap);
+                IosAudioBridge.Install();
                 if (IosResourceLoader.Scenes.Count > 0)
                 {
                     ProjectInfo.BuildScenes.Clear();
