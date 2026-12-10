@@ -153,7 +153,6 @@ namespace Unbound.IosHost
         static extern void unbound_ios_managed_log(int level, byte* utf8, int length);
 
         static bool s_Booted;
-        static double s_FixedAccumulator;
         static string s_DataDir = "";
 
         [UnmanagedCallersOnly]
@@ -235,7 +234,7 @@ namespace Unbound.IosHost
                 string firstSceneJson = LoadManifest(s_DataDir, scriptMap);
 
                 Time.ResetForPlayMode();
-                s_FixedAccumulator = 0.0;
+                PlayerLoopDriver.EnsureInitializedForStandalone();
 
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.SubsystemRegistration);
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.AfterAssembliesLoaded);
@@ -284,28 +283,7 @@ namespace Unbound.IosHost
                 }
 
                 double dt = deltaTime > 0.0 && deltaTime < 1.0 ? deltaTime : (1.0 / 60.0);
-                Time.BeginFrame(dt);
-
-                Lifecycle.RunPendingStarts();
-
-                double fixedDt = Time.fixedDeltaTime > 0f ? Time.fixedDeltaTime : 0.02;
-                double maxStep = Time.maximumDeltaTime > 0f ? Time.maximumDeltaTime : 0.3333333;
-                s_FixedAccumulator += Math.Min(dt, maxStep) * Time.timeScale;
-                int maxFixedSteps = 8;
-                while (s_FixedAccumulator >= fixedDt && maxFixedSteps-- > 0)
-                {
-                    s_FixedAccumulator -= fixedDt;
-                    Lifecycle.RunFixedUpdate();
-                    Coroutines.Run(Coroutines.Phase.FixedUpdate);
-                }
-
-                Lifecycle.RunUpdate();
-                Coroutines.Run(Coroutines.Phase.Update);
-                Invokes.Run();
-                MainThreadContext.Instance.RunPending();
-                Lifecycle.RunLateUpdate();
-                Coroutines.Run(Coroutines.Phase.EndOfFrame);
-                Destruction.FlushEndOfFrame();
+                PlayerLoopDriver.StepStandaloneFrame(dt);
 
                 IosRenderBridge.SubmitFrame();
 
