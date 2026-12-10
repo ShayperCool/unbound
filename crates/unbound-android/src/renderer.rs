@@ -1259,7 +1259,7 @@ fn create_pipeline_for_state(
                     blend_state_from_mode(blend_mode)
                 },
                 write_mask: if color_write_off {
-                    wgpu::ColorWrites::EMPTY
+                    wgpu::ColorWrites::empty()
                 } else {
                     wgpu::ColorWrites::ALL
                 },
