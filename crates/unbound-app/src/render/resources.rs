@@ -213,6 +213,42 @@ pub struct GpuMesh {
 
 /// Packs a mesh's vertices into 4 contiguous SoA attribute sections inside `out_bytes`
 /// (`Position`, `Uv0`, `NormalTangent`, `ColorUv123`) and rewrites its submeshes' indices.
+/// Packs `positions` into Section 0 (`PositionVertex`, 12 B/vert) of `out`.
+pub fn write_positions_section(
+    positions: &[unbound_runtime::render_protocol::Vector3],
+    out: &mut [u8],
+) {
+    let pos_dst: &mut [PositionVertex] = bytemuck::cast_slice_mut(out);
+    for (dst, p) in pos_dst.iter_mut().zip(positions) {
+        dst.position = [p.x, p.y, p.z];
+    }
+}
+
+/// Packs `normals` and `tangents` into Section 2 (`NormalTangentVertex`, 28 B/vert) of `out`.
+pub fn write_normal_tangent_section(
+    n: usize,
+    normals: &[unbound_runtime::render_protocol::Vector3],
+    tangents: &[unbound_runtime::render_protocol::Vector4],
+    out: &mut [u8],
+) {
+    let nt_dst: &mut [NormalTangentVertex] = bytemuck::cast_slice_mut(out);
+    let has_normals = !normals.is_empty();
+    let has_tangents = !tangents.is_empty();
+    if has_normals && has_tangents && normals.len() >= n && tangents.len() >= n {
+        for ((dst, nm), tg) in nt_dst.iter_mut().zip(normals).zip(tangents) {
+            dst.normal = [nm.x, nm.y, nm.z];
+            dst.tangent = [tg.x, tg.y, tg.z, tg.w];
+        }
+    } else {
+        for (i, dst) in nt_dst.iter_mut().enumerate() {
+            dst.normal = normals.get(i).map_or([0.0, 0.0, -1.0], |v| [v.x, v.y, v.z]);
+            dst.tangent = tangents
+                .get(i)
+                .map_or([1.0, 0.0, 0.0, 1.0], |v| [v.x, v.y, v.z, v.w]);
+        }
+    }
+}
+
 pub fn build_mesh_soa(
     mesh: &owned::Mesh,
     out_bytes: &mut Vec<u8>,
@@ -228,10 +264,7 @@ pub fn build_mesh_soa(
     if n > 0 {
         // Section 0: Position (12 B/vert)
         let pos_bytes = n * size_of::<PositionVertex>();
-        let pos_dst: &mut [PositionVertex] = bytemuck::cast_slice_mut(&mut out_bytes[..pos_bytes]);
-        for (dst, p) in pos_dst.iter_mut().zip(&mesh.positions) {
-            dst.position = [p.x, p.y, p.z];
-        }
+        write_positions_section(&mesh.positions, &mut out_bytes[..pos_bytes]);
 
         // Section 1: UV0 (16 B/vert)
         if let Some(src_ch) = sources[0] {
@@ -247,27 +280,12 @@ pub fn build_mesh_soa(
         // Section 2: Normal + Tangent (28 B/vert)
         let nt_start = sections.nt_offset as usize;
         let nt_end = nt_start + n * size_of::<NormalTangentVertex>();
-        let nt_dst: &mut [NormalTangentVertex] =
-            bytemuck::cast_slice_mut(&mut out_bytes[nt_start..nt_end]);
-        let has_normals = !mesh.normals.is_empty();
-        let has_tangents = !mesh.tangents.is_empty();
-        if has_normals && has_tangents && mesh.normals.len() >= n && mesh.tangents.len() >= n {
-            for ((dst, nm), tg) in nt_dst.iter_mut().zip(&mesh.normals).zip(&mesh.tangents) {
-                dst.normal = [nm.x, nm.y, nm.z];
-                dst.tangent = [tg.x, tg.y, tg.z, tg.w];
-            }
-        } else {
-            for (i, dst) in nt_dst.iter_mut().enumerate() {
-                dst.normal = mesh
-                    .normals
-                    .get(i)
-                    .map_or([0.0, 0.0, -1.0], |v| [v.x, v.y, v.z]);
-                dst.tangent = mesh
-                    .tangents
-                    .get(i)
-                    .map_or([1.0, 0.0, 0.0, 1.0], |v| [v.x, v.y, v.z, v.w]);
-            }
-        }
+        write_normal_tangent_section(
+            n,
+            &mesh.normals,
+            &mesh.tangents,
+            &mut out_bytes[nt_start..nt_end],
+        );
 
         // Section 3: Color + UV1..3 (64 B/vert)
         let cuv_start = sections.cuv_offset as usize;

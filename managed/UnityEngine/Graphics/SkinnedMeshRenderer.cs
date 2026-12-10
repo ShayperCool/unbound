@@ -1000,7 +1000,7 @@ namespace UnityEngine
                 if (m_SkinCache.IndicesVersion != mesh.m_IndicesVersion)
                 {
                     m_Skinned.ShareDrawIndices(mesh);
-                    m_Skinned.m_Dirty = true;
+                    m_Skinned.MarkIndicesDirtyForFullUpload();
                     m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
                 }
                 // A renderer whose GPU skin buffer was handed out (GetVertexBuffer / EffectSkin) may

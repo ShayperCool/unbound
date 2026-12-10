@@ -1433,8 +1433,34 @@ extern "C" fn upload_mesh(handle: u64, mesh: *const MeshPacket) {
     if mesh.is_null() {
         return;
     }
-    let mesh = unsafe { owned::Mesh::from_packet(&*mesh) };
+    let packet = unsafe { &*mesh };
+    if packet.submesh_count == unbound_runtime_deformed_sentinel() {
+        let n = packet.vertex_count.max(0) as usize;
+        let positions = if packet.positions.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(packet.positions, n) }.to_vec()
+        };
+        let normals = if packet.normals.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(packet.normals, n) }.to_vec()
+        };
+        let tangents = if packet.tangents.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(packet.tangents, n) }.to_vec()
+        };
+        state::backend().upload_mesh_deformed(handle, positions, normals, tangents);
+        return;
+    }
+    let mesh = unsafe { owned::Mesh::from_packet(packet) };
     state::backend().upload_mesh(handle, mesh);
+}
+
+#[inline]
+const fn unbound_runtime_deformed_sentinel() -> i32 {
+    crate::render_protocol::MESH_PACKET_DEFORMED_ONLY
 }
 
 extern "C" fn release_mesh(handle: u64) {

@@ -95,6 +95,12 @@ use unbound_shaders::SampleKind;
 #[derive(Debug)]
 pub enum Upload {
     UploadMesh(u64, owned::Mesh),
+    UploadMeshDeformed {
+        handle: u64,
+        positions: Vec<unbound_runtime::render_protocol::Vector3>,
+        normals: Vec<unbound_runtime::render_protocol::Vector3>,
+        tangents: Vec<unbound_runtime::render_protocol::Vector4>,
+    },
     ReleaseMesh(u64),
     UploadTexture(u64, owned::Texture),
     TextureMipBias(u64, f32),
@@ -1465,6 +1471,22 @@ const GRAB_TEXTURE_IDLE_FRAMES: u64 = 120;
 
 /// A range of bytes uploaded once per submission via [`staging::StagingRing`] and copied
 /// into `destination` in exact command-stream order inside the same `wgpu::CommandEncoder`.
+/// A mapped `StagingRing` chunk written directly during pre-pass mesh uploads (eliminating the
+/// CPU `pre_stage_uploads` -> mapped staging double-copy in `encode_frame`).
+struct DirectPreStageChunk {
+    chunk: staging::AcquiredChunk,
+    written: u64,
+}
+
+/// A buffer copy sourced from [`UnityRenderer::pre_stage_direct_chunks`].
+struct DirectPreStageCopy {
+    chunk_idx: usize,
+    src_offset: u64,
+    destination: wgpu::Buffer,
+    dst_offset: u64,
+    size: u64,
+}
+
 pub(super) struct StageCopy {
     staging_offset: u64,
     destination: wgpu::Buffer,
@@ -1925,6 +1947,12 @@ pub struct UnityRenderer {
     pre_stage_uploads: Vec<u8>,
     /// Pre-pass copies referencing [`Self::pre_stage_uploads`].
     pre_stage_copies: Vec<StageCopy>,
+    /// Directly mapped staging chunks for zero-double-copy mesh uploads.
+    pre_stage_direct_chunks: Vec<DirectPreStageChunk>,
+    /// Pre-pass copies referencing [`Self::pre_stage_direct_chunks`].
+    pre_stage_direct_copies: Vec<DirectPreStageCopy>,
+    /// Total bytes written across [`Self::pre_stage_direct_chunks`] in the current batch.
+    pre_stage_direct_bytes: usize,
     /// Buffer handles written by pending [`Self::pre_stage_copies`] so oversized direct writes
     /// flush ahead of them to preserve exact command-stream order.
     pre_stage_buffer_handles: rustc_hash::FxHashSet<u64>,
@@ -2223,6 +2251,9 @@ impl UnityRenderer {
             staging_uploads: Vec::new(),
             pre_stage_uploads: Vec::new(),
             pre_stage_copies: Vec::new(),
+            pre_stage_direct_chunks: Vec::new(),
+            pre_stage_direct_copies: Vec::new(),
+            pre_stage_direct_bytes: 0,
             pre_stage_buffer_handles: Default::default(),
             staging_ring: Default::default(),
             staging_high_water_frame: 0,
@@ -2572,13 +2603,18 @@ impl UnityRenderer {
     }
 
     fn has_pending_work(&self) -> bool {
-        !self.deferred_passes.is_empty() || !self.pre_stage_copies.is_empty()
+        !self.deferred_passes.is_empty()
+            || !self.pre_stage_copies.is_empty()
+            || !self.pre_stage_direct_copies.is_empty()
     }
 
     fn exceeds_pending_budget(&self, passes: &[Op]) -> bool {
         passes.len() >= MAX_DEFERRED_OPS
             || self.uniforms.len() >= MAX_DEFERRED_UNIFORMS
-            || self.pre_stage_uploads.len() + self.staging_uploads.len() >= MAX_STAGING_BATCH_BYTES
+            || self.pre_stage_uploads.len()
+                + self.pre_stage_direct_bytes
+                + self.staging_uploads.len()
+                >= MAX_STAGING_BATCH_BYTES
     }
 
     fn reset_pending_batch(&mut self) {
@@ -2592,6 +2628,11 @@ impl UnityRenderer {
         self.staging_uploads.clear();
         self.pre_stage_uploads.clear();
         self.pre_stage_copies.clear();
+        for dc in self.pre_stage_direct_chunks.drain(..) {
+            self.staging_ring.return_mapped_unused(dc.chunk);
+        }
+        self.pre_stage_direct_copies.clear();
+        self.pre_stage_direct_bytes = 0;
         self.pre_stage_buffer_handles.clear();
         self.pending_mesh_handles.clear();
         self.last_pending_mesh = 0;
@@ -2663,7 +2704,9 @@ impl UnityRenderer {
             | Upload::TextureMipBias(_, _)
             | Upload::TextureMipLimit(_, _, _)
             | Upload::TextureSampler(_, _) => false,
-            Upload::UploadMesh(handle, _) => self.pending_mesh_handles.contains(handle),
+            Upload::UploadMesh(handle, _) | Upload::UploadMeshDeformed { handle, .. } => {
+                self.pending_mesh_handles.contains(handle)
+            }
             Upload::UploadTexture(handle, _) | Upload::ReleaseTexture(handle) => {
                 self.texture_upload_needs_flush(*handle)
             }
@@ -2695,6 +2738,77 @@ impl UnityRenderer {
     /// - Falls back to [`resources::write_buffer`] only when an oversized reused buffer exceeds the
     ///   staging budget, discarding any earlier pending staged copy targeting the same buffer so
     ///   the direct write cannot be overwritten on submission.
+    /// Streams `data` directly into a mapped [`staging::StagingRing`] chunk for `buffer` at
+    /// `dst_offset`, eliminating the intermediate `pre_stage_uploads` copy in `encode_frame`.
+    /// Returns `false` if the write exceeds staging budgets or cannot acquire a mapped chunk.
+    fn stage_direct_write(&mut self, buffer: &wgpu::Buffer, dst_offset: u64, data: &[u8]) -> bool {
+        let len = data.len();
+        if len == 0 {
+            return true;
+        }
+        let aligned = len.next_multiple_of(4);
+        let staged_bytes =
+            self.pre_stage_uploads.len() + self.pre_stage_direct_bytes + self.staging_uploads.len();
+        if aligned > MAX_COALESCED_UPLOAD_BYTES || staged_bytes + aligned > MAX_STAGING_BATCH_BYTES
+        {
+            return false;
+        }
+        let aligned_u64 = aligned as u64;
+        let end_dst = dst_offset + aligned_u64;
+        // Drop any earlier staged copy whose destination range is fully overwritten by this write.
+        self.pre_stage_direct_copies.retain(|c| {
+            !(c.destination == *buffer
+                && c.dst_offset >= dst_offset
+                && c.dst_offset + c.size <= end_dst)
+        });
+        self.pre_stage_copies.retain(|c| {
+            !(c.destination == *buffer
+                && c.destination_offset >= dst_offset
+                && c.destination_offset + c.size <= end_dst)
+        });
+        let need_new_chunk = self
+            .pre_stage_direct_chunks
+            .last()
+            .is_none_or(|c| c.chunk.buffer.size().saturating_sub(c.written) < aligned_u64);
+        if need_new_chunk {
+            let req = aligned_u64.max(256 * 1024);
+            let Some(chunk) = self
+                .staging_ring
+                .acquire(&self.device, req, self.frame_number)
+            else {
+                return false;
+            };
+            self.pre_stage_direct_chunks
+                .push(DirectPreStageChunk { chunk, written: 0 });
+        }
+        let chunk_idx = self.pre_stage_direct_chunks.len() - 1;
+        let dc = &mut self.pre_stage_direct_chunks[chunk_idx];
+        let src_offset = dc.written;
+        let Ok(mut mapped) = dc
+            .chunk
+            .buffer
+            .slice(src_offset..src_offset + aligned_u64)
+            .get_mapped_range_mut()
+        else {
+            return false;
+        };
+        mapped.slice(..len).copy_from_slice(data);
+        if aligned > len {
+            mapped.slice(len..aligned).fill(0);
+        }
+        drop(mapped);
+        dc.written += aligned_u64;
+        self.pre_stage_direct_bytes += aligned;
+        self.pre_stage_direct_copies.push(DirectPreStageCopy {
+            chunk_idx,
+            src_offset,
+            destination: buffer.clone(),
+            dst_offset,
+            size: aligned_u64,
+        });
+        true
+    }
+
     fn write_mesh_buffer(
         &mut self,
         existing: Option<wgpu::Buffer>,
@@ -2706,33 +2820,23 @@ impl UnityRenderer {
         match existing {
             Some(buffer) if buffer.size() >= size => {
                 if !data.is_empty() {
+                    if self.stage_direct_write(&buffer, 0, data) {
+                        return buffer;
+                    }
                     // Drop any superseded pre-stage copy targeting this exact mesh buffer so
                     // repeated uploads within one batch neither double-copy nor overwrite a
                     // fallback `queue.write_buffer`.
                     self.pre_stage_copies.retain(|c| c.destination != buffer);
-                    let aligned = data.len().next_multiple_of(4);
-                    if aligned <= MAX_COALESCED_UPLOAD_BYTES
-                        && self.pre_stage_uploads.len() + self.staging_uploads.len() + aligned
-                            <= MAX_STAGING_BATCH_BYTES
-                    {
-                        let copy = StageCopy::append(
-                            &mut self.pre_stage_uploads,
-                            &buffer,
-                            0,
-                            data,
-                            aligned,
-                        );
-                        self.pre_stage_copies.push(copy);
-                    } else {
-                        return resources::write_buffer(
-                            &self.device,
-                            &self.queue,
-                            Some(buffer),
-                            data,
-                            usage,
-                            label,
-                        );
-                    }
+                    self.pre_stage_direct_copies
+                        .retain(|c| c.destination != buffer);
+                    return resources::write_buffer(
+                        &self.device,
+                        &self.queue,
+                        Some(buffer),
+                        data,
+                        usage,
+                        label,
+                    );
                 }
                 buffer
             }
@@ -2767,6 +2871,83 @@ impl UnityRenderer {
     fn apply_inner(&mut self, upload: Upload) {
         let device = self.device.clone();
         match upload {
+            Upload::UploadMeshDeformed {
+                handle,
+                positions,
+                normals,
+                tangents,
+            } => {
+                let n = positions.len();
+                let target = self.meshes.get(&handle).and_then(|m| {
+                    if m.sections.vertices == n as u32 && m.vertex.size() >= m.sections.total_bytes
+                    {
+                        Some((m.vertex.clone(), m.sections))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((vertex_buf, sections)) = target {
+                    if n > 0 {
+                        const _: () = assert!(
+                            size_of::<unbound_runtime::render_protocol::Vector3>()
+                                == size_of::<resources::PositionVertex>()
+                        );
+                        let pos_bytes = n * size_of::<resources::PositionVertex>();
+                        // SAFETY: `Vector3` is `#[repr(C)] { x: f32, y: f32, z: f32 }`, layout-identical
+                        // to `PositionVertex { position: [f32; 3] }`.
+                        let pos_slice: &[u8] = unsafe {
+                            std::slice::from_raw_parts(positions.as_ptr().cast::<u8>(), pos_bytes)
+                        };
+                        if !self.stage_direct_write(&vertex_buf, 0, pos_slice) {
+                            let pos_end = pos_bytes.next_multiple_of(4) as u64;
+                            self.pre_stage_copies.retain(|c| {
+                                !(c.destination == vertex_buf && c.destination_offset < pos_end)
+                            });
+                            self.pre_stage_direct_copies.retain(|c| {
+                                !(c.destination == vertex_buf && c.dst_offset < pos_end)
+                            });
+                            self.queue.write_buffer(&vertex_buf, 0, pos_slice);
+                        }
+                        let nt_bytes = n * size_of::<resources::NormalTangentVertex>();
+                        let mut scratch = std::mem::take(&mut self.mesh_build_scratch);
+                        scratch.resize(nt_bytes, 0);
+                        resources::write_normal_tangent_section(
+                            n,
+                            &normals,
+                            &tangents,
+                            &mut scratch[..nt_bytes],
+                        );
+                        if !self.stage_direct_write(
+                            &vertex_buf,
+                            sections.nt_offset,
+                            &scratch[..nt_bytes],
+                        ) {
+                            let nt_start = sections.nt_offset;
+                            let nt_end = nt_start + nt_bytes.next_multiple_of(4) as u64;
+                            self.pre_stage_copies.retain(|c| {
+                                !(c.destination == vertex_buf
+                                    && c.destination_offset < nt_end
+                                    && c.destination_offset + c.size > nt_start)
+                            });
+                            self.pre_stage_direct_copies.retain(|c| {
+                                !(c.destination == vertex_buf
+                                    && c.dst_offset < nt_end
+                                    && c.dst_offset + c.size > nt_start)
+                            });
+                            self.queue.write_buffer(
+                                &vertex_buf,
+                                sections.nt_offset,
+                                &scratch[..nt_bytes],
+                            );
+                        }
+                        if scratch.capacity() > MAX_COALESCED_UPLOAD_BYTES {
+                            scratch = Vec::new();
+                        }
+                        self.mesh_build_scratch = scratch;
+                    }
+                    self.invalidate_mesh_buffers(handle, true);
+                }
+            }
             Upload::UploadMesh(handle, mesh) => {
                 let mut scratch = std::mem::take(&mut self.mesh_build_scratch);
                 let (sections, indices, submeshes) = resources::build_mesh_soa(&mesh, &mut scratch);
@@ -10197,7 +10378,14 @@ impl UnityRenderer {
     /// true and Vulkan timestamp timing is active, brackets the closing timestamp and resolve
     /// inside the same encoder and returns `true`.
     fn encode_frame(&mut self, mut passes: Vec<Op>, closing_frame: bool) -> bool {
-        if passes.is_empty() && self.pre_stage_copies.is_empty() {
+        if passes.is_empty()
+            && self.pre_stage_copies.is_empty()
+            && self.pre_stage_direct_copies.is_empty()
+        {
+            for dc in self.pre_stage_direct_chunks.drain(..) {
+                self.staging_ring.return_mapped_unused(dc.chunk);
+            }
+            self.pre_stage_direct_bytes = 0;
             let mut upload = self.compiled.take_mapped_upload();
             for (buf, sz, frame) in upload.unused_mapped.drain(..) {
                 self.staging_ring
@@ -10402,6 +10590,23 @@ impl UnityRenderer {
         {
             for c in &upload.chunks {
                 encoder.copy_buffer_to_buffer(&c.buffer, 0, dst_buf, c.dst_offset, c.written);
+            }
+        }
+        let mut direct_pre_chunks = std::mem::take(&mut self.pre_stage_direct_chunks);
+        let direct_pre_copies = std::mem::take(&mut self.pre_stage_direct_copies);
+        self.pre_stage_direct_bytes = 0;
+        for dc in &direct_pre_chunks {
+            dc.chunk.buffer.unmap();
+        }
+        if !direct_pre_copies.is_empty() {
+            for copy in &direct_pre_copies {
+                encoder.copy_buffer_to_buffer(
+                    &direct_pre_chunks[copy.chunk_idx].chunk.buffer,
+                    copy.src_offset,
+                    &copy.destination,
+                    copy.dst_offset,
+                    copy.size,
+                );
             }
         }
         if let Some(chunk) = ring_chunk.as_ref() {
@@ -11096,6 +11301,9 @@ impl UnityRenderer {
         if let Some(chunk) = ring_chunk.take() {
             self.staging_ring.recycle(chunk);
         }
+        for dc in direct_pre_chunks.drain(..) {
+            self.staging_ring.recycle(dc.chunk);
+        }
         if let Some(mut upload) = compiled_upload.take() {
             for c in upload.chunks.drain(..) {
                 self.staging_ring
@@ -11479,6 +11687,11 @@ enum TextureReadPlan {
 
 impl Drop for UnityRenderer {
     fn drop(&mut self) {
+        for dc in self.pre_stage_direct_chunks.drain(..) {
+            self.staging_ring.return_mapped_unused(dc.chunk);
+        }
+        self.pre_stage_direct_copies.clear();
+        self.pre_stage_direct_bytes = 0;
         self.staging_ring.clear();
         self.readback_hub.clear();
         if let Some(cache) = self.pipeline_cache.as_ref() {

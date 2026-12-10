@@ -302,6 +302,10 @@ pub struct SubMeshPacket {
     pub base_vertex: i32,
 }
 
+/// Sentinel `MeshPacket::submesh_count` indicating a deformed-geometry-only update carrying only
+/// `positions`, `normals`, and `tangents` for an already-uploaded mesh with identical vertex count.
+pub const MESH_PACKET_DEFORMED_ONLY: i32 = -1;
+
 #[repr(C)]
 #[derive(Debug)]
 pub struct MeshPacket {
@@ -1129,6 +1133,14 @@ pub enum AsyncReadbackPoll {
 /// default, which only records what it was given.
 pub trait RenderBackend: Send + Sync {
     fn upload_mesh(&self, handle: u64, mesh: owned::Mesh);
+    fn upload_mesh_deformed(
+        &self,
+        _handle: u64,
+        _positions: Vec<Vector3>,
+        _normals: Vec<Vector3>,
+        _tangents: Vec<Vector4>,
+    ) {
+    }
     fn release_mesh(&self, handle: u64);
     fn upload_texture(&self, handle: u64, texture: owned::Texture);
     /// Sampler metadata delivered separately from the ABI-stable texture packet.

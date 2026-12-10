@@ -793,6 +793,21 @@ impl RenderBackend for GpuBackend {
         self.0.upload(Upload::UploadMesh(handle, mesh));
     }
 
+    fn upload_mesh_deformed(
+        &self,
+        handle: u64,
+        positions: Vec<unbound_runtime::render_protocol::Vector3>,
+        normals: Vec<unbound_runtime::render_protocol::Vector3>,
+        tangents: Vec<unbound_runtime::render_protocol::Vector4>,
+    ) {
+        self.0.upload(Upload::UploadMeshDeformed {
+            handle,
+            positions,
+            normals,
+            tangents,
+        });
+    }
+
     fn release_mesh(&self, handle: u64) {
         self.0.upload(Upload::ReleaseMesh(handle));
     }

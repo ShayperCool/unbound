@@ -26,6 +26,14 @@ namespace UnityEngine
         internal ulong m_Handle;
         internal static int s_AnyVersion;
         internal bool m_Dirty = true;
+        int m_FullUploadedVertexCount = -1;
+        bool m_DeformedOnlyDirty;
+
+        internal void MarkIndicesDirtyForFullUpload()
+        {
+            m_Dirty = true;
+            m_DeformedOnlyDirty = false;
+        }
         /// <summary>How many times changes were sent: what a mesh made from this one checks.</summary>
         internal int m_SyncVersion;
         /// <summary>Where the last upload put each submesh's indices in the renderer's list:
@@ -227,7 +235,7 @@ namespace UnityEngine
                 m_HasStreamedSubMeshCounts = false;
                 for (int i = 0; i < m_SubMeshes.Count; i++) m_SubMeshes[i].StreamIndexCount = -1;
             }
-            m_Dirty = true; m_GraphicsBuffersDirty = true; s_AnyVersion++;
+            m_Dirty = true; m_DeformedOnlyDirty = false; m_GraphicsBuffersDirty = true; s_AnyVersion++;
             m_GraphicsVerticesDirty |= vertices; m_GraphicsDirtyIndices |= indices;
             if (vertices) m_DeformVersion++;
             if (!m_LoadingModel) ObjectDispatch.Changed(this);
@@ -472,6 +480,7 @@ namespace UnityEngine
         {
             EnsureModelLoaded();
             bool resized = m_Vertices.Length != positions.Length;
+            bool canPartial = !resized && !m_Dirty && m_FullUploadedVertexCount == positions.Length && positions.Length > 0;
             m_Vertices = positions;
             m_Normals = normals;
             m_Tangents = tangents;
@@ -504,6 +513,7 @@ namespace UnityEngine
             if (tangents != null || m_PackedChannels?[(int)VertexAttribute.Tangent] != null)
                 InvalidatePackedChannel(VertexAttribute.Tangent);
             Changed(indices: false);
+            m_DeformedOnlyDirty = canPartial;
         }
 
         /// <summary>Reuses or allocates this mesh's position, normal, or tangent backing arrays for
@@ -1948,6 +1958,7 @@ namespace UnityEngine
             m_StreamVertexCount = streaming ? vertexCount : -1;
             m_StreamIndexCount = streaming ? indexCount : -1;
             m_Dirty = true;
+            m_DeformedOnlyDirty = false;
             if (m_UsedByMeshFilter) s_AnyVersion++;
         }
 
@@ -2042,6 +2053,7 @@ namespace UnityEngine
             m_PositionsVersion++;
             m_IndicesVersion++;
             m_Dirty = true;
+            m_DeformedOnlyDirty = false;
             if (m_UsedByMeshFilter) s_AnyVersion++;
             m_GraphicsBuffersDirty = true;
             m_GraphicsVerticesDirty = true;
@@ -2079,6 +2091,8 @@ namespace UnityEngine
                 if (m_DeferredModel)
                 {
                     m_Dirty = false;
+                    m_DeformedOnlyDirty = false;
+                    m_FullUploadedVertexCount = -1;
                     m_SyncVersion++;
                     int deferredSubs = m_SubMeshes.Count;
                     if (m_UploadedStarts == null || m_UploadedStarts.Length < deferredSubs + 1)
@@ -2116,8 +2130,30 @@ namespace UnityEngine
             SyncGraphicsBuffers();
             ClearGraphicsSources();
             if (!m_Dirty) { SyncGraphicsBinding(); return m_Handle; }
+            bool deformedOnly = m_DeformedOnlyDirty && !streaming && m_FullUploadedVertexCount == count && count > 0;
             m_Dirty = false;
+            m_DeformedOnlyDirty = false;
             m_SyncVersion++;
+            if (deformedOnly)
+            {
+                fixed (Vector3* positions = m_Vertices)
+                fixed (Vector3* normals = m_Normals)
+                fixed (Vector4* tangents = m_Tangents)
+                {
+                    var packet = new MeshPacket
+                    {
+                        VertexCount = count,
+                        Positions = positions,
+                        Normals = normals,
+                        Tangents = tangents,
+                        SubmeshCount = -1,
+                    };
+                    Native.UploadMesh(m_Handle, &packet);
+                }
+                SyncGraphicsBinding();
+                return m_Handle;
+            }
+            m_FullUploadedVertexCount = count;
             int submeshCount = m_SubMeshes.Count, indexTotal = 0;
             for (int i = 0; i < submeshCount; i++) indexTotal += SyncedIndexCount(i);
             if (s_UploadIndices == null || s_UploadIndices.Length < indexTotal) s_UploadIndices = new uint[Math.Max(indexTotal, (s_UploadIndices?.Length ?? 64) * 2)];
@@ -2473,6 +2509,8 @@ namespace UnityEngine
             ReleaseGraphicsBufferOwner();
             Native.ReleaseMesh(m_Handle);
             m_Handle = 0;
+            m_FullUploadedVertexCount = -1;
+            m_DeformedOnlyDirty = false;
         }
     }
 
