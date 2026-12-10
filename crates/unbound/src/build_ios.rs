@@ -2290,14 +2290,20 @@ fn extract_class_base_names(source: &str, class_name: &str) -> (bool, Vec<String
 }
 
 /// Extracts all concrete, non-generic `[Serializable]` / `[System.Serializable]` class/struct
-/// full names declared in a C# source file (catching helper data types declared alongside a
-/// primary `MonoBehaviour`/`ScriptableObject` in the same file).
+/// full names declared in a C# source file (including nested types such as `Outer+Inner` and
+/// helper data types declared alongside a primary `MonoBehaviour`/`ScriptableObject`).
 fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut pending_serializable = false;
+    let mut brace_depth: usize = 0;
+    // Stack of `(enclosing_type_name, depth_at_which_body_closes)` for nested type qualification.
+    let mut type_stack: Vec<(String, usize)> = Vec::new();
+    let mut pending_push_type: Option<String> = None;
+
     for line in source.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") {
+        let code = line.split("//").next().unwrap_or(line);
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
             continue;
         }
         if trimmed.contains("[Serializable")
@@ -2305,54 +2311,72 @@ fn extract_serializable_type_names(source: &str, namespace: &str) -> Vec<String>
             || trimmed.contains("Serializable]")
         {
             pending_serializable = true;
-            // Handle single-line `[Serializable] public class Foo`.
-            if !trimmed.contains("class ") && !trimmed.contains("struct ") {
-                continue;
+        }
+
+        let kw = if trimmed.contains("class ") {
+            Some("class ")
+        } else if trimmed.contains("struct ") {
+            Some("struct ")
+        } else {
+            None
+        };
+
+        if let Some(kw) = kw
+            && let Some((prefix, after)) = trimmed.split_once(kw)
+            && !prefix.contains('"')
+            && !prefix.contains("where ")
+        {
+            let is_non_instantiable = prefix
+                .split_whitespace()
+                .any(|tok| tok == "abstract" || tok == "static");
+            let name_tok = after
+                .split([':', '{', ';', ' ', '\t'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !name_tok.is_empty()
+                && !name_tok.contains('<')
+                && name_tok
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                let qual_type = if let Some((parent, _)) = type_stack.last() {
+                    format!("{parent}+{name_tok}")
+                } else if namespace.is_empty() {
+                    name_tok.to_string()
+                } else {
+                    format!("{namespace}.{name_tok}")
+                };
+                if pending_serializable && !is_non_instantiable {
+                    out.push(qual_type.clone());
+                }
+                pending_serializable = false;
+                if !trimmed.ends_with(';') {
+                    pending_push_type = Some(qual_type);
+                }
+            } else {
+                pending_serializable = false;
+            }
+        } else if pending_serializable
+            && !trimmed.starts_with('[')
+            && !trimmed.contains("[Serializable")
+        {
+            pending_serializable = false;
+        }
+
+        for ch in code.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+                if let Some(ty) = pending_push_type.take() {
+                    type_stack.push((ty, brace_depth));
+                }
+            } else if ch == '}' {
+                while type_stack.last().is_some_and(|(_, d)| *d == brace_depth) {
+                    type_stack.pop();
+                }
+                brace_depth = brace_depth.saturating_sub(1);
             }
         }
-        if !pending_serializable {
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            // Another attribute on the same type declaration.
-            continue;
-        }
-        pending_serializable = false;
-        let kw = if trimmed.contains("class ") {
-            "class "
-        } else if trimmed.contains("struct ") {
-            "struct "
-        } else {
-            continue;
-        };
-        let Some((prefix, after)) = trimmed.split_once(kw) else {
-            continue;
-        };
-        if prefix
-            .split_whitespace()
-            .any(|tok| tok == "abstract" || tok == "static")
-        {
-            continue;
-        }
-        let name_tok = after
-            .split([':', '{', ';', ' ', '\t'])
-            .next()
-            .unwrap_or("")
-            .trim();
-        if name_tok.is_empty()
-            || name_tok.contains('<')
-            || !name_tok
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            continue;
-        }
-        let full = if namespace.is_empty() {
-            name_tok.to_string()
-        } else {
-            format!("{namespace}.{name_tok}")
-        };
-        out.push(full);
     }
     out
 }
@@ -7346,6 +7370,18 @@ SpriteRenderer:
             vec![
                 "Example.Tools.HelperStep".to_string(),
                 "Example.Tools.InnerItem".to_string()
+            ]
+        );
+        assert_eq!(
+            extract_serializable_type_names(
+                "public class OuterHost {\n  public void Helper<T>() where T : class {}\n  [Serializable]\n  public class NestedA {\n    [Serializable]\n    public class DeepB {\n      public float delay;\n    }\n  }\n}\n[Serializable]\npublic class TopWithChild {\n  [Serializable]\n  public class ChildCfg {}\n}",
+                "Example.Net"
+            ),
+            vec![
+                "Example.Net.OuterHost+NestedA".to_string(),
+                "Example.Net.OuterHost+NestedA+DeepB".to_string(),
+                "Example.Net.TopWithChild".to_string(),
+                "Example.Net.TopWithChild+ChildCfg".to_string(),
             ]
         );
 

@@ -10,52 +10,50 @@ using Microsoft.CodeAnalysis.Operations;
 namespace Unbound.Compiler;
 
 /// <summary>
-/// Pins managed delegate arguments passed to `[DllImport]` / `Marshal.GetFunctionPointerForDelegate`
-/// calls in assemblies compiled for iOS NativeAOT.
-///
-/// Under Unity's IL2CPP, `[MonoPInvokeCallback]` static methods compile to permanent C function
-/// pointers, so Unity plugins routinely pass method groups (including inside static constructors,
-/// where C# 11 does not emit `<>O` static delegate caching) without retaining a managed reference.
-/// Under .NET NativeAOT, collecting the temporary delegate frees its reverse-P/Invoke thunk and
-/// causes `EXC_BAD_ACCESS` when native iOS SDKs invoke the callback later.
+/// NativeAOT iOS compatibility rewriter applied to managed assemblies when
+/// <see cref="CompileRequest.PinPinvokeCallbacks"/> is enabled:
+/// 1. Pins managed delegate arguments passed to <c>[DllImport]</c> /
+///    <c>Marshal.GetFunctionPointerForDelegate</c> so NativeAOT GC never frees reverse-P/Invoke
+///    thunks still retained by native iOS SDKs.
+/// 2. Rewrites closed generic delegate parameters (<c>Action&lt;...&gt;</c> / <c>Func&lt;...&gt;</c>)
+///    in <c>[DllImport]</c> extern methods and <c>Marshal.GetFunctionPointerForDelegate</c> calls
+///    through synthesized non-generic <c>[UnmanagedFunctionPointer(CallingConvention.Cdecl)]</c>
+///    delegates (avoiding CoreCLR/NativeAOT's generic-delegate marshalling restriction).
+/// 3. Preserves NativeAOT struct marshalling metadata for concrete structs referenced via
+///    <c>typeof(S)</c> alongside <c>[DllImport]</c> / <c>Marshal.SizeOf</c>.
+/// 4. Redirects <c>string.GetHashCode()</c> to deterministic <c>Unbound.MonoString.GetHashCode</c>
+///    so Unity packages that persist 32-bit string hashes (e.g. Addressables binary catalogs)
+///    match Mono/IL2CPP under .NET 10 NativeAOT.
 /// </summary>
 internal static class PInvokeCallbackPinner
 {
-    const string HelperSource = """
-        namespace __UnboundIos
-        {
-            internal static class __Pin
-            {
-                private static readonly global::System.Collections.Generic.HashSet<global::System.Delegate> s_Pinned =
-                    new global::System.Collections.Generic.HashSet<global::System.Delegate>();
-
-                internal static T Keep<T>(T callback) where T : global::System.Delegate
-                {
-                    if (callback != null)
-                    {
-                        lock (s_Pinned)
-                        {
-                            s_Pinned.Add(callback);
-                        }
-                    }
-                    return callback;
-                }
-            }
-        }
-        """;
+    static readonly SymbolDisplayFormat s_FullTypeFormat = new(
+        globalNamespaceStyle: SymbolDisplayGlobalNamespaceStyle.Included,
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
+        miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes | SymbolDisplayMiscellaneousOptions.EscapeKeywordIdentifiers);
 
     internal static CSharpCompilation Apply(CSharpCompilation compilation, CSharpParseOptions parseOptions)
     {
+        bool hasMonoString = compilation.GetTypeByMetadataName("Unbound.MonoString") != null;
+        var synth = new DelegateSynthesizer();
         List<(SyntaxTree OldTree, SyntaxTree NewTree)>? replacements = null;
 
         foreach (var tree in compilation.SyntaxTrees)
         {
             var root = tree.GetRoot();
-            if (!root.DescendantNodes().OfType<InvocationExpressionSyntax>().Any())
+            bool hasInvocations = root.DescendantNodes().OfType<InvocationExpressionSyntax>().Any();
+            bool hasExterns = root.DescendantNodes().OfType<MethodDeclarationSyntax>()
+                .Any(m => m.Modifiers.Any(SyntaxKind.ExternKeyword));
+            if (!hasInvocations && !hasExterns)
                 continue;
 
+            bool hasInteropContext = hasExterns
+                || root.DescendantNodes().OfType<IdentifierNameSyntax>()
+                    .Any(id => id.Identifier.ValueText == "SizeOf" || id.Identifier.ValueText == "DllImport");
+
             var model = compilation.GetSemanticModel(tree, ignoreAccessibility: false);
-            var rewriter = new Rewriter(model);
+            var rewriter = new Rewriter(model, synth, hasMonoString, hasInteropContext);
             var rewritten = rewriter.Visit(root);
             if (rewriter.Changed && !ReferenceEquals(rewritten, root))
             {
@@ -71,7 +69,11 @@ internal static class PInvokeCallbackPinner
         foreach (var (oldTree, newTree) in replacements)
             updated = updated.ReplaceSyntaxTree(oldTree, newTree);
 
-        var helperTree = CSharpSyntaxTree.ParseText(HelperSource, parseOptions, path: "__UnboundIosPin.g.cs", encoding: Encoding.UTF8);
+        var helperTree = CSharpSyntaxTree.ParseText(
+            synth.EmitHelperSource(),
+            parseOptions,
+            path: "__UnboundIosPin.g.cs",
+            encoding: Encoding.UTF8);
         updated = updated.AddSyntaxTrees(helperTree);
 
         // Safety fallback: validate only the helper tree and modified trees so we avoid full-compilation
@@ -92,16 +94,409 @@ internal static class PInvokeCallbackPinner
         return hasNewErrors ? compilation : updated;
     }
 
+    sealed class DelegateSynthesizer
+    {
+        readonly Dictionary<string, (string DelName, string Decl)> _delegates = new(StringComparer.Ordinal);
+        readonly Dictionary<string, (string WrapName, string Decl)> _wrappers = new(StringComparer.Ordinal);
+        int _nextDelId;
+        int _nextWrapId;
+
+        internal bool TryGetOrCreateWrapper(INamedTypeSymbol genericDelegate, out string delTypeFullName, out string wrapMethodName)
+        {
+            delTypeFullName = "";
+            wrapMethodName = "";
+            var invoke = genericDelegate.DelegateInvokeMethod;
+            if (invoke == null) return false;
+            if (!IsAccessibleFromAssemblyRoot(genericDelegate)) return false;
+
+            string retType = invoke.ReturnsVoid ? "void" : invoke.ReturnType.ToDisplayString(s_FullTypeFormat);
+            if (!invoke.ReturnsVoid && (invoke.ReturnType is IErrorTypeSymbol || !IsAccessibleFromAssemblyRoot(invoke.ReturnType)))
+                return false;
+
+            var paramDecls = new List<string>(invoke.Parameters.Length);
+            var lambdaParams = new List<string>(invoke.Parameters.Length);
+            var callArgs = new List<string>(invoke.Parameters.Length);
+            var sigKey = new StringBuilder();
+            sigKey.Append(retType).Append('(');
+
+            for (int i = 0; i < invoke.Parameters.Length; i++)
+            {
+                var p = invoke.Parameters[i];
+                if (p.Type is IErrorTypeSymbol || !IsAccessibleFromAssemblyRoot(p.Type))
+                    return false;
+                string refPrefix = p.RefKind switch
+                {
+                    RefKind.Ref => "ref ",
+                    RefKind.Out => "out ",
+                    RefKind.In => "in ",
+                    _ => "",
+                };
+                string pType = p.Type.ToDisplayString(s_FullTypeFormat);
+                if (i > 0) sigKey.Append(',');
+                sigKey.Append(refPrefix).Append(pType);
+                paramDecls.Add($"{refPrefix}{pType} a{i}");
+                lambdaParams.Add($"{refPrefix}{pType} a{i}");
+                callArgs.Add($"{refPrefix}a{i}");
+            }
+            sigKey.Append(')');
+
+            bool hasPtr = (!invoke.ReturnsVoid && invoke.ReturnType is IPointerTypeSymbol)
+                || invoke.Parameters.Any(p => p.Type is IPointerTypeSymbol);
+            string key = sigKey.ToString();
+            if (!_delegates.TryGetValue(key, out var delEntry))
+            {
+                string delName = $"__Del_{_nextDelId++}";
+                string unsafeKw = hasPtr ? "unsafe " : "";
+                string decl = $"        [global::System.Runtime.InteropServices.UnmanagedFunctionPointer(global::System.Runtime.InteropServices.CallingConvention.Cdecl)]\n" +
+                              $"        internal {unsafeKw}delegate {retType} {delName}({string.Join(", ", paramDecls)});";
+                delEntry = (delName, decl);
+                _delegates[key] = delEntry;
+            }
+
+            delTypeFullName = $"global::__UnboundIos.{delEntry.DelName}";
+            string origType = genericDelegate.ToDisplayString(s_FullTypeFormat);
+            string wrapKey = $"{origType}=>{delEntry.DelName}";
+            if (!_wrappers.TryGetValue(wrapKey, out var wrapEntry))
+            {
+                string wName = $"__Wrap_{_nextWrapId++}";
+                string bodyCall = invoke.ReturnsVoid
+                    ? $"({string.Join(", ", lambdaParams)}) => {{ cb({string.Join(", ", callArgs)}); }}"
+                    : $"({string.Join(", ", lambdaParams)}) => cb({string.Join(", ", callArgs)})";
+                string decl =
+                    $"            internal {(hasPtr ? "unsafe " : "")}static {delTypeFullName} {wName}({origType} cb)\n" +
+                    $"            {{\n" +
+                    $"                if (cb == null) return null;\n" +
+                    $"                return Keep<{delTypeFullName}>({bodyCall});\n" +
+                    $"            }}";
+                wrapEntry = (wName, decl);
+                _wrappers[wrapKey] = wrapEntry;
+            }
+            wrapMethodName = wrapEntry.WrapName;
+            return true;
+        }
+
+        internal string EmitHelperSource()
+        {
+            var sb = new StringBuilder(1024);
+            sb.AppendLine("namespace __UnboundIos");
+            sb.AppendLine("{");
+            foreach (var entry in _delegates.Values)
+                sb.AppendLine(entry.Decl);
+            sb.AppendLine("    internal static class __Pin");
+            sb.AppendLine("    {");
+            sb.AppendLine("        private static readonly global::System.Collections.Generic.HashSet<global::System.Delegate> s_Pinned =");
+            sb.AppendLine("            new global::System.Collections.Generic.HashSet<global::System.Delegate>();");
+            sb.AppendLine("        internal static volatile bool Never;");
+            sb.AppendLine();
+            sb.AppendLine("        internal static T Keep<T>(T callback) where T : global::System.Delegate");
+            sb.AppendLine("        {");
+            sb.AppendLine("            if (callback != null)");
+            sb.AppendLine("            {");
+            sb.AppendLine("                lock (s_Pinned)");
+            sb.AppendLine("                {");
+            sb.AppendLine("                    s_Pinned.Add(callback);");
+            sb.AppendLine("                }");
+            sb.AppendLine("            }");
+            sb.AppendLine("            return callback;");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            sb.AppendLine("        internal static global::System.Type StructType<T>() where T : struct");
+            sb.AppendLine("        {");
+            sb.AppendLine("            if (Never) global::System.Runtime.InteropServices.Marshal.SizeOf<T>();");
+            sb.AppendLine("            return typeof(T);");
+            sb.AppendLine("        }");
+            foreach (var entry in _wrappers.Values)
+            {
+                sb.AppendLine();
+                sb.AppendLine(entry.Decl);
+            }
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+            return sb.ToString();
+        }
+    }
+
     sealed class Rewriter : CSharpSyntaxRewriter
     {
         readonly SemanticModel _model;
+        readonly DelegateSynthesizer _synth;
+        readonly bool _hasMonoString;
+        readonly bool _hasInteropContext;
+        int _externCounter;
         internal bool Changed { get; private set; }
 
-        internal Rewriter(SemanticModel model) => _model = model;
+        internal Rewriter(SemanticModel model, DelegateSynthesizer synth, bool hasMonoString, bool hasInteropContext)
+        {
+            _model = model;
+            _synth = synth;
+            _hasMonoString = hasMonoString;
+            _hasInteropContext = hasInteropContext;
+        }
+
+        public override SyntaxNode? VisitClassDeclaration(ClassDeclarationSyntax node)
+        {
+            var visited = (ClassDeclarationSyntax)base.VisitClassDeclaration(node)!;
+            return RewriteTypeMembers(node, visited, (t, members) => t.WithMembers(members));
+        }
+
+        public override SyntaxNode? VisitStructDeclaration(StructDeclarationSyntax node)
+        {
+            var visited = (StructDeclarationSyntax)base.VisitStructDeclaration(node)!;
+            return RewriteTypeMembers(node, visited, (t, members) => t.WithMembers(members));
+        }
+
+        TType RewriteTypeMembers<TType>(
+            TType originalNode,
+            TType visitedNode,
+            Func<TType, SyntaxList<MemberDeclarationSyntax>, TType> withMembers)
+            where TType : TypeDeclarationSyntax
+        {
+            var origMembers = originalNode.Members;
+            var visitedMembers = visitedNode.Members;
+            if (origMembers.Count != visitedMembers.Count)
+                return visitedNode;
+
+            List<MemberDeclarationSyntax>? updated = null;
+            for (int i = 0; i < origMembers.Count; i++)
+            {
+                if (origMembers[i] is MethodDeclarationSyntax origMethod
+                    && TryRewriteGenericDllImport(origMethod, out var wrapperMethod, out var renamedExtern))
+                {
+                    updated ??= visitedMembers.Take(i).ToList();
+                    updated.Add(renamedExtern!);
+                    updated.Add(wrapperMethod!);
+                    Changed = true;
+                }
+                else if (updated != null)
+                {
+                    updated.Add(visitedMembers[i]);
+                }
+            }
+            return updated != null ? withMembers(visitedNode, SyntaxFactory.List(updated)) : visitedNode;
+        }
+
+        bool TryRewriteGenericDllImport(
+            MethodDeclarationSyntax methodDecl,
+            out MethodDeclarationSyntax? wrapperMethod,
+            out MethodDeclarationSyntax? renamedExtern)
+        {
+            wrapperMethod = null;
+            renamedExtern = null;
+            if (!methodDecl.Modifiers.Any(SyntaxKind.ExternKeyword))
+                return false;
+            var methodSym = _model.GetDeclaredSymbol(methodDecl);
+            if (methodSym == null || !IsDllImport(methodSym) || methodSym.IsGenericMethod || methodSym.Parameters.Length == 0)
+                return false;
+
+            bool hasGenericDel = false;
+            var paramWraps = new (bool IsGenericDel, string DelType, string WrapName)[methodSym.Parameters.Length];
+            for (int i = 0; i < methodSym.Parameters.Length; i++)
+            {
+                var p = methodSym.Parameters[i];
+                if (p.RefKind == RefKind.None && !p.IsParams && IsClosedGenericDelegate(p.Type, out var namedDel))
+                {
+                    if (!_synth.TryGetOrCreateWrapper(namedDel!, out string delType, out string wrapName))
+                        return false;
+                    paramWraps[i] = (true, delType, wrapName);
+                    hasGenericDel = true;
+                }
+            }
+            if (!hasGenericDel)
+                return false;
+
+            string origName = methodDecl.Identifier.ValueText;
+            string externName = $"__UnboundExtern_{origName}_{_externCounter++}";
+
+            // Build rewritten extern method with non-generic delegate types and explicit EntryPoint.
+            var newExternParams = new List<ParameterSyntax>(methodDecl.ParameterList.Parameters.Count);
+            var forwardArgs = new List<ArgumentSyntax>(methodDecl.ParameterList.Parameters.Count);
+            for (int i = 0; i < methodDecl.ParameterList.Parameters.Count; i++)
+            {
+                var ps = methodDecl.ParameterList.Parameters[i];
+                var pSym = methodSym.Parameters[i];
+                string pName = ps.Identifier.ValueText;
+                if (paramWraps[i].IsGenericDel)
+                {
+                    var newType = SyntaxFactory.ParseTypeName(paramWraps[i].DelType).WithTriviaFrom(ps.Type!);
+                    newExternParams.Add(ps.WithType(newType));
+                    forwardArgs.Add(SyntaxFactory.Argument(
+                        SyntaxFactory.ParseExpression($"global::__UnboundIos.__Pin.{paramWraps[i].WrapName}({pName})")));
+                }
+                else
+                {
+                    newExternParams.Add(ps);
+                    ExpressionSyntax argExpr = SyntaxFactory.IdentifierName(pName);
+                    if (pSym.RefKind == RefKind.None && !pSym.IsParams && pSym.Type.TypeKind == TypeKind.Delegate && !ContainsTypeParameter(pSym.Type))
+                    {
+                        string dt = pSym.Type.ToDisplayString(s_FullTypeFormat);
+                        argExpr = SyntaxFactory.ParseExpression($"global::__UnboundIos.__Pin.Keep<{dt}>({pName})");
+                    }
+                    var arg = SyntaxFactory.Argument(argExpr);
+                    if (pSym.RefKind == RefKind.Ref)
+                        arg = arg.WithRefKindKeyword(SyntaxFactory.Token(SyntaxKind.RefKeyword));
+                    else if (pSym.RefKind == RefKind.Out)
+                        arg = arg.WithRefKindKeyword(SyntaxFactory.Token(SyntaxKind.OutKeyword));
+                    else if (pSym.RefKind == RefKind.In)
+                        arg = arg.WithRefKindKeyword(SyntaxFactory.Token(SyntaxKind.InKeyword));
+                    forwardArgs.Add(arg);
+                }
+            }
+
+            var externAttrs = EnsureDllImportEntryPoint(methodDecl.AttributeLists, origName);
+            var externModList = new List<SyntaxToken>
+            {
+                SyntaxFactory.Token(SyntaxKind.PrivateKeyword).WithTrailingTrivia(SyntaxFactory.Space),
+                SyntaxFactory.Token(SyntaxKind.StaticKeyword).WithTrailingTrivia(SyntaxFactory.Space),
+            };
+            if (methodDecl.Modifiers.Any(SyntaxKind.UnsafeKeyword))
+                externModList.Add(SyntaxFactory.Token(SyntaxKind.UnsafeKeyword).WithTrailingTrivia(SyntaxFactory.Space));
+            externModList.Add(SyntaxFactory.Token(SyntaxKind.ExternKeyword).WithTrailingTrivia(SyntaxFactory.Space));
+            var externModifiers = SyntaxFactory.TokenList(externModList);
+
+            renamedExtern = methodDecl
+                .WithAttributeLists(externAttrs)
+                .WithModifiers(externModifiers)
+                .WithIdentifier(SyntaxFactory.Identifier(externName).WithTriviaFrom(methodDecl.Identifier))
+                .WithParameterList(methodDecl.ParameterList.WithParameters(SyntaxFactory.SeparatedList(newExternParams)));
+
+            // Build forwarding wrapper keeping the exact original signature & accessibility.
+            var wrapperAttrs = RemoveDllImportAttributes(methodDecl.AttributeLists);
+            var wrapperModifiers = SyntaxFactory.TokenList(
+                methodDecl.Modifiers.Where(m => !m.IsKind(SyntaxKind.ExternKeyword)));
+            var callExpr = SyntaxFactory.InvocationExpression(
+                SyntaxFactory.IdentifierName(externName),
+                SyntaxFactory.ArgumentList(SyntaxFactory.SeparatedList(forwardArgs)));
+            StatementSyntax bodyStmt = methodSym.ReturnsVoid
+                ? SyntaxFactory.ExpressionStatement(callExpr)
+                : SyntaxFactory.ReturnStatement(callExpr);
+            var body = SyntaxFactory.Block(bodyStmt);
+
+            wrapperMethod = methodDecl
+                .WithAttributeLists(wrapperAttrs)
+                .WithModifiers(wrapperModifiers)
+                .WithSemicolonToken(default)
+                .WithBody(body);
+            return true;
+        }
+
+        static SyntaxList<AttributeListSyntax> EnsureDllImportEntryPoint(
+            SyntaxList<AttributeListSyntax> lists,
+            string originalEntryPoint)
+        {
+            var newLists = new List<AttributeListSyntax>(lists.Count);
+            foreach (var list in lists)
+            {
+                var newAttrs = new List<AttributeSyntax>(list.Attributes.Count);
+                foreach (var attr in list.Attributes)
+                {
+                    string attrName = attr.Name.ToString();
+                    if (attrName.EndsWith("DllImport", StringComparison.Ordinal)
+                        || attrName.EndsWith("DllImportAttribute", StringComparison.Ordinal))
+                    {
+                        bool hasEntryPoint = attr.ArgumentList != null
+                            && attr.ArgumentList.Arguments.Any(a => a.NameEquals?.Name.Identifier.ValueText == "EntryPoint");
+                        if (!hasEntryPoint && attr.ArgumentList != null)
+                        {
+                            var epArg = SyntaxFactory.AttributeArgument(
+                                SyntaxFactory.NameEquals(SyntaxFactory.IdentifierName("EntryPoint")),
+                                null,
+                                SyntaxFactory.LiteralExpression(
+                                    SyntaxKind.StringLiteralExpression,
+                                    SyntaxFactory.Literal(originalEntryPoint)));
+                            var updatedArgs = attr.ArgumentList.Arguments.Add(epArg);
+                            newAttrs.Add(attr.WithArgumentList(attr.ArgumentList.WithArguments(updatedArgs)));
+                            continue;
+                        }
+                    }
+                    newAttrs.Add(attr);
+                }
+                newLists.Add(list.WithAttributes(SyntaxFactory.SeparatedList(newAttrs)));
+            }
+            return SyntaxFactory.List(newLists);
+        }
+
+        static SyntaxList<AttributeListSyntax> RemoveDllImportAttributes(SyntaxList<AttributeListSyntax> lists)
+        {
+            var newLists = new List<AttributeListSyntax>(lists.Count);
+            foreach (var list in lists)
+            {
+                var kept = list.Attributes
+                    .Where(a =>
+                    {
+                        string n = a.Name.ToString();
+                        return !n.EndsWith("DllImport", StringComparison.Ordinal)
+                            && !n.EndsWith("DllImportAttribute", StringComparison.Ordinal);
+                    })
+                    .ToList();
+                if (kept.Count > 0)
+                    newLists.Add(list.WithAttributes(SyntaxFactory.SeparatedList(kept)));
+            }
+            return SyntaxFactory.List(newLists);
+        }
+
+        public override SyntaxNode? VisitTypeOfExpression(TypeOfExpressionSyntax node)
+        {
+            if (!_hasInteropContext)
+                return base.VisitTypeOfExpression(node);
+            if (node.Ancestors().OfType<AttributeSyntax>().Any())
+                return base.VisitTypeOfExpression(node);
+
+            var typeInfo = _model.GetTypeInfo(node.Type);
+            if (typeInfo.Type is INamedTypeSymbol named
+                && named.TypeKind == TypeKind.Struct
+                && !named.IsRefLikeType
+                && named.SpecialType == SpecialType.None
+                && !named.IsGenericType
+                && named.OriginalDefinition.SpecialType == SpecialType.None
+                && !ContainsTypeParameter(named)
+                && IsAccessibleFromAssemblyRoot(named))
+            {
+                string fullName = named.ToDisplayString(s_FullTypeFormat);
+                Changed = true;
+                return SyntaxFactory.ParseExpression($"global::__UnboundIos.__Pin.StructType<{fullName}>()")
+                    .WithTriviaFrom(node);
+            }
+            return base.VisitTypeOfExpression(node);
+        }
 
         public override SyntaxNode? VisitInvocationExpression(InvocationExpressionSyntax node)
         {
             var targetMethod = (_model.GetOperation(node) as IInvocationOperation)?.TargetMethod;
+
+            // Redirect `string.GetHashCode()` to deterministic Mono/IL2CPP 32-bit hash.
+            if (_hasMonoString
+                && targetMethod != null
+                && targetMethod.Name == "GetHashCode"
+                && targetMethod.Parameters.Length == 0
+                && targetMethod.ContainingType?.SpecialType == SpecialType.System_String
+                && node.Expression is MemberAccessExpressionSyntax ma
+                && node.ArgumentList.Arguments.Count == 0)
+            {
+                var visitedReceiver = (ExpressionSyntax)Visit(ma.Expression)!;
+                Changed = true;
+                return SyntaxFactory.ParseExpression(
+                        $"global::Unbound.MonoString.GetHashCode({visitedReceiver.WithoutTrivia().ToFullString()})")
+                    .WithTriviaFrom(node);
+            }
+
+            // Rewrite `Marshal.GetFunctionPointerForDelegate(genericDelegate)` through non-generic delegate.
+            if (targetMethod != null
+                && IsGetFunctionPointerForDelegate(targetMethod)
+                && node.ArgumentList.Arguments.Count == 1)
+            {
+                var arg0 = node.ArgumentList.Arguments[0];
+                if (ShouldPinArgument(targetMethod, arg0, 0, out var delType)
+                    && IsClosedGenericDelegate(delType!, out var namedGenDel)
+                    && _synth.TryGetOrCreateWrapper(namedGenDel!, out _, out string wrapName))
+                {
+                    var visitedExpr = (ExpressionSyntax)Visit(arg0.Expression)!;
+                    Changed = true;
+                    return SyntaxFactory.ParseExpression(
+                            $"global::System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(global::__UnboundIos.__Pin.{wrapName}({visitedExpr.WithoutTrivia().ToFullString()}))")
+                        .WithTriviaFrom(node);
+                }
+            }
+
             bool isPInvoke = targetMethod != null && (IsDllImport(targetMethod) || IsGetFunctionPointerForDelegate(targetMethod));
             if (!isPInvoke || targetMethod == null || node.ArgumentList.Arguments.Count == 0)
                 return base.VisitInvocationExpression(node);
@@ -171,7 +566,6 @@ internal static class PInvokeCallbackPinner
             ITypeSymbol candidate = param.Type;
             if (candidate.TypeKind != TypeKind.Delegate)
             {
-                // Marshal.GetFunctionPointerForDelegate(Delegate) or generic <TDelegate>(TDelegate)
                 var typeInfo = _model.GetTypeInfo(arg.Expression);
                 if (typeInfo.Type is { TypeKind: TypeKind.Delegate })
                     candidate = typeInfo.Type;
@@ -188,6 +582,20 @@ internal static class PInvokeCallbackPinner
 
             delegateType = candidate;
             return true;
+        }
+
+        static bool IsClosedGenericDelegate(ITypeSymbol type, out INamedTypeSymbol? named)
+        {
+            if (type is INamedTypeSymbol n
+                && n.TypeKind == TypeKind.Delegate
+                && n.IsGenericType
+                && !ContainsTypeParameter(n))
+            {
+                named = n;
+                return true;
+            }
+            named = null;
+            return false;
         }
 
         static bool IsDllImport(IMethodSymbol method)
@@ -214,6 +622,8 @@ internal static class PInvokeCallbackPinner
         static bool ContainsTypeParameter(ITypeSymbol type)
         {
             if (type.TypeKind == TypeKind.TypeParameter) return true;
+            if (type is IArrayTypeSymbol arr) return ContainsTypeParameter(arr.ElementType);
+            if (type is IPointerTypeSymbol ptr) return ContainsTypeParameter(ptr.PointedAtType);
             if (type is INamedTypeSymbol named)
             {
                 foreach (var ta in named.TypeArguments)
@@ -223,5 +633,20 @@ internal static class PInvokeCallbackPinner
             }
             return false;
         }
+    }
+
+    static bool IsAccessibleFromAssemblyRoot(ITypeSymbol type)
+    {
+        if (type is IArrayTypeSymbol arr) return IsAccessibleFromAssemblyRoot(arr.ElementType);
+        if (type is IPointerTypeSymbol ptr) return IsAccessibleFromAssemblyRoot(ptr.PointedAtType);
+        if (type is not INamedTypeSymbol named) return true;
+        for (INamedTypeSymbol? cur = named; cur != null; cur = cur.ContainingType)
+        {
+            if (cur.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Internal or Accessibility.ProtectedOrInternal))
+                return false;
+        }
+        foreach (var ta in named.TypeArguments)
+            if (!IsAccessibleFromAssemblyRoot(ta)) return false;
+        return true;
     }
 }
