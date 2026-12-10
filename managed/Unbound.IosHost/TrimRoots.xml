@@ -1,56 +1,58 @@
 <linker>
-  <!-- Preserve core UnityEngine types, their [ClassId] attributes, Read(...) deserializers,
-       and constructors needed by ObjectGraphBuilder, ComponentFactory, and Resources.Load*. -->
+  <!-- Preserve core UnityEngine types' constructors and fields (plus [ClassId] custom attributes)
+       for ObjectGraphBuilder, ComponentFactory, and Resources.Load*, without forcing NativeAOT
+       to compile unused desktop/Editor methods on these types. ReadSerialized is dispatched via
+       direct virtual/delegate calls and does not require reflection rooting. -->
   <assembly fullname="UnityEngine.CoreModule">
-    <type fullname="UnityEngine.Object" preserve="all" />
-    <type fullname="UnityEngine.Component" preserve="all" />
-    <type fullname="UnityEngine.Behaviour" preserve="all" />
-    <type fullname="UnityEngine.MonoBehaviour" preserve="all" />
-    <type fullname="UnityEngine.ScriptableObject" preserve="all" />
-    <type fullname="UnityEngine.GameObject" preserve="all" />
-    <type fullname="UnityEngine.Transform" preserve="all" />
-    <type fullname="UnityEngine.RectTransform" preserve="all" />
-    <type fullname="UnityEngine.Camera" preserve="all" />
-    <type fullname="UnityEngine.Light" preserve="all" />
-    <type fullname="UnityEngine.AudioListener" preserve="all" />
-    <type fullname="UnityEngine.AudioSource" preserve="all" />
-    <type fullname="UnityEngine.MeshFilter" preserve="all" />
-    <type fullname="UnityEngine.MeshRenderer" preserve="all" />
-    <type fullname="UnityEngine.SkinnedMeshRenderer" preserve="all" />
-    <type fullname="UnityEngine.SpriteRenderer" preserve="all" />
-    <type fullname="UnityEngine.Canvas" preserve="all" />
-    <type fullname="UnityEngine.CanvasRenderer" preserve="all" />
-    <type fullname="UnityEngine.CanvasGroup" preserve="all" />
-    <type fullname="UnityEngine.Mesh" preserve="all" />
-    <type fullname="UnityEngine.Material" preserve="all" />
-    <type fullname="UnityEngine.Texture2D" preserve="all" />
-    <type fullname="UnityEngine.RenderTexture" preserve="all" />
-    <type fullname="UnityEngine.Sprite" preserve="all" />
-    <type fullname="UnityEngine.Font" preserve="all" />
-    <type fullname="UnityEngine.TextAsset" preserve="all" />
-    <type fullname="UnityEngine.AudioClip" preserve="all" />
-    <type fullname="UnityEngine.Shader" preserve="all" />
-    <type fullname="UnityEngine.AnimationClip" preserve="all" />
-    <type fullname="UnityEngine.RuntimeAnimatorController" preserve="all" />
-    <type fullname="UnityEngine.AnimatorOverrideController" preserve="all" />
-    <type fullname="UnityEngine.Animator" preserve="all" />
-    <type fullname="UnityEngine.Animation" preserve="all" />
-    <type fullname="UnityEngine.ParticleSystem" preserve="all" />
-    <type fullname="UnityEngine.ParticleSystemRenderer" preserve="all" />
-    <type fullname="UnityEngine.TrailRenderer" preserve="all" />
-    <type fullname="UnityEngine.LineRenderer" preserve="all" />
-    <type fullname="UnityEngine.BoxCollider" preserve="all" />
-    <type fullname="UnityEngine.SphereCollider" preserve="all" />
-    <type fullname="UnityEngine.CapsuleCollider" preserve="all" />
-    <type fullname="UnityEngine.MeshCollider" preserve="all" />
-    <type fullname="UnityEngine.Rigidbody" preserve="all" />
-    <type fullname="UnityEngine.BoxCollider2D" preserve="all" />
-    <type fullname="UnityEngine.CircleCollider2D" preserve="all" />
-    <type fullname="UnityEngine.PolygonCollider2D" preserve="all" />
-    <type fullname="UnityEngine.Rigidbody2D" preserve="all" />
-    <type fullname="UnityEngine.Rendering.SortingGroup" preserve="all" />
-    <type fullname="UnityEngine.U2D.SpriteAtlas" preserve="all" />
-    <type fullname="UnityEngine.RenderSettings" preserve="all" />
+    <type fullname="UnityEngine.Object" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Component" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Behaviour" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.MonoBehaviour" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.ScriptableObject" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.GameObject" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Transform" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.RectTransform" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Camera" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Light" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.AudioListener" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.AudioSource" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.MeshFilter" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.MeshRenderer" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.SkinnedMeshRenderer" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.SpriteRenderer" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Canvas" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.CanvasRenderer" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.CanvasGroup" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Mesh" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Material" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Texture2D" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.RenderTexture" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Sprite" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Font" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.TextAsset" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.AudioClip" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Shader" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.AnimationClip" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.RuntimeAnimatorController" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.AnimatorOverrideController" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Animator" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Animation" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.ParticleSystem" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.ParticleSystemRenderer" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.TrailRenderer" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.LineRenderer" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.BoxCollider" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.SphereCollider" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.CapsuleCollider" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.MeshCollider" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Rigidbody" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.BoxCollider2D" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.CircleCollider2D" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.PolygonCollider2D" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Rigidbody2D" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Rendering.SortingGroup" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.U2D.SpriteAtlas" preserve="fields"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.RenderSettings" preserve="fields"><method name=".ctor" /></type>
     <type fullname="UnityEngine.Events.*" preserve="all" />
     <!-- Preserve all UnityEngine.PlayerLoop phase structs and nested leaf structs
          discovered by reflection in PlayerLoopDriver.DefaultLoop / MeasuredDefaultLoop. -->

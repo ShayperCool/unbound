@@ -2309,9 +2309,12 @@ struct IosCompiledManaged {
     dll_paths: Vec<PathBuf>,
     root_assembly_names: Vec<String>,
     /// Specific `(assembly, full_type_name)` entries to preserve in `GameTrimRoots.xml`
-    /// (scene/Resources `MonoBehaviour`s, `[RuntimeInitializeOnLoadMethod]`, and `[Preserve]`
-    /// types) without rooting entire third-party/package assemblies.
+    /// (scene/Resources `MonoBehaviour`s, `[RuntimeInitializeOnLoadMethod]`, `[Preserve]`,
+    /// `[Inject]`, and concrete `MonoBehaviour`/`ScriptableObject` subclasses).
     root_types: BTreeMap<String, BTreeSet<String>>,
+    /// Data-only `[Serializable]` `(assembly, full_type_name)` entries preserved with fields and
+    /// constructors only (`preserve="fields"` + `.ctor`), keeping unused methods trimmed.
+    serializable_types: BTreeMap<String, BTreeSet<String>>,
     /// Aggregated Unity `link.xml` rules converted into `LinkXmlTrimRoots.xml`.
     link_rules: UnityLinkRules,
     /// Assemblies to scan for `[RuntimeInitializeOnLoadMethod]` at runtime.
@@ -2422,18 +2425,35 @@ fn build_managed_ios_aot(
         ));
     }
 
-    if !compiled.root_types.is_empty() {
+    if !compiled.root_types.is_empty() || !compiled.serializable_types.is_empty() {
+        let mut all_asms: BTreeSet<&String> = BTreeSet::new();
+        all_asms.extend(compiled.root_types.keys());
+        all_asms.extend(compiled.serializable_types.keys());
         let mut roots_xml = String::from("<linker>\n");
-        for (asm, types) in &compiled.root_types {
+        for asm in all_asms {
             roots_xml.push_str(&format!("  <assembly fullname=\"{}\">\n", xml_escape(asm)));
-            for ty in types {
-                let esc = xml_escape(ty);
-                roots_xml.push_str(&format!(
-                    "    <type fullname=\"{esc}\" preserve=\"all\" />\n"
-                ));
-                roots_xml.push_str(&format!(
-                    "    <type fullname=\"{esc}+*\" preserve=\"all\" />\n"
-                ));
+            let full_set = compiled.root_types.get(asm);
+            if let Some(types) = full_set {
+                for ty in types {
+                    let esc = xml_escape(ty);
+                    roots_xml.push_str(&format!(
+                        "    <type fullname=\"{esc}\" preserve=\"all\" />\n"
+                    ));
+                    roots_xml.push_str(&format!(
+                        "    <type fullname=\"{esc}+*\" preserve=\"fields\"><method name=\".ctor\" /></type>\n"
+                    ));
+                }
+            }
+            if let Some(ser_types) = compiled.serializable_types.get(asm) {
+                for ty in ser_types {
+                    if full_set.is_some_and(|s| s.contains(ty)) {
+                        continue;
+                    }
+                    let esc = xml_escape(ty);
+                    roots_xml.push_str(&format!(
+                        "    <type fullname=\"{esc}\" preserve=\"fields\"><method name=\".ctor\" /></type>\n"
+                    ));
+                }
             }
             roots_xml.push_str("  </assembly>\n");
         }
@@ -3418,6 +3438,7 @@ fn compile_ios_scripts(
 
     let mut initializer_types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut preserved_types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut serializable_types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     // Discover custom attributes derived from `UnityEngine.Scripting.PreserveAttribute` so
     // types attributed with them are rooted under NativeAOT just like UnityLinker does.
@@ -3426,10 +3447,6 @@ fn compile_ios_scripts(
         "PreserveAttribute".to_string(),
         "UnityEngine.Scripting.Preserve".to_string(),
         "UnityEngine.Scripting.PreserveAttribute".to_string(),
-        "Serializable".to_string(),
-        "SerializableAttribute".to_string(),
-        "System.Serializable".to_string(),
-        "System.SerializableAttribute".to_string(),
         // Common Unity DI attributes (Zenject/Extenject, VContainer, Reflex) that derive from
         // PreserveAttribute in precompiled assemblies and rely on reflection instantiation.
         "Inject".to_string(),
@@ -3506,7 +3523,7 @@ fn compile_ios_scripts(
                     }
                     if text.contains("Serializable") {
                         for ser_ty in extract_serializable_type_names(text, &namespace) {
-                            preserved_types
+                            serializable_types
                                 .entry(asm.name.clone())
                                 .or_default()
                                 .insert(ser_ty);
@@ -3756,6 +3773,17 @@ fn compile_ios_scripts(
                 && !result.root_assembly_names.contains(&asm_name)
             {
                 result.root_types.entry(asm_name).or_default().extend(types);
+            }
+        }
+        for (asm_name, types) in serializable_types {
+            if compiled_set.contains(asm_name.as_str())
+                && !result.root_assembly_names.contains(&asm_name)
+            {
+                result
+                    .serializable_types
+                    .entry(asm_name)
+                    .or_default()
+                    .extend(types);
             }
         }
         if result.root_assembly_names.is_empty() && result.root_types.is_empty() {
