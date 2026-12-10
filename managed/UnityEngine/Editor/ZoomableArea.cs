@@ -15,6 +15,7 @@ namespace UnityEditor
         const float DefaultMinScale = 1e-5f;
         const float DefaultMaxScale = 100000f;
         const float DefaultMinWidth = 0.05f;
+        const float DefaultMinHeight = 0.05f;
         const float DefaultSliderSize = 13f;
 
         [SerializeField] bool m_HRangeLocked;
@@ -60,15 +61,13 @@ namespace UnityEditor
         [SerializeField] bool m_MinimalGUI;
 
         public ZoomableArea()
+            : this(false, true, true)
         {
-            m_MinimalGUI = false;
         }
 
         public ZoomableArea(bool minimalGUI)
+            : this(minimalGUI, true, true)
         {
-            // Matches Unity 6000.0.71f1 Editor: the 1-argument constructor leaves m_MinimalGUI false
-            // while the 2- and 3-argument constructors apply minimalGUI and slider zoom flags.
-            m_MinimalGUI = false;
         }
 
         public ZoomableArea(bool minimalGUI, bool enableSliderZoom)
@@ -97,68 +96,87 @@ namespace UnityEditor
         public float hRangeMin
         {
             get => m_HAllowExceedBaseRangeMin ? float.NegativeInfinity : m_HBaseRangeMin;
-            set => SetRangeBound(ref m_HBaseRangeMin, ref m_HAllowExceedBaseRangeMin, value);
+            set => SetRangeBound(ref m_HBaseRangeMin, ref m_HAllowExceedBaseRangeMin, value, 0f);
         }
 
         public float hRangeMax
         {
             get => m_HAllowExceedBaseRangeMax ? float.PositiveInfinity : m_HBaseRangeMax;
-            set => SetRangeBound(ref m_HBaseRangeMax, ref m_HAllowExceedBaseRangeMax, value);
+            set => SetRangeBound(ref m_HBaseRangeMax, ref m_HAllowExceedBaseRangeMax, value, 1f);
         }
 
         public float vRangeMin
         {
             get => m_VAllowExceedBaseRangeMin ? float.NegativeInfinity : m_VBaseRangeMin;
-            set => SetRangeBound(ref m_VBaseRangeMin, ref m_VAllowExceedBaseRangeMin, value);
+            set => SetRangeBound(ref m_VBaseRangeMin, ref m_VAllowExceedBaseRangeMin, value, 0f);
         }
 
         public float vRangeMax
         {
             get => m_VAllowExceedBaseRangeMax ? float.PositiveInfinity : m_VBaseRangeMax;
-            set => SetRangeBound(ref m_VBaseRangeMax, ref m_VAllowExceedBaseRangeMax, value);
+            set => SetRangeBound(ref m_VBaseRangeMax, ref m_VAllowExceedBaseRangeMax, value, 1f);
         }
 
-        static void SetRangeBound(ref float baseBound, ref bool allowExceed, float value)
+        static void SetRangeBound(ref float baseBound, ref bool allowExceed, float value, float defaultBound)
         {
             if (float.IsInfinity(value))
             {
                 allowExceed = true;
+                baseBound = defaultBound;
             }
-            else
+            else if (!float.IsNaN(value))
             {
                 allowExceed = false;
                 baseBound = value;
             }
         }
 
+        static float ClampScaleLimit(float value, float fallback)
+        {
+            if (float.IsNaN(value))
+                return fallback;
+            return Mathf.Clamp(value, DefaultMinScale, DefaultMaxScale);
+        }
+
         public float minWidth
         {
             get => m_MinWidth;
-            set => m_MinWidth = value > 0f ? value : DefaultMinWidth;
+            set
+            {
+                if (value > 0f)
+                {
+                    m_MinWidth = value;
+                }
+                else
+                {
+                    Debug.LogWarning("Zoomable area width cannot have a value of or below 0. Reverting back to a default value of 0.05f");
+                    m_MinWidth = DefaultMinWidth;
+                }
+            }
         }
 
         public float hScaleMin
         {
             get => m_HScaleMin;
-            set => m_HScaleMin = Mathf.Clamp(value, DefaultMinScale, DefaultMaxScale);
+            set => m_HScaleMin = ClampScaleLimit(value, DefaultMinScale);
         }
 
         public float hScaleMax
         {
             get => m_HScaleMax;
-            set => m_HScaleMax = Mathf.Clamp(value, DefaultMinScale, DefaultMaxScale);
+            set => m_HScaleMax = ClampScaleLimit(value, DefaultMaxScale);
         }
 
         public float vScaleMin
         {
             get => m_VScaleMin;
-            set => m_VScaleMin = Mathf.Clamp(value, DefaultMinScale, DefaultMaxScale);
+            set => m_VScaleMin = ClampScaleLimit(value, DefaultMinScale);
         }
 
         public float vScaleMax
         {
             get => m_VScaleMax;
-            set => m_VScaleMax = Mathf.Clamp(value, DefaultMinScale, DefaultMaxScale);
+            set => m_VScaleMax = ClampScaleLimit(value, DefaultMaxScale);
         }
 
         public bool scaleWithWindow { get => m_ScaleWithWindow; set => m_ScaleWithWindow = value; }
@@ -217,8 +235,12 @@ namespace UnityEditor
         public float topmargin { get => m_MarginTop; set => m_MarginTop = value; }
         public float bottommargin { get => m_MarginBottom; set => m_MarginBottom = value; }
 
-        public float vSliderWidth => !m_VSlider || m_MinimalGUI ? 0f : DefaultSliderSize;
-        public float hSliderHeight => !m_HSlider || m_MinimalGUI ? 0f : DefaultSliderSize;
+        // Matches Unity 6000.0.71f1: vSliderWidth/hSliderHeight report sliderWidth (13 when enabled),
+        // while minimalGUI collapses only the visual slider thickness reserved inside rect.
+        public float vSliderWidth => m_VSlider ? DefaultSliderSize : 0f;
+        public float hSliderHeight => m_HSlider ? DefaultSliderSize : 0f;
+        float visualVSliderWidth => m_VSlider && !m_MinimalGUI ? DefaultSliderSize : 0f;
+        float visualHSliderHeight => m_HSlider && !m_MinimalGUI ? DefaultSliderSize : 0f;
 
         public Rect drawRect => m_DrawArea;
 
@@ -229,10 +251,10 @@ namespace UnityEditor
 
         public Rect rect
         {
-            get => new Rect(m_DrawArea.x, m_DrawArea.y, m_DrawArea.width + vSliderWidth, m_DrawArea.height + hSliderHeight);
+            get => new Rect(m_DrawArea.x, m_DrawArea.y, m_DrawArea.width + visualVSliderWidth, m_DrawArea.height + visualHSliderHeight);
             set
             {
-                Rect newDrawArea = new Rect(value.x, value.y, value.width - vSliderWidth, value.height - hSliderHeight);
+                Rect newDrawArea = new Rect(value.x, value.y, value.width - visualVSliderWidth, value.height - visualHSliderHeight);
                 if (newDrawArea != m_DrawArea)
                 {
                     if (m_ScaleWithWindow)
@@ -272,8 +294,8 @@ namespace UnityEditor
             }
             set
             {
-                float clampedWidth = value.width == 0f ? 0.0001f : value.width;
-                float clampedHeight = value.height == 0f ? 0.0001f : value.height;
+                float clampedWidth = Mathf.Max(value.width, m_MinWidth);
+                float clampedHeight = Mathf.Max(value.height, DefaultMinHeight);
                 if (m_UpDirection == YDirection.Positive)
                 {
                     m_Scale.x = m_DrawArea.width / clampedWidth;
@@ -294,48 +316,52 @@ namespace UnityEditor
 
         public Rect shownAreaInsideMargins
         {
-            get
-            {
-                float left = m_MarginLeft / m_Scale.x;
-                float right = m_MarginRight / m_Scale.x;
-                float absScaleY = Mathf.Abs(m_Scale.y);
-                float top = m_MarginTop / absScaleY;
-                float bottom = m_MarginBottom / absScaleY;
-
-                Rect area = shownArea;
-                area.x += left;
-                area.width -= left + right;
-                if (m_UpDirection == YDirection.Positive)
-                    area.y += bottom;
-                else
-                    area.y += top;
-                area.height -= top + bottom;
-                return area;
-            }
+            get => GetShownAreaInsideMargins();
             set
             {
-                float drawWidth = m_DrawArea.width - m_MarginLeft - m_MarginRight;
-                float drawHeight = m_DrawArea.height - m_MarginTop - m_MarginBottom;
-                if (drawWidth <= 0f || drawHeight <= 0f)
-                {
-                    shownArea = value;
-                    return;
-                }
-                float clampedWidth = value.width == 0f ? 0.0001f : value.width;
-                float clampedHeight = value.height == 0f ? 0.0001f : value.height;
+                ApplyShownAreaInsideMargins(value, applyHorizontal: true, applyVertical: true);
+                EnforceScaleAndRange();
+            }
+        }
+
+        Rect GetShownAreaInsideMargins()
+        {
+            float left = m_MarginLeft / m_Scale.x;
+            float right = m_MarginRight / m_Scale.x;
+            float top = m_MarginTop / m_Scale.y;
+            float bottom = m_MarginBottom / m_Scale.y;
+
+            Rect area = shownArea;
+            area.x += left;
+            area.width -= left + right;
+            area.y -= top;
+            area.height += top + bottom;
+            return area;
+        }
+
+        void ApplyShownAreaInsideMargins(Rect value, bool applyHorizontal, bool applyVertical)
+        {
+            if (applyHorizontal)
+            {
+                float drawWidth = Mathf.Max(m_DrawArea.width - m_MarginLeft - m_MarginRight, m_MinWidth);
+                float clampedWidth = Mathf.Max(value.width, m_MinWidth);
                 m_Scale.x = drawWidth / clampedWidth;
                 m_Translation.x = m_MarginLeft - value.x * m_Scale.x;
+            }
+            if (applyVertical)
+            {
+                float drawHeight = Mathf.Max(m_DrawArea.height - m_MarginTop - m_MarginBottom, DefaultMinHeight);
+                float clampedHeight = Mathf.Max(value.height, DefaultMinHeight);
                 if (m_UpDirection == YDirection.Positive)
                 {
                     m_Scale.y = -drawHeight / clampedHeight;
-                    m_Translation.y = m_DrawArea.height - m_MarginBottom - value.y * m_Scale.y;
+                    m_Translation.y = m_DrawArea.height - m_MarginTop - value.y * m_Scale.y;
                 }
                 else
                 {
                     m_Scale.y = drawHeight / clampedHeight;
                     m_Translation.y = m_MarginTop - value.y * m_Scale.y;
                 }
-                EnforceScaleAndRange();
             }
         }
 
@@ -346,6 +372,51 @@ namespace UnityEditor
             EnforceScaleAndRange();
         }
 
+        public void SetScaleFocused(Vector2 focalPoint, Vector2 newScale)
+        {
+            SetScaleFocused(focalPoint, newScale, false, false);
+        }
+
+        public void SetScaleFocused(Vector2 focalPoint, Vector2 newScale, bool lockHorizontal, bool lockVertical)
+        {
+            if (m_UniformScale)
+                lockHorizontal = lockVertical = lockHorizontal || lockVertical;
+
+            float minH = Mathf.Max(m_HScaleMin, DefaultMinScale);
+            float maxH = Mathf.Max(m_HScaleMax, minH);
+            float minV = Mathf.Max(m_VScaleMin, DefaultMinScale);
+            float maxV = Mathf.Max(m_VScaleMax, minV);
+
+            Vector2 targetScale = m_Scale;
+            if (!lockHorizontal && !float.IsNaN(newScale.x))
+                targetScale.x = Mathf.Clamp(newScale.x, minH, maxH);
+            if (!lockVertical && !float.IsNaN(newScale.y))
+            {
+                float absY = Mathf.Clamp(Mathf.Abs(newScale.y), minV, maxV);
+                targetScale.y = m_UpDirection == YDirection.Positive ? -absY : absY;
+            }
+
+            if (!float.IsNaN(focalPoint.x) && !float.IsNaN(focalPoint.y))
+            {
+                m_Translation.x += focalPoint.x * (m_Scale.x - targetScale.x);
+                m_Translation.y += focalPoint.y * (m_Scale.y - targetScale.y);
+            }
+            m_Scale = targetScale;
+            EnforceScaleAndRange();
+        }
+
+        static float FocalPivot(float oldMin, float oldSize, float newMin, float newSize)
+        {
+            float denom = oldSize - newSize;
+            if (Mathf.Abs(denom) > 1e-6f)
+            {
+                float t = (newMin - oldMin) / denom;
+                if (!float.IsNaN(t) && !float.IsInfinity(t))
+                    return Mathf.Clamp01(t);
+            }
+            return 0.5f;
+        }
+
         public void EnforceScaleAndRange()
         {
             float minH = Mathf.Max(m_HScaleMin, DefaultMinScale);
@@ -353,70 +424,121 @@ namespace UnityEditor
             float minV = Mathf.Max(m_VScaleMin, DefaultMinScale);
             float maxV = Mathf.Max(m_VScaleMax, minV);
 
-            if (!float.IsNaN(m_Scale.x))
-                m_Scale.x = Mathf.Clamp(m_Scale.x, minH, maxH);
+            Rect oldArea = m_LastShownAreaInsideMargins;
+            bool wasFiniteScale = !float.IsNaN(m_Scale.x) && !float.IsInfinity(m_Scale.x) && Mathf.Abs(m_Scale.x) > 0f
+                && !float.IsNaN(m_Scale.y) && !float.IsInfinity(m_Scale.y) && Mathf.Abs(m_Scale.y) > 0f;
+            Rect currentArea = wasFiniteScale ? GetShownAreaInsideMargins() : oldArea;
 
-            if (!float.IsNaN(m_Scale.y))
+            float clampedX = float.IsNaN(m_Scale.x) || float.IsInfinity(m_Scale.x)
+                ? minH
+                : Mathf.Clamp(m_Scale.x, minH, maxH);
+            float clampedY;
+            if (float.IsNaN(m_Scale.y) || float.IsInfinity(m_Scale.y))
             {
-                if (m_UpDirection == YDirection.Positive)
-                    m_Scale.y = Mathf.Clamp(m_Scale.y, -maxV, -minV);
-                else
-                    m_Scale.y = Mathf.Clamp(m_Scale.y, minV, maxV);
+                clampedY = m_UpDirection == YDirection.Positive ? -minV : minV;
             }
-
-            Rect area = shownAreaInsideMargins;
-            bool adjusted = false;
-            if (!m_HAllowExceedBaseRangeMin && area.xMin < m_HBaseRangeMin)
+            else if (m_UpDirection == YDirection.Positive)
             {
-                area.x = m_HBaseRangeMin;
-                adjusted = true;
+                clampedY = Mathf.Clamp(m_Scale.y, -maxV, -minV);
             }
-            if (!m_HAllowExceedBaseRangeMax && area.xMax > m_HBaseRangeMax)
+            else
             {
-                float maxWidth = m_HAllowExceedBaseRangeMin ? area.width : Mathf.Min(area.width, m_HBaseRangeMax - m_HBaseRangeMin);
-                area.width = maxWidth;
-                area.x = m_HBaseRangeMax - maxWidth;
-                adjusted = true;
-            }
-            if (!m_VAllowExceedBaseRangeMin && area.yMin < m_VBaseRangeMin)
-            {
-                area.y = m_VBaseRangeMin;
-                adjusted = true;
-            }
-            if (!m_VAllowExceedBaseRangeMax && area.yMax > m_VBaseRangeMax)
-            {
-                float maxHeight = m_VAllowExceedBaseRangeMin ? area.height : Mathf.Min(area.height, m_VBaseRangeMax - m_VBaseRangeMin);
-                area.height = maxHeight;
-                area.y = m_VBaseRangeMax - maxHeight;
-                adjusted = true;
+                clampedY = Mathf.Clamp(m_Scale.y, minV, maxV);
             }
 
-            if (adjusted)
+            if (wasFiniteScale)
             {
-                float drawWidth = m_DrawArea.width - m_MarginLeft - m_MarginRight;
-                float drawHeight = m_DrawArea.height - m_MarginTop - m_MarginBottom;
-                if (drawWidth > 0f && area.width > 0f)
+                if (clampedX != m_Scale.x)
                 {
-                    m_Scale.x = Mathf.Clamp(drawWidth / area.width, minH, maxH);
-                    m_Translation.x = m_MarginLeft - area.x * m_Scale.x;
+                    float pivotX = FocalPivot(oldArea.x, oldArea.width, currentArea.x, currentArea.width);
+                    float focalX = Mathf.Lerp(currentArea.xMin, currentArea.xMax, pivotX);
+                    m_Translation.x += focalX * (m_Scale.x - clampedX);
                 }
-                if (drawHeight > 0f && area.height > 0f)
+                if (clampedY != m_Scale.y)
                 {
-                    float absY = Mathf.Clamp(drawHeight / area.height, minV, maxV);
-                    if (m_UpDirection == YDirection.Positive)
-                    {
-                        m_Scale.y = -absY;
-                        m_Translation.y = m_DrawArea.height - m_MarginBottom - area.y * m_Scale.y;
-                    }
-                    else
-                    {
-                        m_Scale.y = absY;
-                        m_Translation.y = m_MarginTop - area.y * m_Scale.y;
-                    }
+                    float pivotY = FocalPivot(oldArea.y, oldArea.height, currentArea.y, currentArea.height);
+                    float focalY = Mathf.Lerp(currentArea.yMin, currentArea.yMax, pivotY);
+                    m_Translation.y += focalY * (m_Scale.y - clampedY);
                 }
             }
+            m_Scale.x = clampedX;
+            m_Scale.y = clampedY;
 
-            m_LastShownAreaInsideMargins = shownAreaInsideMargins;
+            if (float.IsNaN(m_Translation.x) || float.IsInfinity(m_Translation.x))
+                m_Translation.x = 0f;
+            if (float.IsNaN(m_Translation.y) || float.IsInfinity(m_Translation.y))
+                m_Translation.y = 0f;
+
+            Rect area = GetShownAreaInsideMargins();
+            bool adjustH = false;
+            bool adjustV = false;
+
+            float hMinBound = m_HBaseRangeMin;
+            float hMaxBound = m_HBaseRangeMax;
+            if (!m_HAllowExceedBaseRangeMin && !m_HAllowExceedBaseRangeMax && hMaxBound < hMinBound)
+                (hMinBound, hMaxBound) = (hMaxBound, hMinBound);
+
+            if (!m_HAllowExceedBaseRangeMin && !m_HAllowExceedBaseRangeMax)
+            {
+                float span = Mathf.Max(hMaxBound - hMinBound, m_MinWidth);
+                if (area.width > span)
+                {
+                    area.width = span;
+                    adjustH = true;
+                }
+            }
+            if (!m_HAllowExceedBaseRangeMin && area.xMin < hMinBound)
+            {
+                area.x = hMinBound;
+                adjustH = true;
+            }
+            if (!m_HAllowExceedBaseRangeMax && area.xMax > hMaxBound)
+            {
+                area.x = hMaxBound - area.width;
+                if (!m_HAllowExceedBaseRangeMin && area.x < hMinBound)
+                    area.x = hMinBound;
+                adjustH = true;
+            }
+
+            float vMinBound = m_VBaseRangeMin;
+            float vMaxBound = m_VBaseRangeMax;
+            if (!m_VAllowExceedBaseRangeMin && !m_VAllowExceedBaseRangeMax && vMaxBound < vMinBound)
+                (vMinBound, vMaxBound) = (vMaxBound, vMinBound);
+
+            if (!m_VAllowExceedBaseRangeMin && !m_VAllowExceedBaseRangeMax)
+            {
+                float span = Mathf.Max(vMaxBound - vMinBound, DefaultMinHeight);
+                if (area.height > span)
+                {
+                    area.height = span;
+                    adjustV = true;
+                }
+            }
+            if (!m_VAllowExceedBaseRangeMin && area.yMin < vMinBound)
+            {
+                area.y = vMinBound;
+                adjustV = true;
+            }
+            if (!m_VAllowExceedBaseRangeMax && area.yMax > vMaxBound)
+            {
+                area.y = vMaxBound - area.height;
+                if (!m_VAllowExceedBaseRangeMin && area.y < vMinBound)
+                    area.y = vMinBound;
+                adjustV = true;
+            }
+
+            if (adjustH || adjustV)
+            {
+                ApplyShownAreaInsideMargins(area, adjustH, adjustV);
+                if (adjustH)
+                    m_Scale.x = Mathf.Clamp(m_Scale.x, minH, maxH);
+                if (adjustV)
+                    m_Scale.y = m_UpDirection == YDirection.Positive
+                        ? Mathf.Clamp(m_Scale.y, -maxV, -minV)
+                        : Mathf.Clamp(m_Scale.y, minV, maxV);
+            }
+
+            m_LastShownAreaInsideMargins = GetShownAreaInsideMargins();
         }
     }
 }

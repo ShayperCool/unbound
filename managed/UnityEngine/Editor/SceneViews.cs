@@ -1430,15 +1430,21 @@ namespace UnityEditor
             }
             wantsLessLayoutEvents = true;
             titleContent = GetLocalizedTitleContent();
+            UpdateZoomAreaAndParent();
         }
 
         float minScale => Mathf.Min(kDefaultMinScale, m_defaultScale > 0f ? m_defaultScale : kDefaultMinScale);
         float maxScale => Mathf.Max(kDefaultMaxScale, minScale);
         bool showToolbar { get => m_showToolbar; set => m_showToolbar = value; }
-        Rect viewInWindow => m_showToolbar
-            ? new Rect(0f, kDefaultToolbarHeight, position.width, position.height - kDefaultToolbarHeight)
-            : new Rect(0f, 0f, position.width, position.height);
-        internal Vector2 zoomAreaScale => EnsureZoomArea().scale;
+        Rect viewInWindow
+        {
+            get
+            {
+                float top = m_showToolbar ? kDefaultToolbarHeight : 0f;
+                return new Rect(0f, top, Mathf.Max(position.width, 0f), Mathf.Max(position.height - top, 0f));
+            }
+        }
+        internal Vector2 zoomAreaScale => m_ZoomArea != null ? m_ZoomArea.scale : Vector2.zero;
 
         ZoomableArea EnsureZoomArea()
         {
@@ -1453,11 +1459,7 @@ namespace UnityEditor
             {
                 uniformScale = true,
                 upDirection = ZoomableArea.YDirection.Negative,
-                hSlider = true,
-                vSlider = true,
-                scaleWithWindow = false,
             };
-            ConfigureZoomArea();
         }
 
         void ConfigureZoomArea()
@@ -1465,11 +1467,14 @@ namespace UnityEditor
             if (m_ZoomArea == null)
                 return;
             Rect view = viewInWindow;
-            m_defaultScale = kDefaultMinScale;
-            m_ZoomArea.hScaleMin = minScale;
-            m_ZoomArea.hScaleMax = maxScale;
-            m_ZoomArea.vScaleMin = minScale;
-            m_ZoomArea.vScaleMax = maxScale;
+            if (m_defaultScale <= 0f)
+                m_defaultScale = kDefaultMinScale;
+            float min = minScale;
+            float max = maxScale;
+            m_ZoomArea.hScaleMin = min;
+            m_ZoomArea.hScaleMax = max;
+            m_ZoomArea.vScaleMin = min;
+            m_ZoomArea.vScaleMax = max;
             m_ZoomArea.hBaseRangeMin = -view.width * 0.5f;
             m_ZoomArea.hBaseRangeMax = view.width * 0.5f;
             m_ZoomArea.vBaseRangeMin = -view.height * 0.5f;
@@ -1486,8 +1491,17 @@ namespace UnityEditor
         void SnapZoom(float newZoom)
         {
             var area = EnsureZoomArea();
-            float clamped = Mathf.Clamp(newZoom, area.hScaleMin, area.hScaleMax);
-            area.SetTransform(area.translation, new Vector2(clamped, clamped));
+            if (float.IsNaN(newZoom) || float.IsInfinity(newZoom))
+                return;
+            float snapped = Mathf.Clamp(newZoom, area.hScaleMin, area.hScaleMax);
+            float rounded = Mathf.Round(snapped);
+            if (rounded >= area.hScaleMin && rounded <= area.hScaleMax
+                && Mathf.Abs(Mathf.Log(snapped, 2f) - Mathf.Log(rounded, 2f)) <= 0.05f)
+            {
+                snapped = rounded;
+            }
+            Vector2 focalPoint = area.shownAreaInsideMargins.center;
+            area.SetScaleFocused(focalPoint, new Vector2(snapped, snapped));
         }
         internal bool m_Gizmos;
         [SerializeField] bool[] m_LowResolutionForAspectRatios = Array.Empty<bool>();
