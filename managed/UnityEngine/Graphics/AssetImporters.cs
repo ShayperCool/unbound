@@ -165,6 +165,7 @@ namespace Unbound.Runtime
             var name = declared ?? System.IO.Path.GetFileNameWithoutExtension(info.Path);
             shader.m_Name = name;
             shader.m_RenderQueue = ShaderLab.Queue(source);
+            shader.m_PassState = ShaderLab.ParsePassState(source);
             // The renderer knows a project shader by its content key: each file draws its own
             // source when several declare one name (tests/projects/shadernames).
             shader.m_SourceKey = declared != null ? Shader.ContentKey(declared, bytes) : null;
