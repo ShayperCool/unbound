@@ -483,6 +483,7 @@ pub fn create_pipeline(
     key: PipelineKey,
     vertex_stream_mask: u8,
     outputs: u8,
+    omit_fragment_depth_only: bool,
     pipeline_cache: Option<&VulkanPipelineCache>,
 ) -> wgpu::RenderPipeline {
     create_pipeline_inner(
@@ -493,6 +494,7 @@ pub fn create_pipeline(
         key,
         vertex_stream_mask,
         outputs,
+        omit_fragment_depth_only,
         None,
         pipeline_cache,
     )
@@ -522,6 +524,7 @@ pub fn create_pipeline_native_stages(
         key,
         vertex_stream_mask,
         outputs,
+        false,
         Some(native),
         pipeline_cache,
     )
@@ -536,6 +539,7 @@ fn create_pipeline_inner(
     key: PipelineKey,
     vertex_stream_mask: u8,
     outputs: u8,
+    omit_fragment_depth_only: bool,
     native: Option<&wgpu::NativeGraphicsStages>,
     pipeline_cache: Option<&VulkanPipelineCache>,
 ) -> Option<wgpu::RenderPipeline> {
@@ -667,6 +671,17 @@ fn create_pipeline_inner(
         && device
             .features()
             .contains(wgpu::Features::CONSERVATIVE_RASTERIZATION);
+    let alpha_to_coverage = s.alpha_to_mask && key.samples > 1;
+    let skip_fragment = omit_fragment_depth_only
+        && targets.is_empty()
+        && depth_stencil.is_some()
+        && native.is_none()
+        && !alpha_to_coverage
+        && matches!(
+            unbound_runtime::graphics_device::get(),
+            unbound_runtime::graphics_device::GraphicsDevice::Vulkan
+                | unbound_runtime::graphics_device::GraphicsDevice::Metal
+        );
     let desc = wgpu::RenderPipelineDescriptor {
         label: Some("unbound draw"),
         layout: Some(layout),
@@ -710,10 +725,10 @@ fn create_pipeline_inner(
             count: key.samples,
             // AlphaToMask only means something with samples (measured: without MSAA the
             // Editor draws the whole primitive).
-            alpha_to_coverage_enabled: s.alpha_to_mask && key.samples > 1,
+            alpha_to_coverage_enabled: alpha_to_coverage,
             ..Default::default()
         },
-        fragment: Some(wgpu::FragmentState {
+        fragment: (!skip_fragment).then_some(wgpu::FragmentState {
             module: fragment.0,
             entry_point: Some(fragment.1),
             compilation_options: Default::default(),
@@ -760,6 +775,18 @@ pub enum OutputKind {
     Float,
     Sint,
     Uint,
+}
+
+/// Whether a compiled fragment program has no depth writes, discards, sample-mask outputs, or
+/// storage/atomic side effects, allowing depth-only pipelines on Vulkan/Metal to omit the
+/// fragment stage completely for full hardware depth-only rasterization throughput.
+pub fn can_omit_fragment_for_depth_only(wgsl: &str) -> bool {
+    !writes_depth(wgsl)
+        && !wgsl.contains("discard")
+        && !wgsl.contains("sample_mask")
+        && !wgsl.contains("read_write")
+        && !wgsl.contains("texture_storage_")
+        && !wgsl.contains("atomic")
 }
 
 /// Whether a compiled fragment program writes the depth.
