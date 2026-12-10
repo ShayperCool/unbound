@@ -28,6 +28,7 @@
     <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
     <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
     <EnableAotAnalyzer>false</EnableAotAnalyzer>
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
     <NoWarn>$(NoWarn);NU1903;IL2026;IL2057;IL2060;IL2062;IL2065;IL2070;IL2072;IL2075;IL3050</NoWarn>
   </PropertyGroup>
 
@@ -37,6 +38,9 @@
     <!-- Resolve [DllImport("__Internal")] directly against static Obj-C/C++/Rust entry points
          in the final iOS executable (matches Unity iOS IL2CPP static linking). -->
     <DirectPInvoke Include="__Internal" />
+    <!-- Opt-in workaround for ILC ScannerFailedException on deep variant generic hierarchies
+         (e.g. UniTask IUniTaskAsyncEnumerator<object>); activated automatically on retry. -->
+    <IlcArg Include="--noscan" Condition="'$(UnboundIosDisableScanner)' == 'true'" />
   </ItemGroup>
 
   <!-- Project-specific game assemblies, TrimmerRootAssembly entries, and generated script

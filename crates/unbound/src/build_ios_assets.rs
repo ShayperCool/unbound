@@ -115,6 +115,182 @@ pub struct IosAssetPackSummary {
     pub texture_packed_bytes: u64,
 }
 
+/// Computes the set of asset file paths under `Assets/` reachable from enabled build scenes in
+/// `EditorBuildSettings.asset`, `Resources/` folders (outside `Editor/`), and `ProjectSettings/`.
+/// Returns `None` if no enabled build scenes exist (e.g. scene-less test projects) so the caller
+/// packs all project assets.
+fn collect_reachable_asset_paths(project: &Project) -> Option<BTreeSet<PathBuf>> {
+    let enabled_scenes: Vec<PathBuf> = project
+        .settings
+        .build_scenes
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| project.root.join(&s.path))
+        .filter(|p| p.is_file())
+        .collect();
+    if enabled_scenes.is_empty() {
+        return None;
+    }
+
+    let assets_root = project.root.join("Assets");
+    if !assets_root.is_dir() {
+        return None;
+    }
+
+    // Index GUID -> asset file path from `.meta` files under `Assets/`.
+    let mut guid_to_path: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut seeds: Vec<PathBuf> = enabled_scenes;
+
+    for entry in WalkDir::new(&assets_root)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(&project.root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case("Editor"))
+        {
+            continue;
+        }
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
+        {
+            if let Ok(text) = fs::read_to_string(path)
+                && let Some(guid) = extract_meta_guid(&text)
+            {
+                let asset_path = path.with_extension("");
+                if asset_path.is_file() {
+                    guid_to_path.insert(guid, asset_path);
+                }
+            }
+        } else if rel_str
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case("Resources"))
+        {
+            seeds.push(path.to_path_buf());
+        }
+    }
+
+    let ps_dir = project.root.join("ProjectSettings");
+    if ps_dir.is_dir() {
+        for entry in fs::read_dir(&ps_dir).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
+            {
+                seeds.push(p);
+            }
+        }
+    }
+
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut queue: Vec<PathBuf> = seeds;
+    while let Some(path) = queue.pop() {
+        if !visited.insert(path.clone()) {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_yaml_ref_container = matches!(
+            ext.as_str(),
+            "unity"
+                | "prefab"
+                | "mat"
+                | "asset"
+                | "controller"
+                | "overridecontroller"
+                | "anim"
+                | "playable"
+                | "spriteatlas"
+                | "spriteatlasv2"
+                | "fontsettings"
+                | "rendertexture"
+                | "mixer"
+                | "mask"
+                | "cubemap"
+                | "guiskin"
+                | "flare"
+                | "lighting"
+                | "terrainlayer"
+        );
+        if !is_yaml_ref_container {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let needle = b"guid:";
+        let mut i = 0;
+        while i + needle.len() < bytes.len() {
+            if &bytes[i..i + needle.len()] == needle {
+                let mut j = i + needle.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                    j += 1;
+                }
+                if j - start == 32
+                    && let Ok(s) = std::str::from_utf8(&bytes[start..j])
+                {
+                    let guid = s.to_ascii_lowercase();
+                    if let Some(target) = guid_to_path.get(&guid)
+                        && !visited.contains(target)
+                    {
+                        queue.push(target.clone());
+                    }
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    // Only enforce reachability filter if at least one packable asset (texture/model/material)
+    // is reachable; otherwise fall back to packing all assets for synthetic/test projects.
+    let has_packable = visited.iter().any(|p| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .is_some_and(|ext| {
+                unbound_assets::texture::EXTENSIONS.contains(&ext.as_str())
+                    || ext == "obj"
+                    || ext == "fbx"
+                    || ext == "mat"
+            })
+    });
+    has_packable.then_some(visited)
+}
+
+fn extract_meta_guid(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("guid:") {
+            let g = rest.trim();
+            if g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(g.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
 /// Scans the Unity project (`Assets/`) and packs textures (ASTC-compressed for iOS Metal),
 /// meshes (`.obj`/`.fbx`), materials (`.mat`), sprites, and precompiled WGSL/MSL shaders into
 /// `Data/unbound/assets/` and `Data/unbound/shaders/`.
@@ -133,6 +309,7 @@ pub fn pack_ios_assets_and_shaders(
 
     let mut index = PackedIosAssetIndex::default();
     let mut summary = IosAssetPackSummary::default();
+    let reachable = collect_reachable_asset_paths(project);
 
     let assets_root = project.root.join("Assets");
     if assets_root.is_dir() {
@@ -145,6 +322,11 @@ pub fn pack_ios_assets_and_shaders(
         files.sort();
 
         for path in &files {
+            if let Some(ref allow) = reachable
+                && !allow.contains(path)
+            {
+                continue;
+            }
             let Ok(rel) = path.strip_prefix(&project.root) else {
                 continue;
             };
@@ -1010,14 +1192,8 @@ pub fn all_pods_are_local(pods: &BTreeMap<String, crate::build_ios::IosPodSpec>)
 
 /// Locates the `pod` (CocoaPods) executable on PATH or standard macOS/Ruby gem locations.
 pub fn find_pod_executable() -> Option<PathBuf> {
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let cand = dir.join("pod");
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
+    // Prefer modern Homebrew/system CocoaPods installs over legacy `~/.gem/ruby/2.6.0/bin/pod`
+    // shims that may appear earlier on PATH on macOS.
     for fixed in [
         "/opt/homebrew/bin/pod",
         "/usr/local/bin/pod",
@@ -1026,6 +1202,14 @@ pub fn find_pod_executable() -> Option<PathBuf> {
         let p = PathBuf::from(fixed);
         if p.is_file() {
             return Some(p);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join("pod");
+            if cand.is_file() {
+                return Some(cand);
+            }
         }
     }
     if let Some(home) = std::env::var_os("HOME") {

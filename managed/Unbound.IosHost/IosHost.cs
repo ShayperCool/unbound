@@ -186,6 +186,7 @@ namespace Unbound.IosHost
             try
             {
                 PlayerLoopDriver.s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
+                SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
                 Native.SetLogCallback(&ForwardLog);
                 EditorSession.IsPlaying = true;
                 Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
@@ -301,6 +302,7 @@ namespace Unbound.IosHost
                 Lifecycle.RunUpdate();
                 Coroutines.Run(Coroutines.Phase.Update);
                 Invokes.Run();
+                MainThreadContext.Instance.RunPending();
                 Lifecycle.RunLateUpdate();
                 Coroutines.Run(Coroutines.Phase.EndOfFrame);
                 Destruction.FlushEndOfFrame();
