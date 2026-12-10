@@ -563,7 +563,8 @@ namespace Unbound.Runtime
         /// again after the editor code of the start has run.</summary>
         internal static SceneData PrepareStartupScene(string firstScene)
         {
-            UnityEditor.EditorBuildSettings.BeginPlayModeList(string.IsNullOrEmpty(firstScene) ? Array.Empty<string>() : new[] { firstScene });
+            if (!ProjectInfo.IsAndroidPlayer)
+                UnityEditor.EditorBuildSettings.BeginPlayModeList(string.IsNullOrEmpty(firstScene) ? Array.Empty<string>() : new[] { firstScene });
             return string.IsNullOrEmpty(firstScene) ? null : SceneManagerInternal.PreparePlayModeScene(firstScene);
         }
 
