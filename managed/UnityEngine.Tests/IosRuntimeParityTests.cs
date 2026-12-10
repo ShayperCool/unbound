@@ -253,5 +253,16 @@ namespace UnityEngine.Tests
                 try { Directory.Delete(tmpProj, recursive: true); } catch { }
             }
         }
+
+        [Fact]
+        public void NativeAotSafeHexArrayAndStandaloneJobSystemWorkWithoutNativeApi()
+        {
+            var ints = (int[])Unbound.Runtime.BuiltinReaders.HexArray("010000002a000000", typeof(int));
+            Assert.Equal(new[] { 1, 42 }, ints);
+
+            Unbound.Runtime.Jobs.JobSystem.Flush();
+            Assert.True(Unbound.Runtime.Jobs.JobSystem.ProcessorCount >= 1);
+            Assert.True(Unbound.Runtime.Jobs.JobSystem.MaximumWorkers >= 1);
+        }
     }
 }
