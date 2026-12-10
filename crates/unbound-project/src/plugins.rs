@@ -58,15 +58,30 @@ impl Plugin {
             // `platformData: {Any: {enabled: 1}, Editor: {...}}`
             Value::Map(map) => map.get(key),
             // `- first: {Any: }  second: {enabled: 1}` and `- first: {Editor: Editor} ...`
-            Value::Seq(items) => items.iter().find_map(|item| {
-                let first = item.get("first")?.as_map()?;
-                let matched = first.iter().any(|(group, name)| {
-                    group == key
-                        || name.as_str() == Some(key)
-                        || format!("{group} {}", name.as_str().unwrap_or("")) == key
-                });
-                if matched { item.get("second") } else { None }
-            }),
+            // Unity serializedVersion 2 `.meta` files (such as `nunit.framework.dll.meta`) can
+            // contain both a legacy empty-group entry (`- first: {: Any}`, `enabled: 0`) and the
+            // modern group-key entry (`- first: {Any: }`, `enabled: 1`). Prefer an exact group
+            // match before falling back to legacy value/composite matches.
+            Value::Seq(items) => {
+                let mut fallback = None;
+                for item in items {
+                    let Some(first) = item.get("first").and_then(Value::as_map) else {
+                        continue;
+                    };
+                    if first.iter().any(|(group, _)| group == key) {
+                        return item.get("second");
+                    }
+                    if fallback.is_none()
+                        && first.iter().any(|(group, name)| {
+                            name.as_str() == Some(key)
+                                || format!("{group} {}", name.as_str().unwrap_or("")) == key
+                        })
+                    {
+                        fallback = item.get("second");
+                    }
+                }
+                fallback
+            }
             _ => None,
         }
     }
@@ -455,6 +470,14 @@ mod tests {
             "PluginImporter:\n  platformData:\n  - first:\n      : Any\n    second:\n      enabled: 1\n      settings:\n        Exclude Editor: 1\n",
         );
         assert!(!old.compatible_with("Editor") && old.compatible_with("Android"));
+        // Dual legacy + modern layout (e.g. Unity's `com.unity.ext.nunit` `nunit.framework.dll.meta`):
+        // legacy `{: Any}` has `enabled: 0`, modern `{Any: }` has `enabled: 1` and wins for iOS.
+        let dual = plugin(
+            "PluginImporter:\n  platformData:\n  - first:\n      : Any\n    second:\n      enabled: 0\n      settings:\n        Exclude Editor: 0\n  - first:\n      Any:\n    second:\n      enabled: 1\n      settings: {}\n",
+        );
+        assert!(dual.compatible_with("iOS"));
+        assert!(dual.compatible_with("Android"));
+        assert!(dual.compatible_with("Editor"));
     }
 
     #[test]
