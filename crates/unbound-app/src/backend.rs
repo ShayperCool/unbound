@@ -687,9 +687,9 @@ impl<R: Rendering> Backend<R> {
         }
     }
 
-    /// Submits an encoded command stream for asynchronous decoding on the render thread when
-    /// multithreaded rendering is active. Returns `false` when direct execution or deferred
-    /// startup queuing requires synchronous parsing on the caller thread.
+    /// Submits an encoded command stream for asynchronous decoding on the render thread whenever
+    /// the background render worker is active (not direct). Returns `false` when direct execution
+    /// or deferred startup queuing requires synchronous parsing on the caller thread.
     fn submit_raw(&self, bytes: &[u8], end_frames: usize) -> bool {
         if self.is_direct() {
             return false;
@@ -701,9 +701,6 @@ impl<R: Rendering> Backend<R> {
                 None => return false,
             }
         };
-        if !self.multithreaded() {
-            return false;
-        }
         if end_frames > 0 {
             self.submitted_gpu_frames
                 .fetch_add(end_frames as u64, std::sync::atomic::Ordering::Release);
@@ -1470,18 +1467,19 @@ SubShader {
     }
 
     /// Raw command streams decode on the render thread in strict FIFO order alongside uploads and
-    /// pre-parsed batches when multithreaded rendering is active, and fall back to synchronous
-    /// parsing when direct or not multithreaded.
+    /// pre-parsed batches whenever the render worker is active (including default non-forced-MT
+    /// mode), and fall back to synchronous parsing before worker install or in direct mode.
     #[test]
     fn submit_raw_decodes_on_render_thread_in_fifo_order() {
         let log = Log::default();
         let backend = Backend::default();
-        // Before multithreaded + worker installation, submit_raw declines so caller parses synchronously.
+        // Before worker installation, submit_raw declines so caller parses synchronously.
         let raw_cs1: [u8; 5] = [19, 1, 0, 0, 0]; // ColorSpace(1)
         let raw_cs2_end: [u8; 6] = [19, 2, 0, 0, 0, 2]; // ColorSpace(2), EndFrame
         assert!(!backend.submit_raw(&raw_cs1, 0));
 
-        backend.multithreaded.set(true).unwrap();
+        // Default mode (without `-force-gfx-mt` / `multithreaded`) still decodes on the render
+        // thread as long as rendering has not switched to direct mode.
         backend.install(Recorder(Arc::clone(&log)));
         assert!(backend.submit_raw(&raw_cs1, 0));
         backend.upload(Upload::ReleaseMesh(1));
