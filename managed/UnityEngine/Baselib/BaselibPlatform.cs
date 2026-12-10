@@ -291,8 +291,22 @@ namespace Unbound.Runtime.Baselib
     {
         /// <summary>The process start on the high precision clock: Baselib counts time since startup
         /// (callers such as com.unity.transport assume it is never near zero).</summary>
-        static readonly long s_Start = Stopwatch.GetTimestamp() -
-            (long)((DateTime.Now - Process.GetCurrentProcess().StartTime).TotalSeconds * Stopwatch.Frequency);
+        static readonly long s_Start = ComputeStartTicks();
+
+        static long ComputeStartTicks()
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (OperatingSystem.IsIOS())
+                return now - Stopwatch.Frequency;
+            try
+            {
+                return now - (long)((DateTime.Now - Process.GetCurrentProcess().StartTime).TotalSeconds * Stopwatch.Frequency);
+            }
+            catch (PlatformNotSupportedException)
+            {
+                return now - Stopwatch.Frequency;
+            }
+        }
 
         internal static double SinceStartup => (Stopwatch.GetTimestamp() - s_Start) / (double)Stopwatch.Frequency;
 

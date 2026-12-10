@@ -747,8 +747,22 @@ namespace UnityEngine.Profiling
         public static long GetMonoHeapSizeLong() => GC.GetGCMemoryInfo().HeapSizeBytes;
         public static long GetMonoUsedSizeLong() => GC.GetTotalMemory(false);
         public static long GetTotalAllocatedMemoryLong() => Environment.WorkingSet;
-        public static long GetTotalReservedMemoryLong() => System.Diagnostics.Process.GetCurrentProcess().VirtualMemorySize64;
+        public static long GetTotalReservedMemoryLong() => SafeTotalReservedMemoryBytes();
         public static long GetTotalUnusedReservedMemoryLong() => Math.Max(0, GetTotalReservedMemoryLong() - GetTotalAllocatedMemoryLong());
+
+        internal static long SafeTotalReservedMemoryBytes()
+        {
+            if (OperatingSystem.IsIOS())
+                return Math.Max(GC.GetGCMemoryInfo().TotalCommittedBytes, GC.GetTotalMemory(false));
+            try
+            {
+                return System.Diagnostics.Process.GetCurrentProcess().VirtualMemorySize64;
+            }
+            catch (PlatformNotSupportedException)
+            {
+                return Math.Max(GC.GetGCMemoryInfo().TotalCommittedBytes, GC.GetTotalMemory(false));
+            }
+        }
         /// <summary>The GPU copies of the game's live textures, created render textures and uploaded
         /// meshes, as the Editor counts them; the Editor's figure also holds its own windows' textures.</summary>
         public static long GetAllocatedMemoryForGraphicsDriver() => Unbound.Runtime.MemorySizes.GraphicsDriver();

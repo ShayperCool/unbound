@@ -1,5 +1,6 @@
 //! Bridge between `libunbound_ios.a` and the NativeAOT managed host (`libunbound_managed.a`),
 //! plus live iOS display metrics, touch snapshots, and `os_log`/`NSLog` routing.
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char};
 use std::sync::{Mutex, OnceLock};
 
@@ -121,6 +122,7 @@ struct ManagedBridgeState {
     booted: bool,
     native_log_sink: Option<NativeLogSinkFn>,
     snapshot: FrameSnapshot,
+    pending_touch_frames: VecDeque<Vec<IosTouchPoint>>,
 }
 
 impl Default for ManagedBridgeState {
@@ -130,6 +132,7 @@ impl Default for ManagedBridgeState {
             booted: false,
             native_log_sink: None,
             snapshot: FrameSnapshot::default(),
+            pending_touch_frames: VecDeque::new(),
         }
     }
 }
@@ -262,13 +265,28 @@ pub fn update_display_metrics(
     state.snapshot.low_power_mode = low_power_mode;
 }
 
-/// Replaces the current frame's active touches snapshot.
+/// Queues or updates the active touches snapshot.
+///
+/// If UIKit delivers both `Began` (0) and `Ended`/`Canceled` (3/4) before the next `CADisplayLink`
+/// tick (common for fast taps), both snapshots are queued in order so Unity's `EventSystem` always
+/// observes `TouchPhase.Began` on one frame and `TouchPhase.Ended` on the next frame.
 pub fn set_touches(touches: &[IosTouchPoint]) {
     let mut state = bridge()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    state.snapshot.touches.clear();
-    state.snapshot.touches.extend_from_slice(touches);
+    let has_edge = |list: &[IosTouchPoint]| {
+        list.iter()
+            .any(|t| t.phase == 0 || t.phase == 3 || t.phase == 4)
+    };
+    let push_new = match state.pending_touch_frames.back() {
+        Some(last) => (has_edge(last) || has_edge(touches)) && state.pending_touch_frames.len() < 8,
+        None => true,
+    };
+    if push_new {
+        state.pending_touch_frames.push_back(touches.to_vec());
+    } else if let Some(last) = state.pending_touch_frames.back_mut() {
+        *last = touches.to_vec();
+    }
 }
 
 /// Advances the managed runtime by one frame (`Start`, `FixedUpdate`, `Update`, `Coroutines`, `LateUpdate`).
@@ -281,6 +299,9 @@ pub fn tick_managed(delta_time: f64) -> i32 {
             return 0;
         }
         let tick = state.hooks.tick;
+        if let Some(next_touches) = state.pending_touch_frames.pop_front() {
+            state.snapshot.touches = next_touches;
+        }
         let snap = state.snapshot.clone();
         // Ended (3) and Canceled (4) touches live for a single frame in Unity; Began (0) / Moved (1)
         // transition to Stationary (2) with zero delta on subsequent frames until UIKit sends an update.
@@ -376,6 +397,8 @@ pub fn shutdown_managed() {
             return;
         }
         state.booted = false;
+        state.pending_touch_frames.clear();
+        state.snapshot.touches.clear();
         state.hooks.shutdown
     };
     if let Some(cb) = shutdown_fn {
@@ -479,5 +502,70 @@ mod tests {
         assert_eq!(TICK_CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(MSG_CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(SHUTDOWN_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    static OBSERVED_PHASES: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_touch_phase_tick(_dt: f64, frame: *const IosFrameState) -> i32 {
+        let f = unsafe { &*frame };
+        let mut phases = OBSERVED_PHASES.lock().unwrap();
+        if f.touch_count == 0 {
+            phases.push(-1);
+        } else {
+            let slice = unsafe { std::slice::from_raw_parts(f.touches, f.touch_count as usize) };
+            phases.push(slice[0].phase);
+        }
+        0
+    }
+
+    #[test]
+    fn quick_tap_preserves_began_and_ended_across_consecutive_ticks() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        OBSERVED_PHASES.lock().unwrap().clear();
+
+        register_hooks(IosManagedHooks {
+            boot: Some(fake_boot),
+            tick: Some(record_touch_phase_tick),
+            send_message: None,
+            lifecycle: None,
+            shutdown: Some(fake_shutdown),
+        });
+        unsafe {
+            assert_eq!(
+                boot_managed(
+                    c"/tmp/Data".as_ptr(),
+                    c"/tmp/Docs".as_ptr(),
+                    c"/tmp/Cache".as_ptr(),
+                    std::ptr::null(),
+                ),
+                0
+            );
+        }
+
+        // Simulate a fast UIKit tap where touchesBegan (0) and touchesEnded (3) arrive
+        // before the next CADisplayLink frame tick.
+        set_touches(&[IosTouchPoint {
+            finger_id: 7,
+            pos_x: 320.0,
+            pos_y: 480.0,
+            phase: 0, // Began
+            ..Default::default()
+        }]);
+        set_touches(&[IosTouchPoint {
+            finger_id: 7,
+            pos_x: 320.0,
+            pos_y: 480.0,
+            phase: 3, // Ended
+            ..Default::default()
+        }]);
+
+        assert_eq!(tick_managed(1.0 / 60.0), 0);
+        assert_eq!(tick_managed(1.0 / 60.0), 0);
+        assert_eq!(tick_managed(1.0 / 60.0), 0);
+
+        let phases = OBSERVED_PHASES.lock().unwrap().clone();
+        assert_eq!(phases, vec![0, 3, -1]);
+
+        shutdown_managed();
     }
 }

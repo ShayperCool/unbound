@@ -92,6 +92,7 @@ namespace Unbound.IosHost
         internal static void Register(string guid, string fullName, Type type, int executionOrder = 0)
         {
             if (type == null) return;
+            GameDomain.RegisterStandaloneAssembly(type.Assembly);
             if (!string.IsNullOrEmpty(guid)) ByGuid[guid] = type;
             if (!string.IsNullOrEmpty(fullName)) ByFullName[fullName] = type;
             if (!string.IsNullOrEmpty(type.FullName)) ByFullName[type.FullName] = type;
@@ -271,6 +272,10 @@ namespace Unbound.IosHost
                         (ScreenOrientation)metrics->ScreenOrientation);
                 }
 
+                // Ensure the `UnityEngine` type-forwarding facade is present in AppDomain.GetAssemblies()
+                // for plugins that detect Unity iOS via `Assembly("UnityEngine").GetType("UnityEngine.Application")`.
+                try { Assembly.Load("UnityEngine"); } catch { }
+
                 IosScriptRegistry.Initialize();
                 var scriptMap = new Dictionary<string, (string Assembly, string FullName, int ExecutionOrder)>(StringComparer.OrdinalIgnoreCase);
                 var pluginDllMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -290,6 +295,7 @@ namespace Unbound.IosHost
 
                 Time.ResetForPlayMode();
                 PlayerLoopDriver.EnsureInitializedForStandalone();
+                IosResourceLoader.PreloadPlayerAssets();
 
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.SubsystemRegistration);
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.AfterAssembliesLoaded);

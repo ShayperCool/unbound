@@ -51,6 +51,7 @@ namespace Unbound.IosHost
         public float AlphaCutoff;
         public int SortingOrder;
         public uint Pad;
+        public float ClipX, ClipY, ClipW, ClipH;
     }
 
     internal sealed class PackedTextureInfo
@@ -92,6 +93,7 @@ namespace Unbound.IosHost
         public Rect Rect;
         public Vector2 Pivot;
         public float PixelsPerUnit;
+        public Vector4 Border;
         public Sprite ManagedSprite;
     }
 
@@ -108,6 +110,22 @@ namespace Unbound.IosHost
         const uint ShaderKindUiOverlay = 3;
         const uint DrawFlagDoubleSided = 1u << 0;
         const uint DrawFlagTmpSdf = 1u << 1;
+        const uint DrawFlagBlendPremultiplied = 1u << 2;
+        const uint DrawFlagBlendAdditive = 1u << 3;
+        const uint DrawFlagClipRect = 1u << 4;
+
+        static readonly float[] s_SrgbByteToLinear = BuildSrgbLut();
+
+        static float[] BuildSrgbLut()
+        {
+            var lut = new float[256];
+            for (int i = 0; i < 256; i++)
+            {
+                float s = i / 255f;
+                lut[i] = s <= 0.04045f ? s / 12.92f : MathF.Pow((s + 0.055f) / 1.055f, 2.4f);
+            }
+            return lut;
+        }
 
         [DllImport("__Internal")]
         static extern void unbound_ios_gfx_upload_mesh(
@@ -146,11 +164,22 @@ namespace Unbound.IosHost
         static readonly Dictionary<string, PackedTextureInfo> s_TexturesByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, PackedMeshInfo> s_MeshesByKey = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, string> s_MeshKeyByGuid = new(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, List<(long FileId, string Key)>> s_MeshKeysByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, PackedMaterialInfo> s_MaterialsByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, PackedSpriteInfo> s_SpritesByKey = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, List<(long FileId, string Key)>> s_SpriteKeysByTextureGuid = new(StringComparer.OrdinalIgnoreCase);
 
-        static readonly Dictionary<int, uint> s_UploadedMeshes = new();
+        struct UploadedMeshEntry
+        {
+            public uint NativeId;
+            public int PosVer;
+            public int IdxVer;
+            public int DefVer;
+            public int SyncVer;
+            public bool Packed;
+        }
+
+        static readonly Dictionary<(int MeshId, int SubMesh), UploadedMeshEntry> s_UploadedMeshes = new();
         static readonly Dictionary<int, (uint NativeId, int Version)> s_UploadedCanvasMeshes = new();
         static readonly Dictionary<int, uint> s_UploadedTextures = new();
         static readonly Dictionary<int, string> s_PackedMeshPathsByInstanceId = new();
@@ -175,6 +204,7 @@ namespace Unbound.IosHost
             s_TexturesByGuid.Clear();
             s_MeshesByKey.Clear();
             s_MeshKeyByGuid.Clear();
+            s_MeshKeysByGuid.Clear();
             s_MaterialsByGuid.Clear();
             s_SpritesByKey.Clear();
             s_SpriteKeysByTextureGuid.Clear();
@@ -231,6 +261,18 @@ namespace Unbound.IosHost
                             Name = v.TryGetProperty("name", out var n) ? n.GetString() ?? prop.Name : prop.Name,
                             PackPath = v.TryGetProperty("pack_path", out var p) ? p.GetString() ?? "" : "",
                         };
+                        int colon = prop.Name.LastIndexOf(':');
+                        if (colon > 0)
+                        {
+                            string mGuid = prop.Name.Substring(0, colon);
+                            long mFileId = long.TryParse(prop.Name.AsSpan(colon + 1), out var parsed) ? parsed : 4300000;
+                            if (!s_MeshKeysByGuid.TryGetValue(mGuid, out var mlist))
+                            {
+                                mlist = new List<(long, string)>();
+                                s_MeshKeysByGuid[mGuid] = mlist;
+                            }
+                            mlist.Add((mFileId, prop.Name));
+                        }
                     }
                 }
 
@@ -271,6 +313,7 @@ namespace Unbound.IosHost
                         var v = prop.Value;
                         var rectArr = v.TryGetProperty("rect", out var re) ? ReadVec4(re, new Vector4(0, 0, 64, 64)) : new Vector4(0, 0, 64, 64);
                         var pivArr = v.TryGetProperty("pivot", out var pv) ? ReadVec2(pv, new Vector2(0.5f, 0.5f)) : new Vector2(0.5f, 0.5f);
+                        var borderArr = v.TryGetProperty("border", out var br) ? ReadVec4(br, Vector4.zero) : Vector4.zero;
                         s_SpritesByKey[prop.Name] = new PackedSpriteInfo
                         {
                             Name = v.TryGetProperty("name", out var n) ? n.GetString() ?? prop.Name : prop.Name,
@@ -278,6 +321,7 @@ namespace Unbound.IosHost
                             Rect = new Rect(rectArr.x, rectArr.y, rectArr.z, rectArr.w),
                             Pivot = pivArr,
                             PixelsPerUnit = v.TryGetProperty("pixels_per_unit", out var ppu) && ppu.TryGetSingle(out var pv2) ? pv2 : 100f,
+                            Border = borderArr,
                         };
                         var spInfo = s_SpritesByKey[prop.Name];
                         if (!string.IsNullOrEmpty(spInfo.TextureGuid))
@@ -314,9 +358,23 @@ namespace Unbound.IosHost
             Ensure("Unlit/Color", 2000);
             Ensure("Unlit/Transparent", 3000);
             Ensure("Sprites/Default", 3000);
+            Ensure("Sprites/Diffuse", 3000);
+            Ensure("Spine/Skeleton", 3000);
+            Ensure("Spine/SkeletonGraphic", 3000);
+            Ensure("Spine/Skeleton Fill", 3000);
+            Ensure("Spine/Skeleton Tint", 3000);
+            Ensure("Spine/Skeleton Tint Black", 3000);
+            Ensure("Spine/SkeletonPMATintBlack", 3000);
+            Ensure("Spine/SkeletonGraphic Tint Black", 3000);
+            Ensure("Spine/SkeletonGhost", 3000);
             Ensure("UI/Default", 3000);
             Ensure("UI/DefaultETC1", 3000);
             Ensure("UI/Lit/Transparent", 3000);
+            Ensure("Particles/Standard Unlit", 3000);
+            Ensure("Mobile/Particles/Additive", 3000);
+            Ensure("Mobile/Particles/Alpha Blended", 3000);
+            Ensure("Legacy Shaders/Particles/Additive", 3000);
+            Ensure("Legacy Shaders/Particles/Alpha Blended", 3000);
             Ensure("TextMeshPro/Distance Field", 3000);
             Ensure("TextMeshPro/Mobile/Distance Field", 3000);
             Ensure("TextMeshPro/Bitmap", 3000);
@@ -371,6 +429,40 @@ namespace Unbound.IosHost
                 s_PackedMeshPathsByInstanceId[mesh.GetInstanceID()] = info.PackPath;
             }
             return info.ManagedMesh;
+        }
+
+        internal static bool HasPackedMesh(string guid)
+            => !string.IsNullOrEmpty(guid)
+                && (s_MeshKeysByGuid.ContainsKey(guid) || s_MeshKeyByGuid.ContainsKey(guid));
+
+        internal static List<(long FileId, Mesh Mesh)> ResolveAllMeshesForGuid(string guid)
+        {
+            var result = new List<(long FileId, Mesh Mesh)>();
+            if (string.IsNullOrEmpty(guid)) return result;
+            if (s_MeshKeysByGuid.TryGetValue(guid, out var list))
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var (fid, key) = list[i];
+                    if (s_MeshesByKey.TryGetValue(key, out var info))
+                    {
+                        if (info.ManagedMesh == null)
+                        {
+                            var mesh = new Mesh { name = info.Name };
+                            info.ManagedMesh = mesh;
+                            s_PackedMeshPathsByInstanceId[mesh.GetInstanceID()] = info.PackPath;
+                        }
+                        result.Add((fid, info.ManagedMesh));
+                    }
+                }
+            }
+            else
+            {
+                var fallback = ResolveMesh(guid, 4300000);
+                if (fallback != null)
+                    result.Add((4300000, fallback));
+            }
+            return result;
         }
 
         internal static Texture2D ResolveTexture(string guid)
@@ -446,41 +538,102 @@ namespace Unbound.IosHost
             {
                 var fallbackTex = ResolveTexture(guid);
                 if (fallbackTex == null) return null;
-                return Sprite.Create(fallbackTex, new Rect(0, 0, fallbackTex.width, fallbackTex.height), new Vector2(0.5f, 0.5f), 100f);
+                return Sprite.Create(
+                    fallbackTex,
+                    new Rect(0, 0, fallbackTex.width, fallbackTex.height),
+                    new Vector2(0.5f, 0.5f),
+                    100f,
+                    0,
+                    SpriteMeshType.FullRect,
+                    Vector4.zero,
+                    false);
             }
 
             if (info.ManagedSprite == null)
             {
                 var tex = ResolveTexture(info.TextureGuid);
                 if (tex == null) return null;
-                info.ManagedSprite = Sprite.Create(tex, info.Rect, info.Pivot, info.PixelsPerUnit);
-                info.ManagedSprite.name = info.Name;
+                float rx = Mathf.Clamp(info.Rect.x, 0f, Math.Max(0f, tex.width - 1f));
+                float ry = Mathf.Clamp(info.Rect.y, 0f, Math.Max(0f, tex.height - 1f));
+                float rw = Mathf.Clamp(info.Rect.width, 1f, Math.Max(1f, tex.width - rx));
+                float rh = Mathf.Clamp(info.Rect.height, 1f, Math.Max(1f, tex.height - ry));
+                var clampedRect = new Rect(rx, ry, rw, rh);
+                info.ManagedSprite = Sprite.Create(
+                    tex,
+                    clampedRect,
+                    info.Pivot,
+                    info.PixelsPerUnit,
+                    0,
+                    SpriteMeshType.FullRect,
+                    info.Border,
+                    false);
+                if (info.ManagedSprite != null)
+                    info.ManagedSprite.name = info.Name;
             }
             return info.ManagedSprite;
         }
 
+        static Camera[] s_CameraScratch = new Camera[8];
+        static bool s_LoggedSceneDraws;
+
         internal static void SubmitFrame()
         {
-            var cam = FindPrimaryCamera();
-            IosCameraData camData = default;
-            if (cam != null)
+            float w = Math.Max(1f, Screen.width);
+            float h = Math.Max(1f, Screen.height);
+            float aspect = w / h;
+
+            // Collect and sort active display cameras by ascending depth (Unity render order).
+            int camCount = 0;
+            var enabledCams = Camera.s_Enabled;
+            for (int i = 0; i < enabledCams.Count; i++)
             {
-                float w = Math.Max(1f, Screen.width);
-                float h = Math.Max(1f, Screen.height);
-                float aspect = w / h;
-                var vp = BuildViewProj(cam, aspect);
+                var c = enabledCams[i];
+                if (c == null || !c.isActiveAndEnabled || c.targetTexture != null) continue;
+                if (camCount >= s_CameraScratch.Length)
+                    Array.Resize(ref s_CameraScratch, s_CameraScratch.Length * 2);
+                s_CameraScratch[camCount++] = c;
+            }
+            for (int i = 1; i < camCount; i++)
+            {
+                var key = s_CameraScratch[i];
+                int j = i - 1;
+                while (j >= 0 && s_CameraScratch[j].depth > key.depth)
+                {
+                    s_CameraScratch[j + 1] = s_CameraScratch[j];
+                    j--;
+                }
+                s_CameraScratch[j + 1] = key;
+            }
+
+            // Pick the highest-depth color-clearing camera (Skybox or SolidColor) as the primary
+            // world camera; overlay cameras (DepthOnly / Nothing, e.g. GUICamera) render on top.
+            int primaryIdx = -1;
+            for (int i = 0; i < camCount; i++)
+            {
+                var cf = s_CameraScratch[i].clearFlags;
+                if (cf == CameraClearFlags.Skybox || cf == CameraClearFlags.SolidColor)
+                    primaryIdx = i;
+            }
+            if (primaryIdx < 0 && camCount > 0)
+                primaryIdx = 0;
+            Camera primaryCam = primaryIdx >= 0 ? s_CameraScratch[primaryIdx] : null;
+
+            IosCameraData camData = default;
+            if (primaryCam != null)
+            {
+                var vp = BuildViewProj(primaryCam, aspect);
                 WriteMatrix(vp, camData.ViewProj);
-                var pos = cam.transform.position;
+                var pos = primaryCam.transform.position;
                 camData.CamX = pos.x;
                 camData.CamY = pos.y;
                 camData.CamZ = pos.z;
                 camData.CamW = 1f;
-                var bg = cam.backgroundColor;
+                var bg = primaryCam.backgroundColor;
                 camData.ClearR = bg.r;
                 camData.ClearG = bg.g;
                 camData.ClearB = bg.b;
                 camData.ClearA = bg.a;
-                camData.ClearFlags = (int)cam.clearFlags;
+                camData.ClearFlags = (int)primaryCam.clearFlags;
             }
             else
             {
@@ -556,67 +709,61 @@ namespace Unbound.IosHost
                 lightCount = 1;
             }
 
-            // Collect active renderers (MeshRenderer and SpriteRenderer) with zero per-frame allocs.
+            // Collect draws for the primary world camera and every higher-depth overlay camera
+            // (e.g. GUICamera positioned at y=-20000 with cullingMask=UI) in ascending depth order.
             int drawCount = 0;
-            var renderers = RenderRegistry.Renderers;
-            int slotCap = renderers.SlotCapacity;
-            for (int i = 0; i < slotCap; i++)
-            {
-                var r = renderers.SlotAt(i);
-                if (r == null || !r.enabled || r.m_Destroyed) continue;
-                var go = r.m_GameObject;
-                if (go == null || !go.activeInHierarchy) continue;
-
-                if (r is MeshRenderer mr)
-                {
-                    var mf = go.GetComponent<MeshFilter>();
-                    var mesh = mf != null ? mf.sharedMesh : null;
-                    if (mesh == null) continue;
-                    uint meshId = EnsureMeshUploaded(mesh);
-                    if (meshId == 0) continue;
-
-                    var mat = mr.m_Materials != null && mr.m_Materials.Length > 0 ? mr.m_Materials[0] : null;
-                    EnsureDrawCapacity(drawCount + 1);
-                    ref var item = ref s_DrawBuf[drawCount++];
-                    FillMeshDrawItem(ref item, mr, meshId, mat);
-                }
-                else if (r is SkinnedMeshRenderer smr)
-                {
-                    var mesh = smr.sharedMesh;
-                    if (mesh == null) continue;
-                    uint meshId = EnsureMeshUploaded(mesh);
-                    if (meshId == 0) continue;
-
-                    var mat = smr.m_Materials != null && smr.m_Materials.Length > 0 ? smr.m_Materials[0] : null;
-                    EnsureDrawCapacity(drawCount + 1);
-                    ref var item = ref s_DrawBuf[drawCount++];
-                    FillRendererMeshDrawItem(ref item, smr, meshId, mat);
-                }
-                else if (r is SpriteRenderer sr)
-                {
-                    var sp = sr.sprite;
-                    if (sp == null || sp.texture == null) continue;
-                    EnsureSpriteQuadMesh();
-                    uint texId = EnsureTextureUploaded(sp.texture);
-                    EnsureDrawCapacity(drawCount + 1);
-                    ref var item = ref s_DrawBuf[drawCount++];
-                    FillSpriteDrawItem(ref item, sr, sp, texId);
-                }
-            }
-
-            // Collect active uGUI / TextMeshPro CanvasRenderer draws (camera/world canvases + overlay canvases).
+            int worldDraws = 0;
+            int secondaryCamDraws = 0;
             int uiOrder = 0;
-            if (cam != null)
+            var screenFromClip = Matrix4x4.TRS(
+                new Vector3(w * 0.5f, h * 0.5f, 0f),
+                Quaternion.identity,
+                new Vector3(w * 0.5f, h * 0.5f, 1f));
+
+            if (primaryCam != null)
             {
-                var camCanvases = CanvasSystem.DrawnCameraCanvases(cam);
+                EmitCameraRenderers(primaryCam.cullingMask, ref drawCount);
+                var camCanvases = CanvasSystem.DrawnCameraCanvases(primaryCam);
                 for (int ci = 0; ci < camCanvases.Count; ci++)
                 {
                     var canvas = camCanvases[ci];
                     if (canvas == null || canvas.m_Destroyed || !canvas.isActiveAndEnabled) continue;
-                    if ((cam.cullingMask & (1 << canvas.m_GameObject.m_Layer)) == 0) continue;
+                    if ((primaryCam.cullingMask & (1 << canvas.m_GameObject.m_Layer)) == 0) continue;
                     CollectCanvasDraws(canvas, isOverlay: false, ref drawCount, ref uiOrder);
                 }
+                worldDraws = drawCount;
+
+                int secondaryOrderBase = 200000;
+                for (int ci = primaryIdx + 1; ci < camCount; ci++)
+                {
+                    var secCam = s_CameraScratch[ci];
+                    int startDraw = drawCount;
+                    EmitCameraRenderers(secCam.cullingMask, ref drawCount);
+                    var secCanvases = CanvasSystem.DrawnCameraCanvases(secCam);
+                    for (int k = 0; k < secCanvases.Count; k++)
+                    {
+                        var canvas = secCanvases[k];
+                        if (canvas == null || canvas.m_Destroyed || !canvas.isActiveAndEnabled) continue;
+                        if ((secCam.cullingMask & (1 << canvas.m_GameObject.m_Layer)) == 0) continue;
+                        CollectCanvasDraws(canvas, isOverlay: false, ref drawCount, ref uiOrder);
+                    }
+                    if (drawCount > startDraw)
+                    {
+                        var secScreenFromWorld = screenFromClip * BuildViewProj(secCam, aspect);
+                        ProjectDrawsToScreenOverlay(startDraw, drawCount, in secScreenFromWorld, secondaryOrderBase);
+                        secondaryOrderBase += 100000;
+                        secondaryCamDraws += drawCount - startDraw;
+                    }
+                }
             }
+            else
+            {
+                EmitCameraRenderers(~0, ref drawCount);
+                worldDraws = drawCount;
+            }
+
+            int overlayStart = drawCount;
+            int overlayOrder = 1000000;
             var overlayCanvases = CanvasSystem.OverlayCanvases();
             for (int ci = 0; ci < overlayCanvases.Count; ci++)
             {
@@ -624,7 +771,14 @@ namespace Unbound.IosHost
                 if (canvas == null || canvas.m_Destroyed || !canvas.isActiveAndEnabled) continue;
                 var rootCanvas = canvas.rootCanvas;
                 if ((rootCanvas != null ? rootCanvas : canvas).m_TargetDisplay != 0) continue;
-                CollectCanvasDraws(canvas, isOverlay: true, ref drawCount, ref uiOrder);
+                CollectCanvasDraws(canvas, isOverlay: true, ref drawCount, ref overlayOrder);
+            }
+            int overlayDraws = drawCount - overlayStart;
+
+            if (!s_LoggedSceneDraws && drawCount > 5)
+            {
+                s_LoggedSceneDraws = true;
+                Debug.Log($"[IosRenderBridge] Multi-camera frame: cams={camCount} primary='{primaryCam?.name}' world={worldDraws} secCam={secondaryCamDraws} overlay={overlayDraws} total={drawCount}");
             }
 
             var ambColor = RenderSettings.ambientLight.linear;
@@ -647,22 +801,69 @@ namespace Unbound.IosHost
             }
         }
 
-        static Camera FindPrimaryCamera()
+        static void EmitCameraRenderers(int cullingMask, ref int drawCount)
         {
-            Camera best = null;
-            float bestDepth = float.NegativeInfinity;
-            var cams = Camera.s_Enabled;
-            for (int i = 0; i < cams.Count; i++)
+            var renderers = RenderRegistry.Renderers;
+            int slotCap = renderers.SlotCapacity;
+            for (int i = 0; i < slotCap; i++)
             {
-                var c = cams[i];
-                if (c == null || !c.isActiveAndEnabled) continue;
-                if (best == null || c.depth >= bestDepth)
+                var r = renderers.SlotAt(i);
+                if (r == null || !r.enabled || r.m_Destroyed) continue;
+                var go = r.m_GameObject;
+                if (go == null || !go.activeInHierarchy) continue;
+                if ((cullingMask & (1 << go.m_Layer)) == 0) continue;
+
+                if (r is MeshRenderer mr)
                 {
-                    best = c;
-                    bestDepth = c.depth;
+                    var mf = go.GetComponent<MeshFilter>();
+                    var mesh = mf != null ? mf.sharedMesh : null;
+                    if (mesh == null) continue;
+                    EmitRendererSubmeshes(mr, mesh, ref drawCount);
+                }
+                else if (r is SkinnedMeshRenderer smr)
+                {
+                    var mesh = smr.sharedMesh;
+                    if (mesh == null) continue;
+                    EmitRendererSubmeshes(smr, mesh, ref drawCount);
+                }
+                else if (r is SpriteRenderer sr)
+                {
+                    var sp = sr.sprite;
+                    if (sp == null || sp.texture == null) continue;
+                    EnsureSpriteQuadMesh();
+                    uint texId = EnsureTextureUploaded(sp.texture);
+                    EnsureDrawCapacity(drawCount + 1);
+                    ref var item = ref s_DrawBuf[drawCount++];
+                    FillSpriteDrawItem(ref item, sr, sp, texId);
                 }
             }
-            return best;
+        }
+
+        static void ProjectDrawsToScreenOverlay(int startIdx, int endIdx, in Matrix4x4 screenFromWorld, int orderBase)
+        {
+            for (int i = startIdx; i < endIdx; i++)
+            {
+                ref var item = ref s_DrawBuf[i];
+                Matrix4x4 model;
+                fixed (float* src = item.Model)
+                    model = ReadMatrix(src);
+                var projected = screenFromWorld * model;
+                fixed (float* dst = item.Model)
+                    WriteMatrix(projected, dst);
+                item.ShaderKind = ShaderKindUiOverlay;
+                item.Flags |= DrawFlagDoubleSided;
+                item.SortingOrder = orderBase + item.SortingOrder;
+            }
+        }
+
+        static Matrix4x4 ReadMatrix(float* m)
+        {
+            Matrix4x4 mat = default;
+            mat.m00 = m[0]; mat.m10 = m[1]; mat.m20 = m[2]; mat.m30 = m[3];
+            mat.m01 = m[4]; mat.m11 = m[5]; mat.m21 = m[6]; mat.m31 = m[7];
+            mat.m02 = m[8]; mat.m12 = m[9]; mat.m22 = m[10]; mat.m32 = m[11];
+            mat.m03 = m[12]; mat.m13 = m[13]; mat.m23 = m[14]; mat.m33 = m[15];
+            return mat;
         }
 
         static Matrix4x4 BuildViewProj(Camera cam, float aspect)
@@ -693,8 +894,55 @@ namespace Unbound.IosHost
             return proj * cam.worldToCameraMatrix;
         }
 
-        static void FillMeshDrawItem(ref IosDrawItem item, MeshRenderer mr, uint meshId, Material mat) =>
-            FillRendererMeshDrawItem(ref item, mr, meshId, mat);
+        static void EmitRendererSubmeshes(Renderer renderer, Mesh mesh, ref int drawCount)
+        {
+            int iid = mesh.GetInstanceID();
+            bool isPacked = s_PackedMeshPathsByInstanceId.ContainsKey(iid);
+            int subCount = isPacked ? 1 : Math.Max(1, mesh.m_SubMeshes.Count);
+            var mats = renderer.m_Materials;
+            int matLen = mats != null ? mats.Length : 0;
+
+            for (int subIdx = 0; subIdx < subCount; subIdx++)
+            {
+                uint meshId = EnsureMeshUploaded(mesh, subIdx);
+                if (meshId == 0) continue;
+                Material mat = matLen > 0 ? mats[subIdx < matLen ? subIdx : (matLen - 1)] : null;
+                EnsureDrawCapacity(drawCount + 1);
+                ref var item = ref s_DrawBuf[drawCount++];
+                FillRendererMeshDrawItem(ref item, renderer, meshId, mat);
+            }
+            if (!isPacked)
+                mesh.m_Dirty = false;
+        }
+
+        static uint DetectMaterialBlendFlags(Material mat, string shaderName)
+        {
+            if (shaderName.IndexOf("Additive", StringComparison.OrdinalIgnoreCase) >= 0)
+                return DrawFlagBlendAdditive;
+            if (mat != null)
+            {
+                if (mat.HasProperty("_DstBlend"))
+                {
+                    int dst = (int)mat.GetFloat("_DstBlend");
+                    int src = mat.HasProperty("_SrcBlend") ? (int)mat.GetFloat("_SrcBlend") : 5;
+                    if (dst == 1 && (src == 5 || src == 1))
+                        return DrawFlagBlendAdditive;
+                    if (src == 1 && dst == 10)
+                        return DrawFlagBlendPremultiplied;
+                }
+            }
+            bool isSpine = shaderName.IndexOf("Spine/", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (isSpine || shaderName.IndexOf("PMA", StringComparison.OrdinalIgnoreCase) >= 0
+                || shaderName.IndexOf("Premultiplied", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                bool straightAlpha = shaderName.IndexOf("Straight", StringComparison.OrdinalIgnoreCase) >= 0
+                    || (mat != null && mat.HasProperty("_StraightAlphaInput") && mat.GetFloat("_StraightAlphaInput") > 0.5f)
+                    || (mat != null && mat.IsKeywordEnabled("_STRAIGHT_ALPHA_INPUT"));
+                if (!straightAlpha)
+                    return DrawFlagBlendPremultiplied;
+            }
+            return 0u;
+        }
 
         static void FillRendererMeshDrawItem(ref IosDrawItem item, Renderer mr, uint meshId, Material mat)
         {
@@ -757,9 +1005,16 @@ namespace Unbound.IosHost
             item.StW = offset.y;
 
             string shaderName = mat.shader != null ? (mat.shader.name ?? "") : (meta?.ShaderName ?? "");
+            uint blendFlags = DetectMaterialBlendFlags(mat, shaderName);
+            bool isSpine = shaderName.IndexOf("Spine/", StringComparison.OrdinalIgnoreCase) >= 0;
             bool isSpriteOrTransparent = (meta != null && (meta.AlphaBlend || meta.ShaderKind == "sprite"))
+                || blendFlags != 0
+                || isSpine
                 || shaderName.IndexOf("Sprites", StringComparison.OrdinalIgnoreCase) >= 0
                 || shaderName.IndexOf("Transparent", StringComparison.OrdinalIgnoreCase) >= 0
+                || shaderName.IndexOf("Particles", StringComparison.OrdinalIgnoreCase) >= 0
+                || shaderName.IndexOf("tk2d", StringComparison.OrdinalIgnoreCase) >= 0
+                || mat.renderQueue >= 3000
                 || item.BaseA < 0.999f;
             bool isUnlit = (meta != null && meta.ShaderKind == "unlit")
                 || shaderName.IndexOf("Unlit", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -767,7 +1022,7 @@ namespace Unbound.IosHost
             if (isSpriteOrTransparent)
             {
                 item.ShaderKind = ShaderKindSpriteTransparent;
-                item.Flags |= DrawFlagDoubleSided;
+                item.Flags |= DrawFlagDoubleSided | blendFlags;
             }
             else if (isUnlit)
             {
@@ -835,13 +1090,16 @@ namespace Unbound.IosHost
                 }
             }
         DoneParentAlpha:
-            WalkCanvasTransform(canvas.transform, isCanvasRoot: true, isOverlay, parentAlpha, ref drawCount, ref uiOrder);
+            var rootCanvas = canvas.rootCanvas ?? canvas;
+            var rootMatrix = rootCanvas.transform.localToWorldMatrix;
+            WalkCanvasTransform(canvas.transform, isCanvasRoot: true, isOverlay, in rootMatrix, parentAlpha, ref drawCount, ref uiOrder);
         }
 
         static void WalkCanvasTransform(
             Transform t,
             bool isCanvasRoot,
             bool isOverlay,
+            in Matrix4x4 rootCanvasMatrix,
             float parentAlpha,
             ref int drawCount,
             ref int uiOrder)
@@ -878,18 +1136,19 @@ namespace Unbound.IosHost
             for (int i = 0; i < compCount; i++)
             {
                 if (comps[i] is CanvasRenderer cr && !cr.m_Destroyed)
-                    EmitCanvasRendererDraw(cr, t, isOverlay, groupAlpha, ref drawCount, ref uiOrder);
+                    EmitCanvasRendererDraw(cr, t, isOverlay, in rootCanvasMatrix, groupAlpha, ref drawCount, ref uiOrder);
             }
 
             var children = t.m_Children;
             for (int i = 0; i < children.Count; i++)
-                WalkCanvasTransform(children[i], isCanvasRoot: false, isOverlay, groupAlpha, ref drawCount, ref uiOrder);
+                WalkCanvasTransform(children[i], isCanvasRoot: false, isOverlay, in rootCanvasMatrix, groupAlpha, ref drawCount, ref uiOrder);
         }
 
         static void EmitCanvasRendererDraw(
             CanvasRenderer cr,
             Transform t,
             bool isOverlay,
+            in Matrix4x4 rootCanvasMatrix,
             float groupAlpha,
             ref int drawCount,
             ref int uiOrder)
@@ -902,6 +1161,19 @@ namespace Unbound.IosHost
             uint meshId = EnsureCanvasMeshUploaded(cr);
             if (meshId == 0) return;
 
+            bool hasClip = isOverlay && cr.m_HasRectClipping;
+            float clipX = 0f, clipY = 0f, clipW = 0f, clipH = 0f;
+            if (hasClip)
+            {
+                var r = cr.m_ClipRect;
+                var p0 = rootCanvasMatrix.MultiplyPoint3x4(new Vector3(r.xMin, r.yMin, 0f));
+                var p1 = rootCanvasMatrix.MultiplyPoint3x4(new Vector3(r.xMax, r.yMax, 0f));
+                clipX = Math.Min(p0.x, p1.x);
+                clipY = Math.Min(p0.y, p1.y);
+                clipW = Math.Abs(p1.x - p0.x);
+                clipH = Math.Abs(p1.y - p0.y);
+            }
+
             int matCount = cr.m_MaterialCount;
             for (int mi = 0; mi < matCount; mi++)
             {
@@ -913,6 +1185,7 @@ namespace Unbound.IosHost
                 bool isSdf = shaderName.IndexOf("Distance Field", StringComparison.OrdinalIgnoreCase) >= 0
                     || shaderName.IndexOf("SDF", StringComparison.OrdinalIgnoreCase) >= 0
                     || (mat != null && mat.HasProperty("_FaceColor") && mat.HasProperty("_GradientScale"));
+                uint blendFlags = isSdf ? 0u : DetectMaterialBlendFlags(mat, shaderName);
 
                 Texture2D tex = cr.m_Texture as Texture2D;
                 if (tex == null && mat != null)
@@ -924,12 +1197,22 @@ namespace Unbound.IosHost
 
                 uint texId = tex != null ? EnsureTextureUploaded(tex) : 0u;
                 Color matColor = Color.white;
+                float sdfThreshold = 0.5f;
+                float sdfSoftness = 0f;
                 if (mat != null)
                 {
                     if (isSdf && mat.HasProperty("_FaceColor"))
                         matColor = mat.GetColor("_FaceColor");
                     else if (mat.HasProperty("_Color"))
                         matColor = mat.GetColor("_Color");
+                    if (isSdf)
+                    {
+                        float dilate = mat.HasProperty("_FaceDilate") ? mat.GetFloat("_FaceDilate") : 0f;
+                        float ratioA = mat.HasProperty("_ScaleRatioA") ? mat.GetFloat("_ScaleRatioA") : 1f;
+                        sdfThreshold = Mathf.Clamp(0.5f - dilate * ratioA * 0.5f, 0.1f, 0.9f);
+                        if (mat.HasProperty("_OutlineSoftness"))
+                            sdfSoftness = Math.Max(0f, mat.GetFloat("_OutlineSoftness") * 0.25f);
+                    }
                 }
 
                 var combined = new Color(
@@ -950,11 +1233,19 @@ namespace Unbound.IosHost
                 item.BaseA = combined.a;
                 item.StX = 1f;
                 item.StY = 1f;
+                item.Smoothness = isSdf ? sdfThreshold : 0.5f;
+                item.AlphaCutoff = isSdf ? sdfSoftness : 0f;
                 item.MeshId = meshId;
                 item.TextureId = texId;
                 item.ShaderKind = isOverlay ? ShaderKindUiOverlay : ShaderKindSpriteTransparent;
-                item.Flags = DrawFlagDoubleSided | (isSdf ? DrawFlagTmpSdf : 0u);
+                item.Flags = DrawFlagDoubleSided | blendFlags
+                    | (isSdf ? DrawFlagTmpSdf : 0u)
+                    | (hasClip ? DrawFlagClipRect : 0u);
                 item.SortingOrder = isOverlay ? uiOrder++ : (10000 + uiOrder++);
+                item.ClipX = clipX;
+                item.ClipY = clipY;
+                item.ClipW = clipW;
+                item.ClipH = clipH;
             }
         }
 
@@ -967,41 +1258,57 @@ namespace Unbound.IosHost
             if (s_UploadedCanvasMeshes.TryGetValue(crId, out var entry) && entry.Version == version)
                 return entry.NativeId;
 
-            var verts = mesh.vertices;
-            var tris = mesh.triangles;
+            var verts = mesh.m_Vertices;
+            var sub = mesh.m_SubMeshes.Count > 0 ? mesh.m_SubMeshes[0] : null;
+            var tris = sub?.Indices;
             if (verts == null || verts.Length == 0 || tris == null || tris.Length == 0)
                 return 0;
 
-            var uvs = mesh.uv;
-            var cols = mesh.colors;
+            var uvs = mesh.m_UVs[0];
+            var cols = mesh.m_Colors;
+            int vcount = verts.Length;
+            int icount = tris.Length;
 
-            if (s_VertScratch.Length < verts.Length)
-                s_VertScratch = new IosVertex[verts.Length];
-            if (s_IdxScratch.Length < tris.Length)
-                s_IdxScratch = new uint[tris.Length];
+            if (s_VertScratch.Length < vcount)
+                s_VertScratch = new IosVertex[vcount];
+            if (s_IdxScratch.Length < icount)
+                s_IdxScratch = new uint[icount];
 
-            for (int i = 0; i < verts.Length; i++)
+            var lut = s_SrgbByteToLinear;
+            for (int i = 0; i < vcount; i++)
             {
                 var v = verts[i];
-                var uv = (uvs != null && i < uvs.Length) ? uvs[i] : Vector2.zero;
-                var c = (cols != null && i < cols.Length) ? cols[i] : Color.white;
-                var lc = c.linear;
+                float ux = 0f, uy = 0f;
+                if (uvs != null && i < uvs.Length)
+                {
+                    ux = uvs[i].x;
+                    uy = uvs[i].y;
+                }
+                float crR = 1f, crG = 1f, crB = 1f, crA = 1f;
+                if (cols != null && i < cols.Length)
+                {
+                    var c = cols[i];
+                    crR = lut[c.r];
+                    crG = lut[c.g];
+                    crB = lut[c.b];
+                    crA = c.a * (1f / 255f);
+                }
                 s_VertScratch[i] = new IosVertex
                 {
                     Px = v.x, Py = v.y, Pz = v.z,
                     Nx = 0f, Ny = 0f, Nz = -1f,
-                    U = uv.x, V = uv.y,
-                    Cr = lc.r, Cg = lc.g, Cb = lc.b, Ca = c.a,
+                    U = ux, V = uy,
+                    Cr = crR, Cg = crG, Cb = crB, Ca = crA,
                 };
             }
-            for (int i = 0; i < tris.Length; i++)
+            for (int i = 0; i < icount; i++)
                 s_IdxScratch[i] = (uint)tris[i];
 
             uint nativeId = entry.NativeId != 0 ? entry.NativeId : s_NextNativeMeshId++;
             fixed (IosVertex* vp = s_VertScratch)
             fixed (uint* ip = s_IdxScratch)
             {
-                unbound_ios_gfx_upload_mesh(nativeId, vp, (uint)verts.Length, ip, (uint)tris.Length);
+                unbound_ios_gfx_upload_mesh(nativeId, vp, (uint)vcount, ip, (uint)icount);
             }
             s_UploadedCanvasMeshes[crId] = (nativeId, version);
             return nativeId;
@@ -1012,66 +1319,109 @@ namespace Unbound.IosHost
             if (s_SpriteQuadMeshId != 0) return;
             s_SpriteQuadMesh ??= BuiltinMeshes.Create("Quad");
             if (s_SpriteQuadMesh != null)
-                s_SpriteQuadMeshId = EnsureMeshUploaded(s_SpriteQuadMesh);
+                s_SpriteQuadMeshId = EnsureMeshUploaded(s_SpriteQuadMesh, 0);
         }
 
-        static uint EnsureMeshUploaded(Mesh mesh)
+        static uint EnsureMeshUploaded(Mesh mesh, int subMeshIndex = 0)
         {
             int iid = mesh.GetInstanceID();
-            if (s_UploadedMeshes.TryGetValue(iid, out uint existing))
-                return existing;
+            var key = (iid, subMeshIndex);
+            bool hasEntry = s_UploadedMeshes.TryGetValue(key, out var entry);
+            if (hasEntry)
+            {
+                if (entry.Packed)
+                    return entry.NativeId;
+                if (!mesh.m_Dirty
+                    && entry.PosVer == mesh.m_PositionsVersion
+                    && entry.IdxVer == mesh.m_IndicesVersion
+                    && entry.DefVer == mesh.m_DeformVersion
+                    && entry.SyncVer == mesh.m_SyncVersion)
+                {
+                    return entry.NativeId;
+                }
+            }
 
-            uint nativeId = s_NextNativeMeshId++;
-            if (s_PackedMeshPathsByInstanceId.TryGetValue(iid, out string relPath) && !string.IsNullOrEmpty(relPath))
+            uint nativeId = hasEntry ? entry.NativeId : s_NextNativeMeshId++;
+            if (!hasEntry && subMeshIndex == 0
+                && s_PackedMeshPathsByInstanceId.TryGetValue(iid, out string relPath)
+                && !string.IsNullOrEmpty(relPath))
             {
                 var pathBytes = Encoding.UTF8.GetBytes(relPath + "\0");
                 fixed (byte* p = pathBytes)
                 {
                     if (unbound_ios_gfx_load_packed_mesh(nativeId, p) == 0)
                     {
-                        s_UploadedMeshes[iid] = nativeId;
+                        s_UploadedMeshes[key] = new UploadedMeshEntry { NativeId = nativeId, Packed = true };
                         return nativeId;
                     }
                 }
             }
 
-            var verts = mesh.vertices;
-            var tris = mesh.triangles;
-            if (verts == null || verts.Length == 0 || tris == null || tris.Length == 0)
+            var verts = mesh.m_Vertices;
+            if (verts == null || verts.Length == 0 || subMeshIndex >= mesh.m_SubMeshes.Count)
+                return 0;
+            var sub = mesh.m_SubMeshes[subMeshIndex];
+            var tris = sub?.Indices;
+            if (tris == null || tris.Length == 0)
                 return 0;
 
-            var norms = mesh.normals;
-            var uvs = mesh.uv;
-            var cols = mesh.colors;
+            var norms = mesh.m_Normals;
+            var uvs = mesh.m_UVs[0];
+            var cols = mesh.m_Colors;
+            int vcount = verts.Length;
+            int icount = tris.Length;
 
-            if (s_VertScratch.Length < verts.Length)
-                s_VertScratch = new IosVertex[verts.Length];
-            if (s_IdxScratch.Length < tris.Length)
-                s_IdxScratch = new uint[tris.Length];
+            if (s_VertScratch.Length < vcount)
+                s_VertScratch = new IosVertex[vcount];
+            if (s_IdxScratch.Length < icount)
+                s_IdxScratch = new uint[icount];
 
-            for (int i = 0; i < verts.Length; i++)
+            var lut = s_SrgbByteToLinear;
+            for (int i = 0; i < vcount; i++)
             {
                 var v = verts[i];
                 var n = (norms != null && i < norms.Length) ? norms[i] : Vector3.up;
-                var uv = (uvs != null && i < uvs.Length) ? uvs[i] : Vector2.zero;
-                var c = (cols != null && i < cols.Length) ? cols[i] : Color.white;
+                float ux = 0f, uy = 0f;
+                if (uvs != null && i < uvs.Length)
+                {
+                    ux = uvs[i].x;
+                    uy = uvs[i].y;
+                }
+                float crR = 1f, crG = 1f, crB = 1f, crA = 1f;
+                if (cols != null && i < cols.Length)
+                {
+                    var c = cols[i];
+                    crR = lut[c.r];
+                    crG = lut[c.g];
+                    crB = lut[c.b];
+                    crA = c.a * (1f / 255f);
+                }
                 s_VertScratch[i] = new IosVertex
                 {
                     Px = v.x, Py = v.y, Pz = v.z,
                     Nx = n.x, Ny = n.y, Nz = n.z,
-                    U = uv.x, V = uv.y,
-                    Cr = c.r, Cg = c.g, Cb = c.b, Ca = c.a,
+                    U = ux, V = uy,
+                    Cr = crR, Cg = crG, Cb = crB, Ca = crA,
                 };
             }
-            for (int i = 0; i < tris.Length; i++)
-                s_IdxScratch[i] = (uint)tris[i];
+            int baseV = sub.BaseVertex;
+            for (int i = 0; i < icount; i++)
+                s_IdxScratch[i] = (uint)(tris[i] + baseV);
 
             fixed (IosVertex* vp = s_VertScratch)
             fixed (uint* ip = s_IdxScratch)
             {
-                unbound_ios_gfx_upload_mesh(nativeId, vp, (uint)verts.Length, ip, (uint)tris.Length);
+                unbound_ios_gfx_upload_mesh(nativeId, vp, (uint)vcount, ip, (uint)icount);
             }
-            s_UploadedMeshes[iid] = nativeId;
+            s_UploadedMeshes[key] = new UploadedMeshEntry
+            {
+                NativeId = nativeId,
+                PosVer = mesh.m_PositionsVersion,
+                IdxVer = mesh.m_IndicesVersion,
+                DefVer = mesh.m_DeformVersion,
+                SyncVer = mesh.m_SyncVersion,
+                Packed = false,
+            };
             return nativeId;
         }
 
@@ -1102,7 +1452,15 @@ namespace Unbound.IosHost
             Color32[] pixels = null;
             try
             {
-                pixels = tex.GetPixels32();
+                if (tex.m_Pixels != null && tex.m_Pixels.Length >= w * h
+                    && tex.format != TextureFormat.Alpha8 && tex.format != TextureFormat.R8)
+                {
+                    pixels = tex.m_Pixels;
+                }
+                else
+                {
+                    pixels = tex.EngineTexels32Window(0, 0, w, h);
+                }
             }
             catch
             {
@@ -1111,6 +1469,8 @@ namespace Unbound.IosHost
             if (pixels == null || pixels.Length < w * h)
                 return 0;
 
+            bool isR8 = tex.format == TextureFormat.R8;
+            bool isSrgb = !tex.m_Linear && tex.format != TextureFormat.Alpha8 && !isR8;
             int byteLen = w * h * 4;
             if (s_PixelScratch.Length < byteLen)
                 s_PixelScratch = new byte[byteLen];
@@ -1121,13 +1481,13 @@ namespace Unbound.IosHost
                 s_PixelScratch[o] = p.r;
                 s_PixelScratch[o + 1] = p.g;
                 s_PixelScratch[o + 2] = p.b;
-                s_PixelScratch[o + 3] = p.a;
+                s_PixelScratch[o + 3] = isR8 ? p.r : p.a;
             }
             uint wrap = tex.wrapMode == TextureWrapMode.Clamp ? 1u : 0u;
             uint filter = tex.filterMode == FilterMode.Point ? 0u : 1u;
             fixed (byte* bp = s_PixelScratch)
             {
-                unbound_ios_gfx_upload_texture_rgba(nativeId, (uint)w, (uint)h, 1, wrap, filter, bp, (uint)byteLen);
+                unbound_ios_gfx_upload_texture_rgba(nativeId, (uint)w, (uint)h, isSrgb ? 1 : 0, wrap, filter, bp, (uint)byteLen);
             }
             s_UploadedTextures[iid] = nativeId;
             tex.m_PixelsDirty = false;

@@ -129,8 +129,17 @@ namespace Unbound.Runtime
         /// Material.rawRenderQueue, 6000.0). Null, with an error naming the material, when the
         /// record cannot be read: another name or class, no built-in shader, no 32-bit integer
         /// queue (none is guessed), malformed data, or no host.</summary>
+        /// <summary>Optional offline material resolver for standalone players (such as iOS
+        /// NativeAOT) where no desktop Editor host is connected.</summary>
+        internal static Func<string, long, string, Material> MaterialOverride;
+
         internal static Material LoadMaterial(string guid, long fileId, string name)
         {
+            if (MaterialOverride != null)
+            {
+                var mat = MaterialOverride(guid, fileId, name);
+                if (mat != null) return mat;
+            }
             var identity = Identity("Material", guid, fileId, name);
             if (!Native.IsReady)
             {

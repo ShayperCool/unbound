@@ -26,6 +26,9 @@ pub const SHADER_KIND_UI_OVERLAY: u32 = 3;
 
 pub const DRAW_FLAG_DOUBLE_SIDED: u32 = 1 << 0;
 pub const DRAW_FLAG_TMP_SDF: u32 = 1 << 1;
+pub const DRAW_FLAG_BLEND_PREMULTIPLIED: u32 = 1 << 2;
+pub const DRAW_FLAG_BLEND_ADDITIVE: u32 = 1 << 3;
+pub const DRAW_FLAG_CLIP_RECT: u32 = 1 << 4;
 
 /// Interleaved 48-byte vertex matching `Unbound.IosHost` and `.umesh`.
 #[repr(C)]
@@ -95,6 +98,9 @@ pub struct IosDrawItem {
     pub alpha_cutoff: f32,
     pub sorting_order: i32,
     pub _pad: u32,
+    /// Optional screen-space scissor rect (`x, y, width, height` in Unity bottom-left pixels)
+    /// applied when `DRAW_FLAG_CLIP_RECT` is set.
+    pub clip_rect: [f32; 4],
 }
 
 impl Default for IosDrawItem {
@@ -117,6 +123,7 @@ impl Default for IosDrawItem {
             alpha_cutoff: 0.0,
             sorting_order: 0,
             _pad: 0,
+            clip_rect: [0.0, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -499,9 +506,9 @@ fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
     let world4 = u_draw.model * vec4<f32>(in.position, 1.0);
     if (u_draw.params.y > 2.5) {
-        let nx = (world4.x / max(u_frame.screen_params.x, 1.0)) * 2.0 - 1.0;
-        let ny = (world4.y / max(u_frame.screen_params.y, 1.0)) * 2.0 - 1.0;
-        out.clip_pos = vec4<f32>(nx, ny, 0.0, 1.0);
+        let nx = (world4.x / max(u_frame.screen_params.x, 1.0)) * 2.0 - world4.w;
+        let ny = (world4.y / max(u_frame.screen_params.y, 1.0)) * 2.0 - world4.w;
+        out.clip_pos = vec4<f32>(nx, ny, 0.0, world4.w);
     } else {
         out.clip_pos = u_frame.view_proj * world4;
     }
@@ -518,8 +525,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let texel = textureSample(t_albedo, s_albedo, in.uv);
     if (u_draw.params.w > 0.5) {
         let sd = texel.a;
-        let width = max(fwidth(sd), 0.04);
-        let mask = smoothstep(0.5 - width, 0.5 + width, sd);
+        let threshold = clamp(u_draw.params.x, 0.05, 0.95);
+        let width = max(fwidth(sd), 0.025) + max(u_draw.params.z, 0.0);
+        let mask = smoothstep(threshold - width, threshold + width, sd);
         let sdf_color = u_draw.base_color * in.color;
         let final_a = sdf_color.a * mask;
         if (final_a < 0.004) { discard; }

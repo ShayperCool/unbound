@@ -1703,6 +1703,19 @@ namespace Unbound.Runtime
                 {
                     case "prefab":
                     case "model":
+                    if (info.Kind == "model" && Importers.TryGetValue("model", out var modelImporter))
+                    {
+                        try
+                        {
+                            using (ImportMessages(guid))
+                                file = modelImporter(info);
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogWarning($"Unbound: importing {info.Path}: {e.Message}");
+                        }
+                        break;
+                    }
                     using (info.Kind == "model" ? ImportMessages(guid) : null)
                     {
                         bool model = info.Kind == "model";
