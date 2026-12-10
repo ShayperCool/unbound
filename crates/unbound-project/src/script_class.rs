@@ -76,8 +76,9 @@ pub fn script_class(source: &str, file_stem: &str) -> Option<(String, String)> {
     Some((namespace, first.to_string()))
 }
 
-/// The source without comments, string and character literals (their text could look like code).
+/// The source without UTF-8 BOM, comments, string and character literals (their text could look like code).
 fn strip(source: &str) -> String {
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
     let mut i = 0;
@@ -190,5 +191,15 @@ mod tests {
         let source = "// class Foo\nnamespace N { string s = \"class Foo\"; /* class Foo */ class FooBar {} class Foo<T> {} }";
         assert_eq!(declared_namespace(source, "Foo").as_deref(), Some("N"));
         assert_eq!(declared_namespace("class Other {}", "Foo"), None);
+    }
+
+    #[test]
+    fn handles_utf8_bom_before_namespace() {
+        let source =
+            "\u{FEFF}namespace MyPkg\n{\n    public class MyAsset : ScriptableObject {}\n}\n";
+        assert_eq!(
+            script_class(source, "MyAsset"),
+            Some(("MyPkg".into(), "MyAsset".into()))
+        );
     }
 }

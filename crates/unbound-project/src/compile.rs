@@ -24,6 +24,11 @@ pub struct CompileRequest {
     /// The newest C# version the installation's compiler knows (what a response file's
     /// `-langversion:latest` means), when the installation has one.
     pub language_version_max: Option<String>,
+    /// When true (iOS NativeAOT), pins delegate arguments passed to `[DllImport]` /
+    /// `Marshal.GetFunctionPointerForDelegate` so NativeAOT GC never collects reverse-P/Invoke
+    /// thunks retained by native iOS SDKs.
+    #[serde(default)]
+    pub pin_pinvoke_callbacks: bool,
     pub compiler_options: Vec<String>,
     pub analyzers: Vec<PathBuf>,
     /// The project directory, which the Editor hands to source generators.
@@ -365,6 +370,7 @@ impl Project {
             disabled_modules: graph.disabled_modules.clone(),
             language_version: self.profile.data.language_version.clone(),
             language_version_max: self.install.compiler_language_max(),
+            pin_pinvoke_callbacks: false,
             compiler_options: self.profile.data.compiler_options.clone(),
             analyzers: self
                 .profile
