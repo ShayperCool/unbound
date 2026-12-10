@@ -3625,11 +3625,9 @@ fn compile_ios_scripts(
                 asm.name == "Assembly-CSharp" || asm.name == "Assembly-CSharp-firstpass";
             let is_primary_assets_asmdef = asm.asmdef.as_ref().is_some_and(|p| {
                 p.strip_prefix(&assets_root).ok().is_some_and(|rel| {
-                    let comps: Vec<_> = rel
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-                        .collect();
-                    comps.len() == 1 || comps.first().is_some_and(|c| c == "scripts")
+                    rel.components()
+                        .next()
+                        .is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("scripts"))
                 })
             });
             if is_predefined || is_primary_assets_asmdef {
