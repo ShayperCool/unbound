@@ -15,6 +15,7 @@ namespace Unbound.Runtime
         static readonly CanvasSystem s_Instance = new CanvasSystem();
         internal static CanvasSystem Instance => s_Instance;
         static readonly List<Canvas> s_Canvases = new List<Canvas>();
+        internal static List<Canvas> AllCanvases => s_Canvases;
         static Material s_DefaultMaterial;
         static readonly Vector3[] s_Corners = new Vector3[4];
         static long s_RegistrationOrder;

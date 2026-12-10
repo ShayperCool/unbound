@@ -588,25 +588,16 @@ pub unsafe extern "C" fn unbound_ios_gfx_load_packed_texture(
     }
 }
 
-/// Submits the current frame's camera, lights, ambient color, and 3D/2D draw list from managed
-/// code to the Metal renderer.
+/// Begins a new multi-pass Metal frame with shared scene lights and ambient color.
 ///
 /// # Safety
 /// Non-null pointers must reference valid arrays of the specified counts for the duration of the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn unbound_ios_gfx_submit_frame(
-    camera: *const gfx::IosCameraData,
+pub unsafe extern "C" fn unbound_ios_gfx_begin_frame(
     lights: *const gfx::IosLightData,
     light_count: u32,
     ambient_rgba: *const f32,
-    draws: *const gfx::IosDrawItem,
-    draw_count: u32,
 ) {
-    let cam = if camera.is_null() {
-        None
-    } else {
-        Some(unsafe { *camera })
-    };
     let light_slice = if lights.is_null() || light_count == 0 {
         &[]
     } else {
@@ -618,12 +609,61 @@ pub unsafe extern "C" fn unbound_ios_gfx_submit_frame(
         let a = unsafe { std::slice::from_raw_parts(ambient_rgba, 4) };
         [a[0], a[1], a[2], a[3]]
     };
-    let draw_slice = if draws.is_null() || draw_count == 0 {
-        &[]
+    gfx::begin_frame(light_slice, ambient);
+}
+
+/// Begins a camera or overlay render pass inside the current frame.
+///
+/// # Safety
+/// `clear_rgba`, `view_proj_16`, and `camera_pos_4`, if non-null, must point to 4, 16, and 4 floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_gfx_begin_pass(
+    clear_flags: u32,
+    clear_rgba: *const f32,
+    view_proj_16: *const f32,
+    camera_pos_4: *const f32,
+) {
+    let clear_color = if clear_rgba.is_null() {
+        [0.192, 0.302, 0.475, 1.0]
     } else {
-        unsafe { std::slice::from_raw_parts(draws, draw_count as usize) }
+        let c = unsafe { std::slice::from_raw_parts(clear_rgba, 4) };
+        [c[0], c[1], c[2], c[3]]
     };
-    gfx::submit_frame(cam, light_slice, ambient, draw_slice);
+    let mut vp = [
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    if !view_proj_16.is_null() {
+        vp.copy_from_slice(unsafe { std::slice::from_raw_parts(view_proj_16, 16) });
+    }
+    let camera_pos = if camera_pos_4.is_null() {
+        [0.0, 0.0, -10.0, 1.0]
+    } else {
+        let p = unsafe { std::slice::from_raw_parts(camera_pos_4, 4) };
+        [p[0], p[1], p[2], p[3]]
+    };
+    gfx::begin_pass(clear_flags, clear_color, vp, camera_pos);
+}
+
+/// Appends draw items to the current render pass.
+///
+/// # Safety
+/// When `draw_count > 0`, `draws` must point to `draw_count` valid `IosDrawItem` structs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbound_ios_gfx_submit_pass_draws(
+    draws: *const gfx::IosDrawItem,
+    draw_count: u32,
+) {
+    if draws.is_null() || draw_count == 0 {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(draws, draw_count as usize) };
+    gfx::submit_pass_draws(slice);
+}
+
+/// Finalizes and commits the current multi-pass frame for Metal rendering.
+#[unsafe(no_mangle)]
+pub extern "C" fn unbound_ios_gfx_finish_frame() {
+    gfx::finish_frame();
 }
 
 fn write_rust_buffer(bytes: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut i32) {

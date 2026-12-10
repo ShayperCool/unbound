@@ -162,6 +162,45 @@ pub struct PackedIosPreloadedAsset {
     pub file_id: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackedIosSortingLayer {
+    pub name: String,
+    pub id: i32,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackedIosProjectSettings {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorting_layers: Vec<PackedIosSortingLayer>,
+    pub fixed_delta_time: f32,
+    pub maximum_delta_time: f32,
+    pub time_scale: f32,
+    pub color_space: i32,
+    pub transparency_sort_mode: i32,
+    pub transparency_sort_axis: [f32; 3],
+}
+
+impl Default for PackedIosProjectSettings {
+    fn default() -> Self {
+        Self {
+            tags: Vec::new(),
+            layers: Vec::new(),
+            sorting_layers: Vec::new(),
+            fixed_delta_time: 0.02,
+            maximum_delta_time: 0.333_333_34,
+            time_scale: 1.0,
+            color_space: 0,
+            transparency_sort_mode: 0,
+            transparency_sort_axis: [0.0, 0.0, 1.0],
+        }
+    }
+}
+
 /// Offline `Resources.Load*` and GUID asset index written to `Data/unbound/resources.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PackedIosResourcesIndex {
@@ -174,6 +213,10 @@ pub struct PackedIosResourcesIndex {
     pub shader_names: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shader_guids: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shader_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub project_settings: PackedIosProjectSettings,
 }
 
 struct ReachableAssetWalk {
@@ -851,11 +894,12 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
         assets_out.join("index.json"),
         serde_json::to_string_pretty(&index)?,
     )?;
-    // Record declared `Shader "<name>"` names (and `.shader.meta` GUIDs) from project and package
-    // `.shader` files so both `Shader.Find(name)` and serialized material `m_Shader` GUID refs
-    // resolve offline on iOS without a desktop Editor host.
+    // Record declared `Shader "<name>"` names, `.shader.meta` GUIDs, and stripped ShaderLab pass
+    // headers from project and package `.shader` files so `Shader.Find`, serialized material
+    // `m_Shader` GUID refs, and `ShaderLab.ParsePassState` resolve offline on iOS.
     let mut shader_names: BTreeSet<String> = BTreeSet::new();
     let mut shader_guids: BTreeMap<String, String> = BTreeMap::new();
+    let mut shader_headers: BTreeMap<String, String> = BTreeMap::new();
     let mut shader_roots: Vec<PathBuf> = vec![project.root.join("Assets")];
     for pkg in &project.packages {
         if pkg.root.is_dir() {
@@ -890,6 +934,9 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
                         let name = rest[start + 1..start + 1 + end].trim();
                         if !name.is_empty() {
                             shader_names.insert(name.to_string());
+                            shader_headers
+                                .entry(name.to_string())
+                                .or_insert_with(|| compact_shaderlab_header(&text));
                             let meta_path =
                                 PathBuf::from(format!("{}.meta", entry.path().display()));
                             if let Ok(meta_text) = fs::read_to_string(&meta_path)
@@ -906,6 +953,8 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
     }
     res_index.shader_names = shader_names.into_iter().collect();
     res_index.shader_guids = shader_guids;
+    res_index.shader_headers = shader_headers;
+    res_index.project_settings = stage_ios_project_settings(project, unbound_data_dir)?;
 
     fs::write(
         unbound_data_dir.join("resources.json"),
@@ -918,6 +967,170 @@ pub fn pack_ios_assets_and_shaders_with_scripted(
     summary.has_metallib = shader_pack.metallib_path.is_some();
 
     Ok(summary)
+}
+
+/// Strips CG/HLSL/GLSL program bodies from a `.shader` file while preserving ShaderLab
+/// SubShader/Pass commands and `#pragma surface` / `UnpackToVec2` hints for offline
+/// `ShaderLab.ParsePassState` + `ShaderLab.Queue` parsing on iOS.
+fn compact_shaderlab_header(source: &str) -> String {
+    let has_packed_uv = source.contains("UnpackToVec2");
+    let has_surface = source.to_ascii_lowercase().contains("#pragma surface");
+    let mut out = String::with_capacity(512);
+    let mut in_program = false;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if !in_program {
+            if upper.starts_with("CGPROGRAM")
+                || upper.starts_with("HLSLPROGRAM")
+                || upper.starts_with("GLSLPROGRAM")
+                || upper.starts_with("CGINCLUDE")
+                || upper.starts_with("HLSLINCLUDE")
+                || upper.starts_with("GLSLINCLUDE")
+            {
+                in_program = true;
+                continue;
+            }
+            if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                out.push_str(trimmed);
+                out.push('\n');
+            }
+        } else if upper.starts_with("ENDCG")
+            || upper.starts_with("ENDHLSL")
+            || upper.starts_with("ENDGLSL")
+        {
+            in_program = false;
+        }
+    }
+    if has_packed_uv {
+        out.push_str("// UnpackToVec2\n");
+    }
+    if has_surface {
+        out.push_str("// #pragma surface\n");
+    }
+    out
+}
+
+/// Stages essential `ProjectSettings/*.asset` YAML files into `Data/unbound/ProjectSettings/`
+/// and extracts runtime settings (tags, layers, sorting layers, time, color space, transparency
+/// sort mode/axis) for `Unbound.IosHost`.
+fn stage_ios_project_settings(
+    project: &Project,
+    unbound_data_dir: &Path,
+) -> Result<PackedIosProjectSettings> {
+    const FILES: &[&str] = &[
+        "TagManager.asset",
+        "Physics2DSettings.asset",
+        "DynamicsManager.asset",
+        "AudioManager.asset",
+        "TimeManager.asset",
+        "GraphicsSettings.asset",
+        "QualitySettings.asset",
+        "InputManager.asset",
+        "ProjectSettings.asset",
+    ];
+    let src_dir = project.root.join("ProjectSettings");
+    let dst_dir = unbound_data_dir.join("ProjectSettings");
+    if src_dir.is_dir() {
+        fs::create_dir_all(&dst_dir)?;
+        for name in FILES {
+            let src = src_dir.join(name);
+            if src.is_file() {
+                let _ = fs::copy(&src, dst_dir.join(name));
+            }
+        }
+    }
+
+    let mut out = PackedIosProjectSettings {
+        tags: project.settings.tags.clone(),
+        layers: project.settings.layers.clone(),
+        ..Default::default()
+    };
+
+    if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("TagManager.asset"))
+        && let Some(body) = docs.first().map(|d| &d.body)
+        && let Some(seq) = body
+            .get("m_SortingLayers")
+            .and_then(unbound_yaml::Value::as_seq)
+    {
+        for item in seq {
+            let name = item
+                .get("name")
+                .and_then(unbound_yaml::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let id = item
+                .get("uniqueID")
+                .and_then(unbound_yaml::Value::as_i64)
+                .unwrap_or(0) as i32;
+            let locked = item
+                .get("locked")
+                .and_then(unbound_yaml::Value::as_i64)
+                .unwrap_or(0)
+                != 0;
+            out.sorting_layers
+                .push(PackedIosSortingLayer { name, id, locked });
+        }
+    }
+    if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("TimeManager.asset"))
+        && let Some(body) = docs.first().map(|d| &d.body)
+    {
+        if let Some(v) = body
+            .get("Fixed Timestep")
+            .and_then(unbound_yaml::Value::as_f64)
+            && v > 0.0
+        {
+            out.fixed_delta_time = v as f32;
+        }
+        if let Some(v) = body
+            .get("Maximum Allowed Timestep")
+            .and_then(unbound_yaml::Value::as_f64)
+            && v > 0.0
+        {
+            out.maximum_delta_time = v as f32;
+        }
+        if let Some(v) = body
+            .get("m_TimeScale")
+            .and_then(unbound_yaml::Value::as_f64)
+            && v >= 0.0
+        {
+            out.time_scale = v as f32;
+        }
+    }
+    if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("ProjectSettings.asset"))
+        && let Some(body) = docs.first().map(|d| &d.body)
+        && let Some(cs) = body
+            .get("m_ActiveColorSpace")
+            .and_then(unbound_yaml::Value::as_i64)
+    {
+        out.color_space = cs as i32;
+    }
+    if let Ok(docs) = unbound_yaml::reads::read_documents(&src_dir.join("GraphicsSettings.asset"))
+        && let Some(body) = docs.first().map(|d| &d.body)
+    {
+        if let Some(mode) = body
+            .get("m_TransparencySortMode")
+            .and_then(unbound_yaml::Value::as_i64)
+        {
+            out.transparency_sort_mode = mode as i32;
+        }
+        if let Some(axis) = body.get("m_TransparencySortAxis") {
+            let x = axis
+                .get("x")
+                .and_then(unbound_yaml::Value::as_f64)
+                .unwrap_or(0.0) as f32;
+            let y = axis
+                .get("y")
+                .and_then(unbound_yaml::Value::as_f64)
+                .unwrap_or(0.0) as f32;
+            let z = axis
+                .get("z")
+                .and_then(unbound_yaml::Value::as_f64)
+                .unwrap_or(1.0) as f32;
+            out.transparency_sort_axis = [x, y, z];
+        }
+    }
+    Ok(out)
 }
 
 fn load_or_parse_yaml_docs<F>(
@@ -995,15 +1208,35 @@ fn pack_single_texture(
         4u32
     };
 
+    let dilate_mips = imported.format == unbound_assets::texture::TextureFormat::Rgba8
+        && imported.settings.alpha_is_transparency
+        && imported.settings.format_alpha != Some(false);
+
     let (utex_fmt, fmt_label, mip_payloads): (u32, &'static str, Vec<(u32, u32, Vec<u8>)>) =
         if use_astc {
             let quality = imported.settings.compression_quality.clamp(0, 100);
             let mut mips = Vec::with_capacity(imported.mips.len().max(1));
-            for mip in &imported.mips {
+            for (mip_idx, mip) in imported.mips.iter().enumerate() {
                 let mw = mip.width.max(1);
                 let mh = mip.height.max(1);
+                let dilated;
+                let rgba_slice = if dilate_mips && mip_idx > 0 {
+                    dilated = {
+                        let mut buf = mip.data.clone();
+                        unbound_assets::texture::dilate_rgba8(
+                            &mut buf,
+                            mw as usize,
+                            mh as usize,
+                            false,
+                        );
+                        buf
+                    };
+                    &dilated
+                } else {
+                    &mip.data
+                };
                 let blocks = unbound_assets::texture::compress_astc_rgba(
-                    &mip.data,
+                    rgba_slice,
                     mw,
                     mh,
                     astc_block_side,
@@ -1024,10 +1257,10 @@ fn pack_single_texture(
             (code, label, mips)
         } else {
             let mut mips = Vec::with_capacity(imported.mips.len().max(1));
-            for mip in &imported.mips {
+            for (mip_idx, mip) in imported.mips.iter().enumerate() {
                 let mw = mip.width.max(1);
                 let mh = mip.height.max(1);
-                let rgba = if imported.format == unbound_assets::texture::TextureFormat::Rgba8 {
+                let mut rgba = if imported.format == unbound_assets::texture::TextureFormat::Rgba8 {
                     mip.data.clone()
                 } else {
                     // Tonemap Rgba32F to RGBA8 for lightweight mobile rendering.
@@ -1038,6 +1271,14 @@ fn pack_single_texture(
                     }
                     out
                 };
+                if dilate_mips && mip_idx > 0 {
+                    unbound_assets::texture::dilate_rgba8(
+                        &mut rgba,
+                        mw as usize,
+                        mh as usize,
+                        false,
+                    );
+                }
                 mips.push((mw, mh, rgba));
             }
             let (code, label) = if srgb {
@@ -1456,43 +1697,39 @@ fn read_mat_color(v: &unbound_yaml::Value, fallback: [f32; 4]) -> [f32; 4] {
 // Host-Side Precompiled WGSL / MSL Shader Pack
 // =============================================================================
 
-/// Core mobile 3D lit + unlit + 2D sprite/UI WGSL shader packed on host and loaded directly by
-/// `crates/unbound-ios/src/renderer.rs`.
+/// Core mobile 3D lit + unlit + 2D sprite/Spine/TMP/UI/VFX WGSL shader packed on host and loaded
+/// directly by `crates/unbound-ios/src/renderer.rs`.
 pub const IOS_MOBILE_UBER_WGSL: &str = r#"
 struct LightData {
-    pos_type: vec4<f32>,      // xyz = position (point/spot) or -direction (dir); w = 0 dir, 1 point, 2 spot
-    dir_range: vec4<f32>,     // xyz = forward dir (spot/dir), w = range
-    color_intensity: vec4<f32>, // rgb = linear color * intensity, w = cos(spot_half_angle)
+    pos_type: vec4<f32>,
+    dir_range: vec4<f32>,
+    color_intensity: vec4<f32>,
 };
-
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     ambient_color: vec4<f32>,
-    screen_params: vec4<f32>, // xy = width, height; z = light_count; w = time
+    screen_params: vec4<f32>,
     lights: array<LightData, 8>,
 };
-
 struct DrawUniforms {
     model: mat4x4<f32>,
     base_color: vec4<f32>,
-    emission_metallic: vec4<f32>, // rgb = emission, w = metallic
-    uv_st: vec4<f32>,             // xy = scale, zw = offset
-    params: vec4<f32>,            // x = smoothness, y = shader_kind (0 lit, 1 unlit, 2 sprite, 3 ui), z = alpha_cutoff, w = unused
+    outline_or_emission: vec4<f32>,
+    uv_st: vec4<f32>,
+    params: vec4<f32>,
+    clip_rect: vec4<f32>,
 };
-
 @group(0) @binding(0) var<uniform> u_frame: FrameUniforms;
 @group(1) @binding(0) var<uniform> u_draw: DrawUniforms;
 @group(2) @binding(0) var t_albedo: texture_2d<f32>;
 @group(2) @binding(1) var s_albedo: sampler;
-
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) color: vec4<f32>,
 };
-
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
@@ -1501,111 +1738,150 @@ struct VertexOut {
     @location(3) color: vec4<f32>,
 };
 
+fn unpack_vec2_4096(val: f32) -> vec2<f32> {
+    let step = 4096.0;
+    let prec = 4095.0;
+    let q = floor(val / step);
+    let x = (val - q * step) / prec;
+    let q2 = floor(q / step);
+    let y = (q - q2 * step) / prec;
+    return vec2<f32>(x, y);
+}
+
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
     let world4 = u_draw.model * vec4<f32>(in.position, 1.0);
-    if (u_draw.params.y > 2.5) {
-        // Screen-space UI quad (world4.w == 1) or perspective-projected secondary camera draw
-        // (world4.w == clip_w): preserve homogeneous w for exact perspective division.
-        let nx = (world4.x / max(u_frame.screen_params.x, 1.0)) * 2.0 - world4.w;
-        let ny = (world4.y / max(u_frame.screen_params.y, 1.0)) * 2.0 - world4.w;
-        out.clip_pos = vec4<f32>(nx, ny, 0.0, world4.w);
-    } else {
-        out.clip_pos = u_frame.view_proj * world4;
-    }
+    out.clip_pos = u_frame.view_proj * world4;
     out.world_pos = world4.xyz;
-    let n3 = mat3x3<f32>(
-        u_draw.model[0].xyz,
-        u_draw.model[1].xyz,
-        u_draw.model[2].xyz
-    ) * in.normal;
-    let nlen = length(n3);
-    out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), n3 / nlen, nlen > 1e-5);
-    out.uv = in.uv * u_draw.uv_st.xy + u_draw.uv_st.zw;
+    let mode = i32(u_draw.params.x + 0.5);
+    if (mode == 5) {
+        out.uv = unpack_vec2_4096(in.uv.x) * u_draw.uv_st.xy + u_draw.uv_st.zw;
+        let extra = unpack_vec2_4096(in.uv.y);
+        out.world_normal = vec3<f32>(extra.x, extra.y, 1.0);
+    } else {
+        let n3 = mat3x3<f32>(u_draw.model[0].xyz, u_draw.model[1].xyz, u_draw.model[2].xyz) * in.normal;
+        let nlen = length(n3);
+        out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), n3 / nlen, nlen > 1e-5);
+        out.uv = in.uv * u_draw.uv_st.xy + u_draw.uv_st.zw;
+    }
     out.color = in.color;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let texel = textureSample(t_albedo, s_albedo, in.uv);
-    if (u_draw.params.w > 0.5) {
-        let sd = texel.a;
-        let threshold = clamp(u_draw.params.x, 0.05, 0.95);
-        let width = max(fwidth(sd), 0.025) + max(u_draw.params.z, 0.0);
-        let mask = smoothstep(threshold - width, threshold + width, sd);
-        let sdf_color = u_draw.base_color * in.color;
-        let final_a = sdf_color.a * mask;
-        if (final_a < 0.004) {
-            discard;
-        }
-        return vec4<f32>(sdf_color.rgb + u_draw.emission_metallic.rgb, final_a);
-    }
-    let albedo = texel * u_draw.base_color * in.color;
-
-    if (u_draw.params.z > 0.0 && albedo.a < u_draw.params.z) {
+    let px = in.clip_pos.x;
+    let py = u_frame.screen_params.y - in.clip_pos.y;
+    if (px < u_draw.clip_rect.x || px > u_draw.clip_rect.z || py < u_draw.clip_rect.y || py > u_draw.clip_rect.w) {
         discard;
     }
 
-    // Unlit 3D (1), Sprite (2), UI (3)
-    if (u_draw.params.y > 0.5) {
-        return vec4<f32>(albedo.rgb + u_draw.emission_metallic.rgb, albedo.a);
+    let texel = textureSample(t_albedo, s_albedo, in.uv);
+    let tint = u_draw.base_color * in.color;
+    let mode = i32(u_draw.params.x + 0.5);
+
+    if (mode == 2) {
+        let dist = texel.a;
+        let edge = clamp(0.5 - u_draw.params.y * 0.5, 0.05, 0.95);
+        let fw = max(fwidth(dist), 0.002);
+        let soft = max(fw, u_draw.params.w * 0.5);
+        let outline_w = max(u_draw.params.z, 0.0) * 0.5;
+        let face_alpha = smoothstep(edge - soft, edge + soft, dist);
+        if (outline_w > 0.001) {
+            let out_edge = edge - outline_w;
+            let total_alpha = smoothstep(out_edge - soft, out_edge + soft, dist);
+            let rgb = mix(u_draw.outline_or_emission.rgb, tint.rgb, face_alpha);
+            let a = total_alpha * tint.a;
+            if (a < 0.003) { discard; }
+            return vec4<f32>(rgb, a);
+        }
+        let a = face_alpha * tint.a;
+        if (a < 0.003) { discard; }
+        return vec4<f32>(tint.rgb, a);
     }
 
-    // Lit 3D (0): hemisphere ambient + Blinn-Phong PBR-inspired directional/point/spot lights.
+    if (mode == 3) {
+        let a = texel.a * tint.a;
+        if (a < 0.003) { discard; }
+        return vec4<f32>(tint.rgb, a);
+    }
+
+    if (mode == 4) {
+        var out_col: vec4<f32>;
+        if (u_draw.params.y > 0.5) {
+            let c = texel * tint;
+            out_col = vec4<f32>(c.rgb * c.a, c.a);
+        } else {
+            let c = texel * tint;
+            out_col = vec4<f32>(c.rgb * u_draw.base_color.a, c.a);
+        }
+        let energy = max(out_col.a, max(out_col.r, max(out_col.g, out_col.b)));
+        if (energy < 0.002) { discard; }
+        return out_col;
+    }
+
+    if (mode == 5) {
+        var out_col = texel * tint;
+        if (out_col.a < 0.002) { discard; }
+        let width = max(u_draw.params.z, 0.001);
+        let brightness = u_draw.params.w;
+        if (brightness > 0.001) {
+            let loc = u_draw.params.y;
+            let normalized_pos = in.world_normal.x;
+            let band = 1.0 - saturate(abs(normalized_pos - loc) / width);
+            let shine = smoothstep(0.0, 1.0, band) * brightness * 0.35;
+            out_col = vec4<f32>(out_col.rgb + vec3<f32>(shine), out_col.a);
+        }
+        return out_col;
+    }
+
+    let albedo = texel * tint;
+    if (u_draw.params.z > 0.0 && albedo.a < u_draw.params.z) { discard; }
+
+    if (mode == 1) {
+        if (u_draw.params.w < 0.5 && albedo.a < 0.002) { discard; }
+        return vec4<f32>(albedo.rgb + u_draw.outline_or_emission.rgb, albedo.a);
+    }
+
     let N = normalize(in.world_normal);
     let V = normalize(u_frame.camera_pos.xyz - in.world_pos);
-    let metallic = clamp(u_draw.emission_metallic.w, 0.0, 1.0);
-    let smoothness = clamp(u_draw.params.x, 0.05, 0.99);
+    let metallic = clamp(u_draw.outline_or_emission.w, 0.0, 1.0);
+    let smoothness = clamp(u_draw.params.y, 0.05, 0.99);
     let spec_power = mix(8.0, 128.0, smoothness * smoothness);
     let spec_color = mix(vec3<f32>(0.04, 0.04, 0.04), albedo.rgb, metallic);
     let diff_albedo = albedo.rgb * (1.0 - metallic * 0.85);
-
-    // Subtle hemisphere sky/ground ambient bounce for crisp 3D depth perception.
     let hemi = N.y * 0.5 + 0.5;
-    let amb_sky = u_frame.ambient_color.rgb * 1.15;
-    let amb_ground = u_frame.ambient_color.rgb * 0.45;
-    var lit = diff_albedo * mix(amb_ground, amb_sky, hemi);
-
+    var lit = diff_albedo * mix(u_frame.ambient_color.rgb * 0.45, u_frame.ambient_color.rgb * 1.15, hemi);
     let light_count = min(u32(u_frame.screen_params.z + 0.5), 8u);
     for (var i: u32 = 0u; i < light_count; i = i + 1u) {
         let light = u_frame.lights[i];
-        let ltype = light.pos_type.w;
         var L: vec3<f32>;
         var atten: f32 = 1.0;
-
-        if (ltype < 0.5) {
-            // Directional light (pos_type.xyz = direction TOWARD light)
+        if (light.pos_type.w < 0.5) {
             L = normalize(light.pos_type.xyz);
         } else {
-            // Point or Spot light
             let to_light = light.pos_type.xyz - in.world_pos;
             let dist = length(to_light);
             L = to_light / max(dist, 1e-4);
-            let range = max(light.dir_range.w, 0.01);
-            let ratio = clamp(dist / range, 0.0, 1.0);
-            let smooth_falloff = (1.0 - ratio * ratio);
-            atten = (smooth_falloff * smooth_falloff) / (1.0 + dist * dist * 0.08);
-            if (ltype > 1.5) {
+            let ratio = clamp(dist / max(light.dir_range.w, 0.01), 0.0, 1.0);
+            let sf = 1.0 - ratio * ratio;
+            atten = (sf * sf) / (1.0 + dist * dist * 0.08);
+            if (light.pos_type.w > 1.5) {
                 let spot_cos = dot(-L, normalize(light.dir_range.xyz));
                 let outer = light.color_intensity.w;
                 let inner = min(outer + 0.12, 1.0);
                 atten = atten * clamp((spot_cos - outer) / max(inner - outer, 1e-3), 0.0, 1.0);
             }
         }
-
         let ndl = max(dot(N, L), 0.0);
         if (ndl > 0.0) {
             let H = normalize(L + V);
-            let ndh = max(dot(N, H), 0.0);
-            let spec = pow(ndh, spec_power) * mix(0.25, 1.2, smoothness);
+            let spec = pow(max(dot(N, H), 0.0), spec_power) * mix(0.25, 1.2, smoothness);
             lit = lit + (diff_albedo * ndl + spec_color * spec) * light.color_intensity.rgb * atten;
         }
     }
-
-    lit = lit + u_draw.emission_metallic.rgb;
-    return vec4<f32>(lit, albedo.a);
+    return vec4<f32>(lit + u_draw.outline_or_emission.rgb, albedo.a);
 }
 "#;
 

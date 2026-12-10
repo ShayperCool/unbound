@@ -238,7 +238,8 @@ namespace Unbound.IosHost
                 string docsDir = ReadUtf8(docsDirUtf8);
                 string cacheDir = ReadUtf8(cacheDirUtf8);
 
-                ProjectInfo.ProjectPath = "";
+                string unboundDir = Path.Combine(s_DataDir, "unbound");
+                ProjectInfo.ProjectPath = Directory.Exists(Path.Combine(unboundDir, "ProjectSettings")) ? unboundDir : "";
                 ProjectInfo.UnityVersion = "6000.0.71f1";
                 ProjectInfo.AssetsPath = s_DataDir;
                 ProjectInfo.StreamingAssetsPathOverride = Path.Combine(s_DataDir, "Raw");

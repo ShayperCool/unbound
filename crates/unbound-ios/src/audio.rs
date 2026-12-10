@@ -723,6 +723,7 @@ struct AudioEngine {
     dsp_frames: AtomicU64,
     sample_rate: AtomicU32,
     has_device: AtomicBool,
+    #[cfg(target_os = "ios")]
     running: AtomicBool,
     #[cfg(target_os = "ios")]
     queue: Mutex<Option<audio_queue::AudioQueueHandle>>,
@@ -735,6 +736,7 @@ impl AudioEngine {
             dsp_frames: AtomicU64::new(0),
             sample_rate: AtomicU32::new(DEFAULT_SAMPLE_RATE),
             has_device: AtomicBool::new(false),
+            #[cfg(target_os = "ios")]
             running: AtomicBool::new(false),
             #[cfg(target_os = "ios")]
             queue: Mutex::new(None),
