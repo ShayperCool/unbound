@@ -163,12 +163,12 @@ namespace UnityEngine
         // ------------------------------------------------------------------ state
 
         public static bool isPlaying { get { MainThreadCheck.Check("get_isPlaying"); return Unbound.Runtime.EditorSession.IsPlaying; } }
-        [Unbound.EditorFaithful("Unbound plays as the Editor")]
-        public static bool isEditor => true;
+        [Unbound.EditorFaithful("Unbound plays as the Editor on desktop and as a standalone player on iOS")]
+        public static bool isEditor => !OperatingSystem.IsIOS();
         [Unbound.EditorFaithful("Unbound plays as the interactive Editor (-batchmode is not emulated)")]
         public static bool isBatchMode => false;
         [Unbound.EditorFaithful("the desktop Editor; measured: tests/projects/platform")]
-        public static bool isMobilePlatform => false;
+        public static bool isMobilePlatform => OperatingSystem.IsIOS();
         [Unbound.EditorFaithful("the desktop Editor is no console")]
         public static bool isConsolePlatform => false;
         static bool s_IsFocused = true;
@@ -233,8 +233,9 @@ namespace UnityEngine
         public static bool genuine => true;
         [Unbound.EditorFaithful("the genuine check exists in player builds only")]
         public static bool genuineCheckAvailable => false;
-        /// <summary>The Editor of the machine's OS (the Editor exists for macOS, Windows and Linux).</summary>
+        /// <summary>IPhonePlayer on iOS standalone builds; otherwise the Editor of the machine's OS.</summary>
         public static RuntimePlatform platform =>
+            OperatingSystem.IsIOS() ? RuntimePlatform.IPhonePlayer :
             OperatingSystem.IsMacOS() ? RuntimePlatform.OSXEditor :
             OperatingSystem.IsWindows() ? RuntimePlatform.WindowsEditor : RuntimePlatform.LinuxEditor;
         public static string unityVersion => ProjectInfo.UnityVersion;
@@ -244,8 +245,10 @@ namespace UnityEngine
         public static string identifier => ProjectInfo.Identifier;
         [Unbound.EditorFaithful("the Editor was not installed from a store: no installer name")]
         public static string installerName => "";
-        public static ApplicationInstallMode installMode => ApplicationInstallMode.Editor;
-        public static ApplicationSandboxType sandboxType => ApplicationSandboxType.NotSandboxed;
+        public static ApplicationInstallMode installMode =>
+            OperatingSystem.IsIOS() ? ApplicationInstallMode.DeveloperBuild : ApplicationInstallMode.Editor;
+        public static ApplicationSandboxType sandboxType =>
+            OperatingSystem.IsIOS() ? ApplicationSandboxType.Sandboxed : ApplicationSandboxType.NotSandboxed;
         public static string cloudProjectId => ProjectInfo.CloudProjectId;
         [Unbound.EditorFaithful("the Editor has no build: 32 zeros (measured: tests/projects/appfacts)")]
         public static string buildGUID => "00000000000000000000000000000000";
@@ -275,7 +278,10 @@ namespace UnityEngine
         public static CancellationToken exitCancellationToken => s_ExitCancellation.Token;
 
         public static string dataPath => ProjectInfo.AssetsPath;
-        public static string streamingAssetsPath => Path.Combine(ProjectInfo.AssetsPath, "StreamingAssets");
+        public static string streamingAssetsPath =>
+            !string.IsNullOrEmpty(ProjectInfo.StreamingAssetsPathOverride)
+                ? ProjectInfo.StreamingAssetsPathOverride
+                : Path.Combine(ProjectInfo.AssetsPath, "StreamingAssets");
         /// <summary>As the Editor has it: the system's temporary directory, then
         /// <c>&lt;company&gt;/&lt;product&gt;</c>, created when asked for.</summary>
         public static string temporaryCachePath
@@ -313,7 +319,7 @@ namespace UnityEngine
         /// quitting (measured: tests/projects/messages). Edit mode code (`unbound test`) quits.</summary>
         public static void Quit(int exitCode)
         {
-            if (Unbound.Runtime.EditorSession.IsPlaying) return;
+            if (isEditor && Unbound.Runtime.EditorSession.IsPlaying) return;
             PlayerLoopDriver.RequestQuit(exitCode);
         }
 
@@ -428,12 +434,17 @@ namespace UnityEngine
         /// <summary>A path in the running project's Unbound directory.</summary>
         internal static string UnboundPath(params string[] parts) => Path.Combine(UnboundDirectory(ProjectPath), Path.Combine(parts));
         internal static string AssetsPath = "";
+        internal static string StreamingAssetsPathOverride = "";
+        internal static string TemporaryCachePathOverride = "";
         internal static string ProductName = "";
         internal static string CompanyName = "";
         internal static string Identifier = "";
         internal static string BundleVersion = "1.0";
         internal static string CloudProjectId = "";
-        internal static string TemporaryCachePath => Path.Combine(Path.GetTempPath(), CompanyName, ProductName);
+        internal static string TemporaryCachePath =>
+            !string.IsNullOrEmpty(TemporaryCachePathOverride)
+                ? TemporaryCachePathOverride
+                : Path.Combine(Path.GetTempPath(), CompanyName, ProductName);
         internal static string PersistentDataPath = "";
         /// <summary>A PlayerPrefs file the run was given instead of the Editor's (null: none).</summary>
         internal static string PlayerPrefsPath;

@@ -1,0 +1,21 @@
+<linker>
+  <!-- Preserve public and non-public parameterless constructors of core UnityEngine types
+       instantiated via reflection in ComponentFactory.Create / ObjectConstruction.Create. -->
+  <assembly fullname="UnityEngine.CoreModule">
+    <type fullname="UnityEngine.Object"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Component"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Behaviour"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.MonoBehaviour"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.ScriptableObject"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Transform"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.RectTransform"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Camera"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Light"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.AudioListener"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.AudioSource"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.MeshFilter"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.MeshRenderer"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.Canvas"><method name=".ctor" /></type>
+    <type fullname="UnityEngine.CanvasRenderer"><method name=".ctor" /></type>
+  </assembly>
+</linker>

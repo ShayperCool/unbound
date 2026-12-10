@@ -263,19 +263,64 @@ namespace UnityEngine.iOS
     [Unbound.EditorFaithful("measured: tests/projects/platform")]
     public sealed partial class Device
     {
+        static string s_SystemVersion = "";
+        static DeviceGeneration s_Generation = DeviceGeneration.Unknown;
+        static string s_VendorIdentifier = "";
+        static bool s_LowPowerModeEnabled;
+        static bool s_AdvertisingTrackingEnabled;
+        static string s_AdvertisingIdentifier = "";
+        static bool s_IosAppOnMac;
+        static bool s_RunsOnSimulator;
+        static bool s_HideHomeButton;
+        static bool s_WantsSoftwareDimming;
+        static SystemGestureDeferMode s_DeferSystemGesturesMode = SystemGestureDeferMode.None;
+
+        internal static void ConfigureIos(
+            string systemVersion,
+            DeviceGeneration generation,
+            string vendorIdentifier,
+            bool lowPowerModeEnabled,
+            bool iosAppOnMac,
+            bool runsOnSimulator)
+        {
+            s_SystemVersion = systemVersion ?? "";
+            s_Generation = generation;
+            s_VendorIdentifier = vendorIdentifier ?? "";
+            s_LowPowerModeEnabled = lowPowerModeEnabled;
+            s_IosAppOnMac = iosAppOnMac;
+            s_RunsOnSimulator = runsOnSimulator;
+        }
+
+        internal static void UpdateIosLowPowerMode(bool lowPowerModeEnabled)
+        {
+            s_LowPowerModeEnabled = lowPowerModeEnabled;
+        }
+
         public static bool RequestStoreReview() => false;
         public static void SetNoBackupFlag(string path) { }
         public static void ResetNoBackupFlag(string path) { }
-        public static bool hideHomeButton { get => false; set { } }
-        public static bool wantsSoftwareDimming { get => false; set { } }
-        public static SystemGestureDeferMode deferSystemGesturesMode { get => SystemGestureDeferMode.None; set { } }
-        public static string systemVersion => "";
-        public static DeviceGeneration generation => DeviceGeneration.Unknown;
-        public static string vendorIdentifier => "";
-        public static bool lowPowerModeEnabled => false;
-        public static bool advertisingTrackingEnabled => false;
-        public static string advertisingIdentifier => "";
-        public static bool iosAppOnMac => false;
-        public static bool runsOnSimulator => false;
+        public static bool hideHomeButton
+        {
+            get => OperatingSystem.IsIOS() && s_HideHomeButton;
+            set { if (OperatingSystem.IsIOS()) s_HideHomeButton = value; }
+        }
+        public static bool wantsSoftwareDimming
+        {
+            get => OperatingSystem.IsIOS() && s_WantsSoftwareDimming;
+            set { if (OperatingSystem.IsIOS()) s_WantsSoftwareDimming = value; }
+        }
+        public static SystemGestureDeferMode deferSystemGesturesMode
+        {
+            get => OperatingSystem.IsIOS() ? s_DeferSystemGesturesMode : SystemGestureDeferMode.None;
+            set { if (OperatingSystem.IsIOS()) s_DeferSystemGesturesMode = value; }
+        }
+        public static string systemVersion => s_SystemVersion;
+        public static DeviceGeneration generation => s_Generation;
+        public static string vendorIdentifier => s_VendorIdentifier;
+        public static bool lowPowerModeEnabled => s_LowPowerModeEnabled;
+        public static bool advertisingTrackingEnabled => s_AdvertisingTrackingEnabled;
+        public static string advertisingIdentifier => s_AdvertisingIdentifier;
+        public static bool iosAppOnMac => s_IosAppOnMac;
+        public static bool runsOnSimulator => s_RunsOnSimulator;
     }
 }

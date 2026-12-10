@@ -16,6 +16,29 @@ namespace UnityEngine
         /// The window shows it scaled, and mouse positions are scaled to it.</summary>
         static int s_RenderingWidth, s_RenderingHeight;
         static bool s_RenderingPending;
+        static Rect? s_SafeAreaOverride;
+        static float? s_DpiOverride;
+        static ScreenOrientation? s_OrientationOverride;
+
+        /// <summary>Updates screen size, DPI, safe area (in pixels, bottom-left origin), and
+        /// orientation from the iOS host.</summary>
+        internal static void SetIosDisplayMetrics(
+            int width,
+            int height,
+            float dpi,
+            Rect safeArea,
+            ScreenOrientation orientation)
+        {
+            if (width > 0 && height > 0)
+            {
+                s_WindowWidth = width;
+                s_WindowHeight = height;
+                Resize(width, height);
+            }
+            if (dpi > 0f) s_DpiOverride = dpi;
+            s_SafeAreaOverride = safeArea;
+            if (orientation != ScreenOrientation.Unknown) s_OrientationOverride = orientation;
+        }
 
         /// <summary>The Game view's size before Play mode's first callback: the Editor's Game view
         /// exists before Play mode, so scripts see its size from SubsystemRegistration on (matches
@@ -138,7 +161,7 @@ namespace UnityEngine
         /// <summary>Physical display density from the host, or zero when it cannot be determined.
         /// Measured in the Linux 6000.0.71f1 Editor: inputplatform. Without a host, the existing
         /// fallback remains 96 with a diagnostic when connected.</summary>
-        public static float dpi { get { MainThreadCheck.Check("get_dpi"); return HostDisplay()?.Dpi ?? 96f; } }
+        public static float dpi { get { MainThreadCheck.Check("get_dpi"); return s_DpiOverride ?? HostDisplay()?.Dpi ?? 96f; } }
         /// <summary>The desktop's current resolution and refresh rate on the display the window
         /// is on (documented: in windowed mode, the desktop's resolution, not the window's).
         /// Without a display, Unbound's constant: the window's size at 60 Hz.</summary>
@@ -162,8 +185,8 @@ namespace UnityEngine
         [Unbound.EditorFaithful("measured: tests/projects/platform (Portrait, setting it changes nothing)")]
         public static ScreenOrientation orientation
         {
-            get => ScreenOrientation.Portrait;
-            set { }
+            get => s_OrientationOverride ?? ScreenOrientation.Portrait;
+            set { if (OperatingSystem.IsIOS()) s_OrientationOverride = value; }
         }
         public static bool autorotateToPortrait { get; set; } = true;
         public static bool autorotateToPortraitUpsideDown { get; set; } = true;
@@ -176,7 +199,7 @@ namespace UnityEngine
             set { }
         }
         public static float brightness { get; set; } = 1f;
-        public static Rect safeArea => new Rect(0, 0, s_Width, s_Height);
+        public static Rect safeArea => s_SafeAreaOverride ?? new Rect(0, 0, s_Width, s_Height);
         [Unbound.EditorFaithful("measured: tests/projects/platform (no cutouts)")]
         public static Rect[] cutouts => Array.Empty<Rect>();
         /// <summary>The back buffer's sample count: QualitySettings.antiAliasing until a scriptable
@@ -1100,7 +1123,7 @@ namespace UnityEngine
         [Unbound.EditorFaithful("measured: tests/projects/gamepad (the Editor always has a mouse)")]
         public static bool mousePresent => true;
         public static bool simulateMouseWithTouches { get; set; } = true;
-        public static bool touchSupported => SimulateTouchWithMouse;
+        public static bool touchSupported => SimulateTouchWithMouse || OperatingSystem.IsIOS();
         public static bool multiTouchEnabled { get; set; } = true;
         [Unbound.EditorFaithful("measured: tests/projects/gamepad")]
         public static bool touchPressureSupported { get { if (Compat.MacPenMeasured) MainThreadCheck.Check("get_touchPressureSupported"); return false; } }
@@ -1108,6 +1131,18 @@ namespace UnityEngine
         public static bool stylusTouchSupported { get { if (Compat.MacPenMeasured) MainThreadCheck.Check("get_stylusTouchSupported"); return false; } }
         public static int touchCount => s_Touches.Count;
         public static Touch[] touches => s_Touches.ToArray();
+
+        internal static void SetIosTouches(ReadOnlySpan<Touch> touches)
+        {
+            s_Touches.Clear();
+            for (int i = 0; i < touches.Length; i++)
+                s_Touches.Add(touches[i]);
+            if (simulateMouseWithTouches && touches.Length > 0)
+            {
+                var p = touches[0].position;
+                s_MousePosition = new Vector3(p.x, p.y, 0f);
+            }
+        }
 
         public static Touch GetTouch(int index)
         {

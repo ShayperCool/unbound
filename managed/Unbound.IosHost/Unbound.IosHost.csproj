@@ -1,0 +1,69 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Standalone zero-JIT NativeAOT static host for iOS (ios-arm64 and iossimulator-arm64).
+       Compiles trimmed UnityEngine + compiled game assemblies into libunbound_managed.a
+       plus libunbound_managed_bootstrap.a (libbootstrapperdll.o) for Xcode static linking. -->
+  <PropertyGroup>
+    <AssemblyName>Unbound.IosHost</AssemblyName>
+    <RootNamespace>Unbound.IosHost</RootNamespace>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Static</NativeLib>
+    <SelfContained>true</SelfContained>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>full</TrimMode>
+    <PublishAotUsingRuntimePack>true</PublishAotUsingRuntimePack>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <StackTraceSupport Condition="'$(Configuration)' == 'Release'">false</StackTraceSupport>
+    <IlcGenerateStackTraceData Condition="'$(Configuration)' == 'Release'">false</IlcGenerateStackTraceData>
+    <NativeDebugSymbols Condition="'$(Configuration)' == 'Release'">false</NativeDebugSymbols>
+    <EventSourceSupport>false</EventSourceSupport>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <DebuggerSupport>false</DebuggerSupport>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetricsSupport>false</MetricsSupport>
+    <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+    <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+    <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
+    <EnableAotAnalyzer>false</EnableAotAnalyzer>
+    <NoWarn>$(NoWarn);NU1903;IL2026;IL2057;IL2060;IL2062;IL2065;IL2070;IL2072;IL2075;IL3050</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
+    <TrimmerRootDescriptor Include="TrimRoots.xml" />
+    <!-- Resolve [DllImport("__Internal")] directly against static Obj-C/C++/Rust entry points
+         in the final iOS executable (matches Unity iOS IL2CPP static linking). -->
+    <DirectPInvoke Include="__Internal" />
+  </ItemGroup>
+
+  <!-- Project-specific game assemblies, TrimmerRootAssembly entries, and generated script
+       registry supplied by `unbound build ios`. -->
+  <Import Project="$(UnboundIosPropsFile)"
+          Condition="'$(UnboundIosPropsFile)' != '' and Exists('$(UnboundIosPropsFile)')" />
+
+  <!-- Combine NativeAOT object + runtime static libs into libunbound_managed.a (dead-strippable)
+       and package libbootstrapperdll.o into libunbound_managed_bootstrap.a (force-loaded so its
+       __mod_init_func constructor registers the NativeAOT runtime initializer). -->
+  <Target Name="PackageUnboundIosStaticLibs"
+          AfterTargets="LinkNative"
+          Condition="'$(_IsApplePlatform)' == 'true' and '$(NativeLib)' == 'Static'">
+    <PropertyGroup>
+      <_UnboundLibsOut>$(UnboundIosLibsOutputDir)</_UnboundLibsOut>
+      <_UnboundLibsOut Condition="'$(_UnboundLibsOut)' == ''">$(PublishDir)</_UnboundLibsOut>
+    </PropertyGroup>
+    <MakeDir Directories="$(_UnboundLibsOut)" />
+    <ItemGroup>
+      <_UnboundBootstrapObj Include="@(NativeLibrary)"
+                            Condition="'%(Filename)%(Extension)' == 'libbootstrapperdll.o'" />
+      <_UnboundRuntimeLibs Include="@(NativeLibrary)"
+                           Condition="'%(Filename)%(Extension)' != 'libbootstrapperdll.o'" />
+    </ItemGroup>
+    <Error Condition="'@(_UnboundBootstrapObj)' == ''"
+           Text="NativeAOT libbootstrapperdll.o was not found in NativeLibrary items." />
+    <Exec Command="xcrun libtool -static -no_warning_for_no_symbols -o &quot;$(_UnboundLibsOut)/libunbound_managed.a&quot; &quot;$(NativeObject)&quot; @(_UnboundRuntimeLibs->'&quot;%(Identity)&quot;', ' ')" />
+    <Exec Command="xcrun libtool -static -no_warning_for_no_symbols -o &quot;$(_UnboundLibsOut)/libunbound_managed_bootstrap.a&quot; @(_UnboundBootstrapObj->'&quot;%(Identity)&quot;', ' ')" />
+  </Target>
+</Project>

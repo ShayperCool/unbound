@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using UnityEngine;
 
 namespace Unbound.Runtime
@@ -327,6 +329,9 @@ namespace Unbound.Runtime
 
         static T Compile<T>(MethodInfo method, Type returnType, params Type[] argumentTypes) where T : Delegate
         {
+            if (!RuntimeFeature.IsDynamicCodeSupported)
+                return CompileAot<T>(method, argumentTypes);
+
             var parameters = new ParameterExpression[argumentTypes.Length + 1];
             parameters[0] = Expression.Parameter(typeof(MonoBehaviour));
             for (int i = 0; i < argumentTypes.Length; i++)
@@ -358,6 +363,45 @@ namespace Unbound.Runtime
             if (returnType != typeof(void) && scriptReturnType != returnType)
                 call = Expression.Convert(call, returnType);
             return Expression.Lambda<T>(call, tailCall: true, parameters: parameters).Compile();
+        }
+
+        static object InvokeUnwrapping(MethodInfo method, object target, object[] args)
+        {
+            try
+            {
+                return method.Invoke(target, args);
+            }
+            catch (TargetInvocationException e) when (e.InnerException != null)
+            {
+                ExceptionDispatchInfo.Capture(e.InnerException).Throw();
+                throw;
+            }
+        }
+
+        static T CompileAot<T>(MethodInfo method, Type[] argumentTypes) where T : Delegate
+        {
+            if (typeof(T) == typeof(Action<MonoBehaviour>))
+            {
+                Action<MonoBehaviour> del = b => InvokeUnwrapping(method, b, null);
+                return (T)(Delegate)del;
+            }
+            if (typeof(T) == typeof(Func<MonoBehaviour, IEnumerator>))
+            {
+                Func<MonoBehaviour, IEnumerator> del = b => (IEnumerator)InvokeUnwrapping(method, b, null);
+                return (T)(Delegate)del;
+            }
+            if (typeof(T) == typeof(Action<MonoBehaviour, bool>))
+            {
+                Action<MonoBehaviour, bool> del = (b, v) => InvokeUnwrapping(method, b, new object[] { v });
+                return (T)(Delegate)del;
+            }
+            if (typeof(T) == typeof(Action<MonoBehaviour, RenderTexture, RenderTexture>))
+            {
+                Action<MonoBehaviour, RenderTexture, RenderTexture> del =
+                    (b, src, dst) => InvokeUnwrapping(method, b, new object[] { src, dst });
+                return (T)(Delegate)del;
+            }
+            throw new NotSupportedException($"Unsupported AOT script message delegate {typeof(T)} ({argumentTypes.Length} args)");
         }
     }
 
@@ -482,6 +526,17 @@ namespace Unbound.Runtime
                 {
                     var method = ScriptMessages.Find(key.Item1, key.Item2, Type.EmptyTypes);
                     if (method == null) return null;
+                    if (!RuntimeFeature.IsDynamicCodeSupported)
+                    {
+                        return b =>
+                        {
+                            try { method.Invoke(b, null); }
+                            catch (TargetInvocationException e) when (e.InnerException != null)
+                            {
+                                ExceptionDispatchInfo.Capture(e.InnerException).Throw();
+                            }
+                        };
+                    }
                     var target = System.Linq.Expressions.Expression.Parameter(typeof(MonoBehaviour));
                     var body = System.Linq.Expressions.Expression.Call(System.Linq.Expressions.Expression.Convert(target, method.DeclaringType), method);
                     return System.Linq.Expressions.Expression.Lambda<Action<MonoBehaviour>>(body, target).Compile();
