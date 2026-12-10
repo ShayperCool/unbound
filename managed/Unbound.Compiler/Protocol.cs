@@ -120,7 +120,10 @@ public sealed class DiagnosticInfo
     public int Line { get; set; }
     public int Column { get; set; }
 
-    public override string ToString() => string.IsNullOrEmpty(File)
-        ? $"{Id}: {Message}"
-        : $"{File}({Line},{Column}): {Id}: {Message}";
+    public override string ToString()
+    {
+        if (!string.IsNullOrEmpty(File))
+            return $"{File}({Line},{Column}): {Id}: {Message}";
+        return string.IsNullOrEmpty(Id) ? Message : $"{Id}: {Message}";
+    }
 }
