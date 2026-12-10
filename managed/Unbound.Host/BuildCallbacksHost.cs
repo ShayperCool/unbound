@@ -398,11 +398,12 @@ public static class BuildCallbacksHost
             string relPath = AssetDatabase.GUIDToAssetPath(guid);
             if (string.IsNullOrEmpty(relPath))
                 throw new InvalidOperationException($"headless asset '{guid}' not found");
-            string fullPath = Path.Combine(ProjectInfo.ProjectPath ?? "", relPath);
+            string fullPath = AssetDatabase.FileOf(relPath);
             string ext = Path.GetExtension(fullPath).ToLowerInvariant();
             string kind = Directory.Exists(fullPath) ? "folder" : ext switch
             {
                 ".prefab" => "prefab",
+                ".cs" => "script",
                 ".asset" or ".mat" or ".anim" or ".controller" or ".overridecontroller" or ".guiskin" or ".fontsettings" => "yaml",
                 ".txt" or ".json" or ".bytes" or ".xml" or ".csv" or ".yaml" or ".yml" => "text",
                 ".png" or ".jpg" or ".jpeg" or ".tga" or ".psd" or ".exr" => "texture",
@@ -422,10 +423,18 @@ public static class BuildCallbacksHost
         Native.DocumentLoaderOverride = key =>
         {
             if (string.IsNullOrEmpty(key)) return null;
+            if (key.StartsWith("meta:", StringComparison.Ordinal))
+            {
+                string metaGuid = key.Substring(5);
+                string metaRel = AssetDatabase.GUIDToAssetPath(metaGuid);
+                if (string.IsNullOrEmpty(metaRel)) return new List<YDocument>();
+                string metaFull = AssetDatabase.FileOf(metaRel) + ".meta";
+                return ParseMetaImporterDocumentOffline(metaFull, metaRel);
+            }
             string clean = key.StartsWith("raw:", StringComparison.Ordinal) ? key.Substring(4) : key;
             string relPath = clean.Contains('/') ? clean : AssetDatabase.GUIDToAssetPath(clean);
             if (string.IsNullOrEmpty(relPath)) return null;
-            string fullPath = Path.Combine(ProjectInfo.ProjectPath ?? "", relPath);
+            string fullPath = AssetDatabase.FileOf(relPath);
             if (!File.Exists(fullPath)) return null;
             return ParseUnityYamlDocumentsOffline(fullPath);
         };
@@ -442,6 +451,55 @@ public static class BuildCallbacksHost
             lf.Objects[4900000] = asset;
             return lf;
         };
+        AssetDatabaseRuntime.Importers["script"] = info =>
+        {
+            string name = Path.GetFileNameWithoutExtension(info.Path);
+            var script = new MonoScript { name = name };
+            script.IsPersistentAsset = true;
+            var lf = new LoadedFile { MainObject = script };
+            lf.Objects[11500000] = script;
+            return lf;
+        };
+    }
+
+    static List<YDocument> ParseMetaImporterDocumentOffline(string metaPath, string assetRelPath)
+    {
+        var docs = new List<YDocument>();
+        if (!File.Exists(metaPath)) return docs;
+        try
+        {
+            var top = UnityYamlText.ParseTopLevel(File.ReadAllText(metaPath)).ToNode();
+            if (top != null && top.Kind == YKind.Map && top.Keys != null)
+            {
+                for (int i = 0; i < top.Keys.Length; i++)
+                {
+                    string k = top.Keys[i];
+                    if (k == "fileFormatVersion" || k == "guid" || k == "folderAsset" || k == "timeCreated" || k == "licenseType" || k == "labels")
+                        continue;
+                    if (top.Values[i] != null && top.Values[i].Kind == YKind.Map)
+                    {
+                        docs.Add(new YDocument
+                        {
+                            ClassId = 0,
+                            FileId = 0,
+                            TypeName = k,
+                            Body = top.Values[i],
+                        });
+                        return docs;
+                    }
+                }
+            }
+        }
+        catch { }
+        string fallback = AssetDatabase.ImporterOf(assetRelPath) ?? "DefaultImporter";
+        docs.Add(new YDocument
+        {
+            ClassId = 0,
+            FileId = 0,
+            TypeName = fallback,
+            Body = new YNode { Kind = YKind.Map, Keys = Array.Empty<string>(), Values = Array.Empty<YNode>() },
+        });
+        return docs;
     }
 
     static List<YDocument> ParseUnityYamlDocumentsOffline(string filePath)

@@ -318,6 +318,8 @@ namespace UnityEditor
         /// <summary>The file or folder a project path names (absolute).</summary>
         internal static string FileOf(string path)
         {
+            if (!Native.IsReady && ResolveOfflinePackageFile(path) is { } pkgFile)
+                return pkgFile;
             var physical = FileUtil.GetPhysicalPath(path);
             return Path.IsPathRooted(physical) ? physical : Path.Combine(ProjectInfo.ProjectPath, physical);
         }

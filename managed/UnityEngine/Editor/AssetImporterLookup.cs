@@ -75,7 +75,7 @@ namespace UnityEditor
                     return live;
                 }
             }
-            if (!Native.IsReady) return null;
+            if (!Native.IsReady && string.IsNullOrEmpty(ProjectInfo.ProjectPath)) return null;
             var guid = AssetDatabase.AssetPathToGUID(path);
             AssetImporter importer = null;
             if (!string.IsNullOrEmpty(guid))
