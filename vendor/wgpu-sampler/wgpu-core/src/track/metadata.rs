@@ -50,11 +50,29 @@ impl<T: Clone> ResourceMetadata<T> {
     }
 
     pub(super) fn clear_preserving_size(&mut self) {
-        for &index in &self.touched {
-            let idx = index as usize;
-            self.owned.set(idx, false);
-            unsafe {
-                *self.resources.get_unchecked_mut(idx) = None;
+        if self.has_removed {
+            let mut bit_base = 0;
+            for mut word in self.owned.blocks() {
+                while word != 0 {
+                    let tz = word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let idx = bit_base + tz;
+                    if idx < self.resources.len() {
+                        unsafe {
+                            *self.resources.get_unchecked_mut(idx) = None;
+                        }
+                    }
+                }
+                bit_base += usize::BITS as usize;
+            }
+            self.owned.fill(false);
+        } else {
+            for &index in &self.touched {
+                let idx = index as usize;
+                self.owned.set(idx, false);
+                unsafe {
+                    *self.resources.get_unchecked_mut(idx) = None;
+                }
             }
         }
         self.touched.clear();
@@ -118,7 +136,9 @@ impl<T: Clone> ResourceMetadata<T> {
     pub(super) unsafe fn insert(&mut self, index: usize, resource: T) -> &T {
         if !unsafe { self.owned.get(index).unwrap_unchecked() } {
             self.owned.set(index, true);
-            self.touched.push(index as u32);
+            if !self.has_removed {
+                self.touched.push(index as u32);
+            }
         }
         let resource_dst = unsafe { self.resources.get_unchecked_mut(index) };
         resource_dst.insert(resource)
@@ -237,6 +257,7 @@ pub(super) struct BitVecIndicesIter<'a> {
     blocks: bit_vec::Blocks<'a, usize>,
     size: usize,
     word: usize,
+    word_base: usize,
     bit_base: usize,
 }
 
@@ -246,6 +267,7 @@ impl<'a> BitVecIndicesIter<'a> {
             blocks: ownership.blocks(),
             size: ownership.len(),
             word: 0,
+            word_base: 0,
             bit_base: 0,
         }
     }
@@ -261,7 +283,7 @@ impl Iterator for BitVecIndicesIter<'_> {
             if self.word != 0 {
                 let tz = self.word.trailing_zeros() as usize;
                 self.word &= self.word - 1;
-                let idx = self.bit_base + tz;
+                let idx = self.word_base + tz;
                 if idx < self.size {
                     return Some(idx);
                 }
@@ -274,6 +296,7 @@ impl Iterator for BitVecIndicesIter<'_> {
             if next_word != 0 {
                 let tz = next_word.trailing_zeros() as usize;
                 self.word = next_word & (next_word - 1);
+                self.word_base = base;
                 let idx = base + tz;
                 if idx < self.size {
                     return Some(idx);
@@ -281,5 +304,44 @@ impl Iterator for BitVecIndicesIter<'_> {
                 self.word = 0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResourceMetadata;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn owned_indices_after_remove_preserves_multi_bit_words_and_clears() {
+        let mut meta = ResourceMetadata::<u32>::new();
+        meta.set_size(200);
+        for &idx in &[0usize, 1, 2, 5, 63, 64, 65, 130, 199] {
+            unsafe { meta.insert(idx, idx as u32) };
+        }
+        unsafe {
+            meta.remove(1);
+            meta.remove(64);
+        }
+        let indices: Vec<usize> = meta.owned_indices().collect();
+        assert_eq!(indices, [0, 2, 5, 63, 65, 130, 199]);
+        let values: Vec<u32> = meta.owned_resources().copied().collect();
+        assert_eq!(values, [0, 2, 5, 63, 65, 130, 199]);
+
+        // Repeated remove + re-insert after `has_removed` must not grow `touched` or corrupt state.
+        let touched_before = meta.touched.len();
+        for _ in 0..16 {
+            unsafe {
+                meta.remove(2);
+                meta.insert(2, 2);
+            }
+        }
+        assert_eq!(meta.touched.len(), touched_before);
+        assert_eq!(meta.owned_indices().collect::<Vec<_>>(), [0, 2, 5, 63, 65, 130, 199]);
+
+        meta.clear_preserving_size();
+        assert!(meta.is_empty());
+        assert_eq!(meta.owned_indices().count(), 0);
+        assert!(meta.touched.is_empty());
     }
 }

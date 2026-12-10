@@ -654,7 +654,7 @@ index 5277c36adc..4dde293e7c 100644
  
      if family == DrawCommandFamily::DrawMeshTasks {
 diff --git a/wgpu-core/src/track/metadata.rs b/wgpu-core/src/track/metadata.rs
-index 912a0ba0b1..77e57b89e3 100644
+index 912a0ba0b1..289d793d48 100644
 --- a/wgpu-core/src/track/metadata.rs
 +++ b/wgpu-core/src/track/metadata.rs
 @@ -19,6 +19,15 @@ pub(super) struct ResourceMetadata<T: Clone> {
@@ -673,7 +673,7 @@ index 912a0ba0b1..77e57b89e3 100644
  }
  
  impl<T: Clone> ResourceMetadata<T> {
-@@ -26,21 +35,30 @@ impl<T: Clone> ResourceMetadata<T> {
+@@ -26,21 +35,48 @@ impl<T: Clone> ResourceMetadata<T> {
          Self {
              owned: BitVec::default(),
              resources: Vec::new(),
@@ -693,12 +693,31 @@ index 912a0ba0b1..77e57b89e3 100644
  
      pub(super) fn clear_preserving_size(&mut self) {
 -        for index in iterate_bitvec_indices(&self.owned) {
-+        for &index in &self.touched {
-+            let idx = index as usize;
-+            self.owned.set(idx, false);
-             unsafe {
+-            unsafe {
 -                *self.resources.get_unchecked_mut(index) = None;
-+                *self.resources.get_unchecked_mut(idx) = None;
++        if self.has_removed {
++            let mut bit_base = 0;
++            for mut word in self.owned.blocks() {
++                while word != 0 {
++                    let tz = word.trailing_zeros() as usize;
++                    word &= word - 1;
++                    let idx = bit_base + tz;
++                    if idx < self.resources.len() {
++                        unsafe {
++                            *self.resources.get_unchecked_mut(idx) = None;
++                        }
++                    }
++                }
++                bit_base += usize::BITS as usize;
++            }
++            self.owned.fill(false);
++        } else {
++            for &index in &self.touched {
++                let idx = index as usize;
++                self.owned.set(idx, false);
++                unsafe {
++                    *self.resources.get_unchecked_mut(idx) = None;
++                }
              }
          }
 -        self.owned.fill(false);
@@ -707,7 +726,7 @@ index 912a0ba0b1..77e57b89e3 100644
      }
  
      /// Ensures a given index is in bounds for all arrays and does
-@@ -61,7 +79,11 @@ impl<T: Clone> ResourceMetadata<T> {
+@@ -61,7 +97,11 @@ impl<T: Clone> ResourceMetadata<T> {
      ///
      /// This is a O(n) operation.
      pub(super) fn is_empty(&self) -> bool {
@@ -720,19 +739,21 @@ index 912a0ba0b1..77e57b89e3 100644
      }
  
      /// Returns true if the set contains the resource with the given index.
-@@ -94,7 +116,10 @@ impl<T: Clone> ResourceMetadata<T> {
+@@ -94,7 +134,12 @@ impl<T: Clone> ResourceMetadata<T> {
      /// existing tables. See `tracker_assert_in_bounds`.
      #[inline(always)]
      pub(super) unsafe fn insert(&mut self, index: usize, resource: T) -> &T {
 -        self.owned.set(index, true);
 +        if !unsafe { self.owned.get(index).unwrap_unchecked() } {
 +            self.owned.set(index, true);
-+            self.touched.push(index as u32);
++            if !self.has_removed {
++                self.touched.push(index as u32);
++            }
 +        }
          let resource_dst = unsafe { self.resources.get_unchecked_mut(index) };
          resource_dst.insert(resource)
      }
-@@ -120,18 +145,22 @@ impl<T: Clone> ResourceMetadata<T> {
+@@ -120,18 +165,22 @@ impl<T: Clone> ResourceMetadata<T> {
          if !self.owned.is_empty() {
              self.tracker_assert_in_bounds(self.owned.len() - 1)
          };
@@ -758,7 +779,7 @@ index 912a0ba0b1..77e57b89e3 100644
      }
  
      /// Remove the resource with the given index from the set.
-@@ -140,6 +169,7 @@ impl<T: Clone> ResourceMetadata<T> {
+@@ -140,6 +189,7 @@ impl<T: Clone> ResourceMetadata<T> {
              *self.resources.get_unchecked_mut(index) = None;
          }
          self.owned.set(index, false);
@@ -766,7 +787,7 @@ index 912a0ba0b1..77e57b89e3 100644
      }
  }
  
-@@ -186,27 +216,70 @@ fn resize_bitvec<B: bit_vec::BitBlock>(vec: &mut BitVec<B>, size: usize) {
+@@ -186,27 +236,112 @@ fn resize_bitvec<B: bit_vec::BitBlock>(vec: &mut BitVec<B>, size: usize) {
      }
  }
  
@@ -814,6 +835,7 @@ index 912a0ba0b1..77e57b89e3 100644
 +    blocks: bit_vec::Blocks<'a, usize>,
 +    size: usize,
 +    word: usize,
++    word_base: usize,
 +    bit_base: usize,
 +}
 +
@@ -823,6 +845,7 @@ index 912a0ba0b1..77e57b89e3 100644
 +            blocks: ownership.blocks(),
 +            size: ownership.len(),
 +            word: 0,
++            word_base: 0,
 +            bit_base: 0,
 +        }
 +    }
@@ -838,7 +861,7 @@ index 912a0ba0b1..77e57b89e3 100644
 +            if self.word != 0 {
 +                let tz = self.word.trailing_zeros() as usize;
 +                self.word &= self.word - 1;
-+                let idx = self.bit_base + tz;
++                let idx = self.word_base + tz;
 +                if idx < self.size {
 +                    return Some(idx);
 +                }
@@ -851,6 +874,7 @@ index 912a0ba0b1..77e57b89e3 100644
 +            if next_word != 0 {
 +                let tz = next_word.trailing_zeros() as usize;
 +                self.word = next_word & (next_word - 1);
++                self.word_base = base;
 +                let idx = base + tz;
 +                if idx < self.size {
 +                    return Some(idx);
@@ -858,6 +882,45 @@ index 912a0ba0b1..77e57b89e3 100644
 +                self.word = 0;
 +            }
 +        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::ResourceMetadata;
++    use alloc::vec::Vec;
++
++    #[test]
++    fn owned_indices_after_remove_preserves_multi_bit_words_and_clears() {
++        let mut meta = ResourceMetadata::<u32>::new();
++        meta.set_size(200);
++        for &idx in &[0usize, 1, 2, 5, 63, 64, 65, 130, 199] {
++            unsafe { meta.insert(idx, idx as u32) };
++        }
++        unsafe {
++            meta.remove(1);
++            meta.remove(64);
++        }
++        let indices: Vec<usize> = meta.owned_indices().collect();
++        assert_eq!(indices, [0, 2, 5, 63, 65, 130, 199]);
++        let values: Vec<u32> = meta.owned_resources().copied().collect();
++        assert_eq!(values, [0, 2, 5, 63, 65, 130, 199]);
++
++        // Repeated remove + re-insert after `has_removed` must not grow `touched` or corrupt state.
++        let touched_before = meta.touched.len();
++        for _ in 0..16 {
++            unsafe {
++                meta.remove(2);
++                meta.insert(2, 2);
++            }
++        }
++        assert_eq!(meta.touched.len(), touched_before);
++        assert_eq!(meta.owned_indices().collect::<Vec<_>>(), [0, 2, 5, 63, 65, 130, 199]);
++
++        meta.clear_preserving_size();
++        assert!(meta.is_empty());
++        assert_eq!(meta.owned_indices().count(), 0);
++        assert!(meta.touched.is_empty());
 +    }
  }
 diff --git a/wgpu-core/src/track/mod.rs b/wgpu-core/src/track/mod.rs
