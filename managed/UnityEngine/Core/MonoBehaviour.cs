@@ -44,7 +44,7 @@ namespace UnityEngine
             set => SetMbFlag(MbFlagActiveAndEnabled, value);
         }
 
-        internal override bool IsActiveAndEnabledNoThrow => !m_Destroyed && m_ActiveAndEnabled;
+        internal override bool IsActiveAndEnabledNoThrow => m_ActiveAndEnabled && base.IsActiveAndEnabledNoThrow;
 
         internal bool m_DidAwake
         {

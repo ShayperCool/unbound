@@ -320,6 +320,10 @@ namespace Unbound.Runtime
                         mb.m_ActiveAndEnabled = true;
                         Enable(mb);
                     }
+                    else if (!mb.m_EnabledState)
+                    {
+                        mb.m_ActiveAndEnabled = false;
+                    }
                 }
                 else
                 {
@@ -356,6 +360,14 @@ namespace Unbound.Runtime
         internal static void Activate(List<Component> components, ScriptOrder order = ScriptOrder.Listed)
         {
             using var lease = UnityEngine.Pool.ListPool<MonoBehaviour>.Get(out var scripts);
+            // Clear stale active-and-enabled flags on scripts about to activate (e.g. plain
+            // MonoBehaviours transitioning from Edit mode to Play mode on a kept scene) before any
+            // engine component's OnEngineEnable (such as Canvas.OnEngineEnable) broadcasts messages.
+            for (int i = 0; i < components.Count; i++)
+            {
+                if (components[i] is MonoBehaviour mb && !mb.m_Destroyed && !mb.m_EnabledState && EditorSession.Runs(mb))
+                    mb.m_ActiveAndEnabled = false;
+            }
             bool physics = false;
             foreach (var c in components)
             {
@@ -388,6 +400,10 @@ namespace Unbound.Runtime
                 {
                     mb.m_ActiveAndEnabled = true;
                     Enable(mb);
+                }
+                else if (!mb.m_EnabledState)
+                {
+                    mb.m_ActiveAndEnabled = false;
                 }
             }
         }
