@@ -252,6 +252,7 @@ unbound info    -p <project>              # release, profile, packages, assets
 unbound run     -p <project>              # compile and play the first build scene, hot-reloading edits
 unbound run     -p <project> --scene Assets/Scenes/Level1.unity --size 960x540
 unbound run     -p <project> --headless 300 # run 300 frames without a window
+unbound edit    -p <project> --mcp-http 127.0.0.1:7842 # interactive Edit mode + MCP server
 unbound compile -p <project>              # compile the script assemblies only
 unbound test    -p <project>              # run Unity Test Framework tests, NUnit XML results
 unbound doctor  -p <project>              # content Unbound cannot read yet
@@ -276,6 +277,74 @@ project it holds a `.gitignore` of its own, so it stays out of the project's ver
 without a change to the project's files. PlayerPrefs
 and `Application.persistentDataPath` are the Editor's own unless you pass `--player-prefs` or
 `--persistent-data-path`.
+
+## Interactive Edit Mode & MCP Setup
+
+`unbound edit` opens a Unity project in **Interactive Edit Mode** with a built-in **Rust-hosted
+MCP server** (`crates/unbound-mcp`), letting you or an AI agent edit scenes, GameObjects,
+components, serialized properties, prefabs, assets, importers, and project settings, render live
+or headless screenshots, drive Play-mode input, recompile scripts with in-process domain reload,
+and run EditMode/PlayMode tests—without dropping the MCP connection across Play transitions or
+domain reloads.
+
+### Launch `unbound edit`
+
+```sh
+# Live interactive window with an HTTP MCP endpoint for agents to attach to
+unbound edit -p /path/to/project --mcp-http 127.0.0.1:7842
+
+# Headless background session over stdio (with offscreen GPU rendering and PNG screenshots)
+unbound edit -p /path/to/project --headless --mcp-stdio
+
+# Both transports together (ephemeral HTTP port printed to stderr)
+unbound edit -p /path/to/project --headless --mcp-stdio --mcp-http 127.0.0.1:0
+```
+
+### MCP client configuration (ready-to-copy)
+
+For stdio MCP clients (Claude Desktop, Cursor, Codex, T3 Code, etc.):
+
+```json
+{
+  "mcpServers": {
+    "unbound-edit": {
+      "command": "unbound",
+      "args": [
+        "edit",
+        "-p",
+        "/path/to/your-unity-project",
+        "--headless",
+        "--mcp-stdio"
+      ]
+    }
+  }
+}
+```
+
+Drop `--headless` to watch edits and Play mode in a live window while the agent works, or use
+`--mcp-http 127.0.0.1:7842` and point Streamable HTTP MCP clients at `http://127.0.0.1:7842/mcp`.
+
+### Capabilities
+
+- **Session & Play mode**: `Edit <-> Play` transitions with automatic snapshot/restore of all open
+  scenes (including unsaved edits and `isDirty` flags), pause/resume/step, Enter Play Mode options,
+  and safe unsaved-changes guards on `session_close`.
+- **Scenes & hierarchy**: create, open (`Single`/`Additive`), close, save, inspect full hierarchies
+  with generation-checked handles, and search by name/path/tag/layer/component/prefab.
+- **Objects, components, properties & Undo**: create/duplicate/delete/modify GameObjects and
+  primitives, transforms, component add/remove/enable/reorder, universal `SerializedObject` /
+  `SerializedProperty` editing (scalars, enums, vectors, colors, curves, gradients, arrays, nested
+  structs, object/asset references), and grouped Undo/Redo.
+- **Prefabs, assets & project settings**: prefab creation, instantiation, override inspection,
+  apply/revert, unpacking, and direct prefab stage editing; asset CRUD, importer settings, and
+  standard Unity YAML persistence for Build Settings, Tags, Layers, and PlayerSettings.
+- **Viewport, screenshots, input & automation**: Edit-mode camera with world-space grid and gizmos,
+  PNG screenshots (`editor_camera`, `game_view`, or specific scene cameras), Play-mode mouse/key/text
+  input injection, frame/condition waiting, persistent console logs, live `scripts_compile` with
+  in-process domain reload, `[MenuItem]` execution, static method invocation, and Unity Test
+  Framework runs (`EditMode` and `PlayMode`).
+
+See [docs/EDIT_MCP.md](docs/EDIT_MCP.md) for the complete CLI and MCP tool reference.
 
 ## Build from source
 

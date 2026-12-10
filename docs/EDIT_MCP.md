@@ -1,0 +1,160 @@
+# Interactive Edit Mode & MCP Server (`unbound edit`)
+
+`unbound edit` runs a Unity project in **Interactive Edit Mode** with a built-in **Rust-hosted MCP (Model Context Protocol) server** so humans and AI coding agents can inspect and edit scenes, GameObjects, components, serialized properties, prefabs, assets, importers, project settings, cameras, screenshots, Play mode, compilation, and Unity Test Framework suites directly from project sources—without running the Unity Editor.
+
+## Architecture
+
+```text
+AI Client / Automation (MCP JSON-RPC 2.0)
+   ├── --mcp-stdio   (newline-delimited JSON-RPC over stdin/stdout; fd 1 redirected to stderr)
+   └── --mcp-http    (Streamable HTTP POST /mcp, GET /mcp SSE, DELETE /mcp, GET /health)
+          │
+          ▼
+  crates/unbound-mcp  (Rust-owned transport, SessionPhase, ConsoleBuffer, CompileState)
+          │  ordered FIFO command channel
+          ▼
+  EditSession (Main Thread — windowed winit FrameDriver OR headless GPU loop)
+          │  Unbound.Host.Entry.Call("mcp-exec" / "mcp-status" / "mcp-compile-reload")
+          ▼
+  CoreCLR Managed Engine (collectible GameDomain, EditMcpBridge, EditModeView, EditorSession)
+```
+
+Key guarantees:
+
+- **Connection survives Play mode & domain reloads**: the MCP server lives in Rust (`crates/unbound-mcp`), outside CoreCLR. Entering/exiting Play mode, recompiling C# scripts, and performing in-process collectible `AssemblyLoadContext` domain reloads never drop `--mcp-stdio` or `--mcp-http` connections.
+- **Strict stdout purity in `--mcp-stdio`**: before the project, GPU, or CoreCLR start, OS file descriptor `1` is duplicated into a private handle for MCP responses and `fd 1` is redirected to `stderr`. Tracing, CoreCLR `Console.WriteLine`, and native plugins cannot corrupt JSON-RPC frames.
+- **Ordered, race-free execution**: mutating and scene commands execute sequentially on the engine's main frame loop. `session_status`, `console_read`, and `console_clear` answer immediately from Rust state—even during `Starting`, `EnteringPlay`, `ExitingPlay`, `Compiling`, or `ReloadingDomain`.
+- **Zero project pollution**: Play-mode scene snapshots and domain-reload snapshots are stored strictly under `<project>/LibraryUnbound/EditSession/` (or `--project-data`), never inside `Assets/`, `Packages/`, `ProjectSettings/`, or `Library/`.
+- **Generation-checked object handles**: scene GameObject and Component handles carry the session generation (`go:<gen>:<id>`, `comp:<gen>:<id>`). Handles from destroyed objects, closed scenes, previous Play sessions, or pre-domain-reload phases return a structured `stale_object_handle` error rather than mutating the wrong object.
+
+## CLI Usage
+
+```sh
+# Live interactive window + Streamable HTTP MCP server
+unbound edit -p <project> --mcp-http 127.0.0.1:7842
+
+# Headless background agent session over stdio (full offscreen GPU rendering & screenshots)
+unbound edit -p <project> --headless --mcp-stdio
+
+# Both transports simultaneously (ephemeral HTTP port printed to stderr)
+unbound edit -p <project> --headless --mcp-stdio --mcp-http 127.0.0.1:0
+
+# Explicit start scene, viewport size, deterministic Play FPS, and file watcher toggle
+unbound edit -p <project> --scene Assets/Scenes/Main.unity --size 1280x720 --fixed-fps 60 --watch
+```
+
+### Flags
+
+| Flag | Description |
+| --- | --- |
+| `-p, --project <DIR>` | Unity project directory (default `.`) |
+| `--scene <PATH>` | Scene to open at startup (`Assets/...`; first build scene by default) |
+| `--size <WxH>` | Window or headless viewport size |
+| `--headless` | Run without a window while keeping full offscreen GPU rendering and PNG screenshots |
+| `--mcp-stdio` | Serve newline-delimited MCP JSON-RPC 2.0 over stdin/stdout |
+| `--mcp-http [ADDR:PORT]` | Serve Streamable HTTP MCP JSON-RPC (default `127.0.0.1:7842`; supports `127.0.0.1:0`) |
+| `--watch` / `--no-watch` | Auto-recompile scripts and refresh assets on disk changes (default: on) |
+| `--fixed-fps <FPS>` | Fixed frame delta (`1/FPS`) for deterministic Play-mode stepping |
+| `--project-data <DIR>` | Override `<project>/LibraryUnbound` location |
+| `--player-prefs <FILE>` / `--persistent-data-path <DIR>` | Isolate runtime saves and PlayerPrefs |
+| `--force-vulkan` / `--force-glcore` / `--force-gfx-mt` | Graphics device and threading overrides |
+
+## MCP Client Configuration
+
+### Stdio (Claude Desktop, Cursor, Codex, T3 Code, generic MCP clients)
+
+```json
+{
+  "mcpServers": {
+    "unbound-edit": {
+      "command": "unbound",
+      "args": [
+        "edit",
+        "-p",
+        "/path/to/your-unity-project",
+        "--headless",
+        "--mcp-stdio"
+      ]
+    }
+  }
+}
+```
+
+Remove `--headless` if you want a live interactive viewport window open while the agent edits and plays the project.
+
+### Streamable HTTP (shared live window + external agents)
+
+Start Unbound with `--mcp-http`:
+
+```sh
+unbound edit -p /path/to/your-unity-project --mcp-http 127.0.0.1:7842
+```
+
+Then connect your MCP client to `http://127.0.0.1:7842/mcp` (health check at `http://127.0.0.1:7842/health`).
+
+## MCP Tools Reference
+
+All main-thread tools also accept optional `wait` (boolean, default `true`) and `timeoutMs` (integer, default `30000`) to control behavior when a transition (`EnteringPlay`, `ExitingPlay`, `Compiling`, `ReloadingDomain`) is in progress.
+
+### Session & Play Mode
+- `session_status` — Phase (`starting`, `edit`, `entering_play`, `play`, `paused`, `exiting_play`, `compiling`, `reloading_domain`, `shutting_down`), compile diagnostics summary, console counts, open scenes, undo/redo availability, editor camera state.
+- `session_close` — Safe exit policy: refuses with a list of dirty scenes unless `save: true` or `discard: true` is passed.
+- `play_enter` — Snapshots all open scenes (including unsaved edits and `isDirty` flags) into private `LibraryUnbound/EditSession/PlaySnapshots/`, honors `EditorSettings.enterPlayModeOptions` (with optional `disableDomainReload` / `disableSceneReload` overrides), and enters Play mode.
+- `play_stop` — Destroys runtime objects and restores every pre-Play scene with its exact unsaved edits and `isDirty` state.
+- `play_pause`, `play_resume`, `play_step` (`frames`)
+
+### Scenes
+- `scene_new` (`setup`: `DefaultGameObjects` | `EmptyScene`, `mode`: `Single` | `Additive`)
+- `scene_open` (`path`, `mode`: `Single` | `Additive` | `AdditiveWithoutLoading`)
+- `scene_close` (`scene`, `remove`), `scene_set_active` (`scene`)
+- `scene_save` (`scene`, `path`), `scene_save_as` (`scene`, `path`, `saveAsCopy`), `scene_save_all`
+- `scene_hierarchy` (`scene`, `rootId`, `maxDepth`, `includeComponents`)
+- `scene_find` (`name`, `matchMode`: `substring` | `exact` | `regex`, `path`, `tag`, `layer`, `componentType`, `prefabAssetPath`, `scene`, `maxDepth`, `offset`, `limit`)
+
+### GameObjects, Transforms, Components, Properties & Undo
+- `gameobject_create` (`name`, `primitive`: `Cube` | `Sphere` | `Capsule` | `Cylinder` | `Plane` | `Quad`, `parentId`, `scene`, transform, `active`, `tag`, `layer`)
+- `gameobject_duplicate`, `gameobject_delete`, `gameobject_modify` (`name`, `active`, `parentId`, `worldPositionStays`, `siblingIndex`, `tag`, `layer`, `select`)
+- `transform_get`, `transform_set` (`space`: `local` | `world`, `position`, `rotation`, `eulerAngles`, `localScale`)
+- `component_add`, `component_remove`, `component_set_enabled`, `component_reorder` (`direction`: `up` | `down` or `targetIndex`)
+- `property_get`, `property_set` — Universal `SerializedObject` / `SerializedProperty` reader and writer supporting numbers, `string`, `bool`, `enum` (by name or integer), `Vector2/3/4`, `Vector2Int/3Int`, `Quaternion`, `Color`, `Rect/RectInt`, `Bounds/BoundsInt`, `AnimationCurve`, `Gradient`, arrays/lists, nested structs/classes, and `ObjectReference` (by handle, component ID, asset path, or GUID). Strict validation ensures bad paths or type mismatches never leave partial mutations.
+- `undo_begin_group`, `undo_end_group`, `undo`, `redo`
+
+### Prefabs
+- `prefab_instantiate` (`assetPath`, `parentId`, `scene`, transform)
+- `prefab_overrides_get`, `prefab_override_apply`, `prefab_override_revert` (whole instance, object, or property)
+- `prefab_create` (`gameObjectId`, `assetPath`, `connect`), `prefab_unpack` (`OutermostRoot` | `Completely`)
+- `prefab_edit_open`, `prefab_edit_save`, `prefab_edit_close` — Edit prefab assets directly in an isolated preview stage using the standard GameObject/Component/Property tools.
+
+### Assets, Importers & Project Settings
+- `asset_list`, `asset_find`, `asset_info` (GUID, type, labels, importer, dependencies)
+- `asset_create` (`kind`: `folder` | `material` | `scriptableObject` | `script` | `animationClip` | `prefab` | `text`)
+- `asset_copy`, `asset_move`, `asset_delete`, `asset_refresh`, `asset_reimport`
+- `asset_property_get`, `asset_property_set`, `importer_get`, `importer_set`
+- `project_settings_get`, `project_settings_set` (`buildScenes`, `tags`, `layers`, `player`, `editor`, or arbitrary `ProjectSettings/*.asset`)
+
+### Camera, Screenshots, Input & Wait
+- `editor_camera_get`, `editor_camera_set` (`position`, `rotation`/`eulerAngles`, `fov`, `orthographic`, `orthographicSize`, `nearClip`, `farClip`, `backgroundColor`, `showGrid`, `showGizmos`), `editor_camera_focus`
+- `screenshot` (`source`: `editor_camera` | `game_view` | `camera`, `cameraId`/`cameraPath`, `width`, `height`, `savePath`) — Returns MCP `image/png` content plus metadata.
+- `input_mouse` (`move`, `down`, `up`, `click`, `drag`, `scroll`), `input_key` (`down`, `up`, `press`), `input_text`
+- `wait_frames` (`frames`), `wait_for` (`object_exists`, `object_missing`, `property`, `console_log`)
+
+### Console, Compilation, Tests & Editor Commands
+- `console_read` (`levels`, `search`, `regex`, `offset`, `limit`), `console_clear`
+- `scripts_compile` (`reload`, `force`) — Returns structured Roslyn diagnostics (`file`, `line`, `column`, `severity`, `code`, `message`) and performs in-process collectible domain reload while preserving open scenes.
+- `tests_run` (`mode`: `EditMode` | `PlayMode`, `filter`, `category`, `assemblyNames`) — Runs Unity Test Framework tests and returns structured per-test pass/fail/skip results and logs.
+- `menu_list`, `menu_execute`, `editor_invoke`
+
+## MCP Resources
+
+- `unbound://session/status` — Current session status JSON
+- `unbound://scene/hierarchy` — Open scene hierarchy JSON
+- `unbound://console/logs` — Console log buffer JSON
+
+## Verification
+
+Run the end-to-end suite (and optional Unity 6000.0.71f1 Editor round-trip verification):
+
+```sh
+python3 tests/test_edit_mcp.py --unbound target/release/unbound
+python3 tests/test_edit_mcp.py --unbound target/release/unbound --unity-roundtrip
+```
