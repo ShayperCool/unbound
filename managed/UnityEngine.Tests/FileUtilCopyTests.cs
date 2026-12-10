@@ -277,19 +277,19 @@ namespace UnityEngine.Tests
         public void InTheProjectViewTopLevelPathsNameTheProjectsEntriesAndProtectedOnesAreRefused()
         {
             string project = At("project");
-            string view = Path.Combine(project, "LibraryUnbound", "ProjectView");
+            string view = Path.Combine(project, "Library", "Unbound", "ProjectView");
             Directory.CreateDirectory(Path.Combine(view, "Packages"));
             var asset = Make("project/Assets/x.txt", "X");
-            var cache = Make("project/LibraryUnbound/cache.bin", "C");
+            var cache = Make("project/Library/Unbound/cache.bin", "C");
             var manifest = Make("project/Packages/manifest.json", "old");
             Make("project/Builds/b.txt", "B");
             Make("project/Temp/manifest.json", "new");
             Make("project/Library/unity.bin", "U");
             foreach (var name in new[] { "Assets", "Builds", "Temp" })
                 Directory.CreateSymbolicLink(Path.Combine(view, name), Path.Combine(project, name));
-            // The view's Library/ is Unbound's own (LibraryUnbound/Library), not Unity's.
-            Directory.CreateDirectory(Path.Combine(project, "LibraryUnbound", "Library"));
-            Directory.CreateSymbolicLink(Path.Combine(view, "Library"), Path.Combine(project, "LibraryUnbound", "Library"));
+            // The view's Library/ is Unbound's own (Library/Unbound/Library), not Unity's.
+            Directory.CreateDirectory(Path.Combine(project, "Library", "Unbound", "Library"));
+            Directory.CreateSymbolicLink(Path.Combine(view, "Library"), Path.Combine(project, "Library", "Unbound", "Library"));
             File.CreateSymbolicLink(Path.Combine(view, "Packages", "manifest.json"), manifest);
             var previousDirectory = Directory.GetCurrentDirectory();
             var previousProject = ProjectInfo.ProjectPath;
@@ -345,24 +345,24 @@ namespace UnityEngine.Tests
                 Assert.Equal("file(S) none", Tree(Path.Combine(project, "Assets/scratch.txt")) + " " + Tree(Path.Combine(view, "scratch.txt")));
                 Assert.Equal(hits, Hits());
 
-                Assert.Throws<IOException>(() => FileUtil.CopyFileOrDirectory("Assets/x.txt", "LibraryUnbound/stolen.txt"));
-                Assert.Equal("none", Tree(Path.Combine(project, "LibraryUnbound/stolen.txt")));
+                Assert.Throws<IOException>(() => FileUtil.CopyFileOrDirectory("Assets/x.txt", "Library/Unbound/stolen.txt"));
+                Assert.Equal("none", Tree(Path.Combine(project, "Library", "Unbound", "stolen.txt")));
                 Assert.Equal(hits + 1, Hits());
                 Assert.Throws<IOException>(() => FileUtil.MoveFileOrDirectory(cache, "Assets/cache.bin"));
                 Assert.Equal("file(C)", Tree(cache));
                 Assert.Equal("none", Tree(Path.Combine(project, "Assets/cache.bin")));
                 Assert.Equal(hits + 2, Hits());
                 Assert.Throws<IOException>(() => FileUtil.MoveFileOrDirectory("Library", "Assets/Library"));
-                Assert.True(Directory.Exists(Path.Combine(project, "LibraryUnbound", "Library")));
+                Assert.True(Directory.Exists(Path.Combine(project, "Library", "Unbound", "Library")));
                 Assert.Equal("link", Tree(Path.Combine(view, "Library")));
                 Assert.Equal("file(X)", Tree(asset));
                 Assert.Equal(hits + 3, Hits());
                 // What is in the game's Library/ is the game's: copied there and moved back as anywhere.
                 FileUtil.CopyFileOrDirectory("Assets/x.txt", "Library/x.txt");
-                Assert.Equal("file(X)", Tree(Path.Combine(project, "LibraryUnbound", "Library", "x.txt")));
+                Assert.Equal("file(X)", Tree(Path.Combine(project, "Library", "Unbound", "Library", "x.txt")));
                 FileUtil.MoveFileOrDirectory("Library/x.txt", "Assets/back.txt");
                 Assert.Equal("file(X)", Tree(Path.Combine(project, "Assets", "back.txt")));
-                Assert.Equal("none", Tree(Path.Combine(project, "LibraryUnbound", "Library", "x.txt")));
+                Assert.Equal("none", Tree(Path.Combine(project, "Library", "Unbound", "Library", "x.txt")));
                 Assert.Equal(hits + 3, Hits());
                 Assert.Equal("file(U)", Tree(Path.Combine(project, "Library", "unity.bin")));
             }

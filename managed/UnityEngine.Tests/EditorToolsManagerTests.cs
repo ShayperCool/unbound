@@ -650,7 +650,7 @@ namespace UnityEngine.Tests
             {
                 Directory.CreateDirectory(Path.Combine(project, "Assets"));
                 ProjectInfo.ProjectPath = project;
-                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, ProjectInfo.UnboundFolder);
                 GameDomain.ImageFilter = null;
 
                 var asmName = "EditorToolsReloadTestAsm_" + Guid.NewGuid().ToString("N").Substring(0, 8);

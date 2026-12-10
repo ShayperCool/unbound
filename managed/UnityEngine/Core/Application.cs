@@ -294,7 +294,7 @@ namespace UnityEngine
         }
         /// <summary>The log file the session writes, as the Editor answers its own log: the
         /// command line's <c>-logFile</c> when given (measured: tests/projects/appfacts), else
-        /// <c>LibraryUnbound/Editor.log</c> in the project (Unbound's stand-in for Editor.log).</summary>
+        /// <c>Library/Unbound/Editor.log</c> in the project (Unbound's stand-in for Editor.log).</summary>
         public static string consoleLogPath => Unbound.Runtime.ConsoleLog.Path;
 
         /// <summary>As the Editor computes it: <c>~/.config/unity3d/&lt;company&gt;/&lt;product&gt;</c> on Linux,
@@ -403,14 +403,38 @@ namespace UnityEngine
         /// <c>ProjectSettings/</c>.</summary>
         internal static bool ReadOnly;
 
-        /// <summary>The name of Unbound's own directory in a project's root, where nothing else
-        /// is asked for: everything Unbound keeps per project (caches, the project view the game
-        /// runs in, logs, results). <c>Library/</c> is Unity's: Unbound keeps nothing there.</summary>
-        internal const string UnboundFolder = "LibraryUnbound";
+        /// <summary>The relative path of Unbound's own directory in a project's root, where nothing
+        /// else is asked for: everything Unbound keeps per project (caches, the project view the
+        /// game runs in, logs, results). Isolated under <c>Library/</c> so Unity projects'
+        /// <c>.gitignore</c> rules ignore it while keeping Unity's own files in <c>Library/</c>
+        /// untouched.</summary>
+        internal static readonly string UnboundFolder = Path.Combine("Library", "Unbound");
 
         /// <summary>The name of the project view in Unbound's directory (the game's working
         /// directory: links to the project's entries and packages).</summary>
         internal const string ViewFolder = "ProjectView";
+
+        /// <summary>Whether <paramref name="dir"/> is the default Unbound directory
+        /// (<c>&lt;project&gt;/Library/Unbound</c>).</summary>
+        internal static bool IsDefaultUnboundDirectory(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return false;
+            string trimmed = Path.TrimEndingDirectorySeparator(dir);
+            if (Path.GetFileName(trimmed) != "Unbound") return false;
+            string library = Path.GetDirectoryName(trimmed);
+            return library != null && Path.GetFileName(library) == "Library";
+        }
+
+        /// <summary>Extracts the project root when <paramref name="dir"/> is the default Unbound
+        /// directory (<c>&lt;project&gt;/Library/Unbound</c>).</summary>
+        internal static bool TryGetDefaultProjectRoot(string dir, out string projectRoot)
+        {
+            projectRoot = null;
+            if (!IsDefaultUnboundDirectory(dir)) return false;
+            string library = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(dir));
+            projectRoot = Path.GetDirectoryName(library);
+            return !string.IsNullOrEmpty(projectRoot);
+        }
 
         /// <summary>Unbound's directory for a project path, the one place that names it: what
         /// the host resolved for the running project; without a host, or for another path,
@@ -421,7 +445,7 @@ namespace UnityEngine
             if (UnboundDirectoryPath.Length > 0 && projectPath == ProjectPath) return UnboundDirectoryPath;
             string trimmed = Path.TrimEndingDirectorySeparator(projectPath ?? "");
             string parent = Path.GetDirectoryName(trimmed);
-            if (parent != null && Path.GetFileName(trimmed) == ViewFolder && Path.GetFileName(parent) == UnboundFolder) return parent;
+            if (parent != null && Path.GetFileName(trimmed) == ViewFolder && IsDefaultUnboundDirectory(parent)) return parent;
             return Path.Combine(trimmed, UnboundFolder);
         }
 

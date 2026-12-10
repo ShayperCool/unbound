@@ -29,7 +29,7 @@ namespace Unbound.Runtime
     /// added again starts with the default delay and limit.
     ///
     /// Unbound's choices: the default cache is the project's
-    /// <c>LibraryUnbound/Caching/&lt;company&gt;_&lt;product&gt;</c> (the Editor's is in the
+    /// <c>Library/Unbound/Caching/&lt;company&gt;_&lt;product&gt;</c> (the Editor's is in the
     /// user's cache directory and is shared with the Editor, which Unbound does not write to); a
     /// cache is ready as soon as it is added (Unity reads its index on a thread); versions read
     /// from disk count as last used when their <c>__info</c> was last written.

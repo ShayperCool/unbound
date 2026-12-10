@@ -132,7 +132,7 @@ namespace UnityEditor
         public static void ClearDiskCache()
         {
             Stubs.Ignored("UnityEditor.Lightmapping.ClearDiskCache",
-                "does not delete Unbound's LibraryUnbound/RealtimeGI or BakedGI disk caches");
+                "does not delete Unbound's Library/Unbound/RealtimeGI or BakedGI disk caches");
         }
 
         static LightingDataAsset LightingDataOf(SceneData scene, string member)

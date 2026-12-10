@@ -32,9 +32,10 @@ struct Cli {
     #[arg(long = "packages", global = true, value_name = "DIR")]
     packages: Vec<PathBuf>,
     /// Where Unbound keeps what it makes for the project (caches, the project view the game
-    /// runs in, logs, test results) instead of `<project>/LibraryUnbound`: relative to the
+    /// runs in, logs, test results) instead of `<project>/Library/Unbound`: relative to the
     /// project's folder, or absolute, which may be outside the project. Not in the project's
-    /// `Assets/`, `Packages/`, `ProjectSettings/` or `Library/`. Same as `UNBOUND_PROJECT_DATA`.
+    /// `Assets/`, `Packages/`, `ProjectSettings/` or Unity's `Library/` (other than
+    /// `Library/Unbound`). Same as `UNBOUND_PROJECT_DATA`.
     #[arg(long = "project-data", global = true, value_name = "DIR")]
     project_data: Option<PathBuf>,
 }
@@ -249,7 +250,7 @@ enum Command {
         /// `EditMode` or `PlayMode`.
         #[arg(long, default_value = "EditMode")]
         platform: String,
-        /// The NUnit XML results file (LibraryUnbound/TestResults/<platform>.xml by default).
+        /// The NUnit XML results file (Library/Unbound/TestResults/<platform>.xml by default).
         #[arg(long)]
         results: Option<PathBuf>,
         /// Run only tests whose full names match (semicolon-separated names or regexes).

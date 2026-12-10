@@ -47,7 +47,9 @@ namespace UnityEngine.Tests
             var asset = Make("project/Assets/x.txt");
             var build = Make("project/Build/b.txt");
             var cache = Make(place + "/cache.bin");
-            // A folder of the default name is the project's own here.
+            // A folder at the default path (and an ordinary folder of the former name) are not
+            // Unbound's directory here.
+            var defaultNamed = Make("project/Library/Unbound/theirs.txt");
             var named = Make("project/LibraryUnbound/theirs.txt");
             foreach (var name in new[] { "Assets", "Build", "LibraryUnbound" })
                 Directory.CreateSymbolicLink(Path.Combine(view, name), Path.Combine(project, name));
@@ -64,19 +66,22 @@ namespace UnityEngine.Tests
                 Assert.False(FileUtil.DeleteFileOrDirectory(cache));
                 Assert.False(FileUtil.DeleteFileOrDirectory(data));
                 Assert.False(FileUtil.DeleteFileOrDirectory(view));
+                Assert.False(FileUtil.DeleteFileOrDirectory(Path.Combine(project, "Library")));
                 Assert.True(File.Exists(cache));
-                Assert.Equal(hits + 3, Hits());
+                Assert.Equal(hits + 4, Hits());
                 if (place.StartsWith("project/", StringComparison.Ordinal))
                 {
                     // In the project it is reached through the view's links too.
                     Assert.False(FileUtil.DeleteFileOrDirectory("Build/UnboundData/cache.bin"));
                     Assert.False(FileUtil.DeleteFileOrDirectory("Build"));
                     Assert.True(File.Exists(cache));
-                    Assert.Equal(hits + 5, Hits());
+                    Assert.Equal(hits + 6, Hits());
                 }
-                // Controls: the project's files, and its folder of the default name, are its own.
+                // Controls: the project's files, and folders at the default/former names, are its own.
                 Assert.True(FileUtil.DeleteFileOrDirectory("Build/b.txt"));
                 Assert.False(File.Exists(build));
+                Assert.True(FileUtil.DeleteFileOrDirectory(defaultNamed));
+                Assert.False(File.Exists(defaultNamed));
                 Assert.True(FileUtil.DeleteFileOrDirectory("LibraryUnbound/theirs.txt"));
                 Assert.False(File.Exists(named));
                 Assert.True(FileUtil.DeleteFileOrDirectory("Assets"));
@@ -96,16 +101,19 @@ namespace UnityEngine.Tests
             try
             {
                 ProjectInfo.UnboundDirectoryPath = "";
-                Assert.Equal(Path.Combine("/p", "LibraryUnbound"), ProjectInfo.UnboundDirectory("/p"));
-                Assert.Equal(Path.Combine("/p", "LibraryUnbound"), ProjectInfo.UnboundDirectory("/p/"));
+                Assert.Equal(Path.Combine("/p", "Library", "Unbound"), ProjectInfo.UnboundDirectory("/p"));
+                Assert.Equal(Path.Combine("/p", "Library", "Unbound"), ProjectInfo.UnboundDirectory("/p/"));
                 // The project view is in the directory.
-                Assert.Equal(Path.Combine("/p", "LibraryUnbound"), ProjectInfo.UnboundDirectory("/p/LibraryUnbound/ProjectView"));
+                Assert.Equal(Path.Combine("/p", "Library", "Unbound"), ProjectInfo.UnboundDirectory("/p/Library/Unbound/ProjectView"));
+                // Controls: only <project>/Library/Unbound/ProjectView is recognized as the default view.
+                Assert.Equal(Path.Combine("/p/Other/Unbound/ProjectView", "Library", "Unbound"), ProjectInfo.UnboundDirectory("/p/Other/Unbound/ProjectView"));
+                Assert.Equal(Path.Combine("/p/LibraryUnbound/ProjectView", "Library", "Unbound"), ProjectInfo.UnboundDirectory("/p/LibraryUnbound/ProjectView"));
                 ProjectInfo.ProjectPath = "/elsewhere/data/ProjectView";
                 ProjectInfo.UnboundDirectoryPath = "/elsewhere/data";
                 Assert.Equal("/elsewhere/data", ProjectInfo.UnboundDirectory(ProjectInfo.ProjectPath));
                 Assert.Equal(Path.Combine("/elsewhere/data", "Editor.log"), ProjectInfo.UnboundPath("Editor.log"));
                 // Another project path is not the running project's.
-                Assert.Equal(Path.Combine("/q", "LibraryUnbound"), ProjectInfo.UnboundDirectory("/q"));
+                Assert.Equal(Path.Combine("/q", "Library", "Unbound"), ProjectInfo.UnboundDirectory("/q"));
             }
             finally
             {
@@ -185,10 +193,10 @@ namespace UnityEngine.Tests
         [Fact]
         public void APathNamingAProjectViewLinkDeletesTheProjectsOwnEntry()
         {
-            // The game runs in LibraryUnbound/ProjectView, whose top-level entries and Packages/<name>
+            // The game runs in Library/Unbound/ProjectView, whose top-level entries and Packages/<name>
             // are links to the project's: naming one deletes the project's entry, not only the link.
             string project = Path.Combine(m_Root, "project");
-            string view = Path.Combine(project, "LibraryUnbound", "ProjectView");
+            string view = Path.Combine(project, "Library", "Unbound", "ProjectView");
             Directory.CreateDirectory(Path.Combine(view, "Packages"));
             var build = Make("project/Builds/x.txt");
             var log = Make("project/Logs/a.log");
@@ -199,13 +207,13 @@ namespace UnityEngine.Tests
             var shared = Make("store/com.example.shared/package.json");
             var other = Make("project/Other/o.txt");
             Directory.CreateSymbolicLink(Path.Combine(project, "UserLink"), Path.GetDirectoryName(outside));
-            var libraryFile = Make("project/LibraryUnbound/Library/Other/l.txt");
+            var libraryFile = Make("project/Library/Unbound/Library/Other/l.txt");
             Make("project/Library/unity.txt");
-            var unboundFile = Make("project/LibraryUnbound/cache.bin");
+            var unboundFile = Make("project/Library/Unbound/cache.bin");
             foreach (var name in new[] { "Builds", "Logs", "Assets", "UserLink", "Other" })
                 Directory.CreateSymbolicLink(Path.Combine(view, name), Path.Combine(project, name));
-            // The view's Library/ is Unbound's own (LibraryUnbound/Library), not Unity's.
-            Directory.CreateSymbolicLink(Path.Combine(view, "Library"), Path.Combine(project, "LibraryUnbound", "Library"));
+            // The view's Library/ is Unbound's own (Library/Unbound/Library), not Unity's.
+            Directory.CreateSymbolicLink(Path.Combine(view, "Library"), Path.Combine(project, "Library", "Unbound", "Library"));
             Directory.CreateSymbolicLink(Path.Combine(view, "Packages", "com.example.tool"), Path.GetDirectoryName(embedded));
             Directory.CreateSymbolicLink(Path.Combine(view, "Packages", "com.example.shared"), Path.GetDirectoryName(shared));
             File.CreateSymbolicLink(Path.Combine(view, "Packages", "manifest.json"), manifest);
@@ -244,19 +252,19 @@ namespace UnityEngine.Tests
                 // The Library folders and Unbound's own folder, also by the project's own path.
                 Assert.False(FileUtil.DeleteFileOrDirectory("Library"));
                 Assert.False(FileUtil.DeleteFileOrDirectory(Path.Combine(project, "Library")));
-                Assert.False(FileUtil.DeleteFileOrDirectory("LibraryUnbound/cache.bin"));
-                Assert.False(FileUtil.DeleteFileOrDirectory(Path.Combine(project, "LibraryUnbound")));
+                Assert.False(FileUtil.DeleteFileOrDirectory("Library/Unbound/cache.bin"));
+                Assert.False(FileUtil.DeleteFileOrDirectory(Path.Combine(project, "Library", "Unbound")));
                 Assert.True(File.Exists(unboundFile));
                 Assert.True(Directory.Exists(view));
                 Assert.True(Directory.Exists(Path.Combine(project, "Library")));
-                Assert.True(Directory.Exists(Path.Combine(project, "LibraryUnbound", "Library")));
+                Assert.True(Directory.Exists(Path.Combine(project, "Library", "Unbound", "Library")));
                 Assert.Equal(reported + 7, Hits());
                 // Spelled in another case: on a volume that ignores case the same places are refused
                 // (decided on where the path lands); elsewhere these name nothing. Nothing goes either way.
                 bool ignoresCase = Directory.Exists(Path.Combine(project, "LIBRARY"));
                 Assert.False(FileUtil.DeleteFileOrDirectory("packages/com.example.shared/package.json"));
                 Assert.False(FileUtil.DeleteFileOrDirectory("library"));
-                Assert.False(FileUtil.DeleteFileOrDirectory(Path.Combine(project, "libraryunbound")));
+                Assert.False(FileUtil.DeleteFileOrDirectory(Path.Combine(project, "library", "unbound")));
                 Assert.True(File.Exists(shared));
                 Assert.True(File.Exists(unboundFile));
                 Assert.True(Directory.Exists(view));
@@ -264,14 +272,14 @@ namespace UnityEngine.Tests
                 // Into Unbound's folder by its name beside the view's links: refused, whatever it would reach.
                 File.WriteAllText(asset, "again");
                 int throughLibrary = Hits();
-                Assert.False(FileUtil.DeleteFileOrDirectory("LibraryUnbound/ProjectView/Assets/x.txt"));
-                Assert.False(FileUtil.DeleteFileOrDirectory("LibraryUnbound/ProjectView/Assets"));
+                Assert.False(FileUtil.DeleteFileOrDirectory("Library/Unbound/ProjectView/Assets/x.txt"));
+                Assert.False(FileUtil.DeleteFileOrDirectory("Library/Unbound/ProjectView/Assets"));
                 Assert.True(File.Exists(asset));
                 Assert.True(Directory.Exists(Path.Combine(view, "Assets")));
                 Assert.Equal(throughLibrary + 2, Hits());
                 // Into Unbound's folder through a link of the project's own that leads there:
                 // refused too, the view's own entries as well.
-                Directory.CreateSymbolicLink(Path.Combine(project, "DataLink"), Path.Combine(project, "LibraryUnbound"));
+                Directory.CreateSymbolicLink(Path.Combine(project, "DataLink"), Path.Combine(project, "Library", "Unbound"));
                 Directory.CreateSymbolicLink(Path.Combine(view, "DataLink"), Path.Combine(project, "DataLink"));
                 Directory.CreateSymbolicLink(Path.Combine(project, "LibraryLink"), Path.Combine(project, "Library"));
                 Directory.CreateSymbolicLink(Path.Combine(view, "LibraryLink"), Path.Combine(project, "LibraryLink"));
@@ -280,10 +288,11 @@ namespace UnityEngine.Tests
                 Assert.False(FileUtil.DeleteFileOrDirectory("DataLink/ProjectView/Assets"));
                 Assert.False(FileUtil.DeleteFileOrDirectory("DataLink/ProjectView/kept.txt"));
                 Assert.False(FileUtil.DeleteFileOrDirectory("DataLink/cache.bin"));
+                Assert.False(FileUtil.DeleteFileOrDirectory("LibraryLink/Unbound/cache.bin"));
                 Assert.True(Directory.Exists(Path.Combine(view, "Assets")));
                 Assert.True(File.Exists(Path.Combine(view, "kept.txt")));
                 Assert.True(File.Exists(unboundFile));
-                Assert.Equal(throughProjectLink + 3, Hits());
+                Assert.Equal(throughProjectLink + 4, Hits());
                 // Control: other Library content through that link is the project's to delete.
                 var linkedLibraryFile = Make("project/Library/Other/linked.txt");
                 Assert.True(FileUtil.DeleteFileOrDirectory("LibraryLink/Other/linked.txt"));
@@ -296,8 +305,8 @@ namespace UnityEngine.Tests
                 Assert.True(FileUtil.DeleteFileOrDirectory("Library/Other/l.txt"));
                 Assert.False(File.Exists(libraryFile));
                 Assert.True(FileUtil.DeleteFileOrDirectory("Library/Other"));
-                Assert.False(Directory.Exists(Path.Combine(project, "LibraryUnbound", "Library", "Other")));
-                Assert.True(Directory.Exists(Path.Combine(project, "LibraryUnbound", "Library")));
+                Assert.False(Directory.Exists(Path.Combine(project, "Library", "Unbound", "Library", "Other")));
+                Assert.True(Directory.Exists(Path.Combine(project, "Library", "Unbound", "Library")));
                 // The Packages folder: the project's goes, and the view's folder of links with it.
                 Assert.True(FileUtil.DeleteFileOrDirectory("Packages"));
                 Assert.False(Directory.Exists(Path.Combine(project, "Packages")));

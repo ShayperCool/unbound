@@ -46,7 +46,7 @@ namespace UnityEditor
             }
         }
 
-        internal const string UnsupportedMember = "FileUtil.DeleteFileOrDirectory of the project folder, its Library folder, Unbound's directory (LibraryUnbound) and what is in it but the game's Library/, or a package not embedded in the project's Packages folder and what is in it";
+        internal const string UnsupportedMember = "FileUtil.DeleteFileOrDirectory of the project folder, its Library folder, Unbound's directory (Library/Unbound) and what is in it but the game's Library/, or a package not embedded in the project's Packages folder and what is in it";
 
         static bool Delete(string full)
         {
@@ -58,7 +58,7 @@ namespace UnityEditor
         }
 
         /// <summary>
-        /// The game's working directory is Unbound's project view (<c>LibraryUnbound/ProjectView</c>):
+        /// The game's working directory is Unbound's project view (<c>Library/Unbound/ProjectView</c>):
         /// a directory of links to each top-level project entry and to each package as
         /// <c>Packages/&lt;name&gt;</c>. Unbound's reading (unmeasured): a path naming a top-level
         /// link, the view's <c>Packages</c> folder or an embedded package's link (one whose package
@@ -66,7 +66,7 @@ namespace UnityEditor
         /// links reach the project's files through them. Refused and reported, decided on where a
         /// path lands (its links followed, and without regard to case on a volume that ignores it),
         /// as what the Editor does there is unmeasured or would take Unbound's own files: the project
-        /// folder, its Library folder, Unbound's directory (LibraryUnbound) and what is in it, and a package kept
+        /// folder, its Library folder, Unbound's directory (Library/Unbound) and what is in it, and a package kept
         /// elsewhere (the Editor's built-in packages, a package cache or store, a local package
         /// outside Packages) and what is in it.
         /// </summary>
@@ -87,7 +87,7 @@ namespace UnityEditor
                 m_PhysicalLibrary = Path.Combine(m_PhysicalProject, "Library");
                 m_Unbound = unbound;
                 m_PhysicalUnbound = ConsoleLogPath.Resolve(unbound);
-                // The view's Library/: Unbound's own (LibraryUnbound/Library), what Editor code
+                // The view's Library/: Unbound's own (Library/Unbound/Library), what Editor code
                 // keeps there is the game's, as the Editor's Library/ is.
                 m_PhysicalGameLibrary = Path.Combine(m_PhysicalUnbound, "Library");
                 m_PhysicalEmbedded = Path.Combine(m_PhysicalProject, "Packages");
@@ -117,8 +117,7 @@ namespace UnityEditor
                 string project = UnityEngine.ProjectInfo.ProjectRootPath;
                 if (string.IsNullOrEmpty(project))
                 {
-                    if (Path.GetFileName(unbound) != UnityEngine.ProjectInfo.UnboundFolder) return null;
-                    project = Path.GetDirectoryName(unbound);
+                    if (!UnityEngine.ProjectInfo.TryGetDefaultProjectRoot(unbound, out project)) return null;
                 }
                 return new ProjectView(view, Path.TrimEndingDirectorySeparator(Path.GetFullPath(project)), unbound);
             }
@@ -199,7 +198,7 @@ namespace UnityEditor
                 if (Same(landing, m_PhysicalProject) || Same(landing, m_PhysicalLibrary) || Same(landing, m_PhysicalGameLibrary)) return true;
                 // What is in the game's Library/ goes, as in the Editor's Library/.
                 if (Below(landing, m_PhysicalGameLibrary) is { Length: > 0 }) return false;
-                // Unbound's directory (LibraryUnbound) and what is in it, except the view's own entries (links, handled
+                // Unbound's directory (Library/Unbound) and what is in it, except the view's own entries (links, handled
                 // above, and what a script wrote in its working directory) named in the view
                 // itself: one reached through a link into it (a project's own link) is refused.
                 if (Below(landing, m_PhysicalUnbound) != null && !(inView is { Length: > 0 } && Below(landing, m_PhysicalView) is { Length: > 0 } inViewLanding

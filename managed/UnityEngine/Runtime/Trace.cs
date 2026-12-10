@@ -95,7 +95,7 @@ namespace Unbound.Runtime
             Native.Log(3, $"[trace] unread: {lines.Count} serialized field(s) with values no reader took\n" + string.Join("\n", lines));
         }
 
-        /// <summary>With <c>hierarchy</c>: the scenes' objects at quit, to LibraryUnbound/hierarchy.txt.</summary>
+        /// <summary>With <c>hierarchy</c>: the scenes' objects at quit, to Library/Unbound/hierarchy.txt.</summary>
         internal static void DumpHierarchy()
         {
             if (!HierarchyOn) return;

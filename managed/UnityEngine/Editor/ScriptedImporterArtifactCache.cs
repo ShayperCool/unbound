@@ -13,7 +13,7 @@ namespace Unbound.Runtime
 {
     /// <summary>
     /// Persistent content-addressed artifact cache for <see cref="ScriptedImporter"/> outputs under
-    /// <see cref="ProjectInfo.UnboundDirectory"/> (<c>LibraryUnbound/ScriptedImporterCache/</c>).
+    /// <see cref="ProjectInfo.UnboundDirectory"/> (<c>Library/Unbound/ScriptedImporterCache/</c>).
     /// Every entry is keyed by a strict SHA-256 hash of the format version, compatibility release
     /// family, active build target, graphics device, color space, scripting defines, active render
     /// pipeline, loaded game assembly content hashes, importer type and version, source asset bytes,

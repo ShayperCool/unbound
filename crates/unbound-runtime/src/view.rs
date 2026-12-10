@@ -1,20 +1,20 @@
 //! The directory the game runs in. Unity's Mono maps `Packages/<name>/...` to each package's
 //! files for plain file IO, so Editor code reads package files by those paths; .NET has no such
-//! hook. The game runs instead in `LibraryUnbound/ProjectView`, a directory of symbolic links: every
-//! top-level entry of the project but Unbound's own directory and Unity's `Library/`,
+//! hook. The game runs instead in `Library/Unbound/ProjectView`, a directory of symbolic links:
+//! every top-level entry of the project but Unbound's own directory and Unity's `Library/`,
 //! `Packages/<name>` for every resolved package, and a `Library/` of Unbound's own.
 use anyhow::{Context, Result};
 use serde_json::{Value as Json, json};
 use std::path::{Path, PathBuf};
 use unbound_project::{Package, PackageSource, Project};
 
-/// The project view's directory: `<project>/LibraryUnbound/ProjectView`.
+/// The project view's directory: `<project>/Library/Unbound/ProjectView`.
 pub fn dir(project: &Project) -> PathBuf {
     project.unbound_dir().join("ProjectView")
 }
 
 /// The `Library/` the game sees (Editor code keeps its own files there, as in the Editor's
-/// `Library/`): `<project>/LibraryUnbound/Library`, which outlives the view's rebuilds. Unity's
+/// `Library/`): `<project>/Library/Unbound/Library`, which outlives the view's rebuilds. Unity's
 /// own `Library/` is no part of the view: Unbound neither reads nor writes it.
 pub fn library(project: &Project) -> PathBuf {
     project.unbound_dir().join("Library")
@@ -53,10 +53,12 @@ pub fn to_view(project: &Project, path: &Path) -> PathBuf {
     {
         return view.join("Packages").join(&package.name).join(rest);
     }
-    // Unity's Library/ is no part of the view (the view's Library/ is Unbound's own).
+    // Unity's Library/ and a former Unbound directory are no part of the view (the view's Library/
+    // is Unbound's own).
     if let Ok(rest) = path.strip_prefix(&project.root)
         && !rest.starts_with("Packages")
         && !rest.starts_with("Library")
+        && !rest.starts_with(unbound_project::FORMER_UNBOUND_DIR)
     {
         return view.join(rest);
     }
@@ -73,13 +75,26 @@ pub fn build(project: &Project) -> Result<PathBuf> {
     let packages = view.join("Packages");
     std::fs::create_dir_all(&packages)?;
     let data = project.unbound_dir();
+    let canonical_data = unbound_project::canonical(&data).ok();
+    let canonical_project_library = unbound_project::canonical(&project.root.join("Library")).ok();
     for entry in std::fs::read_dir(&project.root)?.flatten() {
         let name = entry.file_name();
-        // Unbound's own directory is no part of the project the game sees, nor Unity's Library/.
-        if name == "Packages" || name == "Library" || entry.path() == data {
+        let entry_path = entry.path();
+        let entry_canonical = unbound_project::canonical(&entry_path).ok();
+        // Unbound's own directory (current or former) is no part of the project the game sees,
+        // nor Unity's Library/ (matched canonically too so a case-variant `library/` on a
+        // case-insensitive volume is never linked into a loop).
+        if name == "Packages"
+            || name == "Library"
+            || name == unbound_project::FORMER_UNBOUND_DIR
+            || entry_path == data
+            || (entry_canonical.is_some()
+                && (entry_canonical == canonical_data
+                    || entry_canonical == canonical_project_library))
+        {
             continue;
         }
-        link(&entry.path(), &view.join(&name))?;
+        link(&entry_path, &view.join(&name))?;
     }
     // The Editor always has a Library/ (it makes one when it opens a project); Editor code writes
     // its own files there.
@@ -296,7 +311,7 @@ mod tests {
         )
         .unwrap();
 
-        let vp = main.join("LibraryUnbound/Library/VP");
+        let vp = main.join("Library/Unbound/Library/VP");
         let clone = vp.join("mppm1234abcd");
         std::fs::create_dir_all(clone.join("Packages")).unwrap();
         std::fs::create_dir_all(clone.join("Temp")).unwrap();
@@ -339,11 +354,16 @@ mod tests {
             std::fs::read_to_string(&sys_data_in_project_data).unwrap(),
             r#"{"players":[1]}"#
         );
-        // Unity's own Library/ in the main project was never created.
-        assert!(!main.join("Library").exists());
+        // Unity's own Library/ in the main project has only Unbound/ (no Unity VP/ folder).
+        assert!(!main.join("Library/VP").exists());
+        let lib_entries: Vec<_> = std::fs::read_dir(main.join("Library"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(lib_entries, ["Unbound"]);
 
         // A standalone project with -library-redirect pointing outside its parent must not link
-        // unrelated files from its parent directory into LibraryUnbound/.
+        // unrelated files from its parent directory into Library/Unbound/.
         let shared_lib = base.join("shared-lib");
         std::fs::create_dir_all(&shared_lib).unwrap();
         std::fs::write(base.join("unrelated.txt"), "do not link").unwrap();
@@ -360,6 +380,97 @@ mod tests {
                 .join("unrelated.txt")
                 .exists()
         );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn project_view_isolates_library_without_cycles_for_fresh_and_existing_projects() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-view-isolation-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // (a) Fresh project with no Library/ folder yet.
+        let fresh = base.join("fresh");
+        std::fs::create_dir_all(fresh.join("Assets")).unwrap();
+        std::fs::create_dir_all(fresh.join("Packages")).unwrap();
+        std::fs::create_dir_all(fresh.join("ProjectSettings")).unwrap();
+        std::fs::write(
+            fresh.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fresh.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        let project = Project::open(&fresh).unwrap();
+        let view = build(&project).unwrap();
+        assert_eq!(
+            project.unbound_dir(),
+            fresh.canonicalize().unwrap().join("Library/Unbound")
+        );
+        assert!(!fresh.join("LibraryUnbound").exists());
+        let view_lib = view.join("Library");
+        assert!(std::fs::symlink_metadata(&view_lib).unwrap().is_symlink());
+        assert_eq!(
+            view_lib.canonicalize().unwrap(),
+            fresh
+                .join("Library/Unbound/Library")
+                .canonicalize()
+                .unwrap()
+        );
+        assert!(!view_lib.join("Unbound").exists());
+        assert!(!view.join("LibraryUnbound").exists());
+        let fresh_lib_entries: Vec<_> = std::fs::read_dir(fresh.join("Library"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(fresh_lib_entries, ["Unbound"]);
+
+        // (b) Project with an existing Unity Library/ and a symlinked leftover LibraryUnbound.
+        let existing = base.join("existing");
+        std::fs::create_dir_all(existing.join("Assets")).unwrap();
+        std::fs::create_dir_all(existing.join("Packages")).unwrap();
+        std::fs::create_dir_all(existing.join("ProjectSettings")).unwrap();
+        std::fs::create_dir_all(existing.join("Library/PackageCache")).unwrap();
+        std::fs::write(existing.join("Library/unity.txt"), "Unity's").unwrap();
+        std::fs::write(
+            existing.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            existing.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        let leftover = base.join("old-unbound");
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::os::unix::fs::symlink(&leftover, existing.join("LibraryUnbound")).unwrap();
+
+        let project = Project::open(&existing).unwrap();
+        let view = build(&project).unwrap();
+        let view_lib = view.join("Library");
+        assert_eq!(
+            view_lib.canonicalize().unwrap(),
+            existing
+                .join("Library/Unbound/Library")
+                .canonicalize()
+                .unwrap()
+        );
+        assert!(!view_lib.join("Unbound").exists());
+        assert!(!view_lib.join("unity.txt").exists());
+        assert!(!view_lib.join("PackageCache").exists());
+        assert!(!view.join("LibraryUnbound").exists());
+        assert_eq!(
+            std::fs::read_to_string(existing.join("Library/unity.txt")).unwrap(),
+            "Unity's"
+        );
+        assert!(existing.join("Library/PackageCache").is_dir());
 
         std::fs::remove_dir_all(&base).unwrap();
     }

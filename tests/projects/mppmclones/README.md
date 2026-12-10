@@ -5,7 +5,7 @@ project clones and `--virtual-player` activation in Unbound:
 
 * Main runs with `--virtual-player 2`, which invokes MPPM's own `UnityPlayer.Activate` path.
 * MPPM creates `Library/VP/mppm<hash>` inside Unbound's project view's `Library/`
-  (`LibraryUnbound/Library/VP/`, leaving Unity's `Library/` untouched) with symlinked `Assets/`
+  (`Library/Unbound/Library/VP/`, leaving Unity's `Library/` untouched) with symlinked `Assets/`
   and `ProjectSettings/` and an empty `Packages/` folder, then launches the clone via `Process.Start`.
 * Unbound intercepts the launch (`editor_launch.rs`), opens the clone with `-library-redirect ../..`
   and `-readonly` (resolving packages from the main project without writing to shared folders),

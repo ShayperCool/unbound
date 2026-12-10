@@ -6,7 +6,7 @@ namespace Unbound.Runtime
 {
     /// <summary>The session's log file, Application.consoleLogPath: every message the game's log
     /// sees, as the console prints it. The command line's <c>-logFile</c> names it as for the
-    /// Editor; otherwise it is <c>LibraryUnbound/Editor.log</c> in the project, the previous
+    /// Editor; otherwise it is <c>Library/Unbound/Editor.log</c> in the project, the previous
     /// session's moved to <c>Editor-prev.log</c> as the Editor does with its log.</summary>
     internal static class ConsoleLog
     {
