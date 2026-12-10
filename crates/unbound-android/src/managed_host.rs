@@ -1980,6 +1980,24 @@ mod android_coreclr {
         }
     }
 
+    fn builtin_resources_for_version(unity_version: &str) -> serde_json::Value {
+        let version = unity_version
+            .parse::<unbound_compat::UnityVersion>()
+            .unwrap_or(unbound_compat::UnityVersion::new(6000, 0, 71));
+        let Ok(profile) = unbound_compat::Profile::for_version(version).or_else(|_| {
+            unbound_compat::Profile::for_version(unbound_compat::UnityVersion::new(6000, 0, 71))
+        }) else {
+            return serde_json::Value::Object(Default::default());
+        };
+        let mut table: serde_json::Value =
+            serde_json::from_str(profile.builtin_resources()).unwrap_or(serde_json::Value::Null);
+        if let Some(map) = table.as_object_mut() {
+            map.remove("source");
+            map.remove("removed");
+        }
+        table
+    }
+
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct BootConfigJson<'a> {
@@ -2014,6 +2032,7 @@ mod android_coreclr {
         color_space: i32,
         transparency_sort_mode: i32,
         transparency_sort_axis: [f32; 3],
+        builtins: serde_json::Value,
     }
 
     #[derive(Serialize)]
@@ -2526,6 +2545,7 @@ mod android_coreclr {
                 color_space: manifest.color_space,
                 transparency_sort_mode: manifest.transparency_sort_mode,
                 transparency_sort_axis: manifest.transparency_sort_axis,
+                builtins: builtin_resources_for_version(&manifest.unity_version),
             };
             let cfg_bytes = serde_json::to_vec(&cfg)?;
             let status = unsafe { init_fn(cfg_bytes.as_ptr(), cfg_bytes.len() as i32) };
