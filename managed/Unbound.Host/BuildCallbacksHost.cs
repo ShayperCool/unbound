@@ -71,6 +71,17 @@ internal sealed class BakeScriptedAssetsResponse
     public List<string> BakedGuids { get; set; } = new();
 }
 
+internal sealed class RewriteAndroidAssembliesRequest
+{
+    public string Directory { get; set; } = "";
+    public List<string> SearchDirectories { get; set; } = new();
+}
+
+internal sealed class RewriteAndroidAssembliesResponse
+{
+    public int Rewritten { get; set; }
+}
+
 public static class BuildCallbacksHost
 {
     [UnmanagedCallersOnly]
@@ -262,5 +273,49 @@ public static class BuildCallbacksHost
                 Directory.SetCurrentDirectory(prevCwd);
         }
         return new BakeScriptedAssetsResponse { BakedGuids = baked };
+    }
+
+    /// <summary>Applies standalone player IL compatibility shims (<see cref="AccessChecks.Relax"/>,
+    /// <see cref="NativeCallbacks.KeepAlive"/>, <see cref="FrameworkShims.RedirectForPlayer"/>) to
+    /// staged Android game/plugin assemblies at build time so generic delegate marshaling, P/Invoke
+    /// callback rooting, and Mono compatibility work without shipping Cecil on device.</summary>
+    internal static RewriteAndroidAssembliesResponse RewriteAndroidAssemblies(RewriteAndroidAssembliesRequest request)
+    {
+        int rewritten = 0;
+        if (request == null || string.IsNullOrEmpty(request.Directory) || !Directory.Exists(request.Directory))
+            return new RewriteAndroidAssembliesResponse { Rewritten = 0 };
+
+        var dirs = new List<string> { request.Directory };
+        if (request.SearchDirectories != null)
+        {
+            foreach (var d in request.SearchDirectories)
+                if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) dirs.Add(d);
+        }
+        AccessChecks.SetSearchDirectories(dirs, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+        try
+        {
+            foreach (string dllPath in Directory.EnumerateFiles(request.Directory, "*.dll", SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    byte[] original = File.ReadAllBytes(dllPath);
+                    byte[] updated = FrameworkShims.RedirectForPlayer(NativeCallbacks.KeepAlive(AccessChecks.Relax(original)));
+                    if (!ReferenceEquals(updated, original))
+                    {
+                        File.WriteAllBytes(dllPath, updated);
+                        rewritten++;
+                    }
+                }
+                catch (Exception e)
+                {
+                    UnityEngine.Debug.LogWarning($"Unbound: Android IL compat rewrite skipped for {Path.GetFileName(dllPath)}: {e.Message}");
+                }
+            }
+        }
+        finally
+        {
+            AccessChecks.ReleaseResolved();
+        }
+        return new RewriteAndroidAssembliesResponse { Rewritten = rewritten };
     }
 }

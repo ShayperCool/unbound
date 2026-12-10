@@ -135,6 +135,10 @@ public static unsafe class Entry
                 var bakeReq = JsonSerializer.Deserialize<BakeScriptedAssetsRequest>(body, Json)
                     ?? throw new ArgumentException("empty bake-scripted-assets request");
                 return JsonSerializer.Serialize(BuildCallbacksHost.BakeScriptedAssets(bakeReq), Json);
+            case "rewrite-android-assemblies":
+                var rewriteReq = JsonSerializer.Deserialize<RewriteAndroidAssembliesRequest>(body, Json)
+                    ?? throw new ArgumentException("empty rewrite-android-assemblies request");
+                return JsonSerializer.Serialize(BuildCallbacksHost.RewriteAndroidAssemblies(rewriteReq), Json);
             case "realtime-gi-contributors":
                 using (var lighting = JsonDocument.Parse(body.ToArray()))
                     return JsonSerializer.Serialize(UnityEngine.BakedLighting.RealtimeContributors(lighting.RootElement), Json);

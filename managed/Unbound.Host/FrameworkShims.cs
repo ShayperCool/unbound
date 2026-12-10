@@ -88,7 +88,24 @@ static class FrameworkShims
         [("System.Diagnostics.Stopwatch", "Frequency")] = typeof(Unbound.MonoStopwatch).GetField(nameof(Unbound.MonoStopwatch.Frequency))!,
     };
 
-    internal static byte[] Redirect(byte[] image)
+    /// <summary>Entries in <see cref="s_Replaced"/> that only apply inside the Editor host (not
+    /// standalone mobile/player builds).</summary>
+    static readonly HashSet<(string Type, string Name)> s_EditorOnlyReplaced = new()
+    {
+        ("System.Environment", "GetCommandLineArgs"),
+        ("System.Environment", "get_CommandLine"),
+        ("System.Reflection.Assembly", "get_Location"),
+        ("System.Reflection.Assembly", "get_CodeBase"),
+        ("System.Reflection.Assembly", "get_EscapedCodeBase"),
+        ("System.Reflection.Module", "get_FullyQualifiedName"),
+        ("System.Reflection.Module", "get_Name"),
+    };
+
+    internal static byte[] Redirect(byte[] image) => Redirect(image, playerOnly: false);
+
+    internal static byte[] RedirectForPlayer(byte[] image) => Redirect(image, playerOnly: true);
+
+    static byte[] Redirect(byte[] image, bool playerOnly)
     {
         if (!ReferencesShimmedNames(image)) return image;
         using var input = new MemoryStream(image);
@@ -112,6 +129,7 @@ static class FrameworkShims
                     }
                     if (instruction.OpCode == OpCodes.Ldftn && instruction.Operand is MethodReference pointed
                         && pointed.Parameters.Count == 0 && !s_VirtualOnly.Contains((pointed.DeclaringType.FullName, pointed.Name))
+                        && !(playerOnly && s_EditorOnlyReplaced.Contains((pointed.DeclaringType.FullName, pointed.Name)))
                         && s_Replaced.TryGetValue((pointed.DeclaringType.FullName, pointed.Name), out var pointedReplacement)
                         && !pointedReplacement.GetParameters().Any(p => p.ParameterType.IsByRef))
                     {
@@ -133,7 +151,9 @@ static class FrameworkShims
                     if ((instruction.OpCode != OpCodes.Call && instruction.OpCode != OpCodes.Callvirt) || instruction.Operand is not MethodReference target)
                         continue;
                     if (!s_Names.Contains(target.Name)) continue;
-                    if (target.Parameters.Count == 0 && s_Replaced.TryGetValue((target.DeclaringType.FullName, target.Name), out var replacement)
+                    if (target.Parameters.Count == 0
+                        && !(playerOnly && s_EditorOnlyReplaced.Contains((target.DeclaringType.FullName, target.Name)))
+                        && s_Replaced.TryGetValue((target.DeclaringType.FullName, target.Name), out var replacement)
                         && !(instruction.OpCode == OpCodes.Call && s_VirtualOnly.Contains((target.DeclaringType.FullName, target.Name))))
                     {
                         instruction.OpCode = OpCodes.Call;
