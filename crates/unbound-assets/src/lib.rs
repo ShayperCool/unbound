@@ -13,61 +13,106 @@
 //!   version, stored under `<project>/LibraryUnbound/Imports/`.
 //!
 //! The library has no engine dependency: the runtime converts these outputs to its own types.
+#[cfg(feature = "full")]
 pub mod audio;
+#[cfg(feature = "full")]
 pub mod audio_download;
+#[cfg(feature = "full")]
 pub mod builtin_shaders;
 pub mod bundle;
+#[cfg(feature = "full")]
 pub mod bundle_cache;
+#[cfg(feature = "full")]
 pub mod cache;
+#[cfg(feature = "full")]
 pub mod color;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(all(feature = "full", any(test, feature = "test-util")))]
 pub mod cpu_time;
+#[cfg(feature = "full")]
 pub mod dilate;
+#[cfg(feature = "full")]
 pub mod exr_writer;
+#[cfg(feature = "full")]
 pub mod font;
+#[cfg(feature = "full")]
 mod font_features;
+#[cfg(feature = "full")]
 mod font_freetype;
+#[cfg(feature = "full")]
 mod font_legacy;
+#[cfg(feature = "full")]
 mod font_textcore;
+#[cfg(feature = "full")]
 pub mod fsb5;
+#[cfg(feature = "full")]
 pub mod image_io;
+#[cfg(feature = "full")]
 pub mod lighting;
+#[cfg(feature = "full")]
 pub mod lighting_data;
+#[cfg(feature = "full")]
 pub mod meta;
+#[cfg(feature = "full")]
 pub mod model;
+#[cfg(feature = "full")]
 pub mod new_meta;
+#[cfg(feature = "full")]
 pub mod png_writer;
 pub mod serialized;
+#[cfg(feature = "full")]
 pub mod serialized_mesh;
+#[cfg(feature = "full")]
 pub mod serialized_texture;
+#[cfg(feature = "full")]
 pub mod serialized_writer;
+#[cfg(feature = "full")]
 pub mod speedtree7_meta;
+#[cfg(feature = "full")]
 pub mod speedtree8_meta;
+#[cfg(feature = "full")]
 pub mod speedtree9_textures;
+#[cfg(feature = "full")]
 mod speedtree_tables;
+#[cfg(feature = "full")]
 pub mod sprite;
+#[cfg(feature = "full")]
 pub mod sprite_atlas;
+#[cfg(feature = "full")]
 pub mod sprite_mesh;
+#[cfg(feature = "full")]
 pub mod sprite_slice;
+#[cfg(feature = "full")]
 pub mod texture;
+#[cfg(feature = "full")]
 pub mod tracker;
 
+#[cfg(feature = "full")]
 pub use audio::{AudioImporter, AudioSettings, ImportedAudio};
+#[cfg(feature = "full")]
 pub use cache::{AssetCache, Outcome};
+#[cfg(feature = "full")]
 pub use meta::{FileIdSource, FileIdTable};
+#[cfg(feature = "full")]
 pub use model::{ImportedModel, ModelImporter, ModelSettings};
+#[cfg(feature = "full")]
 pub use sprite::{SpriteDef, SpriteMeshType, SpriteMode};
+#[cfg(feature = "full")]
 pub use texture::{ImportedTexture, TextureImporter, TextureSettings};
 
+#[cfg(feature = "full")]
 use anyhow::Result;
+#[cfg(feature = "full")]
 use serde::{Serialize, de::DeserializeOwned};
+#[cfg(feature = "full")]
 use std::path::Path;
+#[cfg(feature = "full")]
 use unbound_yaml::Value;
 
 /// Bumped whenever the layout of any cached output changes; part of every cache key.
 pub const IMPORTER_FORMAT_VERSION: u32 = 2;
 
 /// An importer: a pure function of the source bytes, the parsed `.meta` and its own options.
+#[cfg(feature = "full")]
 pub trait Importer: Sync {
     type Output: Serialize + DeserializeOwned + Send + Sync + 'static;
     /// Directory name in the cache and part of the cache key: `textures`, `audio`, `models`.
@@ -149,6 +194,7 @@ pub trait Importer: Sync {
 }
 
 /// What kind of asset a file is, by extension, as far as these importers are concerned.
+#[cfg(feature = "full")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssetKind {
     Texture,
@@ -156,6 +202,7 @@ pub enum AssetKind {
     Model,
 }
 
+#[cfg(feature = "full")]
 impl AssetKind {
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -172,10 +219,12 @@ impl AssetKind {
 }
 
 /// The asset name Unity gives a main object: the file name without its extension.
+#[cfg(feature = "full")]
 pub(crate) fn asset_name(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
+#[cfg(feature = "full")]
 pub mod shader_tags;

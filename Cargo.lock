@@ -4963,9 +4963,11 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "unbound-assets",
  "unbound-compat",
  "unbound-graphics",
  "unbound-plugin-api",
+ "unbound-scene",
  "wgpu",
 ]
 

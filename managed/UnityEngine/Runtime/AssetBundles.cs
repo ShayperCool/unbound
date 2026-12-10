@@ -740,7 +740,13 @@ namespace Unbound.Runtime
             var found = GameDomain.Find(assembly)?.GetType(full);
             if (found != null) return found;
             found = typeof(UnityEngine.Object).Assembly.GetType(full);
-            return found ?? GameDomain.FindTypeByName(full);
+            if (found != null) return found;
+            if (!string.IsNullOrEmpty(assembly))
+            {
+                found = Type.GetType($"{full}, {assembly}", throwOnError: false);
+                if (found != null) return found;
+            }
+            return GameDomain.FindTypeByName(full) ?? Type.GetType(full, throwOnError: false);
         }
 
         /// <summary>The class a MonoBehaviour's `m_Script` names in a bundle file; null when the

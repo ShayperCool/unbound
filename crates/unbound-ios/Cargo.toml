@@ -15,9 +15,11 @@ libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+unbound-assets = { path = "../unbound-assets", default-features = false, features = ["bundle"] }
 unbound-compat.workspace = true
 unbound-graphics.workspace = true
 unbound-plugin-api.workspace = true
+unbound-scene.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = "0.6"
