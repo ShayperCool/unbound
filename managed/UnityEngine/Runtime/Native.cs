@@ -43,6 +43,12 @@ namespace Unbound.Runtime
     {
         static NativeApi s_Api;
         static bool s_Ready;
+        static delegate* unmanaged<int, byte*, int, void> s_LogOverride;
+
+        internal static void SetLogCallback(delegate* unmanaged<int, byte*, int, void> callback)
+        {
+            s_LogOverride = callback;
+        }
 
         internal static void Initialize(NativeApi* api)
         {
@@ -75,8 +81,8 @@ namespace Unbound.Runtime
 
         internal static void Log(int level, string text)
         {
-            var fn = s_Api.Log;
-            if (!s_Ready || fn == null)
+            var fn = s_LogOverride != null ? s_LogOverride : (s_Ready ? s_Api.Log : null);
+            if (fn == null)
             {
                 Console.Error.WriteLine(text);
                 return;
