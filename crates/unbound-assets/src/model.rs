@@ -757,6 +757,12 @@ pub struct ModelClip {
     /// HumanTwistPart). None for other rigs.
     #[serde(default)]
     pub human_transforms: Option<Vec<String>>,
+    /// For a Humanoid clip, the kept transform-channel bitmask (bit 0 = position, bit 1 =
+    /// rotation, bit 2 = scale) for each path in `human_transforms`, so non-humanoid extra bones
+    /// retain only their animated channels while human skeleton nodes still pass full T/R/S into
+    /// muscle conversion (matches the Unity 6000.0.71f1 Editor, `tests/projects/modelanimempty`).
+    #[serde(default)]
+    pub human_transform_channels: Vec<(String, u8)>,
     /// A Humanoid clip: the parts of the humanoid body its `bodyMask` turns off, one bit per
     /// part in AvatarMaskBodyPart order (Root, Body, Head, LeftLeg, RightLeg, LeftArm,
     /// RightArm, LeftFingers, RightFingers, LeftFootIK, RightFootIK, LeftHandIK, RightHandIK).
@@ -2397,6 +2403,7 @@ impl<'a> Builder<'a> {
                 }
             }
             let mut human_transforms = human.then(Vec::new);
+            let mut human_transform_channels = Vec::new();
             let mut curves = Vec::new();
             for node in baked.nodes.iter().filter(|_| !empty) {
                 let Some(&index) = self.node_index.get(&node.element_id) else {
@@ -2414,35 +2421,43 @@ impl<'a> Builder<'a> {
                 // overlapping the take span (including empty or 0-key AnimationCurveNodes) gets
                 // none (tests/projects/modeltoproot, modelaxis Reduced, modelanimempty). Pivoted
                 // nodes with at least one animated channel keep all three channels because their
-                // position follows rotation and scale.
+                // position follows rotation and scale. Humanoid clips keep all three channels in
+                // `curves` for muscle conversion and record per-path animated channel masks in
+                // `human_transform_channels` so non-humanoid extra bones keep only animated ones.
                 let source = self.sources[index as usize];
+                let pivoted = self.pivoted(index);
                 let animated = animated_channels(
                     stack,
                     source,
                     time_begin,
                     time_end,
-                    self.settings.remove_constant_scale_curves,
+                    self.settings.remove_constant_scale_curves && !pivoted,
                 );
-                let channels = if self.pivoted(index) {
-                    if animated != [false; 3] {
-                        [true; 3]
-                    } else {
-                        [false; 3]
-                    }
+                let channels = if human || (pivoted && animated != [false; 3]) {
+                    [true; 3]
                 } else {
                     animated
                 };
                 if channels == [false; 3] {
                     continue;
                 }
-                if let Some(kept) = &mut human_transforms
-                    && animated != [false; 3]
-                    && range.mask != ClipMask::None
-                    && range.mask.keeps(&path)
-                {
-                    kept.push(path.clone());
+                if let Some(kept) = &mut human_transforms {
+                    let extra = if pivoted && animated != [false; 3] {
+                        [true; 3]
+                    } else {
+                        animated
+                    };
+                    if extra != [false; 3]
+                        && range.mask != ClipMask::None
+                        && range.mask.keeps(&path)
+                    {
+                        kept.push(path.clone());
+                        let mask =
+                            (extra[0] as u8) | ((extra[1] as u8) << 1) | ((extra[2] as u8) << 2);
+                        human_transform_channels.push((path.clone(), mask));
+                    }
                 }
-                let fallback = SingleLayerRestFallback::new(stack, source);
+                let fallback = SingleLayerRestFallback::new(stack, source, pivoted);
                 // Every frame of the range; a pivoted node's position follows its rotation and
                 // scale too, so it is evaluated as placed.
                 let times = frame_times(start, end, fps);
@@ -2451,7 +2466,7 @@ impl<'a> Builder<'a> {
                 let mut scales = Vec::with_capacity(if channels[2] { times.len() } else { 0 });
                 for time in times {
                     let mut t = ufbx::evaluate_transform(&stack.anim, source, time);
-                    fallback.apply(&mut t);
+                    fallback.apply(source, time, &mut t);
                     // On the take's times until the curves are made (see `take_key_time`). One
                     // rule for every rig type. A Humanoid clip's transform keys feed the
                     // muscle conversion, whose own sample times follow the same single-precision
@@ -2702,6 +2717,7 @@ impl<'a> Builder<'a> {
                 smooth: every_frame || human,
                 human_key_reduction,
                 human_transforms,
+                human_transform_channels,
                 human_parts_off: if human { range.body_parts_off } else { 0 },
                 additive_reference,
                 settings: range.settings.clone(),
@@ -2799,7 +2815,13 @@ impl<'a> Builder<'a> {
     /// its rotation and scale as well as its translation.
     fn pivoted(&self, index: u32) -> bool {
         let parent = self.model.nodes[index as usize].parent;
+        let has_scaling_pivot =
+            ufbx::find_prop(&self.sources[index as usize].element.props, "ScalingPivot")
+                .is_some_and(|p| {
+                    p.value_vec4.x != 0.0 || p.value_vec4.y != 0.0 || p.value_vec4.z != 0.0
+                });
         self.pivots[index as usize].moves()
+            || has_scaling_pivot
             || parent.is_some_and(|p| self.pivots[p as usize].shifts_children())
     }
 
@@ -4741,7 +4763,7 @@ fn default_attribute_is_bone(node: &ufbx::Node) -> bool {
         .is_some_and(|attrib| attrib.type_ == ufbx::ElementType::Bone)
 }
 
-/// Whether `curve` has at least one keyframe overlapping `[begin, end]`.
+/// Whether `curve`'s keyframe span overlaps `[begin, end]`.
 fn curve_overlaps_span(curve: &ufbx::AnimCurve, begin: f64, end: f64) -> bool {
     match curve.keyframes.as_ref() {
         [first, .., last] => first.time <= end && begin <= last.time,
@@ -4782,9 +4804,10 @@ fn prop_animated(
     })
 }
 
-/// Whether `node`'s `Lcl Scaling` curves on `layer` are all constant and equal to its rest
-/// `Lcl Scaling` property (`removeConstantScaleCurves`, matches the Unity 6000.0.71f1 Editor,
-/// `tests/projects/modelanimempty`).
+/// Whether `node`'s `Lcl Scaling` keyframe values on `layer` all equal its rest `Lcl Scaling`
+/// property (`removeConstantScaleCurves`, matches the Unity 6000.0.71f1 Editor,
+/// `tests/projects/modelanimempty`: `ConstScaleNonUnitSame`, `ConstScaleNonUnitToOne`,
+/// `CubicScalePulse`).
 fn is_constant_rest_scale(layer: &ufbx::AnimLayer, node: &ufbx::Node) -> bool {
     let Some(anim_prop) = ufbx::find_anim_prop(layer, &node.element, "Lcl Scaling") else {
         return false;
@@ -4832,48 +4855,68 @@ fn animated_channels(
     channels
 }
 
-/// Per-node correction for single-layer stacks where `Lcl Translation` or `Lcl Scaling` has a
-/// partial `AnimationCurveNode` whose unkeyed axes carry a `d|X/Y/Z` default differing from the
-/// node's rest `Lcl` property.
-///
-/// On single-layer takes, Unity 6000.0.71f1 fills unkeyed `Lcl Translation` and `Lcl Scaling`
-/// axes from the node's rest `Lcl` property rather than the curve node's channel defaults (while
-/// unkeyed `Lcl Rotation` axes keep the curve node's channel defaults; `tests/projects/modelanimempty`
-/// `SingleAxisConst`, `SingleAxisVary`).
-#[derive(Clone, Copy)]
-enum ScaleAxisOverride {
-    None,
-    /// Multiply evaluated scale by `rest / default` to preserve adjust and scale-compensate factors.
-    Ratio(f64),
-    /// Replace evaluated scale directly when `default == 0.0`.
-    Value(f64),
-}
-
-impl ScaleAxisOverride {
-    fn apply(self, value: &mut f64) {
-        match self {
-            Self::None => {}
-            Self::Ratio(ratio) => *value *= ratio,
-            Self::Value(replacement) => *value = replacement,
-        }
+/// Applies `ufbx`'s node adjust transform and mirror axis to a raw local translation vector.
+fn adjust_translation(node: &ufbx::Node, mut v: ufbx::Vec3) -> ufbx::Vec3 {
+    if node.has_adjust_transform {
+        let rotated = ufbx::quat_rotate_vec3(node.adjust_pre_rotation, v);
+        let scale = node.adjust_pre_scale * node.adjust_translation_scale;
+        v = ufbx::Vec3 {
+            x: rotated.x * scale,
+            y: rotated.y * scale,
+            z: rotated.z * scale,
+        };
     }
+    match node.adjust_mirror_axis {
+        ufbx::MirrorAxis::X => v.x = -v.x,
+        ufbx::MirrorAxis::Y => v.y = -v.y,
+        ufbx::MirrorAxis::Z => v.z = -v.z,
+        _ => {}
+    }
+    v
 }
 
-struct SingleLayerRestFallback {
-    translation_delta: Option<[f64; 3]>,
-    scale_override: [ScaleAxisOverride; 3],
+/// Per-node correction for non-pivoted single-layer stacks where `Lcl Translation` or
+/// `Lcl Scaling` has a partial `AnimationCurveNode` whose unkeyed axes carry a `d|X/Y/Z` default
+/// differing from the node's rest `Lcl` property.
+///
+/// On non-pivoted single-layer takes, Unity 6000.0.71f1 fills unkeyed `Lcl Translation` and
+/// `Lcl Scaling` axes from the node's rest `Lcl` property rather than the curve node's channel
+/// defaults (while unkeyed `Lcl Rotation` axes and pivoted nodes keep the curve node's channel
+/// defaults; `tests/projects/modelanimempty` `SingleAxisConst`, `SingleAxisVary`,
+/// `SingleAxisScale`, `ScalePivotPartial`).
+enum TranslationFallback<'a> {
+    None,
+    Delta(ufbx::Vec3),
+    /// Used when an unkeyed `d|X/Y/Z` default is non-finite so adding `rest - default` would
+    /// produce NaN; evaluates the raw `Lcl Translation` curves directly with `rest` on unkeyed axes.
+    Reevaluate {
+        anim_prop: &'a ufbx::AnimProp,
+        rest: [f64; 3],
+    },
 }
 
-impl SingleLayerRestFallback {
-    fn new(stack: &ufbx::AnimStack, node: &ufbx::Node) -> Self {
+struct SingleLayerRestFallback<'a> {
+    translation: TranslationFallback<'a>,
+    scale_override: [Option<f64>; 3],
+}
+
+impl<'a> SingleLayerRestFallback<'a> {
+    fn new(stack: &'a ufbx::AnimStack, node: &'a ufbx::Node, pivoted: bool) -> Self {
         let [layer] = stack.layers.as_ref() else {
             return Self {
-                translation_delta: None,
-                scale_override: [ScaleAxisOverride::None; 3],
+                translation: TranslationFallback::None,
+                scale_override: [None; 3],
             };
         };
-        let translation_delta = ufbx::find_anim_prop(layer, &node.element, "Lcl Translation")
-            .and_then(|anim_prop| {
+        if pivoted {
+            return Self {
+                translation: TranslationFallback::None,
+                scale_override: [None; 3],
+            };
+        }
+        let translation = ufbx::find_anim_prop(layer, &node.element, "Lcl Translation").map_or(
+            TranslationFallback::None,
+            |anim_prop| {
                 let rest = node
                     .element
                     .props
@@ -4888,33 +4931,38 @@ impl SingleLayerRestFallback {
                 ];
                 let mut delta = [0.0; 3];
                 let mut any = false;
+                let mut non_finite = false;
                 for c in 0..3 {
                     let missing = anim_prop.anim_value.curves[c]
                         .as_deref()
                         .is_none_or(|curve| curve.keyframes.is_empty());
                     if missing && default[c] != rest[c] {
-                        delta[c] = rest[c] - default[c];
                         any = true;
+                        if !default[c].is_finite() {
+                            non_finite = true;
+                        } else {
+                            delta[c] = rest[c] - default[c];
+                        }
                     }
                 }
                 if !any {
-                    return None;
+                    TranslationFallback::None
+                } else if non_finite {
+                    TranslationFallback::Reevaluate { anim_prop, rest }
+                } else {
+                    TranslationFallback::Delta(adjust_translation(
+                        node,
+                        ufbx::Vec3 {
+                            x: delta[0],
+                            y: delta[1],
+                            z: delta[2],
+                        },
+                    ))
                 }
-                if node.has_adjust_transform {
-                    let rotated = ufbx_quat_rotate(node.adjust_pre_rotation, delta);
-                    let scale = node.adjust_pre_scale * node.adjust_translation_scale;
-                    delta = [rotated[0] * scale, rotated[1] * scale, rotated[2] * scale];
-                }
-                match node.adjust_mirror_axis {
-                    ufbx::MirrorAxis::X => delta[0] = -delta[0],
-                    ufbx::MirrorAxis::Y => delta[1] = -delta[1],
-                    ufbx::MirrorAxis::Z => delta[2] = -delta[2],
-                    _ => {}
-                }
-                Some(delta)
-            });
+            },
+        );
 
-        let mut scale_override = [ScaleAxisOverride::None; 3];
+        let mut scale_override = [None; 3];
         if let Some(anim_prop) = ufbx::find_anim_prop(layer, &node.element, "Lcl Scaling") {
             let rest = node
                 .element
@@ -4938,41 +4986,54 @@ impl SingleLayerRestFallback {
                     .as_deref()
                     .is_none_or(|curve| curve.keyframes.is_empty());
                 if missing && default[c] != rest[c] {
-                    scale_override[c] = if default[c] != 0.0 {
-                        ScaleAxisOverride::Ratio(rest[c] / default[c])
-                    } else {
-                        ScaleAxisOverride::Value(rest[c] * adj)
-                    };
+                    scale_override[c] = Some(rest[c] * adj);
                 }
             }
         }
         Self {
-            translation_delta,
+            translation,
             scale_override,
         }
     }
 
-    fn apply(&self, t: &mut ufbx::Transform) {
-        if let Some(d) = self.translation_delta {
-            t.translation.x += d[0];
-            t.translation.y += d[1];
-            t.translation.z += d[2];
+    fn apply(&self, node: &ufbx::Node, time: f64, t: &mut ufbx::Transform) {
+        match &self.translation {
+            TranslationFallback::None => {}
+            TranslationFallback::Delta(d) => {
+                t.translation.x += d.x;
+                t.translation.y += d.y;
+                t.translation.z += d.z;
+            }
+            TranslationFallback::Reevaluate { anim_prop, rest } => {
+                let mut raw = [0.0; 3];
+                for c in 0..3 {
+                    raw[c] = match anim_prop.anim_value.curves[c].as_deref() {
+                        Some(curve) if !curve.keyframes.is_empty() => {
+                            ufbx::evaluate_curve(curve, time, rest[c])
+                        }
+                        _ => rest[c],
+                    };
+                }
+                t.translation = adjust_translation(
+                    node,
+                    ufbx::Vec3 {
+                        x: raw[0],
+                        y: raw[1],
+                        z: raw[2],
+                    },
+                );
+            }
         }
-        self.scale_override[0].apply(&mut t.scale.x);
-        self.scale_override[1].apply(&mut t.scale.y);
-        self.scale_override[2].apply(&mut t.scale.z);
+        if let Some(x) = self.scale_override[0] {
+            t.scale.x = x;
+        }
+        if let Some(y) = self.scale_override[1] {
+            t.scale.y = y;
+        }
+        if let Some(z) = self.scale_override[2] {
+            t.scale.z = z;
+        }
     }
-}
-
-fn ufbx_quat_rotate(q: ufbx::Quat, v: [f64; 3]) -> [f64; 3] {
-    let tx = 2.0 * (q.y * v[2] - q.z * v[1]);
-    let ty = 2.0 * (q.z * v[0] - q.x * v[2]);
-    let tz = 2.0 * (q.x * v[1] - q.y * v[0]);
-    [
-        v[0] + q.w * tx + (q.y * tz - q.z * ty),
-        v[1] + q.w * ty + (q.z * tx - q.x * tz),
-        v[2] + q.w * tz + (q.x * ty - q.y * tx),
-    ]
 }
 
 /// The keyframe reduction of the reducing animation compressions (Keyframe Reduction, Keyframe

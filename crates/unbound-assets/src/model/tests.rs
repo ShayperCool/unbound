@@ -2705,6 +2705,9 @@ fn fbx_empty_animation_curve_nodes_and_remove_constant_scale_curves() {
     let expected_channels = vec![
         ("ConstDiffer".to_string(), [true, true, true]),
         ("ConstMatch".to_string(), [true, true, true]),
+        ("ConstScaleNonUnitSame".to_string(), [false, false, true]),
+        ("ConstScaleNonUnitToOne".to_string(), [false, false, true]),
+        ("CubicScalePulse".to_string(), [false, false, true]),
         ("Driver".to_string(), [true, false, false]),
         ("SingleAxisConst".to_string(), [true, false, false]),
         ("SingleAxisScale".to_string(), [false, false, true]),
@@ -2727,11 +2730,12 @@ fn fbx_empty_animation_curve_nodes_and_remove_constant_scale_curves() {
         );
     }
 
-    // Unkeyed translation axes on a single-layer stack use the node's rest Lcl property rather
-    // than the curve node's d|X/Y/Z default, whereas unkeyed rotation axes keep the curve node's
-    // d|X/Y/Z default (measured: tests/projects/modelanimempty).
+    // Unkeyed translation and scale axes on a non-pivoted single-layer stack use the node's rest
+    // Lcl property rather than the curve node's d|X/Y/Z default, whereas unkeyed rotation axes
+    // keep the curve node's d|X/Y/Z default (measured: tests/projects/modelanimempty).
     let generic_off = import_model("ChannelsGenericOff");
-    let single_const = non_preview(&generic_off)[0]
+    let generic_off_clip = non_preview(&generic_off)[0];
+    let single_const = generic_off_clip
         .curves
         .iter()
         .find(|c| c.path == "SingleAxisConst")
@@ -2742,7 +2746,18 @@ fn fbx_empty_animation_curve_nodes_and_remove_constant_scale_curves() {
     assert!((p[1] - 0.2).abs() < 1e-4, "rest Y: {p:?}");
     assert!((p[2] - 0.3).abs() < 1e-4, "rest Z: {p:?}");
 
-    let single_vary = non_preview(&generic_off)[0]
+    let single_scale = generic_off_clip
+        .curves
+        .iter()
+        .find(|c| c.path == "SingleAxisScale")
+        .expect("SingleAxisScale");
+    // Rest Lcl Scaling = (2, 3, 4); curve node had d|Y=50, d|Z=60, only d|X keyed to 2.5.
+    let ss = single_scale.scales[0].value;
+    assert!((ss[0] - 2.5).abs() < 1e-4, "keyed X scale: {ss:?}");
+    assert!((ss[1] - 3.0).abs() < 1e-4, "rest Y scale: {ss:?}");
+    assert!((ss[2] - 4.0).abs() < 1e-4, "rest Z scale: {ss:?}");
+
+    let single_vary = generic_off_clip
         .curves
         .iter()
         .find(|c| c.path == "SingleAxisVary")
@@ -2760,11 +2775,25 @@ fn fbx_empty_animation_curve_nodes_and_remove_constant_scale_curves() {
         "rot default W: {r:?}"
     );
 
-    // removeConstantScaleCurves: 1 drops ConstMatch's scale curve while keeping ConstDiffer's
-    // scale curve, SingleAxisScale, and ConstMatch's translation/rotation on Generic and Legacy.
+    // CubicScalePulse bows to 2.5 at t=0.5 when removeConstantScaleCurves is off.
+    let cubic_pulse = generic_off_clip
+        .curves
+        .iter()
+        .find(|c| c.path == "CubicScalePulse")
+        .expect("CubicScalePulse");
+    let mid_scale = cubic_pulse.scales[15].value;
+    assert!(
+        (mid_scale[0] - 2.5).abs() < 1e-3,
+        "cubic pulse mid X: {mid_scale:?}"
+    );
+
+    // removeConstantScaleCurves: 1 drops ConstMatch's scale, ConstScaleNonUnitSame, and
+    // CubicScalePulse while keeping ConstDiffer's scale, ConstScaleNonUnitToOne, SingleAxisScale,
+    // and ConstMatch's translation/rotation on Generic and Legacy.
     let expected_no_const_scale = vec![
         ("ConstDiffer".to_string(), [true, true, true]),
         ("ConstMatch".to_string(), [true, true, false]),
+        ("ConstScaleNonUnitToOne".to_string(), [false, false, true]),
         ("Driver".to_string(), [true, false, false]),
         ("SingleAxisConst".to_string(), [true, false, false]),
         ("SingleAxisScale".to_string(), [false, false, true]),
@@ -2957,14 +2986,35 @@ Connections:  {
         vec!["CustomVal"]
     );
 
-    // Pivoted nodes: unreferenced or empty curve node emits nothing; keyed rotation emits T/R/S.
+    // Pivoted nodes: unreferenced or empty curve node emits nothing; keyed rotation or scale
+    // emits T/R/S evaluated from the full FBX transform (ScalePivotPartial keeps d|Y=50, d|Z=60).
     let pivoted = import_model("Pivoted");
+    let pivoted_clip = non_preview(&pivoted)[0];
     assert_eq!(
-        channel_summary(non_preview(&pivoted)[0]),
+        channel_summary(pivoted_clip),
         vec![
             ("Driver".to_string(), [true, false, false]),
             ("PivotKeyedRot".to_string(), [true, true, true]),
+            ("ScalePivotPartial".to_string(), [true, true, true]),
         ]
+    );
+    let sp = pivoted_clip
+        .curves
+        .iter()
+        .find(|c| c.path == "ScalePivotPartial")
+        .expect("ScalePivotPartial");
+    assert!(
+        (sp.scales[0].value[1] - 50.0).abs() < 1e-4,
+        "pivoted scale Y"
+    );
+    assert!(
+        (sp.scales[0].value[2] - 60.0).abs() < 1e-4,
+        "pivoted scale Z"
+    );
+    assert!(
+        (sp.positions[0].value[1] - -19.4).abs() < 1e-3,
+        "pivoted position Y: {:?}",
+        sp.positions[0].value
     );
 
     // Blendshapes and custom user properties: empty and 0-key curves are dropped; keyed stay.
@@ -2987,32 +3037,38 @@ Connections:  {
         vec!["UserKeyed"]
     );
 
-    // Humanoid: MaskNone keeps no extra transforms; MaskModel keeps only ExtraKeyed's animated
-    // position (not ExtraEmpty, and not ExtraKeyed's unkeyed rotation/scale).
+    // Humanoid: all nodes in baked.nodes keep full T/R/S in `curves` for muscle conversion,
+    // while `human_transforms` / `human_transform_channels` restrict non-humanoid extra bones to
+    // only their animated channels (MaskNone keeps none; MaskModel keeps ExtraKeyed position only,
+    // not ExtraEmpty).
     let human_none = import_model("HumanMaskNone");
     let human_none_clip = non_preview(&human_none)[0];
     assert_eq!(human_none_clip.human_transforms.as_deref(), Some(&[][..]));
-    assert!(
-        human_none_clip
-            .curves
-            .iter()
-            .all(|c| c.path != "Hips/Spine/ExtraEmpty")
-    );
+    assert!(human_none_clip.human_transform_channels.is_empty());
     let human_model = import_model("HumanMaskModel");
     let human_model_clip = non_preview(&human_model)[0];
-    let extra_keyed = human_model_clip
+    let hips = human_model_clip
         .curves
         .iter()
-        .find(|c| c.path == "Hips/Spine/ExtraKeyed")
-        .expect("Hips/Spine/ExtraKeyed");
-    assert!(!extra_keyed.positions.is_empty());
-    assert!(extra_keyed.rotations.is_empty());
-    assert!(extra_keyed.scales.is_empty());
+        .find(|c| c.path == "Hips")
+        .expect("Hips conversion curve");
+    assert!(!hips.positions.is_empty());
+    assert!(!hips.rotations.is_empty());
+    assert!(!hips.scales.is_empty());
     assert!(
         human_model_clip
-            .curves
+            .human_transforms
+            .as_ref()
+            .is_some_and(|t| t.iter().any(|p| p == "Hips/Spine/ExtraKeyed")
+                && t.iter().all(|p| p != "Hips/Spine/ExtraEmpty"))
+    );
+    assert_eq!(
+        human_model_clip
+            .human_transform_channels
             .iter()
-            .all(|c| c.path != "Hips/Spine/ExtraEmpty")
+            .find(|(p, _)| p == "Hips/Spine/ExtraKeyed")
+            .map(|&(_, bits)| bits),
+        Some(1)
     );
 
     // Take with only empty AnimationCurveNodes imports no clips.

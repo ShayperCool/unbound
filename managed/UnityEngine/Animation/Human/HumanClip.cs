@@ -417,9 +417,16 @@ namespace UnityEngine
             return i >= HumanClipImport.RootFirst && i < HumanClipImport.GoalFirst;
         }
 
-        /// <summary>Whether a Humanoid model clip keeps the curves of a transform that is not a
-        /// bone of the human skeleton (<see cref="m_HumanTransformPaths"/>).</summary>
-        bool KeepsTransformCurves(string path) => m_HumanTransformPaths == null || m_HumanTransformPaths.Contains(path);
+        /// <summary>Whether a Humanoid model clip keeps the given transform channel of a transform
+        /// that is not a bone of the human skeleton (<see cref="m_HumanTransformPaths"/>).</summary>
+        bool KeepsTransformCurves(string path, int channelBit = 7)
+        {
+            if (m_HumanTransformPaths == null) return true;
+            if (!m_HumanTransformPaths.Contains(path)) return false;
+            return m_HumanTransformChannels == null
+                || !m_HumanTransformChannels.TryGetValue(path, out int mask)
+                || (mask & channelBit) != 0;
+        }
 
         /// <summary>Converts a Humanoid model's transform curves into muscle curves (once).</summary>
         internal void ConvertHumanCurves()
@@ -463,8 +470,11 @@ namespace UnityEngine
                 if (group == null || component < 0)
                 {
                     // Curves of other kinds stay; a transform outside the avatar's skeleton
-                    // keeps its curves like any transform that is not a human bone.
-                    if (b.ClassId != EngineTypes.TransformId || KeepsTransformCurves(b.Path)) kept.Add(c);
+                    // keeps its animated curves like any transform that is not a human bone.
+                    int bit = b.Attribute.StartsWith("m_LocalPosition.", StringComparison.Ordinal) ? 1
+                        : b.Attribute.StartsWith("m_LocalRotation.", StringComparison.Ordinal) ? 2
+                        : b.Attribute.StartsWith("m_LocalScale.", StringComparison.Ordinal) ? 4 : 7;
+                    if (b.ClassId != EngineTypes.TransformId || KeepsTransformCurves(b.Path, bit)) kept.Add(c);
                     continue;
                 }
                 if (!group.TryGetValue(node, out var curves)) group[node] = curves = new AnimationCurve[width];
@@ -476,8 +486,9 @@ namespace UnityEngine
                     stop = Math.Max(stop, c.Curve[n - 1].time);
                 }
                 // Curves of the human skeleton's nodes become muscle curves; of the others, the
-                // ones the take animates and the clip's mask leaves on stay.
-                if (constant.HumanSkeletonReverseIndexArray[node] < 0 && KeepsTransformCurves(b.Path)) kept.Add(c);
+                // channels the take animates and the clip's mask leaves on stay.
+                int channelBit = group == position ? 1 : group == rotation ? 2 : 4;
+                if (constant.HumanSkeletonReverseIndexArray[node] < 0 && KeepsTransformCurves(b.Path, channelBit)) kept.Add(c);
             }
             if (!(start < stop)) return;
             // The samples span the curves' keys, stepping on the take's times from the clip's

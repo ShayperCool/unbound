@@ -100,6 +100,7 @@ namespace UnityEngine
             internal float m_SampleRate = 60f;
             internal float m_HumanKeyReduction;
             internal HashSet<string> m_HumanTransformPaths;
+            internal Dictionary<string, int> m_HumanTransformChannels;
             internal int m_HumanPartsOff;
             internal WrapMode m_WrapMode;
             internal Bounds m_Bounds;
@@ -215,6 +216,7 @@ namespace UnityEngine
         /// tests/projects/modelclips HumanTwist*). Null: every such curve stays (a clip not made
         /// by the model importer).</summary>
         internal HashSet<string> m_HumanTransformPaths { get => m_State.m_HumanTransformPaths; set => m_State.m_HumanTransformPaths = value; }
+        internal Dictionary<string, int> m_HumanTransformChannels { get => m_State.m_HumanTransformChannels; set => m_State.m_HumanTransformChannels = value; }
         /// <summary>A Humanoid model clip: the parts of the humanoid body its body mask turns off,
         /// one bit per AvatarMaskBodyPart; the converted clip has no curves of them (the model
         /// importer's `m_UnboundHumanPartsOff`).</summary>
@@ -1264,6 +1266,7 @@ namespace UnityEngine
                 m_TakeStart = m_TakeStart,
                 m_HumanKeyReduction = m_HumanKeyReduction,
                 m_HumanTransformPaths = m_HumanTransformPaths,
+                m_HumanTransformChannels = m_HumanTransformChannels,
                 m_HumanPartsOff = m_HumanPartsOff,
                 m_WrapMode = m_WrapMode,
                 m_Bounds = m_Bounds,
@@ -1965,7 +1968,26 @@ namespace Unbound.Runtime
             if (humanTransforms != null && !humanTransforms.IsNull)
             {
                 clip.m_HumanTransformPaths = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var path in humanTransforms.Seq() ?? Array.Empty<YNode>()) clip.m_HumanTransformPaths.Add(path.Scalar ?? "");
+                var paths = new List<string>();
+                foreach (var item in humanTransforms.Seq() ?? Array.Empty<YNode>())
+                {
+                    var path = item.Scalar ?? "";
+                    clip.m_HumanTransformPaths.Add(path);
+                    paths.Add(path);
+                }
+                var channelsNode = body.Get("m_UnboundHumanTransformChannels");
+                if (channelsNode != null && !channelsNode.IsNull)
+                {
+                    var channels = new List<int>();
+                    foreach (var ch in channelsNode.Seq() ?? Array.Empty<YNode>())
+                        channels.Add(int.TryParse(ch.Scalar, out int bits) ? bits : 7);
+                    if (channels.Count == paths.Count)
+                    {
+                        clip.m_HumanTransformChannels = new Dictionary<string, int>(paths.Count, StringComparer.Ordinal);
+                        for (int i = 0; i < paths.Count; i++)
+                            clip.m_HumanTransformChannels[paths[i]] = channels[i];
+                    }
+                }
             }
             if (body.Bool("m_Compressed"))
             {
