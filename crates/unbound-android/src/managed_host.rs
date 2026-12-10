@@ -132,6 +132,60 @@ pub const DRAW_MODE_LIT_3D: u32 = 0;
 pub const DRAW_MODE_UNLIT_2D: u32 = 1;
 pub const DRAW_MODE_TMP_SDF: u32 = 2;
 pub const DRAW_MODE_ALPHA_FONT: u32 = 3;
+pub const DRAW_MODE_PREMUL_2D: u32 = 4;
+pub const DRAW_MODE_PACKED_UI: u32 = 5;
+
+/// Packed GPU pipeline state bit layout for `DrawCmd::state_flags`.
+/// Shared with `managed/Unbound.AndroidHost/AndroidEntry.cs`.
+pub mod draw_state {
+    /// Blend modes in bits 0..3.
+    pub const BLEND_MASK: u64 = 0x7;
+    pub const BLEND_ALPHA: u64 = 0; // SrcAlpha, OneMinusSrcAlpha
+    pub const BLEND_OPAQUE: u64 = 1; // Blend Off
+    pub const BLEND_PREMUL: u64 = 2; // One, OneMinusSrcAlpha
+    pub const BLEND_ADDITIVE: u64 = 3; // SrcAlpha, One
+    pub const BLEND_PREMUL_ADDITIVE: u64 = 4; // One, One
+    pub const BLEND_MULTIPLY: u64 = 5; // DstColor, Zero
+    pub const BLEND_SCREEN: u64 = 6; // OneMinusDstColor, One
+
+    /// Bit 3: depth write enabled.
+    pub const DEPTH_WRITE: u64 = 1 << 3;
+    /// Bits 4..8: Unity `CompareFunction` (0 or 8 = Always, 1=Never, 2=Less, 3=Equal, 4=LEqual, 5=Greater, 6=NotEqual, 7=GEqual).
+    pub const DEPTH_COMP_SHIFT: u32 = 4;
+    /// Bit 8: disable color buffer writes (`ColorMask 0`, e.g. depth-mask or stencil-only UI Mask).
+    pub const COLOR_WRITE_OFF: u64 = 1 << 8;
+    /// Bits 9..13: Stencil `CompareFunction` (0 or 8 = Always).
+    pub const STENCIL_COMP_SHIFT: u32 = 9;
+    /// Bits 13..17: Stencil pass `StencilOp` (0=Keep, 1=Zero, 2=Replace, 3=IncrSat, 4=DecrSat, 5=Invert, 6=IncrWrap, 7=DecrWrap).
+    pub const STENCIL_OP_SHIFT: u32 = 13;
+    /// Bits 17..25: Stencil reference value (0..=255). Excluded from pipeline cache key.
+    pub const STENCIL_REF_SHIFT: u32 = 17;
+    pub const STENCIL_REF_MASK: u64 = 0xFF << STENCIL_REF_SHIFT;
+    /// Bits 25..33: Stencil read mask (0..=255 when `HAS_STENCIL_MASKS` is set, else 0xFF).
+    pub const STENCIL_READ_SHIFT: u32 = 25;
+    /// Bits 33..41: Stencil write mask (0..=255 when `HAS_STENCIL_MASKS` is set, else 0xFF).
+    pub const STENCIL_WRITE_SHIFT: u32 = 33;
+    /// Bit 41: when set, read/write masks come from bits 25..41 instead of defaulting to 0xFF.
+    pub const HAS_STENCIL_MASKS: u64 = 1 << 41;
+
+    /// Returns the pipeline cache key (everything except dynamic `stencil_ref`).
+    #[inline]
+    pub const fn pipeline_key(flags: u64) -> u64 {
+        flags & !STENCIL_REF_MASK
+    }
+
+    #[inline]
+    pub const fn stencil_ref(flags: u64) -> u32 {
+        ((flags >> STENCIL_REF_SHIFT) & 0xFF) as u32
+    }
+
+    #[inline]
+    pub const fn has_stencil(flags: u64) -> bool {
+        let comp = (flags >> STENCIL_COMP_SHIFT) & 0xF;
+        let op = (flags >> STENCIL_OP_SHIFT) & 0xF;
+        (comp != 0 && comp != 8) || op != 0
+    }
+}
 
 /// Clear flags for a render pass.
 pub const CLEAR_NONE: u32 = 0;
@@ -144,10 +198,11 @@ pub const CLEAR_DEPTH_ONLY: u32 = 2;
 pub struct DrawCmd {
     pub mesh_id: u64,
     pub texture_id: u64,
+    pub state_flags: u64,
     pub model: [f32; 16],
     pub color: [f32; 4],
     pub outline_color: [f32; 4],
-    /// `[mode as f32, sdf_dilate, sdf_outline_width, sdf_softness]`.
+    /// `[mode as f32, p1, p2, p3]`.
     pub params: [f32; 4],
     /// Screen-space clip rect `[x_min, y_min, x_max, y_max]` (bottom-left origin, in pixels).
     pub clip_rect: [f32; 4],
@@ -1762,6 +1817,7 @@ pub unsafe extern "C" fn unbound_android_submit_draw(
     mesh_id: u64,
     texture_id: u64,
     mode: u32,
+    state_flags: u64,
     vertices: *const f32,
     vertex_count: u32,
     indices: *const u32,
@@ -1838,6 +1894,7 @@ pub unsafe extern "C" fn unbound_android_submit_draw(
         pass.draws.push(DrawCmd {
             mesh_id,
             texture_id,
+            state_flags,
             model,
             color,
             outline_color,
@@ -2537,6 +2594,7 @@ mod tests {
                 7,
                 42,
                 DRAW_MODE_LIT_3D,
+                draw_state::DEPTH_WRITE | (4u64 << draw_state::DEPTH_COMP_SHIFT),
                 verts.as_ptr(),
                 3,
                 indices.as_ptr(),
@@ -2552,6 +2610,7 @@ mod tests {
                 0,
                 99,
                 DRAW_MODE_UNLIT_2D,
+                8u64 << draw_state::DEPTH_COMP_SHIFT,
                 verts.as_ptr(),
                 3,
                 indices.as_ptr(),

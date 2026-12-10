@@ -4,8 +4,8 @@
 
 use crate::asset_pack::AndroidPackManifest;
 use crate::managed_host::{
-    AndroidGpuIdentity, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, DRAW_MODE_LIT_3D, DrawCmd,
-    MeshUpload, RenderPassCmd, TextureUpload, TextureUploadData, VERTEX_FLOATS, scene_state,
+    AndroidGpuIdentity, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, CLEAR_NONE, MeshUpload,
+    RenderPassCmd, TextureUpload, TextureUploadData, VERTEX_FLOATS, draw_state, scene_state,
 };
 use crate::plugins;
 use anyhow::{Context, Result};
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use unbound_plugin_api::{RENDERER_OPENGLES30, RENDERER_VULKAN};
 use winit::window::Window;
 
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+const DEPTH_STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 /// Alignment for dynamic uniform buffer slices (guaranteed valid for all Vulkan & GLES3 devices).
 const UNIFORM_STRIDE: usize = 256;
 const UNIFORM_BYTES: u64 = 208;
@@ -26,8 +26,11 @@ struct DrawUniforms {
     model: mat4x4<f32>,
     color: vec4<f32>,
     outline_color: vec4<f32>,
-    // x = mode (0=Lit3D, 1=Unlit2D, 2=TmpSdf, 3=AlphaFont)
-    // y = sdf_dilate, z = sdf_outline_width, w = sdf_softness
+    // x = mode (0=Lit3D, 1=Unlit2D, 2=TmpSdf, 3=AlphaFont, 4=Premul2D, 5=PackedUi)
+    // mode 2 (TmpSdf): y = sdf_dilate, z = sdf_outline_width, w = sdf_softness
+    // mode 1 (Unlit2D): w > 0.5 disables alpha discard (for Blend Off opaque shaders)
+    // mode 4 (Premul2D): y > 0.5 premultiplies straight-alpha texture sample in shader
+    // mode 5 (PackedUi): y = shiny_location, z = shiny_width, w = shiny_brightness
     params: vec4<f32>,
     // [x_min, y_min, x_max, y_max] in Unity bottom-left screen pixels
     clip_rect: vec4<f32>,
@@ -75,12 +78,30 @@ fn maybe_linear(rgb: vec3<f32>, is_srgb: f32) -> vec3<f32> {
     return rgb;
 }
 
+fn unpack_vec2_4096(val: f32) -> vec2<f32> {
+    let step = 4096.0;
+    let prec = 4095.0;
+    let q = floor(val / step);
+    let x = (val - q * step) / prec;
+    let q2 = floor(q / step);
+    let y = (q - q2 * step) / prec;
+    return vec2<f32>(x, y);
+}
+
 @vertex
 fn vs_main(v: VsIn) -> VsOut {
     var out: VsOut;
     out.clip_pos = u.mvp * vec4<f32>(v.pos, 1.0);
-    out.world_normal = (u.model * vec4<f32>(v.normal, 0.0)).xyz;
-    out.uv = v.uv;
+    let mode = i32(u.params.x + 0.5);
+    if (mode == 5) {
+        // Unpack 4096-packed (u, v) from uv.x and normalized effect coord from uv.y.
+        out.uv = unpack_vec2_4096(v.uv.x);
+        let packed_extra = unpack_vec2_4096(v.uv.y);
+        out.world_normal = vec3<f32>(packed_extra.x, packed_extra.y, 1.0);
+    } else {
+        out.world_normal = (u.model * vec4<f32>(v.normal, 0.0)).xyz;
+        out.uv = v.uv;
+    }
     let tint_rgb = maybe_linear(v.vcolor.rgb * u.color.rgb, u.screen_info.z);
     out.color = vec4<f32>(tint_rgb, v.vcolor.a * u.color.a);
     return out;
@@ -133,10 +154,42 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(in.color.rgb, a);
     }
 
-    if (mode == 1) {
-        // Unlit 2D / uGUI / Sprite / Spine.
-        let out_col = sample * in.color;
+    if (mode == 4) {
+        // Premultiplied alpha (Spine / PMA sprites / PMA additive).
+        var s = sample;
+        if (u.params.y > 0.5) {
+            s = vec4<f32>(s.rgb * s.a, s.a);
+        }
+        let out_col = s * in.color;
+        let energy = max(out_col.a, max(out_col.r, max(out_col.g, out_col.b)));
+        if (energy < 0.002) {
+            discard;
+        }
+        return out_col;
+    }
+
+    if (mode == 5) {
+        // Packed-UV UI shader (unpacked UV + optional glossy highlight sweep).
+        var out_col = sample * in.color;
         if (out_col.a < 0.002) {
+            discard;
+        }
+        let width = max(u.params.z, 0.001);
+        let brightness = u.params.w;
+        if (brightness > 0.001) {
+            let loc = u.params.y;
+            let normalized_pos = in.world_normal.x;
+            let band = 1.0 - saturate(abs(normalized_pos - loc) / width);
+            let shine = smoothstep(0.0, 1.0, band) * brightness * 0.35;
+            out_col = vec4<f32>(out_col.rgb + vec3<f32>(shine), out_col.a);
+        }
+        return out_col;
+    }
+
+    if (mode == 1) {
+        // Unlit 2D / uGUI / Sprite / Particle / Trail / Line.
+        let out_col = sample * in.color;
+        if (u.params.w < 0.5 && out_col.a < 0.002) {
             discard;
         }
         return out_col;
@@ -204,9 +257,9 @@ pub struct AndroidRenderer {
     supports_etc2: bool,
     supports_astc: bool,
     depth_view: wgpu::TextureView,
-    pipeline_3d: wgpu::RenderPipeline,
-    pipeline_world_2d: wgpu::RenderPipeline,
-    pipeline_overlay_ui: wgpu::RenderPipeline,
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: HashMap<u64, wgpu::RenderPipeline>,
     uniform_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
@@ -413,33 +466,7 @@ impl AndroidRenderer {
             immediate_size: 0,
         });
 
-        let pipeline_3d = create_pipeline(
-            &device,
-            &pipeline_layout,
-            &shader,
-            format,
-            "unbound-android-3d-pipeline",
-            true,
-            wgpu::CompareFunction::LessEqual,
-        );
-        let pipeline_world_2d = create_pipeline(
-            &device,
-            &pipeline_layout,
-            &shader,
-            format,
-            "unbound-android-2d-pipeline",
-            false,
-            wgpu::CompareFunction::LessEqual,
-        );
-        let pipeline_overlay_ui = create_pipeline(
-            &device,
-            &pipeline_layout,
-            &shader,
-            format,
-            "unbound-android-ui-pipeline",
-            false,
-            wgpu::CompareFunction::Always,
-        );
+        let pipelines = HashMap::with_capacity(16);
 
         let sampler_linear_clamp = create_sampler(
             &device,
@@ -525,9 +552,9 @@ impl AndroidRenderer {
             supports_etc2,
             supports_astc,
             depth_view,
-            pipeline_3d,
-            pipeline_world_2d,
-            pipeline_overlay_ui,
+            shader,
+            pipeline_layout,
+            pipelines,
             uniform_layout,
             texture_layout,
             uniform_buf,
@@ -569,6 +596,7 @@ impl AndroidRenderer {
         let size = window.inner_size();
         self.config.width = size.width.max(1);
         self.config.height = size.height.max(1);
+        let prev_fmt = self.config.format;
         let caps = surface.get_capabilities(&self.adapter);
         if !caps.formats.is_empty() && !caps.formats.contains(&self.config.format) {
             self.config.format = caps
@@ -577,6 +605,9 @@ impl AndroidRenderer {
                 .copied()
                 .find(|f| f.is_srgb())
                 .unwrap_or(caps.formats[0]);
+        }
+        if self.config.format != prev_fmt {
+            self.pipelines.clear();
         }
         if !caps.alpha_modes.is_empty() && !caps.alpha_modes.contains(&self.config.alpha_mode) {
             self.config.alpha_mode = caps.alpha_modes[0];
@@ -867,6 +898,22 @@ impl AndroidRenderer {
             );
         }
 
+        // Ensure all required render pipelines exist in the cache before borrowing self in passes.
+        for pass_cmd in &self.frame_passes {
+            for draw in &pass_cmd.draws {
+                let key = draw_state::pipeline_key(draw.state_flags);
+                self.pipelines.entry(key).or_insert_with(|| {
+                    create_pipeline_for_state(
+                        &self.device,
+                        &self.pipeline_layout,
+                        &self.shader,
+                        self.config.format,
+                        key,
+                    )
+                });
+            }
+        }
+
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -894,7 +941,10 @@ impl AndroidRenderer {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
                     }),
-                    stencil_ops: None,
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Store,
+                    }),
                 }),
                 occlusion_query_set: None,
                 timestamp_writes: None,
@@ -922,6 +972,12 @@ impl AndroidRenderer {
                 } else {
                     wgpu::LoadOp::Load
                 };
+                let stencil_load =
+                    if pass_idx == 0 || pass_cmd.clear_flags != CLEAR_NONE || pass_cmd.is_overlay {
+                        wgpu::LoadOp::Clear(0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    };
 
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some(if pass_cmd.is_overlay {
@@ -944,30 +1000,33 @@ impl AndroidRenderer {
                             load: depth_load,
                             store: wgpu::StoreOp::Store,
                         }),
-                        stencil_ops: None,
+                        stencil_ops: Some(wgpu::Operations {
+                            load: stencil_load,
+                            store: wgpu::StoreOp::Store,
+                        }),
                     }),
                     occlusion_query_set: None,
                     timestamp_writes: None,
                     multiview_mask: None,
                 });
 
-                let mut active_pipeline: u8 = 255;
+                let mut active_pipe_key: Option<u64> = None;
+                let mut active_stencil_ref: Option<u32> = None;
                 let mut dyn_bound = false;
                 for draw in &pass_cmd.draws {
-                    let wanted_pipe: u8 = if pass_cmd.is_overlay {
-                        2
-                    } else if (draw.params[0] + 0.5) as u32 == DRAW_MODE_LIT_3D {
-                        0
-                    } else {
-                        1
-                    };
-                    if active_pipeline != wanted_pipe {
-                        match wanted_pipe {
-                            0 => rpass.set_pipeline(&self.pipeline_3d),
-                            1 => rpass.set_pipeline(&self.pipeline_world_2d),
-                            _ => rpass.set_pipeline(&self.pipeline_overlay_ui),
+                    let key = draw_state::pipeline_key(draw.state_flags);
+                    if active_pipe_key != Some(key) {
+                        if let Some(pipe) = self.pipelines.get(&key) {
+                            rpass.set_pipeline(pipe);
+                            active_pipe_key = Some(key);
                         }
-                        active_pipeline = wanted_pipe;
+                    }
+                    if draw_state::has_stencil(draw.state_flags) {
+                        let sref = draw_state::stencil_ref(draw.state_flags);
+                        if active_stencil_ref != Some(sref) {
+                            rpass.set_stencil_reference(sref);
+                            active_stencil_ref = Some(sref);
+                        }
                     }
 
                     let tex_bg = if draw.texture_id != 0 {
@@ -1017,15 +1076,125 @@ impl AndroidRenderer {
     }
 }
 
-fn create_pipeline(
+fn unity_compare_to_wgpu(code: u64, default: wgpu::CompareFunction) -> wgpu::CompareFunction {
+    match code {
+        1 => wgpu::CompareFunction::Never,
+        2 => wgpu::CompareFunction::Less,
+        3 => wgpu::CompareFunction::Equal,
+        4 => wgpu::CompareFunction::LessEqual,
+        5 => wgpu::CompareFunction::Greater,
+        6 => wgpu::CompareFunction::NotEqual,
+        7 => wgpu::CompareFunction::GreaterEqual,
+        8 => wgpu::CompareFunction::Always,
+        _ => default,
+    }
+}
+
+fn unity_stencil_op_to_wgpu(code: u64) -> wgpu::StencilOperation {
+    match code {
+        1 => wgpu::StencilOperation::Zero,
+        2 => wgpu::StencilOperation::Replace,
+        3 => wgpu::StencilOperation::IncrementClamp,
+        4 => wgpu::StencilOperation::DecrementClamp,
+        5 => wgpu::StencilOperation::Invert,
+        6 => wgpu::StencilOperation::IncrementWrap,
+        7 => wgpu::StencilOperation::DecrementWrap,
+        _ => wgpu::StencilOperation::Keep,
+    }
+}
+
+fn blend_state_from_mode(mode: u64) -> Option<wgpu::BlendState> {
+    match mode {
+        draw_state::BLEND_OPAQUE => None,
+        draw_state::BLEND_PREMUL => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        draw_state::BLEND_ADDITIVE => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        draw_state::BLEND_PREMUL_ADDITIVE => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        }),
+        draw_state::BLEND_MULTIPLY => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::Zero,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        }),
+        draw_state::BLEND_SCREEN => Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::OneMinusDst,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        }),
+        _ => Some(wgpu::BlendState::ALPHA_BLENDING),
+    }
+}
+
+fn create_pipeline_for_state(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
-    label: &str,
-    depth_write: bool,
-    depth_compare: wgpu::CompareFunction,
+    key: u64,
 ) -> wgpu::RenderPipeline {
+    let blend_mode = key & draw_state::BLEND_MASK;
+    let depth_write = (key & draw_state::DEPTH_WRITE) != 0;
+    let depth_compare = unity_compare_to_wgpu(
+        (key >> draw_state::DEPTH_COMP_SHIFT) & 0xF,
+        wgpu::CompareFunction::LessEqual,
+    );
+    let color_write_off = (key & draw_state::COLOR_WRITE_OFF) != 0;
+    let stencil_comp = unity_compare_to_wgpu(
+        (key >> draw_state::STENCIL_COMP_SHIFT) & 0xF,
+        wgpu::CompareFunction::Always,
+    );
+    let stencil_pass_op = unity_stencil_op_to_wgpu((key >> draw_state::STENCIL_OP_SHIFT) & 0xF);
+    let (read_mask, write_mask) = if (key & draw_state::HAS_STENCIL_MASKS) != 0 {
+        (
+            ((key >> draw_state::STENCIL_READ_SHIFT) & 0xFF) as u32,
+            ((key >> draw_state::STENCIL_WRITE_SHIFT) & 0xFF) as u32,
+        )
+    } else {
+        (0xFF, 0xFF)
+    };
+    let stencil_face = wgpu::StencilFaceState {
+        compare: stencil_comp,
+        fail_op: wgpu::StencilOperation::Keep,
+        depth_fail_op: wgpu::StencilOperation::Keep,
+        pass_op: stencil_pass_op,
+    };
+    let stencil = if draw_state::has_stencil(key) {
+        wgpu::StencilState {
+            front: stencil_face,
+            back: stencil_face,
+            read_mask,
+            write_mask,
+        }
+    } else {
+        wgpu::StencilState::default()
+    };
+
     let vertex_attrs = [
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x3,
@@ -1049,7 +1218,7 @@ fn create_pipeline(
         },
     ];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
+        label: Some("unbound-android-pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -1071,10 +1240,10 @@ fn create_pipeline(
             conservative: false,
         },
         depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
+            format: DEPTH_STENCIL_FORMAT,
             depth_write_enabled: Some(depth_write),
             depth_compare: Some(depth_compare),
-            stencil: wgpu::StencilState::default(),
+            stencil,
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState::default(),
@@ -1084,8 +1253,16 @@ fn create_pipeline(
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
+                blend: if color_write_off {
+                    None
+                } else {
+                    blend_state_from_mode(blend_mode)
+                },
+                write_mask: if color_write_off {
+                    wgpu::ColorWrites::EMPTY
+                } else {
+                    wgpu::ColorWrites::ALL
+                },
             })],
         }),
         multiview_mask: None,
@@ -1263,7 +1440,7 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: DEPTH_FORMAT,
+        format: DEPTH_STENCIL_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
