@@ -1030,7 +1030,10 @@ namespace Unbound.Runtime
             }
 
             var settings = Native.LoadDocuments("meta:" + info.Guid);
-            var ctx = new AssetImportContext(info.Path);
+            string ctxPath = !System.IO.File.Exists(info.Path) && !string.IsNullOrEmpty(info.File) && System.IO.File.Exists(info.File)
+                ? info.File
+                : info.Path;
+            var ctx = new AssetImportContext(ctxPath);
             bool mutatedByPreprocess = false;
             int writeGenBefore = UnityEditor.ProjectImports.WriteGeneration;
             ScriptedImporter importer;
