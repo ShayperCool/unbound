@@ -869,6 +869,19 @@ namespace Unbound.Runtime
             return null;
         }
 
+        /// <summary>Optional script resolver installed by standalone/mobile hosts (e.g. Unbound.IosHost)
+        /// where game assemblies are statically linked via NativeAOT instead of loaded into a dynamic
+        /// AssemblyLoadContext.</summary>
+        internal static Func<string, long, Type> ResolveScriptOverride;
+
+        /// <summary>Registers a statically linked assembly with GameDomain so legacy GUID remapping
+        /// (such as UnityEngine.UI) and assembly lookups find it on standalone mobile hosts.</summary>
+        internal static void RegisterStandaloneAssembly(Assembly assembly)
+        {
+            if (assembly != null && !s_Assemblies.Contains(assembly))
+                s_Assemblies.Add(assembly);
+        }
+
         /// <summary>The class a serialized `m_Script` reference names.</summary>
         internal static Type ResolveScript(string guid, long fileId)
         {
@@ -876,6 +889,8 @@ namespace Unbound.Runtime
             if (fileId == 11500000 && s_ScriptsByGuid.TryGetValue(guid, out var type)) return type;
             if (s_PluginScripts.TryGetValue((guid.ToLowerInvariant(), fileId), out type)) return type;
             if (s_ScriptsByGuid.TryGetValue(guid, out type)) return type;
+            if (ResolveScriptOverride != null && ResolveScriptOverride(guid, fileId) is { } overridden)
+                return overridden;
             return ResolveLegacy(guid, fileId) ?? EngineScripts.Resolve(guid, fileId);
         }
 

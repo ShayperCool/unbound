@@ -231,7 +231,20 @@ namespace Unbound.IosHost
 
                 IosScriptRegistry.Initialize();
                 var scriptMap = new Dictionary<string, (string Assembly, string FullName, int ExecutionOrder)>(StringComparer.OrdinalIgnoreCase);
-                string firstSceneJson = LoadManifest(s_DataDir, scriptMap);
+                var pluginDllMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                string firstSceneJson = LoadManifest(s_DataDir, scriptMap, pluginDllMap);
+
+                IosRenderBridge.LoadAssetIndex(s_DataDir);
+                IosResourceLoader.Initialize(s_DataDir, scriptMap, pluginDllMap);
+                if (IosResourceLoader.Scenes.Count > 0)
+                {
+                    ProjectInfo.BuildScenes.Clear();
+                    for (int i = 0; i < IosResourceLoader.Scenes.Count; i++)
+                    {
+                        var sc = IosResourceLoader.Scenes[i];
+                        ProjectInfo.BuildScenes.Add((sc.Path, sc.Guid));
+                    }
+                }
 
                 Time.ResetForPlayMode();
                 PlayerLoopDriver.EnsureInitializedForStandalone();
@@ -241,7 +254,6 @@ namespace Unbound.IosHost
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.BeforeSplashScreen);
                 IosScriptRegistry.RunInitializers(RuntimeInitializeLoadType.BeforeSceneLoad);
 
-                IosRenderBridge.LoadAssetIndex(s_DataDir);
                 LoadInitialScene(s_DataDir, firstSceneJson, scriptMap);
 
                 Application.Internal_SetFocusState(true);
@@ -415,7 +427,8 @@ namespace Unbound.IosHost
 
         static string LoadManifest(
             string dataDir,
-            Dictionary<string, (string Assembly, string FullName, int ExecutionOrder)> scriptMap)
+            Dictionary<string, (string Assembly, string FullName, int ExecutionOrder)> scriptMap,
+            Dictionary<string, string> pluginDllMap)
         {
             string manifestPath = Path.Combine(dataDir, "unbound", "manifest.json");
             if (!File.Exists(manifestPath))
@@ -446,6 +459,19 @@ namespace Unbound.IosHost
                     int order = val.TryGetProperty("execution_order", out var o) && o.TryGetInt32(out var ov) ? ov : 0;
                     string fullName = string.IsNullOrEmpty(ns) ? cls : $"{ns}.{cls}";
                     scriptMap[guid] = (asm, fullName, order);
+                }
+            }
+
+            if (root.TryGetProperty("plugin_dll_guids", out var pdg) && pdg.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in pdg.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        string asmName = prop.Value.GetString() ?? "";
+                        if (!string.IsNullOrEmpty(asmName))
+                            pluginDllMap[prop.Name] = asmName;
+                    }
                 }
             }
 
@@ -484,6 +510,7 @@ namespace Unbound.IosHost
             try
             {
                 var asm = Assembly.Load(assemblyName);
+                GameDomain.RegisterStandaloneAssembly(asm);
                 const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
                 foreach (var type in asm.GetTypes())
                 {
@@ -511,6 +538,25 @@ namespace Unbound.IosHost
             string sceneRelPath,
             Dictionary<string, (string Assembly, string FullName, int ExecutionOrder)> scriptMap)
         {
+            // Prefer loading the full host-packed `.udoc` scene via SceneManagerInternal so
+            // Canvas/RectTransform/uGUI/TMP/prefabs/MonoBehaviour references load with full fidelity.
+            if (IosResourceLoader.Scenes.Count > 0)
+            {
+                var first = IosResourceLoader.Scenes[0];
+                try
+                {
+                    UnityEngine.SceneManagement.SceneManagerInternal.LoadPath(
+                        first.Path,
+                        playModeEntry: true,
+                        playModeInitializers: false);
+                    return;
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound iOS: packed .udoc scene load failed ({e.Message}); falling back to JSON scene descriptor.");
+                }
+            }
+
             string sceneName = "Main";
             string sceneFullPath = null;
             if (!string.IsNullOrEmpty(sceneRelPath))

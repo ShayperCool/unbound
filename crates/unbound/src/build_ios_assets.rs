@@ -110,17 +110,157 @@ pub struct IosAssetPackSummary {
     pub material_count: usize,
     pub sprite_count: usize,
     pub shader_count: usize,
+    pub resource_count: usize,
+    pub packed_doc_count: usize,
     pub has_metallib: bool,
     pub texture_raw_bytes: u64,
     pub texture_packed_bytes: u64,
+    /// All 32-hex GUIDs referenced transitively by enabled build scenes, `Resources/`, and
+    /// `ProjectSettings/` (used to preserve referenced scripts under NativeAOT trimming).
+    pub reachable_guids: BTreeSet<String>,
 }
 
-/// Computes the set of asset file paths under `Assets/` reachable from enabled build scenes in
-/// `EditorBuildSettings.asset`, `Resources/` folders (outside `Editor/`), and `ProjectSettings/`.
-/// Returns `None` if no enabled build scenes exist (e.g. scene-less test projects) so the caller
-/// packs all project assets.
-fn collect_reachable_asset_paths(project: &Project) -> Option<BTreeSet<PathBuf>> {
-    let enabled_scenes: Vec<PathBuf> = project
+/// One entry in `Data/unbound/resources.json`'s `Resources.Load*` lookup table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackedIosResourceEntry {
+    /// Path relative to the innermost `Resources/` directory, without file extension.
+    pub resource_path: String,
+    pub guid: String,
+    pub asset_path: String,
+    pub kind: String,
+}
+
+/// Metadata for any packed asset loadable offline by GUID on iOS (`AssetDatabaseRuntime`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackedIosAssetEntry {
+    pub guid: String,
+    pub path: String,
+    pub kind: String,
+    pub main_file_id: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub doc_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_path: String,
+}
+
+/// Packed scene entry in `Data/unbound/resources.json` for `SceneManager.LoadScene*` on iOS.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackedIosSceneEntry {
+    pub name: String,
+    pub path: String,
+    pub guid: String,
+    pub build_index: i32,
+    pub doc_path: String,
+}
+
+/// Offline `Resources.Load*` and GUID asset index written to `Data/unbound/resources.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PackedIosResourcesIndex {
+    pub resources: Vec<PackedIosResourceEntry>,
+    pub assets: BTreeMap<String, PackedIosAssetEntry>,
+    pub scenes: Vec<PackedIosSceneEntry>,
+}
+
+struct ReachableAssetWalk {
+    guid_to_path: BTreeMap<String, PathBuf>,
+    path_to_unity_rel: BTreeMap<PathBuf, String>,
+    reachable: Option<BTreeSet<PathBuf>>,
+    reachable_guids: BTreeSet<String>,
+}
+
+fn extract_resources_subpath(unity_rel_path: &str) -> Option<String> {
+    let norm = unity_rel_path.replace('\\', "/");
+    let segs: Vec<&str> = norm.split('/').collect();
+    let res_idx = segs
+        .iter()
+        .rposition(|s| s.eq_ignore_ascii_case("Resources"))?;
+    if res_idx + 1 >= segs.len() {
+        return None;
+    }
+    let tail = segs[res_idx + 1..].join("/");
+    let p = Path::new(&tail);
+    let stem = match p.extension() {
+        Some(_) => p.with_extension(""),
+        None => p.to_path_buf(),
+    };
+    let s = stem.to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_matches('/').to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn is_yaml_doc_asset_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "prefab"
+            | "asset"
+            | "mat"
+            | "controller"
+            | "overridecontroller"
+            | "anim"
+            | "playable"
+            | "spriteatlas"
+            | "spriteatlasv2"
+            | "fontsettings"
+            | "rendertexture"
+            | "mixer"
+            | "mask"
+            | "cubemap"
+            | "guiskin"
+            | "flare"
+            | "lighting"
+            | "terrainlayer"
+            | "physicmaterial"
+            | "physicsmaterial2d"
+    )
+}
+
+fn is_text_asset_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt" | "json" | "bytes" | "xml" | "csv" | "yaml" | "yml" | "html" | "htm" | "fnt" | "md"
+    )
+}
+
+fn is_font_asset_ext(ext: &str) -> bool {
+    matches!(ext, "ttf" | "otf")
+}
+
+fn is_audio_asset_ext(ext: &str) -> bool {
+    matches!(ext, "wav" | "mp3" | "ogg" | "aif" | "aiff")
+}
+
+fn scan_guid_references(bytes: &[u8], out: &mut Vec<String>) {
+    let needle = b"guid:";
+    let mut i = 0;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j - start == 32
+                && let Ok(s) = std::str::from_utf8(&bytes[start..j])
+            {
+                out.push(s.to_ascii_lowercase());
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Computes the GUID index across `Assets/` and resolved packages, plus the set of asset files
+/// reachable from enabled build scenes in `EditorBuildSettings.asset`, `Resources/` folders
+/// (outside `Editor/`/`Tests/`), and `ProjectSettings/`.
+fn collect_reachable_assets(project: &Project) -> ReachableAssetWalk {
+    let mut guid_to_path: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut path_to_unity_rel: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut seeds: Vec<PathBuf> = project
         .settings
         .build_scenes
         .iter()
@@ -128,55 +268,80 @@ fn collect_reachable_asset_paths(project: &Project) -> Option<BTreeSet<PathBuf>>
         .map(|s| project.root.join(&s.path))
         .filter(|p| p.is_file())
         .collect();
-    if enabled_scenes.is_empty() {
-        return None;
-    }
+    let has_enabled_scenes = !seeds.is_empty();
 
-    let assets_root = project.root.join("Assets");
-    if !assets_root.is_dir() {
-        return None;
-    }
-
-    // Index GUID -> asset file path from `.meta` files under `Assets/`.
-    let mut guid_to_path: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut seeds: Vec<PathBuf> = enabled_scenes;
-
-    for entry in WalkDir::new(&assets_root)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
+    let mut index_tree = |root: &Path, unity_prefix: &str, include_resources_as_seeds: bool| {
+        if !root.is_dir() {
+            return;
         }
-        let path = entry.path();
-        let Ok(rel) = path.strip_prefix(&project.root) else {
-            continue;
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str
-            .split('/')
-            .any(|seg| seg.eq_ignore_ascii_case("Editor"))
+        for entry in WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                if e.file_type().is_dir()
+                    && (name.starts_with('.')
+                        || name.ends_with('~')
+                        || name.eq_ignore_ascii_case("Editor")
+                        || name.eq_ignore_ascii_case("Tests")
+                        || name.eq_ignore_ascii_case("Test"))
+                {
+                    return false;
+                }
+                true
+            })
+            .filter_map(|e| e.ok())
         {
-            continue;
-        }
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
-        {
-            if let Ok(text) = fs::read_to_string(path)
-                && let Some(guid) = extract_meta_guid(&text)
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_tail = rel.to_string_lossy().replace('\\', "/");
+            let unity_rel = format!("{unity_prefix}/{rel_tail}");
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
             {
-                let asset_path = path.with_extension("");
-                if asset_path.is_file() {
-                    guid_to_path.insert(guid, asset_path);
+                if let Ok(text) = fs::read_to_string(path)
+                    && let Some(guid) = extract_meta_guid(&text)
+                {
+                    let asset_path = path.with_extension("");
+                    if asset_path.is_file() {
+                        let asset_rel = unity_rel
+                            .strip_suffix(".meta")
+                            .unwrap_or(&unity_rel)
+                            .to_string();
+                        guid_to_path.insert(guid, asset_path.clone());
+                        path_to_unity_rel.insert(asset_path, asset_rel);
+                    }
+                }
+            } else {
+                path_to_unity_rel
+                    .entry(path.to_path_buf())
+                    .or_insert_with(|| unity_rel.clone());
+                if include_resources_as_seeds
+                    && unity_rel
+                        .split('/')
+                        .any(|seg| seg.eq_ignore_ascii_case("Resources"))
+                {
+                    seeds.push(path.to_path_buf());
                 }
             }
-        } else if rel_str
-            .split('/')
-            .any(|seg| seg.eq_ignore_ascii_case("Resources"))
-        {
-            seeds.push(path.to_path_buf());
+        }
+    };
+
+    index_tree(&project.root.join("Assets"), "Assets", true);
+    let mut seen_pkg_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    for pkg in &project.packages {
+        if seen_pkg_roots.insert(pkg.root.clone()) {
+            let prefix = format!("Packages/{}", pkg.name);
+            index_tree(&pkg.root, &prefix, true);
         }
     }
 
@@ -195,7 +360,9 @@ fn collect_reachable_asset_paths(project: &Project) -> Option<BTreeSet<PathBuf>>
     }
 
     let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut reachable_guids: BTreeSet<String> = BTreeSet::new();
     let mut queue: Vec<PathBuf> = seeds;
+    let mut found_guids: Vec<String> = Vec::new();
     while let Some(path) = queue.pop() {
         if !visited.insert(path.clone()) {
             continue;
@@ -205,77 +372,51 @@ fn collect_reachable_asset_paths(project: &Project) -> Option<BTreeSet<PathBuf>>
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        let is_yaml_ref_container = matches!(
-            ext.as_str(),
-            "unity"
-                | "prefab"
-                | "mat"
-                | "asset"
-                | "controller"
-                | "overridecontroller"
-                | "anim"
-                | "playable"
-                | "spriteatlas"
-                | "spriteatlasv2"
-                | "fontsettings"
-                | "rendertexture"
-                | "mixer"
-                | "mask"
-                | "cubemap"
-                | "guiskin"
-                | "flare"
-                | "lighting"
-                | "terrainlayer"
-        );
-        if !is_yaml_ref_container {
+        if ext != "unity" && !is_yaml_doc_asset_ext(&ext) {
             continue;
         }
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
-        let needle = b"guid:";
-        let mut i = 0;
-        while i + needle.len() < bytes.len() {
-            if &bytes[i..i + needle.len()] == needle {
-                let mut j = i + needle.len();
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                let start = j;
-                while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
-                    j += 1;
-                }
-                if j - start == 32
-                    && let Ok(s) = std::str::from_utf8(&bytes[start..j])
-                {
-                    let guid = s.to_ascii_lowercase();
-                    if let Some(target) = guid_to_path.get(&guid)
-                        && !visited.contains(target)
-                    {
-                        queue.push(target.clone());
-                    }
-                }
-                i = j;
-            } else {
-                i += 1;
+        found_guids.clear();
+        scan_guid_references(&bytes, &mut found_guids);
+        for guid in &found_guids {
+            reachable_guids.insert(guid.clone());
+            if let Some(target) = guid_to_path.get(guid)
+                && !visited.contains(target)
+            {
+                queue.push(target.clone());
             }
         }
     }
 
-    // Only enforce reachability filter if at least one packable asset (texture/model/material)
-    // is reachable; otherwise fall back to packing all assets for synthetic/test projects.
-    let has_packable = visited.iter().any(|p| {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .is_some_and(|ext| {
-                unbound_assets::texture::EXTENSIONS.contains(&ext.as_str())
-                    || ext == "obj"
-                    || ext == "fbx"
-                    || ext == "mat"
-            })
-    });
-    has_packable.then_some(visited)
+    // Only enforce reachability filter if enabled scenes exist and at least one packable asset
+    // is reachable; otherwise fall back to packing all Assets/ files for synthetic test projects.
+    let reachable = if !has_enabled_scenes {
+        None
+    } else {
+        let has_packable = visited.iter().any(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .is_some_and(|ext| {
+                    unbound_assets::texture::EXTENSIONS.contains(&ext.as_str())
+                        || ext == "obj"
+                        || ext == "fbx"
+                        || ext == "mat"
+                        || ext == "prefab"
+                        || ext == "asset"
+                })
+        });
+        has_packable.then_some(visited)
+    };
+
+    ReachableAssetWalk {
+        guid_to_path,
+        path_to_unity_rel,
+        reachable,
+        reachable_guids,
+    }
 }
 
 fn extract_meta_guid(text: &str) -> Option<String> {
@@ -291,9 +432,10 @@ fn extract_meta_guid(text: &str) -> Option<String> {
     None
 }
 
-/// Scans the Unity project (`Assets/`) and packs textures (ASTC-compressed for iOS Metal),
-/// meshes (`.obj`/`.fbx`), materials (`.mat`), sprites, and precompiled WGSL/MSL shaders into
-/// `Data/unbound/assets/` and `Data/unbound/shaders/`.
+/// Scans the Unity project (`Assets/` and resolved `Packages/`) and packs textures
+/// (ASTC-compressed for iOS Metal), meshes (`.obj`/`.fbx`), materials (`.mat`), sprites,
+/// reachable `Resources/**` prefabs/ScriptableObjects/TextAssets/Fonts/AudioClips, binary scene
+/// `.udoc` descriptors, and precompiled WGSL/MSL shaders into `Data/unbound/`.
 pub fn pack_ios_assets_and_shaders(
     project: &Project,
     unbound_data_dir: &Path,
@@ -302,81 +444,255 @@ pub fn pack_ios_assets_and_shaders(
     let assets_out = unbound_data_dir.join("assets");
     let tex_out = assets_out.join("textures");
     let mesh_out = assets_out.join("meshes");
+    let docs_out = unbound_data_dir.join("docs");
+    let raw_out = unbound_data_dir.join("raw");
+    let fonts_out = unbound_data_dir.join("fonts");
+    let audio_out = unbound_data_dir.join("audio");
+    let scenes_out = unbound_data_dir.join("scenes");
     let shaders_out = unbound_data_dir.join("shaders");
     fs::create_dir_all(&tex_out)?;
     fs::create_dir_all(&mesh_out)?;
+    fs::create_dir_all(&docs_out)?;
+    fs::create_dir_all(&raw_out)?;
+    fs::create_dir_all(&fonts_out)?;
+    fs::create_dir_all(&audio_out)?;
+    fs::create_dir_all(&scenes_out)?;
     fs::create_dir_all(&shaders_out)?;
 
     let mut index = PackedIosAssetIndex::default();
+    let mut res_index = PackedIosResourcesIndex::default();
     let mut summary = IosAssetPackSummary::default();
-    let reachable = collect_reachable_asset_paths(project);
+    let walk = collect_reachable_assets(project);
+    summary.reachable_guids = walk.reachable_guids;
 
-    let assets_root = project.root.join("Assets");
-    if assets_root.is_dir() {
-        let mut files: Vec<PathBuf> = WalkDir::new(&assets_root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.into_path())
-            .collect();
-        files.sort();
+    let guid_map = walk.guid_to_path;
+    let doc_loader = unbound_scene::DocumentLoader::new(|g: unbound_yaml::Guid| {
+        guid_map.get(&g.to_string()).cloned()
+    });
 
-        for path in &files {
-            if let Some(ref allow) = reachable
-                && !allow.contains(path)
-            {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(&project.root) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if rel_str
+    // Collect candidate files in deterministic order: all reachable files (across Assets/ and
+    // Packages/) or all non-Editor files under Assets/ when no build scenes are configured.
+    let mut files: Vec<PathBuf> = if let Some(ref allow) = walk.reachable {
+        allow
+            .iter()
+            .filter(|p| p.is_file() && !p.starts_with(project.root.join("ProjectSettings")))
+            .cloned()
+            .collect()
+    } else {
+        let assets_root = project.root.join("Assets");
+        if assets_root.is_dir() {
+            WalkDir::new(&assets_root)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+                .map(|e| e.into_path())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    files.sort();
+    files.dedup();
+
+    for path in &files {
+        let rel_str = walk
+            .path_to_unity_rel
+            .get(path)
+            .cloned()
+            .or_else(|| {
+                path.strip_prefix(&project.root)
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+            })
+            .unwrap_or_default();
+        if rel_str.is_empty()
+            || rel_str
                 .split('/')
-                .any(|seg| seg.eq_ignore_ascii_case("Editor"))
-            {
-                continue;
-            }
-            let Some(ext) = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-            else {
-                continue;
-            };
+                .any(|seg| seg.eq_ignore_ascii_case("Editor") || seg.eq_ignore_ascii_case("Tests"))
+        {
+            continue;
+        }
+        let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if ext == "meta" || ext == "cs" || ext == "unity" || ext == "dll" {
+            continue;
+        }
 
-            let (guid, meta_val) = read_asset_guid_and_meta(path, &rel_str);
-            if unbound_assets::texture::EXTENSIONS.contains(&ext.as_str()) {
-                if let Err(err) =
-                    pack_single_texture(path, &guid, &meta_val, &tex_out, &mut index, &mut summary)
+        let (guid, meta_val) = read_asset_guid_and_meta(path, &rel_str);
+        let main_file_id = meta_val
+            .get("mainObjectFileID")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let resource_path = extract_resources_subpath(&rel_str);
+        let mut packed_kind: Option<&'static str> = None;
+        let mut doc_rel = String::new();
+        let mut raw_rel = String::new();
+
+        if unbound_assets::texture::EXTENSIONS.contains(&ext.as_str()) {
+            if let Err(err) =
+                pack_single_texture(path, &guid, &meta_val, &tex_out, &mut index, &mut summary)
+            {
+                tracing::warn!("skipping iOS texture {}: {err:#}", rel_str);
+            } else {
+                packed_kind = Some("texture");
+            }
+        } else if ext == "obj" || ext == "fbx" {
+            if let Err(err) = pack_single_model(
+                path,
+                &guid,
+                &meta_val,
+                &project.version,
+                &mesh_out,
+                &mut index,
+                &mut summary,
+            ) {
+                tracing::warn!("skipping iOS model {}: {err:#}", rel_str);
+            } else {
+                packed_kind = Some("model");
+            }
+        } else if ext == "mat" {
+            if let Ok(mat) = parse_unity_material(path) {
+                index.materials.insert(guid.clone(), mat);
+                summary.material_count += 1;
+            }
+            if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
+                && !docs.is_empty()
+            {
+                let bin = unbound_scene::encode_documents(&docs);
+                let out_file = docs_out.join(format!("{guid}.udoc"));
+                fs::write(&out_file, bin)?;
+                doc_rel = format!("docs/{guid}.udoc");
+                summary.packed_doc_count += 1;
+                packed_kind = Some("yaml");
+            }
+        } else if ext == "prefab" {
+            if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
+                && !docs.is_empty()
+            {
+                let bin = unbound_scene::encode_documents(&docs);
+                let out_file = docs_out.join(format!("{guid}.udoc"));
+                fs::write(&out_file, bin)?;
+                doc_rel = format!("docs/{guid}.udoc");
+                summary.packed_doc_count += 1;
+                packed_kind = Some("prefab");
+            }
+        } else if is_yaml_doc_asset_ext(&ext) {
+            if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
+                && !docs.is_empty()
+            {
+                let bin = unbound_scene::encode_documents(&docs);
+                let out_file = docs_out.join(format!("{guid}.udoc"));
+                fs::write(&out_file, bin)?;
+                doc_rel = format!("docs/{guid}.udoc");
+                summary.packed_doc_count += 1;
+                packed_kind = Some("yaml");
+            }
+        } else if is_text_asset_ext(&ext) {
+            if let Ok(bytes) = fs::read(path) {
+                let out_file = raw_out.join(format!("{guid}.bin"));
+                fs::write(&out_file, bytes)?;
+                raw_rel = format!("raw/{guid}.bin");
+                packed_kind = Some("text");
+            }
+        } else if is_font_asset_ext(&ext) {
+            if let Ok(bytes) = fs::read(path) {
+                let out_file = fonts_out.join(format!("{guid}.{ext}"));
+                fs::write(&out_file, bytes)?;
+                raw_rel = format!("fonts/{guid}.{ext}");
+                packed_kind = Some("font");
+            }
+        } else if is_audio_asset_ext(&ext) {
+            if let Ok(meta) = fs::metadata(path) {
+                if (resource_path.is_some() || meta.len() <= 512 * 1024)
+                    && let Ok(bytes) = fs::read(path)
                 {
-                    tracing::warn!("skipping iOS texture {}: {err:#}", rel_str);
+                    let out_file = audio_out.join(format!("{guid}.{ext}"));
+                    fs::write(&out_file, bytes)?;
+                    raw_rel = format!("audio/{guid}.{ext}");
                 }
-            } else if ext == "obj" || ext == "fbx" {
-                if let Err(err) = pack_single_model(
-                    path,
-                    &guid,
-                    &meta_val,
-                    &project.version,
-                    &mesh_out,
-                    &mut index,
-                    &mut summary,
-                ) {
-                    tracing::warn!("skipping iOS model {}: {err:#}", rel_str);
-                }
-            } else if ext == "mat" {
-                if let Ok(mat) = parse_unity_material(path) {
-                    index.materials.insert(guid, mat);
-                    summary.material_count += 1;
-                }
+                packed_kind = Some("audio");
+            }
+        }
+
+        if let Some(kind) = packed_kind {
+            res_index.assets.insert(
+                guid.clone(),
+                PackedIosAssetEntry {
+                    guid: guid.clone(),
+                    path: rel_str.clone(),
+                    kind: kind.to_string(),
+                    main_file_id,
+                    doc_path: doc_rel,
+                    raw_path: raw_rel,
+                },
+            );
+            if let Some(res_path) = resource_path {
+                res_index.resources.push(PackedIosResourceEntry {
+                    resource_path: res_path,
+                    guid,
+                    asset_path: rel_str,
+                    kind: kind.to_string(),
+                });
+                summary.resource_count += 1;
             }
         }
     }
 
-    // Write asset index JSON.
+    // Pack enabled build scenes into compact `YBinary` `.udoc` files so `Unbound.IosHost` and
+    // `SceneManager.LoadScene*` instantiate scenes with full prefab/UI/serialized-field fidelity.
+    for (idx, scene) in project
+        .settings
+        .build_scenes
+        .iter()
+        .filter(|s| s.enabled)
+        .enumerate()
+    {
+        let src = project.root.join(&scene.path);
+        if !src.is_file() {
+            continue;
+        }
+        if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, &src)
+            && !docs.is_empty()
+        {
+            let bin = unbound_scene::encode_documents(&docs);
+            let rel_doc = format!("scenes/{idx}.udoc");
+            fs::write(unbound_data_dir.join(&rel_doc), bin)?;
+            let name = src
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Scene")
+                .to_string();
+            let (guid, _) = read_asset_guid_and_meta(&src, &scene.path);
+            res_index.scenes.push(PackedIosSceneEntry {
+                name,
+                path: scene.path.replace('\\', "/"),
+                guid,
+                build_index: idx as i32,
+                doc_path: rel_doc,
+            });
+            summary.packed_doc_count += 1;
+        }
+    }
+
+    res_index.resources.sort_by(|a, b| {
+        a.resource_path
+            .cmp(&b.resource_path)
+            .then(a.asset_path.cmp(&b.asset_path))
+    });
+
+    // Write asset index JSON and offline Resources/AssetDatabase index JSON.
     fs::write(
         assets_out.join("index.json"),
         serde_json::to_string_pretty(&index)?,
+    )?;
+    fs::write(
+        unbound_data_dir.join("resources.json"),
+        serde_json::to_string_pretty(&res_index)?,
     )?;
 
     // Pack precompiled WGSL/MSL shaders on the host.
@@ -385,6 +701,22 @@ pub fn pack_ios_assets_and_shaders(
     summary.has_metallib = shader_pack.metallib_path.is_some();
 
     Ok(summary)
+}
+
+fn load_or_parse_yaml_docs<F>(
+    loader: &unbound_scene::DocumentLoader<F>,
+    path: &Path,
+) -> Result<Vec<unbound_yaml::Document>>
+where
+    F: Fn(unbound_yaml::Guid) -> Option<PathBuf> + Send + Sync,
+{
+    if let Ok(docs) = loader.load(path)
+        && !docs.is_empty()
+    {
+        return Ok(docs);
+    }
+    let text = fs::read_to_string(path)?;
+    Ok(unbound_yaml::parse_documents(&text)?)
 }
 
 fn read_asset_guid_and_meta(path: &Path, rel_str: &str) -> (String, unbound_yaml::Value) {

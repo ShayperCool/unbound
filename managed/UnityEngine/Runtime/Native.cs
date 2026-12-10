@@ -133,9 +133,19 @@ namespace Unbound.Runtime
             if (buffer.Data != null && fn != null) fn(buffer);
         }
 
+        /// <summary>Optional offline YDocument loader installed by standalone/mobile hosts to read
+        /// host-packed `.udoc` binary documents without a desktop native bridge.</summary>
+        internal static Func<string, System.Collections.Generic.List<YDocument>> DocumentLoaderOverride;
+
         /// <summary>The resolved documents of a file (`Assets/...` path or 32-hex guid).</summary>
         internal static System.Collections.Generic.List<YDocument> LoadDocuments(string pathOrGuid)
         {
+            var loader = DocumentLoaderOverride;
+            if (loader != null)
+            {
+                var docs = loader(pathOrGuid);
+                if (docs != null) return docs;
+            }
             var fn = s_Api.LoadDocuments;
             if (!s_Ready || fn == null) throw new InvalidOperationException("the native side is not connected");
             var key = Encoding.UTF8.GetBytes(pathOrGuid);
