@@ -44,8 +44,17 @@ namespace Unbound.Runtime
             return tex;
         }
 
+        /// <summary>Optional offline texture resolver for standalone players (such as iOS
+        /// NativeAOT) where no desktop Editor host is connected.</summary>
+        internal static Func<string, long, string, Texture2D> TextureOverride;
+
         internal static Texture2D LoadTexture(string guid, long fileId, string name)
         {
+            if (TextureOverride != null)
+            {
+                var overridden = TextureOverride(guid, fileId, name);
+                if (overridden != null) return overridden;
+            }
             if (ProjectInfo.IsAndroidPlayer) return AndroidWhiteTexture(name);
             var identity = Identity("Texture2D", guid, fileId, name);
             if (!Native.IsReady)
@@ -260,8 +269,17 @@ namespace Unbound.Runtime
         /// texture (the record's reference, shared with every other reference to it), rect,
         /// pivot, pixels per unit, border, mesh, texture rect and physics shapes. Null, with an
         /// error naming it, when the record cannot be read or is not supported.</summary>
+        /// <summary>Optional offline sprite resolver for standalone players (such as iOS
+        /// NativeAOT) where no desktop Editor host is connected.</summary>
+        internal static Func<string, long, string, Sprite> SpriteOverride;
+
         internal static Sprite LoadSprite(string guid, long fileId, string name)
         {
+            if (SpriteOverride != null)
+            {
+                var overridden = SpriteOverride(guid, fileId, name);
+                if (overridden != null) return overridden;
+            }
             if (ProjectInfo.IsAndroidPlayer)
             {
                 var tex = AndroidWhiteTexture("UISprite");

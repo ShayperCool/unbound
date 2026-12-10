@@ -69,7 +69,9 @@ cc = { version = "1", features = ["parallel"] }
 [features]
 default = ["full"]
 bundle = []
+fsb5 = []
 full = [
+    "fsb5",
     "dep:blake3",
     "dep:unbound-source-identity",
     "dep:tracing",

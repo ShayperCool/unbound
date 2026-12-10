@@ -171,7 +171,7 @@ namespace Unbound.Runtime
         {
             info = default;
             var fn = Native.Api.AudioImportClip;
-            if (!Native.IsReady || fn == null) return false;
+            if (!Native.HasAudio || fn == null) return false;
             var bytes = Encoding.UTF8.GetBytes(guid);
             fixed (byte* p = bytes)
             fixed (AudioClipInfo* i = &info)
@@ -180,7 +180,7 @@ namespace Unbound.Runtime
 
         internal override bool LoadClipData(ulong handle)
         {
-            if (handle == 0 || !Native.IsReady) return false;
+            if (handle == 0 || !Native.HasAudio) return false;
             try
             {
                 var json = Native.Call("audio-load-clip", "{\"handle\":" + handle + "}");
@@ -196,7 +196,7 @@ namespace Unbound.Runtime
 
         internal override bool UnloadClipData(ulong handle)
         {
-            if (handle == 0 || !Native.IsReady) return false;
+            if (handle == 0 || !Native.HasAudio) return false;
             try
             {
                 var json = Native.Call("audio-unload-clip", "{\"handle\":" + handle + "}");
@@ -214,7 +214,7 @@ namespace Unbound.Runtime
         {
             info = default;
             var fn = Native.Api.AudioDecodeClip;
-            if (!Native.IsReady || fn == null) return false;
+            if (!Native.HasAudio || fn == null) return false;
             fixed (byte* p = data)
             fixed (AudioClipInfo* i = &info)
                 return fn(handle, p, data.Length, audioType, headerOnly ? 1 : 0, i) == 0;
@@ -223,13 +223,13 @@ namespace Unbound.Runtime
         internal override void CreateClip(ulong handle, int frames, int channels, int frequency, bool stream)
         {
             var fn = Native.Api.AudioCreateClip;
-            if (Native.IsReady && fn != null) fn(handle, frames, channels, frequency, stream ? 1 : 0);
+            if (Native.HasAudio && fn != null) fn(handle, frames, channels, frequency, stream ? 1 : 0);
         }
 
         internal override bool ClipData(ulong handle, int offsetFrames, Span<float> data, bool write)
         {
             var fn = Native.Api.AudioClipData;
-            if (!Native.IsReady || fn == null) return false;
+            if (!Native.HasAudio || fn == null) return false;
             fixed (float* p = data)
                 return fn(handle, offsetFrames, p, data.Length, write ? 1 : 0) != 0;
         }
@@ -237,13 +237,13 @@ namespace Unbound.Runtime
         internal override void ReleaseClip(ulong handle)
         {
             var fn = Native.Api.AudioReleaseClip;
-            if (handle != 0 && Native.IsReady && fn != null) fn(handle);
+            if (handle != 0 && Native.HasAudio && fn != null) fn(handle);
         }
 
         internal override void UpdateSource(ulong handle, ref AudioSourcePacket packet)
         {
             var fn = Native.Api.AudioUpdateSource;
-            if (!Native.IsReady || fn == null) return;
+            if (!Native.HasAudio || fn == null) return;
             int result;
             fixed (AudioSourcePacket* p = &packet) result = fn(handle, p);
             if (result < 0) Debug.LogError(MultichannelUnsupportedMessage);
@@ -252,7 +252,7 @@ namespace Unbound.Runtime
         internal override bool Command(ulong handle, in AudioSourceCommand command)
         {
             var fn = Native.Api.AudioSourceCommand;
-            if (!Native.IsReady || fn == null) return false;
+            if (!Native.HasAudio || fn == null) return false;
             var c = command;
             int result = fn(handle, &c);
             if (result < 0) throw new NotSupportedException(MultichannelUnsupportedMessage);
@@ -262,7 +262,7 @@ namespace Unbound.Runtime
         internal override AudioSourceState State(ulong handle)
         {
             var fn = Native.Api.AudioSourceState;
-            if (!Native.IsReady || fn == null) return default;
+            if (!Native.HasAudio || fn == null) return default;
             AudioSourceState state;
             fn(handle, &state);
             return state;
@@ -271,13 +271,13 @@ namespace Unbound.Runtime
         internal override void ReleaseSource(ulong handle)
         {
             var fn = Native.Api.AudioReleaseSource;
-            if (handle != 0 && Native.IsReady && fn != null) fn(handle);
+            if (handle != 0 && Native.HasAudio && fn != null) fn(handle);
         }
 
         internal override void UpdateGroup(ulong handle, float gain, float pitch)
         {
             var fn = Native.Api.AudioUpdateGroup;
-            if (Native.IsReady && fn != null) fn(handle, gain, pitch);
+            if (Native.HasAudio && fn != null) fn(handle, gain, pitch);
         }
 
         internal override void UpdateGroup(UnityEngine.Audio.AudioMixerGroup group)
@@ -290,7 +290,7 @@ namespace Unbound.Runtime
         internal override AudioStatus Frame(in AudioFramePacket frame)
         {
             var fn = Native.Api.AudioFrame;
-            if (!Native.IsReady || fn == null) return default;
+            if (!Native.HasAudio || fn == null) return default;
             var f = frame;
             AudioStatus status;
             fn(&f, &status);
@@ -302,20 +302,20 @@ namespace Unbound.Runtime
             get
             {
                 var fn = Native.Api.AudioDspTime;
-                return Native.IsReady && fn != null ? fn() : 0.0;
+                return Native.HasAudio && fn != null ? fn() : 0.0;
             }
         }
 
         internal override void AdvanceClock(double realDelta)
         {
             var fn = Native.Api.AudioAdvance;
-            if (Native.IsReady && fn != null) fn(realDelta);
+            if (Native.HasAudio && fn != null) fn(realDelta);
         }
 
         internal override bool OutputData(ulong handle, int channel, Span<float> data, int window)
         {
             var fn = Native.Api.AudioOutputData;
-            if (!Native.IsReady || fn == null) return false;
+            if (!Native.HasAudio || fn == null) return false;
             fixed (float* p = data)
                 return fn(handle, channel, p, data.Length, window) != 0;
         }
@@ -359,7 +359,7 @@ namespace Unbound.Runtime
         internal override void InstallCallback()
         {
             var fn = Native.Api.AudioSetCallback;
-            if (Native.IsReady && fn != null) fn((delegate* unmanaged<int, ulong, float*, int, int, long, void>)&AudioFilters.Invoke);
+            if (Native.HasAudio && fn != null) fn((delegate* unmanaged<int, ulong, float*, int, int, long, void>)&AudioFilters.Invoke);
         }
 
         internal override bool SupportsGlobalListener => true;
