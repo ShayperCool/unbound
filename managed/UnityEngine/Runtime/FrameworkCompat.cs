@@ -489,7 +489,16 @@ namespace Unbound
             var file = Unbound.Runtime.GameDomain.ShownFile(assembly);
             if (file == null && !assembly.IsDynamic && string.IsNullOrEmpty(assembly.Location))
                 file = Unbound.Runtime.GameDomain.LoadedFile(assembly);
-            return file == null ? assembly.CodeBase : "file://" + file;
+            if (file != null) return "file://" + file;
+            try
+            {
+                return assembly.CodeBase;
+            }
+            catch (NotSupportedException)
+            {
+                string fallback = System.IO.Path.Combine(AppContext.BaseDirectory ?? "/", (assembly.GetName().Name ?? "app") + ".dll");
+                return "file://" + fallback;
+            }
         }
 
         public static string get_EscapedCodeBase(Assembly assembly)
@@ -498,7 +507,16 @@ namespace Unbound
             var file = Unbound.Runtime.GameDomain.ShownFile(assembly);
             if (file == null && !assembly.IsDynamic && string.IsNullOrEmpty(assembly.Location))
                 file = Unbound.Runtime.GameDomain.LoadedFile(assembly);
-            return file == null ? assembly.EscapedCodeBase : new Uri(System.IO.Path.GetFullPath(file)).AbsoluteUri;
+            if (file != null) return new Uri(System.IO.Path.GetFullPath(file)).AbsoluteUri;
+            try
+            {
+                return assembly.EscapedCodeBase;
+            }
+            catch (NotSupportedException)
+            {
+                string fallback = System.IO.Path.Combine(AppContext.BaseDirectory ?? "/", (assembly.GetName().Name ?? "app") + ".dll");
+                return new Uri(System.IO.Path.GetFullPath(fallback)).AbsoluteUri;
+            }
         }
 #pragma warning restore SYSLIB0012
 

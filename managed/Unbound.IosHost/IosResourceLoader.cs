@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Unbound.Runtime;
 using UnityEngine;
@@ -45,10 +47,34 @@ namespace Unbound.IosHost
     internal static unsafe class IosResourceLoader
     {
         static string s_DataDir = "";
+
+        [DllImport("__Internal")]
+        static extern int unbound_ios_native_call(
+            byte* methodUtf8,
+            int methodLen,
+            byte* requestUtf8,
+            int requestLen,
+            byte** outPtr,
+            int* outLen);
+
+        [DllImport("__Internal")]
+        static extern int unbound_ios_bundle_load_documents(
+            byte* keyUtf8,
+            int keyLen,
+            byte** outPtr,
+            int* outLen);
+
+        [DllImport("__Internal")]
+        static extern void unbound_ios_free_rust_buffer(byte* ptr, int len);
         static readonly List<PackedResourceEntry> s_Resources = new();
         static readonly Dictionary<string, PackedAssetEntry> s_AssetsByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, PackedSceneEntry> s_ScenesByPath = new(StringComparer.OrdinalIgnoreCase);
         static readonly List<PackedSceneEntry> s_Scenes = new();
+        static readonly List<(string Guid, long FileId)> s_PreloadedAssets = new();
+        static readonly List<Object> s_PreloadedObjects = new();
+        static readonly HashSet<string> s_ProjectShaderNames = new(StringComparer.Ordinal);
+        static readonly Dictionary<string, string> s_ShaderNameByGuid = new(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, Shader> s_ProjectShaders = new(StringComparer.Ordinal);
         static Dictionary<string, (string Assembly, string FullName, int ExecutionOrder)> s_ScriptMap = new(StringComparer.OrdinalIgnoreCase);
         static Dictionary<string, string> s_PluginDllByGuid = new(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, Dictionary<long, Type>> s_PluginScriptCache = new(StringComparer.OrdinalIgnoreCase);
@@ -65,6 +91,12 @@ namespace Unbound.IosHost
             s_AssetsByGuid.Clear();
             s_ScenesByPath.Clear();
             s_Scenes.Clear();
+            s_PreloadedAssets.Clear();
+            s_PreloadedObjects.Clear();
+            s_ProjectShaderNames.Clear();
+            s_ShaderNameByGuid.Clear();
+            s_ProjectShaders.Clear();
+            s_BuiltinMaterials.Clear();
             s_PluginScriptCache.Clear();
             s_ScriptMap = scriptMap ?? new Dictionary<string, (string, string, int)>(StringComparer.OrdinalIgnoreCase);
             s_PluginDllByGuid = pluginDllByGuid ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -75,17 +107,135 @@ namespace Unbound.IosHost
             // never attempt to invoke the desktop native bridge.
             Resources.PackedFinder = FindPackedResources;
             AssetDatabaseRuntime.InfoOverride = LookupAssetInfo;
+            Native.CallOverride = HandleIosNativeCall;
             Native.DocumentLoaderOverride = LoadPackedDocuments;
             GameDomain.ResolveScriptOverride = ResolvePackedScript;
 
+            AssetImporters.EnsureRegistered();
             AssetDatabaseRuntime.Importers["texture"] = ImportPackedTexture;
             AssetDatabaseRuntime.Importers["text"] = ImportPackedText;
             AssetDatabaseRuntime.Importers["font"] = ImportPackedFont;
             AssetDatabaseRuntime.Importers["audio"] = ImportPackedAudio;
             AssetDatabaseRuntime.Importers["model"] = ImportPackedModel;
+            AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
+
+            // Seed standard Unity built-in extra shader IDs (`0000000000000000f000000000000000`).
+            static void SeedExtraShader(long fid, string shName)
+            {
+                BuiltinShaders.ExtraNames[fid] = shName;
+                BuiltinObjects.ExtraClasses[fid] = 48;
+            }
+            SeedExtraShader(46, "Standard");
+            SeedExtraShader(200, "Particles/Standard Unlit");
+            SeedExtraShader(201, "Particles/Standard Surface");
+            SeedExtraShader(10750, "Unlit/Texture");
+            SeedExtraShader(10751, "Unlit/Transparent");
+            SeedExtraShader(10752, "Unlit/Transparent Cutout");
+            SeedExtraShader(10753, "Sprites/Default");
+            SeedExtraShader(10755, "Sprites/Mask");
+            SeedExtraShader(10770, "UI/Default");
+            SeedExtraShader(10771, "UI/DefaultETC1");
+            SeedExtraShader(10782, "UI/Default Font");
+
+            // Seed standard Unity built-in resource paths and IDs for Resources.GetBuiltinResource<T>().
+            BuiltinResources.DefaultPaths[("LegacyRuntime.ttf", 128)] = 10102;
+            BuiltinShaders.DefaultNames[10102] = "LegacyRuntime";
+            BuiltinObjects.DefaultClasses[10102] = 128;
+            BuiltinResources.DefaultPaths[("Cube.fbx", 43)] = 10202;
+            BuiltinShaders.DefaultNames[10202] = "Cube";
+            BuiltinObjects.DefaultClasses[10202] = 43;
+            BuiltinResources.DefaultPaths[("Cylinder.fbx", 43)] = 10206;
+            BuiltinShaders.DefaultNames[10206] = "Cylinder";
+            BuiltinObjects.DefaultClasses[10206] = 43;
+            BuiltinResources.DefaultPaths[("New-Sphere.fbx", 43)] = 10207;
+            BuiltinResources.DefaultPaths[("Sphere.fbx", 43)] = 10207;
+            BuiltinShaders.DefaultNames[10207] = "Sphere";
+            BuiltinObjects.DefaultClasses[10207] = 43;
+            BuiltinResources.DefaultPaths[("New-Capsule.fbx", 43)] = 10208;
+            BuiltinShaders.DefaultNames[10208] = "Capsule";
+            BuiltinObjects.DefaultClasses[10208] = 43;
+            BuiltinResources.DefaultPaths[("Plane.fbx", 43)] = 10209;
+            BuiltinShaders.DefaultNames[10209] = "Plane";
+            BuiltinObjects.DefaultClasses[10209] = 43;
+            BuiltinResources.DefaultPaths[("Quad.fbx", 43)] = 10210;
+            BuiltinShaders.DefaultNames[10210] = "Quad";
+            BuiltinObjects.DefaultClasses[10210] = 43;
+
+            // Provide offline built-in materials (`Sprites-Default`, `Default-Material`, etc.) and
+            // project shader lookup (`UI/Additive`, `TextMeshPro/*`, `Spine/*`, custom shaders)
+            // without requiring a desktop Editor host.
+            BuiltinSpriteData.MaterialOverride = ResolveBuiltinMaterial;
+            ProjectShaders.FindOverride = ResolveProjectShader;
+
+            // Seed standard Unity default InputManager axes so uGUI StandaloneInputModule does not
+            // throw on `Submit`/`Cancel`/`Horizontal`/`Vertical` when InputManager.asset is absent.
+            Input.ConfigureAxes(new[]
+            {
+                new Input.InputAxis { Name = "Horizontal", Negative = "left", Positive = "right", AltNegative = "a", AltPositive = "d", Gravity = 3f, Dead = 0.001f, Sensitivity = 3f, Snap = true, Type = 0 },
+                new Input.InputAxis { Name = "Vertical", Negative = "down", Positive = "up", AltNegative = "s", AltPositive = "w", Gravity = 3f, Dead = 0.001f, Sensitivity = 3f, Snap = true, Type = 0 },
+                new Input.InputAxis { Name = "Fire1", Positive = "left ctrl", AltPositive = "mouse 0", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
+                new Input.InputAxis { Name = "Fire2", Positive = "left alt", AltPositive = "mouse 1", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
+                new Input.InputAxis { Name = "Fire3", Positive = "left shift", AltPositive = "mouse 2", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
+                new Input.InputAxis { Name = "Jump", Positive = "space", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
+                new Input.InputAxis { Name = "Mouse X", Sensitivity = 0.1f, Type = 1, Axis = 0 },
+                new Input.InputAxis { Name = "Mouse Y", Sensitivity = 0.1f, Type = 1, Axis = 1 },
+                new Input.InputAxis { Name = "Mouse ScrollWheel", Sensitivity = 0.1f, Type = 1, Axis = 2 },
+                new Input.InputAxis { Name = "Submit", Positive = "return", AltPositive = "joystick button 0", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
+                new Input.InputAxis { Name = "Cancel", Positive = "escape", AltPositive = "joystick button 1", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
+            });
 
             // Ensure ProjectInfo.Features enables legacy UnityEngine.UI GUID remapping.
             ProjectInfo.Features.Add("ImplicitUguiReferences");
+        }
+
+        static Shader ResolveProjectShader(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            if (s_ProjectShaders.TryGetValue(name, out var cached) && cached != null)
+                return cached;
+            bool known = s_ProjectShaderNames.Contains(name)
+                || name.StartsWith("UI/", StringComparison.Ordinal)
+                || name.StartsWith("TextMeshPro/", StringComparison.Ordinal)
+                || name.StartsWith("Spine/", StringComparison.Ordinal)
+                || name.StartsWith("Particles/", StringComparison.Ordinal)
+                || name.StartsWith("Sprites/", StringComparison.Ordinal)
+                || name.StartsWith("Hidden/", StringComparison.Ordinal)
+                || name.StartsWith("Unlit/", StringComparison.Ordinal)
+                || name.StartsWith("Mobile/", StringComparison.Ordinal)
+                || name.StartsWith("Legacy Shaders/", StringComparison.Ordinal)
+                || name.StartsWith("Custom/", StringComparison.Ordinal)
+                || name.StartsWith("CustomShaders/", StringComparison.Ordinal)
+                || name == "Standard";
+            if (!known) return null;
+            var shader = Shader.Create(name, BuiltinShaders.DefaultQueue(name));
+            shader.IsPersistentAsset = true;
+            s_ProjectShaders[name] = shader;
+            return shader;
+        }
+
+        static readonly Dictionary<(string Guid, long FileId), Material> s_BuiltinMaterials = new();
+
+        static Material ResolveBuiltinMaterial(string guid, long fileId, string name)
+        {
+            var key = (guid ?? "", fileId);
+            if (s_BuiltinMaterials.TryGetValue(key, out var cached) && cached != null)
+                return cached;
+            string shaderName = name switch
+            {
+                "Sprites-Default" => "Sprites/Default",
+                "Sprites-Mask" => "Sprites/Mask",
+                "Default-Line" => "Sprites/Default",
+                "Default-Particle" or "Default-ParticleSystem" => "Particles/Standard Unlit",
+                "Default-Diffuse" => "Legacy Shaders/Diffuse",
+                "Default-UI-Material" => "UI/Default",
+                _ => fileId == 10754 ? "Sprites/Default" : "Standard",
+            };
+            var shader = Shader.Find(shaderName) ?? Shader.Find("Sprites/Default") ?? Shader.Find("Standard");
+            var mat = shader != null ? new Material(shader) : new Material();
+            mat.name = string.IsNullOrEmpty(name) ? $"Builtin-{fileId}" : name;
+            mat.SetColor("_Color", Color.white);
+            s_BuiltinMaterials[key] = mat;
+            return mat;
         }
 
         static void LoadResourcesIndex(string dataDir)
@@ -161,10 +311,63 @@ namespace Unbound.IosHost
                         }
                     }
                 }
+                if (root.TryGetProperty("preloaded_assets", out var preArr) && preArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in preArr.EnumerateArray())
+                    {
+                        string guid = el.TryGetProperty("guid", out var g) ? g.GetString() ?? "" : "";
+                        long fileId = el.TryGetProperty("file_id", out var f) && f.TryGetInt64(out var fv) ? fv : 0;
+                        if (!string.IsNullOrEmpty(guid) && fileId != 0)
+                            s_PreloadedAssets.Add((guid, fileId));
+                    }
+                }
+                if (root.TryGetProperty("shader_names", out var shaderArr) && shaderArr.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in shaderArr.EnumerateArray())
+                    {
+                        string sn = el.GetString() ?? "";
+                        if (!string.IsNullOrEmpty(sn))
+                            s_ProjectShaderNames.Add(sn);
+                    }
+                }
+                if (root.TryGetProperty("shader_guids", out var shaderGuidObj) && shaderGuidObj.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in shaderGuidObj.EnumerateObject())
+                    {
+                        string sn = prop.Value.GetString() ?? "";
+                        if (!string.IsNullOrEmpty(prop.Name) && !string.IsNullOrEmpty(sn))
+                        {
+                            s_ShaderNameByGuid[prop.Name] = sn;
+                            s_ProjectShaderNames.Add(sn);
+                        }
+                    }
+                }
             }
             catch (Exception e)
             {
                 Debug.LogWarning($"Unbound iOS: failed loading resources index: {e.Message}");
+            }
+        }
+
+        internal static void PreloadPlayerAssets()
+        {
+            UnityEditor.PlayerSettings.s_PreloadedRefs.Clear();
+            UnityEditor.PlayerSettings.ClearPreloadedCache();
+            s_PreloadedObjects.Clear();
+            for (int i = 0; i < s_PreloadedAssets.Count; i++)
+            {
+                var (guid, fileId) = s_PreloadedAssets[i];
+                UnityEditor.PlayerSettings.s_PreloadedRefs.Add((guid, fileId));
+                try
+                {
+                    var obj = AssetDatabaseRuntime.Load(guid, fileId, typeof(Object));
+                    if (obj != null)
+                        s_PreloadedObjects.Add(obj);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound iOS: failed preloading asset {guid}:{fileId}: {e.Message}");
+                }
             }
         }
 
@@ -199,6 +402,18 @@ namespace Unbound.IosHost
         {
             if (string.IsNullOrEmpty(guid))
                 throw new InvalidOperationException("empty asset guid");
+
+            if (s_ShaderNameByGuid.TryGetValue(guid, out var directShaderName))
+            {
+                return new AssetDatabaseRuntime.AssetInfo
+                {
+                    Guid = guid,
+                    Path = directShaderName,
+                    File = "",
+                    Kind = "shader",
+                    MainFileId = 4800000,
+                };
+            }
 
             if (s_AssetsByGuid.TryGetValue(guid, out var entry))
             {
@@ -239,14 +454,68 @@ namespace Unbound.IosHost
                     Kind = "material",
                 };
             }
+            if (IosRenderBridge.HasPackedMesh(guid))
+            {
+                return new AssetDatabaseRuntime.AssetInfo
+                {
+                    Guid = guid,
+                    Path = guid,
+                    File = "",
+                    Kind = "model",
+                };
+            }
+            if (s_ShaderNameByGuid.TryGetValue(guid, out var shaderName))
+            {
+                return new AssetDatabaseRuntime.AssetInfo
+                {
+                    Guid = guid,
+                    Path = shaderName,
+                    File = "",
+                    Kind = "shader",
+                    MainFileId = 4800000,
+                };
+            }
 
             throw new InvalidOperationException($"packed asset '{guid}' not found");
+        }
+
+        internal static string HandleIosNativeCall(string method, string request)
+        {
+            if (method != "bundle-open" && method != "bundle-close" && method != "bundle-cache-form")
+                return null;
+
+            byte[] mBytes = Encoding.UTF8.GetBytes(method);
+            byte[] rBytes = Encoding.UTF8.GetBytes(request ?? "");
+            byte* outPtr = null;
+            int outLen = 0;
+            int rc;
+            fixed (byte* mp = mBytes)
+            fixed (byte* rp = rBytes)
+            {
+                rc = unbound_ios_native_call(mp, mBytes.Length, rp, rBytes.Length, &outPtr, &outLen);
+            }
+            try
+            {
+                string text = (outPtr != null && outLen > 0)
+                    ? Encoding.UTF8.GetString(outPtr, outLen)
+                    : "";
+                if (rc != 0)
+                    throw new InvalidOperationException($"native `{method}` failed: {text}");
+                return text;
+            }
+            finally
+            {
+                if (outPtr != null && outLen > 0)
+                    unbound_ios_free_rust_buffer(outPtr, outLen);
+            }
         }
 
         internal static List<YDocument> LoadPackedDocuments(string pathOrGuid)
         {
             if (string.IsNullOrEmpty(pathOrGuid)) return null;
             string key = pathOrGuid;
+            if (key.StartsWith("bundle:", StringComparison.Ordinal))
+                return LoadBundleDocuments(key);
             if (key.StartsWith("raw:", StringComparison.Ordinal))
                 key = key.Substring(4);
 
@@ -275,6 +544,36 @@ namespace Unbound.IosHost
             if (bytes.Length == 0) return new List<YDocument>();
             fixed (byte* ptr = bytes)
                 return YBinary.DecodeDocuments(ptr, bytes.Length);
+        }
+
+        static List<YDocument> LoadBundleDocuments(string bundleKey)
+        {
+            byte[] kBytes = Encoding.UTF8.GetBytes(bundleKey);
+            byte* outPtr = null;
+            int outLen = 0;
+            int rc;
+            fixed (byte* kp = kBytes)
+            {
+                rc = unbound_ios_bundle_load_documents(kp, kBytes.Length, &outPtr, &outLen);
+            }
+            try
+            {
+                if (rc != 0)
+                {
+                    string err = (outPtr != null && outLen > 0)
+                        ? Encoding.UTF8.GetString(outPtr, outLen)
+                        : "unknown bundle error";
+                    throw new InvalidOperationException($"loading {bundleKey}: {err}");
+                }
+                if (outPtr == null || outLen <= 0)
+                    return new List<YDocument>();
+                return YBinary.DecodeDocuments(outPtr, outLen);
+            }
+            finally
+            {
+                if (outPtr != null && outLen > 0)
+                    unbound_ios_free_rust_buffer(outPtr, outLen);
+            }
         }
 
         static Type ResolvePackedScript(string guid, long fileId)
@@ -408,11 +707,35 @@ namespace Unbound.IosHost
 
         static LoadedFile ImportPackedModel(AssetDatabaseRuntime.AssetInfo info)
         {
-            var mesh = IosRenderBridge.ResolveMesh(info.Guid, 4300000);
-            if (mesh == null) return null;
-            mesh.IsPersistentAsset = true;
-            var file = new LoadedFile { MainObject = mesh };
-            file.Objects[4300000] = mesh;
+            var meshes = IosRenderBridge.ResolveAllMeshesForGuid(info.Guid);
+            if (meshes.Count == 0) return null;
+            var file = new LoadedFile { MainObject = meshes[0].Mesh };
+            for (int i = 0; i < meshes.Count; i++)
+            {
+                var (fid, mesh) = meshes[i];
+                if (mesh == null) continue;
+                mesh.IsPersistentAsset = true;
+                file.Objects[fid] = mesh;
+            }
+            if (!file.Objects.ContainsKey(4300000))
+                file.Objects[4300000] = meshes[0].Mesh;
+            return file;
+        }
+
+        static LoadedFile ImportPackedShader(AssetDatabaseRuntime.AssetInfo info)
+        {
+            string shaderName = !string.IsNullOrEmpty(info.Path) ? info.Path : info.Guid;
+            if (s_ShaderNameByGuid.TryGetValue(info.Guid, out var mapped) && !string.IsNullOrEmpty(mapped))
+                shaderName = mapped;
+            var shader = ResolveProjectShader(shaderName) ?? Shader.Find(shaderName);
+            if (shader == null)
+            {
+                shader = Shader.Create(shaderName, BuiltinShaders.DefaultQueue(shaderName));
+                shader.IsPersistentAsset = true;
+                s_ProjectShaders[shaderName] = shader;
+            }
+            var file = new LoadedFile { MainObject = shader };
+            file.Objects[4800000] = shader;
             return file;
         }
 

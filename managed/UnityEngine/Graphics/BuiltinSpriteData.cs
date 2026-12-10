@@ -180,8 +180,17 @@ namespace Unbound.Runtime
             return tex;
         }
 
+        /// <summary>Optional offline material resolver for standalone players (such as iOS
+        /// NativeAOT) where no desktop Editor host is connected.</summary>
+        internal static Func<string, long, string, Material> MaterialOverride;
+
         internal static Material LoadMaterial(string guid, long fileId, string name)
         {
+            if (MaterialOverride != null)
+            {
+                var mat = MaterialOverride(guid, fileId, name);
+                if (mat != null) return mat;
+            }
             if (ProjectInfo.IsAndroidPlayer)
             {
                 bool isDefaultParticle = name == "Default-Particle" || name == "Default-ParticleSystem";

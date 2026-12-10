@@ -595,7 +595,7 @@ namespace Unbound.Runtime.Profiling
                 AddEngineStat("SetPass Calls Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastSetPasses, ProfilerMarkerDataType.Int32, BuiltinCounterFlags);
                 AddEngineStat("Triangles Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastTriangles, ProfilerMarkerDataType.Int64, BuiltinCounterFlags);
                 AddEngineStat("Vertices Count", ProfilerUnsafeUtility.CategoryRender, ProfilerMarkerDataUnit.Count, () => RenderStats.LastVertices, ProfilerMarkerDataType.Int64, BuiltinCounterFlags);
-                AddEngineStat("Total Reserved Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => Process.GetCurrentProcess().VirtualMemorySize64);
+                AddEngineStat("Total Reserved Memory", ProfilerUnsafeUtility.CategoryAllocation, ProfilerMarkerDataUnit.Bytes, () => UnityEngine.Profiling.Profiler.SafeTotalReservedMemoryBytes());
                 var gcAlloc = NewStat("GC.Alloc", ProfilerUnsafeUtility.CategoryAllocation, MarkerFlags.Default);
                 gcAlloc.Unit = ProfilerMarkerDataUnit.TimeNanoseconds;
             }

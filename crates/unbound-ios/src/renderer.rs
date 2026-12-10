@@ -5,7 +5,8 @@
 #![cfg(target_os = "ios")]
 
 use crate::gfx::{
-    self, DRAW_FLAG_DOUBLE_SIDED, DRAW_FLAG_TMP_SDF, IosDrawItem, IosLightData, IosVertex,
+    self, DRAW_FLAG_BLEND_ADDITIVE, DRAW_FLAG_BLEND_PREMULTIPLIED, DRAW_FLAG_CLIP_RECT,
+    DRAW_FLAG_DOUBLE_SIDED, DRAW_FLAG_TMP_SDF, IosDrawItem, IosLightData, IosVertex,
     PendingMeshUpload, PendingTextureUpload, SHADER_KIND_SPRITE_TRANSPARENT,
     SHADER_KIND_UI_OVERLAY, SubmittedFrame, UTEX_FMT_ASTC_4X4_SRGB, UTEX_FMT_ASTC_4X4_UNORM,
     UTEX_FMT_ASTC_6X6_SRGB, UTEX_FMT_ASTC_6X6_UNORM, UTEX_FMT_ASTC_8X8_SRGB,
@@ -78,7 +79,9 @@ fn pod_slice_bytes<T>(slice: &[T]) -> &[u8] {
 
 struct GpuMesh {
     vertex_buffer: wgpu::Buffer,
+    vertex_capacity: u64,
     index_buffer: wgpu::Buffer,
+    index_capacity: u64,
     index_count: u32,
 }
 
@@ -113,7 +116,11 @@ pub struct IosMetalRenderer {
     opaque_cull_back: wgpu::RenderPipeline,
     opaque_cull_none: wgpu::RenderPipeline,
     transparent_sprite: wgpu::RenderPipeline,
+    transparent_pma: wgpu::RenderPipeline,
+    transparent_additive: wgpu::RenderPipeline,
     ui_overlay: wgpu::RenderPipeline,
+    ui_overlay_pma: wgpu::RenderPipeline,
+    ui_overlay_additive: wgpu::RenderPipeline,
     meshes: HashMap<u32, GpuMesh>,
     textures: HashMap<u32, GpuTexture>,
     pending_meshes: Vec<PendingMeshUpload>,
@@ -121,6 +128,7 @@ pub struct IosMetalRenderer {
     submitted_frame: SubmittedFrame,
     sorted_indices: Vec<usize>,
     frame_index: u64,
+    logged_first_draw: bool,
 }
 
 // SAFETY: `IosMetalRenderer` is accessed exclusively under the global engine mutex on the iOS main
@@ -350,13 +358,25 @@ impl IosMetalRenderer {
             immediate_size: 0,
         });
 
+        let additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
         let opaque_cull_back = create_pipeline(
             &device,
             &pipeline_layout,
             &shader,
             config.format,
             Some(wgpu::Face::Back),
-            false,
+            wgpu::BlendState::REPLACE,
             true,
             wgpu::CompareFunction::LessEqual,
             "unbound-ios-opaque-back",
@@ -367,7 +387,7 @@ impl IosMetalRenderer {
             &shader,
             config.format,
             None,
-            false,
+            wgpu::BlendState::REPLACE,
             true,
             wgpu::CompareFunction::LessEqual,
             "unbound-ios-opaque-none",
@@ -378,10 +398,32 @@ impl IosMetalRenderer {
             &shader,
             config.format,
             None,
-            true,
+            wgpu::BlendState::ALPHA_BLENDING,
             false,
             wgpu::CompareFunction::LessEqual,
             "unbound-ios-transparent-sprite",
+        );
+        let transparent_pma = create_pipeline(
+            &device,
+            &pipeline_layout,
+            &shader,
+            config.format,
+            None,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            false,
+            wgpu::CompareFunction::LessEqual,
+            "unbound-ios-transparent-pma",
+        );
+        let transparent_additive = create_pipeline(
+            &device,
+            &pipeline_layout,
+            &shader,
+            config.format,
+            None,
+            additive_blend,
+            false,
+            wgpu::CompareFunction::LessEqual,
+            "unbound-ios-transparent-additive",
         );
         let ui_overlay = create_pipeline(
             &device,
@@ -389,10 +431,32 @@ impl IosMetalRenderer {
             &shader,
             config.format,
             None,
-            true,
+            wgpu::BlendState::ALPHA_BLENDING,
             false,
             wgpu::CompareFunction::Always,
             "unbound-ios-ui-overlay",
+        );
+        let ui_overlay_pma = create_pipeline(
+            &device,
+            &pipeline_layout,
+            &shader,
+            config.format,
+            None,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            false,
+            wgpu::CompareFunction::Always,
+            "unbound-ios-ui-overlay-pma",
+        );
+        let ui_overlay_additive = create_pipeline(
+            &device,
+            &pipeline_layout,
+            &shader,
+            config.format,
+            None,
+            additive_blend,
+            false,
+            wgpu::CompareFunction::Always,
+            "unbound-ios-ui-overlay-additive",
         );
 
         let [r, g, b, a] = manifest.clear_color;
@@ -426,7 +490,11 @@ impl IosMetalRenderer {
             opaque_cull_back,
             opaque_cull_none,
             transparent_sprite,
+            transparent_pma,
+            transparent_additive,
             ui_overlay,
+            ui_overlay_pma,
+            ui_overlay_additive,
             meshes: HashMap::new(),
             textures: HashMap::new(),
             pending_meshes: Vec::new(),
@@ -434,6 +502,7 @@ impl IosMetalRenderer {
             submitted_frame: SubmittedFrame::default(),
             sorted_indices: Vec::new(),
             frame_index: 0,
+            logged_first_draw: false,
         })
     }
 
@@ -459,15 +528,28 @@ impl IosMetalRenderer {
             }
             let vbytes = pod_slice_bytes(&mesh.vertices);
             let ibytes = pod_slice_bytes(&mesh.indices);
+            let vlen = vbytes.len() as u64;
+            let ilen = ibytes.len() as u64;
+            if let Some(existing) = self.meshes.get_mut(&mesh.id)
+                && existing.vertex_capacity >= vlen
+                && existing.index_capacity >= ilen
+            {
+                self.queue.write_buffer(&existing.vertex_buffer, 0, vbytes);
+                self.queue.write_buffer(&existing.index_buffer, 0, ibytes);
+                existing.index_count = mesh.indices.len() as u32;
+                continue;
+            }
+            let vcap = vlen.next_power_of_two().max(256);
+            let icap = ilen.next_power_of_two().max(128);
             let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("unbound-ios-vb"),
-                size: vbytes.len() as u64,
+                size: vcap,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let index_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("unbound-ios-ib"),
-                size: ibytes.len() as u64,
+                size: icap,
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -477,7 +559,9 @@ impl IosMetalRenderer {
                 mesh.id,
                 GpuMesh {
                     vertex_buffer,
+                    vertex_capacity: vcap,
                     index_buffer,
+                    index_capacity: icap,
                     index_count: mesh.indices.len() as u32,
                 },
             );
@@ -550,15 +634,66 @@ impl IosMetalRenderer {
             }
         };
 
-        let mip_count = tex.mips.len() as u32;
+        let base_w = tex.width.max(1);
+        let base_h = tex.height.max(1);
+        let aligned_w = if block_side > 1 {
+            base_w.div_ceil(block_side) * block_side
+        } else {
+            base_w
+        };
+        let aligned_h = if block_side > 1 {
+            base_h.div_ceil(block_side) * block_side
+        } else {
+            base_h
+        };
+
+        // Determine how many mip levels satisfy wgpu's physical extent validation for block-compressed
+        // formats (when non-block-multiple dimensions are padded to `aligned_w` x `aligned_h`, lower
+        // mips can occasionally differ by 1 block from `(aligned >> level)`).
+        let max_mips = (32 - aligned_w.max(aligned_h).leading_zeros()) as usize;
+        let mut valid_mips: usize = 0;
+        for (level, (mw, mh, data)) in tex.mips.iter().take(max_mips).enumerate() {
+            let (mw, mh) = ((*mw).max(1), (*mh).max(1));
+            let expected_w = (aligned_w >> level).max(1);
+            let expected_h = (aligned_h >> level).max(1);
+            let (copy_w, copy_h, needed_bytes) = if block_side == 1 {
+                if mw != expected_w || mh != expected_h {
+                    break;
+                }
+                (mw, mh, (mw * 4 * mh) as usize)
+            } else {
+                let bx = mw.div_ceil(block_side);
+                let by = mh.div_ceil(block_side);
+                let cw = bx * block_side;
+                let ch = by * block_side;
+                let max_w = expected_w.div_ceil(block_side) * block_side;
+                let max_h = expected_h.div_ceil(block_side) * block_side;
+                if cw != max_w || ch != max_h {
+                    break;
+                }
+                (cw, ch, (bx * 16 * by) as usize)
+            };
+            if copy_w == 0 || copy_h == 0 || data.len() < needed_bytes {
+                break;
+            }
+            valid_mips += 1;
+        }
+        if valid_mips == 0 {
+            crate::ios_log_error(&format!(
+                "skipping texture id={} ({}x{}, fmt={}): no valid mip payload",
+                tex.id, tex.width, tex.height, tex.format
+            ));
+            return None;
+        }
+
         let gpu_tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("unbound-ios-tex"),
             size: wgpu::Extent3d {
-                width: tex.width.max(1),
-                height: tex.height.max(1),
+                width: aligned_w,
+                height: aligned_h,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: mip_count,
+            mip_level_count: valid_mips as u32,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu_fmt,
@@ -566,7 +701,7 @@ impl IosMetalRenderer {
             view_formats: &[],
         });
 
-        for (level, (mw, mh, data)) in tex.mips.iter().enumerate() {
+        for (level, (mw, mh, data)) in tex.mips.iter().take(valid_mips).enumerate() {
             let (mw, mh) = ((*mw).max(1), (*mh).max(1));
             let (bpr, rpi, copy_w, copy_h) = if block_side == 1 {
                 (mw * 4, mh, mw, mh)
@@ -575,6 +710,7 @@ impl IosMetalRenderer {
                 let by = mh.div_ceil(block_side);
                 (bx * 16, by, bx * block_side, by * block_side)
             };
+            let byte_len = (bpr * rpi) as usize;
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &gpu_tex,
@@ -582,7 +718,7 @@ impl IosMetalRenderer {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                data,
+                &data[..byte_len],
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(bpr),
@@ -771,14 +907,51 @@ impl IosMetalRenderer {
 
             if !self.sorted_indices.is_empty() {
                 pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                let surf_w = self.config.width.max(1);
+                let surf_h = self.config.height.max(1);
+                let mut scissor_active = false;
                 for (slot, &idx) in self.sorted_indices.iter().enumerate() {
                     let d = &self.submitted_frame.draws[idx];
                     let Some(mesh) = self.meshes.get(&d.mesh_id) else {
                         continue;
                     };
+                    if (d.flags & DRAW_FLAG_CLIP_RECT) != 0 {
+                        let [rx, ry, rw, rh] = d.clip_rect;
+                        let x0 = (rx.floor() as i64).clamp(0, surf_w as i64) as u32;
+                        let x1 = ((rx + rw).ceil() as i64).clamp(0, surf_w as i64) as u32;
+                        // Flip Unity bottom-left Y into Metal top-left scissor coordinates.
+                        let top_y = (surf_h as f32 - (ry + rh)).floor() as i64;
+                        let bot_y = (surf_h as f32 - ry).ceil() as i64;
+                        let y0 = top_y.clamp(0, surf_h as i64) as u32;
+                        let y1 = bot_y.clamp(0, surf_h as i64) as u32;
+                        if x1 <= x0 || y1 <= y0 {
+                            continue;
+                        }
+                        pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+                        scissor_active = true;
+                    } else if scissor_active {
+                        pass.set_scissor_rect(0, 0, surf_w, surf_h);
+                        scissor_active = false;
+                    }
                     let pipeline = match d.shader_kind {
-                        SHADER_KIND_UI_OVERLAY => &self.ui_overlay,
-                        SHADER_KIND_SPRITE_TRANSPARENT => &self.transparent_sprite,
+                        SHADER_KIND_UI_OVERLAY => {
+                            if (d.flags & DRAW_FLAG_BLEND_ADDITIVE) != 0 {
+                                &self.ui_overlay_additive
+                            } else if (d.flags & DRAW_FLAG_BLEND_PREMULTIPLIED) != 0 {
+                                &self.ui_overlay_pma
+                            } else {
+                                &self.ui_overlay
+                            }
+                        }
+                        SHADER_KIND_SPRITE_TRANSPARENT => {
+                            if (d.flags & DRAW_FLAG_BLEND_ADDITIVE) != 0 {
+                                &self.transparent_additive
+                            } else if (d.flags & DRAW_FLAG_BLEND_PREMULTIPLIED) != 0 {
+                                &self.transparent_pma
+                            } else {
+                                &self.transparent_sprite
+                            }
+                        }
                         _ if (d.flags & DRAW_FLAG_DOUBLE_SIDED) != 0
                             || model_has_negative_det(&d.model) =>
                         {
@@ -811,9 +984,11 @@ impl IosMetalRenderer {
 
         self.queue.present(output);
         self.frame_index += 1;
-        if self.frame_index == 1 && !self.sorted_indices.is_empty() {
+        if !self.logged_first_draw && !self.sorted_indices.is_empty() {
+            self.logged_first_draw = true;
             crate::ios_log_info(&format!(
-                "Rendered 3D/2D Metal scene: draws={} meshes={} textures={} lights={}",
+                "Rendered 3D/2D Metal scene (frame #{}): draws={} meshes={} textures={} lights={}",
+                self.frame_index,
                 self.sorted_indices.len(),
                 self.meshes.len(),
                 self.textures.len(),
@@ -989,16 +1164,12 @@ fn create_pipeline(
     shader: &wgpu::ShaderModule,
     color_format: wgpu::TextureFormat,
     cull_mode: Option<wgpu::Face>,
-    alpha_blend: bool,
+    blend_state: wgpu::BlendState,
     depth_write: bool,
     depth_compare: wgpu::CompareFunction,
     label: &str,
 ) -> wgpu::RenderPipeline {
-    let blend = if alpha_blend {
-        Some(wgpu::BlendState::ALPHA_BLENDING)
-    } else {
-        Some(wgpu::BlendState::REPLACE)
-    };
+    let blend = Some(blend_state);
     let vertex_attrs = [
         wgpu::VertexAttribute {
             offset: 0,
