@@ -905,7 +905,7 @@ mod aaudio {
                 ($name:literal) => {
                     *lib.get($name).map_err(|e| {
                         format!(
-                            "missing symbol {}: {e}",
+                            "missing export {}: {e}",
                             std::str::from_utf8($name).unwrap_or("?")
                         )
                     })?
