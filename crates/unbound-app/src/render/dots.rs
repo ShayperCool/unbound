@@ -75,7 +75,8 @@ impl DotsLayout {
     }
 
     /// Writes only the metadata uniforms belonging to the byte range
-    /// `[binding_offset .. binding_offset + binding_size)` into a zeroed binding slice `out`.
+    /// `[binding_offset .. binding_offset + binding_size)` into `out`, zeroing any metadata slots
+    /// inside that range not present in `overrides`.
     pub fn write_metadata_in_binding(
         &self,
         binding_offset: u32,
@@ -87,6 +88,14 @@ impl DotsLayout {
             return;
         }
         let end = binding_offset.saturating_add(binding_size);
+        for &(offset, _) in &self.metadata {
+            if offset >= binding_offset && offset + 4 <= end {
+                let local = (offset - binding_offset) as usize;
+                if let Some(slot) = out.get_mut(local..local + 4) {
+                    slot.copy_from_slice(&[0u8; 4]);
+                }
+            }
+        }
         for (name, value) in overrides {
             if let PropertyValue::Int(v) = value
                 && let Some(offsets) = self.metadata_by_key.get(name)
@@ -507,5 +516,21 @@ mod tests {
             window_mapped(&layout(), &draw, 64, map),
             Some((512, 16, 24))
         );
+    }
+
+    #[test]
+    fn write_metadata_in_binding_zeroes_omitted_slots() {
+        let layout = layout();
+        let overrides = vec![(
+            PropName::from("<DOTS>unity_ObjectToWorld"),
+            PropertyValue::Int(0x1234_5678),
+        )];
+        let mut out = [0xFFu8; 16];
+        layout.write_metadata_in_binding(0, 16, &overrides, &mut out);
+        let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+        assert_eq!(word(0), 0x1234_5678);
+        assert_eq!(word(4), 0);
+        assert_eq!(word(8), 0);
+        assert_eq!(word(12), 0xFFFF_FFFF);
     }
 }

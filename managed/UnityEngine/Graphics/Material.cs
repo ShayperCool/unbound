@@ -305,23 +305,43 @@ namespace UnityEngine
         /// automatically on material edits, LOD changes, shader reloads, or pass-keyword updates.</summary>
         int m_SingleTagEnabledVersion = -1;
         int m_SingleTagEnabledLod = -1;
+        int m_SingleTagEnabledPassGen = -1;
+        int m_SingleTagEnabledPassStamp = -1;
+        Shader m_SingleTagEnabledShader;
         string m_SingleTagEnabledTag;
         bool m_SingleTagEnabledValue;
 
         internal bool HasEnabledSingleTagPass(string tag)
         {
             var s = m_State;
+            var sh = s.m_Shader;
             if (s.m_Parent == null && PendingEditorValidation == PendingValidation.None
+                && sh != null && !sh.m_Destroyed
+                && ReferenceEquals(m_SingleTagEnabledShader, sh)
                 && m_SingleTagEnabledVersion == m_Version
                 && m_SingleTagEnabledLod == Shader.s_LodEpoch
+                && m_SingleTagEnabledPassGen == ShaderPassInfo.s_Generation
+                && m_SingleTagEnabledPassStamp == sh.CurrentPassKeywordsStamp
                 && ReferenceEquals(m_SingleTagEnabledTag, tag))
                 return m_SingleTagEnabledValue;
             GetSingleTagDrawInfo(tag, out _, out _, out _, out _, out _, out bool hd, out bool hp);
             bool enabled = hp && !hd;
-            m_SingleTagEnabledVersion = m_Version;
-            m_SingleTagEnabledLod = Shader.s_LodEpoch;
-            m_SingleTagEnabledTag = tag;
-            m_SingleTagEnabledValue = enabled;
+            sh = m_State.m_Shader;
+            if (sh != null && !sh.m_Destroyed)
+            {
+                m_SingleTagEnabledShader = sh;
+                m_SingleTagEnabledVersion = m_Version;
+                m_SingleTagEnabledLod = Shader.s_LodEpoch;
+                m_SingleTagEnabledPassGen = ShaderPassInfo.s_Generation;
+                m_SingleTagEnabledPassStamp = sh.CurrentPassKeywordsStamp;
+                m_SingleTagEnabledTag = tag;
+                m_SingleTagEnabledValue = enabled;
+            }
+            else
+            {
+                m_SingleTagEnabledShader = null;
+                m_SingleTagEnabledTag = null;
+            }
             return enabled;
         }
 

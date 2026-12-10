@@ -1277,15 +1277,14 @@ impl UniformCaches {
 
 /// Runtime checks for shaders compiled from trusted project HLSL/ShaderLab sources.
 ///
-/// Always disables artificial 64-bit loop-bound counters, guarded integer div/mod wrappers, and
-/// unused ray/task/mesh tracking. On Vulkan, hardware `robustBufferAccess2` and
-/// `robustImageAccess` preserve HLSL ReadZeroSkipWrite for buffers and `Texture.Load`, so
-/// software fixed-array index clamping is omitted; OpenGL and Metal retain `bounds_checks: true`.
+/// Disables artificial 64-bit loop-bound counters, guarded integer div/mod wrappers, and unused
+/// ray/task/mesh tracking while keeping `bounds_checks: true` so each backend applies its own
+/// adapter-verified policy (e.g. Vulkan `wgpu-hal` omits software buffer/image bounds checks only
+/// when `robustBufferAccess2`/`robustImageAccess` are enabled, while preserving fixed-array index
+/// bounds checks).
 pub(crate) fn shader_runtime_checks() -> wgpu::ShaderRuntimeChecks {
-    let vulkan = unbound_runtime::graphics_device::get()
-        == unbound_runtime::graphics_device::GraphicsDevice::Vulkan;
     wgpu::ShaderRuntimeChecks {
-        bounds_checks: !vulkan,
+        bounds_checks: true,
         force_loop_bounding: false,
         ray_query_initialization_tracking: false,
         task_shader_dispatch_tracking: false,
@@ -3817,7 +3816,7 @@ fn material_block(
             || binding_shared_dynamic[k]
                 .iter()
                 .chain(binding_per_draw_dynamic[k].iter())
-                .any(|d| matches!(d.shared, Shared::Global | Shared::GlobalOnly));
+                .any(|d| matches!(d.shared, Shared::Global | Shared::GlobalOnly | Shared::Draw));
         binding_globals_dependent.push(reads_globals);
     }
     MaterialBlock {

@@ -2923,6 +2923,36 @@ impl UnityRenderer {
         }
     }
 
+    fn fallback_write_partial_mesh_buffer(&mut self, buf: &wgpu::Buffer, offset: u64, data: &[u8]) {
+        let end = offset + data.len().next_multiple_of(4) as u64;
+        let has_partial_overlap = self.pre_stage_copies.iter().any(|c| {
+            c.destination == *buf
+                && c.destination_offset < end
+                && c.destination_offset + c.size > offset
+                && (c.destination_offset < offset || c.destination_offset + c.size > end)
+        }) || self.pre_stage_direct_copies.iter().any(|c| {
+            c.destination == *buf
+                && c.dst_offset < end
+                && c.dst_offset + c.size > offset
+                && (c.dst_offset < offset || c.dst_offset + c.size > end)
+        });
+        if has_partial_overlap {
+            // An earlier staged copy extends outside `[offset, end)` (for example a full
+            // `UploadMesh` covering UV/color streams); flush it before `queue.write_buffer`.
+            self.flush_deferred();
+        } else {
+            self.pre_stage_copies.retain(|c| {
+                !(c.destination == *buf
+                    && c.destination_offset >= offset
+                    && c.destination_offset + c.size <= end)
+            });
+            self.pre_stage_direct_copies.retain(|c| {
+                !(c.destination == *buf && c.dst_offset >= offset && c.dst_offset + c.size <= end)
+            });
+        }
+        self.queue.write_buffer(buf, offset, data);
+    }
+
     fn apply_inner(&mut self, upload: Upload) {
         let device = self.device.clone();
         match upload {
@@ -2954,14 +2984,7 @@ impl UnityRenderer {
                             std::slice::from_raw_parts(positions.as_ptr().cast::<u8>(), pos_bytes)
                         };
                         if !self.stage_direct_write(&vertex_buf, 0, pos_slice) {
-                            let pos_end = pos_bytes.next_multiple_of(4) as u64;
-                            self.pre_stage_copies.retain(|c| {
-                                !(c.destination == vertex_buf && c.destination_offset < pos_end)
-                            });
-                            self.pre_stage_direct_copies.retain(|c| {
-                                !(c.destination == vertex_buf && c.dst_offset < pos_end)
-                            });
-                            self.queue.write_buffer(&vertex_buf, 0, pos_slice);
+                            self.fallback_write_partial_mesh_buffer(&vertex_buf, 0, pos_slice);
                         }
                         let nt_bytes = n * size_of::<resources::NormalTangentVertex>();
                         let mut scratch = std::mem::take(&mut self.mesh_build_scratch);
@@ -2977,19 +3000,7 @@ impl UnityRenderer {
                             sections.nt_offset,
                             &scratch[..nt_bytes],
                         ) {
-                            let nt_start = sections.nt_offset;
-                            let nt_end = nt_start + nt_bytes.next_multiple_of(4) as u64;
-                            self.pre_stage_copies.retain(|c| {
-                                !(c.destination == vertex_buf
-                                    && c.destination_offset < nt_end
-                                    && c.destination_offset + c.size > nt_start)
-                            });
-                            self.pre_stage_direct_copies.retain(|c| {
-                                !(c.destination == vertex_buf
-                                    && c.dst_offset < nt_end
-                                    && c.dst_offset + c.size > nt_start)
-                            });
-                            self.queue.write_buffer(
+                            self.fallback_write_partial_mesh_buffer(
                                 &vertex_buf,
                                 sections.nt_offset,
                                 &scratch[..nt_bytes],
@@ -7370,11 +7381,12 @@ impl UnityRenderer {
                             let lod_prop = has_lod.then(|| PropName::intern("unity_LODFade"));
                             let tp_prop =
                                 has_tp.then(|| PropName::intern("_TerrainPatchInstanceData"));
-                            let prev_m_prop = PropName::intern("unity_MatrixPreviousM");
-                            let prev_mi_prop = PropName::intern("unity_MatrixPreviousMI");
-                            let has_prev_motion = overrides
-                                .iter()
-                                .any(|(p, _)| *p == prev_m_prop || *p == prev_mi_prop);
+                            let still_motion =
+                                inst.flags & commands::INSTANCED_BATCH_STILL_MOTION != 0;
+                            let prev_m_prop =
+                                still_motion.then(|| PropName::intern("unity_MatrixPreviousM"));
+                            let prev_mi_prop =
+                                still_motion.then(|| PropName::intern("unity_MatrixPreviousMI"));
                             let mut fb_overrides =
                                 std::mem::take(&mut self.instanced_fallback_overrides);
                             for i in 0..count {
@@ -7383,59 +7395,57 @@ impl UnityRenderer {
                                 }
                                 draw.model
                                     .copy_from_slice(&instanced_floats[i * 16..(i + 1) * 16]);
-                                let inst_overrides =
-                                    if has_lm || has_lod || has_tp || has_prev_motion {
-                                        fb_overrides.clear();
-                                        fb_overrides.extend_from_slice(overrides);
-                                        if has_prev_motion {
-                                            fb_overrides.push((
-                                                prev_m_prop,
-                                                owned::PropertyValue::Matrix(draw.model),
-                                            ));
-                                            fb_overrides.push((
-                                                prev_mi_prop,
-                                                owned::PropertyValue::Matrix(compiled::inverse(
-                                                    &draw.model,
-                                                )),
-                                            ));
-                                        }
-                                        if let Some(p) = lm_prop
-                                            && lm_start + (i + 1) * 4 <= instanced_floats.len()
-                                        {
-                                            let v = [
-                                                instanced_floats[lm_start + i * 4],
-                                                instanced_floats[lm_start + i * 4 + 1],
-                                                instanced_floats[lm_start + i * 4 + 2],
-                                                instanced_floats[lm_start + i * 4 + 3],
-                                            ];
-                                            fb_overrides.push((p, owned::PropertyValue::Vector(v)));
-                                        }
-                                        if let Some(p) = lod_prop
-                                            && lod_start + (i + 1) * 2 <= instanced_floats.len()
-                                        {
-                                            let v = [
-                                                instanced_floats[lod_start + i * 2],
-                                                instanced_floats[lod_start + i * 2 + 1],
-                                                0.0,
-                                                0.0,
-                                            ];
-                                            fb_overrides.push((p, owned::PropertyValue::Vector(v)));
-                                        }
-                                        if let Some(p) = tp_prop
-                                            && tp_start + (i + 1) * 4 <= instanced_floats.len()
-                                        {
-                                            let v = [
-                                                instanced_floats[tp_start + i * 4],
-                                                instanced_floats[tp_start + i * 4 + 1],
-                                                instanced_floats[tp_start + i * 4 + 2],
-                                                instanced_floats[tp_start + i * 4 + 3],
-                                            ];
-                                            fb_overrides.push((p, owned::PropertyValue::Vector(v)));
-                                        }
-                                        fb_overrides.as_slice()
-                                    } else {
-                                        overrides
-                                    };
+                                let inst_overrides = if has_lm || has_lod || has_tp || still_motion
+                                {
+                                    fb_overrides.clear();
+                                    fb_overrides.extend_from_slice(overrides);
+                                    if let (Some(pm), Some(pmi)) = (prev_m_prop, prev_mi_prop) {
+                                        fb_overrides
+                                            .push((pm, owned::PropertyValue::Matrix(draw.model)));
+                                        fb_overrides.push((
+                                            pmi,
+                                            owned::PropertyValue::Matrix(compiled::inverse(
+                                                &draw.model,
+                                            )),
+                                        ));
+                                    }
+                                    if let Some(p) = lm_prop
+                                        && lm_start + (i + 1) * 4 <= instanced_floats.len()
+                                    {
+                                        let v = [
+                                            instanced_floats[lm_start + i * 4],
+                                            instanced_floats[lm_start + i * 4 + 1],
+                                            instanced_floats[lm_start + i * 4 + 2],
+                                            instanced_floats[lm_start + i * 4 + 3],
+                                        ];
+                                        fb_overrides.push((p, owned::PropertyValue::Vector(v)));
+                                    }
+                                    if let Some(p) = lod_prop
+                                        && lod_start + (i + 1) * 2 <= instanced_floats.len()
+                                    {
+                                        let v = [
+                                            instanced_floats[lod_start + i * 2],
+                                            instanced_floats[lod_start + i * 2 + 1],
+                                            0.0,
+                                            0.0,
+                                        ];
+                                        fb_overrides.push((p, owned::PropertyValue::Vector(v)));
+                                    }
+                                    if let Some(p) = tp_prop
+                                        && tp_start + (i + 1) * 4 <= instanced_floats.len()
+                                    {
+                                        let v = [
+                                            instanced_floats[tp_start + i * 4],
+                                            instanced_floats[tp_start + i * 4 + 1],
+                                            instanced_floats[tp_start + i * 4 + 2],
+                                            instanced_floats[tp_start + i * 4 + 3],
+                                        ];
+                                        fb_overrides.push((p, owned::PropertyValue::Vector(v)));
+                                    }
+                                    fb_overrides.as_slice()
+                                } else {
+                                    overrides
+                                };
                                 let mut ignored = false;
                                 let fb_mesh_inst = has_tp.then_some(MeshInstanceSlot {
                                     index: 0,
@@ -7459,6 +7469,7 @@ impl UnityRenderer {
                                     &mut ignored,
                                 );
                             }
+                            self.last_prop_summary = None;
                             self.instanced_fallback_overrides = fb_overrides;
                         }
                         if instanced_batch.is_some() {
@@ -10216,7 +10227,10 @@ impl UnityRenderer {
     /// Encodes and queues the work planned so far (before a GPU fence, readback, or budget overflow).
     /// Returns `true` if a GPU submission was issued.
     fn flush_ops(&mut self, ops: &mut Vec<Op>, open: &mut bool) -> bool {
-        if ops.is_empty() && self.pre_stage_copies.is_empty() {
+        if ops.is_empty()
+            && self.pre_stage_copies.is_empty()
+            && self.pre_stage_direct_copies.is_empty()
+        {
             return false;
         }
         self.process_packed(ops);

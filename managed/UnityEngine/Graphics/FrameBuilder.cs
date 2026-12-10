@@ -2328,10 +2328,24 @@ namespace Unbound.Runtime
                                         long totalTris = 0;
                                         long totalVerts = 0;
                                         bool markWind = headWind != null && SpeedTreeWindSystem.AnyWind;
+                                        bool seedForceNoMotion = motion && headMotionMode == MotionVectorGenerationMode.ForceNoMotion;
+                                        int frameCount = seedForceNoMotion ? Time.frameCount : 0;
                                         for (int k = 0; k < batchLen; k++)
                                         {
                                             ref readonly var member = ref emitItems[order[i + k]];
                                             if (markWind) SpeedTreeWindSystem.MarkDrawnWithWind(member.Renderer);
+                                            if (seedForceNoMotion)
+                                            {
+                                                var r = member.Renderer;
+                                                if (!r.m_HasPreviousModel || r.m_FirstDrawnFrame == frameCount)
+                                                {
+                                                    r.m_PreviousModel = member.Model;
+                                                    r.m_PreviousModelVersion = null;
+                                                    r.m_HasPreviousModel = true;
+                                                    r.m_FirstDrawnFrame = frameCount;
+                                                    MarkMotionRendererPending(r);
+                                                }
+                                            }
                                             models[k] = member.Model;
                                             if (headLightmapped) lmSts[k] = member.Renderer.lightmapScaleOffset;
                                             totalTris += member.Triangles;
@@ -2345,7 +2359,8 @@ namespace Unbound.Runtime
                                             ReadOnlySpan<Vector4>.Empty,
                                             totalTris, totalVerts,
                                             lightmaps, probes, proxyVolumes, checkReflectionProbes, checkWindTrees,
-                                            drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords);
+                                            drawnPasses, profileDraw, srpBatcherSetPass, srpPassIndex, ref keywords,
+                                            stillMotion: motion);
                                         i += batchLen - 1;
                                         continue;
                                     }
@@ -4362,7 +4377,8 @@ namespace Unbound.Runtime
             ReadOnlySpan<Matrix4x4> models, ReadOnlySpan<Vector4> lightmapSts, ReadOnlySpan<Vector4> terrainPatchData,
             long totalTris, long totalVerts,
             bool lightmaps, bool probes, bool proxyVolumes, bool checkReflectionProbes, bool checkWindTrees,
-            int passes, bool profileDraw, bool srpBatcherSetPass, int srpPassIndex, ref DrawKeywordTracker keywords)
+            int passes, bool profileDraw, bool srpBatcherSetPass, int srpPassIndex, ref DrawKeywordTracker keywords,
+            bool stillMotion = false)
         {
             using var pooled = DrawPropertyPool.Begin();
             Describe(head);
@@ -4382,7 +4398,7 @@ namespace Unbound.Runtime
             Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(totalTris, totalVerts);
             if (srpBatcherSetPass)
                 Unbound.Runtime.Profiling.RenderStats.NextDrawSrpKey(ComputeSrpSetPassKey(effectiveMat, srpPassIndex, IsMirrored(in head.Model), drawMode: 1u));
-            GfxStream.InstancedBatch(models, lightmapSts, ReadOnlySpan<Vector2>.Empty, terrainPatchData);
+            GfxStream.InstancedBatch(models, lightmapSts, ReadOnlySpan<Vector2>.Empty, terrainPatchData, stillMotion: stillMotion);
             GfxStream.Draw(head.Mesh, head.Submesh, material, pass, head.Model, head.Color, head.MainTexture,
                 null, properties, flipWinding: false, tint: DrawTint.None, immutableProperties: !owned);
             if (profileDraw && passes > 0 && head.Material != null && head.Material.m_Handle == material)

@@ -62,6 +62,7 @@ namespace Unbound.Runtime
         internal const byte InstancedBatchHasLightmapST = 1;
         internal const byte InstancedBatchHasLodFade = 2;
         internal const byte InstancedBatchHasTerrainPatchData = 4;
+        internal const byte InstancedBatchStillMotion = 8;
         const byte DrawFlagReuseProperties = 32;
         internal const int MaxGpuInstancesPerBatch = 64;
 
@@ -820,10 +821,11 @@ namespace Unbound.Runtime
         /// <summary>Precedes a <see cref="Draw"/> to turn it into a hardware GPU instanced draw of
         /// <paramref name="models"/>.<c>Length</c> instances (at most <see cref="MaxGpuInstancesPerBatch"/>).</summary>
         internal static void InstancedBatch(ReadOnlySpan<Matrix4x4> models, ReadOnlySpan<Vector4> lightmapSts = default,
-            ReadOnlySpan<Vector2> lodFades = default, ReadOnlySpan<Vector4> terrainPatchData = default)
+            ReadOnlySpan<Vector2> lodFades = default, ReadOnlySpan<Vector4> terrainPatchData = default,
+            bool stillMotion = false)
         {
             int count = models.Length;
-            byte flags = 0;
+            byte flags = stillMotion ? InstancedBatchStillMotion : (byte)0;
             int totalFloats = count * 16;
             if (!lightmapSts.IsEmpty)
             {

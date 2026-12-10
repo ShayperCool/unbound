@@ -272,6 +272,9 @@ pub const INSTANCED_BATCH_HAS_LIGHTMAP_ST: u8 = 1;
 pub const INSTANCED_BATCH_HAS_LOD_FADE: u8 = 2;
 /// [`InstancedBatch::flags`] bit: per-instance `_TerrainPatchInstanceData` (`float4`) follows.
 pub const INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA: u8 = 4;
+/// [`InstancedBatch::flags`] bit: batch represents still renderers in a `MotionVectors` pass,
+/// so fallback per-instance draws bind each instance's current model as `unity_MatrixPreviousM`.
+pub const INSTANCED_BATCH_STILL_MOTION: u8 = 8;
 
 /// [`op::DRAW`] flag bit: reuse the previous draw's property list in this stream (0 property bytes
 /// follow).
@@ -1356,7 +1359,8 @@ pub fn parse(bytes: &[u8]) -> Result<CommandBatch, String> {
                 if flags
                     & !(INSTANCED_BATCH_HAS_LIGHTMAP_ST
                         | INSTANCED_BATCH_HAS_LOD_FADE
-                        | INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA)
+                        | INSTANCED_BATCH_HAS_TERRAIN_PATCH_DATA
+                        | INSTANCED_BATCH_STILL_MOTION)
                     != 0
                 {
                     return Err(format!("InstancedBatch with unknown flags {flags:#x}"));
