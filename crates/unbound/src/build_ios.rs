@@ -3475,6 +3475,11 @@ int32_t unbound_ios_boot_managed(const char* data_dir, const char* docs_dir, con
 void unbound_ios_update_display_metrics(int32_t width, int32_t height, float dpi, float safe_x, float safe_y, float safe_w, float safe_h, int32_t orientation, int32_t low_power_mode);
 void unbound_ios_set_touches(const UnboundIosTouchPoint* touches, int32_t count);
 void unbound_ios_managed_log(int32_t level, const uint8_t* utf8, int32_t length);
+void unbound_ios_gfx_upload_mesh(uint32_t mesh_id, const void* vertices, uint32_t vertex_count, const uint32_t* indices, uint32_t index_count);
+int32_t unbound_ios_gfx_load_packed_mesh(uint32_t mesh_id, const char* rel_path_utf8);
+void unbound_ios_gfx_upload_texture_rgba(uint32_t tex_id, uint32_t width, uint32_t height, int32_t srgb, uint32_t wrap_mode, uint32_t filter_mode, const uint8_t* pixels, uint32_t byte_len);
+int32_t unbound_ios_gfx_load_packed_texture(uint32_t tex_id, const char* rel_path_utf8);
+void unbound_ios_gfx_submit_frame(const void* camera, const void* lights, uint32_t light_count, const float* ambient_rgba, const void* draws, uint32_t draw_count);
 
 UNITY_INTERFACE_EXPORT void UnboundSetAppControllerClass(Class cls);
 UNITY_INTERFACE_EXPORT Class UnboundGetAppControllerClass(void);
@@ -3633,6 +3638,11 @@ static const void* s_retainedUnityAbiSymbols[] = {
     (const void*)&unbound_ios_issue_plugin_event,
     (const void*)&unbound_ios_issue_plugin_event_and_data,
     (const void*)&unbound_ios_managed_log,
+    (const void*)&unbound_ios_gfx_upload_mesh,
+    (const void*)&unbound_ios_gfx_load_packed_mesh,
+    (const void*)&unbound_ios_gfx_upload_texture_rgba,
+    (const void*)&unbound_ios_gfx_load_packed_texture,
+    (const void*)&unbound_ios_gfx_submit_frame,
 };
 
 extern "C" void UnboundSetAppControllerClass(Class cls) {
