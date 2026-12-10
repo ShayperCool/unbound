@@ -438,8 +438,11 @@ mod android_impl {
         release_proxy_trampoline(delegate_handle);
     }
 
+    static ANDROID_MAIN_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
+
     /// Captures the `JavaVM*` and `Activity` provided by `android-activity`'s `AndroidApp`.
     pub fn register_from_android_app(vm: *mut c_void, activity: *mut c_void) {
+        let _ = ANDROID_MAIN_THREAD.set(std::thread::current().id());
         set_java_vm(vm);
         if activity.is_null() {
             return;
@@ -577,6 +580,50 @@ mod android_impl {
         result
     }
 
+    pub(super) fn load_native_library_via_java_impl(lib_name: &str) -> bool {
+        let Some(env) = current_env() else {
+            return false;
+        };
+        let Ok(c_lib) = CString::new(lib_name) else {
+            return false;
+        };
+        unsafe {
+            let cls = find_class_impl(env, c"com/unity3d/player/UnityPlayer".as_ptr());
+            if cls.is_null() {
+                return false;
+            }
+            let mid = env_fn!(env, GetStaticMethodID)(
+                env,
+                cls,
+                c"loadNativeLibrary".as_ptr(),
+                c"(Ljava/lang/String;)Z".as_ptr(),
+            );
+            if mid.is_null() {
+                if env_fn!(env, ExceptionCheck)(env) != 0 {
+                    env_fn!(env, ExceptionClear)(env);
+                }
+                env_fn!(env, DeleteLocalRef)(env, cls);
+                return false;
+            }
+            let j_lib = env_fn!(env, NewStringUTF)(env, c_lib.as_ptr());
+            if j_lib.is_null() {
+                if env_fn!(env, ExceptionCheck)(env) != 0 {
+                    env_fn!(env, ExceptionClear)(env);
+                }
+                env_fn!(env, DeleteLocalRef)(env, cls);
+                return false;
+            }
+            let ok = env_fn!(env, CallStaticBooleanMethod)(env, cls, mid, j_lib);
+            let threw = env_fn!(env, ExceptionCheck)(env) != 0;
+            if threw {
+                env_fn!(env, ExceptionClear)(env);
+            }
+            env_fn!(env, DeleteLocalRef)(env, j_lib);
+            env_fn!(env, DeleteLocalRef)(env, cls);
+            !threw && ok != 0
+        }
+    }
+
     // -------------------------------------------------------------------------
     // C-ABI hooks exported from libunbound.so for managed UnityEngine.AndroidJNI
     // -------------------------------------------------------------------------
@@ -603,6 +650,13 @@ mod android_impl {
 
     #[unsafe(no_mangle)]
     pub extern "C" fn unbound_jni_detach_current_thread() -> jint {
+        if ANDROID_MAIN_THREAD
+            .get()
+            .is_some_and(|tid| *tid == std::thread::current().id())
+        {
+            // Do not detach the `android_main` thread owned by `android-activity`'s AttachGuard.
+            return JNI_OK;
+        }
         let vm = java_vm_ptr() as *mut JavaVM;
         if vm.is_null() {
             return -1;
@@ -1788,6 +1842,28 @@ pub fn validate_array_region(array_len: i32, start: i32, len: i32) -> bool {
     start.checked_add(len).is_some_and(|end| end <= array_len)
 }
 
+/// Extracts the `System.loadLibrary` stem from a shared library filename (`libfoo.so` -> `foo`).
+pub fn system_library_name(so_name: &str) -> Option<&str> {
+    let base = so_name.rsplit('/').next().unwrap_or(so_name);
+    let stem = base.strip_prefix("lib")?.strip_suffix(".so")?;
+    if stem.is_empty() { None } else { Some(stem) }
+}
+
+/// Loads a packaged native library via `com.unity3d.player.UnityPlayer.loadNativeLibrary` so
+/// ART runs `JNI_OnLoad` with the application's `ClassLoader` on the call stack.
+#[cfg(target_os = "android")]
+pub fn load_native_library_via_java(so_name: &str) -> bool {
+    let Some(lib_name) = system_library_name(so_name) else {
+        return false;
+    };
+    android_impl::load_native_library_via_java_impl(lib_name)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn load_native_library_via_java(_so_name: &str) -> bool {
+    false
+}
+
 /// Normalizes a dotted Java class name or JNI descriptor (`java.util.HashMap` or
 /// `Ljava.util.HashMap;`) into canonical slash-separated JNI form (`java/util/HashMap` or
 /// `Ljava/util/HashMap;`).
@@ -1919,5 +1995,12 @@ mod tests {
             normalize_jni_class_name("Ljava.lang.String;"),
             "Ljava/lang/String;"
         );
+        assert_eq!(system_library_name("libfoo.so"), Some("foo"));
+        assert_eq!(
+            system_library_name("lib/arm64-v8a/libbar_baz.so"),
+            Some("bar_baz")
+        );
+        assert_eq!(system_library_name("lib.so"), None);
+        assert_eq!(system_library_name("foo.so"), None);
     }
 }

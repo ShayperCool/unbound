@@ -82,11 +82,24 @@ pub fn scene_state() -> &'static Mutex<FrameSceneState> {
     SCENE_STATE.get_or_init(|| Mutex::new(FrameSceneState::default()))
 }
 
-/// Lookup table from Unity project paths (e.g. `Assets/Scenes/Main.unity`) to extracted local files.
+/// Lookup table from Unity project paths (e.g. `Assets/Scenes/Main.unity`) to extracted local files,
+/// plus asset GUID/path/Resources indices for `asset-info` and `resources-find`.
+#[derive(Clone)]
+struct IndexedAsset {
+    guid: String,
+    unity_path: String,
+    local_file: PathBuf,
+    kind: String,
+    main_file_id: i64,
+}
+
 #[derive(Default)]
 struct ExtractedAssetTable {
     data_dir: PathBuf,
     unity_to_local: HashMap<String, PathBuf>,
+    by_guid: HashMap<String, IndexedAsset>,
+    by_path: HashMap<String, IndexedAsset>,
+    resources_by_key: HashMap<String, Vec<IndexedAsset>>,
 }
 
 static EXTRACTED_ASSETS: OnceLock<Mutex<ExtractedAssetTable>> = OnceLock::new();
@@ -95,10 +108,49 @@ fn extracted_assets() -> &'static Mutex<ExtractedAssetTable> {
     EXTRACTED_ASSETS.get_or_init(|| Mutex::new(ExtractedAssetTable::default()))
 }
 
+fn resources_key_from_unity_path(unity_path: &str) -> Option<String> {
+    let lower = unity_path.replace('\\', "/");
+    let marker = "/Resources/";
+    let idx = lower.rfind(marker)?;
+    let rel = &lower[idx + marker.len()..];
+    if rel.is_empty() {
+        return None;
+    }
+    let without_ext = match rel.rsplit_once('.') {
+        Some((stem, ext)) if !ext.contains('/') => stem,
+        _ => rel,
+    };
+    Some(without_ext.to_ascii_lowercase())
+}
+
+fn yaml_first_file_id(local_file: &std::path::Path) -> i64 {
+    let Ok(text) = std::fs::read_to_string(local_file) else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(idx) = line.find('&')
+            && line.starts_with("--- !u!")
+        {
+            let rest = &line[idx + 1..];
+            let digits: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(id) = digits.parse::<i64>() {
+                return id;
+            }
+        }
+    }
+    0
+}
+
 pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManifest) {
     if let Ok(mut table) = extracted_assets().lock() {
         table.data_dir = data_dir.clone();
         table.unity_to_local.clear();
+        table.by_guid.clear();
+        table.by_path.clear();
+        table.resources_by_key.clear();
         for scene in &manifest.scenes {
             let local = data_dir.join(&scene.pack_path);
             table
@@ -113,12 +165,50 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
                 table.unity_to_local.insert(stripped.to_string(), local);
             }
         }
+        for entry in &manifest.asset_index {
+            let local = data_dir.join(&entry.pack_path);
+            let main_file_id = if entry.kind == "yaml" {
+                yaml_first_file_id(&local)
+            } else {
+                0
+            };
+            let indexed = IndexedAsset {
+                guid: entry.guid.to_ascii_lowercase(),
+                unity_path: entry.unity_path.clone(),
+                local_file: local,
+                kind: entry.kind.clone(),
+                main_file_id,
+            };
+            if let Some(key) = resources_key_from_unity_path(&entry.unity_path) {
+                table
+                    .resources_by_key
+                    .entry(key)
+                    .or_default()
+                    .push(indexed.clone());
+            }
+            table.by_guid.insert(indexed.guid.clone(), indexed.clone());
+            table
+                .by_path
+                .insert(indexed.unity_path.to_ascii_lowercase(), indexed);
+        }
     }
 }
 
 fn resolve_local_document_path(req_path: &str) -> Option<PathBuf> {
-    let normalized = req_path.replace('\\', "/");
+    let trimmed = req_path.strip_prefix("raw:").unwrap_or(req_path);
+    let normalized = trimmed.replace('\\', "/");
     if let Ok(table) = extracted_assets().lock() {
+        let lower = normalized.to_ascii_lowercase();
+        if let Some(indexed) = table.by_guid.get(&lower)
+            && indexed.local_file.is_file()
+        {
+            return Some(indexed.local_file.clone());
+        }
+        if let Some(indexed) = table.by_path.get(&lower)
+            && indexed.local_file.is_file()
+        {
+            return Some(indexed.local_file.clone());
+        }
         if let Some(p) = table.unity_to_local.get(&normalized)
             && p.is_file()
         {
@@ -168,8 +258,8 @@ pub unsafe extern "C" fn unbound_android_free_buffer(buf: NativeBuffer) {
 pub unsafe extern "C" fn unbound_android_call(
     method: *const u8,
     method_len: i32,
-    _request: *const u8,
-    _request_len: i32,
+    request: *const u8,
+    request_len: i32,
     out_buf: *mut NativeBuffer,
 ) -> i32 {
     if out_buf.is_null() {
@@ -181,19 +271,127 @@ pub unsafe extern "C" fn unbound_android_call(
     } else {
         std::borrow::Cow::Borrowed("")
     };
-    let reply: String = match name.as_ref() {
+    let req_str = if !request.is_null() && request_len > 0 {
+        let s = unsafe { std::slice::from_raw_parts(request, request_len as usize) };
+        String::from_utf8_lossy(s)
+    } else {
+        std::borrow::Cow::Borrowed("{}")
+    };
+    match name.as_ref() {
+        "asset-info" => {
+            let req_json: serde_json::Value =
+                serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
+            let guid = req_json
+                .get("guid")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_lowercase());
+            let path = req_json
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.replace('\\', "/").to_ascii_lowercase());
+            let found = extracted_assets().lock().ok().and_then(|t| {
+                if let Some(g) = guid.as_deref() {
+                    t.by_guid.get(g).cloned()
+                } else if let Some(p) = path.as_deref() {
+                    t.by_path.get(p).cloned()
+                } else {
+                    None
+                }
+            });
+            if let Some(a) = found {
+                let reply = serde_json::json!({
+                    "guid": a.guid,
+                    "path": a.unity_path,
+                    "file": a.local_file.to_string_lossy(),
+                    "kind": a.kind,
+                    "mainFileId": a.main_file_id,
+                    "importer": serde_json::Value::Null,
+                    "importerFileId": 0,
+                    "listedKind": a.kind,
+                    "importerOverride": false,
+                    "managed": false,
+                })
+                .to_string();
+                unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+                0
+            } else {
+                let err = format!(
+                    "no asset {}",
+                    guid.as_deref().or(path.as_deref()).unwrap_or("")
+                );
+                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                1
+            }
+        }
+        "resources-find" => {
+            let req_json: serde_json::Value =
+                serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
+            let key = req_json
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_ascii_lowercase();
+            let folder = req_json
+                .get("folder")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut list: Vec<serde_json::Value> = Vec::new();
+            if let Ok(table) = extracted_assets().lock() {
+                if folder {
+                    let prefix = if key.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{key}/")
+                    };
+                    for (k, entries) in &table.resources_by_key {
+                        if k.starts_with(&prefix) || *k == key {
+                            for e in entries {
+                                list.push(serde_json::json!({
+                                    "guid": e.guid,
+                                    "path": e.unity_path,
+                                }));
+                            }
+                        }
+                    }
+                } else if let Some(entries) = table.resources_by_key.get(&key) {
+                    for e in entries {
+                        list.push(serde_json::json!({
+                            "guid": e.guid,
+                            "path": e.unity_path,
+                        }));
+                    }
+                }
+            }
+            let reply = serde_json::Value::Array(list).to_string();
+            unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+            0
+        }
         "asset-list"
-        | "resources-find"
         | "audio-mic-devices"
         | "audio-spatializer-names"
-        | "audio-mixer-effect-names" => "[]".to_string(),
-        "audio-spatializer-name" => "\"\"".to_string(),
-        "audio-renderer-start" | "audio-renderer-stop" => "false".to_string(),
-        "audio-renderer-count" => "0".to_string(),
-        _ => "{}".to_string(),
-    };
-    unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
-    0
+        | "audio-mixer-effect-names" => {
+            unsafe { *out_buf = NativeBuffer::from_vec(b"[]".to_vec()) };
+            0
+        }
+        "audio-spatializer-name" => {
+            unsafe { *out_buf = NativeBuffer::from_vec(b"\"\"".to_vec()) };
+            0
+        }
+        "audio-renderer-start" | "audio-renderer-stop" => {
+            unsafe { *out_buf = NativeBuffer::from_vec(b"false".to_vec()) };
+            0
+        }
+        "audio-renderer-count" => {
+            unsafe { *out_buf = NativeBuffer::from_vec(b"0".to_vec()) };
+            0
+        }
+        _ => {
+            unsafe { *out_buf = NativeBuffer::from_vec(b"{}".to_vec()) };
+            0
+        }
+    }
 }
 
 /// Loads a Unity YAML document (`.unity`, `.prefab`, `.mat`, `.asset`) from extracted APK assets
@@ -413,6 +611,8 @@ mod android_coreclr {
     struct BootAssemblyJson<'a> {
         name: &'a str,
         dll: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plugin_guid: Option<&'a str>,
         scripts: Vec<BootScriptJson<'a>>,
     }
 
@@ -717,6 +917,7 @@ mod android_coreclr {
                     .map(|a| BootAssemblyJson {
                         name: &a.name,
                         dll: data_dir.join(&a.pack_path).to_string_lossy().into_owned(),
+                        plugin_guid: a.plugin_guid.as_deref(),
                         scripts: a
                             .scripts
                             .iter()

@@ -38,6 +38,18 @@ pub struct AndroidPackManifest {
     pub preloaded_plugins: Vec<String>,
     /// Packed asset paths relative to `assets/unbound/`.
     pub assets: Vec<String>,
+    /// Asset metadata index (`guid`, Unity path, pack path, kind) for Android `asset-info` and
+    /// `Resources.Load` (`resources-find`).
+    #[serde(default)]
+    pub asset_index: Vec<PackedAssetEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackedAssetEntry {
+    pub guid: String,
+    pub unity_path: String,
+    pub pack_path: String,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +63,8 @@ pub struct PackedSceneEntry {
 pub struct PackedAssemblyEntry {
     pub name: String,
     pub pack_path: String,
+    #[serde(default)]
+    pub plugin_guid: Option<String>,
     #[serde(default)]
     pub scripts: Vec<PackedScriptEntry>,
 }
@@ -86,6 +100,7 @@ impl Default for AndroidPackManifest {
             native_plugins: Vec::new(),
             preloaded_plugins: Vec::new(),
             assets: Vec::new(),
+            asset_index: Vec::new(),
         }
     }
 }
@@ -156,6 +171,7 @@ mod tests {
             game_assemblies: vec![PackedAssemblyEntry {
                 name: "Assembly-CSharp".into(),
                 pack_path: "game/Assembly-CSharp.dll".into(),
+                plugin_guid: None,
                 scripts: vec![PackedScriptEntry {
                     file_name: "Spinner.cs".into(),
                     class_name: Some("Spinner".into()),

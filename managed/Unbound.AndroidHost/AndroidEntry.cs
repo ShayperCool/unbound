@@ -38,6 +38,7 @@ internal sealed class AndroidAssemblyEntry
 {
     public string Name { get; set; } = "";
     public string Dll { get; set; } = "";
+    public string? PluginGuid { get; set; }
     public List<AndroidScriptEntry> Scripts { get; set; } = new();
 }
 
@@ -168,6 +169,16 @@ public static unsafe class AndroidEntry
         {
             if (s_Initialized) return 0;
 
+            AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            {
+                LogError($"Unbound.AndroidHost: UnhandledException (terminating={args.IsTerminating}): {args.ExceptionObject}");
+            };
+            System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, args) =>
+            {
+                LogError($"Unbound.AndroidHost: UnobservedTaskException: {args.Exception}");
+                args.SetObserved();
+            };
+
             var api = new NativeApi
             {
                 Version = NativeApi.CurrentVersion,
@@ -225,6 +236,7 @@ public static unsafe class AndroidEntry
                 {
                     Name = a.Name,
                     Dll = a.Dll,
+                    PluginGuid = a.PluginGuid,
                     Editor = false,
                 };
                 foreach (var sc in a.Scripts)
@@ -368,6 +380,7 @@ public static unsafe class AndroidEntry
                 {
                     Name = Str(a, "name"),
                     Dll = Str(a, "dll"),
+                    PluginGuid = OptStr(a, "pluginGuid"),
                 };
                 if (a.TryGetProperty("scripts", out var scripts) && scripts.ValueKind == JsonValueKind.Array)
                 {
