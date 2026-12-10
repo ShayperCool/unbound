@@ -8946,6 +8946,80 @@ mod tests {
         );
         assert_eq!(m3, 0x00AB_CDEF);
     }
+
+    #[test]
+    fn gpu_instancing_layout_rejects_scalar_previous_matrix_and_accepts_instanced_array() {
+        let inst_block = unbound_shaders::BlockRange {
+            name: "UnityInstancing_PerDraw0".into(),
+            offset: 0,
+            size: 4096,
+        };
+        let o2w = Uniform {
+            name: "unity_ObjectToWorldArray".into(),
+            offset: 0,
+            scalar: Scalar::Float,
+            rows: 4,
+            columns: 4,
+            count: 2,
+            stride: 64,
+            unread: false,
+        };
+        let prev_array = Uniform {
+            name: "unity_PrevObjectToWorldArray".into(),
+            offset: 128,
+            scalar: Scalar::Float,
+            rows: 4,
+            columns: 4,
+            count: 2,
+            stride: 64,
+            unread: false,
+        };
+        let prev_scalar = Uniform {
+            name: "unity_MatrixPreviousM".into(),
+            offset: 4096,
+            scalar: Scalar::Float,
+            rows: 4,
+            columns: 4,
+            count: 1,
+            stride: 0,
+            unread: false,
+        };
+        let make = |uniforms: Vec<Uniform>| Compiled {
+            vertex: String::new(),
+            fragment: String::new(),
+            vertex_entry: String::new(),
+            fragment_entry: String::new(),
+            uniforms,
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniform_size: 4224,
+            uniform_bindings: Vec::new(),
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: vec!["INSTANCING_ON".into()],
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            blocks: vec![inst_block.clone()],
+            vertex_inputs: true,
+            extra_vertex_inputs: false,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+        };
+
+        let instanced = GpuInstancingLayout::of(&make(vec![o2w.clone(), prev_array]));
+        assert!(instanced.supported_for(0, 2));
+        assert!(!instanced.supported_for(0, 3));
+
+        let scalar_prev = GpuInstancingLayout::of(&make(vec![o2w, prev_scalar]));
+        assert!(!scalar_prev.supported_for(0, 2));
+    }
 }
 
 /// The bind group layout's texel type of a slot's texture.

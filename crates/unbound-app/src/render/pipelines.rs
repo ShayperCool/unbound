@@ -1130,4 +1130,31 @@ mod tests {
             VERTEX_STREAM_BASE_ALL
         );
     }
+
+    #[test]
+    fn can_omit_fragment_for_depth_only_rejects_side_effects() {
+        use super::can_omit_fragment_for_depth_only;
+
+        assert!(can_omit_fragment_for_depth_only(
+            "@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }"
+        ));
+        assert!(!can_omit_fragment_for_depth_only(
+            "@fragment fn fs() { if (true) { discard; } }"
+        ));
+        assert!(!can_omit_fragment_for_depth_only(
+            "@fragment fn fs() -> @builtin(frag_depth) f32 { return 0.5; }"
+        ));
+        assert!(!can_omit_fragment_for_depth_only(
+            "@fragment fn fs() -> @builtin(sample_mask) u32 { return 1u; }"
+        ));
+        assert!(!can_omit_fragment_for_depth_only(
+            "@group(2) @binding(0) var<storage, read_write> buf: array<u32>; @fragment fn fs() {}"
+        ));
+        assert!(!can_omit_fragment_for_depth_only(
+            "@group(1) @binding(0) var img: texture_storage_2d<rgba8unorm, write>; @fragment fn fs() {}"
+        ));
+        assert!(!can_omit_fragment_for_depth_only(
+            "@fragment fn fs() { atomicAdd(&counter, 1u); }"
+        ));
+    }
 }
