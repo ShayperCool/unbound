@@ -2108,9 +2108,12 @@ pub fn generate_nativeaot_trim_descriptor(
             xml.push_str("    <type fullname=\"*\" preserve=\"all\" />\n");
         } else {
             for (ty, mode) in &rule.types {
+                // Unity link.xml uses `/` for nested types (e.g. `Outer/Inner`), whereas .NET
+                // ILLink/NativeAOT trimmer descriptors use `+` (`Outer+Inner`).
+                let il_ty = ty.replace('/', "+");
                 xml.push_str(&format!(
                     "    <type fullname=\"{}\" preserve=\"{}\" />\n",
-                    xml_escape(ty),
+                    xml_escape(&il_ty),
                     xml_escape(mode)
                 ));
             }
@@ -2158,6 +2161,46 @@ fn extract_preserve_derived_attribute_names(source: &str) -> Vec<String> {
         }
     }
     names
+}
+
+/// Extracts simple base class/interface names declared after `:` on `class <class_name>` lines.
+fn extract_class_base_names(source: &str, class_name: &str) -> Vec<String> {
+    let mut bases = Vec::new();
+    let needle = format!("class {class_name}");
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let Some(pos) = trimmed.find(&needle) else {
+            continue;
+        };
+        let rest = &trimmed[pos + needle.len()..];
+        if rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            continue;
+        }
+        let Some((_, base_part)) = rest.split_once(':') else {
+            continue;
+        };
+        let base_list = base_part.split(['{', ';']).next().unwrap_or(base_part);
+        let base_list = base_list.split(" where ").next().unwrap_or(base_list);
+        for raw in base_list.split(',') {
+            let tok = raw.split('<').next().unwrap_or(raw).trim();
+            let simple = tok.rsplit('.').next().unwrap_or(tok).trim();
+            if !simple.is_empty()
+                && simple
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                bases.push(simple.to_string());
+            }
+        }
+    }
+    bases
 }
 
 fn source_uses_preserve_attribute(source: &str, attr_names: &BTreeSet<String>) -> bool {
@@ -3322,6 +3365,7 @@ fn compile_ios_scripts(
     }
 
     // Build script GUID -> (assembly, namespace, class_name, execution_order) table from sources + .meta.
+    let mut player_class_bases: Vec<(String, String, String, Vec<String>)> = Vec::new();
     for (ai, si, source_text) in source_cache {
         let asm = &graph.assemblies[ai];
         let src = &asm.sources[si];
@@ -3357,23 +3401,28 @@ fn compile_ios_scripts(
                 format!("{namespace}.{class_name}")
             };
             if !is_test_or_editor_assembly(&asm.name) {
-                if source_text
-                    .as_deref()
-                    .is_some_and(|t| t.contains("RuntimeInitializeOnLoadMethod"))
-                {
-                    initializer_types
-                        .entry(asm.name.clone())
-                        .or_default()
-                        .insert(full_name.clone());
-                }
-                if source_text
-                    .as_deref()
-                    .is_some_and(|t| source_uses_preserve_attribute(t, &preserve_attr_names))
-                {
-                    preserved_types
-                        .entry(asm.name.clone())
-                        .or_default()
-                        .insert(full_name);
+                if let Some(text) = source_text.as_deref() {
+                    if text.contains("RuntimeInitializeOnLoadMethod") {
+                        initializer_types
+                            .entry(asm.name.clone())
+                            .or_default()
+                            .insert(full_name.clone());
+                    }
+                    if source_uses_preserve_attribute(text, &preserve_attr_names) {
+                        preserved_types
+                            .entry(asm.name.clone())
+                            .or_default()
+                            .insert(full_name.clone());
+                    }
+                    let bases = extract_class_base_names(text, &class_name);
+                    if !bases.is_empty() {
+                        player_class_bases.push((
+                            asm.name.clone(),
+                            full_name.clone(),
+                            class_name.clone(),
+                            bases,
+                        ));
+                    }
                 }
             }
             result.script_map.insert(
@@ -3385,6 +3434,41 @@ fn compile_ios_scripts(
                     execution_order,
                 },
             );
+        }
+    }
+
+    // Preserve compiled player `MonoBehaviour` / `ScriptableObject` / `UIBehaviour` subclasses
+    // (including transitive hierarchies like `DerivedKernel : BaseKernel : MonoBehaviour`) so
+    // runtime `AddComponent<T>()` and `ScriptableObject.CreateInstance<T>()` work under NativeAOT.
+    let mut unity_object_bases: BTreeSet<String> = [
+        "MonoBehaviour",
+        "ScriptableObject",
+        "StateMachineBehaviour",
+        "UIBehaviour",
+        "Graphic",
+        "MaskableGraphic",
+        "Selectable",
+        "TMP_Text",
+        "Component",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    loop {
+        let mut changed = false;
+        for (asm_name, full_name, simple_name, bases) in &player_class_bases {
+            if bases.iter().any(|b| unity_object_bases.contains(b)) {
+                preserved_types
+                    .entry(asm_name.clone())
+                    .or_default()
+                    .insert(full_name.clone());
+                if unity_object_bases.insert(simple_name.clone()) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -6612,6 +6696,13 @@ SpriteRenderer:
             "public class ServiceHelper {}",
             &attrs
         ));
+        assert_eq!(
+            extract_class_base_names(
+                "public class DerivedKernel : BaseKernel, IDisposable {}",
+                "DerivedKernel"
+            ),
+            vec!["BaseKernel".to_string(), "IDisposable".to_string()]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
