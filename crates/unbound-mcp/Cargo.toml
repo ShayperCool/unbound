@@ -1,0 +1,18 @@
+[package]
+name = "unbound-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Model Context Protocol (MCP) server for Unbound Interactive Edit Mode"
+
+[dependencies]
+anyhow.workspace = true
+axum = { version = "0.8" }
+base64 = "0.22"
+futures-core = "0.3"
+libc = "0.2"
+regex-lite = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tracing.workspace = true

@@ -37,6 +37,7 @@ unbound-gi = { path = "crates/unbound-gi" }
 unbound-jobs = { path = "crates/unbound-jobs" }
 unbound-world = { path = "crates/unbound-world" }
 unbound-source-identity = { path = "crates/unbound-source-identity" }
+unbound-mcp = { path = "crates/unbound-mcp" }
 
 [profile.dev]
 opt-level = 1
