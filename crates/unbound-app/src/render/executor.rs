@@ -638,8 +638,8 @@ struct TargetFormatKey {
     alpha_one_mask: u8,
 }
 
-/// Number of per-material SRP cache slots (covers shadow, depth/normals, forward, and mirrored passes).
-const SRP_CACHE_SLOTS: usize = 8;
+/// Number of per-material SRP cache slots (covers shadow, depth/normals, forward, lightmap, and mirrored passes).
+const SRP_CACHE_SLOTS: usize = 12;
 
 #[inline]
 fn pack_state_flags(overlay: bool, invert_culling: bool, wireframe: bool, point_mode: bool) -> u8 {
@@ -704,6 +704,8 @@ struct SrpMaterialCache {
     bound_buffer_handles: Box<[u64]>,
     color_space: i32,
     main_texture: u64,
+    texture_override_hash: u64,
+    texture_overrides: Box<[(PropName, u64)]>,
     topology: resources::Topology,
     index16: bool,
     winding_flip: bool,
@@ -2140,6 +2142,8 @@ pub struct UnityRenderer {
     globals_index: owned::NameIndex,
     /// Monotonic revision incremented whenever `globals` changes.
     globals_revision: u64,
+    /// `globals_revision` at which `globals_index` was last refreshed.
+    globals_index_revision: u64,
     /// Monotonic revision incremented only when a global `PropertyValue::Texture` changes.
     global_textures_revision: u64,
     /// Global `PropertyValue::Buffer` entries mirrored from `globals` for O(1) constant/storage
@@ -2344,6 +2348,7 @@ impl UnityRenderer {
             globals: Arc::new(Vec::new()),
             globals_index: Default::default(),
             globals_revision: 0,
+            globals_index_revision: u64::MAX,
             global_textures_revision: 0,
             global_buffers: Default::default(),
             global_buffers_revision: 0,
@@ -6942,10 +6947,10 @@ impl UnityRenderer {
                         // Taken first: a draw's indices and shape never pass to a later draw.
                         let indices = self.state.draw_indices.take();
                         let raw_shape = self.state.draw_shape.take();
-                        // Direct zero-Vec fast path for simple open-pass SRP draws (majority of
-                        // shadow and 3D draws): avoids `Target` Arc clone and `planned_scratch`.
-                        if open
-                            && !self.framebuffer_dirty
+                        // Direct zero-Vec fast path for simple SRP draws (majority of shadow and
+                        // 3D draws, including the first draw of a pass when `!open`): avoids
+                        // `planned_scratch` and falls back to `plan_draw` on cache miss.
+                        if !self.framebuffer_dirty
                             && self.pending_packed.is_empty()
                             && mesh_instance.is_none()
                             && dots.is_none()
@@ -6958,44 +6963,75 @@ impl UnityRenderer {
                             && self.uav_textures == [0; 8]
                             && !trace_render()
                             && trace_uniforms().is_none()
-                            && let Some(Op::Pass(pass)) = passes.last_mut()
-                            && self
-                                .state
-                                .target
-                                .as_ref()
-                                .is_some_and(|t| Arc::ptr_eq(t, &pass.target))
                         {
                             let overrides = batch.properties(draw.properties);
-                            match self.try_plan_simple_srp_draw(
-                                &draw,
-                                overrides,
-                                &pass.target,
-                                time,
-                                index_range,
-                            ) {
-                                SimpleSrpResult::Hit(mut d) => {
-                                    self.draw_from_first_vertex(&mut d);
-                                    draws += 1;
-                                    let need_msaa = !pass.msaa_marked;
-                                    let need_depth =
-                                        pass.target.depth.is_some() && !pass.depth_marked;
-                                    if need_msaa {
-                                        pass.msaa_marked = true;
+                            if open
+                                && let Some(Op::Pass(pass)) = passes.last_mut()
+                                && self
+                                    .state
+                                    .target
+                                    .as_ref()
+                                    .is_some_and(|t| Arc::ptr_eq(t, &pass.target))
+                            {
+                                match self.try_plan_simple_srp_draw(
+                                    &draw,
+                                    overrides,
+                                    &pass.target,
+                                    time,
+                                    index_range,
+                                ) {
+                                    SimpleSrpResult::Hit(mut d) => {
+                                        self.draw_from_first_vertex(&mut d);
+                                        draws += 1;
+                                        let need_msaa = !pass.msaa_marked;
+                                        let need_depth =
+                                            pass.target.depth.is_some() && !pass.depth_marked;
+                                        if need_msaa {
+                                            pass.msaa_marked = true;
+                                        }
+                                        if need_depth {
+                                            pass.depth_marked = true;
+                                        }
+                                        pass.items.push(PassItem::Draw(d));
+                                        if need_msaa {
+                                            self.mark_msaa_written_if_needed(&pass.target);
+                                        }
+                                        if need_depth {
+                                            self.mark_current_depth_dirty();
+                                        }
+                                        continue;
                                     }
-                                    if need_depth {
-                                        pass.depth_marked = true;
-                                    }
-                                    pass.items.push(PassItem::Draw(d));
-                                    if need_msaa {
-                                        self.mark_msaa_written_if_needed(&pass.target);
-                                    }
-                                    if need_depth {
-                                        self.mark_current_depth_dirty();
-                                    }
-                                    continue;
+                                    SimpleSrpResult::Skip => continue,
+                                    SimpleSrpResult::Miss => {}
                                 }
-                                SimpleSrpResult::Skip => continue,
-                                SimpleSrpResult::Miss => {}
+                            } else if !open && let Some(target) = self.state.target.clone() {
+                                match self.try_plan_simple_srp_draw(
+                                    &draw,
+                                    overrides,
+                                    &target,
+                                    time,
+                                    index_range,
+                                ) {
+                                    SimpleSrpResult::Hit(mut d) => {
+                                        self.sync_msaa_targets(Some(&target), &mut passes);
+                                        let mut pass = self.new_pass(target);
+                                        self.draw_from_first_vertex(&mut d);
+                                        draws += 1;
+                                        let need_depth = pass.target.depth.is_some();
+                                        pass.msaa_marked = true;
+                                        pass.depth_marked = need_depth;
+                                        pass.items.push(PassItem::Draw(d));
+                                        self.mark_msaa_written_if_needed(&pass.target);
+                                        if need_depth {
+                                            self.mark_current_depth_dirty();
+                                        }
+                                        passes.push(Op::Pass(pass));
+                                        open = true;
+                                        continue;
+                                    }
+                                    SimpleSrpResult::Skip => continue,
+                                    SimpleSrpResult::Miss => {}
+                                }
                             }
                         }
                         let shape = DrawShape {
@@ -7884,6 +7920,7 @@ impl UnityRenderer {
         state_flags: u8,
         depth_bias_bits: [u32; 2],
         target_format_key: TargetFormatKey,
+        has_texture_override: bool,
         gpu_batch_fallback: &mut bool,
     ) -> Option<PlannedDraw> {
         let space = self.color_space;
@@ -7895,6 +7932,11 @@ impl UnityRenderer {
         let mirrored = determinant3(&draw.model) < 0.0;
         let winding_flip =
             (((!draw.raw_winding && mirrored) != draw.flip_winding) != top_down) != dots_flip;
+        let tex_override_hash = if has_texture_override {
+            texture_overrides_hash(overrides, true, draw.main_texture)
+        } else {
+            0
+        };
 
         let mat = self.materials.get_mut(&draw.material)?;
         let mut found = None;
@@ -7921,6 +7963,10 @@ impl UnityRenderer {
                 && (cached.can_cross_batch || cached.pending_batch == self.batch_id)
                 && cached.color_space == space
                 && cached.main_texture == draw.main_texture
+                && cached.texture_override_hash == tex_override_hash
+                && (!has_texture_override
+                    || texture_overrides_match(overrides, true, &cached.texture_overrides))
+                && (has_texture_override || cached.texture_overrides.is_empty())
                 && cached.topology == sub.topology
                 && cached.index16 == shape.index16
                 && cached.winding_flip == winding_flip
@@ -7991,7 +8037,10 @@ impl UnityRenderer {
                 vertex_tint(draw.tint, draw.color)
             },
         );
-        self.globals_index.refresh(&self.globals);
+        if self.globals_index_revision != self.globals_revision {
+            self.globals_index.refresh(&self.globals);
+            self.globals_index_revision = self.globals_revision;
+        }
         let material_props: &owned::Material = &resolved.material;
         let globals: &[(PropName, owned::PropertyValue)] = &self.globals;
         let textures = &self.textures;
@@ -8192,10 +8241,7 @@ impl UnityRenderer {
             return SimpleSrpResult::Skip;
         }
         let prop_summary = scan_draw_properties(overrides);
-        if prop_summary.has_texture_override
-            || prop_summary.has_buffer_override
-            || prop_summary.has_mesh_batch_limits
-        {
+        if prop_summary.has_buffer_override || prop_summary.has_mesh_batch_limits {
             return SimpleSrpResult::Miss;
         }
         let Some(mesh) = self.meshes.get(&draw.mesh) else {
@@ -8256,6 +8302,7 @@ impl UnityRenderer {
             state_flags,
             depth_bias_bits,
             target_format_key,
+            prop_summary.has_texture_override,
             &mut ignored,
         ) {
             Some(d) => SimpleSrpResult::Hit(d),
@@ -8383,7 +8430,6 @@ impl UnityRenderer {
         let srp_eligible = self.state.srp_batching
             && no_uav
             && draw_instancing_mode != InstancingMode::MeshReplay
-            && !prop_summary.has_texture_override
             && srp_buffers_ok
             && !prop_summary.has_mesh_batch_limits
             && !trace_render()
@@ -8425,6 +8471,7 @@ impl UnityRenderer {
                 state_flags,
                 depth_bias_bits,
                 target_format_key,
+                prop_summary.has_texture_override,
                 gpu_batch_fallback,
             ) {
                 planned.push(Planned::Draw(d));
@@ -8577,7 +8624,10 @@ impl UnityRenderer {
         let mut untinted_offset = None;
         let linear = space == 1;
         let mesh_replay = mesh_instance.is_some() || prop_summary.has_mesh_batch_limits;
-        self.globals_index.refresh(&self.globals);
+        if self.globals_index_revision != self.globals_revision {
+            self.globals_index.refresh(&self.globals);
+            self.globals_index_revision = self.globals_revision;
+        }
         for &(raw_index, source) in &pass_indices {
             let (pass_index, pass, draw_lab) = match source {
                 0 => (raw_index, &resolved.passes[raw_index], &resolved.lab),
@@ -8605,7 +8655,10 @@ impl UnityRenderer {
                 ) {
                     planned.push(Planned::Grab(copy));
                 }
-                self.globals_index.refresh(&self.globals);
+                if self.globals_index_revision != self.globals_revision {
+                    self.globals_index.refresh(&self.globals);
+                    self.globals_index_revision = self.globals_revision;
+                }
                 continue;
             }
             // The pass's variant for the material's and the global keywords, chosen once per
@@ -8936,7 +8989,10 @@ impl UnityRenderer {
                         }
                     }
                 }
-                self.globals_index.refresh(&self.globals);
+                if self.globals_index_revision != self.globals_revision {
+                    self.globals_index.refresh(&self.globals);
+                    self.globals_index_revision = self.globals_revision;
+                }
             }
             let Some(material_bg) = self.program_bind_group(
                 draw.material,
@@ -9211,9 +9267,18 @@ impl UnityRenderer {
                 } else {
                     0
                 };
-                let override_hash = texture_overrides_hash(&[], false, draw.main_texture);
-                let main_reads_global =
-                    draw.main_texture == 0 && mat_main_tex_handle == 0 && !mat_declares_main_tex;
+                let has_tex_ov = prop_summary.has_texture_override;
+                let override_hash =
+                    texture_overrides_hash(overrides, has_tex_ov, draw.main_texture);
+                let main_tex_prop = self.known_props.main_tex;
+                let override_has_main_tex = has_tex_ov && overrides.iter().any(|(n, v)| {
+                    *n == main_tex_prop
+                        && matches!(v, owned::PropertyValue::Texture { handle, .. } if *handle != 0)
+                });
+                let main_reads_global = draw.main_texture == 0
+                    && mat_main_tex_handle == 0
+                    && !mat_declares_main_tex
+                    && !override_has_main_tex;
                 let (plan_any_global, fast_tex_info) = self
                     .materials
                     .get(&draw.material)
@@ -9232,13 +9297,30 @@ impl UnityRenderer {
                                     && f.texture_group_epoch == self.texture_group_epoch
                                     && (!f.any_render_target
                                         || f.target_generation == self.target_generation)
-                                    && f.override_textures.is_empty()
+                                    && texture_overrides_match(
+                                        overrides,
+                                        has_tex_ov,
+                                        &f.override_textures,
+                                    )
                                     && f.pending_batch == self.batch_id
                             })
                             .map(|f| (f.any_render_target, f.bound_handles.clone()));
                         (any_global, fast)
                     })
                     .unwrap_or((true, None));
+                let tex_override_hash = if has_tex_ov { override_hash } else { 0 };
+                let texture_overrides: Box<[(PropName, u64)]> = if has_tex_ov {
+                    overrides
+                        .iter()
+                        .filter_map(|(name, v)| match *v {
+                            owned::PropertyValue::Texture { handle, .. } => Some((*name, handle)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice()
+                } else {
+                    Box::new([])
+                };
                 let any_global_texture = plan_any_global || main_reads_global;
                 let main_plain = if texture_bg.is_some() {
                     handle::split(main_handle).0
@@ -9332,6 +9414,8 @@ impl UnityRenderer {
                     bound_buffer_handles,
                     color_space: space,
                     main_texture: draw.main_texture,
+                    texture_override_hash: tex_override_hash,
+                    texture_overrides,
                     topology: sub.topology,
                     index16: shape.index16,
                     winding_flip,
@@ -9361,10 +9445,14 @@ impl UnityRenderer {
                             s.as_deref().is_some_and(|c| {
                                 c.pass == entry.pass
                                     && c.pass_tags_id == entry.pass_tags_id
+                                    && c.keyword_set == entry.keyword_set
+                                    && c.target_format_key == entry.target_format_key
                                     && c.instancing_mode == entry.instancing_mode
                                     && c.dots_data_buffer == entry.dots_data_buffer
                                     && c.dots_indirect_vis_buffer == entry.dots_indirect_vis_buffer
                                     && c.dots_indirect == entry.dots_indirect
+                                    && c.texture_override_hash == entry.texture_override_hash
+                                    && c.texture_overrides == entry.texture_overrides
                                     && c.winding_flip == entry.winding_flip
                             })
                         })
