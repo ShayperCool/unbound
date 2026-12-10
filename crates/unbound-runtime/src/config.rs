@@ -304,8 +304,11 @@ pub fn prepare(
             .find(|s| s.enabled)
             .map(|s| s.path.clone())
     });
-    // Edit mode opens no scene unless asked to.
-    let first_scene = if options.edit_mode {
+    // Non-interactive Edit mode (`unbound test`) opens no scene unless asked; interactive
+    // `unbound edit` opens `--scene` or falls back to the first enabled build scene if present.
+    let first_scene = if options.interactive_edit_mode {
+        first_scene.unwrap_or_default()
+    } else if options.edit_mode {
         options.scene.clone().unwrap_or_default()
     } else {
         first_scene.context("no scene to start: the build settings list none; pass --scene")?

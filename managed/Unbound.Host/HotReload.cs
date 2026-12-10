@@ -111,11 +111,10 @@ internal static class HotReload
         {
             compiledByName[asm.Name] = asm;
             if (asm.Status == "compiled" || asm.Status == "cached")
-            {
                 response.CompiledAssemblies.Add(asm.Name);
-                if (!Loaded.TryGetValue(asm.Name, out var oldDll) || !string.Equals(oldDll, asm.Dll, StringComparison.Ordinal))
-                    anyRebuilt = true;
-            }
+            if (!string.IsNullOrEmpty(asm.Dll)
+                && (!Loaded.TryGetValue(asm.Name, out var oldDll) || !string.Equals(oldDll, asm.Dll, StringComparison.Ordinal)))
+                anyRebuilt = true;
             foreach (var err in asm.Errors)
             {
                 response.ErrorCount++;
@@ -153,7 +152,8 @@ internal static class HotReload
             return response;
         }
 
-        bool shouldReload = request.Reload && (anyRebuilt || request.Force || request.Assemblies.Count != Loaded.Count);
+        int compiledScriptAssemblyCount = request.Assemblies.Count(a => a.PluginGuid == null);
+        bool shouldReload = request.Reload && (anyRebuilt || request.Force || compiledScriptAssemblyCount != Loaded.Count);
         if (shouldReload && EditorSession.IsPlaying)
         {
             response.Status = "compiled-reload-deferred-playmode";

@@ -12,115 +12,123 @@ pub struct ToolDefinition {
     pub input_schema: Value,
 }
 
-static TOOL_CATALOG: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
-
-pub fn all_tools() -> &'static [ToolDefinition] {
-    TOOL_CATALOG.get_or_init(build_tool_catalog).as_slice()
-}
-
-pub fn is_known_tool(name: &str) -> bool {
-    all_tools().iter().any(|t| t.name == name)
-}
-
-pub fn is_immediate_tool(name: &str) -> bool {
-    matches!(name, "session_status" | "console_read" | "console_clear")
-}
-
-fn vec3_schema(description: &str) -> Value {
+fn vec3_schema() -> Value {
     json!({
-        "type": "object",
-        "description": description,
-        "properties": {
-            "x": { "type": "number" },
-            "y": { "type": "number" },
-            "z": { "type": "number" }
-        },
-        "required": ["x", "y", "z"]
+        "description": "[x, y, z] array or {x, y, z} object.",
+        "oneOf": [
+            { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "z": { "type": "number" }
+                }
+            }
+        ]
     })
 }
 
-fn target_properties() -> Map<String, Value> {
-    let mut map = Map::new();
-    map.insert(
-        "target".to_string(),
-        json!({
-            "description": "Target GameObject reference (instanceId integer, GlobalObjectId string, or hierarchy path).",
-            "oneOf": [
-                { "type": "integer" },
-                { "type": "string" }
-            ]
-        }),
-    );
-    map.insert(
-        "instanceId".to_string(),
-        json!({
-            "type": "integer",
-            "description": "Optional Unity Object instance ID."
-        }),
-    );
-    map.insert(
-        "path".to_string(),
-        json!({
-            "type": "string",
-            "description": "Optional hierarchy path (e.g. 'Root/Child')."
-        }),
-    );
-    map.insert(
-        "scene".to_string(),
-        json!({
-            "type": "string",
-            "description": "Optional scene name or asset path when disambiguating hierarchy paths."
-        }),
-    );
-    map
+fn quat_schema() -> Value {
+    json!({
+        "description": "Quaternion as [x, y, z, w] array or {x, y, z, w} object.",
+        "oneOf": [
+            { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+            {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "z": { "type": "number" },
+                    "w": { "type": "number" }
+                }
+            }
+        ]
+    })
 }
 
-fn make_schema(
-    mut properties: Map<String, Value>,
-    required: &[&str],
-    include_wait_controls: bool,
-) -> Value {
-    if include_wait_controls {
-        properties.entry("wait".to_string()).or_insert_with(|| {
-            json!({
-                "type": "boolean",
-                "default": true,
-                "description": "When true (default), waits if the session is in a busy transition phase instead of returning a busy error."
-            })
-        });
-        properties
-            .entry("timeoutMs".to_string())
+fn color_schema() -> Value {
+    json!({
+        "description": "Color as [r, g, b, a?], {r, g, b, a?}, or '#RRGGBB[AA]'.",
+        "oneOf": [
+            { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 4 },
+            {
+                "type": "object",
+                "properties": {
+                    "r": { "type": "number" },
+                    "g": { "type": "number" },
+                    "b": { "type": "number" },
+                    "a": { "type": "number" }
+                }
+            },
+            { "type": "string" }
+        ]
+    })
+}
+
+fn layer_schema() -> Value {
+    json!({
+        "description": "Layer index (0..31) or layer name string.",
+        "oneOf": [
+            { "type": "integer", "minimum": 0, "maximum": 31 },
+            { "type": "string" }
+        ]
+    })
+}
+
+fn build_schema(properties: Value, required: &[&str], include_wait_options: bool) -> Value {
+    let mut props_map = match properties {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    if include_wait_options {
+        props_map
+            .entry("wait".to_string())
             .or_insert_with(|| {
                 json!({
-                    "type": "integer",
-                    "minimum": 0,
-                    "default": DEFAULT_COMMAND_TIMEOUT_MS,
-                    "description": "Maximum time in milliseconds to wait for busy phases and command completion."
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Wait for transitional engine phases (EnteringPlay, ExitingPlay, Compiling, ReloadingDomain) to finish instead of failing with 'busy'."
                 })
             });
+        props_map.entry("timeoutMs".to_string()).or_insert_with(|| {
+            json!({
+                "type": "integer",
+                "minimum": 1,
+                "default": DEFAULT_COMMAND_TIMEOUT_MS,
+                "description": "Maximum milliseconds to wait for readiness and execution."
+            })
+        });
     }
 
     let mut schema = Map::new();
     schema.insert("type".to_string(), Value::String("object".to_string()));
-    schema.insert("properties".to_string(), Value::Object(properties));
+    schema.insert("properties".to_string(), Value::Object(props_map));
     if !required.is_empty() {
         schema.insert(
             "required".to_string(),
             Value::Array(
                 required
                     .iter()
-                    .map(|r| Value::String((*r).to_string()))
+                    .map(|name| Value::String((*name).to_string()))
                     .collect(),
             ),
         );
     }
+    schema.insert("additionalProperties".to_string(), Value::Bool(false));
     Value::Object(schema)
 }
 
-fn props(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(map) => map,
-        _ => Map::new(),
+fn main_tool(
+    name: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_string(),
+        description: description.to_string(),
+        input_schema: build_schema(properties, required, true),
     }
 }
 
@@ -133,714 +141,688 @@ fn immediate_tool(
     ToolDefinition {
         name: name.to_string(),
         description: description.to_string(),
-        input_schema: make_schema(props(properties), required, false),
+        input_schema: build_schema(properties, required, false),
     }
 }
 
-fn main_tool(
-    name: &str,
-    description: &str,
-    properties: Value,
-    required: &[&str],
-) -> ToolDefinition {
-    ToolDefinition {
-        name: name.to_string(),
-        description: description.to_string(),
-        input_schema: make_schema(props(properties), required, true),
-    }
-}
-
-fn main_target_tool(
-    name: &str,
-    description: &str,
-    extra_properties: Value,
-    required: &[&str],
-) -> ToolDefinition {
-    let mut map = target_properties();
-    for (k, v) in props(extra_properties) {
-        map.insert(k, v);
-    }
-    ToolDefinition {
-        name: name.to_string(),
-        description: description.to_string(),
-        input_schema: make_schema(map, required, true),
-    }
-}
-
-fn build_tool_catalog() -> Vec<ToolDefinition> {
+fn build_all_tools() -> Vec<ToolDefinition> {
     vec![
-        // Section 2: Session & Play (7)
+        // ── Section 2: Session Lifecycle & Play Mode (7) ──────────────────────────────────
         immediate_tool(
             "session_status",
-            "Return the current edit session status snapshot immediately without blocking on busy phases.",
+            "Returns current session phase/mode, compile diagnostics summary, console counts, open scenes, undo/redo availability, and editor camera state immediately from Rust.",
             json!({}),
             &[],
         ),
         main_tool(
             "session_close",
-            "Gracefully shut down the interactive edit session.",
+            "Closes the Edit session cleanly. Refuses if dirty scenes exist unless save: true or discard: true is passed.",
             json!({
-                "save": { "type": "boolean", "default": false, "description": "Save dirty scenes before closing." }
+                "save": { "type": "boolean", "default": false, "description": "Save dirty scenes and assets before closing." },
+                "discard": { "type": "boolean", "default": false, "description": "Discard unsaved changes before closing." }
             }),
             &[],
         ),
         main_tool(
             "play_enter",
-            "Enter Play Mode from Edit Mode.",
-            json!({}),
+            "Snapshots all open scenes (including unsaved edits and isDirty flags) into private storage and enters Play mode.",
+            json!({
+                "disableDomainReload": { "type": "boolean", "description": "Override Enter Play Mode Options to skip domain reload." },
+                "disableSceneReload": { "type": "boolean", "description": "Override Enter Play Mode Options to skip scene reload." }
+            }),
             &[],
         ),
         main_tool(
             "play_stop",
-            "Exit Play Mode and restore Edit Mode scene state.",
+            "Exits Play mode, destroys runtime objects, and restores all pre-Play open scenes including unsaved edits and isDirty flags.",
             json!({}),
             &[],
         ),
-        main_tool(
-            "play_pause",
-            "Pause simulation in Play Mode.",
-            json!({}),
-            &[],
-        ),
+        main_tool("play_pause", "Pauses Play mode simulation.", json!({}), &[]),
         main_tool(
             "play_resume",
-            "Resume simulation from a paused Play Mode state.",
+            "Resumes paused Play mode simulation.",
             json!({}),
             &[],
         ),
         main_tool(
             "play_step",
-            "Advance simulation by a specified number of frames while paused in Play Mode.",
+            "Advances Play mode by one or more frames while paused.",
             json!({
-                "frames": { "type": "integer", "minimum": 1, "default": 1, "description": "Number of frames to step." }
+                "frames": { "type": "integer", "minimum": 1, "default": 1, "description": "Number of Play frames to step." }
             }),
             &[],
         ),
-        // Section 3: Scenes (9)
+        // ── Section 3: Scenes (9) ─────────────────────────────────────────────────────────
         main_tool(
             "scene_new",
-            "Create a new scene in the editor.",
+            "Creates a new scene in Edit mode.",
             json!({
                 "setup": {
                     "type": "string",
-                    "enum": ["empty", "default"],
-                    "default": "default",
-                    "description": "Scene setup template ('empty' or 'default' with camera and directional light)."
+                    "enum": ["DefaultGameObjects", "EmptyScene"],
+                    "default": "DefaultGameObjects",
+                    "description": "Initial scene setup."
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["single", "additive"],
-                    "default": "single",
-                    "description": "Whether to replace open scenes or open additively."
+                    "enum": ["Single", "Additive"],
+                    "default": "Single",
+                    "description": "Replace open scenes or open additively."
                 }
             }),
             &[],
         ),
         main_tool(
             "scene_open",
-            "Open an existing scene asset by path.",
+            "Opens an existing scene asset by project path.",
             json!({
-                "path": { "type": "string", "description": "Project-relative scene asset path (e.g. 'Assets/Scenes/Main.unity')." },
+                "path": { "type": "string", "description": "Project-relative path (e.g. 'Assets/Scenes/Main.unity')." },
                 "mode": {
                     "type": "string",
-                    "enum": ["single", "additive", "additive_without_loading"],
-                    "default": "single",
-                    "description": "OpenSceneMode for loading the scene."
+                    "enum": ["Single", "Additive", "AdditiveWithoutLoading"],
+                    "default": "Single",
+                    "description": "Scene open mode."
                 }
             }),
             &["path"],
         ),
         main_tool(
             "scene_close",
-            "Close an open scene.",
+            "Closes or unloads an open scene.",
             json!({
-                "scene": { "type": "string", "description": "Scene name or asset path to close." },
-                "removeScene": { "type": "boolean", "default": true, "description": "Remove the scene from the hierarchy instead of leaving it unloaded." }
+                "scene": { "type": "string", "description": "Scene path, name, index, or 'handle:<id>'. Defaults to active scene." },
+                "remove": { "type": "boolean", "default": true, "description": "Remove the scene from the hierarchy when true; unload only when false." }
             }),
-            &["scene"],
+            &[],
         ),
         main_tool(
             "scene_set_active",
-            "Set the active scene among currently loaded scenes.",
+            "Sets the active scene among loaded open scenes.",
             json!({
-                "scene": { "type": "string", "description": "Scene name or asset path to make active." }
+                "scene": { "type": "string", "description": "Scene path, name, index, or 'handle:<id>'." }
             }),
             &["scene"],
         ),
         main_tool(
             "scene_save",
-            "Save the active scene or a specified open scene.",
+            "Saves an open scene (supply path for untitled scenes).",
             json!({
-                "scene": { "type": "string", "description": "Optional scene name or path; defaults to active scene." }
+                "scene": { "type": "string", "description": "Scene path, name, index, or 'handle:<id>'. Defaults to active scene." },
+                "path": { "type": "string", "description": "Optional destination path (required for untitled scenes)." }
             }),
             &[],
         ),
         main_tool(
             "scene_save_as",
-            "Save a scene to a new asset path.",
+            "Saves an open scene to a new asset path.",
             json!({
-                "path": { "type": "string", "description": "Destination project-relative .unity path." },
-                "scene": { "type": "string", "description": "Optional source scene name or path; defaults to active scene." },
+                "scene": { "type": "string", "description": "Scene path, name, index, or 'handle:<id>'. Defaults to active scene." },
+                "path": { "type": "string", "description": "Destination project-relative '.unity' path." },
                 "saveAsCopy": { "type": "boolean", "default": false, "description": "Save a copy without changing the open scene's path." }
             }),
             &["path"],
         ),
         main_tool(
             "scene_save_all",
-            "Save all open modified scenes.",
+            "Saves all open scenes that have asset paths.",
             json!({}),
             &[],
         ),
         main_tool(
             "scene_hierarchy",
-            "Inspect the GameObject hierarchy for open scenes.",
+            "Returns the hierarchy of open scenes (or a subtree rooted at rootId) with generation-checked handles, components, and prefab info.",
             json!({
-                "scene": { "type": "string", "description": "Optional scene name or path filter." },
-                "root": {
-                    "description": "Optional root GameObject target (instanceId or hierarchy path).",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }]
-                },
-                "maxDepth": { "type": "integer", "minimum": 0, "description": "Optional maximum traversal depth." },
-                "includeComponents": { "type": "boolean", "default": true, "description": "Include component type names on each node." },
-                "includeInactive": { "type": "boolean", "default": true, "description": "Include inactive GameObjects." }
+                "scene": { "type": "string", "description": "Optional scene path, name, index, or 'handle:<id>' filter." },
+                "rootId": { "type": "string", "description": "Optional root GameObject handle to return a subtree." },
+                "maxDepth": { "type": "integer", "minimum": 0, "description": "Maximum child depth." },
+                "includeComponents": { "type": "boolean", "default": true, "description": "Include component summaries on each GameObject." }
             }),
             &[],
         ),
         main_tool(
             "scene_find",
-            "Search for GameObjects in open scenes by name, tag, layer, or component type.",
+            "Searches open scenes for GameObjects matching name, path, tag, layer, componentType, or prefabAssetPath.",
             json!({
-                "name": { "type": "string", "description": "Substring or pattern matching GameObject name." },
-                "tag": { "type": "string", "description": "Filter by Unity tag." },
-                "layer": {
-                    "description": "Filter by layer name or index.",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }]
-                },
-                "component": { "type": "string", "description": "Filter to GameObjects having this component type." },
-                "scene": { "type": "string", "description": "Optional scene name or path filter." },
-                "includeInactive": { "type": "boolean", "default": true },
-                "limit": { "type": "integer", "minimum": 1, "default": 100 }
+                "name": { "type": "string", "description": "Name filter text or regex." },
+                "matchMode": { "type": "string", "enum": ["substring", "exact", "regex"], "default": "substring" },
+                "path": { "type": "string", "description": "Exact or suffix hierarchy path." },
+                "tag": { "type": "string", "description": "Exact Unity tag." },
+                "layer": layer_schema(),
+                "componentType": { "type": "string", "description": "Component type short or full name." },
+                "prefabAssetPath": { "type": "string", "description": "Source prefab asset path." },
+                "scene": { "type": "string", "description": "Optional scene filter." },
+                "maxDepth": { "type": "integer", "minimum": 0 },
+                "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 200 }
             }),
             &[],
         ),
-        // Section 4: Objects, Transforms, Components, Properties & Undo (16)
+        // ── Section 4: GameObjects, Transforms, Components, Properties & Undo (16) ─────────
         main_tool(
             "gameobject_create",
-            "Create a new GameObject or primitive in the scene.",
+            "Creates an empty or primitive GameObject with optional parent, scene, transform, active state, tag, and layer.",
             json!({
-                "name": { "type": "string", "default": "GameObject", "description": "Name for the new GameObject." },
+                "name": { "type": "string", "description": "GameObject name." },
                 "primitive": {
                     "type": "string",
-                    "enum": ["Sphere", "Capsule", "Cylinder", "Cube", "Plane", "Quad"],
-                    "description": "Optional PrimitiveType to create."
+                    "enum": ["Cube", "Sphere", "Capsule", "Cylinder", "Plane", "Quad"],
+                    "description": "Optional built-in primitive shape."
                 },
-                "parent": {
-                    "description": "Optional parent GameObject target (instanceId or path).",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }]
-                },
-                "scene": { "type": "string", "description": "Optional target scene name or path." },
-                "position": vec3_schema("Optional initial position."),
-                "rotation": vec3_schema("Optional initial Euler rotation in degrees."),
-                "scale": vec3_schema("Optional initial local scale."),
-                "components": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional component type names to attach on creation."
-                },
-                "tag": { "type": "string" },
-                "layer": { "oneOf": [{ "type": "integer" }, { "type": "string" }] },
-                "active": { "type": "boolean", "default": true }
-            }),
-            &[],
-        ),
-        main_target_tool(
-            "gameobject_duplicate",
-            "Duplicate an existing GameObject.",
-            json!({
-                "name": { "type": "string", "description": "Optional name override for the duplicate." },
-                "parent": {
-                    "description": "Optional parent override.",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }]
-                }
-            }),
-            &[],
-        ),
-        main_target_tool(
-            "gameobject_delete",
-            "Delete a GameObject from the scene (supports Undo).",
-            json!({}),
-            &[],
-        ),
-        main_target_tool(
-            "gameobject_modify",
-            "Modify GameObject metadata such as name, active state, tag, layer, static flags, or parent.",
-            json!({
-                "name": { "type": "string" },
+                "parentId": { "type": "string", "description": "Optional parent GameObject handle." },
+                "scene": { "type": "string", "description": "Optional destination scene when parentId is omitted." },
+                "position": vec3_schema(),
+                "localPosition": vec3_schema(),
+                "rotation": quat_schema(),
+                "localRotation": quat_schema(),
+                "eulerAngles": vec3_schema(),
+                "localEulerAngles": vec3_schema(),
+                "localScale": vec3_schema(),
                 "active": { "type": "boolean" },
                 "tag": { "type": "string" },
-                "layer": { "oneOf": [{ "type": "integer" }, { "type": "string" }] },
-                "isStatic": { "type": "boolean" },
-                "parent": {
-                    "description": "New parent target, or null to move to scene root.",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }, { "type": "null" }]
-                },
+                "layer": layer_schema(),
+                "undoGroupName": { "type": "string" }
+            }),
+            &[],
+        ),
+        main_tool(
+            "gameobject_duplicate",
+            "Duplicates a GameObject (and its hierarchy/components) with Undo registration.",
+            json!({
+                "id": { "type": "string", "description": "Source GameObject handle." },
+                "name": { "type": "string", "description": "Optional name for the duplicate." },
+                "parentId": { "type": "string", "description": "Optional parent GameObject handle." },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "gameobject_delete",
+            "Deletes a GameObject from the scene.",
+            json!({
+                "id": { "type": "string", "description": "GameObject handle to delete." },
+                "undoGroupName": { "type": "string" }
+            }),
+            &["id"],
+        ),
+        main_tool(
+            "gameobject_modify",
+            "Modifies a GameObject's name, active state, parent, sibling index, tag, layer, or selection.",
+            json!({
+                "id": { "type": "string", "description": "GameObject handle." },
+                "name": { "type": "string" },
+                "active": { "type": "boolean" },
+                "parentId": { "type": ["string", "null"], "description": "New parent GameObject handle, or null to unparent to scene root." },
                 "worldPositionStays": { "type": "boolean", "default": true },
-                "siblingIndex": { "type": "integer", "minimum": 0 }
+                "siblingIndex": { "type": "integer", "minimum": 0 },
+                "tag": { "type": "string" },
+                "layer": layer_schema(),
+                "select": { "type": "boolean", "description": "Set as Selection.activeGameObject when true." },
+                "undoGroupName": { "type": "string" }
             }),
-            &[],
+            &["id"],
         ),
-        main_target_tool(
+        main_tool(
             "transform_get",
-            "Read a GameObject's world and local Transform (and RectTransform if present).",
-            json!({}),
-            &[],
+            "Reads local and world position, rotation, Euler angles, localScale, lossyScale, and basis vectors of a GameObject.",
+            json!({
+                "id": { "type": "string", "description": "GameObject handle." }
+            }),
+            &["id"],
         ),
-        main_target_tool(
+        main_tool(
             "transform_set",
-            "Update a GameObject's Transform position, rotation, or scale.",
+            "Sets local or world position, rotation (quaternion) or eulerAngles, and localScale of a GameObject with Undo.",
             json!({
+                "id": { "type": "string", "description": "GameObject handle." },
                 "space": { "type": "string", "enum": ["local", "world"], "default": "local" },
-                "position": vec3_schema("Position vector."),
-                "rotation": vec3_schema("Euler angles in degrees."),
-                "quaternion": {
-                    "type": "object",
-                    "properties": {
-                        "x": { "type": "number" },
-                        "y": { "type": "number" },
-                        "z": { "type": "number" },
-                        "w": { "type": "number" }
-                    },
-                    "required": ["x", "y", "z", "w"]
-                },
-                "scale": vec3_schema("Local scale vector.")
+                "position": vec3_schema(),
+                "localPosition": vec3_schema(),
+                "rotation": quat_schema(),
+                "localRotation": quat_schema(),
+                "eulerAngles": vec3_schema(),
+                "localEulerAngles": vec3_schema(),
+                "localScale": vec3_schema(),
+                "undoGroupName": { "type": "string" }
             }),
-            &[],
+            &["id"],
         ),
-        main_target_tool(
+        main_tool(
             "component_add",
-            "Add a component by type name to a GameObject.",
+            "Adds a Component to a GameObject by short or full type name.",
             json!({
-                "type": { "type": "string", "description": "Component type name (short or assembly-qualified)." }
+                "gameObjectId": { "type": "string", "description": "Target GameObject handle." },
+                "type": { "type": "string", "description": "Component type name (short or namespace-qualified)." },
+                "undoGroupName": { "type": "string" }
             }),
-            &["type"],
+            &["gameObjectId", "type"],
         ),
-        main_target_tool(
+        main_tool(
             "component_remove",
-            "Remove a component from a GameObject.",
+            "Removes a Component from its GameObject.",
             json!({
-                "component": {
-                    "description": "Component type name or instanceId.",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }]
-                },
-                "index": { "type": "integer", "minimum": 0, "default": 0, "description": "Index when multiple components of the same type exist." }
+                "id": { "type": "string", "description": "Component handle to remove." },
+                "undoGroupName": { "type": "string" }
             }),
-            &["component"],
+            &["id"],
         ),
-        main_target_tool(
+        main_tool(
             "component_set_enabled",
-            "Enable or disable a Behaviour, Renderer, or Collider component.",
+            "Sets the enabled state of a Behaviour, Renderer, or Collider component.",
             json!({
-                "component": {
-                    "description": "Component type name or instanceId.",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }]
-                },
-                "index": { "type": "integer", "minimum": 0, "default": 0 },
-                "enabled": { "type": "boolean" }
+                "id": { "type": "string", "description": "Component handle." },
+                "enabled": { "type": "boolean" },
+                "undoGroupName": { "type": "string" }
             }),
-            &["component", "enabled"],
+            &["id", "enabled"],
         ),
-        main_target_tool(
+        main_tool(
             "component_reorder",
-            "Move a component up or down in a GameObject's component list.",
+            "Reorders a Component up, down, or to a specific targetIndex (>= 1) with Undo.",
             json!({
-                "component": {
-                    "description": "Component type name or instanceId.",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }]
-                },
-                "index": { "type": "integer", "minimum": 0, "default": 0 },
+                "id": { "type": "string", "description": "Component handle." },
                 "direction": { "type": "string", "enum": ["up", "down"] },
-                "steps": { "type": "integer", "minimum": 1, "default": 1 }
+                "targetIndex": { "type": "integer", "minimum": 1 },
+                "undoGroupName": { "type": "string" }
             }),
-            &["component", "direction"],
+            &["id"],
         ),
-        main_target_tool(
+        main_tool(
             "property_get",
-            "Read serialized properties from a GameObject or Component via SerializedObject.",
+            "Reads a SerializedProperty (or lists all visible properties when propertyPath is omitted) on a GameObject or Component.",
             json!({
-                "component": {
-                    "description": "Optional component type name or instanceId.",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }]
-                },
-                "componentIndex": { "type": "integer", "minimum": 0, "default": 0 },
-                "propertyPath": { "type": "string", "description": "Optional SerializedProperty path; omit to list all visible properties." },
-                "maxDepth": { "type": "integer", "minimum": 1, "default": 4 }
+                "targetId": { "type": "string", "description": "GameObject, Component, or Object handle." },
+                "propertyPath": { "type": "string", "description": "SerializedProperty path; omit to list all visible properties." }
             }),
-            &[],
+            &["targetId"],
         ),
-        main_target_tool(
+        main_tool(
             "property_set",
-            "Write a serialized property value on a GameObject or Component via SerializedObject (with Undo).",
+            "Validates and sets a SerializedProperty value on a GameObject or Component with Undo (never leaves partial mutations).",
             json!({
-                "component": {
-                    "description": "Optional component type name or instanceId.",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }]
-                },
-                "componentIndex": { "type": "integer", "minimum": 0, "default": 0 },
-                "propertyPath": { "type": "string", "description": "SerializedProperty path to modify." },
-                "value": { "description": "New property value (scalar, vector, color, object reference, or array)." }
+                "targetId": { "type": "string", "description": "GameObject, Component, or Object handle." },
+                "propertyPath": { "type": "string", "description": "SerializedProperty path." },
+                "value": { "description": "JSON value matching the property's serialized type." },
+                "undoGroupName": { "type": "string" }
             }),
-            &["propertyPath", "value"],
+            &["targetId", "propertyPath", "value"],
         ),
         main_tool(
             "undo_begin_group",
-            "Start a named Undo group so subsequent edits collapse into one undo step.",
+            "Starts an explicit Undo group to collapse multiple mutations into one undoable step.",
             json!({
-                "name": { "type": "string", "description": "Name for the Undo group." }
+                "name": { "type": "string", "default": "MCP Undo Group" }
             }),
-            &["name"],
+            &[],
         ),
         main_tool(
             "undo_end_group",
-            "Collapse and finish the current Undo group.",
+            "Ends and optionally collapses an explicit Undo group.",
             json!({
-                "group": { "type": "integer", "description": "Optional group index returned by undo_begin_group." }
+                "groupId": { "type": "integer", "description": "Group ID returned by undo_begin_group." },
+                "collapse": { "type": "boolean", "default": true }
             }),
             &[],
         ),
         main_tool(
             "undo",
-            "Perform one or more editor Undo operations.",
+            "Performs one or more Undo steps.",
             json!({
-                "steps": { "type": "integer", "minimum": 1, "default": 1 }
+                "steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 1 }
             }),
             &[],
         ),
         main_tool(
             "redo",
-            "Perform one or more editor Redo operations.",
+            "Performs one or more Redo steps.",
             json!({
-                "steps": { "type": "integer", "minimum": 1, "default": 1 }
+                "steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 1 }
             }),
             &[],
         ),
-        // Section 5: Prefabs (9)
+        // ── Section 5: Prefabs (9) ────────────────────────────────────────────────────────
         main_tool(
             "prefab_instantiate",
-            "Instantiate a prefab asset into the active or specified scene as a prefab instance.",
+            "Instantiates a prefab asset into a scene while preserving prefab linkage.",
             json!({
-                "assetPath": { "type": "string", "description": "Project-relative path to the .prefab asset." },
-                "parent": {
-                    "description": "Optional parent GameObject target.",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }]
-                },
-                "scene": { "type": "string", "description": "Optional target scene name or path." },
-                "position": vec3_schema("Optional world position."),
-                "rotation": vec3_schema("Optional Euler rotation in degrees."),
-                "name": { "type": "string", "description": "Optional name override." }
+                "assetPath": { "type": "string", "description": "Prefab asset path (e.g. 'Assets/Prefabs/Hero.prefab')." },
+                "parentId": { "type": "string", "description": "Optional parent GameObject handle." },
+                "scene": { "type": "string", "description": "Optional target scene when parentId is omitted." },
+                "position": vec3_schema(),
+                "localPosition": vec3_schema(),
+                "rotation": quat_schema(),
+                "localRotation": quat_schema(),
+                "eulerAngles": vec3_schema(),
+                "localEulerAngles": vec3_schema(),
+                "localScale": vec3_schema(),
+                "undoGroupName": { "type": "string" }
             }),
             &["assetPath"],
         ),
-        main_target_tool(
+        main_tool(
             "prefab_overrides_get",
-            "List property modifications, added/removed components, and added GameObjects on a prefab instance.",
-            json!({}),
-            &[],
+            "Lists property modifications, object overrides, added/removed components, and added GameObjects on a prefab instance.",
+            json!({
+                "id": { "type": "string", "description": "Prefab instance GameObject handle." }
+            }),
+            &["id"],
         ),
-        main_target_tool(
+        main_tool(
             "prefab_override_apply",
-            "Apply prefab instance overrides back to the source prefab asset.",
+            "Applies overrides from a prefab instance (whole instance, one object, or one property) back to its source prefab asset.",
             json!({
-                "scope": { "type": "string", "enum": ["all", "property", "component", "gameobject"], "default": "all" },
-                "component": { "oneOf": [{ "type": "integer" }, { "type": "string" }] },
-                "propertyPath": { "type": "string" }
+                "id": { "type": "string", "description": "Prefab instance GameObject handle." },
+                "targetId": { "type": "string", "description": "Optional specific object/component handle inside the instance." },
+                "propertyPath": { "type": "string", "description": "Optional specific SerializedProperty path (requires targetId)." }
             }),
-            &[],
+            &["id"],
         ),
-        main_target_tool(
+        main_tool(
             "prefab_override_revert",
-            "Revert prefab instance overrides back to the source prefab asset values.",
+            "Reverts overrides on a prefab instance (whole instance, one object, or one property).",
             json!({
-                "scope": { "type": "string", "enum": ["all", "property", "component", "gameobject"], "default": "all" },
-                "component": { "oneOf": [{ "type": "integer" }, { "type": "string" }] },
-                "propertyPath": { "type": "string" }
+                "id": { "type": "string", "description": "Prefab instance GameObject handle." },
+                "targetId": { "type": "string", "description": "Optional specific object/component handle inside the instance." },
+                "propertyPath": { "type": "string", "description": "Optional specific SerializedProperty path (requires targetId)." }
             }),
-            &[],
+            &["id"],
         ),
-        main_target_tool(
+        main_tool(
             "prefab_create",
-            "Save a scene GameObject as a new prefab asset.",
+            "Saves a scene GameObject as a new prefab asset (or prefab variant if it is already a prefab instance).",
             json!({
-                "assetPath": { "type": "string", "description": "Destination project-relative .prefab path." },
-                "connect": { "type": "boolean", "default": true, "description": "Connect the scene GameObject to the newly created prefab." },
-                "variant": { "type": "boolean", "default": false, "description": "Create a prefab variant when target is already a prefab instance." }
+                "gameObjectId": { "type": "string", "description": "Scene GameObject handle." },
+                "assetPath": { "type": "string", "description": "Destination '.prefab' asset path." },
+                "connect": { "type": "boolean", "default": true, "description": "Connect the scene GameObject as an instance of the saved prefab." }
             }),
-            &["assetPath"],
+            &["gameObjectId", "assetPath"],
         ),
-        main_target_tool(
+        main_tool(
             "prefab_unpack",
-            "Unpack a prefab instance in the scene.",
+            "Unpacks a prefab instance into plain scene GameObjects.",
             json!({
-                "mode": { "type": "string", "enum": ["outermost_root", "completely"], "default": "outermost_root" }
+                "id": { "type": "string", "description": "Prefab instance GameObject handle." },
+                "mode": {
+                    "type": "string",
+                    "enum": ["OutermostRoot", "Completely"],
+                    "default": "OutermostRoot"
+                }
             }),
-            &[],
+            &["id"],
         ),
         main_tool(
             "prefab_edit_open",
-            "Open a prefab asset in isolated Prefab Stage editing mode.",
+            "Loads a prefab asset into an isolated preview edit stage (LoadPrefabContents) so standard object/component/property tools can edit it directly.",
             json!({
-                "assetPath": { "type": "string", "description": "Project-relative path to the .prefab asset." }
+                "assetPath": { "type": "string", "description": "Prefab asset path to open." }
             }),
             &["assetPath"],
         ),
         main_tool(
             "prefab_edit_save",
-            "Save changes in the currently open Prefab Stage.",
-            json!({}),
+            "Saves an open prefab edit stage back to its prefab asset.",
+            json!({
+                "sessionId": { "type": "string", "description": "Optional prefab stage sessionId (defaults to most recently opened)." },
+                "assetPath": { "type": "string", "description": "Optional alternate save path." }
+            }),
             &[],
         ),
         main_tool(
             "prefab_edit_close",
-            "Close the currently open Prefab Stage and return to the main scene stage.",
+            "Closes and unloads an open prefab edit stage.",
             json!({
+                "sessionId": { "type": "string", "description": "Optional prefab stage sessionId (defaults to most recently opened)." },
                 "save": { "type": "boolean", "default": false, "description": "Save changes before closing." }
             }),
             &[],
         ),
-        // Section 6: Assets & Settings (15)
+        // ── Section 6: Assets, Importers & Project Settings (15) ──────────────────────────
         main_tool(
             "asset_list",
-            "List assets under a project directory.",
+            "Lists assets under a project folder with optional glob pattern and type filter.",
             json!({
-                "directory": { "type": "string", "default": "Assets", "description": "Project-relative directory path." },
-                "recursive": { "type": "boolean", "default": true },
-                "limit": { "type": "integer", "minimum": 1, "default": 200 },
-                "offset": { "type": "integer", "minimum": 0, "default": 0 }
+                "folder": { "type": "string", "default": "Assets" },
+                "pattern": { "type": "string", "description": "Optional filename/path glob (e.g. '*.mat')." },
+                "type": { "type": "string", "description": "Optional main asset type name." },
+                "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 200 }
             }),
             &[],
         ),
         main_tool(
             "asset_find",
-            "Search the AssetDatabase using a Unity AssetDatabase.FindAssets filter string.",
+            "Searches project assets via AssetDatabase.FindAssets by query, type, labels, folders, or GUID.",
             json!({
-                "filter": { "type": "string", "description": "Search filter (e.g. 't:Material', 'l:UI', or name substring)." },
-                "searchInFolders": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional list of project-relative folders to search."
-                },
-                "limit": { "type": "integer", "minimum": 1, "default": 200 }
+                "query": { "type": "string" },
+                "type": { "type": "string" },
+                "labels": { "type": "array", "items": { "type": "string" } },
+                "folder": { "type": "string" },
+                "folders": { "type": "array", "items": { "type": "string" } },
+                "guid": { "type": "string" },
+                "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 200 }
             }),
-            &["filter"],
+            &[],
         ),
         main_tool(
             "asset_info",
-            "Get metadata (GUID, main type, importer, labels, dependencies) for an asset.",
+            "Returns GUID, path, type, labels, importer type, and optional dependencies for an asset.",
             json!({
-                "assetPath": { "type": "string", "description": "Project-relative asset path." },
-                "guid": { "type": "string", "description": "Alternative asset GUID." },
-                "includeDependencies": { "type": "boolean", "default": false }
+                "path": { "type": "string" },
+                "guid": { "type": "string" },
+                "includeDependencies": { "type": "boolean", "default": true },
+                "recursiveDependencies": { "type": "boolean", "default": true }
             }),
             &[],
         ),
         main_tool(
             "asset_create",
-            "Create a new asset (ScriptableObject, Material, folder, or text/script file).",
+            "Creates a folder, Material, ScriptableObject, C# script, AnimationClip, Prefab, or text asset.",
             json!({
-                "assetPath": { "type": "string", "description": "Destination project-relative asset path." },
-                "type": { "type": "string", "description": "Asset type name (e.g. 'Material', 'Folder', 'ScriptableObject' subclass, or 'Text')." },
-                "shader": { "type": "string", "description": "Optional shader name when creating a Material." },
-                "content": { "type": "string", "description": "Optional text content when creating a text or C# script file." },
-                "properties": { "type": "object", "description": "Optional initial serialized property map." }
+                "kind": {
+                    "type": "string",
+                    "enum": ["folder", "material", "scriptableObject", "script", "animationClip", "prefab", "text"]
+                },
+                "path": { "type": "string", "description": "Project-relative path under Assets/ or Packages/." },
+                "shader": { "type": "string", "default": "Standard", "description": "Shader name for kind='material'." },
+                "typeName": { "type": "string", "description": "ScriptableObject type name for kind='scriptableObject'." },
+                "contents": { "type": "string", "description": "File text for kind='script' or 'text'." },
+                "overwrite": { "type": "boolean", "default": false }
             }),
-            &["assetPath", "type"],
+            &["kind", "path"],
         ),
         main_tool(
             "asset_copy",
-            "Copy an asset to a new path via AssetDatabase.CopyAsset.",
+            "Copies an asset to a new project path.",
             json!({
                 "sourcePath": { "type": "string" },
-                "destinationPath": { "type": "string" }
+                "destPath": { "type": "string" }
             }),
-            &["sourcePath", "destinationPath"],
+            &["sourcePath", "destPath"],
         ),
         main_tool(
             "asset_move",
-            "Move or rename an asset via AssetDatabase.MoveAsset.",
+            "Moves or renames an asset while preserving its GUID and .meta references.",
             json!({
                 "sourcePath": { "type": "string" },
-                "destinationPath": { "type": "string" }
+                "destPath": { "type": "string" }
             }),
-            &["sourcePath", "destinationPath"],
+            &["sourcePath", "destPath"],
         ),
         main_tool(
             "asset_delete",
-            "Delete an asset via AssetDatabase.DeleteAsset.",
+            "Deletes an asset and its .meta file.",
             json!({
-                "assetPath": { "type": "string" }
+                "path": { "type": "string" }
             }),
-            &["assetPath"],
+            &["path"],
         ),
         main_tool(
             "asset_property_get",
-            "Read serialized properties from an asset (Material, ScriptableObject, etc.).",
+            "Reads a SerializedProperty (or lists all properties) on an asset such as a Material or ScriptableObject.",
             json!({
-                "assetPath": { "type": "string" },
-                "propertyPath": { "type": "string", "description": "Optional SerializedProperty path; omit to list properties." },
-                "maxDepth": { "type": "integer", "minimum": 1, "default": 4 }
+                "path": { "type": "string" },
+                "propertyPath": { "type": "string" }
             }),
-            &["assetPath"],
+            &["path"],
         ),
         main_tool(
             "asset_property_set",
-            "Modify a serialized property on an asset and mark it dirty/saved.",
+            "Sets a SerializedProperty on an asset and optionally saves it to disk.",
             json!({
-                "assetPath": { "type": "string" },
+                "path": { "type": "string" },
                 "propertyPath": { "type": "string" },
-                "value": { "description": "New property value." },
+                "value": { "description": "JSON value matching the property's serialized type." },
                 "save": { "type": "boolean", "default": true }
             }),
-            &["assetPath", "propertyPath", "value"],
+            &["path", "propertyPath", "value"],
         ),
         main_tool(
             "importer_get",
-            "Read AssetImporter settings for an asset.",
+            "Reads AssetImporter properties (TextureImporter, ModelImporter, AudioImporter, MonoImporter, etc.) for an asset.",
             json!({
-                "assetPath": { "type": "string" },
-                "propertyPath": { "type": "string", "description": "Optional importer property path." }
+                "path": { "type": "string" },
+                "propertyPath": { "type": "string" }
             }),
-            &["assetPath"],
+            &["path"],
         ),
         main_tool(
             "importer_set",
-            "Update AssetImporter settings and optionally reimport the asset.",
+            "Updates AssetImporter properties and optionally saves & reimports the asset.",
             json!({
-                "assetPath": { "type": "string" },
-                "settings": { "type": "object", "description": "Map of importer property names/paths to values." },
+                "path": { "type": "string" },
+                "properties": { "type": "object", "description": "Map of SerializedProperty path -> JSON value." },
+                "propertyPath": { "type": "string", "description": "Single property path when not passing 'properties'." },
+                "value": { "description": "Single property value paired with 'propertyPath'." },
                 "reimport": { "type": "boolean", "default": true }
             }),
-            &["assetPath", "settings"],
+            &["path"],
         ),
         main_tool(
             "asset_refresh",
-            "Refresh the AssetDatabase to detect external file changes.",
-            json!({
-                "force": { "type": "boolean", "default": false }
-            }),
+            "Refreshes the AssetDatabase to pick up external filesystem changes.",
+            json!({}),
             &[],
         ),
         main_tool(
             "asset_reimport",
-            "Force reimport of a specific asset.",
+            "Forces reimport of a specific asset.",
             json!({
-                "assetPath": { "type": "string" }
+                "path": { "type": "string" }
             }),
-            &["assetPath"],
+            &["path"],
         ),
         main_tool(
             "project_settings_get",
-            "Read values from a ProjectSettings asset (e.g. TagManager, PhysicsManager, GraphicsSettings, TimeManager).",
+            "Reads ProjectSettings sections (buildScenes, tags, layers, player, editor, all) or an arbitrary ProjectSettings asset.",
             json!({
-                "asset": { "type": "string", "description": "Settings asset name or path (e.g. 'TagManager' or 'ProjectSettings/TagManager.asset')." },
-                "propertyPath": { "type": "string", "description": "Optional SerializedProperty path." }
+                "section": {
+                    "type": "string",
+                    "enum": ["all", "buildScenes", "tags", "layers", "player", "editor", "asset"],
+                    "default": "all"
+                },
+                "assetName": { "type": "string", "description": "Settings asset name when section='asset' (e.g. 'TimeManager')." },
+                "propertyPath": { "type": "string", "description": "Optional SerializedProperty path when section='asset'." }
             }),
-            &["asset"],
+            &[],
         ),
         main_tool(
             "project_settings_set",
-            "Modify a property in a ProjectSettings asset and save.",
+            "Updates ProjectSettings sections (buildScenes, tags, layers, player, editor, asset) and persists them in Unity YAML format.",
             json!({
-                "asset": { "type": "string", "description": "Settings asset name or path." },
-                "propertyPath": { "type": "string" },
-                "value": { "description": "New property value." }
+                "section": {
+                    "type": "string",
+                    "enum": ["buildScenes", "tags", "layers", "player", "editor", "asset"]
+                },
+                "values": { "description": "Section payload (array/object for buildScenes, {add,remove} for tags, {index: name} for layers, settings object for player/editor)." },
+                "assetName": { "type": "string", "description": "Settings asset name when section='asset'." },
+                "propertyPath": { "type": "string", "description": "Property path when section='asset'." },
+                "value": { "description": "Property value when section='asset'." }
             }),
-            &["asset", "propertyPath", "value"],
+            &["section"],
         ),
-        // Section 7: Camera, Screenshots, Input & Wait (9)
+        // ── Section 7: Editor Camera, Screenshots, Input & Wait (9) ───────────────────────
         main_tool(
             "editor_camera_get",
-            "Get the current edit-mode viewport camera pose, projection, and clipping planes.",
+            "Returns the Edit-mode viewport camera transform, projection, backgroundColor, showGrid, and showGizmos state.",
             json!({}),
             &[],
         ),
         main_tool(
             "editor_camera_set",
-            "Set the edit-mode viewport camera position, orientation, target, or projection parameters.",
+            "Configures the Edit-mode viewport camera transform, FOV/orthographic settings, clip planes, background color, grid, and gizmos.",
             json!({
-                "position": vec3_schema("Camera world position."),
-                "rotation": vec3_schema("Camera Euler rotation in degrees."),
-                "lookAt": vec3_schema("Optional world point for the camera to look at."),
-                "fov": { "type": "number", "minimum": 1.0, "maximum": 179.0 },
+                "position": vec3_schema(),
+                "rotation": quat_schema(),
+                "eulerAngles": vec3_schema(),
+                "fov": { "type": "number", "minimum": 1, "maximum": 179 },
                 "orthographic": { "type": "boolean" },
-                "orthographicSize": { "type": "number", "minimum": 0.001 },
-                "nearClip": { "type": "number", "minimum": 0.0001 },
-                "farClip": { "type": "number", "minimum": 0.01 }
+                "orthographicSize": { "type": "number", "exclusiveMinimum": 0 },
+                "nearClip": { "type": "number", "exclusiveMinimum": 0 },
+                "farClip": { "type": "number", "exclusiveMinimum": 0 },
+                "backgroundColor": color_schema(),
+                "showGrid": { "type": "boolean" },
+                "showGizmos": { "type": "boolean" }
             }),
             &[],
         ),
-        main_target_tool(
+        main_tool(
             "editor_camera_focus",
-            "Frame the edit-mode viewport camera on a GameObject or world bounds.",
+            "Frames the Edit-mode viewport camera onto a target GameObject's bounds or a world point.",
             json!({
-                "distance": { "type": "number", "minimum": 0.01, "description": "Optional framing distance override." },
-                "padding": { "type": "number", "minimum": 1.0, "default": 1.5, "description": "Framing margin multiplier." }
+                "targetId": { "type": "string", "description": "Optional GameObject handle to frame." },
+                "point": vec3_schema(),
+                "distance": { "type": "number", "exclusiveMinimum": 0 },
+                "eulerAngles": vec3_schema()
             }),
             &[],
         ),
         main_tool(
             "screenshot",
-            "Capture a PNG/JPEG screenshot from the scene/editor camera, game camera, or a specific Camera component.",
+            "Captures a PNG screenshot from editor_camera, game_view, or a specific scene camera and returns MCP image content + metadata.",
             json!({
                 "source": {
                     "type": "string",
-                    "enum": ["auto", "editor", "game", "camera"],
-                    "default": "auto",
-                    "description": "Which camera view to capture."
+                    "enum": ["editor_camera", "game_view", "camera"],
+                    "description": "Defaults to 'editor_camera' in Edit mode and 'game_view' in Play mode."
                 },
-                "camera": {
-                    "description": "Target Camera GameObject when source is 'camera'.",
-                    "oneOf": [{ "type": "integer" }, { "type": "string" }]
-                },
-                "width": { "type": "integer", "minimum": 1, "maximum": 4096 },
-                "height": { "type": "integer", "minimum": 1, "maximum": 4096 },
-                "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png" },
-                "quality": { "type": "integer", "minimum": 1, "maximum": 100, "default": 90 },
-                "savePath": { "type": "string", "description": "Optional file path to also write the captured image." }
+                "cameraId": { "type": "string", "description": "Camera component or GameObject handle (implies source='camera')." },
+                "cameraPath": { "type": "string", "description": "Hierarchy path or name of a Camera GameObject (implies source='camera')." },
+                "width": { "type": "integer", "minimum": 16, "maximum": 4096 },
+                "height": { "type": "integer", "minimum": 16, "maximum": 4096 },
+                "savePath": { "type": "string", "description": "Optional file path to also write the PNG bytes to disk." }
             }),
             &[],
         ),
         main_tool(
             "input_mouse",
-            "Inject synthetic mouse move, click, button down/up, drag, or scroll events into Play Mode.",
+            "Injects mouse move, button down/up, click, drag, or scroll wheel events into the running engine.",
             json!({
-                "action": {
-                    "type": "string",
-                    "enum": ["move", "down", "up", "click", "drag", "scroll"]
-                },
-                "x": { "type": "number", "description": "Viewport X coordinate (pixels, or normalized 0..1 when normalized=true)." },
-                "y": { "type": "number", "description": "Viewport Y coordinate." },
-                "toX": { "type": "number", "description": "End X coordinate for drag." },
-                "toY": { "type": "number", "description": "End Y coordinate for drag." },
-                "button": { "type": "integer", "minimum": 0, "maximum": 4, "default": 0 },
-                "deltaX": { "type": "number", "default": 0.0 },
-                "deltaY": { "type": "number", "default": 0.0 },
-                "normalized": { "type": "boolean", "default": false },
-                "frames": { "type": "integer", "minimum": 1, "default": 1 }
+                "action": { "type": "string", "enum": ["move", "down", "up", "click", "drag", "scroll"] },
+                "x": { "type": "number", "description": "Viewport X in pixels from top-left." },
+                "y": { "type": "number", "description": "Viewport Y in pixels from top-left." },
+                "toX": { "type": "number", "description": "Drag destination X in pixels." },
+                "toY": { "type": "number", "description": "Drag destination Y in pixels." },
+                "deltaX": { "type": "number", "description": "Horizontal scroll delta in notches." },
+                "deltaY": { "type": "number", "description": "Vertical scroll delta in notches." },
+                "button": { "type": "integer", "minimum": 0, "maximum": 6, "default": 0 },
+                "steps": { "type": "integer", "minimum": 1, "maximum": 120, "default": 5, "description": "Interpolation frames for drag." }
             }),
             &["action"],
         ),
         main_tool(
             "input_key",
-            "Inject synthetic keyboard press, down, or up events into Play Mode.",
+            "Injects keyboard down, up, or press events using Unity KeyCode names.",
             json!({
                 "action": { "type": "string", "enum": ["down", "up", "press"] },
-                "key": { "type": "string", "description": "Unity KeyCode name (e.g. 'W', 'Space', 'Return', 'LeftArrow')." },
-                "frames": { "type": "integer", "minimum": 1, "default": 1 }
+                "key": { "type": "string", "description": "Unity KeyCode name (e.g. 'Space', 'W', 'Return', 'LeftArrow')." },
+                "holdFrames": { "type": "integer", "minimum": 1, "maximum": 120, "default": 1, "description": "Frames to hold before release for action='press'." }
             }),
             &["action", "key"],
         ),
         main_tool(
             "input_text",
-            "Inject text input characters into the active UI/game input handler.",
+            "Injects typed text characters into the engine input stream.",
             json!({
                 "text": { "type": "string" }
             }),
@@ -848,109 +830,120 @@ fn build_tool_catalog() -> Vec<ToolDefinition> {
         ),
         main_tool(
             "wait_frames",
-            "Advance and wait for a specific number of rendered/simulated frames.",
+            "Advances the engine loop by N frames before returning.",
             json!({
-                "frames": { "type": "integer", "minimum": 1, "default": 1 }
+                "frames": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1 }
             }),
-            &[],
+            &["frames"],
         ),
         main_tool(
             "wait_for",
-            "Wait until a condition is met (console log match, object presence, property value, or phase).",
+            "Polls frame-by-frame up to timeoutMs/maxFrames until a scene object, SerializedProperty value, or console log matches.",
             json!({
-                "condition": {
+                "kind": {
                     "type": "string",
-                    "enum": ["log", "phase", "object_exists", "object_missing", "property"]
+                    "enum": ["object_exists", "object_missing", "property", "console_log"]
                 },
-                "pattern": { "type": "string", "description": "Substring or regex pattern for 'log' condition." },
-                "regex": { "type": "boolean", "default": false },
+                "name": { "type": "string", "description": "Exact GameObject name for object_exists/object_missing." },
+                "path": { "type": "string", "description": "Hierarchy path for object_exists/object_missing." },
+                "targetId": { "type": "string", "description": "Target handle for kind='property'." },
+                "propertyPath": { "type": "string", "description": "Property path for kind='property'." },
+                "expected": { "description": "Expected JSON value for kind='property'." },
+                "pattern": { "type": "string", "description": "Substring or regex pattern for kind='console_log'." },
+                "regex": { "type": "boolean", "default": false, "description": "Interpret 'pattern' as a regex for kind='console_log'." },
                 "levels": {
                     "type": "array",
                     "items": { "type": "string", "enum": ["log", "warning", "error", "assert", "exception"] }
                 },
-                "afterSeq": { "type": "integer", "minimum": 0 },
-                "phase": { "type": "string", "description": "Target SessionPhase for 'phase' condition." },
-                "target": { "oneOf": [{ "type": "integer" }, { "type": "string" }] },
-                "component": { "oneOf": [{ "type": "integer" }, { "type": "string" }] },
-                "propertyPath": { "type": "string" },
-                "equals": { "description": "Expected property value for 'property' condition." },
-                "maxFrames": { "type": "integer", "minimum": 1 }
+                "includeExisting": { "type": "boolean", "default": true, "description": "Check logs already buffered before wait_for started." },
+                "maxFrames": { "type": "integer", "minimum": 1, "maximum": 60000, "default": 600 }
             }),
-            &["condition"],
+            &["kind"],
         ),
-        // Section 8: Console, Compilation, Tests & Editor Commands (7)
+        // ── Section 8: Console, Compilation, Tests & Editor Commands (7) ──────────────────
         immediate_tool(
             "console_read",
-            "Read buffered Unity console logs immediately with optional level/text/regex filtering and pagination.",
+            "Reads buffered Unity console logs immediately from Rust (persists across Play mode and domain reloads).",
             json!({
                 "levels": {
                     "type": "array",
-                    "items": { "type": "string", "enum": ["log", "warning", "error", "assert", "exception"] },
-                    "description": "Optional list of log levels to include."
+                    "items": { "type": "string", "enum": ["log", "warning", "error", "assert", "exception"] }
                 },
-                "search": { "type": "string", "description": "Optional substring or regex search pattern." },
-                "regex": { "type": "boolean", "default": false, "description": "Treat 'search' as a regular expression." },
+                "search": { "type": "string", "description": "Substring or regex search query." },
+                "regex": { "type": "boolean", "default": false },
                 "offset": { "type": "integer", "minimum": 0, "default": 0 },
-                "limit": { "type": "integer", "minimum": 0, "default": 200 }
+                "limit": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 200 }
             }),
             &[],
         ),
         immediate_tool(
             "console_clear",
-            "Clear the in-memory console log buffer immediately.",
+            "Clears the Rust-owned console log buffer immediately.",
             json!({}),
             &[],
         ),
         main_tool(
             "scripts_compile",
-            "Compile project C# scripts and trigger domain reload on success, returning structured diagnostics.",
+            "Compiles project scripts via Roslyn, returns structured diagnostics, and optionally performs an in-process collectible domain reload preserving open scenes.",
             json!({
-                "reload": { "type": "boolean", "default": true, "description": "Perform domain reload if compilation succeeds." }
+                "reload": { "type": "boolean", "default": true },
+                "force": { "type": "boolean", "default": false }
             }),
             &[],
         ),
         main_tool(
             "tests_run",
-            "Run Unity Test Framework EditMode or PlayMode tests and return parsed NUnit results.",
+            "Runs Unity Test Framework tests (EditMode or PlayMode) and returns structured per-test pass/fail/skip results and captured output.",
             json!({
-                "mode": { "type": "string", "enum": ["editmode", "playmode"], "default": "editmode" },
-                "filter": { "type": "string", "description": "Optional test name or regex filter." },
-                "category": { "type": "string", "description": "Optional NUnit category filter." },
-                "assembly": { "type": "string", "description": "Optional test assembly name." }
+                "mode": { "type": "string", "enum": ["EditMode", "PlayMode"], "default": "EditMode" },
+                "filter": { "type": "string", "description": "Semicolon-separated test full names or regexes." },
+                "category": { "type": "string", "description": "Semicolon-separated NUnit categories." },
+                "assemblyNames": { "type": "string", "description": "Semicolon-separated test assembly names." }
             }),
             &[],
         ),
         main_tool(
             "menu_list",
-            "List registered [MenuItem] commands discovered in loaded editor assemblies.",
+            "Lists registered [MenuItem] commands with priority, enabled, and checked states.",
             json!({
-                "prefix": { "type": "string", "description": "Optional menu path prefix filter." }
+                "prefix": { "type": "string", "default": "" },
+                "includeDisabled": { "type": "boolean", "default": true }
             }),
             &[],
         ),
         main_tool(
             "menu_execute",
-            "Execute a registered [MenuItem] command by path.",
+            "Executes a Unity [MenuItem] command by exact menu path.",
             json!({
-                "menuPath": { "type": "string", "description": "Exact MenuItem path (e.g. 'Tools/Build Levels')." }
+                "path": { "type": "string", "description": "Menu item path (e.g. 'Tools/McpTest/Ping')." }
             }),
-            &["menuPath"],
+            &["path"],
         ),
         main_tool(
             "editor_invoke",
-            "Invoke a public static C# editor method with optional JSON arguments.",
+            "Invokes a public static method on an editor or runtime type with JSON arguments.",
             json!({
-                "typeName": { "type": "string", "description": "Full type name (namespace.TypeName)." },
-                "methodName": { "type": "string", "description": "Static method name." },
-                "args": {
-                    "type": "array",
-                    "default": [],
-                    "description": "Optional JSON arguments converted to parameter types."
-                }
+                "typeName": { "type": "string", "description": "Short or namespace-qualified type name." },
+                "methodName": { "type": "string", "description": "Public static method name." },
+                "args": { "type": "array", "description": "Positional JSON arguments." }
             }),
             &["typeName", "methodName"],
         ),
     ]
+}
+
+static TOOLS: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+
+pub fn all_tools() -> &'static [ToolDefinition] {
+    TOOLS.get_or_init(build_all_tools).as_slice()
+}
+
+pub fn is_known_tool(name: &str) -> bool {
+    all_tools().iter().any(|t| t.name == name)
+}
+
+pub fn is_immediate_tool(name: &str) -> bool {
+    matches!(name, "session_status" | "console_read" | "console_clear")
 }
 
 #[cfg(test)]
@@ -959,22 +952,20 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn tool_catalog_has_72_unique_valid_tools() {
+    fn tool_catalog_has_72_unique_valid_schemas() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 72, "expected exact 72 MCP tools");
+        assert_eq!(tools.len(), 72, "expected 72 MCP tools");
 
-        let mut names = HashSet::new();
+        let mut seen = HashSet::new();
         for tool in tools {
+            assert!(!tool.name.is_empty());
+            assert!(!tool.description.is_empty());
             assert!(
-                names.insert(tool.name.as_str()),
+                seen.insert(tool.name.as_str()),
                 "duplicate tool {}",
                 tool.name
             );
-            assert!(
-                !tool.description.is_empty(),
-                "empty description for {}",
-                tool.name
-            );
+
             let schema = tool
                 .input_schema
                 .as_object()
@@ -983,19 +974,30 @@ mod tests {
             let props = schema
                 .get("properties")
                 .and_then(Value::as_object)
-                .expect("schema must have properties object");
+                .expect("properties must be object");
+            if let Some(req) = schema.get("required").and_then(Value::as_array) {
+                for key in req {
+                    let key_str = key.as_str().expect("required key must be string");
+                    assert!(
+                        props.contains_key(key_str),
+                        "tool {} marks '{}' required but it is missing from properties",
+                        tool.name,
+                        key_str
+                    );
+                }
+            }
+
             if is_immediate_tool(&tool.name) {
                 assert!(!props.contains_key("wait"));
-                assert!(!props.contains_key("timeoutMs"));
             } else {
                 assert!(
                     props.contains_key("wait"),
-                    "main-thread tool {} missing wait param",
+                    "main tool {} missing wait",
                     tool.name
                 );
                 assert!(
                     props.contains_key("timeoutMs"),
-                    "main-thread tool {} missing timeoutMs param",
+                    "main tool {} missing timeoutMs",
                     tool.name
                 );
             }

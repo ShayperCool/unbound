@@ -39,24 +39,31 @@ namespace Unbound.Runtime
             string parentId = GetString(args, "parentId");
             string sceneArg = GetString(args, "scene");
 
+            // Validate every parameter up front so invalid arguments never leave orphaned objects.
+            PrimitiveType? primitive = null;
+            if (!string.IsNullOrEmpty(primitiveStr))
+            {
+                if (!Enum.TryParse<PrimitiveType>(primitiveStr, ignoreCase: true, out var parsedPrim))
+                    throw new McpError("invalid_argument", $"Unknown primitive '{primitiveStr}'. Expected Cube, Sphere, Capsule, Cylinder, Plane, or Quad.");
+                primitive = parsedPrim;
+            }
             GameObject parentGo = !string.IsNullOrEmpty(parentId) ? RequireGameObject(parentId, "parentId") : null;
             SceneData targetScene = parentGo != null
                 ? SceneRegistry.Get(parentGo.m_Scene)
                 : ResolveScene(sceneArg, requireLoaded: true);
+            bool? activeVal = GetBool(args, "active");
+            string tagVal = GetString(args, "tag");
+            if (tagVal != null) ValidateTagExists(tagVal);
+            int? layerVal = TryProp(args, "layer", out var layerEl) && layerEl.ValueKind != JsonValueKind.Null
+                ? ParseLayer(layerEl)
+                : (int?)null;
+            var parsedTransform = ParseOptionalTransform(args);
 
             int undoGroup = BeginToolUndo(args, string.IsNullOrEmpty(primitiveStr) ? "Create GameObject" : $"Create {primitiveStr}");
-            GameObject go;
-            if (!string.IsNullOrEmpty(primitiveStr))
-            {
-                if (!Enum.TryParse<PrimitiveType>(primitiveStr, ignoreCase: true, out var prim))
-                    throw new McpError("invalid_argument", $"Unknown primitive '{primitiveStr}'. Expected Cube, Sphere, Capsule, Cylinder, Plane, or Quad.");
-                go = GameObject.CreatePrimitive(prim);
-                if (!string.IsNullOrEmpty(name)) go.name = name;
-            }
-            else
-            {
-                go = new GameObject(string.IsNullOrEmpty(name) ? "GameObject" : name);
-            }
+            GameObject go = primitive.HasValue
+                ? GameObject.CreatePrimitive(primitive.Value)
+                : new GameObject(string.IsNullOrEmpty(name) ? "GameObject" : name);
+            if (primitive.HasValue && !string.IsNullOrEmpty(name)) go.name = name;
 
             if (targetScene != null && go.m_Scene != targetScene.Handle)
                 SceneRegistry.MoveToScene(go, targetScene);
@@ -64,17 +71,11 @@ namespace Unbound.Runtime
             if (parentGo != null)
                 go.transform.SetParent(parentGo.transform, worldPositionStays: false);
 
-            ApplyOptionalTransform(go.transform, args, localByDefault: parentGo != null);
+            ApplyParsedTransform(go.transform, in parsedTransform, localByDefault: parentGo != null);
 
-            if (GetBool(args, "active") is bool activeVal)
-                go.SetActive(activeVal);
-            if (GetString(args, "tag") is string tagVal)
-            {
-                ValidateTagExists(tagVal);
-                go.tag = tagVal;
-            }
-            if (TryProp(args, "layer", out var layerEl) && layerEl.ValueKind != JsonValueKind.Null)
-                go.layer = ParseLayer(layerEl);
+            if (activeVal.HasValue) go.SetActive(activeVal.Value);
+            if (tagVal != null) go.tag = tagVal;
+            if (layerVal.HasValue) go.layer = layerVal.Value;
 
             Undo.RegisterCreatedObjectUndo(go, GetString(args, "undoGroupName", "Create GameObject"));
             EndToolUndo(undoGroup);
@@ -126,45 +127,52 @@ namespace Unbound.Runtime
         static JsonNode HandleGameObjectModify(JsonElement args)
         {
             var go = RequireGameObject(RequireString(args, "id"));
-            int undoGroup = BeginToolUndo(args, "Modify GameObject");
-            Undo.RecordObject(go, "Modify GameObject");
 
-            if (GetString(args, "name") is string newName)
-                go.name = newName;
-            if (GetBool(args, "active") is bool activeVal)
-                go.SetActive(activeVal);
-            if (GetString(args, "tag") is string tagVal)
-            {
-                ValidateTagExists(tagVal);
-                go.tag = tagVal;
-            }
-            if (TryProp(args, "layer", out var layerEl) && layerEl.ValueKind != JsonValueKind.Null)
-                go.layer = ParseLayer(layerEl);
+            // Validate every requested mutation up front so validation failures leave zero partial changes.
+            string newName = GetString(args, "name");
+            bool? activeVal = GetBool(args, "active");
+            string tagVal = GetString(args, "tag");
+            if (tagVal != null) ValidateTagExists(tagVal);
+            int? layerVal = TryProp(args, "layer", out var layerEl) && layerEl.ValueKind != JsonValueKind.Null
+                ? ParseLayer(layerEl)
+                : (int?)null;
 
+            bool changeParent = false;
+            GameObject newParent = null;
+            bool worldStays = GetBool(args, "worldPositionStays") ?? true;
             if (TryProp(args, "parentId", out var parentEl))
             {
-                bool worldStays = GetBool(args, "worldPositionStays") ?? true;
+                changeParent = true;
                 if (parentEl.ValueKind == JsonValueKind.Null || (parentEl.ValueKind == JsonValueKind.String && string.IsNullOrEmpty(parentEl.GetString())))
                 {
-                    Undo.SetTransformParent(go.transform, null, worldStays, "Reparent GameObject");
+                    newParent = null;
                 }
                 else if (parentEl.ValueKind == JsonValueKind.String)
                 {
-                    var parentGo = RequireGameObject(parentEl.GetString(), "parentId");
-                    if (parentGo == go || parentGo.transform.IsChildOf(go.transform))
+                    newParent = RequireGameObject(parentEl.GetString(), "parentId");
+                    if (newParent == go || newParent.transform.IsChildOf(go.transform))
                         throw new McpError("invalid_argument", "Cannot parent a GameObject to itself or one of its descendants.");
-                    Undo.SetTransformParent(go.transform, parentGo.transform, worldStays, "Reparent GameObject");
                 }
                 else
                 {
                     throw new McpError("type_mismatch", "'parentId' must be a GameObject handle string or null.");
                 }
             }
+            int? siblingIdx = GetInt(args, "siblingIndex");
+            bool? selectVal = GetBool(args, "select");
 
-            if (GetInt(args, "siblingIndex") is int siblingIdx)
-                Undo.SetSiblingIndex(go.transform, siblingIdx, "Reorder Sibling");
+            int undoGroup = BeginToolUndo(args, "Modify GameObject");
+            Undo.RecordObject(go, "Modify GameObject");
 
-            if (GetBool(args, "select") == true)
+            if (newName != null) go.name = newName;
+            if (activeVal.HasValue) go.SetActive(activeVal.Value);
+            if (tagVal != null) go.tag = tagVal;
+            if (layerVal.HasValue) go.layer = layerVal.Value;
+            if (changeParent)
+                Undo.SetTransformParent(go.transform, newParent != null ? newParent.transform : null, worldStays, "Reparent GameObject");
+            if (siblingIdx.HasValue)
+                Undo.SetSiblingIndex(go.transform, siblingIdx.Value, "Reorder Sibling");
+            if (selectVal == true)
                 Selection.activeGameObject = go;
 
             EndToolUndo(undoGroup);
@@ -210,31 +218,71 @@ namespace Unbound.Runtime
             return HandleTransformGet(args);
         }
 
-        static void ApplyOptionalTransform(Transform t, JsonElement args, bool localByDefault)
+        readonly struct ParsedTransform
         {
-            if (GetVector3(args, "position") is Vector3 pos)
+            internal readonly Vector3? Position;
+            internal readonly Vector3? LocalPosition;
+            internal readonly Quaternion? Rotation;
+            internal readonly Vector3? EulerAngles;
+            internal readonly Quaternion? LocalRotation;
+            internal readonly Vector3? LocalEulerAngles;
+            internal readonly Vector3? LocalScale;
+
+            internal ParsedTransform(
+                Vector3? position,
+                Vector3? localPosition,
+                Quaternion? rotation,
+                Vector3? eulerAngles,
+                Quaternion? localRotation,
+                Vector3? localEulerAngles,
+                Vector3? localScale)
+            {
+                Position = position;
+                LocalPosition = localPosition;
+                Rotation = rotation;
+                EulerAngles = eulerAngles;
+                LocalRotation = localRotation;
+                LocalEulerAngles = localEulerAngles;
+                LocalScale = localScale;
+            }
+        }
+
+        static ParsedTransform ParseOptionalTransform(JsonElement args) => new ParsedTransform(
+            GetVector3(args, "position"),
+            GetVector3(args, "localPosition"),
+            GetQuaternion(args, "rotation"),
+            GetVector3(args, "eulerAngles"),
+            GetQuaternion(args, "localRotation"),
+            GetVector3(args, "localEulerAngles"),
+            GetVector3(args, "localScale"));
+
+        static void ApplyParsedTransform(Transform t, in ParsedTransform p, bool localByDefault)
+        {
+            if (p.Position is Vector3 pos)
             {
                 if (localByDefault) t.localPosition = pos;
                 else t.position = pos;
             }
-            if (GetVector3(args, "localPosition") is Vector3 lpos)
-                t.localPosition = lpos;
-            if (GetQuaternion(args, "rotation") is Quaternion rot)
+            if (p.LocalPosition is Vector3 lpos) t.localPosition = lpos;
+            if (p.Rotation is Quaternion rot)
             {
                 if (localByDefault) t.localRotation = rot;
                 else t.rotation = rot;
             }
-            else if (GetVector3(args, "eulerAngles") is Vector3 euler)
+            else if (p.EulerAngles is Vector3 euler)
             {
                 if (localByDefault) t.localEulerAngles = euler;
                 else t.eulerAngles = euler;
             }
-            if (GetQuaternion(args, "localRotation") is Quaternion lrot)
-                t.localRotation = lrot;
-            else if (GetVector3(args, "localEulerAngles") is Vector3 leuler)
-                t.localEulerAngles = leuler;
-            if (GetVector3(args, "localScale") is Vector3 scale)
-                t.localScale = scale;
+            if (p.LocalRotation is Quaternion lrot) t.localRotation = lrot;
+            else if (p.LocalEulerAngles is Vector3 leuler) t.localEulerAngles = leuler;
+            if (p.LocalScale is Vector3 scale) t.localScale = scale;
+        }
+
+        static void ApplyOptionalTransform(Transform t, JsonElement args, bool localByDefault)
+        {
+            var parsed = ParseOptionalTransform(args);
+            ApplyParsedTransform(t, in parsed, localByDefault);
         }
 
         static JsonNode HandleComponentAdd(JsonElement args)

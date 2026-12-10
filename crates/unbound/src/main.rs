@@ -521,7 +521,7 @@ fn main() -> anyhow::Result<()> {
                 headless,
                 mcp_stdio,
                 mcp_http,
-                watch: if no_watch { false } else { watch || true },
+                watch: !no_watch,
                 fixed_fps,
                 player_prefs,
                 persistent_data_path,

@@ -193,11 +193,8 @@ namespace Unbound.Runtime
         {
             RequireEditMode("asset_create");
             string kind = RequireString(args, "kind").ToLowerInvariant();
-            string path = RequireString(args, "path").Replace('\\', '/');
+            string path = ValidateProjectAssetPath(RequireString(args, "path"));
             bool overwrite = GetBool(args, "overwrite") ?? false;
-
-            if (!path.StartsWith("Assets/", StringComparison.Ordinal) && !path.StartsWith("Packages/", StringComparison.Ordinal))
-                throw new McpError("invalid_argument", $"Asset path '{path}' must start with 'Assets/' or 'Packages/'.");
 
             switch (kind)
             {
@@ -298,8 +295,8 @@ namespace Unbound.Runtime
         static JsonNode HandleAssetCopy(JsonElement args)
         {
             RequireEditMode("asset_copy");
-            string src = RequireString(args, "sourcePath").Replace('\\', '/');
-            string dst = RequireString(args, "destPath").Replace('\\', '/');
+            string src = ValidateProjectAssetPath(RequireString(args, "sourcePath"), "sourcePath");
+            string dst = ValidateProjectAssetPath(RequireString(args, "destPath"), "destPath");
             if (!AssetDatabase.AssetPathExists(src))
                 throw new McpError("not_found", $"Source asset '{src}' does not exist.");
             EnsureParentFolderExists(dst);
@@ -311,8 +308,8 @@ namespace Unbound.Runtime
         static JsonNode HandleAssetMove(JsonElement args)
         {
             RequireEditMode("asset_move");
-            string src = RequireString(args, "sourcePath").Replace('\\', '/');
-            string dst = RequireString(args, "destPath").Replace('\\', '/');
+            string src = ValidateProjectAssetPath(RequireString(args, "sourcePath"), "sourcePath");
+            string dst = ValidateProjectAssetPath(RequireString(args, "destPath"), "destPath");
             if (!AssetDatabase.AssetPathExists(src))
                 throw new McpError("not_found", $"Source asset '{src}' does not exist.");
             EnsureParentFolderExists(dst);
@@ -325,7 +322,7 @@ namespace Unbound.Runtime
         static JsonNode HandleAssetDelete(JsonElement args)
         {
             RequireEditMode("asset_delete");
-            string path = RequireString(args, "path").Replace('\\', '/');
+            string path = ValidateProjectAssetPath(RequireString(args, "path"));
             if (!AssetDatabase.AssetPathExists(path))
                 throw new McpError("not_found", $"Asset '{path}' does not exist.");
             if (!AssetDatabase.DeleteAsset(path))
@@ -359,8 +356,10 @@ namespace Unbound.Runtime
 
             var result = WriteSerializedProperty(asset, propPath, valEl, withUndo: true);
             EditorUtility.SetDirty(asset);
-            AssetDatabase.SaveAssetIfDirty(asset);
+            bool save = GetBool(args, "save") ?? true;
+            if (save) AssetDatabase.SaveAssetIfDirty(asset);
             result["assetPath"] = path;
+            result["saved"] = save;
             return result;
         }
 
@@ -442,6 +441,29 @@ namespace Unbound.Runtime
                 throw new McpError("not_found", $"Asset '{path}' does not exist.");
             AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
             return BuildAssetSummary(path, AssetDatabase.AssetPathToGUID(path));
+        }
+
+        internal static string ValidateProjectAssetPath(string rawPath, string paramName = "path")
+        {
+            var normalized = (rawPath ?? "").Replace('\\', '/').Trim();
+            if (!normalized.StartsWith("Assets/", StringComparison.Ordinal)
+                && !normalized.StartsWith("Packages/", StringComparison.Ordinal)
+                && !string.Equals(normalized, "Assets", StringComparison.Ordinal))
+                throw new McpError("invalid_argument", $"Parameter '{paramName}' ('{rawPath}') must stay under 'Assets/' or 'Packages/'.");
+
+            var segments = normalized.Split('/');
+            for (int i = 0; i < segments.Length; i++)
+                if (segments[i] == "..")
+                    throw new McpError("invalid_argument", $"Parameter '{paramName}' ('{rawPath}') must not contain '..' traversal segments.");
+
+            if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+            {
+                var rootFull = Path.GetFullPath(ProjectInfo.ProjectPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                var candidateFull = Path.GetFullPath(Path.Combine(ProjectInfo.ProjectPath, normalized));
+                if (!candidateFull.StartsWith(rootFull, StringComparison.Ordinal))
+                    throw new McpError("invalid_argument", $"Parameter '{paramName}' ('{rawPath}') resolves outside the project directory.");
+            }
+            return normalized;
         }
 
         internal static void EnsureParentFolderExists(string assetPath)
