@@ -86,5 +86,54 @@ namespace UnityEngine.Tests
             Assert.Equal(Leg(none), Leg(Clip(new[] { Prop })));
             Assert.NotEqual(0f, Leg(none));
         }
+
+        [Fact]
+        public void ChannelMasksKeepOnlyAnimatedExtraTransformChannels()
+        {
+            var root = AnimationHumanStreamTests.Humanoid(out var animator);
+            m_Created.Add(root);
+            m_Created.Add(animator.avatar);
+            var clip = new AnimationClip { frameRate = 30f };
+            m_Created.Add(clip);
+
+            void AddTransform(string path)
+            {
+                foreach (var attr in new[] { "m_LocalPosition.x", "m_LocalPosition.y", "m_LocalPosition.z",
+                                             "m_LocalRotation.x", "m_LocalRotation.y", "m_LocalRotation.z", "m_LocalRotation.w",
+                                             "m_LocalScale.x", "m_LocalScale.y", "m_LocalScale.z" })
+                {
+                    var keys = new[] { new Keyframe(0f, attr.EndsWith(".w") || attr.StartsWith("m_LocalScale") ? 1f : 0f),
+                                       new Keyframe(1f, attr.EndsWith(".w") || attr.StartsWith("m_LocalScale") ? 1f : 0.25f) };
+                    clip.m_Curves.Add(new ClipCurve
+                    {
+                        Binding = new CurveBinding { Path = path, Attribute = attr, ClassId = EngineTypes.TransformId },
+                        Curve = new AnimationCurve(keys),
+                    });
+                }
+            }
+
+            AddTransform("Hips/LeftUpperLeg");
+            AddTransform(Prop);
+            AddTransform(Elsewhere);
+            clip.m_HumanAvatar = animator.avatar;
+            clip.m_StartTime = 0f;
+            clip.m_StopTime = 1f;
+            clip.m_HasRange = true;
+            clip.m_HumanTransformPaths = new HashSet<string>(new[] { Prop, Elsewhere }, StringComparer.Ordinal);
+            clip.m_HumanTransformChannels = new Dictionary<string, int>(StringComparer.Ordinal)
+            {
+                [Prop] = 1,       // position only
+                [Elsewhere] = 4,  // scale only
+            };
+            clip.ConvertHumanCurves();
+
+            var propAttrs = clip.m_Curves.Where(c => c.Binding.Path == Prop).Select(c => c.Binding.Attribute).OrderBy(a => a, StringComparer.Ordinal).ToArray();
+            Assert.Equal(new[] { "m_LocalPosition.x", "m_LocalPosition.y", "m_LocalPosition.z" }, propAttrs);
+
+            var elseAttrs = clip.m_Curves.Where(c => c.Binding.Path == Elsewhere).Select(c => c.Binding.Attribute).OrderBy(a => a, StringComparer.Ordinal).ToArray();
+            Assert.Equal(new[] { "m_LocalScale.x", "m_LocalScale.y", "m_LocalScale.z" }, elseAttrs);
+
+            Assert.DoesNotContain(clip.m_Curves, c => c.Binding.Path == "Hips/LeftUpperLeg");
+        }
     }
 }

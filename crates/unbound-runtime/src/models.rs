@@ -886,11 +886,26 @@ fn clip_document(clip: &ModelClip, mask: Option<&[(String, f32)]>) -> Document {
     let mut rotations = Vec::new();
     let mut scales = Vec::new();
     // A Humanoid clip's nodes all stay for the conversion; its mask picks, among the paths the
-    // importer lists, the transforms whose curves the converted clip keeps.
-    let human_transforms: Option<Vec<Value>> = clip.human_transforms.as_ref().map(|paths| {
-        human_transforms_kept(paths, mask)
+    // importer lists, the transforms whose curves the converted clip keeps, and
+    // `human_transform_channels` keeps only their animated channels.
+    let kept_human_paths: Option<Vec<String>> = clip
+        .human_transforms
+        .as_ref()
+        .map(|paths| human_transforms_kept(paths, mask));
+    let human_transforms: Option<Vec<Value>> = kept_human_paths
+        .as_ref()
+        .map(|paths| paths.iter().map(|path| scalar(path.as_str())).collect());
+    let human_transform_channels: Option<Vec<Value>> = kept_human_paths.as_ref().map(|paths| {
+        paths
             .iter()
-            .map(|path| scalar(path.as_str()))
+            .map(|path| {
+                let bits = clip
+                    .human_transform_channels
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map_or(7, |&(_, bits)| bits);
+                scalar(bits as i32)
+            })
             .collect()
     });
     for node in &clip.curves {
@@ -1000,6 +1015,10 @@ fn clip_document(clip: &ModelClip, mask: Option<&[(String, f32)]>) -> Document {
             (
                 "m_UnboundHumanTransformPaths",
                 human_transforms.map_or(Value::Null, Value::Seq),
+            ),
+            (
+                "m_UnboundHumanTransformChannels",
+                human_transform_channels.map_or(Value::Null, Value::Seq),
             ),
             ("m_UnboundHumanPartsOff", scalar(clip.human_parts_off)),
             ("m_UnboundTakeStart", scalar(clip.take_start)),
