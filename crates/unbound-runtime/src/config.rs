@@ -28,6 +28,9 @@ pub struct GameOptions {
     /// Start the Editor in Edit mode, as `unbound test` and virtual players do.
     /// Editor callbacks run while the scene waits for Play mode.
     pub edit_mode: bool,
+    /// Start an interactive Edit-mode session (`unbound edit`) where the editor stays alive
+    /// across Edit/Play transitions and accepts live control calls.
+    pub interactive_edit_mode: bool,
     /// The Editor's command line as editor code reads it (`Environment.GetCommandLineArgs`):
     /// Unity's executable and options. Empty: just the executable.
     pub command_line: Vec<String>,
@@ -152,51 +155,22 @@ fn mobile_target_hint(compiled: &CompileResponse, target: &str) -> Option<String
     ))
 }
 
-/// Compiles the game and builds the configuration the managed engine starts from.
-pub fn prepare(
+/// Builds the managed `AssemblyConfig` entries for every assembly in `entries` (paired with
+/// optional compiled `(dll, pdb)` paths) plus every referenced managed plugin assembly.
+pub(crate) fn assembly_configs<'a>(
     project: &Project,
-    runtime: &ManagedRuntime,
-    options: &GameOptions,
-    plugins: &[unbound_project::plugins::Plugin],
-) -> Result<Json> {
-    let start = Instant::now();
-    let graph = project.script_graph_with_plugins(options.mode, &options.target, plugins)?;
-    // Play mode runs inside the Editor, which has every editor assembly loaded (importers, editor
-    // windows, [InitializeOnLoad] code); a player has none.
-    let editor = options.mode == CompileMode::EditorPlayMode;
-    let request = project.compile_request(&graph, options.mode, editor, options.code_optimization);
-    let compiled: CompileResponse = runtime.call("compile", &request)?;
-    if compiled.failed > 0 {
-        let mut message = String::new();
-        for assembly in compiled.assemblies.iter().filter(|a| a.status == "failed") {
-            message.push_str(&format!("\n{}:", assembly.name));
-            for error in assembly.errors.iter().take(10) {
-                message.push_str(&format!("\n  {error}"));
-            }
-        }
-        if let Some(hint) = mobile_target_hint(&compiled, &options.target) {
-            message.push_str(&hint);
-        }
-        bail!("the game's code does not compile (as in the Editor, it cannot be played):{message}");
-    }
-    tracing::info!(
-        "compiled {} assemblies ({} compiled, {} cached) in {}ms",
-        compiled.assemblies.len(),
-        compiled.compiled,
-        compiled.cached,
-        compiled.milliseconds
-    );
-    let facades = ensure_facades(project, runtime)?;
-
+    graph: &unbound_project::Graph,
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a Path>, Option<&'a Path>)>,
+) -> Result<Vec<Json>> {
     let mut assemblies = Vec::new();
     let mut plugins: BTreeSet<PathBuf> = BTreeSet::new();
     // A response file's `-r` may name a plugin no assembly references otherwise (one with Auto
     // Reference off): it loads like the others; class library references do not.
     let mut project_plugins: Option<BTreeSet<PathBuf>> = None;
-    for result in &compiled.assemblies {
+    for (name, dll, pdb) in entries {
         let script = graph
-            .get(&result.name)
-            .context("compiled an assembly the graph lacks")?;
+            .get(name)
+            .with_context(|| format!("assembly `{name}` is missing from the script graph"))?;
         plugins.extend(script.plugins.iter().cloned());
         if let Some(r) = script
             .response_file
@@ -239,9 +213,12 @@ pub fn prepare(
             .map(|p| crate::view::unity_path(project, p))
             .collect();
         assemblies.push(json!({
-            "name": result.name,
-            "dll": result.dll.as_ref().map(|d| crate::view::to_view(project, Path::new(d))),
-            "pdb": result.pdb.as_ref().map(|d| crate::view::to_view(project, Path::new(d))),
+            "name": name,
+            "dll": dll
+                .map(|d| json!(crate::view::to_view(project, d)))
+                .unwrap_or_else(|| json!("")),
+            "pdb": pdb.map(|d| crate::view::to_view(project, d)),
+            "pluginGuid": Json::Null,
             "scripts": scripts,
             "sourcePath": script.sources.first().map(|s| &s.file),
             "editor": script.editor_only,
@@ -262,6 +239,56 @@ pub fn prepare(
     assemblies.extend(plugin_assemblies(&plugins, |p| {
         crate::view::to_view(project, p)
     }));
+    Ok(assemblies)
+}
+
+/// Compiles the game and builds the configuration the managed engine starts from.
+pub fn prepare(
+    project: &Project,
+    runtime: &ManagedRuntime,
+    options: &GameOptions,
+    plugins: &[unbound_project::plugins::Plugin],
+) -> Result<Json> {
+    let start = Instant::now();
+    let graph = project.script_graph_with_plugins(options.mode, &options.target, plugins)?;
+    // Play mode runs inside the Editor, which has every editor assembly loaded (importers, editor
+    // windows, [InitializeOnLoad] code); a player has none.
+    let editor = options.mode == CompileMode::EditorPlayMode;
+    let request = project.compile_request(&graph, options.mode, editor, options.code_optimization);
+    let compiled: CompileResponse = runtime.call("compile", &request)?;
+    if compiled.failed > 0 {
+        let mut message = String::new();
+        for assembly in compiled.assemblies.iter().filter(|a| a.status == "failed") {
+            message.push_str(&format!("\n{}:", assembly.name));
+            for error in assembly.errors.iter().take(10) {
+                message.push_str(&format!("\n  {error}"));
+            }
+        }
+        if let Some(hint) = mobile_target_hint(&compiled, &options.target) {
+            message.push_str(&hint);
+        }
+        bail!("the game's code does not compile (as in the Editor, it cannot be played):{message}");
+    }
+    tracing::info!(
+        "compiled {} assemblies ({} compiled, {} cached) in {}ms",
+        compiled.assemblies.len(),
+        compiled.compiled,
+        compiled.cached,
+        compiled.milliseconds
+    );
+    let facades = ensure_facades(project, runtime)?;
+
+    let assemblies = assembly_configs(
+        project,
+        &graph,
+        compiled.assemblies.iter().map(|result| {
+            (
+                result.name.as_str(),
+                result.dll.as_deref(),
+                result.pdb.as_deref(),
+            )
+        }),
+    )?;
 
     let settings = &project.settings;
     let build_scenes: Vec<Json> = settings
@@ -377,6 +404,7 @@ pub fn prepare(
         config["playerPrefsPath"] = json!(prefs);
     }
     // Outside the literal above, which is at json!'s recursion limit.
+    config["interactiveEditMode"] = json!(options.interactive_edit_mode);
     // The release's build revision (InternalEditorUtility.GetFullUnityVersion), "" unknown.
     config["unityRevision"] = json!(project.revision().unwrap_or_default());
     // SystemInfo.renderingThreadingMode where -force-gfx-mt set it (else the device's own).
@@ -844,7 +872,7 @@ fn input_axes(project: &Project) -> Vec<Json> {
 }
 
 /// `executionOrder` of every script `.meta` (MonoImporter), by script GUID.
-fn execution_orders(graph: &unbound_project::Graph) -> BTreeMap<String, i64> {
+pub(crate) fn execution_orders(graph: &unbound_project::Graph) -> BTreeMap<String, i64> {
     let mut orders = BTreeMap::new();
     for assembly in &graph.assemblies {
         for source in &assembly.sources {

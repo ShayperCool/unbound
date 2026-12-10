@@ -686,18 +686,20 @@ impl Game {
                 }
             }
         }
-        if let Some((typed_events, typed)) = self
-            .typing
-            .iter()
-            .find(|(at, _)| *at == frame)
-            .map(|(_, text)| typing_events(text))
-        {
+        for (_, typed_text) in self.typing.iter().filter(|(at, _)| *at == frame) {
+            let (typed_events, typed) = typing_events(typed_text);
             let offset = text.len() as i32;
             text.extend_from_slice(typed.as_bytes());
             events.extend(typed_events.into_iter().map(|e| KeyEvent {
                 text_start: e.text_start + offset,
                 ..e
             }));
+        }
+        if !self.script.is_empty() {
+            self.script.retain(|(at, _)| *at > frame);
+        }
+        if !self.typing.is_empty() {
+            self.typing.retain(|(at, _)| *at > frame);
         }
         if let Some((at, x, y)) = tap {
             // The release stays where the press was, or the UI would see no click; the pointer
@@ -742,6 +744,170 @@ impl Game {
             self.exit_code = Some(status >> 8);
         }
         status == 0
+    }
+
+    /// Number of frames executed so far.
+    pub fn frame_count(&self) -> u32 {
+        self.frames as u32
+    }
+
+    /// Invokes a managed host control method with raw JSON request/response bytes.
+    pub fn call_managed_raw(&self, method: &str, body: &[u8]) -> Result<Vec<u8>> {
+        self.runtime.call_raw(method, body)
+    }
+
+    /// Invokes a managed host control method with typed JSON request/response payloads.
+    pub fn call_managed_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        req: &Req,
+    ) -> Result<Resp> {
+        self.runtime.call(method, req)
+    }
+
+    /// Runs a single headless frame with zero hardware input, merged with any queued scripted or
+    /// live inputs inside [`Game::frame`]. Returns `false` when the game asked to quit.
+    pub fn step_headless_frame(&mut self, width: i32, height: i32) -> bool {
+        let fixed_step = self.fixed_delta.unwrap_or(0.0);
+        let dt = if self.frames == 0 {
+            0.0
+        } else if let Some(delta) = self.fixed_delta {
+            delta
+        } else {
+            1.0 / 60.0
+        };
+        let input = FrameInput {
+            real_delta_time: dt,
+            screen_width: width,
+            screen_height: height,
+            mouse_x: 0.0,
+            mouse_y: 0.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            mouse_buttons: 0,
+            focused: 1,
+            keys: self.keys.as_ptr(),
+            text: std::ptr::null(),
+            text_length: 0,
+            quit_requested: 0,
+            key_events: std::ptr::null(),
+            key_event_count: 0,
+            paced: 0,
+            raw_motion_x: 0.0,
+            raw_motion_y: 0.0,
+            raw_motion: 0,
+            display_version: crate::display::version(),
+            ime_version: crate::ime::version(),
+            pointer_known: 0,
+            warp_applied: 0,
+            warp_x: 0.0,
+            warp_y: 0.0,
+            pen_events: std::ptr::null(),
+            pen_event_count: 0,
+            fixed_step,
+        };
+        self.frame(&input)
+    }
+
+    /// Queues a pointer move (window pixels from top-left) at `self.frames + frame_offset`.
+    pub fn inject_mouse_move(&mut self, frame_offset: u32, x: f32, y: f32) {
+        let target = self.frames.saturating_add(u64::from(frame_offset));
+        self.script.push((target, ScriptedInput::Move(x, y)));
+    }
+
+    /// Queues a mouse button press/release (`0 => Mouse0`, `1 => Mouse1`, ..., `6 => Mouse6`)
+    /// at `self.frames + frame_offset`.
+    pub fn inject_mouse_button(&mut self, frame_offset: u32, button: u8, down: bool) {
+        if button > 6 {
+            tracing::warn!("ignoring out-of-range mouse button {button} (expected 0..=6)");
+            return;
+        }
+        let target = self.frames.saturating_add(u64::from(frame_offset));
+        self.script.push((
+            target,
+            ScriptedInput::Key {
+                code: scripted::MOUSE0 + u16::from(button),
+                down,
+            },
+        ));
+    }
+
+    /// Queues a mouse wheel scroll delta at `self.frames + frame_offset`.
+    pub fn inject_mouse_scroll(&mut self, frame_offset: u32, dx: f32, dy: f32) {
+        let target = self.frames.saturating_add(u64::from(frame_offset));
+        self.script.push((target, ScriptedInput::Scroll(dx, dy)));
+    }
+
+    /// Queues a Unity `KeyCode` press/release by name at `self.frames + frame_offset`.
+    pub fn inject_key(&mut self, frame_offset: u32, key_name: &str, down: bool) -> Result<()> {
+        let code = scripted::key_code(key_name.trim()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown key `{key_name}` (expected a Unity KeyCode name, e.g. W, Space, LeftArrow, Mouse0)"
+            )
+        })?;
+        let target = self.frames.saturating_add(u64::from(frame_offset));
+        self.script
+            .push((target, ScriptedInput::Key { code, down }));
+        Ok(())
+    }
+
+    /// Queues typed text at `self.frames + frame_offset` (key press + release per character).
+    pub fn inject_text(&mut self, frame_offset: u32, text: &str) {
+        let target = self.frames.saturating_add(u64::from(frame_offset));
+        self.typing.push((target, text.to_string()));
+    }
+
+    /// Polls the active project file watcher, returning settled changes if any occurred.
+    pub fn poll_watcher_changes(&mut self) -> Option<Changes> {
+        let changes = self.watcher.as_mut()?.poll();
+        (!changes.is_empty()).then_some(changes)
+    }
+
+    /// Consumes and returns `(compile_requested, script_reload_requested)` set by scripts
+    /// (`CompilationPipeline.RequestScriptCompilation`, `EditorUtility.RequestScriptReload`).
+    pub fn take_pending_compile_request(&self) -> (bool, bool) {
+        (
+            COMPILE_REQUESTED.swap(false, Ordering::SeqCst),
+            SCRIPT_RELOAD_REQUESTED.swap(false, Ordering::SeqCst),
+        )
+    }
+
+    /// Refreshes the native asset table, rescans the project's script graph, builds the
+    /// compilation request and assembly metadata, and invokes managed `mcp-compile-reload`.
+    pub fn edit_compile_and_reload(&mut self, reload: bool, force: bool) -> Result<Json> {
+        let _ = state::refresh_assets();
+        self.project = Project::open_with_options(&self.project.root, &self.project.open_options)?;
+        apply_define_overrides(&mut self.project.settings);
+        let plugins = crate::prepare_plugins(&self.project);
+        let graph = self.project.script_graph_with_plugins(
+            self.options.mode,
+            &self.options.target,
+            &plugins,
+        )?;
+        let editor = self.options.mode == unbound_compat::CompileMode::EditorPlayMode;
+        let request = self.project.compile_request(
+            &graph,
+            self.options.mode,
+            editor,
+            self.options.code_optimization,
+        );
+        let assemblies = crate::config::assembly_configs(
+            &self.project,
+            &graph,
+            request
+                .assemblies
+                .iter()
+                .map(|spec| (spec.name.as_str(), None, None)),
+        )?;
+        let execution_orders = crate::config::execution_orders(&graph);
+        let payload = serde_json::json!({
+            "compile": request,
+            "assemblies": assemblies,
+            "executionOrders": execution_orders,
+            "reload": reload,
+            "force": force,
+        });
+        self.runtime.call("mcp-compile-reload", &payload)
     }
 
     /// The exit code the game asked to quit with, once it has.

@@ -436,6 +436,34 @@ pub fn provide_plugin_interfaces(device: unbound_compat::GraphicsDevice) {
     let _ = device;
 }
 
+/// Owns the GPU device and capture handles for a headless renderer (no `winit` window).
+pub struct HeadlessRenderer {
+    _resources: render::device::RenderResources,
+    _captures: render::WindowCaptures,
+}
+
+/// Installs the GPU renderer onto `backend` without creating a `winit` window.
+pub fn init_headless_renderer(
+    backend: &Arc<GpuBackend>,
+    shader_roots: &[PathBuf],
+    shader_compiler: Option<unbound_shaders::Settings>,
+    metal_packed_measured: bool,
+) -> Result<HeadlessRenderer> {
+    let resources = render::device::try_take_started(unbound_runtime::graphics_device::get())
+        .context("no graphics device available for headless rendering")?;
+    let captures = render::install_renderer(
+        &resources,
+        backend,
+        shader_roots,
+        shader_compiler,
+        metal_packed_measured,
+    );
+    Ok(HeadlessRenderer {
+        _resources: resources,
+        _captures: captures,
+    })
+}
+
 /// Runs the windowed app until the game quits or the window closes. `backend` must be the
 /// backend the driver's frames submit to.
 pub fn run(

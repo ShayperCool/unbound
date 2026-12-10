@@ -1197,6 +1197,17 @@ unsafe fn text<'a>(data: *const u8, length: i32) -> &'a str {
     std::str::from_utf8(bytes).unwrap_or("")
 }
 
+/// Optional process-wide log callback receiving `(unity_log_type, message)` for every managed log
+/// line alongside `tracing`.
+pub type LogSink = std::sync::Arc<dyn Fn(i32, &str) + Send + Sync>;
+
+static LOG_SINK: std::sync::RwLock<Option<LogSink>> = std::sync::RwLock::new(None);
+
+/// Installs or clears the optional callback invoked for each managed log message.
+pub fn set_log_sink(sink: Option<LogSink>) {
+    *LOG_SINK.write().unwrap_or_else(|e| e.into_inner()) = sink;
+}
+
 /// Unity log types: 0 error, 1 assert, 2 warning, 3 log, 4 exception.
 extern "C" fn log(level: i32, data: *const u8, length: i32) {
     let message = unsafe { text(data, length) };
@@ -1204,6 +1215,10 @@ extern "C" fn log(level: i32, data: *const u8, length: i32) {
         0 | 1 | 4 => tracing::error!(target: "game", "{message}"),
         2 => tracing::warn!(target: "game", "{message}"),
         _ => tracing::info!(target: "game", "{message}"),
+    }
+    let sink = LOG_SINK.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(sink) = sink {
+        sink(level, message);
     }
 }
 
@@ -2157,6 +2172,34 @@ mod generated {
             current == generated,
             "{OUTPUT} is not what native_api.rs describes: run \
              `UNBOUND_BLESS=1 cargo test -p unbound-runtime native_api`"
+        );
+    }
+
+    #[test]
+    fn log_sink_receives_messages_without_holding_lock() {
+        use std::sync::{Arc, Mutex};
+        let captured: Arc<Mutex<Vec<(i32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        super::set_log_sink(Some(Arc::new(move |level, msg| {
+            captured_clone
+                .lock()
+                .unwrap()
+                .push((level, msg.to_string()));
+            // Re-entering set_log_sink inside the callback must not deadlock.
+            if msg == "clear-me" {
+                super::set_log_sink(None);
+            }
+        })));
+        let first = b"hello";
+        super::log(3, first.as_ptr(), first.len() as i32);
+        let second = b"clear-me";
+        super::log(2, second.as_ptr(), second.len() as i32);
+        let third = b"ignored";
+        super::log(0, third.as_ptr(), third.len() as i32);
+        super::set_log_sink(None);
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![(3, "hello".to_string()), (2, "clear-me".to_string())]
         );
     }
 }
