@@ -5266,16 +5266,10 @@ impl RuntimeState {
     }
 }
 
-/// The name a ShaderLab file declares: `Shader "Group/Name"` (after a byte-order mark, if any).
+/// The name a ShaderLab file declares: `Shader "Group/Name"` (case-insensitive, after any BOM,
+/// comments, or leading include blocks).
 fn declared_shader_name(text: &str) -> Option<&str> {
-    text.trim_start_matches('\u{feff}')
-        .lines()
-        .find_map(|l| {
-            l.trim_start_matches('\u{feff}')
-                .trim_start()
-                .strip_prefix("Shader")
-        })
-        .and_then(|rest| rest.split('"').nth(1))
+    unbound_assets::shader_tags::declared_shader_name(text)
 }
 
 /// Whether the project renders in gamma color space (ProjectSettings' m_ActiveColorSpace 0, the
@@ -6931,6 +6925,15 @@ mod tests {
             declared_shader_name("// comment\n  Shader \"A/B\" {"),
             Some("A/B")
         );
+        assert_eq!(
+            declared_shader_name("/* block */ shader \"Lower/Case\" {"),
+            Some("Lower/Case")
+        );
+        assert_eq!(
+            declared_shader_name("\u{feff}SHADER \"Upper/Case\" {"),
+            Some("Upper/Case")
+        );
+        assert_eq!(declared_shader_name("ShaderFoo \"NotAShader\" {}"), None);
         assert_eq!(declared_shader_name("Pass {}"), None);
     }
 

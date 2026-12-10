@@ -10,7 +10,6 @@ namespace Unbound.Runtime
     /// <summary>The parts of ShaderLab source the engine needs: name, queue, property defaults.</summary>
     internal static class ShaderLab
     {
-        static readonly Regex s_Name = new Regex("^\\s*Shader\\s+\"([^\"]+)\"", RegexOptions.Multiline);
         // What the SubShader Queue scan reads: strings, comments and program blocks (skipped
         // whole), words, braces and `=`.
         static readonly Regex s_QueueScan = new Regex(
@@ -23,22 +22,46 @@ namespace Unbound.Runtime
             RegexOptions.Multiline);
         // Strings are consumed first, so comment-like text inside a label/texture stays intact.
         static readonly Regex s_SourceTrivia = new Regex(@"""(?:\\.|[^""\\])*""|/\*[\s\S]*?\*/|//[^\r\n]*");
-        static readonly Regex s_PropertiesBlock = new Regex(@"""(?:\\.|[^""\\])*""|\bProperties\s*\{");
+        static readonly Regex s_PropertiesBlock = new Regex(@"""(?:\\.|[^""\\])*""|\bProperties\s*\{", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-        internal static string Name(string source)
+        /// <summary>Finds the first top-level <c>Shader "Name"</c> declaration (ASCII
+        /// case-insensitive, skipping comments and leading program blocks), returning the name's
+        /// interior slice <c>(start, length)</c> and the index right after the closing quote.</summary>
+        static bool TryFindShaderName(string source, out int nameStart, out int nameLength, out int afterQuote)
         {
-            var m = s_Name.Match(source);
-            return m.Success ? m.Groups[1].Value : null;
+            nameStart = nameLength = afterQuote = 0;
+            if (string.IsNullOrEmpty(source)) return false;
+            for (var m = s_QueueScan.Match(source); m.Success; m = m.NextMatch())
+            {
+                var token = m.Value;
+                if (token.Length == 0 || token[0] == '/') continue;
+                if (!token.Equals("Shader", StringComparison.OrdinalIgnoreCase)) continue;
+                for (var next = m.NextMatch(); next.Success; next = next.NextMatch())
+                {
+                    var nt = next.Value;
+                    if (nt.Length > 0 && nt[0] == '/') continue;
+                    if (nt.Length >= 3 && nt[0] == '"' && nt[^1] == '"')
+                    {
+                        nameStart = next.Index + 1;
+                        nameLength = nt.Length - 2;
+                        afterQuote = next.Index + next.Length;
+                        return true;
+                    }
+                    break;
+                }
+            }
+            return false;
         }
+
+        internal static string Name(string source) =>
+            TryFindShaderName(source, out int start, out int length, out _) ? source.Substring(start, length) : null;
 
         /// <summary>The source with its <c>Shader "Name"</c> declaration naming <paramref name="name"/>
         /// instead; the source itself without one.</summary>
         internal static string Renamed(string source, string name)
         {
-            var m = s_Name.Match(source);
-            if (!m.Success) return source;
-            var group = m.Groups[1];
-            return source.Substring(0, group.Index) + name + source.Substring(group.Index + group.Length);
+            if (!TryFindShaderName(source, out int start, out int length, out _)) return source;
+            return source.Substring(0, start) + name + source.Substring(start + length);
         }
 
         /// <summary>
@@ -190,9 +213,9 @@ namespace Unbound.Runtime
         }
 
         static readonly Regex s_CustomEditor = new Regex(
-            "^\\s*CustomEditor\\s+\"([^\"]+)\"\\s*$", RegexOptions.Multiline);
+            "^\\s*CustomEditor\\s+\"([^\"]+)\"\\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         static readonly Regex s_PipelineEditor = new Regex(
-            "^\\s*CustomEditorForRenderPipeline\\s+\"([^\"]+)\"\\s+\"([^\"]+)\"", RegexOptions.Multiline);
+            "^\\s*CustomEditorForRenderPipeline\\s+\"([^\"]+)\"\\s+\"([^\"]+)\"", RegexOptions.Multiline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         /// <summary>The shader's `CustomEditor` and its `CustomEditorForRenderPipeline` entries
         /// (editor, pipeline asset type).</summary>
@@ -518,9 +541,9 @@ namespace Unbound.Runtime
         // A profiler layout needs the actual block directly within the Shader declaration.
         static bool IsShaderPropertiesBlock(string source, int open)
         {
-            var declaration = s_Name.Match(source);
-            if (!declaration.Success) return false;
-            var token = s_QueueScan.Match(source, declaration.Index + declaration.Length);
+            if (!TryFindShaderName(source, out _, out _, out int afterQuote)) return false;
+            var token = s_QueueScan.Match(source, afterQuote);
+            while (token.Success && token.Value.Length > 0 && token.Value[0] == '/') token = token.NextMatch();
             if (!token.Success || token.Length != 1 || source[token.Index] != '{') return false;
             int depth = 1;
             for (token = token.NextMatch(); token.Success && token.Index <= open; token = token.NextMatch())
@@ -535,9 +558,9 @@ namespace Unbound.Runtime
 
         static bool HasShaderDeclaration(string source)
         {
-            var declaration = s_Name.Match(source);
-            if (!declaration.Success) return false;
-            var token = s_QueueScan.Match(source, declaration.Index + declaration.Length);
+            if (!TryFindShaderName(source, out _, out _, out int afterQuote)) return false;
+            var token = s_QueueScan.Match(source, afterQuote);
+            while (token.Success && token.Value.Length > 0 && token.Value[0] == '/') token = token.NextMatch();
             return token.Success && token.Length == 1 && source[token.Index] == '{';
         }
 
@@ -558,20 +581,20 @@ namespace Unbound.Runtime
             {
                 layoutKnown &= block.AsSpan(parsedThrough, m.Index - parsedThrough).IsWhiteSpace();
                 parsedThrough = m.Index + m.Length;
-                var type = m.Groups[3].Value;
+                var type = m.Groups[3].Value.ToLowerInvariant();
                 var value = m.Groups[5].Value.Trim();
                 var info = new ShaderPropertyInfo { Name = m.Groups[1].Value, Description = m.Groups[2].Value };
                 Attributes(m.Groups["attributes"].Value, info);
                 switch (type)
                 {
-                    case "Color":
-                    case "Vector":
+                    case "color":
+                    case "vector":
                     {
-                        info.Type = type == "Color" ? ShaderPropertyType.Color : ShaderPropertyType.Vector;
+                        info.Type = type == "color" ? ShaderPropertyType.Color : ShaderPropertyType.Vector;
                         var parts = value.Trim('(', ')').Split(',');
                         // A colour written with three components is opaque (measured: Standard's
                         // `_EmissionColor = (0,0,0)` reads (0,0,0,1), tests/projects/modelimport).
-                        var v = type == "Color" && parts.Length == 3 ? new Vector4(0, 0, 0, 1) : new Vector4();
+                        var v = type == "color" && parts.Length == 3 ? new Vector4(0, 0, 0, 1) : new Vector4();
                         for (int i = 0; i < 4 && i < parts.Length; i++)
                             if (float.TryParse(parts[i], NumberStyles.Float, CultureInfo.InvariantCulture, out var f)) v[i] = f;
                         info.DefaultValue = v;
@@ -585,9 +608,9 @@ namespace Unbound.Runtime
                             info.DefaultTexture = value.Split('"').Length > 1 ? value.Split('"')[1] : "";
                             break;
                         }
-                        layoutKnown &= type is "Float" or "Range" or "Int" or "Integer";
+                        layoutKnown &= type is "float" or "range" or "int" or "integer";
                         // `Int` is the legacy type, a float (measured, 6000.0); `Integer` is an int.
-                        info.Type = type == "Range" ? ShaderPropertyType.Range : type == "Integer" ? ShaderPropertyType.Int : ShaderPropertyType.Float;
+                        info.Type = type == "range" ? ShaderPropertyType.Range : type == "integer" ? ShaderPropertyType.Int : ShaderPropertyType.Float;
                         if (float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)) info.DefaultValue = new Vector4(number, 0, 0, 0);
                         // A Range's limits (Shader.GetPropertyRangeLimits; measured,
                         // tests/projects/graphicsgaps materialProperty._Rng.range).

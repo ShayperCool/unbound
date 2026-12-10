@@ -71,3 +71,150 @@ pub fn canonical_tags_for_rules<'a>(
     out.sort();
     out
 }
+
+/// The `Shader "Name"` declaration of a ShaderLab source file, matched ASCII case-insensitively
+/// (as Unity's ShaderLab reads keywords, `tests/projects/shaderlab1d`).
+///
+/// Skips leading UTF-8 BOMs, whitespace, `//` and `/* ... */` comments, string literals, and
+/// `CG`/`HLSL`/`GLSL` program/include blocks without allocating.
+pub fn declared_shader_name(text: &str) -> Option<&str> {
+    const PROGRAM_OPEN: [&str; 6] = [
+        "CGPROGRAM",
+        "CGINCLUDE",
+        "HLSLPROGRAM",
+        "HLSLINCLUDE",
+        "GLSLPROGRAM",
+        "GLSLINCLUDE",
+    ];
+    const PROGRAM_CLOSE: [&str; 3] = ["ENDCG", "ENDHLSL", "ENDGLSL"];
+
+    let bytes = text.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let skip_ws_and_comments = |mut pos: usize| -> usize {
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b < 0x80 && b.is_ascii_whitespace() {
+                pos += 1;
+                continue;
+            }
+            if b == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+                pos = text[pos + 2..]
+                    .find('\n')
+                    .map_or(bytes.len(), |rel| pos + 2 + rel + 1);
+                continue;
+            }
+            if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+                pos = text[pos + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |rel| pos + 2 + rel + 2);
+                continue;
+            }
+            if b >= 0x80 {
+                let ch = text[pos..].chars().next().unwrap();
+                if ch.is_whitespace() || ch == '\u{feff}' {
+                    pos += ch.len_utf8();
+                    continue;
+                }
+            }
+            break;
+        }
+        pos
+    };
+
+    let mut i = if text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    while i < bytes.len() {
+        i = skip_ws_and_comments(i);
+        if i >= bytes.len() {
+            return None;
+        }
+        let b = bytes[i];
+        if b == b'"' {
+            i = text[i + 1..]
+                .find('"')
+                .map_or(bytes.len(), |rel| i + 1 + rel + 1);
+            continue;
+        }
+        if is_ident(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident(bytes[i]) {
+                i += 1;
+            }
+            let word = &text[start..i];
+            if PROGRAM_OPEN.contains(&word) {
+                // Advance past the matching END* whole-word marker.
+                let mut pos = i;
+                let mut found = None;
+                while pos < bytes.len() {
+                    if is_ident(bytes[pos]) {
+                        let w_start = pos;
+                        pos += 1;
+                        while pos < bytes.len() && is_ident(bytes[pos]) {
+                            pos += 1;
+                        }
+                        if PROGRAM_CLOSE.contains(&&text[w_start..pos]) {
+                            found = Some(pos);
+                            break;
+                        }
+                    } else {
+                        let ch = text[pos..].chars().next().unwrap();
+                        pos += ch.len_utf8();
+                    }
+                }
+                i = found.unwrap_or(bytes.len());
+                continue;
+            }
+            if word.eq_ignore_ascii_case("Shader") {
+                let after = skip_ws_and_comments(i);
+                if bytes.get(after) == Some(&b'"') {
+                    let name_start = after + 1;
+                    if let Some(rel) = text[name_start..].find('"') {
+                        return Some(&text[name_start..name_start + rel]);
+                    }
+                    return None;
+                }
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_shader_name_handles_case_comments_bom_and_program_blocks() {
+        assert_eq!(
+            declared_shader_name("shader \"Lower/Name\" {}"),
+            Some("Lower/Name")
+        );
+        assert_eq!(
+            declared_shader_name("SHADER \"Upper/Name\" {}"),
+            Some("Upper/Name")
+        );
+        assert_eq!(
+            declared_shader_name(
+                "\u{feff}// lead comment\n/* block\ncomment */ sHaDeR /* mid */ \"Mixed/Fast\" {}"
+            ),
+            Some("Mixed/Fast")
+        );
+        assert_eq!(
+            declared_shader_name("CGINCLUDE\n// Shader \"Wrong\"\nENDCG\nshader \"AfterBlock\" {}"),
+            Some("AfterBlock")
+        );
+        assert_eq!(
+            declared_shader_name("ShaderFoo \"NotShader\" shader \"Real/Name\" {}"),
+            Some("Real/Name")
+        );
+        assert_eq!(declared_shader_name("/* only comment */"), None);
+        assert_eq!(declared_shader_name("Pass {}"), None);
+    }
+}

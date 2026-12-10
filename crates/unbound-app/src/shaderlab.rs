@@ -41,11 +41,6 @@ struct Block {
 /// Placeholder words for program blocks in the stripped text.
 const BLOCK_WORD: &str = "__unbound_block_";
 
-/// Removes comments, and replaces program blocks by a placeholder word (`__unbound_block_N`).
-fn strip(source: &str) -> String {
-    strip_blocks(source).0
-}
-
 const PROGRAM_OPEN: [&str; 5] = [
     "CGPROGRAM",
     "CGINCLUDE",
@@ -1147,10 +1142,10 @@ impl ShaderLab {
             renderer,
             measured_selection,
         };
-        // `Shader "Name" {`
+        // `Shader "Name" {` (case-insensitive, as Unity's ShaderLab reads keywords)
         loop {
             match p.next()? {
-                Token::Word(w) if w == "Shader" => break,
+                Token::Word(w) if w.eq_ignore_ascii_case("Shader") => break,
                 _ => continue,
             }
         }
@@ -2486,7 +2481,7 @@ impl Parser<'_> {
                     self.i -= 1;
                     self.skip_block();
                 }
-                Token::Word(w) if w == "Name" => {
+                Token::Word(w) if w.eq_ignore_ascii_case("Name") => {
                     if let Some(Token::Str(n)) = self.peek() {
                         pass.name = n.clone();
                         self.i += 1;
@@ -2674,13 +2669,16 @@ impl Parser<'_> {
                         Token::Close => break,
                         Token::Word(w) => {
                             let v = self.color_value();
-                            match w.as_str() {
-                                "Diffuse" => m.diffuse = v,
-                                "Ambient" => m.ambient = v,
-                                "Specular" => m.specular = v,
-                                "Emission" => m.emission = v,
-                                "Shininess" => m.shininess = v,
-                                _ => {}
+                            if w.eq_ignore_ascii_case("Diffuse") {
+                                m.diffuse = v;
+                            } else if w.eq_ignore_ascii_case("Ambient") {
+                                m.ambient = v;
+                            } else if w.eq_ignore_ascii_case("Specular") {
+                                m.specular = v;
+                            } else if w.eq_ignore_ascii_case("Emission") {
+                                m.emission = v;
+                            } else if w.eq_ignore_ascii_case("Shininess") {
+                                m.shininess = v;
                             }
                         }
                         _ => {}
@@ -2696,7 +2694,7 @@ impl Parser<'_> {
                 while let Some(t) = self.next() {
                     match t {
                         Token::Close => break,
-                        Token::Word(w) if w == "Bind" => {
+                        Token::Word(w) if w.eq_ignore_ascii_case("Bind") => {
                             if let Some(Token::Str(source)) = self.next() {
                                 if self.peek() == Some(&Token::Comma) {
                                     self.i += 1;
@@ -3414,63 +3412,9 @@ pub fn generated_base(name: &str) -> Option<&str> {
         .then_some(base)
 }
 
-/// The `Shader "Name"` declaration of a file.
-///
-/// Fast-paths past leading comments/whitespace and stops immediately after the header's quoted
-/// name without stripping every `CGPROGRAM`/`HLSLPROGRAM` block in the file; falls back to full
-/// block stripping only if a program block or string literal precedes `Shader`.
+/// The `Shader "Name"` declaration of a file (case-insensitive).
 fn shader_name(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    if text.starts_with('\u{feff}') {
-        i = '\u{feff}'.len_utf8();
-    }
-    let skip_comments_and_ws = |mut pos: usize| -> usize {
-        while pos < bytes.len() {
-            let b = bytes[pos];
-            if b < 0x80 && b.is_ascii_whitespace() {
-                pos += 1;
-                continue;
-            }
-            if b == b'/' && bytes.get(pos + 1) == Some(&b'/') {
-                pos = text[pos + 2..]
-                    .find('\n')
-                    .map_or(bytes.len(), |rel| pos + 2 + rel + 1);
-                continue;
-            }
-            if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
-                pos = text[pos + 2..]
-                    .find("*/")
-                    .map_or(bytes.len(), |rel| pos + 2 + rel + 2);
-                continue;
-            }
-            if b >= 0x80 {
-                let ch = text[pos..].chars().next().unwrap();
-                if ch.is_whitespace() || ch == '\u{feff}' {
-                    pos += ch.len_utf8();
-                    continue;
-                }
-            }
-            break;
-        }
-        pos
-    };
-    i = skip_comments_and_ws(i);
-    if text[i..].starts_with("Shader") {
-        let after_shader = skip_comments_and_ws(i + "Shader".len());
-        if bytes.get(after_shader) == Some(&b'"') {
-            let start = after_shader + 1;
-            if let Some(rel) = text[start..].find('"') {
-                return Some(text[start..start + rel].to_string());
-            }
-        }
-    }
-    let stripped = strip(text);
-    let at = stripped.find("Shader")?;
-    let rest = &stripped[at + "Shader".len()..];
-    let open = rest.find('"')?;
-    let close = rest[open + 1..].find('"')?;
-    Some(rest[open + 1..open + 1 + close].to_string())
+    unbound_assets::shader_tags::declared_shader_name(text).map(str::to_string)
 }
 
 /// The render pipelines' own shader tags (URP's and HDRP's `renderPipelineShaderTag`). The
@@ -5072,6 +5016,92 @@ Pass { Name "TAIL" }
                 .as_deref(),
             Some("AfterBlock")
         );
+        assert_eq!(
+            shader_name("shader \"Lower/Case\" {}").as_deref(),
+            Some("Lower/Case")
+        );
+        assert_eq!(
+            shader_name("SHADER \"Upper/Case\" {}").as_deref(),
+            Some("Upper/Case")
+        );
         assert_eq!(shader_name("/* only comment */"), None);
+    }
+
+    #[test]
+    fn lowercase_and_mixed_case_shaderlab_keywords_parse_and_index() {
+        let source = r#"
+            // leading comment
+            shader "Custom/LowerCase" {
+                properties {
+                    _Tint ("Tint", color) = (0.25, 0.5, 0.75, 1)
+                    _Scale ("Scale", float) = 0.5
+                }
+                subshader {
+                    tags { "Queue" = "Transparent" }
+                    pass {
+                        name "MAIN"
+                        material {
+                            diffuse (0.1, 0.2, 0.3, 1)
+                            ambient (0.4, 0.5, 0.6, 1)
+                            specular (0.7, 0.8, 0.9, 1)
+                            emission (0.2, 0.3, 0.4, 1)
+                            shininess 0.5
+                        }
+                        bindchannels {
+                            bind "vertex", vertex
+                        }
+                    }
+                }
+                fallback "Custom/Fallback"
+                customeditor "CustomInspector"
+            }
+        "#;
+        let lab = ShaderLab::parse(source).expect("lowercase shader header must parse");
+        assert_eq!(lab.name, "Custom/LowerCase");
+        assert_eq!(lab.fallback.as_deref(), Some("Custom/Fallback"));
+        assert_eq!(lab.properties.len(), 2);
+        assert!(lab.colors.contains("_Tint"));
+        assert_eq!(lab.passes.len(), 1);
+        assert_eq!(lab.passes[0].name, "MAIN");
+        assert_eq!(
+            lab.passes[0].states.tags.get("Queue").map(String::as_str),
+            Some("Transparent")
+        );
+        let mat = lab.passes[0]
+            .states
+            .fixed
+            .material
+            .as_ref()
+            .expect("lowercase Material block must parse");
+        assert!(mat.diffuse.is_some());
+        assert!(mat.ambient.is_some());
+        assert!(mat.specular.is_some());
+        assert!(mat.emission.is_some());
+        assert!(mat.shininess.is_some());
+        assert_eq!(
+            lab.passes[0].states.fixed.bindings.as_deref(),
+            Some(&[("vertex".to_string(), "vertex".to_string())][..])
+        );
+        assert!(ShaderLab::syntax_errors(source).is_empty());
+
+        // ShaderIndex scans and loads lowercase `shader "..."` files from disk.
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-shaderlab-lower-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Lower.shader");
+        std::fs::write(&file, source).unwrap();
+        let mut index = ShaderIndex::scan(&[dir.clone()]);
+        assert_eq!(index.path_of("Custom/LowerCase"), Some(&file));
+        assert_eq!(
+            index.get("Custom/LowerCase").map(|l| l.name.as_str()),
+            Some("Custom/LowerCase")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

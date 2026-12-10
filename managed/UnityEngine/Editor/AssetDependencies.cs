@@ -110,10 +110,10 @@ namespace UnityEditor
         // ------------------------------------------------------------------ shaders by name
 
         /// <summary>A shader's <c>Dependency "..." = "name"</c> declarations.</summary>
-        static readonly Regex s_ShaderDependency = new Regex(@"\bDependency\s+""[^""]*""\s*=\s*""([^""]+)""", RegexOptions.CultureInvariant);
+        static readonly Regex s_ShaderDependency = new Regex(@"\bDependency\s+""[^""]*""\s*=\s*""([^""]+)""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         /// <summary>The name a shader file declares first (<c>Shader "name"</c>).</summary>
-        static readonly Regex s_ShaderName = new Regex(@"\bShader\s+""([^""]+)""", RegexOptions.CultureInvariant);
+        static readonly Regex s_ShaderName = new Regex(@"\bShader\s+""([^""]+)""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         /// <summary>A shader file's name and Dependency shaders' names, by its file and stamp.</summary>
         static readonly Dictionary<string, (Stamp Stamp, string Name, string[] Dependencies)> s_ShaderSources =

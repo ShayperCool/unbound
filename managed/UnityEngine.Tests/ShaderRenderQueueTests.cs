@@ -416,5 +416,54 @@ namespace UnityEngine.Tests
                 Assert.True(Hits(NoReachKey) > noReachBefore);
             }
         }
+
+        [Fact]
+        public void ShaderLabKeywordsAndPropertyTypesAreCaseInsensitive()
+        {
+            const string src =
+                "\uFEFF// leading comment\n"
+                + "/* block */ shader \"Custom/LowerCase\" {\n"
+                + "    properties {\n"
+                + "        _Tint (\"Tint\", color) = (0.25, 0.5, 0.75, 1)\n"
+                + "        _Scale (\"Scale\", float) = 0.5\n"
+                + "        _Factor (\"Factor\", range(0, 1)) = 0.25\n"
+                + "        _Count (\"Count\", integer) = 3\n"
+                + "        _Offset (\"Offset\", vector) = (1, 2, 3, 4)\n"
+                + "        _MainTex (\"Main\", 2d) = \"white\" {}\n"
+                + "    }\n"
+                + "    subshader {\n"
+                + "        tags { \"Queue\" = \"Transparent\" }\n"
+                + "        pass { }\n"
+                + "    }\n"
+                + "    fallback \"Custom/Fall\"\n"
+                + "    customeditor \"CustomInspector\"\n"
+                + "    customeditorforrenderpipeline \"UrpInspector\" \"UnityEngine.Rendering.Universal.UniversalRenderPipelineAsset\"\n"
+                + "}\n";
+
+            Assert.Equal("Custom/LowerCase", ShaderLab.Name(src));
+            Assert.Contains("shader \"Custom/Renamed\"", ShaderLab.Renamed(src, "Custom/Renamed"));
+            Assert.Equal(3000, ShaderLab.Queue(src));
+            Assert.Equal("Custom/Fall", ShaderLab.Fallback(src));
+
+            var props = ShaderLab.Properties(src, out bool layoutKnown);
+            Assert.True(layoutKnown);
+            Assert.Equal(6, props.Count);
+            Assert.Equal(UnityEngine.Rendering.ShaderPropertyType.Color, props[0].Type);
+            Assert.Equal(UnityEngine.Rendering.ShaderPropertyType.Float, props[1].Type);
+            Assert.Equal(UnityEngine.Rendering.ShaderPropertyType.Range, props[2].Type);
+            Assert.Equal(UnityEngine.Rendering.ShaderPropertyType.Int, props[3].Type);
+            Assert.Equal(UnityEngine.Rendering.ShaderPropertyType.Vector, props[4].Type);
+            Assert.Equal(UnityEngine.Rendering.ShaderPropertyType.Texture, props[5].Type);
+
+            var shader = Shader.Create("Custom/LowerCase", 3000);
+            ShaderLab.Editors(src, shader);
+            Assert.Equal("CustomInspector", shader.m_CustomEditor);
+            Assert.Single(shader.m_PipelineEditors);
+            Assert.Equal("UrpInspector", shader.m_PipelineEditors[0].Editor);
+
+            // Commented-out Shader header and leading CGINCLUDE block are skipped cleanly.
+            Assert.Equal("Real/Name", ShaderLab.Name("// Shader \"Fake\"\nCGINCLUDE\nShader \"Inside\"\nENDCG\nSHADER \"Real/Name\" {}"));
+            Assert.Null(ShaderLab.Name("Pass {}"));
+        }
     }
 }
