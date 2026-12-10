@@ -377,6 +377,34 @@ namespace Unbound.Runtime
             },
         };
 
+        internal static readonly GraphicsDeviceProfile OpenGLES3 = new GraphicsDeviceProfile(
+            GraphicsDeviceType.OpenGLES3, uvStartsAtTop: false, reversedZ: false, loadStore: false,
+            resolveStencil: false, autoResolve: false, cbufferAlignment: 256,
+            RenderingThreadingMode.Direct, GraphicsFormat.D24_UNorm_S8_UInt,
+            BatchBufferTarget.ConstantBuffer, GraphicsCapsTable.OpenGLCore, MachineIdentity.ReadOpenGl, framebufferReadback: true, alpha8Readback: Alpha8ReadbackMode.Unsupported)
+        {
+            CameraMemoryBytes = 4088,
+            MaterialMemoryBytes = 2072,
+            MaxTiledPixelStorage = int.MaxValue,
+            LockedBufferSkipGetData = true,
+            MaxGraphicsBufferBytes = 2L << 30,
+            ProceduralQuads = UnityEngine.MeshTopology.Points,
+            PackedTargetsKeepChannelBits = true,
+            ScreenCaptureUsesActiveRenderState = true,
+            RestoreCommandBufferTargets = true,
+            FenceReexecResetsFrame = true,
+            ZeroProceduralInstances = ZeroProceduralInstanceMode.DrawOneUnmultiplied,
+            Compressed3DTextures = false,
+            Limits = new MeasuredLimits
+            {
+                ComputeBufferInputs = 16,
+                GeometryComputeBufferInputs = 16,
+                ComputeStageBufferInputs = 16,
+                MipStreaming = true,
+                ParallelPSOCreation = false,
+            },
+        };
+
         internal static readonly GraphicsDeviceProfile Vulkan = new GraphicsDeviceProfile(
             GraphicsDeviceType.Vulkan, uvStartsAtTop: true, reversedZ: true, loadStore: true,
             resolveStencil: true, autoResolve: true, cbufferAlignment: 64,
@@ -558,6 +586,7 @@ namespace Unbound.Runtime
         internal static GraphicsDeviceProfile Named(string name) => name switch
         {
             null or "" or "OpenGLCore" => OpenGLCore,
+            "OpenGLES3" => OpenGLES3,
             "Vulkan" => Vulkan,
             "Metal" => Metal,
             _ => throw new System.ArgumentException($"Unbound has no {name} graphics device"),

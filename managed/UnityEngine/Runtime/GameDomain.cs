@@ -724,6 +724,11 @@ namespace Unbound.Runtime
                 foreach (var t in e.Types) if (t != null) types.Add(t);
                 return types.ToArray();
             }
+            catch (Exception e) when (e is TypeLoadException or System.IO.FileNotFoundException or System.IO.FileLoadException or BadImageFormatException)
+            {
+                Debug.LogWarning($"Unbound: {assembly.GetName().Name}: {e.Message}");
+                return Array.Empty<Type>();
+            }
         }
 
         static void IndexScripts(Assembly assembly, GameAssembly info)
