@@ -389,6 +389,25 @@ namespace UnityEngine
             && !(m_Skinned != null && m_SkinnedEpoch == SkinPass && m_SkinnedSource == m_Mesh)
             && (IsSkinned || HasShapes || m_GraphicsOutputRequested)
             && !ClothSimulating;
+
+        /// <summary>Returns the current pass's world-space deformed mesh when this renderer is already
+        /// skinned for <see cref="SkinPass"/> and eligible for direct <see cref="FrameBuilder"/> native
+        /// draw-table emission (no property blocks, cloth, mask interaction, graphics output, per-render
+        /// recalculation, or negative-determinant winding flip).</summary>
+        internal bool TryGetCurrentWorldSkinnedMesh(out Mesh skinnedMesh)
+        {
+            skinnedMesh = null;
+            if (forceMatrixRecalculationPerRender || m_GraphicsOutputRequested || ClothSimulating
+                || !IsSkinned || !HasNoPropertyBlocks || MaskInteraction != SpriteMaskInteraction.None)
+                return false;
+            if (m_Skinned == null || m_Skinned.m_Destroyed || m_SkinnedEpoch != SkinPass || m_SkinnedSource != m_Mesh
+                || m_Skinned.HasGraphicsBufferSync)
+                return false;
+            if (DrawFlipWinding(Matrix4x4.identity))
+                return false;
+            skinnedMesh = m_Skinned;
+            return true;
+        }
         struct SkinCacheState
         {
             internal bool Valid;

@@ -2412,6 +2412,8 @@ namespace Unbound.Runtime
             internal bool AnyTextMesh;
             internal float ScaleW = -1f;
             internal float ScaleH = -1f;
+            internal int SkinPass = -1;
+            internal readonly List<int> SkinnedSlots = new List<int>(16);
             internal long LastUseTick;
 
             internal NativeDrawTableState(uint tableId) { TableId = tableId; }
@@ -2435,6 +2437,8 @@ namespace Unbound.Runtime
                 WindEpoch = -1;
                 LastAnyMatVersion = -1;
                 LastTexSync = -1;
+                SkinPass = -1;
+                SkinnedSlots.Clear();
                 Tags = null;
                 RenderWorldNative.DrawTableReset(TableId, 0);
             }
@@ -2627,8 +2631,22 @@ namespace Unbound.Runtime
                 table.AnyTextMesh = anyTextMesh;
                 table.ScaleW = scaleW;
                 table.ScaleH = scaleH;
+                table.SkinPass = SkinnedMeshRenderer.SkinPass;
+                table.SkinnedSlots.Clear();
                 table.LastAnyMatVersion = anyMatVersion;
                 table.LastTexSync = texSync;
+            }
+            else if (table.SkinnedSlots.Count > 0 && table.SkinPass != SkinnedMeshRenderer.SkinPass)
+            {
+                long seq = s_Sequence;
+                for (int i = 0; i < table.SkinnedSlots.Count; i++)
+                {
+                    RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)table.SkinnedSlots[i], 0u,
+                        RenderWorldNative.DrawSlotFallback, null, 0, 0,
+                        ReadOnlySpan<NativeDrawEntry>.Empty, false, 0, 0, false, ZeroDistKey, ref seq);
+                }
+                table.SkinnedSlots.Clear();
+                table.SkinPass = SkinnedMeshRenderer.SkinPass;
             }
             return table.Stamp;
         }
@@ -3337,9 +3355,6 @@ namespace Unbound.Runtime
                         if (canSkinBatch && r is SkinnedMeshRenderer smr && smr.NeedsSkinForCurrentPass)
                         {
                             r.m_RenderedFrame = frameCount;
-                            RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotFallback, null, 0, 0,
-                                ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
-                            table.Populated = true;
                             skinBatch.Add(smr);
                             continue;
                         }
@@ -3365,9 +3380,21 @@ namespace Unbound.Runtime
                     {
                         if (skinBatch.Count >= 2)
                             SkinnedMeshRenderer.SkinBatch(CollectionsMarshal.AsSpan(skinBatch));
+                        else
+                            skinBatch[0].DrawGeometry(out _);
                         for (int i = 0; i < skinBatch.Count; i++)
                         {
                             var smr = skinBatch[i];
+                            int smrSlot = smr.m_NativeRenderSlot;
+                            if (smrSlot >= 0 && TryPopulateSkinnedNativeDrawTableSlot(table, smrSlot, smr, stamp,
+                                isShadows: true, passTags, rangeLow, rangeHigh, useSortLayer, useQueue, useFrontToBack: false, context))
+                                continue;
+                            if (smrSlot >= 0)
+                            {
+                                RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)smrSlot, stamp, RenderWorldNative.DrawSlotFallback, null, 0, 0,
+                                    ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
+                                table.Populated = true;
+                            }
                             try { smr.CollectDraws(context, listItems); }
                             catch (Exception e) { Debug.LogException(e, smr); }
                         }
@@ -3611,11 +3638,106 @@ namespace Unbound.Runtime
                 }
             }
 
+            if (r is SkinnedMeshRenderer skinned
+                && TryPopulateSkinnedNativeDrawTableSlot(table, slot, skinned, stamp, isShadows, passTags, rangeLow, rangeHigh,
+                    useSortLayer, useQueue, useFrontToBack, context))
+                return;
+
             RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotFallback, null, 0, 0,
                 ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
             table.Populated = true;
             try { r.CollectDraws(context, listItems); }
             catch (Exception e) { Debug.LogException(e, r); }
+        }
+
+        static unsafe bool TryPopulateSkinnedNativeDrawTableSlot(NativeDrawTableState table, int slot, SkinnedMeshRenderer smr, uint stamp,
+            bool isShadows, List<string> passTags, int rangeLow, int rangeHigh, bool useSortLayer, bool useQueue, bool useFrontToBack,
+            CameraContext context)
+        {
+            if (!smr.TryGetCurrentWorldSkinnedMesh(out var mesh))
+                return false;
+            var materials = smr.m_Materials;
+            int matCount = materials.Length;
+            if (matCount == 0)
+            {
+                RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
+                    ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
+                if (!table.SkinnedSlots.Contains(slot)) table.SkinnedSlots.Add(slot);
+                table.SkinPass = SkinnedMeshRenderer.SkinPass;
+                table.Populated = true;
+                return true;
+            }
+            for (int mi = 0; mi < matCount; mi++)
+            {
+                var m = materials[mi];
+                if (m is null || m.m_Destroyed) return false;
+            }
+            if (s_PopulateEntriesScratch.Length < matCount)
+                s_PopulateEntriesScratch = new NativeDrawEntry[Math.Max(matCount, s_PopulateEntriesScratch.Length * 2)];
+            int submeshes = Math.Max(1, mesh.subMeshCount);
+            ulong meshHandle = 0UL;
+            bool meshPrepared = false;
+            ulong highKey = 0UL;
+            uint rlm = smr.renderingLayerMask;
+            int rawLm = isShadows ? -1 : smr.lightmapIndex;
+            int lm = (rawLm >= 0 && rawLm < 0xFFFE) ? rawLm : -1;
+            uint lmBits = isShadows ? 0u : ((uint)(ushort)(lm + 1) << 2);
+            int addedCount = 0;
+            for (int mi = 0; mi < matCount; mi++)
+            {
+                var mat = materials[mi];
+                uint matSlot = GetOrRegisterDrawTableMaterial(table, mat, passTags);
+                ref readonly var cm = ref table.Materials[matSlot];
+                if (!cm.HasPass || cm.HasDisabled) continue;
+                if (!meshPrepared)
+                {
+                    meshPrepared = true;
+                    meshHandle = mesh.SyncFast();
+                    if (useSortLayer)
+                    {
+                        int sortLayerVal = smr.m_SortingLayerID == 0 ? 0 : SortingLayer.GetLayerValueFromID(smr.m_SortingLayerID);
+                        highKey = ((ulong)((uint)sortLayerVal ^ 0x80000000u) << 32) | ((uint)smr.m_SortingOrder ^ 0x80000000u);
+                    }
+                }
+                int submesh = Math.Min(mi, submeshes - 1);
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(mesh, submesh, 1, out long tris, out long verts);
+                ulong stateMat = ((ulong)lmBits << 32) | ((uint)mat.GetInstanceID() ^ 0x80000000u);
+                s_PopulateEntriesScratch[addedCount++] = new NativeDrawEntry
+                {
+                    MeshHandle = meshHandle,
+                    MaterialHandle = cm.Handle,
+                    VariantKey = cm.VariantKey,
+                    HighKey = highKey,
+                    StateMat = stateMat,
+                    ShaderIdKey = (uint)cm.ShaderId ^ 0x80000000u,
+                    QueueKey = (uint)cm.Queue ^ 0x80000000u,
+                    SubmeshOrIndexStart = (uint)submesh,
+                    Submesh = submesh,
+                    SbIndexStart = 0,
+                    SbIndexCount = 0,
+                    StaticBatchRootId = 0,
+                    RenderingLayerMask = rlm,
+                    Queue = cm.Queue,
+                    PassCount = cm.PassCount,
+                    Triangles = tris,
+                    Vertices = verts,
+                    Flags = 0u,
+                    MaterialSlot = matSlot,
+                    Model = default,
+                };
+            }
+            uint distKey = (!isShadows && useFrontToBack && addedCount > 0)
+                ? ((uint)QuantizeOpaqueDistance(Distance(context, smr.BoundsFast.center)) ^ 0x80000000u)
+                : ZeroDistKey;
+            byte kind = addedCount == 0 ? RenderWorldNative.DrawSlotSkip : RenderWorldNative.DrawSlotNative;
+            RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, kind, null, 0, 0,
+                s_PopulateEntriesScratch.AsSpan(0, addedCount), appendKeys: addedCount > 0,
+                rangeLow, rangeHigh, useQueue, distKey, ref s_Sequence);
+            if (!table.SkinnedSlots.Contains(slot)) table.SkinnedSlots.Add(slot);
+            table.SkinPass = SkinnedMeshRenderer.SkinPass;
+            table.EntryCount += addedCount;
+            table.Populated = true;
+            return true;
         }
 
         static readonly List<int> s_TaggedScratch = new List<int>();
