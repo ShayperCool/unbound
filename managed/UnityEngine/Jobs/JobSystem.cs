@@ -440,17 +440,26 @@ namespace Unbound.Runtime.Jobs
 
         const int PooledRangesMaxJobs = 32;
         const int PooledRangesMaxCount = 64;
-        static readonly ConcurrentStack<IntPtr> s_RangesPool = new ConcurrentStack<IntPtr>();
+        static readonly object s_RangesPoolLock = new object();
+        static readonly IntPtr[] s_RangesPool = new IntPtr[PooledRangesMaxCount];
         static int s_RangesPoolCount;
 
         static JobRanges* RentRanges(int n)
         {
-            if (n <= PooledRangesMaxJobs && s_RangesPool.TryPop(out IntPtr ptr))
+            if (n <= PooledRangesMaxJobs)
             {
-                Interlocked.Decrement(ref s_RangesPoolCount);
-                var ranges = (JobRanges*)ptr;
-                *ranges = default;
-                return ranges;
+                IntPtr ptr = IntPtr.Zero;
+                lock (s_RangesPoolLock)
+                {
+                    if (s_RangesPoolCount > 0)
+                        ptr = s_RangesPool[--s_RangesPoolCount];
+                }
+                if (ptr != IntPtr.Zero)
+                {
+                    var ranges = (JobRanges*)ptr;
+                    *ranges = default;
+                    return ranges;
+                }
             }
             int allocJobs = n <= PooledRangesMaxJobs ? PooledRangesMaxJobs : n;
             return (JobRanges*)NativeMemory.AllocZeroed((nuint)(sizeof(JobRanges) + 4 * 3 * allocJobs));
@@ -459,12 +468,17 @@ namespace Unbound.Runtime.Jobs
         static void ReturnRanges(JobRanges* ranges)
         {
             if (ranges == null) return;
-            if (ranges->NumJobs <= PooledRangesMaxJobs && Interlocked.Increment(ref s_RangesPoolCount) <= PooledRangesMaxCount)
+            if (ranges->NumJobs <= PooledRangesMaxJobs)
             {
-                s_RangesPool.Push((IntPtr)ranges);
-                return;
+                lock (s_RangesPoolLock)
+                {
+                    if (s_RangesPoolCount < PooledRangesMaxCount)
+                    {
+                        s_RangesPool[s_RangesPoolCount++] = (IntPtr)ranges;
+                        return;
+                    }
+                }
             }
-            if (ranges->NumJobs <= PooledRangesMaxJobs) Interlocked.Decrement(ref s_RangesPoolCount);
             NativeMemory.Free(ranges);
         }
 
