@@ -23,15 +23,15 @@ namespace Unbound.Runtime
         sealed class SerializedReader<T> : SerializedReader where T : Object
         {
             readonly Action<T, YNode, IReferenceResolver> m_Read;
-            readonly MethodInfo m_Method = typeof(T).GetMethod("ReadSerialized",
-                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
-                null, new[] { typeof(YNode), typeof(IReferenceResolver) }, null)
-                ?? throw new MissingMethodException(typeof(T).FullName, "ReadSerialized");
+            MethodInfo m_Method;
 
             internal SerializedReader(Action<T, YNode, IReferenceResolver> read) => m_Read = read;
 
             internal override void Read(Object asset, YNode body, IReferenceResolver resolver) => m_Read((T)asset, body, resolver);
-            internal override MethodInfo Method => m_Method;
+            internal override MethodInfo Method => m_Method ??= typeof(T).GetMethod("ReadSerialized",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                null, new[] { typeof(YNode), typeof(IReferenceResolver) }, null)
+                ?? throw new MissingMethodException(typeof(T).FullName, "ReadSerialized");
         }
 
         static readonly Dictionary<Type, SerializedReader> s_Readers = new Dictionary<Type, SerializedReader>();

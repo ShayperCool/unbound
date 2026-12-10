@@ -108,18 +108,21 @@ namespace Unbound.Runtime.Jobs
         [ThreadStatic] static bool t_RunningBeforeStart;
 
         /// <summary>The logical processors (SystemInfo.processorCount), as the workers count them.</summary>
-        internal static int ProcessorCount => Api->ProcessorCount();
+        internal static int ProcessorCount => s_Api != null ? Api->ProcessorCount() : Math.Max(1, Environment.ProcessorCount);
 
         /// <summary>Unity's worker count: one per core but the main thread's.</summary>
-        internal static int MaximumWorkers => Api->MaxWorkers();
+        internal static int MaximumWorkers => s_Api != null ? Api->MaxWorkers() : Math.Max(1, Environment.ProcessorCount - 1);
 
         /// <summary>Thread indices: the main thread (0), the workers, and Unity's four background workers.</summary>
         internal static int ThreadIndexCount => MaximumWorkers + 5;
 
         internal static int ActiveWorkers
         {
-            get => Api->WorkerCount();
-            set => Api->SetWorkerCount(value);
+            get => s_Api != null ? Api->WorkerCount() : 0;
+            set
+            {
+                if (s_Api != null) Api->SetWorkerCount(value);
+            }
         }
 
         [ThreadStatic] static JobRecord t_Executing;
@@ -795,6 +798,7 @@ namespace Unbound.Runtime.Jobs
         /// <summary>Makes the batched jobs available to the workers.</summary>
         internal static void Flush()
         {
+            if (s_Api == null) return;
             RunBatchBeforeStart();
             Api->Flush();
         }

@@ -1019,7 +1019,14 @@ namespace Unbound.Runtime
         internal static IList HexArray(string hex, Type elementType)
         {
             var stored = elementType.IsEnum ? Enum.GetUnderlyingType(elementType) : elementType;
-            int size = stored == typeof(bool) ? 1 : stored == typeof(char) ? 2 : System.Runtime.InteropServices.Marshal.SizeOf(stored);
+            int size = Type.GetTypeCode(stored) switch
+            {
+                TypeCode.Boolean or TypeCode.Byte or TypeCode.SByte => 1,
+                TypeCode.Char or TypeCode.Int16 or TypeCode.UInt16 => 2,
+                TypeCode.Int32 or TypeCode.UInt32 or TypeCode.Single => 4,
+                TypeCode.Int64 or TypeCode.UInt64 or TypeCode.Double => 8,
+                _ => System.Runtime.InteropServices.Marshal.SizeOf(stored),
+            };
             int count = hex.Length / 2 / size;
             var bytes = new byte[count * size];
             for (int i = 0; i < bytes.Length; i++)
