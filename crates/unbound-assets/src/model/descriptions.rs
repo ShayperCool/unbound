@@ -516,14 +516,13 @@ pub fn extract_animated_user_properties(
                 let prop_name = prop.name.as_ref();
                 let curve = stack.layers.iter().find_map(|layer| {
                     let anim_prop = ufbx::find_anim_prop(layer, &node.element, prop_name)?;
-                    anim_prop.anim_value.curves[0].as_deref()
+                    anim_prop.anim_value.curves[0]
+                        .as_deref()
+                        .filter(|c| !c.keyframes.is_empty())
                 });
                 let Some(curve) = curve else {
                     continue;
                 };
-                if curve.keyframes.is_empty() {
-                    continue;
-                }
                 let keys = extract_curve_keys(curve, begin);
                 out.push(AnimatedUserProperty {
                     node: node_index,
