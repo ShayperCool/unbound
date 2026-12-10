@@ -5,7 +5,7 @@
 use crate::asset_pack::AndroidPackManifest;
 use crate::managed_host::{
     AndroidGpuIdentity, CLEAR_COLOR_AND_DEPTH, CLEAR_DEPTH_ONLY, DRAW_MODE_LIT_3D, DrawCmd,
-    MeshUpload, RenderPassCmd, TextureUpload, VERTEX_FLOATS, scene_state,
+    MeshUpload, RenderPassCmd, TextureUpload, TextureUploadData, VERTEX_FLOATS, scene_state,
 };
 use crate::plugins;
 use anyhow::{Context, Result};
@@ -201,6 +201,8 @@ pub struct AndroidRenderer {
     clear_color: wgpu::Color,
     backend: wgpu::Backend,
     gpu_identity: AndroidGpuIdentity,
+    supports_etc2: bool,
+    supports_astc: bool,
     depth_view: wgpu::TextureView,
     pipeline_3d: wgpu::RenderPipeline,
     pipeline_world_2d: wgpu::RenderPipeline,
@@ -319,9 +321,18 @@ impl AndroidRenderer {
             device_id: info.device as i32,
         };
 
+        let desired_compression =
+            wgpu::Features::TEXTURE_COMPRESSION_ETC2 | wgpu::Features::TEXTURE_COMPRESSION_ASTC;
+        let enabled_features = adapter.features() & desired_compression;
+        let supports_etc2 = enabled_features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2);
+        let supports_astc = enabled_features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+        crate::android_log_info(&format!(
+            "Unbound: GPU compressed textures: etc2={supports_etc2}, astc={supports_astc}"
+        ));
+
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("unbound-android-device"),
-            required_features: wgpu::Features::empty(),
+            required_features: enabled_features,
             required_limits:
                 wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -511,6 +522,8 @@ impl AndroidRenderer {
             },
             backend: info.backend,
             gpu_identity,
+            supports_etc2,
+            supports_astc,
             depth_view,
             pipeline_3d,
             pipeline_world_2d,
@@ -645,20 +658,13 @@ impl AndroidRenderer {
             self.gpu_textures.remove(&handle);
         }
 
-        // Upload pending textures.
+        // Upload pending textures (native GPU ETC2/ASTC when supported, RGBA8 fallback otherwise).
         let surface_is_srgb = self.config.format.is_srgb();
         for upload in self.frame_tex_uploads.drain(..) {
-            let expected = (upload.width as usize)
-                .saturating_mul(upload.height as usize)
-                .saturating_mul(4);
-            if upload.width == 0 || upload.height == 0 || upload.rgba.len() < expected {
+            if upload.width == 0 || upload.height == 0 {
                 continue;
             }
-            let format = if upload.srgb && surface_is_srgb {
-                wgpu::TextureFormat::Rgba8UnormSrgb
-            } else {
-                wgpu::TextureFormat::Rgba8Unorm
-            };
+            let use_srgb = upload.srgb && surface_is_srgb;
             let is_point = upload.filter_mode == 0;
             let is_repeat = upload.wrap_u == 0 || upload.wrap_v == 0;
             let sampler = match (is_point, is_repeat) {
@@ -667,16 +673,94 @@ impl AndroidRenderer {
                 (false, true) => &self.sampler_linear_repeat,
                 (false, false) => &self.sampler_linear_clamp,
             };
-            let tex = create_gpu_texture(
-                &self.device,
-                &self.queue,
-                &self.texture_layout,
-                sampler,
-                upload.width,
-                upload.height,
-                format,
-                &upload.rgba[..expected],
-            );
+            let tex = match upload.data {
+                TextureUploadData::Rgba8(ref rgba) => {
+                    let expected = (upload.width as usize)
+                        .saturating_mul(upload.height as usize)
+                        .saturating_mul(4);
+                    if rgba.len() < expected {
+                        continue;
+                    }
+                    let format = if use_srgb {
+                        wgpu::TextureFormat::Rgba8UnormSrgb
+                    } else {
+                        wgpu::TextureFormat::Rgba8Unorm
+                    };
+                    create_gpu_texture(
+                        &self.device,
+                        &self.queue,
+                        &self.texture_layout,
+                        sampler,
+                        upload.width,
+                        upload.height,
+                        format,
+                        &rgba[..expected],
+                    )
+                }
+                TextureUploadData::Compressed { format, ref blocks } => {
+                    use unbound_bundle::utex::UtexFormat;
+                    let aligned = upload.width % 4 == 0 && upload.height % 4 == 0;
+                    let gpu_supported = aligned
+                        && match format {
+                            UtexFormat::Etc2Rgb8 | UtexFormat::Etc2Rgba8 => self.supports_etc2,
+                            UtexFormat::Astc4x4 => self.supports_astc,
+                        };
+                    if gpu_supported
+                        && blocks.len() == format.expected_byte_len(upload.width, upload.height)
+                    {
+                        let wgpu_fmt = match (format, use_srgb) {
+                            (UtexFormat::Etc2Rgb8, true) => wgpu::TextureFormat::Etc2Rgb8UnormSrgb,
+                            (UtexFormat::Etc2Rgb8, false) => wgpu::TextureFormat::Etc2Rgb8Unorm,
+                            (UtexFormat::Etc2Rgba8, true) => {
+                                wgpu::TextureFormat::Etc2Rgba8UnormSrgb
+                            }
+                            (UtexFormat::Etc2Rgba8, false) => wgpu::TextureFormat::Etc2Rgba8Unorm,
+                            (UtexFormat::Astc4x4, true) => wgpu::TextureFormat::Astc {
+                                block: wgpu::AstcBlock::B4x4,
+                                channel: wgpu::AstcChannel::UnormSrgb,
+                            },
+                            (UtexFormat::Astc4x4, false) => wgpu::TextureFormat::Astc {
+                                block: wgpu::AstcBlock::B4x4,
+                                channel: wgpu::AstcChannel::Unorm,
+                            },
+                        };
+                        create_gpu_texture_compressed(
+                            &self.device,
+                            &self.queue,
+                            &self.texture_layout,
+                            sampler,
+                            upload.width,
+                            upload.height,
+                            wgpu_fmt,
+                            format.bytes_per_block(),
+                            blocks,
+                        )
+                    } else if let Ok(rgba) = unbound_bundle::utex::decode_to_rgba8(
+                        format,
+                        upload.width,
+                        upload.height,
+                        blocks,
+                    ) {
+                        let fallback_fmt = if use_srgb {
+                            wgpu::TextureFormat::Rgba8UnormSrgb
+                        } else {
+                            wgpu::TextureFormat::Rgba8Unorm
+                        };
+                        create_gpu_texture(
+                            &self.device,
+                            &self.queue,
+                            &self.texture_layout,
+                            sampler,
+                            upload.width,
+                            upload.height,
+                            fallback_fmt,
+                            &rgba,
+                        )
+                    } else {
+                        continue;
+                    }
+                }
+            };
             self.gpu_textures.insert(upload.handle, tex);
         }
 
@@ -1065,6 +1149,71 @@ fn create_gpu_texture(
             offset: 0,
             bytes_per_row: Some(width.max(1) * 4),
             rows_per_image: Some(height.max(1)),
+        },
+        size,
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("unbound-android-tex-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    GpuTexture {
+        _texture: texture,
+        bind_group,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_gpu_texture_compressed(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    bytes_per_block: u32,
+    blocks: &[u8],
+) -> GpuTexture {
+    let size = wgpu::Extent3d {
+        width: width.max(4),
+        height: height.max(4),
+        depth_or_array_layers: 1,
+    };
+    let blocks_x = size.width / 4;
+    let blocks_y = size.height / 4;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("unbound-android-tex-compressed"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        blocks,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(blocks_x * bytes_per_block),
+            rows_per_image: Some(blocks_y),
         },
         size,
     );

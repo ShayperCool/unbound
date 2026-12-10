@@ -42,6 +42,15 @@ pub struct AndroidPackManifest {
     /// `Resources.Load` (`resources-find`).
     #[serde(default)]
     pub asset_index: Vec<PackedAssetEntry>,
+    /// `PlayerSettings.preloadedAssets` (`guid`, `file_id`) loaded before the first scene starts.
+    #[serde(default)]
+    pub preloaded_assets: Vec<PackedPreloadedAsset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackedPreloadedAsset {
+    pub guid: String,
+    pub file_id: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -133,6 +142,7 @@ impl Default for AndroidPackManifest {
             preloaded_plugins: Vec::new(),
             assets: Vec::new(),
             asset_index: Vec::new(),
+            preloaded_assets: Vec::new(),
         }
     }
 }
@@ -212,6 +222,10 @@ mod tests {
                 }],
             }],
             native_plugins: vec!["libcustom.so".into()],
+            preloaded_assets: vec![PackedPreloadedAsset {
+                guid: "11111111222222223333333344444444".into(),
+                file_id: 11400000,
+            }],
             ..AndroidPackManifest::default()
         };
         let json = serde_json::to_vec(&manifest).unwrap();

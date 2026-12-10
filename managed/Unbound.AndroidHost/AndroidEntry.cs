@@ -33,6 +33,13 @@ internal sealed class AndroidBootConfig
     public int ScreenHeight { get; set; } = 1920;
     public List<AndroidSceneEntry> BuildScenes { get; set; } = new();
     public List<AndroidAssemblyEntry> Assemblies { get; set; } = new();
+    public List<AndroidPreloadedAssetEntry> PreloadedAssets { get; set; } = new();
+}
+
+internal sealed class AndroidPreloadedAssetEntry
+{
+    public string Guid { get; set; } = "";
+    public long FileId { get; set; }
 }
 
 internal sealed class AndroidSceneEntry
@@ -98,6 +105,7 @@ public static unsafe class AndroidEntry
     static readonly List<Canvas> s_CanvasScratch = new(16);
     static readonly List<SpriteRenderer> s_SpriteScratch = new(64);
     static readonly List<MeshRenderer> s_MeshScratch = new(64);
+    static readonly List<SkinnedMeshRenderer> s_SkinnedMeshScratch = new(32);
     static readonly Dictionary<int, ActiveTouch> s_ActiveTouches = new(10);
     static readonly List<int> s_TouchRemoveScratch = new(10);
     static readonly Touch[] s_TouchOutScratch = new Touch[16];
@@ -361,6 +369,14 @@ public static unsafe class AndroidEntry
             ProjectInfo.BuildScenes.Clear();
             foreach (var s in cfg.BuildScenes)
                 ProjectInfo.BuildScenes.Add((s.Path, ""));
+
+            UnityEditor.PlayerSettings.ClearPreloadedCache();
+            UnityEditor.PlayerSettings.s_PreloadedRefs.Clear();
+            foreach (var p in cfg.PreloadedAssets)
+            {
+                if (!string.IsNullOrEmpty(p.Guid) && p.FileId != 0)
+                    UnityEditor.PlayerSettings.s_PreloadedRefs.Add((p.Guid, p.FileId));
+            }
 
             var gameAssemblies = new List<GameAssembly>();
             foreach (var a in cfg.Assemblies)
@@ -714,6 +730,22 @@ public static unsafe class AndroidEntry
                 cfg.Assemblies.Add(entry);
             }
         }
+        if (root.TryGetProperty("preloadedAssets", out var preloaded) && preloaded.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var p in preloaded.EnumerateArray())
+            {
+                string guid = Str(p, "guid");
+                long fileId = p.TryGetProperty("fileId", out var fid) && fid.ValueKind == JsonValueKind.Number && fid.TryGetInt64(out long idVal) ? idVal : 0;
+                if (!string.IsNullOrEmpty(guid) && fileId != 0)
+                {
+                    cfg.PreloadedAssets.Add(new AndroidPreloadedAssetEntry
+                    {
+                        Guid = guid,
+                        FileId = fileId,
+                    });
+                }
+            }
+        }
         return cfg;
     }
 
@@ -808,11 +840,13 @@ public static unsafe class AndroidEntry
 
         // Gather active renderers once per frame.
         s_MeshScratch.Clear();
+        s_SkinnedMeshScratch.Clear();
         s_SpriteScratch.Clear();
         foreach (var r in RenderRegistry.Renderers)
         {
             if (r == null || !r.enabled || !r.gameObject.activeInHierarchy) continue;
             if (r is MeshRenderer mr) s_MeshScratch.Add(mr);
+            else if (r is SkinnedMeshRenderer smr) s_SkinnedMeshScratch.Add(smr);
             else if (r is SpriteRenderer sr) s_SpriteScratch.Add(sr);
         }
         if (s_SpriteScratch.Count > 1)
@@ -877,56 +911,75 @@ public static unsafe class AndroidEntry
             if ((cullingMask & (1 << mr.gameObject.layer)) == 0) continue;
             var mf = mr.GetComponent<MeshFilter>();
             if (mf == null) continue;
-            var mesh = mf.sharedMesh;
-            if (mesh == null) continue;
-            var verts = mesh.m_Vertices;
-            if (verts == null || verts.Length == 0) continue;
+            SubmitRendererMesh(mf.sharedMesh, mr.transform, mr.sharedMaterials, mr.sharedMaterial, modelBuf, colorBuf, outlineBuf, sdfBuf);
+        }
 
-            var localToWorld = mr.transform.localToWorldMatrix;
-            WriteMatrixColumnMajor(in localToWorld, modelBuf);
+        for (int si = 0; si < s_SkinnedMeshScratch.Count; si++)
+        {
+            var smr = s_SkinnedMeshScratch[si];
+            if ((cullingMask & (1 << smr.gameObject.layer)) == 0) continue;
+            SubmitRendererMesh(smr.sharedMesh, smr.transform, smr.sharedMaterials, smr.sharedMaterial, modelBuf, colorBuf, outlineBuf, sdfBuf);
+        }
+    }
 
-            var mats = mr.sharedMaterials;
-            int subCount = Math.Max(1, mesh.m_SubMeshes.Count);
-            for (int sub = 0; sub < subCount; sub++)
+    static void SubmitRendererMesh(
+        Mesh? mesh,
+        Transform transform,
+        Material[]? mats,
+        Material? fallbackMat,
+        float* modelBuf,
+        float* colorBuf,
+        float* outlineBuf,
+        float* sdfBuf)
+    {
+        if (mesh == null) return;
+        if (mesh.m_DeferredModel) mesh.EnsureModelLoaded();
+        var verts = mesh.m_Vertices;
+        if (verts == null || verts.Length == 0) return;
+
+        var localToWorld = transform.localToWorldMatrix;
+        WriteMatrixColumnMajor(in localToWorld, modelBuf);
+
+        int subCount = mesh.m_SubMeshes.Count;
+        for (int sub = 0; sub < subCount; sub++)
+        {
+            var indices = mesh.m_SubMeshes[sub].Indices;
+            if (indices == null || indices.Length < 3) continue;
+
+            var mat = (mats != null && sub < mats.Length && mats[sub] != null) ? mats[sub] : fallbackMat;
+            ResolveMaterial(mat, null, Color.white, out ulong texId, out uint mode, out Color tint, out Color outlineCol, out Vector4 sdfParams);
+
+            colorBuf[0] = tint.r; colorBuf[1] = tint.g; colorBuf[2] = tint.b; colorBuf[3] = tint.a;
+            outlineBuf[0] = outlineCol.r; outlineBuf[1] = outlineCol.g; outlineBuf[2] = outlineCol.b; outlineBuf[3] = outlineCol.a;
+            sdfBuf[0] = sdfParams.x; sdfBuf[1] = sdfParams.y; sdfBuf[2] = sdfParams.z; sdfBuf[3] = sdfParams.w;
+
+            // Use dynamic streaming for 2D/Spine/TMP/multi-submesh meshes, cached GPU buffer for static 3D.
+            if (subCount == 1 && mode == DrawModeLit3D)
             {
-                var indices = mesh.m_SubMeshes[sub].Indices;
-                if (indices == null || indices.Length < 3) continue;
-
-                var mat = (mats != null && sub < mats.Length && mats[sub] != null) ? mats[sub] : mr.sharedMaterial;
-                ResolveMaterial(mat, null, Color.white, out ulong texId, out uint mode, out Color tint, out Color outlineCol, out Vector4 sdfParams);
-
-                colorBuf[0] = tint.r; colorBuf[1] = tint.g; colorBuf[2] = tint.b; colorBuf[3] = tint.a;
-                outlineBuf[0] = outlineCol.r; outlineBuf[1] = outlineCol.g; outlineBuf[2] = outlineCol.b; outlineBuf[3] = outlineCol.a;
-                sdfBuf[0] = sdfParams.x; sdfBuf[1] = sdfParams.y; sdfBuf[2] = sdfParams.z; sdfBuf[3] = sdfParams.w;
-
-                // Use dynamic streaming for 2D/Spine/TMP/multi-submesh meshes, cached GPU buffer for static 3D.
-                if (subCount == 1 && mode == DrawModeLit3D)
+                int meshKey = mesh.GetInstanceID();
+                ulong meshId = unchecked((ulong)(uint)meshKey);
+                bool needUpload = !s_UploadedMeshes.TryGetValue(meshKey, out var ver)
+                    || ver.PosVer != mesh.m_PositionsVersion
+                    || ver.IdxVer != mesh.m_IndicesVersion;
+                if (needUpload)
                 {
-                    int meshKey = mesh.GetInstanceID();
-                    ulong meshId = unchecked((ulong)(uint)meshKey);
-                    bool needUpload = !s_UploadedMeshes.TryGetValue(meshKey, out var ver)
-                        || ver.PosVer != mesh.m_PositionsVersion
-                        || ver.IdxVer != mesh.m_IndicesVersion;
-                    if (needUpload)
-                    {
-                        PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
-                        s_UploadedMeshes[meshKey] = (mesh.m_PositionsVersion, mesh.m_IndicesVersion);
-                        fixed (float* vPtr = s_VertexScratch)
-                        fixed (uint* iPtr = s_IndexScratch)
-                            NativeSubmitDraw(meshId, texId, mode, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
-                    }
-                    else
-                    {
-                        NativeSubmitDraw(meshId, texId, mode, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
-                    }
+                    PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
+                    s_UploadedMeshes[meshKey] = (mesh.m_PositionsVersion, mesh.m_IndicesVersion);
+                    fixed (float* vPtr = s_VertexScratch)
+                    fixed (uint* iPtr = s_IndexScratch)
+                        NativeSubmitDraw(meshId, texId, mode, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
                 }
                 else
                 {
-                    PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
-                    fixed (float* vPtr = s_VertexScratch)
-                    fixed (uint* iPtr = s_IndexScratch)
-                        NativeSubmitDraw(0, texId, mode, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
+                    NativeSubmitDraw(meshId, texId, mode, null, 0, null, 0, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
                 }
+            }
+            else
+            {
+                PackMeshVertices(mesh, indices, out uint vCount, out uint iCount);
+                fixed (float* vPtr = s_VertexScratch)
+                fixed (uint* iPtr = s_IndexScratch)
+                    NativeSubmitDraw(0, texId, mode, vPtr, vCount, iPtr, iCount, modelBuf, colorBuf, outlineBuf, sdfBuf, null);
             }
         }
     }
@@ -1164,12 +1217,12 @@ public static unsafe class AndroidEntry
         }
 
         Color baseCol = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, cr.m_Color.a * groupAlpha);
-        int subCount = Math.Max(1, Math.Min(mesh.m_SubMeshes.Count, cr.m_MaterialCount));
+        int subCount = Math.Min(mesh.m_SubMeshes.Count, Math.Max(1, cr.m_MaterialCount));
         for (int sub = 0; sub < subCount; sub++)
         {
             var indices = mesh.m_SubMeshes[sub].Indices;
             if (indices == null || indices.Length < 3) continue;
-            var mat = cr.m_Materials[sub] ?? cr.m_Materials[0];
+            var mat = (sub < cr.m_Materials.Length ? cr.m_Materials[sub] : null) ?? (cr.m_Materials.Length > 0 ? cr.m_Materials[0] : null);
             if (mat != null && mat.HasProperty("_ColorMask") && mat.GetFloat("_ColorMask") == 0f)
                 continue;
 

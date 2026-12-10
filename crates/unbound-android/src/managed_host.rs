@@ -104,7 +104,17 @@ pub struct MeshUpload {
     pub indices: Vec<u32>,
 }
 
-/// A decoded RGBA8 (bottom-up Unity row layout) texture upload queued for `AndroidRenderer`.
+#[derive(Debug, Clone)]
+pub enum TextureUploadData {
+    Rgba8(Vec<u8>),
+    Compressed {
+        format: unbound_bundle::utex::UtexFormat,
+        blocks: Vec<u8>,
+    },
+}
+
+/// A texture upload (bottom-up Unity row layout, either RGBA8 or GPU-compressed ETC2/ASTC blocks)
+/// queued for `AndroidRenderer`.
 #[derive(Debug, Clone)]
 pub struct TextureUpload {
     pub handle: u64,
@@ -114,7 +124,7 @@ pub struct TextureUpload {
     pub filter_mode: i32,
     pub wrap_u: i32,
     pub wrap_v: i32,
-    pub rgba: Vec<u8>,
+    pub data: TextureUploadData,
 }
 
 /// Draw shader mode.
@@ -336,8 +346,15 @@ pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManife
         }
         for entry in &manifest.asset_index {
             let local = data_dir.join(&entry.pack_path);
+            table
+                .unity_to_local
+                .insert(entry.unity_path.clone(), local.clone());
             let main_file_id = if entry.kind == "yaml" {
                 yaml_first_file_id(&local)
+            } else if entry.kind == "model"
+                && local.extension().and_then(|e| e.to_str()) == Some("umesh")
+            {
+                unbound_bundle::umesh::read_main_file_id_from_file(&local).unwrap_or(0)
             } else {
                 0
             };
@@ -430,9 +447,31 @@ fn find_packed_shader_guid(name: &str) -> Option<String> {
     table.shaders_by_name.as_ref()?.get(name).cloned()
 }
 
+fn synthesize_android_umesh(
+    _guid: unbound_yaml::Guid,
+    file: &std::path::Path,
+) -> Option<anyhow::Result<Vec<unbound_yaml::Document>>> {
+    if !file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
+    {
+        return None;
+    }
+    Some(
+        unbound_bundle::umesh::read_docs_blob_from_file(file)
+            .and_then(|blob| unbound_scene::decode_documents(&blob)),
+    )
+}
+
 fn document_loader()
 -> &'static unbound_scene::DocumentLoader<fn(unbound_yaml::Guid) -> Option<PathBuf>> {
-    DOCUMENT_LOADER.get_or_init(|| unbound_scene::DocumentLoader::new(locate_android_asset_by_guid))
+    DOCUMENT_LOADER.get_or_init(|| {
+        unbound_scene::DocumentLoader::new(
+            locate_android_asset_by_guid as fn(unbound_yaml::Guid) -> Option<PathBuf>,
+        )
+        .with_synthesizer(Box::new(synthesize_android_umesh))
+    })
 }
 
 static NATIVE_LIB_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -562,7 +601,20 @@ fn decode_indexed_texture(guid_lower: &str) -> Option<(IndexedAsset, DecodedText
         .ok()
         .and_then(|t| t.by_guid.get(guid_lower).cloned())?;
     let file_bytes = std::fs::read(&indexed.local_file).ok()?;
-    let (w, h, _, rgba_bottom_up) = decode_image_bytes_bottom_up(&file_bytes)?;
+    let (w, h, rgba_bottom_up) = if unbound_bundle::utex::is_utex(&file_bytes) {
+        let utex = unbound_bundle::utex::decode(&file_bytes).ok()?;
+        let rgba = unbound_bundle::utex::decode_to_rgba8(
+            utex.format,
+            utex.width,
+            utex.height,
+            &utex.blocks,
+        )
+        .ok()?;
+        (utex.width, utex.height, rgba)
+    } else {
+        let (w, h, _, rgba) = decode_image_bytes_bottom_up(&file_bytes)?;
+        (w, h, rgba)
+    };
     if let Ok(mut table) = extracted_assets().lock() {
         table
             .texture_dimensions
@@ -574,6 +626,11 @@ fn decode_indexed_texture(guid_lower: &str) -> Option<(IndexedAsset, DecodedText
         rgba_bottom_up,
     };
     Some((indexed, decoded))
+}
+
+#[cfg(test)]
+pub(crate) fn base64_encode_pub(input: &[u8]) -> String {
+    base64_encode(input)
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -626,7 +683,8 @@ pub unsafe extern "C" fn unbound_android_free_buffer(buf: NativeBuffer) {
     }
 }
 
-/// Decodes a packed texture asset by GUID, queues its RGBA8 GPU upload for `handle`, and fills
+/// Imports a packed texture asset by GUID (uploading host-compressed `.utex` ETC2/ASTC blocks
+/// directly to the GPU when present, otherwise decoding PNG/JPG/TGA/BMP/GIF to RGBA8) and fills
 /// `out_info` matching `Native.ImportTexture`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbound_android_import_texture(
@@ -640,11 +698,18 @@ pub unsafe extern "C" fn unbound_android_import_texture(
     }
     let slice = unsafe { std::slice::from_raw_parts(guid, guid_len as usize) };
     let guid_str = String::from_utf8_lossy(slice).to_ascii_lowercase();
-    let Some((indexed, decoded)) = decode_indexed_texture(&guid_str) else {
+    let Some(indexed) = extracted_assets()
+        .lock()
+        .ok()
+        .and_then(|t| t.by_guid.get(&guid_str).cloned())
+    else {
         return 1;
     };
+    let Ok(file_bytes) = std::fs::read(&indexed.local_file) else {
+        return 1;
+    };
+
     let meta = indexed.texture.as_ref();
-    let srgb = meta.map(|m| m.srgb).unwrap_or(true);
     let filter_mode = meta.map(|m| m.filter_mode).unwrap_or(1);
     let wrap_u = meta.map(|m| m.wrap_u).unwrap_or(1);
     let wrap_v = meta.map(|m| m.wrap_v).unwrap_or(1);
@@ -653,23 +718,57 @@ pub unsafe extern "C" fn unbound_android_import_texture(
     let readable = meta.map(|m| m.readable).unwrap_or(false);
     let sprite_count = meta.map(|m| m.sprites.len() as i32).unwrap_or(0);
 
+    let (width, height, srgb, texture_format, upload_data) =
+        if unbound_bundle::utex::is_utex(&file_bytes) {
+            let Ok(utex) = unbound_bundle::utex::decode(&file_bytes) else {
+                return 1;
+            };
+            let srgb = meta.map(|m| m.srgb).unwrap_or(utex.srgb);
+            (
+                utex.width,
+                utex.height,
+                srgb,
+                utex.format.unity_texture_format(),
+                TextureUploadData::Compressed {
+                    format: utex.format,
+                    blocks: utex.blocks,
+                },
+            )
+        } else {
+            let Some((w, h, _, rgba_bottom_up)) = decode_image_bytes_bottom_up(&file_bytes) else {
+                return 1;
+            };
+            let srgb = meta.map(|m| m.srgb).unwrap_or(true);
+            (
+                w,
+                h,
+                srgb,
+                4, // TextureFormat.RGBA32
+                TextureUploadData::Rgba8(rgba_bottom_up),
+            )
+        };
+
+    if let Ok(mut table) = extracted_assets().lock() {
+        table.texture_dimensions.insert(guid_str, (width, height));
+    }
+
     if let Ok(mut state) = scene_state().lock() {
         state.pending_texture_uploads.push(TextureUpload {
             handle,
-            width: decoded.width,
-            height: decoded.height,
+            width,
+            height,
             srgb,
             filter_mode,
             wrap_u,
             wrap_v,
-            rgba: decoded.rgba_bottom_up,
+            data: upload_data,
         });
     }
 
     unsafe {
         *out_info = ImportedTextureInfo {
-            width: decoded.width as i32,
-            height: decoded.height as i32,
+            width: width as i32,
+            height: height as i32,
             mip_count: 1,
             srgb: i32::from(srgb),
             filter_mode,
@@ -681,7 +780,7 @@ pub unsafe extern "C" fn unbound_android_import_texture(
             format: if srgb { 0 } else { 1 },
             dimension: 2,
             wrap_w,
-            texture_format: 4, // TextureFormat.RGBA32
+            texture_format,
             usage_mode: 0,
             ignore_mipmap_limit: 0,
         };
@@ -711,6 +810,30 @@ pub unsafe extern "C" fn unbound_android_upload_texture(handle: u64, packet: *co
     } else {
         &[]
     };
+
+    if let Some((utex_fmt, compressed_srgb)) =
+        unbound_bundle::utex::UtexFormat::from_gpu_packet_format(pkt.format)
+    {
+        let expected = utex_fmt.expected_byte_len(pkt.width as u32, pkt.height as u32);
+        if src.len() >= expected {
+            if let Ok(mut state) = scene_state().lock() {
+                state.pending_texture_uploads.push(TextureUpload {
+                    handle,
+                    width: pkt.width as u32,
+                    height: pkt.height as u32,
+                    srgb: compressed_srgb,
+                    filter_mode: pkt.filter_mode,
+                    wrap_u: pkt.wrap_u,
+                    wrap_v: pkt.wrap_v,
+                    data: TextureUploadData::Compressed {
+                        format: utex_fmt,
+                        blocks: src[..expected].to_vec(),
+                    },
+                });
+            }
+            return;
+        }
+    }
 
     let mut rgba = Vec::with_capacity(pixel_count * 4);
     let srgb = pkt.format == 0;
@@ -781,7 +904,7 @@ pub unsafe extern "C" fn unbound_android_upload_texture(handle: u64, packet: *co
             filter_mode: pkt.filter_mode,
             wrap_u: pkt.wrap_u,
             wrap_v: pkt.wrap_v,
-            rgba,
+            data: TextureUploadData::Rgba8(rgba),
         });
     }
 }
@@ -1213,6 +1336,170 @@ pub unsafe extern "C" fn unbound_android_call(
             unsafe { *out_buf = NativeBuffer::from_vec(b"[]".to_vec()) };
             0
         }
+        "model-mesh" => {
+            let req_json: serde_json::Value =
+                serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
+            let guid = req_json
+                .get("guid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let index = req_json.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let local = extracted_assets()
+                .lock()
+                .ok()
+                .and_then(|t| t.by_guid.get(&guid).map(|a| a.local_file.clone()));
+            match local {
+                Some(path) => match unbound_bundle::umesh::read_mesh_json_from_file(&path, index) {
+                    Ok(json_bytes) => {
+                        unsafe { *out_buf = NativeBuffer::from_vec(json_bytes) };
+                        0
+                    }
+                    Err(err) => {
+                        let msg = format!("model-mesh {guid}[{index}]: {err:#}");
+                        unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                        1
+                    }
+                },
+                None => {
+                    let msg = format!("model-mesh: no asset {guid}");
+                    unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+            }
+        }
+        "texture-raw" => {
+            let req_json: serde_json::Value =
+                serde_json::from_str(&req_str).unwrap_or(serde_json::Value::Null);
+            let guid = req_json
+                .get("guid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let local = extracted_assets()
+                .lock()
+                .ok()
+                .and_then(|t| t.by_guid.get(&guid).map(|a| a.local_file.clone()));
+            match local {
+                Some(path) => match std::fs::read(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| unbound_bundle::utex::decode(&bytes))
+                {
+                    Ok(utex) => {
+                        let reply = serde_json::json!({
+                            "format": utex.format.unity_texture_format(),
+                            "raw": base64_encode(&utex.blocks),
+                        })
+                        .to_string();
+                        unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+                        0
+                    }
+                    Err(err) => {
+                        let msg = format!("texture-raw {guid}: {err:#}");
+                        unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                        1
+                    }
+                },
+                None => {
+                    let msg = format!("texture-raw: no asset {guid}");
+                    unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+            }
+        }
+        "texture-decode-blocks" => {
+            #[derive(serde::Deserialize)]
+            struct DecodeBlocksReq {
+                format: i32,
+                width: u32,
+                height: u32,
+                data: String,
+            }
+            let decoded: anyhow::Result<Vec<u8>> =
+                serde_json::from_str::<DecodeBlocksReq>(&req_str)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| {
+                        let blocks = crate::bundles::decode_base64(&r.data)?;
+                        unbound_bundle::bundle::decode_unity_blocks_to_rgba8(
+                            r.format,
+                            &blocks,
+                            r.width as usize,
+                            r.height as usize,
+                        )
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "failed decoding block format {} ({}x{})",
+                                r.format,
+                                r.width,
+                                r.height
+                            )
+                        })
+                    });
+            match decoded {
+                Ok(rgba) => {
+                    let reply = serde_json::json!({
+                        "rgba": base64_encode(&rgba),
+                    })
+                    .to_string();
+                    unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+                    0
+                }
+                Err(err) => {
+                    let msg = format!("texture-decode-blocks: {err:#}");
+                    unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+            }
+        }
+        "upload-model-mesh" => {
+            unsafe { *out_buf = NativeBuffer::from_vec(b"false".to_vec()) };
+            0
+        }
+        "model-messages" => {
+            unsafe {
+                *out_buf = NativeBuffer::from_vec(br#"{"errors":[],"warnings":[]}"#.to_vec())
+            };
+            0
+        }
+        "bundle-open" => {
+            let data_dir = extracted_assets()
+                .lock()
+                .ok()
+                .and_then(|t| (!t.data_dir.as_os_str().is_empty()).then(|| t.data_dir.clone()));
+            match crate::bundles::open_request(&req_str, data_dir.as_deref()) {
+                Ok(reply) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+                    0
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+            }
+        }
+        "bundle-close" => match crate::bundles::close_request(&req_str) {
+            Ok(reply) => {
+                unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+                0
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                1
+            }
+        },
+        "bundle-cache-form" => match crate::bundles::cache_form_request(&req_str) {
+            Ok(reply) => {
+                unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+                0
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                1
+            }
+        },
         "asset-list"
         | "audio-mic-devices"
         | "audio-spatializer-names"
@@ -1256,11 +1543,41 @@ pub unsafe extern "C" fn unbound_android_load_documents(
     }
     let slice = unsafe { std::slice::from_raw_parts(path, length as usize) };
     let req = String::from_utf8_lossy(slice);
+    if let Some(bundle_key) = req.strip_prefix("bundle:") {
+        match crate::bundles::documents(bundle_key) {
+            Ok(encoded) => {
+                unsafe { *out_buf = NativeBuffer::from_vec(encoded) };
+                return 0;
+            }
+            Err(e) => {
+                let err = format!("failed loading bundle documents {req}: {e:#}");
+                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                return 1;
+            }
+        }
+    }
     let Some(local) = resolve_local_document_path(&req) else {
         let err = format!("Android asset not found: {req}");
         unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
         return 1;
     };
+    if local
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
+    {
+        match unbound_bundle::umesh::read_docs_blob_from_file(&local) {
+            Ok(encoded) => {
+                unsafe { *out_buf = NativeBuffer::from_vec(encoded) };
+                return 0;
+            }
+            Err(e) => {
+                let err = format!("failed loading .umesh {}: {e:#}", local.display());
+                unsafe { *out_buf = NativeBuffer::from_vec(err.into_bytes()) };
+                return 1;
+            }
+        }
+    }
     let is_raw = req.starts_with("raw:");
     let docs = if is_raw {
         unbound_scene::read_documents(&local)
@@ -1527,6 +1844,14 @@ mod android_coreclr {
         screen_height: i32,
         build_scenes: Vec<BootSceneJson<'a>>,
         assemblies: Vec<BootAssemblyJson<'a>>,
+        preloaded_assets: Vec<BootPreloadedAssetJson<'a>>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BootPreloadedAssetJson<'a> {
+        guid: &'a str,
+        file_id: i64,
     }
 
     #[derive(Serialize)]
@@ -1999,6 +2324,14 @@ mod android_coreclr {
                             .collect(),
                     })
                     .collect(),
+                preloaded_assets: manifest
+                    .preloaded_assets
+                    .iter()
+                    .map(|p| BootPreloadedAssetJson {
+                        guid: &p.guid,
+                        file_id: p.file_id,
+                    })
+                    .collect(),
             };
             let cfg_bytes = serde_json::to_vec(&cfg)?;
             let status = unsafe { init_fn(cfg_bytes.as_ptr(), cfg_bytes.len() as i32) };
@@ -2173,5 +2506,173 @@ mod tests {
             Some("UI/CustomMask")
         );
         assert_eq!(declared_shader_name("SubShader { Pass {} }"), None);
+    }
+
+    #[test]
+    fn document_loader_expands_prefab_instance_pointing_to_umesh() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_umesh_prefab_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let model_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let model_docs = vec![
+            unbound_yaml::Document {
+                class_id: 1,
+                file_id: 919132149155446097,
+                stripped: false,
+                type_name: "GameObject".into(),
+                body: unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![
+                    (
+                        "m_Name".into(),
+                        unbound_yaml::Value::Scalar("ModelRoot".into()),
+                    ),
+                    (
+                        "m_Component".into(),
+                        unbound_yaml::Value::Seq(vec![unbound_yaml::Value::Map(
+                            unbound_yaml::Map::from(vec![(
+                                "component".into(),
+                                unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![(
+                                    "fileID".into(),
+                                    unbound_yaml::Value::Scalar("400000".into()),
+                                )])),
+                            )]),
+                        )]),
+                    ),
+                ])),
+            },
+            unbound_yaml::Document {
+                class_id: 4,
+                file_id: 400000,
+                stripped: false,
+                type_name: "Transform".into(),
+                body: unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![
+                    (
+                        "m_GameObject".into(),
+                        unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![(
+                            "fileID".into(),
+                            unbound_yaml::Value::Scalar("919132149155446097".into()),
+                        )])),
+                    ),
+                    (
+                        "m_Father".into(),
+                        unbound_yaml::Value::Map(unbound_yaml::Map::from(vec![(
+                            "fileID".into(),
+                            unbound_yaml::Value::Scalar("0".into()),
+                        )])),
+                    ),
+                    ("m_Children".into(), unbound_yaml::Value::Seq(vec![])),
+                ])),
+            },
+        ];
+        let docs_blob = unbound_scene::encode_documents(&model_docs);
+        let umesh_bytes =
+            unbound_bundle::umesh::encode(919132149155446097, &docs_blob, &[]).unwrap();
+        let umesh_path = dir.join("prop.umesh");
+        std::fs::write(&umesh_path, &umesh_bytes).unwrap();
+
+        let scene_path = dir.join("scene.unity");
+        std::fs::write(
+            &scene_path,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1001 &1000\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: 0}}\n    m_Modifications: []\n    m_RemovedComponents: []\n    m_RemovedGameObjects: []\n    m_AddedGameObjects: []\n    m_AddedComponents: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {model_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+
+        let umesh_clone = umesh_path.clone();
+        let loader = unbound_scene::DocumentLoader::new(move |guid: unbound_yaml::Guid| {
+            (guid.to_string().eq_ignore_ascii_case(model_guid)).then(|| umesh_clone.clone())
+        })
+        .with_synthesizer(Box::new(synthesize_android_umesh));
+
+        let expanded = loader.load(&scene_path).unwrap();
+        assert!(
+            expanded
+                .iter()
+                .any(|d| d.type_name == "GameObject" && !d.stripped),
+            "expected expanded GameObject from .umesh PrefabInstance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn texture_raw_and_decode_blocks_handle_utex_round_trip() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound_android_utex_call_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let blocks = vec![0u8; unbound_bundle::utex::UtexFormat::Etc2Rgb8.expected_byte_len(4, 4)];
+        let utex_bytes = unbound_bundle::utex::encode(
+            unbound_bundle::utex::UtexFormat::Etc2Rgb8,
+            true,
+            4,
+            4,
+            &blocks,
+        )
+        .unwrap();
+        let utex_path = dir.join("tex.utex");
+        std::fs::write(&utex_path, &utex_bytes).unwrap();
+
+        let guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        {
+            let mut table = extracted_assets().lock().unwrap();
+            table.by_guid.insert(
+                guid.into(),
+                IndexedAsset {
+                    guid: guid.into(),
+                    unity_path: "Assets/tex.png".into(),
+                    local_file: utex_path.clone(),
+                    kind: "texture".into(),
+                    main_file_id: 0,
+                    texture: None,
+                },
+            );
+        }
+
+        let call_native = |method: &str, req: &str| -> (i32, String) {
+            let mut buf = NativeBuffer::empty();
+            let rc = unsafe {
+                unbound_android_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut buf,
+                )
+            };
+            let slice = if !buf.data.is_null() && buf.length > 0 {
+                unsafe { std::slice::from_raw_parts(buf.data, buf.length as usize) }
+            } else {
+                &[]
+            };
+            let s = String::from_utf8_lossy(slice).into_owned();
+            unsafe { unbound_android_free_buffer(buf) };
+            (rc, s)
+        };
+
+        let (rc, raw_json) = call_native("texture-raw", &format!(r#"{{"guid":"{guid}"}}"#));
+        assert_eq!(rc, 0, "texture-raw failed: {raw_json}");
+        let raw_val: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        assert_eq!(raw_val["format"].as_i64(), Some(45));
+        let raw_b64 = raw_val["raw"].as_str().unwrap();
+
+        let decode_req = serde_json::json!({
+            "format": 45,
+            "width": 4,
+            "height": 4,
+            "data": raw_b64,
+        })
+        .to_string();
+        let (rc2, dec_json) = call_native("texture-decode-blocks", &decode_req);
+        assert_eq!(rc2, 0, "texture-decode-blocks failed: {dec_json}");
+        let dec_val: serde_json::Value = serde_json::from_str(&dec_json).unwrap();
+        let rgba = crate::bundles::decode_base64(dec_val["rgba"].as_str().unwrap()).unwrap();
+        assert_eq!(rgba.len(), 4 * 4 * 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

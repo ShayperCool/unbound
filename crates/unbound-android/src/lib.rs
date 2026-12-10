@@ -8,6 +8,7 @@
 //! - Unity Native Plugin ABI (`plugins`) sharing `unbound_plugin_api` (`IUnityInterfaces`,
 //!   `IUnityGraphics`, `IUnityGraphicsVulkan`, `UnityPluginLoad`, `UnityPluginUnload`)
 pub mod asset_pack;
+pub mod bundles;
 pub mod fonts;
 pub mod jni_bridge;
 pub mod managed_host;
